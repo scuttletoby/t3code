@@ -1222,8 +1222,7 @@ a project names its own in its own config, for example
   not stopped: its output goes to a file, not a pipe, so it cannot hold the run
   either.
 - **Five minutes per run in all.** The commands of one run take at most 300
-  seconds together, so slow notices cannot reach the job's 20-minute limit and
-  cut the run half-way: each gets `notify_timeout_seconds` or what is left.
+  seconds together, so slow notices cannot hold the queue: each gets `notify_timeout_seconds` or what is left.
   Once it is spent, the run posts no more notices for as long as
   `notify_command` is set (the log says so): the next run, with five fresh
   minutes, posts them and runs the command. So no notice is lost to the

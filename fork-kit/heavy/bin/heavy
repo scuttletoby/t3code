@@ -3,7 +3,7 @@
 
   heavy [--wait S] <command> [args...]
                                   run <command> in its own scope in the slice, wait for it, stop the scope; first
-                                  wait (up to S seconds, default 7200, then exit 76) until the machine's capacity
+                                  wait (with --wait up to S seconds, then exit 76) until the machine's capacity
                                   rule (`heavy facts`) says free, unless heavy.queue.capacityCheck is false
   HEAVY_KEEP=1 heavy <command>    the same, but processes the command leaves running are kept (a daemon)
   heavy --self-check              check the config, the slice and the installed files (exit 1 on a problem), and
@@ -16,8 +16,8 @@
                                   and the sweep can remove it (--owner-pid PID: the long-lived test process; README)
   heavy --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
                                   the same, but first wait in the memory queue until the job's memory fits and
-                                  the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds,
-                                  default 7200, or after --stall seconds without progress in position or room, with the
+                                  the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds
+                                  when given, or after --stall seconds without progress in position or room, with the
                                   line "heavy: gave up after waiting" on stderr: a command that exits 76 by itself
                                   has no such line). Dotted names A.B use the capacity rule kind of A while keeping
                                   their own peak history under A.B. A step (--step, else the command line) that exited
@@ -69,7 +69,7 @@ HEAVY_SLICE and HEAVY_GRACE override single values (HEAVY_SYSTEMCTL: another sys
 folder for the memory queue's state, HEAVY_STATE_DIR: another folder for the measured history, HEAVY_DOCKER:
 another docker; all for tests). Standard library only; Linux with systemd and cgroup v2.
 """
-import hashlib, json, os, pwd, re, secrets, signal, stat, subprocess, sys, time
+import hashlib, json, math, os, pwd, re, secrets, signal, stat, subprocess, sys, time
 
 CONFIG = '/etc/heavy/config.json'
 INSTALLED = '/etc/heavy/installed.tsv'
@@ -95,7 +95,8 @@ RUNTIME_ROOT = '/run/user'      # <root>/<uid>/heavy/labelled: the scopes `heavy
 STATE_ROOT = ''                 # <root>/heavy/labelled: the same, where /run/user is out of reach ('' = ~/.local/state)
 DOCKER_TIMEOUT = 20
 MAX_NAMES = 5
-DEFAULT_WAIT = 7200             # seconds a job waits for memory (--kind) or capacity (any job, #866) before exit 76
+DEFAULT_WAIT = math.inf         # a job waits for memory (--kind) or capacity (any job, #866) until it fits: a busy
+                                # machine is no reason to refuse it (#1891). --wait S ends it with exit 76
 # Python sets these to SIG_IGN at startup, and SIG_IGN survives exec: put them back before the command starts
 # (subprocess does the same for its children)
 PYTHON_IGNORED = [getattr(signal, n) for n in ('SIGPIPE', 'SIGXFSZ', 'SIGXFZ') if hasattr(signal, n)]
@@ -1310,7 +1311,7 @@ def job_options(argv):
         stall = float(opts['--stall']) if '--stall' in opts else None
     except ValueError:
         return 'usage', argv
-    if ((mb is not None and not 64 <= mb <= 1 << 20) or not 0 <= wait <= 7 * 86400
+    if ((mb is not None and not 64 <= mb <= 1 << 20) or ('--wait' in opts and not 0 <= wait <= 7 * 86400)
             or (stall is not None and not 0 < stall <= 7 * 86400)):
         return 'usage', argv
     job = {'kind': opts.get('--kind'), 'mb': mb, 'wait': wait}

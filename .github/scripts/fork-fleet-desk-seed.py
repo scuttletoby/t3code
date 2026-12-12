@@ -62,7 +62,7 @@ Each run (one at a time: a lock) meets this state:
   a run that stopped half-way                  SEEDS/.new is emptied by the next run (folder by folder, a tree of
                                                any depth); a link is the old one or the new
   a replaced version                           kept KEEP_OLD after it was replaced, for a job still reading it (a job
-                                               runs at most the launcher's MAX_SECONDS, 1 h by default), then removed
+                                               runs at most the launcher's MAX_SECONDS, 130 min by default), then removed
                                                by the next hourly prune: it lives up to about 25 h
 
 The forced command sends every command that starts with `seed` here. The host side exits 2 for any other command,

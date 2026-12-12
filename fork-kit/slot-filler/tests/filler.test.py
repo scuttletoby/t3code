@@ -5,7 +5,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
+import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 import unittest
 from unittest.mock import patch
 
@@ -1434,16 +1434,17 @@ class StopsHalfWay(Base):
         self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
         self.assertTrue(any('finished w1: it was started and recorded before a stop' in l for l in self.log_lines()))
 
-    def test_t3_down_keeps_the_marker_and_logs_once(self):
+    def test_t3_down_keeps_the_marker_and_each_run_logs_why(self):
         self.item('w1')
         self.w.api.crash_after_start = True
         with self.assertRaises(Crash):
             self.run_filler()
         self.w.api.down = True
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(self.run_filler(), 1)
+        self.assertEqual(self.run_filler(), 0)   # one missed answer is a skipped tick
+        self.assertEqual(self.run_filler(), 1)   # the second in a row fails the run
         self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)
-        self.assertEqual(sum('stopped this run' in l for l in self.log_lines()), 1)
+        self.assertEqual(sum('stopped this run: ' in l for l in self.log_lines()), 1)
+        self.assertEqual(sum('stopped this run too, it exits 1: ' in l for l in self.log_lines()), 1)
         self.assertEqual(sum('asking again for w1' in l for l in self.log_lines()), 0)   # the parent check comes first
         self.w.api.down = False
         self.assertEqual(self.run_filler(), 0)
@@ -1976,12 +1977,18 @@ class AddItem(Base):
         fd = os.open(os.path.join(self.state, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        rc, _, err = self.add(self.spec('w1'), wait_s=0.3)
-        self.assertEqual(rc, 4)
-        self.assertIn('held its lock', err)
-        self.assertEqual(self.queue_names(), [])
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        self.assertEqual(self.add(self.spec('w1'), wait_s=0.3)[0], 0)
+        seen = []
+
+        def end_the_run():
+            seen.append(self.queue_names())
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        run = threading.Timer(1.0, end_the_run)
+        run.start()
+        self.addCleanup(run.join)
+        rc, _, err = self.add(self.spec('w1'), say_every_s=0.3)     # #1891: it waits, it never gives the item up
+        self.assertEqual((rc, seen), (0, [[]]))
+        self.assertIn('waiting for the filler run that holds the lock', err)
+        self.assertEqual(self.queue_names(), ['w1.json'])
 
     def test_backlog_items_and_ids_shared_with_the_queue(self):
         rc, out, err = self.add(self.spec('daily', repeat=60, expires='2026-12-01T00:00:00Z'), backlog=True)

@@ -223,8 +223,8 @@ file (not `stateDir` nor `filler.lock`), so a run at the same moment can make it
 item, apart from the `account`, `provider`, `model` and `effort` the start recorded from T3's answer and the config's
 `parentThreadId` for an item without one, so a retry after a timeout is not a refusal; the `provider`, `model` and
 `effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
-asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 4 a filler run
-held the lock for 120 s (nothing written: try again), 2 a bad config, command line or unreadable file.
+asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 2 a bad config, command line or unreadable file. While a
+filler run holds the lock, `add` waits for it, however long, and says so once a minute.
 
 ## Red PRs
 
@@ -778,7 +778,7 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 ## The state question
 
 - **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). `slot-filler add` takes the same lock from its
-  check to its write (waiting up to 120 s for a run), so no run starts or moves an item of that id in between; a run
+  check to its write (waiting for a run that holds it, without a limit), so no run starts or moves an item of that id in between; a run
   that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
   there (or its start is in flight, or it already started) and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
@@ -820,7 +820,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   the item waits with a note to check that thread's children and then delete the marker. When that old thread is
   gone or archived and the lookup finds no task, the marker is dropped and the item starts under the current one. If the started record was written before the stop, it only finishes the
   move. The queue file moves only after T3 returned a task id. Every file it writes is written atomically.
-- **T3 down or the token bad:** the run stops at its first call, logs it once, and keeps everything. When T3 answers
+- **T3 down or the token bad:** the run stops at its first call, logs why, and keeps everything. One such run is a
+  skipped tick (exit 0); from the second in a row on it exits 1. When T3 answers
   again it logs that and carries on.
 - **Machine offline or environment unlinked:** T3 refuses the start (`environment_*`, `slots_full`, ...). The filler
   logs the refusal once, removes the marker (nothing was started), keeps the item, and tries the next allowed machine

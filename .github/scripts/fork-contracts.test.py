@@ -19,9 +19,10 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   head-gate    fork-head-gate.yml is only a reusable workflow; it checks out only its own toolkit (never
                the caller's tree or a pull request), puts no expression in a run script, every job only
                reads, every action is pinned by commit, only the gate job (after the guard job) names an
-               Environment, the App key is named only by the guard's presence test and the one token
-               step, and that token reaches only the start step right after it and the finish step
-               (the last). No other fork workflow names the key.
+               Environment, the App key is named only by the guard's presence test and the two token
+               steps (one right before start, a fresh one right before finish: a token lasts an hour),
+               and the tokens reach only the start step and the finish step (the last). No other fork
+               workflow names the key.
   secret-scan  fork-secret-scan.yml runs on every push (no branch, tag or path filter) on its own,
                with no concurrency group (workflow or job), so a newer push never cancels the scan of
                an older head (a pull request's head is a pushed branch: its push run stands in for a
@@ -938,7 +939,7 @@ def head_gate_problems(wfs):
         if uses.startswith("actions/create-github-app-token@"):
             if "continue-on-error" in step:
                 problems.append(f"{label}: no token must fail the job visibly")
-            if job_id != "gate" or step.get("id") != "token" \
+            if job_id != "gate" or step.get("id") not in ("token", "finishtoken") \
                     or {k for k in (step.get("with") or {}) if k.startswith("permission-")} != {"permission-checks"} \
                     or (step.get("with") or {}).get("permission-checks") != "write":
                 problems.append(f"{label}: the App token is not the gate's checks-write token")
@@ -946,13 +947,16 @@ def head_gate_problems(wfs):
     makers = [s for s in gate_steps if str(s.get("uses", "")).startswith("actions/create-github-app-token@")]
     at = next((i for i, s in enumerate(gate_steps) if s in makers), -1)
     after = gate_steps[at + 1] if 0 <= at < len(gate_steps) - 1 else {}
-    if len(makers) != 1 or after.get("id") != "start":
-        problems.append("gate: not exactly one token step, right before the start step")
+    # #1892: an App token lasts one hour and the judge may take longer, so the finish gets a fresh one
+    if len(makers) != 2 or after.get("id") != "start" or len(gate_steps) < 2 or gate_steps[-2] is not makers[1]:
+        problems.append("gate: not exactly two token steps, one right before the start step and one right before "
+                        "the finish step")
     if not gate_steps or tokens != [f"gate/{after.get('name')}", f"gate/{gate_steps[-1].get('name')}"] \
             or gate_steps[-1].get("id") != "finish":
         problems.append(f"the App token reaches {tokens}, not only the start step and the finish step (the last)")
     text = yaml.safe_dump(wf)
-    if text.count("secrets.") != 2 or text.count(GATE_KEY) != 2 or (makers and GATE_KEY not in str(makers[0])):
+    if text.count("secrets.") != 3 or text.count(GATE_KEY) != 3 \
+            or not all(GATE_KEY in str(m.get("with")) for m in makers):
         problems.append(f"the key is named {text.count(GATE_KEY)} times, other secrets {text.count('secrets.')}")
     for name, other in wfs.items():
         if name != GATE_FILE and ("HEAD_GATE_APP_KEY" in yaml.safe_dump(other)):
@@ -1005,6 +1009,8 @@ gate_mutants = {
     "a token step that hides its failure": lambda wf, _: gate_step(wf, "gate", "token").__setitem__(
         "continue-on-error", True),
     "a step after finish": lambda wf, _: wf["jobs"]["gate"]["steps"].append({"name": "x", "run": "true"}),
+    # #1892: a token made before an hour-long judge may be dead at the finish
+    "no fresh token before finish": lambda wf, _: wf["jobs"]["gate"]["steps"].remove(gate_step(wf, "gate", "fresh")),
     "finish without the token": lambda wf, _: gate_step(wf, "gate", "Complete")["env"].pop("GH_TOKEN"),
     "the key in the judge step": lambda wf, _: gate_step(wf, "gate", "Judge")["env"].__setitem__(
         "KEY", "${{ secrets.HEAD_GATE_APP_KEY }}"),
@@ -1341,7 +1347,7 @@ def with_sweep_lookup(run):
 # read by a scan, and any failure but "not our ref" fails the job; only a successful secret-scan job
 # of a run whose head commit is the tip counts as read; the last sweep's record (the read step) is read
 # strictly, any doubt is a first run, and it spares a scanned deleted tip's fetch and lookup (when a
-# lookup fails, or the step passes 20 minutes, the tips already proven, every recorded one among them,
+# lookup fails, or the step passes 100 minutes, the tips already proven, every recorded one among them,
 # are kept before the job fails, unless the read step could not read the last record, #703); nothing else sets
 # SCANNED_GONE, which the scan script trusts to turn a gone tip's failure into a warning, or
 # DELETED_TIPS, which it trusts to skip a gone tip's fetch.
@@ -1505,12 +1511,12 @@ fi
 done
 for tip in "${deleted[@]}"; do
 [[ -z "${read_by_scan[$tip]:-}" && -z "${reviewed[$tip]:-}" ]] || continue
-# A time limit well inside the job's 30 minutes (#703): 20 minutes of this step (the
+# A time limit well inside the job's 120 minutes (#703): 100 minutes of this step (the
 # steps before it take a few). Past it, the lookups stop as when one fails, and the
 # record keeps what they proved, so the next sweep run goes on from there (the error
 # says how: `again` above).
-if ((SECONDS > 1200)); then
-echo "::error::Secret scan: this step passed 20 minutes before the lookups of deleted tips ended, so they stop here, before the job's time limit. $again" >&2
+if ((SECONDS > 6000)); then
+echo "::error::Secret scan: this step passed 100 minutes before the lookups of deleted tips ended, so they stop here, before the job's time limit. $again" >&2
 [[ -z "$partial" ]] || keep
 exit 2
 fi
@@ -1864,7 +1870,7 @@ check("secret-scan: fork-secret-scan.yml runs on every push, uncancelled, with t
 # default branch its alert closes an open issue), and the job's time limit also leaves a run cancelled.
 # Comments only, so read from the file itself (words compared, line breaks and `#` aside).
 SWEEP_HEADER_RULES = ("never re-run a sweep that started before a reset run",
-                      "the scan job's 30-minute limit also leaves a run cancelled")
+                      "the scan job's 120-minute limit also leaves a run cancelled")
 
 
 def sweep_header_problems(text):
@@ -2160,10 +2166,10 @@ for label, mutate in {
 
 # #791: the lookups' time-limit line reworded or gone: its own check against the job's time-out fails
 # (not only the exact-text contract), so it can never pass quietly by not finding the line.
-for what, new in (("reworded (>=)", "if ((SECONDS >= 1200)); then"), ("gone", "if false; then")):
+for what, new in (("reworded (>=)", "if ((SECONDS >= 6000)); then"), ("gone", "if false; then")):
     tl_wfs = copy.deepcopy(real)
     tl_step = scan_step(tl_wfs)
-    tl_run = tl_step["run"].replace("if ((SECONDS > 1200)); then", new)
+    tl_run = tl_step["run"].replace("if ((SECONDS > 6000)); then", new)
     tl_step["run"] = tl_run
     tl_found = [p for p in lookup_problems(tl_wfs[SCAN_FILE]) if "no lookups' time limit" in p]
     check(f"secret-scan: the lookups' time-limit line {what}: its check against the job's timeout-minutes fails, "
@@ -2177,7 +2183,7 @@ check("secret-scan: the sweep's activity lookup (#239) in its exact form passes"
 # #637 and #691, end to end: the sweep's lookup of the tips it lacks, as the workflow has it (bash
 # -e -o pipefail), in a blob-less clone of a local origin that still serves three tips no ref holds
 # and lacks others (deleted), with a gh stub that answers as GitHub would. The sweep of 11-20 ran
-# out of the job's 30 minutes here: `git cat-file -e` per tip, with lazy fetching on, fetched each
+# out of the job's 120 minutes here: `git cat-file -e` per tip, with lazy fetching on, fetched each
 # lacked tip with the whole history again (no negotiation), and each lookup of a missing commit read
 # every pack that left. Then (#691) its cost grew with the deleted tips: each was fetched again and
 # its runs looked up again every day (231 of about 250 API calls), and one deleted tip in the batch
@@ -2524,7 +2530,7 @@ def failed_read_time_case(code):
     n = next(e2e_runs)
     s = sweep_lookup(sweep_clone(f"failedtime{n}"), budget_heads, f"failedtime{n}", "SECONDS=100000\n" + code,
                      sweep_temp(f"failedtime{n}"), RECORD_READ="failed", **budget_env)
-    return (s.r.returncode == 2 and "passed 20 minutes" in s.r.stderr and "actions/runs" not in s.calls
+    return (s.r.returncode == 2 and "passed 100 minutes" in s.r.stderr and "actions/runs" not in s.calls
             and s.record is None and s.output == ""), [s]
 
 
@@ -2556,7 +2562,7 @@ def unserved_case(code):
             and s.record == RECORD_HEAD + f"{late_tip} scanned\n" and s.output == "record=written\n"), [s]
 
 
-# #703: a time limit inside the lookups, well before the job's: past 20 minutes of the step, the
+# #703: a time limit inside the lookups, well before the job's: past 100 minutes of the step, the
 # lookups stop and the record keeps what they proved. The clock is set ahead (SECONDS) for the first
 # case; the second stops after the first tip's lookups (the limit's test swapped for "a tip's runs
 # were listed already").
@@ -2564,24 +2570,24 @@ def time_limit_case(code):
     n = next(e2e_runs)
     s = sweep_lookup(sweep_clone(f"late{n}"), budget_heads, f"late{n}", "SECONDS=100000\n" + code,
                      sweep_temp(f"late{n}", RECORD_HEAD + f"{budget_tips[2]} scanned\n"), **budget_env)
-    return (s.r.returncode == 2 and "passed 20 minutes" in s.r.stderr and "actions/runs" not in s.calls
+    return (s.r.returncode == 2 and "passed 100 minutes" in s.r.stderr and "actions/runs" not in s.calls
             and RERUN_ADVICE in s.r.stderr
             and s.record == RECORD_HEAD + f"{budget_tips[2]} scanned\n" and s.output == "record=written\n"), [s]
 
 
 def time_limit_midway_case(code):
     n = next(e2e_runs)
-    code = code.replace("((SECONDS > 1200))", '(($(grep -c head_sha= "$GH_LOG") >= 1))')
+    code = code.replace("((SECONDS > 6000))", '(($(grep -c head_sha= "$GH_LOG") >= 1))')
     s = sweep_lookup(sweep_clone(f"midway{n}"), budget_heads, f"midway{n}", code, sweep_temp(f"midway{n}"),
                      **budget_env)
-    return (s.r.returncode == 2 and "passed 20 minutes" in s.r.stderr and s.calls.count("actions/runs") == 2
+    return (s.r.returncode == 2 and "passed 100 minutes" in s.r.stderr and s.calls.count("actions/runs") == 2
             and s.record == RECORD_HEAD + f"{budget_tips[0]} scanned\n" and s.output == "record=written\n"), [s]
 
 
 # #950: what each half-way stop (the time limit, a failed runs lookup, a failed jobs lookup) tells to do,
 # in its own error line: a run that is not a reset run may be re-run ("Re-run failed jobs") or followed by a
 # new run; a reset run only by a new run, and no "Re-run" is named at all. Each keeps its partial record.
-STOPS = {"time": ("SECONDS=100000\n", {}, "passed 20 minutes"),
+STOPS = {"time": ("SECONDS=100000\n", {}, "passed 100 minutes"),
          "runs": ("", {"FAKE_RUNS_FAIL": "1"}, "cannot list the runs of deleted tip"),
          "jobs": ("", {"FAKE_BUDGET": "3"}, "cannot list the jobs of run")}
 
@@ -2626,7 +2632,7 @@ E2E_CASES = {
               "record replaced", reset_case),
     "unserved": ("(#703): a recorded tip GitHub showed at first and deleted meanwhile comes last in the list, after a "
                  "new deleted tip whose lookup fails: still kept by the partial record", unserved_case),
-    "timelimit": ("(#703): the step is past 20 minutes at the first lookup: the lookups stop, the job fails, the "
+    "timelimit": ("(#703): the step is past 100 minutes at the first lookup: the lookups stop, the job fails, the "
                   "recorded tip kept", time_limit_case),
     "midway": ("(#703): the time limit reached after the first tip's lookups: it is kept, the rest not looked up",
                time_limit_midway_case),
@@ -2666,7 +2672,7 @@ for what, old, new, cases in (
      'SCANNED_GONE+="$tip "\nfi\ndone\nfor tip in "${deleted[@]}"; do\n'
      '[[ -z "${read_by_scan[$tip]:-}" && -z "${reviewed[$tip]:-}" ]] || continue\n',
      'SCANNED_GONE+="$tip "\ncontinue\nfi\n[[ -z "${reviewed[$tip]:-}" ]] || continue\n', ("unserved",)),
-    ("the time limit (#703)", "if ((SECONDS > 1200)); then", "if false; then", ("timelimit", "midway")),
+    ("the time limit (#703)", "if ((SECONDS > 6000)); then", "if false; then", ("timelimit", "midway")),
     ("the partial record at the time limit (#703)",
      'before the job\'s time limit. $again" >&2\n[[ -z "$partial" ]] || keep\n',
      'before the job\'s time limit. $again" >&2\n', ("timelimit", "midway")),
@@ -5456,8 +5462,8 @@ check("policies: a crash in the check on the real files is a named problem, not 
       len(crash) == 1 and crash[0].startswith("the policy check crashed: AttributeError"), repr(crash))
 # The script's limits, as if it changed them: the budget must still fit (#433 fix round 1, nit of both lenses).
 for label, change in {
-    "git calls that outlast the job": {"GIT_TIMEOUT": 300},
-    "more git calls than the budget holds": {"GIT_CALLS": 20},
+    "git calls that outlast the job": {"GIT_TIMEOUT": 1500},
+    "more git calls than the budget holds": {"GIT_CALLS": 80},
     "a slower last poll than the budget holds": {"API_TIMEOUT": 200},
 }.items():
     check(f"policies: {label} fails", *policy_mutant(lambda p, w, t: None, {**POLICY_LIMITS, **change}))
@@ -5469,7 +5475,7 @@ for label, change in {
 WINDOWS_FILE = "fork-windows-tests.yml"
 WINDOWS_UPSTREAM = ".github/workflows/windows-tests.yml"
 WINDOWS_RECORD = ".github/fork-windows-tests-upstream.json"
-WINDOWS_LIMIT = 45  # upstream's timeout-minutes
+WINDOWS_LIMIT = 120  # upstream has 45; a slow runner must not end the nightly report (#1891)
 WINDOWS_DRIFT = "node .github/scripts/fork-tests-drift.cjs --windows"
 
 
@@ -5529,7 +5535,7 @@ for label, mutate in {
     "a push trigger": lambda w, r, t, x, tr: w[True].__setitem__("push", None),
     "no cancel-in-progress": lambda w, r, t, x, tr: w["concurrency"].__setitem__("cancel-in-progress", False),
     "a write permission": lambda w, r, t, x, tr: w["permissions"].__setitem__("actions", "write"),
-    "a longer limit": lambda w, r, t, x, tr: w["jobs"]["test"].__setitem__("timeout-minutes", 90),
+    "a longer limit": lambda w, r, t, x, tr: w["jobs"]["test"].__setitem__("timeout-minutes", 150),
     "upstream's Blacksmith runner": lambda w, r, t, x, tr: w["jobs"]["test"].__setitem__(
         "runs-on", "blacksmith-8vcpu-windows-2025"),
     "a step dropped": lambda w, r, t, x, tr: w["jobs"]["test"]["steps"].pop(1),

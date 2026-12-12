@@ -25,16 +25,20 @@ WATCH_REF = re.compile(r'^(?:([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100
 LOOP_LIMIT = 3              # blocks in a row for the same open items, then the stop goes through (escalated)
 STREAK_LIMIT = 5            # blocks in a row whatever the reason, then the stop goes through (escalated)
 LOOP_STALE = 3600           # a block streak older than this starts again at one (a new turn also does)
-HOOK_BUDGET = 4.0           # seconds for every wait of one run together (the settings entry's timeout is 5 s);
+# An entry of this kit names its timeout, HOOK_SECONDS, in SECONDS_ENV: every check then gets the time a slow machine
+# needs (#1891). Without it (a session from before that entry, whose timeout is 5 s) the old limits hold.
+SECONDS_ENV, HOOK_SECONDS = 'TURN_END_GUARD_SECONDS', 60
+ROOMY = os.environ.get(SECONDS_ENV) == str(HOOK_SECONDS)
+HOOK_BUDGET = 50.0 if ROOMY else 4.0    # seconds for every wait of one run together, inside the entry's timeout;
                             # each limit below is also cut to what is left of it, so they never add up past it
-GH_TIMEOUT = 1.2
-WAIT_LIST_TIMEOUT = 1.0
-LOCK_WAIT = 1.3             # longest wait for a state lock; then the stale cache (or no lock) and a warning
+GH_TIMEOUT = 15.0 if ROOMY else 1.2
+WAIT_LIST_TIMEOUT = 15.0 if ROOMY else 1.0
+LOCK_WAIT = 15.0 if ROOMY else 1.3      # longest wait for a state lock; then the stale cache (or no lock) and a warning
 PR_CACHE_MIN = 30           # prCacheSeconds floor: one gh call per 30 s at most, whatever the config says
 PR_CACHE_FALLBACK = 600     # a held cache lock: an earlier answer older than this is not used (PRs "not checked")
 CLOCK_STEP = 5              # a cache answer dated this far in the future is used: the clock stepped back (NTP, a VM)
 CONFIG_GONE_WAIT = 0.2      # a config missing for a moment (an editor's save) is read again before it counts as gone
-BG_SCAN_BUDGET = 0.8        # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
+BG_SCAN_BUDGET = 10.0 if ROOMY else 0.8  # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
 BG_CACHE_SECONDS = 10       # a bg: verdict is reused this long by the next stops
 CLIP = 160                  # longest outside text (ledger item, wait spec) quoted in a reason
 LEDGER_MAX = 256 << 10
@@ -258,8 +262,12 @@ def read_ledger(path):
 
 # -- outside sources -------------------------------------------------------------------------------------------------
 
+class Slow(str):
+    """Why a command gave no answer, when it ran out of time (every other reason is a plain str)."""
+
+
 def run_json(argv, timeout):
-    """(parsed JSON, None) or (None, why not)."""
+    """(parsed JSON, None) or (None, why not: a Slow when it ran out of time)."""
     timeout = budget(timeout)
     if timeout <= 0:
         return None, f'no time left in the hook\'s {HOOK_BUDGET} s to run {os.path.basename(argv[0])}'
@@ -268,7 +276,7 @@ def run_json(argv, timeout):
     except FileNotFoundError:
         return None, f'{argv[0]} not found'
     except subprocess.TimeoutExpired:
-        return None, f'{argv[0]} took over {timeout:.1f} s'
+        return None, Slow(f'{argv[0]} took over {timeout:.1f} s')
     except OSError as e:
         return None, f'{argv[0]}: {e}'
     if r.returncode != 0:
@@ -299,7 +307,8 @@ def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=Fal
     """([wait record], [why a source could not be read]): the records of every source that answered (each command
     of `waitListCommand`), merged, the first record of an id kept; `first_error`: no source run after a failing one.
     Takes T3's wait store shape ({"waits": [...]}) or a plain list, each record made the guard's shape (normal_wait).
-    A command that fails while a file it names does not exist lists no waits (said in `notes`)."""
+    A command that fails while a file it names does not exist lists no waits (said in `notes`). The reason of a
+    command that ran out of time is a Slow."""
     cmds = project.get('waitListCommand') or []
     out, seen, errs = [], set(), []
     for cmd in cmds:
@@ -310,7 +319,8 @@ def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=Fal
             if notes is not None:
                 notes.append(f'no wait store yet ({missing_store(cmd)}): no waits')
         elif err or not isinstance(waits, list):
-            errs.append(f'{which} failed ({err})' if err else f'{which} printed no list of waits')
+            kind = Slow if isinstance(err, Slow) else str
+            errs.append(kind(f'{which} failed ({err})' if err else f'{which} printed no list of waits'))
             if first_error:
                 break
         else:

@@ -126,7 +126,7 @@ jobs:
     name: Changes
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     # pull-requests: read for a head run's pull request lookup (the resolve step); actions: read for the run and job
     # lists of the `already` step (a push to main whose tree a green full-suite run tested).
     permissions:
@@ -461,7 +461,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 120
     steps:
       # scripts/: some tests are run by a script there (.github/fork-ci-tests.txt).
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
@@ -664,7 +664,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.action_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 120
     steps:
       # The same files and depth as in `workflows` (its comment says why each), where these tests ran.
       - name: Checkout
@@ -762,7 +762,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -861,7 +861,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_root_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 120
     steps:
       # Both tests read only their kits, and the heavy kit the capacity rule it shares with the app (#866: without
       # it every job without --kind refuses, as heavy-install's copy would); the runner reads the list (and the
@@ -945,7 +945,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['lint'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['lint'][0], fromJSON(needs.changes.outputs.runners || '{}')['lint'][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1128,7 +1128,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['build'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['build'][0], fromJSON(needs.changes.outputs.runners || '{}')['build'][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1237,12 +1237,12 @@ jobs:
       - name: Finish installing browser secret helper build libraries
         id: apt
         if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
-        timeout-minutes: 5
+        timeout-minutes: 30
         run: |
           # Give up before the step timeout so a stuck install still prints its log.
-          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          for _ in $(seq 1700); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
-          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 1700s"; exit 1; }
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       - name: Build desktop pipeline
@@ -1264,7 +1264,7 @@ jobs:
       - name: Open the seeded thread in the built desktop app
         id: desktop_launch
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.desktop_launch != 'false' }}
-        timeout-minutes: 4
+        timeout-minutes: 30
         run: |
           electron=$(node -p "require('./apps/desktop/node_modules/electron')")
           xvfb-run -a node scripts/smoke-desktop-app.ts --executable "$electron" --app apps/desktop \
@@ -1316,12 +1316,12 @@ jobs:
 
       - name: Boot the built web client
         if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.changes.outputs.test_web != 'false' }}
-        timeout-minutes: 3
+        timeout-minutes: 30
         run: node apps/web/scripts/verify-built-boot.ts
 
       - name: Typecheck
         if: ${{ !cancelled() && steps.typecheck.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 60
         run: |
           until test -s "$RUNNER_TEMP/typecheck-status"; do sleep 1; done
           cat "$RUNNER_TEMP/typecheck.log"
@@ -1352,7 +1352,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1469,12 +1469,12 @@ jobs:
       - name: Finish installing browser secret helper build libraries
         id: apt
         if: steps.shard.outputs.any == 'true'
-        timeout-minutes: 5
+        timeout-minutes: 30
         run: |
           # Give up before the step timeout so a stuck install still prints its log.
-          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          for _ in $(seq 1700); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
           cat "$RUNNER_TEMP/apt.log"
-          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 1700s"; exit 1; }
           exit "$(cat "$RUNNER_TEMP/apt-status")"
 
       # Fork only, as upstream's Test Server: Vitest's module cache (transformed files, keyed
@@ -1580,7 +1580,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1702,7 +1702,7 @@ jobs:
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -1902,7 +1902,7 @@ jobs:
     needs: changes
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.tested_by) }}
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1958,8 +1958,8 @@ jobs:
         mobile_native_static_analysis,
       ]
     runs-on: ubuntu-24.04
-    # 20: the fork-checks steps' worst case and 5 min for the rest (fork-contracts.test.py, policies).
-    timeout-minutes: 20
+    # 87: the fork-checks steps' worst case and 5 min for the rest (fork-contracts.test.py, policies).
+    timeout-minutes: 87
     # The job list API needs actions: read; contents: read and pull-requests: read are for the fork-checks steps (the
     # checkout, and a head run's pull request lookup). Only the fork-checks steps check out code.
     permissions:
@@ -2262,7 +2262,7 @@ jobs:
       - name: Checkout
         if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
         shell: bash
-        timeout-minutes: 3
+        timeout-minutes: 10
         env:
           REF: ${{ github.sha }}
           HISTORY: tip

@@ -5,8 +5,8 @@ first checks that the hook file is there, so a missing hook fails the way its ki
 
   actions-disable-guard  fails CLOSED: exit 2 (every Bash and Monitor command is refused until the hook is back),
                          also when the hook process itself fails (`|| exit 2`) and when the file is empty (an
-                         empty Python file would answer nothing, which lets the call run). It answers itself within 5 s of
-                         its start; should Claude Code still cut it off at its timeout, the entry's
+                         empty Python file would answer nothing, which lets the call run). It answers itself within half of
+                         its timeout; should Claude Code still cut it off there, the entry's
                          "onFailure": "block" refuses the call (without it a timed-out hook lets the call run).
   leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
                          back (an edit keeps its history).
@@ -61,24 +61,35 @@ WHAT_IS_LOST = {
     'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
     'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
 }
-# (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
+# No hook's work is cut off because a machine is slow (#1891). Claude Code needs a number, so it is one that no working
+# hook reaches: CLOSED_SECONDS for the hooks that refuse when they are cut off, OPEN_SECONDS for the ones that are
+# skipped then. The hooks themselves answer in well under a second and ask the network only with a short limit each.
+CLOSED_SECONDS, OPEN_SECONDS = 600, 60
+# The entry tells a closed hook its own timeout, so the hook's budget fits the entry it runs under: a session started
+# before an install keeps its old, shorter entry without this variable, and the hook then keeps its old budget.
+SECONDS_ENV = 'AGENT_GUARDS_HOOK_SECONDS'
+# (event, matcher or None, [hook]): one settings entry each, in this order
 ENTRIES = (
-    ('PreToolUse', 'Write|Edit|MultiEdit', [('memory-index-guard', 5)]),
-    ('PreToolUse', 'Bash|Monitor', [('actions-disable-guard', 10)]),
-    ('PreToolUse', 'Bash|Monitor', [('capacity-pipe-guard', 10)]),
-    ('PreToolUse', 'Bash', [('poll-loop-guard', 5)]),
-    ('PreToolUse', 'Read', [('read-size-guard', 5)]),
-    ('PreToolUse', 'Bash|Monitor', [('leak-guard', 60)]),   # a big push is read whole (leak-guard BUDGET)
-    ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
-    ('PreToolUse', 'Bash|Monitor|Read|Grep', [('rule-guard', 10)]),   # Read, Grep: secretRead (#870)
-    ('PreToolUse', CREATE_ISSUE_MATCHER, [('rule-guard', 10)]),   # issueDuplicates (#1769)
-    ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
-    ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [('batch-nudge', 5)]),
-    ('UserPromptSubmit', None, [('agent-slots', 5)]),
-    ('Stop', None, [('agent-slots', 5), ('bg-guard', 5)]),
-    ('SessionStart', None, [('facts-hook', 5)]),
-    ('PreCompact', None, [('facts-hook', 5)]),
+    ('PreToolUse', 'Write|Edit|MultiEdit', ['memory-index-guard']),
+    ('PreToolUse', 'Bash|Monitor', ['actions-disable-guard']),
+    ('PreToolUse', 'Bash|Monitor', ['capacity-pipe-guard']),
+    ('PreToolUse', 'Bash', ['poll-loop-guard']),
+    ('PreToolUse', 'Read', ['read-size-guard']),
+    ('PreToolUse', 'Bash|Monitor', ['leak-guard']),   # a big push is read whole (leak-guard BUDGET)
+    ('PreToolUse', POST_TOOLS_MATCHER, ['leak-guard']),   # the fork's GitHub post tools (MCP)
+    ('PreToolUse', 'Bash|Monitor|Read|Grep', ['rule-guard']),   # Read, Grep: secretRead (#870)
+    ('PreToolUse', CREATE_ISSUE_MATCHER, ['rule-guard']),   # issueDuplicates (#1769)
+    ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['memory-index-guard']),
+    ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', ['batch-nudge']),
+    ('UserPromptSubmit', None, ['agent-slots']),
+    ('Stop', None, ['agent-slots', 'bg-guard']),
+    ('SessionStart', None, ['facts-hook']),
+    ('PreCompact', None, ['facts-hook']),
 )
+
+
+def seconds(hook):
+    return CLOSED_SECONDS if hook in CLOSED else OPEN_SECONDS
 
 
 def command(hook, bin_dir=BIN, python='/usr/bin/python3'):
@@ -88,6 +99,7 @@ def command(hook, bin_dir=BIN, python='/usr/bin/python3'):
     fast, run = ((f'f={bin_dir}/{FAST}; [ -r "$f" ] && [ -s "$f" ] || f=; ', f'{python} -IBS ${{f:+"$f"}} "$g"')
                  if hook in FAST_HOOKS else ('', f'{python} -IB "$g"'))
     if hook in CLOSED:
+        run = f'{SECONDS_ENV}={CLOSED_SECONDS} {run}'
         return (f'g={path}; [ -r "$g" ] && [ -s "$g" ] || {{ echo "{hook}: $g is missing or empty: {WHAT_IS_LOST[hook]}" >&2; exit 2; }}; '
                 f'{fast}{run} || {{ echo "{hook}: the guard failed (exit $?): the command is refused" >&2; '
                 'exit 2; }')
@@ -100,8 +112,8 @@ def hooks(bin_dir=BIN, python='/usr/bin/python3'):
     out = {}
     for event, matcher, items in ENTRIES:
         entry = {'matcher': matcher} if matcher else {}
-        entry['hooks'] = [dict({'type': 'command', 'command': command(h, bin_dir, python), 'timeout': t},
-                               **({'onFailure': 'block'} if h in CLOSED else {})) for h, t in items]
+        entry['hooks'] = [dict({'type': 'command', 'command': command(h, bin_dir, python), 'timeout': seconds(h)},
+                               **({'onFailure': 'block'} if h in CLOSED else {})) for h in items]
         out.setdefault(event, []).append(entry)
     return out
 

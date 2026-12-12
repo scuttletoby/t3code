@@ -18,7 +18,7 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 | Command                      | What happens                                                                                       |
 | ---------------------------- | -------------------------------------------------------------------------------------------------- |
 | `heavy <command> [args...]`  | runs the command in `heavy-<name>-<random>.scope` in the slice; stops leftovers when it ends       |
-| `heavy --wait S <command>`   | the same; waits at most S seconds (default 7200) for the capacity rule first (below)               |
+| `heavy --wait S <command>`   | the same; waits at most S seconds (without it: no limit) for the capacity rule first (below)       |
 | `HEAVY_KEEP=1 heavy <cmd>`   | the same in `heavy-keep-<name>-<random>.scope`, but leftovers keep running (a daemon)              |
 | `heavy --self-check`         | checks the config, the slice's limit and the installed files; warns on another `t3-capacity`       |
 | `systemctl --user stop UNIT` | stops what `HEAVY_KEEP=1` kept (the name is in heavy's message)                                    |
@@ -93,7 +93,8 @@ scope outlives heavy on purpose) or a nested heavy (the outer one has a guard). 
 --fresh`, below: the same answer as `t3-capacity`), so a job started right after a NOT OK (`check ; test`, or a
 check whose exit code nobody read) still waits. A job without `--kind` waits until the rule says free for one job
 of the rule's `unknownKinds.job`; heavy says why every time that changes and once a minute (`heavy: waiting for
-capacity: ...`) and gives up after `--wait` seconds (default 7200) with exit 76 and `heavy: gave up after waiting
+capacity: ...`) and waits until it fits; a wait that has not fitted after 2 h is sent once to the machine's alert
+channel (`fork-kit/common/alert.py`, kit `heavy`, event `wait-stuck`; queued jobs too) and goes on. With `--wait S` it gives up after S seconds with exit 76 and `heavy: gave up after waiting
 ... for capacity`, without running the command. A queued job (`--kind`) asks it in the queue (below). Not asked: a
 nested heavy (the outer one holds the room). Anything but a clear "free" (busy, no answer within 5 s, a broken
 answer) is not free. It is one check with `t3-capacity`'s (`lib/heavy_facts.py` `checked`), so a NOT OK holds 20 s
@@ -211,14 +212,14 @@ its scope as a job).
 - **Waiting** is a poll of the real figures every `pollSeconds` (2 s). heavy prints the reason and the position
   when they change and once a minute, for example
   `heavy: waiting for memory: typecheck needs 3072 MB, room 1108 MB (budget 4608 MB, used 3500, reserved not yet
-  used 0, available 9000); position 1 of 2, waited 1m00s`. After `--wait` seconds (default 7200) — or after `--stall`
+  used 0, available 9000); position 1 of 2, waited 1m00s`. Without `--wait` it waits until the job fits. After `--wait` seconds — or after `--stall`
   seconds with no improvement in queue position or available room (at least 64 MB above the best room seen, to ignore
   background jitter) — it gives up with exit 76 and the line `heavy: gave up after waiting ...` on stderr (naming
   `stalled` when `--stall` triggered), releases its ticket, and does not run the command. A command that
   exits 76 by itself has no such line: a caller that must tell them apart reads stderr. INT, TERM or HUP while
   waiting end it as they would end the command.
 - **The queue's lock is never waited on without an end:** a lock held by a stuck process ends the wait with exit 76
-  after `--wait` seconds (at least 5), and `heavy queue` and saving a peak after 30 s plus `admitTimeoutSeconds`
+  after `--wait` seconds (at least 5, and 2 h at most, also without `--wait`), and `heavy queue` and saving a peak after 30 s plus `admitTimeoutSeconds`
   when an admit command is set (longer than one admit command can hold the lock). A finished job deletes its ticket
   without the lock. INT, TERM and HUP stay blocked while heavy waits in the queue and are taken only between looks,
   never while it holds the lock; once a job is admitted they stay blocked until heavy waits on the command, so one

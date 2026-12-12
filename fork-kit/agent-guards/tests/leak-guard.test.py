@@ -776,6 +776,10 @@ class PushTest(Repo):
         self.refused('git push origin main', cwd=self.repo, says='too big')
         self.g.MAX_BLOB, self.g.BUDGET = 5_000_000, -1
         self.refused('git push origin main', cwd=self.repo, says='push in parts')
+        # #1891: the entry's own timeout, less 30 s; an entry that does not name one keeps the old budget
+        for said, want in (('600', 570), ('', 50), ('60', 50), ('nan', 50), ('1e9', 50)):
+            with unittest.mock.patch.dict(os.environ, {'AGENT_GUARDS_HOOK_SECONDS': said}):
+                self.assertEqual(self.g.hook_budget(50.0), want, said)
 
     def test_a_detached_head_or_sha_push_reads_what_it_sends(self):
         """Is a commit sent from a detached HEAD or by sha read, though no branch or tag holds it?"""

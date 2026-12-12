@@ -8,7 +8,7 @@ The state question, one test each: a waiter that dies, a job that crashes holdin
 reboot (empty folders), old-format or garbled tickets, two callers at the same instant. RedCheck breaks each
 admission and clean-up rule in a copy of lib/heavy_queue.py and shows the test for that rule fails.
 """
-import contextlib, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, signal, subprocess, sys
+import contextlib, fcntl, importlib.machinery, importlib.util, io, json, math, os, shutil, signal, subprocess, sys
 import tempfile, threading, time, types, unittest
 from unittest import mock
 
@@ -592,6 +592,26 @@ class QueueTests(unittest.TestCase):
             self.assertLessEqual(self.clock.t - start, max(limit, hq.LOCK_MIN) + 1)
         self.assertEqual(asked, [])
         self.assertIsNone(self.q.lock_fd)
+
+    def test_without_a_limit_a_wait_ends_only_by_a_free_answer_or_a_stuck_lock(self):
+        hq, start = self.hq(), self.clock.t                     # #1891: two hours of "busy" refused the job before
+        self.clock.start = math.inf                             # this wait is longer than the clock's own stop
+        sent = []                                               # #1892: but it is never unseen: one alert at 2 h
+        hq.capacity_wait(lambda: (self.clock.t - start > 5 * 3600, 'busy'), math.inf, 60, out=self.lines.append,
+                         monotonic=self.clock.monotonic, sleep=self.clock.sleep, lock=self.q,
+                         alert=lambda text: (sent.append((self.clock.t - start, text)), (True, ''))[1])
+        self.q.drop()
+        self.assertGreater(self.clock.t - start, 5 * 3600)
+        self.assertFalse([x for x in self.lines if 'then exit' in x], self.lines[:2])
+        self.assertEqual(len(sent), 1, sent)
+        self.assertTrue(hq.STUCK_ALERT <= sent[0][0] < hq.STUCK_ALERT + 120 and 'busy' in sent[0][1], sent)
+        fd = os.open(os.path.join(self.host.box.queue_dir, 'lock'), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with mock.patch.object(hq, 'LOCK_STUCK', 20), self.assertRaises(hq.GaveUp) as cm:
+            hq.capacity_wait(lambda: (True, 'free'), math.inf, 2, out=self.lines.append,
+                             monotonic=self.clock.monotonic, sleep=self.clock.sleep, lock=self.q)
+        self.assertIn('queue lock', str(cm.exception))
 
     def test_a_busy_check_a_stop_or_a_give_up_lets_the_queue_lock_go(self):
         hq = self.hq()
@@ -1525,14 +1545,14 @@ class CommandLine(unittest.TestCase):
         jo = self.heavy.job_options
         self.assertEqual(jo(['ls']), (None, ['ls']))
         self.assertEqual(jo(['--kind', 'gradle', '--mb', '2048', '--', 'gw']),
-                         ({'kind': 'gradle', 'mb': 2048, 'wait': 7200.0}, ['--', 'gw']))
+                         ({'kind': 'gradle', 'mb': 2048, 'wait': math.inf}, ['--', 'gw']))
         self.assertEqual(jo(['--kind=tsc', '--wait=60', 'tsc'])[0], {'kind': 'tsc', 'mb': None, 'wait': 60.0})
         # #866: --wait alone is how long a job without --kind waits for capacity
         self.assertEqual(jo(['--wait', '30', 'ls'])[0], {'kind': None, 'mb': None, 'wait': 30.0})
         self.assertEqual(jo(['--kind', 'ci-light', '--step', 'engine', 'node'])[0],
-                         {'kind': 'ci-light', 'mb': None, 'wait': 7200.0, 'step': 'engine'})
+                         {'kind': 'ci-light', 'mb': None, 'wait': math.inf, 'step': 'engine'})
         self.assertEqual(jo(['--kind', 'test.light', '--stall', '300', 'pytest'])[0],
-                         {'kind': 'test.light', 'mb': None, 'wait': 7200.0, 'stall': 300.0})
+                         {'kind': 'test.light', 'mb': None, 'wait': math.inf, 'stall': 300.0})
         # no --mb: the kind's start cost in the capacity rule (a light test job no longer holds a flat 3072 MB);
         # --mb as given; an unknown kind, a kind that adds a declared size or a broken rule: 3072, as before
         hq, hf = load_module('heavy_queue_start', QUEUE), self.heavy.kit_module('heavy_facts')
@@ -1775,7 +1795,7 @@ MUTATIONS = {
     'the queue folder is checked': ('or st.st_mode & 0o022:', 'or False:',
                                     'test_a_queue_folder_others_can_change_is_refused'),
     # #866: two plain waiters are admitted one at a time
-    'a plain ask is made under the queue lock': ('                    lock.take(start + max(limit, LOCK_MIN))\n',
+    'a plain ask is made under the queue lock': ('                    lock.take(max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN))\n',
                                                  '                    pass\n',
                                                  'test_a_job_without_kind_asks_under_the_queue_lock_and_keeps_it_once_free'),
     'a free plain ask keeps the queue lock': ('                held = True\n', '                pass\n',
@@ -1785,7 +1805,7 @@ MUTATIONS = {
                                               '            if waited >= limit:',
                                               'test_a_job_without_kind_asks_under_the_queue_lock_and_keeps_it_once_free'),
     'a plain waiter tries the lock LOCK_MIN even with --wait 0': (
-        'start + max(limit, LOCK_MIN)', 'start + limit',
+        'max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN)', 'start + limit',
         'test_a_queue_lock_that_stays_taken_gives_up_on_time_without_asking'),
 }
 

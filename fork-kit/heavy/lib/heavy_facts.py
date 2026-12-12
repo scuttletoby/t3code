@@ -2625,7 +2625,7 @@ def ready(hq, slice_name=None):
     """None when this kit's `heavy facts` can answer at all, else why not: what no wait would fix (the capacity rule
     not shipped with the kit, a machine file whose heavy section is broken, a basic tier machine: #981). heavy asks
     this before it waits for capacity, so a kit or machine that can never answer free refuses at once instead of
-    waiting --wait (7200 s) for nothing. slice_name: heavy's slice, whose folder in this user's manager must be
+    waiting for nothing, without an end. slice_name: heavy's slice, whose folder in this user's manager must be
     listable when it is there (read_machine's other structural cause of the basic tier). A caller outside its cgroup
     namespace (own_caps: OUTSIDE_WHY, #998 item 2) is refused too: its own caps can never be read. The basic tier from
     reservations or sessions that cannot be read is not refused here: a person can fix those while a job waits."""

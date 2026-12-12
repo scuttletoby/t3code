@@ -1134,7 +1134,7 @@ def restore(repo_dir, iid, out=None):
     git = ['git', '-C', repo_dir]
 
     def run(*args):
-        return subprocess.run(git + list(args), capture_output=True, text=True, timeout=600)
+        return subprocess.run(git + list(args), capture_output=True, text=True)    # no limit: the work is only here
 
     def why(r):
         return ((r.stderr or '').strip() or (r.stdout or '').strip() or f'exit {r.returncode}')[:300]
@@ -1171,8 +1171,7 @@ def restore(repo_dir, iid, out=None):
         for n in names:
             path = os.path.join(d, n)
             with open(path, 'wb') as fh:
-                fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True,
-                                        timeout=600).stdout)
+                fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True).stdout)
             r = run('bundle', 'verify', '-q', path)
             if r.returncode:
                 print(f'restore {iid}: {n}: git bundle verify failed: {why(r)}', file=out)
@@ -4809,7 +4808,8 @@ class Filler:
 
 
 def run_once(cfg, world=None):
-    """One locked run: 0 done (or another run holds the lock), 1 stopped because T3 did not answer. A queue or
+    """One locked run: 0 done (or another run holds the lock, or T3 did not answer once: a skipped
+    tick), 1 stopped because T3 did not answer on two runs in a row. A queue or
     backlog item written while it runs (a trigger then finds the lock taken) gets one more pass at once, at most
     RERUNS more."""
     os.makedirs(cfg['stateDir'], exist_ok=True)
@@ -4825,10 +4825,14 @@ def run_once(cfg, world=None):
             try:
                 f.run()
             except ApiError as e:
+                again = 'api' in f.notes       # the run before stopped the same way
                 f.notes_seen.update(f.notes)   # nothing was looked at: keep every note, log only the stop
-                f.note('api', f'stopped this run: {e}')
+                if again:
+                    f.log(f'stopped this run too, it exits 1: {e}')   # each failed run says why itself
+                else:
+                    f.note('api', f'stopped this run: {e}')
                 f.save_notes()
-                return 1
+                return 1 if again else 0
             if 'api' in f.notes:
                 f.log('T3 answers again')
             f.save_notes()
@@ -5178,7 +5182,7 @@ def record_finding(cfg, run_id=None, task_id=None, pr=None, severity='confirmed'
 
 
 ADD_MAX_BYTES = 1_000_000
-ADD_LOCK_WAIT_S = 120
+ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, and says so this often
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines', 'account', 'model', 'effort', 'role',
@@ -5308,10 +5312,11 @@ def same_started(path, it):
     return it.get('account') is None or rec.get('account') in account_list(it['account'])
 
 
-def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, wait_s=ADD_LOCK_WAIT_S):
+def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
-    be), 3 refused (nothing written), 4 a filler run held the lock for wait_s seconds (nothing written).
+    be), 3 refused (nothing written). While a filler run holds the lock it waits, however long (#1891): a run's calls
+    all have a limit and the lock goes with its process, so the wait ends, and giving up would lose the item.
 
     It holds the timer's run lock from the check to the write, so no run starts or moves an item of that id
     in between (a run that finds the lock held exits and the next one goes on). --check takes no lock and creates
@@ -5322,16 +5327,17 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, w
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        end = time.monotonic() + wait_s
+        start = said = time.monotonic()
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
-                if time.monotonic() >= end:
-                    print(f'slot-filler add: a filler run held its lock for {wait_s:g} s; nothing written, try again',
-                          file=err)
-                    return 4
+                now = time.monotonic()
+                if now - said >= say_every_s:
+                    print(f'slot-filler add: waiting for the filler run that holds the lock ({now - start:.0f} s so '
+                          'far); the item is not written yet', file=err, flush=True)
+                    said = now
                 time.sleep(0.2)
         return add_locked(cfg, text, backlog, check, world, out, err)
     finally:
