@@ -2800,7 +2800,7 @@ class CacheTest(CacheCase):
         self.write('.config/gh/config.yml', 'aliases:\n    wd: workflow list   \n', 0o644)   # same size
         self.assertIsNone(self.decide('gh wd 1'))
         os.unlink(cfg)
-        self.assertIsNone(self.decide('gh pr list'))
+        self.assertIsNone(self.decide('gh wd 1'))
         self.write('.config/gh/config.yml', 'aliases:\n    wd: workflow disable\n', 0o644)   # was missing
         self.assertIsNotNone(self.decide('gh wd 1'))
 
