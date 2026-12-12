@@ -1,0 +1,12 @@
+{
+  "why": "#1827: fork-release.yml calls release-desktop.yml as a reusable workflow, and its Linux build runs a plain `apt-get update` (patchelf and the desktop build libraries), which reads every apt source on the hosted image; a 403 from a third-party source (packages.microsoft.com, 2026-12-11) fails the Linux build and the release. Both installs need only Ubuntu packages. Upstream's lines stay; the fork's step, right after setup-apt-mirrors, writes an apt config that reads only /etc/apt/sources.list.d/ubuntu.sources (with the mirror list setup-apt-mirrors put there), as fork-tests.yml and fork-release.yml do with -o options since #1825; on an image without that file it writes nothing. Drop this seam when upstream's Linux build reads only Ubuntu sources or fork-release.yml no longer calls this workflow.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-12",
+    "added": [
+      "- name: Read only Ubuntu apt sources (fork issue 1827)",
+      "if: ${{ inputs.platform == 'linux' }}",
+      "run: test ! -f /etc/apt/sources.list.d/ubuntu.sources || printf '%s\\n' 'Dir::Etc::sourcelist \"/etc/apt/sources.list.d/ubuntu.sources\";' 'Dir::Etc::sourceparts \"/dev/null\";' | sudo tee /etc/apt/apt.conf.d/99-fork-ubuntu-sources-only > /dev/null"
+    ]
+  }
+}
