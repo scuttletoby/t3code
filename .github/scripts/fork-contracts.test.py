@@ -91,8 +91,9 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                (a skipped job would read as passed, #1134); outside_pr runs on every event (#1090).
   windows      fork-windows-tests.yml (a nightly report, never in the merge path) runs on schedule and by
                hand only, reads only, cancels an older run, hides no red result, keeps the recorded steps of
-               upstream's windows-tests.yml and its 45-minute limit on hosted Windows, and runs the Windows
-               drift check itself; fork-tests.yml and its record never read or name windows-tests.yml.
+               upstream's windows-tests.yml and its 45-minute limit on hosted Windows, has a leg for every part
+               of fork, web and server and one for packages, and runs the Windows drift check itself;
+               fork-tests.yml and its record never read or name windows-tests.yml.
 
   review-kit   the review kit (fork-kit/review) reads the fork's kit settings
                (.github/fork-review-kit.json, given with --settings) and through them the fork's queue
@@ -5456,6 +5457,12 @@ def windows_problems(wf, recorded, tests_wf, tests_text, tests_record):
     mine = [s.get("name") or s.get("uses") for s in (jobs.get("test") or {}).get("steps") or []]
     if mine != up_steps:
         problems.append(f"{WINDOWS_FILE}/test: steps differ from the recorded upstream steps: {mine} != {up_steps}")
+    # A part left out of the matrix would drop its test files without a word (fork-windows-tests.cjs).
+    legs = (((jobs.get("test") or {}).get("strategy") or {}).get("matrix") or {}).get("leg") or []
+    parts = {k: [leg for leg in legs if leg.startswith(k + " ")] for k in ("fork", "web", "server")}
+    whole = ["packages"] + [f"{k} {i}/{len(p)}" for k, p in parts.items() for i in range(1, max(len(p), 1) + 1)]
+    if sorted(legs) != sorted(whole):
+        problems.append(f"{WINDOWS_FILE}/test: the legs are not packages and every part of fork, web and server: {legs}")
     # Fork tests (merge path, release) must not depend on upstream's Windows lane.
     if re.search(r"(?<!fork-)windows-tests\.yml", tests_text):
         problems.append("fork-tests.yml: names upstream's windows-tests.yml")
@@ -5490,6 +5497,10 @@ for label, mutate in {
     "a step renamed": lambda w, r, t, x, tr: w["jobs"]["test"]["steps"][0].__setitem__("name", "Clone"),
     "a recorded upstream step the copy lacks": lambda w, r, t, x, tr: r[WINDOWS_UPSTREAM]["test"]["steps"].append(
         {"name": "New"}),
+    "a part of the fork's own tests dropped": lambda w, r, t, x, tr: w["jobs"]["test"]["strategy"]["matrix"][
+        "leg"].remove("fork 2/3"),
+    "the packages leg dropped": lambda w, r, t, x, tr: w["jobs"]["test"]["strategy"]["matrix"]["leg"].remove(
+        "packages"),
     "no record": lambda w, r, t, x, tr: r.clear(),
     "continue-on-error": lambda w, r, t, x, tr: w["jobs"]["test"].__setitem__("continue-on-error", True),
     "no drift job": lambda w, r, t, x, tr: w["jobs"].pop("drift"),

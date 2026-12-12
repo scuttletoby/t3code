@@ -63,10 +63,8 @@ function failedFiles(report) {
 }
 
 function runVp(dir, args) {
-  const out = path.join(
-    fs.mkdtempSync(path.join(os.tmpdir(), "fork-windows-tests-")),
-    "report.json",
-  );
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "fork-windows-tests-"));
+  const out = path.join(temp, "report.json");
   // vp's own file, not the vp command: on Windows that can be a .cmd, whose line holds 8191 characters.
   const vp = path.join(root, "node_modules/vite-plus/bin/vp");
   const reporters = ["--reporter=default", "--reporter=json", `--outputFile.json=${out}`];
@@ -76,6 +74,7 @@ function runVp(dir, args) {
   });
   if (error) throw error;
   const report = fs.existsSync(out) ? JSON.parse(fs.readFileSync(out, "utf8")) : undefined;
+  fs.rmSync(temp, { recursive: true });
   return { status, report };
 }
 
