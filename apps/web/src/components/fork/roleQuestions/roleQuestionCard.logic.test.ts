@@ -38,36 +38,48 @@ describe("role question card form (#808)", () => {
     // A multi-select toggles each; typed text joins the picks; blank text is no answer.
     draft = pickOption(draft, multi, "main");
     draft = pickOption(draft, multi, "next");
-    draft = typeAnswer(draft, multi.id, "  both  ");
-    draft = typeAnswer(draft, open.id, "   ");
+    draft = typeAnswer(draft, multi, "  both  ");
+    draft = typeAnswer(draft, open, "   ");
     expect(answersOf([single, multi, open], draft)).toEqual({
       branch: "next",
       checks: ["main", "next", "both"],
     });
     expect(hasAnswer([open], draft)).toBe(false);
 
+    // A single-select sends one answer: text replaces the pick, a pick the text.
+    draft = typeAnswer(draft, single, "release");
+    expect(answersOf([single], draft)).toEqual({ branch: "release" });
+    expect(answersOf([single], pickOption(draft, single, "main"))).toEqual({ branch: "main" });
+
     // A question that takes no text of its own ignores what was typed.
     expect(takesText(closed)).toBe(false);
     expect(takesText(open)).toBe(true);
-    expect(answersOf([closed], typeAnswer({}, closed.id, "mine"))).toEqual({});
+    expect(answersOf([closed], typeAnswer({}, closed, "mine"))).toEqual({});
   });
 
-  it("drops the card once the question is closed, keeps it with a note otherwise", () => {
+  it("drops the card once a press did its work, says why otherwise", () => {
     const rows = [
-      ["answered", null],
-      ["dismissed", null],
-      ["already_answered", null],
-      ["withdrawn", null],
-      ["unknown", null],
-      ["empty", /at least one/],
-      ["unknown_question", /changed/],
-      ["unsent", /could not be sent/],
-      ["unreadable", /not sent twice/],
+      ["answer", "answered", null],
+      ["dismiss", "dismissed", null],
+      ["dismiss", "withdrawn", null],
+      ["dismiss", "unknown", null],
+      // Closed before this press: the note says nothing was sent, and the form is over.
+      ["answer", "already_answered", /already has an answer/, true],
+      ["dismiss", "already_answered", /already has an answer/, true],
+      ["answer", "withdrawn", /Nothing was sent/, true],
+      ["answer", "unknown", /Nothing was sent/, true],
+      ["answer", "empty", /at least one/, false],
+      ["answer", "unknown_question", /changed/, false],
+      ["answer", "unsent", /could not be sent/, false],
+      ["answer", "unreadable", /not sent twice/, false],
     ] as const;
-    for (const [state, note] of rows) {
-      const got = actionNote(state);
-      if (note === null) expect(got, state).toBeNull();
-      else expect(got, state).toMatch(note);
+    for (const [press, state, note, over] of rows) {
+      const got = actionNote(press, state);
+      if (note === null) expect(got, `${press} ${state}`).toBeNull();
+      else {
+        expect(got?.text, `${press} ${state}`).toMatch(note);
+        expect(got?.over, `${press} ${state}`).toBe(over);
+      }
     }
   });
 });

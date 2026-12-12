@@ -47,9 +47,10 @@ export type RoleQuestionAnswerBody = typeof RoleQuestionAnswerBody.Type;
 /** What an Answer or Dismiss press did. */
 export const RoleQuestionActionAnswer = Schema.Struct({
   /**
-   * `already_answered` / `withdrawn`: it takes no answer any more; `unsent`: the message could not
-   * be sent, nothing changed; `unreadable`: its record cannot be read or written (an answer already
-   * sent is not sent again: answer again to record it).
+   * `already_answered` / `withdrawn`: it takes no answer any more, and this press sent nothing (the
+   * answer its thread already got stands); `unsent`: the message could not be sent, nothing changed,
+   * and a later try can succeed; `unreadable`: its record cannot be read or written (an answer
+   * already sent is not sent again: answer again to record it).
    */
   state: Schema.Literals([
     "answered",

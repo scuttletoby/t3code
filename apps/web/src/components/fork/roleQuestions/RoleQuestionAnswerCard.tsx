@@ -23,10 +23,15 @@ import { answerRoleQuestion, dismissRoleQuestion } from "./roleQuestionsApi";
 
 export function RoleQuestionAnswerCard({
   card,
+  over,
+  onOver,
   onClosed,
 }: {
   readonly card: RoleQuestionCard;
-  /** The question takes no more answers (sent, dismissed, or closed elsewhere first). */
+  /** Why the question takes no more answers, once a press found it closed before; else null. */
+  readonly over: string | null;
+  readonly onOver: (card: RoleQuestionCard, why: string) => void;
+  /** The card is done: sent, dismissed, or its closing note read. */
   readonly onClosed: (id: string) => void;
 }) {
   const [draft, setDraft] = useState<RoleQuestionDraft>({});
@@ -34,22 +39,28 @@ export function RoleQuestionAnswerCard({
   const [note, setNote] = useState<string | null>(null);
   const ready = hasAnswer(card.questions, draft);
 
-  const press = async (action: () => Promise<Parameters<typeof actionNote>[0]>) => {
+  const press = async (
+    kind: Parameters<typeof actionNote>[0],
+    action: () => Promise<Parameters<typeof actionNote>[1]>,
+  ) => {
     if (busy) return;
     setBusy(true);
     setNote(null);
     try {
-      const next = actionNote(await action());
+      const next = actionNote(kind, await action());
       if (next === null) onClosed(card.id);
-      else setNote(next);
+      else if (next.over) onOver(card, next.text);
+      else setNote(next.text);
     } catch (error) {
       setNote(error instanceof Error ? error.message : "The server could not be asked.");
     }
     setBusy(false);
   };
   const send = () => {
-    if (ready) void press(() => answerRoleQuestion(card.id, answersOf(card.questions, draft)));
+    if (!ready || over !== null) return;
+    void press("answer", () => answerRoleQuestion(card.id, answersOf(card.questions, draft)));
   };
+  const said = over ?? note;
   // Enter in a field sends this answer, never the composer's draft around it.
   const keepEnterInCard = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key !== "Enter") return;
@@ -77,7 +88,7 @@ export function RoleQuestionAnswerCard({
                     variant={picked.includes(option.label) ? "default" : "outline"}
                     aria-pressed={picked.includes(option.label)}
                     title={option.description}
-                    disabled={busy}
+                    disabled={busy || over !== null}
                     onClick={() => setDraft(pickOption(draft, question, option.label))}
                   >
                     {option.label}
@@ -90,9 +101,10 @@ export function RoleQuestionAnswerCard({
                 size="sm"
                 value={text}
                 disabled={busy}
+                readOnly={over !== null}
                 aria-label={`${question.header}: your answer`}
                 placeholder={question.options.length > 0 ? "Or your own answer" : "Your answer"}
-                onChange={(event) => setDraft(typeAnswer(draft, question.id, event.target.value))}
+                onChange={(event) => setDraft(typeAnswer(draft, question, event.target.value))}
                 onKeyDown={keepEnterInCard}
               />
             ) : null}
@@ -100,22 +112,30 @@ export function RoleQuestionAnswerCard({
         );
       })}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" size="sm" disabled={!ready || busy} onClick={send}>
-          Answer
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          disabled={busy}
-          onClick={() => void press(() => dismissRoleQuestion(card.id))}
-        >
-          Dismiss
-        </Button>
+        {over !== null ? (
+          <Button type="button" size="sm" variant="outline" onClick={() => onClosed(card.id)}>
+            Close
+          </Button>
+        ) : (
+          <>
+            <Button type="button" size="sm" disabled={!ready || busy} onClick={send}>
+              Answer
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => void press("dismiss", () => dismissRoleQuestion(card.id))}
+            >
+              Dismiss
+            </Button>
+          </>
+        )}
       </div>
-      {note !== null ? (
+      {said !== null ? (
         <p role="alert" className="text-destructive">
-          {note}
+          {said}
         </p>
       ) : null}
     </div>

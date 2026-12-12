@@ -1,7 +1,8 @@
 /**
  * Fork (issue 808): a role thread's open kept questions as answer cards in the composer's banners
  * (through the prompt mirror's hook, which ChatView already shows), read on each thread change and
- * polled. Primary environment only; a failed read shows none (the record stays on the server).
+ * polled. Primary environment only; a failed read keeps the cards of the last one (with the text
+ * typed in them), or shows none when there was none.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type { RoleQuestionCard, ScopedThreadRef } from "@t3tools/contracts";
@@ -29,6 +30,10 @@ export function useRoleQuestionItems(
     readonly key: string;
     readonly cards: ReadonlyArray<RoleQuestionCard>;
   } | null>(null);
+  // A press found these closed before it: kept with the reason, past the reads that drop them.
+  const [over, setOver] = useState<
+    ReadonlyArray<{ readonly key: string; readonly card: RoleQuestionCard; readonly why: string }>
+  >([]);
   // Closed here (answered or dismissed): hidden at once, before the next read drops it.
   const [closed, setClosed] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -40,7 +45,7 @@ export function useRoleQuestionItems(
     const readOnce = async () => {
       const result = await readRoleQuestions({ environmentId, threadId }, controller.signal);
       if (controller.signal.aborted || result.type === "elsewhere") return;
-      setRead({ key, cards: result.type === "read" ? result.questions : [] });
+      if (result.type === "read") setRead({ key, cards: result.questions });
       timer = setTimeout(() => void readOnce(), ROLE_QUESTIONS_POLL_MS);
     };
     void readOnce();
@@ -50,9 +55,16 @@ export function useRoleQuestionItems(
     };
   }, [key, environmentId, threadId, changed]);
 
-  if (read === null || read.key !== key) return NONE;
-  const shown = read.cards.filter((card) => !closed.has(card.id));
+  if (key === null) return NONE;
+  const overHere = over.filter((each) => each.key === key);
+  const open = read?.key === key ? read.cards : [];
+  const shown = [
+    ...open,
+    ...overHere.flatMap(({ card }) => (open.some(({ id }) => id === card.id) ? [] : [card])),
+  ].filter((card) => !closed.has(card.id));
   if (shown.length === 0) return NONE;
+  const onOver = (card: RoleQuestionCard, why: string) =>
+    setOver((before) => [...before, { key, card, why }]);
   const onClosed = (id: string) => setClosed((before) => new Set(before).add(id));
   return shown.map((card) => ({
     id: `fork-role-question:${card.id}`,
@@ -61,6 +73,11 @@ export function useRoleQuestionItems(
     title: card.role === "assistant" ? "Your assistant asked you" : "The orchestrator asked you",
     description:
       "It carries on without waiting. Your answer reaches this thread as a message once it is free.",
-    children: createElement(RoleQuestionAnswerCard, { card, onClosed }),
+    children: createElement(RoleQuestionAnswerCard, {
+      card,
+      over: overHere.find((each) => each.card.id === card.id)?.why ?? null,
+      onOver,
+      onClosed,
+    }),
   }));
 }

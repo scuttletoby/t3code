@@ -2,7 +2,6 @@
  * Fork (issue 808): the answer card's form, pure: the options picked and the text typed per
  * question, the answers that go to the server, and what the card says after a press.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import type { RoleQuestionActionAnswer, RoleQuestionCard } from "@t3tools/contracts";
 
 type Question = RoleQuestionCard["questions"][number];
@@ -23,7 +22,10 @@ export const draftOf = (draft: RoleQuestionDraft, questionId: string): QuestionD
 export const takesText = (question: Question): boolean =>
   question.options.length === 0 || question.allowCustomAnswer !== false;
 
-/** A press on an option: a multi-select toggles it, a single-select picks it (again: unpicks). */
+/**
+ * A press on an option: a multi-select toggles it, a single-select picks it (again: unpicks). A
+ * single-select takes one answer, so a pick replaces typed text, and typed text the pick.
+ */
 export function pickOption(
   draft: RoleQuestionDraft,
   question: Question,
@@ -39,15 +41,18 @@ export function pickOption(
       : had
         ? []
         : [label];
-  return { ...draft, [question.id]: { ...now, picked } };
+  const text = question.multiSelect === true || picked.length === 0 ? now.text : "";
+  return { ...draft, [question.id]: { picked, text } };
 }
 
 export function typeAnswer(
   draft: RoleQuestionDraft,
-  questionId: string,
+  question: Question,
   text: string,
 ): RoleQuestionDraft {
-  return { ...draft, [questionId]: { ...draftOf(draft, questionId), text } };
+  const { picked } = draftOf(draft, question.id);
+  const keepsPick = question.multiSelect === true || text.trim().length === 0;
+  return { ...draft, [question.id]: { picked: keepsPick ? picked : [], text } };
 }
 
 /**
@@ -74,25 +79,44 @@ export function answersOf(
 export const hasAnswer = (questions: ReadonlyArray<Question>, draft: RoleQuestionDraft): boolean =>
   Object.keys(answersOf(questions, draft)).length > 0;
 
+/** What the card says after a press; `over`: the question takes no more answers. */
+export interface ActionNote {
+  readonly text: string;
+  readonly over: boolean;
+}
+
 /**
- * After a press: `null` when the card goes (sent, dismissed, or closed before), else what it says
- * and keeps the card for another try.
+ * After a press: `null` when it did what it says (the card goes), else the card's note: for another
+ * try, or why this press did nothing when the question was closed before it.
  */
-export function actionNote(state: RoleQuestionActionAnswer["state"]): string | null {
+export function actionNote(
+  press: "answer" | "dismiss",
+  state: RoleQuestionActionAnswer["state"],
+): ActionNote | null {
+  const again = (text: string) => ({ text, over: false });
+  const over = (text: string) => ({ text, over: true });
   switch (state) {
     case "answered":
     case "dismissed":
+      return null;
     case "already_answered":
+      return over(
+        "This question already has an answer, and that one stands. Nothing was sent now.",
+      );
     case "withdrawn":
     case "unknown":
-      return null;
+      return press === "dismiss"
+        ? null
+        : over("This question was closed before your answer. Nothing was sent.");
     case "empty":
-      return "Answer at least one question.";
+      return again("Answer at least one question.");
     case "unknown_question":
-      return "This question changed. Reload the thread and answer again.";
+      return again("This question changed. Reload the thread and answer again.");
     case "unsent":
-      return "The answer could not be sent to the thread. Nothing changed; try again.";
+      return again("The answer could not be sent to the thread. Nothing changed; try again.");
     case "unreadable":
-      return "The server could not save this question. Try again; an answer already sent is not sent twice.";
+      return again(
+        "The server could not save this question. Try again; an answer already sent is not sent twice.",
+      );
   }
 }

@@ -1,7 +1,7 @@
 /**
  * Fork (issue 808): the answer card's routes over a real owner-question store, with a fake auth and
  * a fake thread send: who may list and act, that an answer reaches its thread once and only after
- * every check, and what a failed send or write leaves.
+ * every check, and what a refused send or a failed write leaves.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -16,13 +16,15 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
-import { type OwnerQuestionRecord, ownerQuestionId } from "./roleQuestion.ts";
+import { type OwnerQuestionRecord, ownerQuestionId, ownerQuestionReply } from "./roleQuestion.ts";
 import { handleAnswer, handleDismiss, handleList } from "./roleQuestionRoutes.ts";
 
 /** `authorization: Bearer <scopes, comma separated>`; no header is no session. */
@@ -95,7 +97,11 @@ const parseBody = (text: string): unknown => {
   }
 };
 
-/** A real store in a temp folder, a thread send that records each command (or fails on demand). */
+/**
+ * A real store in a temp folder, and an engine that keeps a receipt per command id as the real one
+ * does: an accepted id is replayed and a refused one is refused for good. `sent` holds the messages
+ * the threads got.
+ */
 const harness = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -104,6 +110,7 @@ const harness = Effect.gen(function* () {
   });
   const failing = { send: false, write: false };
   const sent: Array<Sent> = [];
+  const receipts = new Map<string, "accepted" | "rejected">();
   const store: OwnerQuestionStore.OwnerQuestionStore["Service"] = {
     ...real,
     answer: (id, answers, at) =>
@@ -118,13 +125,36 @@ const harness = Effect.gen(function* () {
   };
   const threads = {
     dispatch: (command: Sent) =>
-      failing.send
-        ? Effect.fail("engine down")
-        : Effect.sync(() => {
-            sent.push(command);
-            return {};
-          }),
+      Effect.suspend(() => {
+        const known = receipts.get(command.commandId);
+        if (known === "accepted") return Effect.succeed({ replayed: true });
+        if (known === "rejected") return Effect.fail("previously rejected");
+        receipts.set(command.commandId, failing.send ? "rejected" : "accepted");
+        if (failing.send) return Effect.fail("thread is being moved");
+        sent.push(command);
+        return Effect.succeed({});
+      }),
   } as unknown as Parameters<typeof handleAnswer>[2];
+  const engine = {
+    receipts: {
+      getByCommandId: (commandId: string) =>
+        Effect.sync(() =>
+          Option.fromUndefinedOr(receipts.get(commandId)).pipe(
+            Option.map((status) => ({ status })),
+          ),
+        ),
+    },
+    events: {
+      readByCommandId: ({ commandId }: { readonly commandId: string }) =>
+        Stream.fromIterable(
+          sent
+            .filter((command) => command.commandId === commandId)
+            .map(({ messageId, text }) => ({
+              event: { type: "message.updated", payload: { id: messageId, text } },
+            })),
+        ),
+    },
+  } as unknown as Parameters<typeof handleAnswer>[4];
   const lock = yield* Semaphore.make(1);
   const call = Effect.fn("test.roleQuestions.call")(function* (
     route: "list" | "answer" | "dismiss",
@@ -143,8 +173,8 @@ const harness = Effect.gen(function* () {
       route === "list"
         ? handleList(auth, store)
         : route === "answer"
-          ? handleAnswer(auth, store, threads, lock)
-          : handleDismiss(auth, store, lock);
+          ? handleAnswer(auth, store, threads, lock, engine)
+          : handleDismiss(auth, store, lock, engine);
     const response = yield* handled.pipe(
       Effect.provideService(
         HttpServerRequest.HttpServerRequest,
@@ -271,33 +301,60 @@ it.layer(NodeServices.layer)("role question routes", (it) => {
     }),
   );
 
-  it.effect("a failed send keeps the question open; a failed write is not sent twice", () =>
+  it.effect("an answer the engine refused goes through on a later try, as one message", () =>
     Effect.gen(function* () {
       const { real, failing, sent, call } = yield* harness;
       const record = open(ORCHESTRATOR, "toolu_1");
       yield* real.insertNew(record);
-      const answer = () =>
-        call("answer", {
-          session: OPERATE,
-          body: { id: record.id, answers: { branch: "main" } },
-        }).pipe(Effect.map((got) => got.body));
+      const answer = call("answer", {
+        session: OPERATE,
+        body: { id: record.id, answers: { branch: "main" } },
+      }).pipe(Effect.map((got) => got.body));
 
+      // Refused twice: the engine keeps both refusals, each under its own command id.
       failing.send = true;
-      assert.deepStrictEqual(yield* answer(), { state: "unsent" });
+      assert.deepStrictEqual(yield* answer, { state: "unsent" });
+      assert.deepStrictEqual(yield* answer, { state: "unsent" });
       assert.strictEqual((yield* real.get(record.id))?.status, "open");
+      assert.deepStrictEqual(sent, []);
 
-      // Sent, but the record could not be written: still open, and answering again sends the
-      // same command (the engine replays it: no second message) and then records the answer.
+      // The next try lands but its record cannot be written; the one after sends no second message.
       failing.send = false;
       failing.write = true;
-      assert.deepStrictEqual(yield* answer(), { state: "unreadable" });
+      assert.deepStrictEqual(yield* answer, { state: "unreadable" });
       assert.strictEqual((yield* real.get(record.id))?.status, "open");
       failing.write = false;
-      assert.deepStrictEqual(yield* answer(), { state: "answered" });
+      assert.deepStrictEqual(yield* answer, { state: "answered" });
       assert.strictEqual((yield* real.get(record.id))?.status, "answered");
+      assert.strictEqual(sent.length, 1);
+    }),
+  );
+
+  it.effect("after an unrecorded send, another answer or a dismissal keeps the one sent", () =>
+    Effect.gen(function* () {
+      const { real, failing, sent, call } = yield* harness;
+      for (const second of ["answer", "dismiss"] as const) {
+        const record = open(ORCHESTRATOR, `toolu_${second}`);
+        yield* real.insertNew(record);
+        failing.write = true;
+        const first = yield* call("answer", {
+          session: OPERATE,
+          body: { id: record.id, answers: { branch: ["main", "next"] } },
+        });
+        assert.deepStrictEqual(first.body, { state: "unreadable" });
+        failing.write = false;
+
+        const got = yield* call(second, {
+          session: OPERATE,
+          body: { id: record.id, ...(second === "answer" ? { answers: { why: "later" } } : {}) },
+        });
+        assert.deepStrictEqual(got.body, { state: "already_answered" });
+        // The record says what the thread was told.
+        const kept = yield* real.get(record.id);
+        assert.strictEqual(kept?.status, "answered");
+        assert.strictEqual(kept && ownerQuestionReply(kept), sent.at(-1)?.text);
+      }
       assert.strictEqual(sent.length, 2);
-      assert.strictEqual(sent[0]!.commandId, sent[1]!.commandId);
-      assert.strictEqual(sent[0]!.messageId, sent[1]!.messageId);
     }),
   );
 });
