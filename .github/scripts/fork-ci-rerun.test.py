@@ -1479,13 +1479,6 @@ class Wiring(unittest.TestCase):
         self.assertEqual(group, "fork-ci-rerun-${{ github.event_name == 'workflow_dispatch' && github.run_id "
                                 "|| 'schedule' }}")
 
-    def test_the_sweep_is_offset_from_the_fleet_sweep(self):
-        import yaml
-        ours = self.wf[True]['schedule'][0]['cron']
-        with open(os.path.join(ROOT, '.github/workflows/fork-fleet.yml'), encoding='utf-8') as f:
-            fleet = yaml.safe_load(f)[True]['schedule'][0]['cron']
-        self.assertEqual((ours.split()[0], fleet.split()[0]), ('5-55/10', '*/10'))
-
 
 if __name__ == '__main__':
     unittest.main()

@@ -22,10 +22,9 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                Environment, the App key is named only by the guard's presence test and the one token
                step, and that token reaches only the start step right after it and the finish step
                (the last). No other fork workflow names the key.
-  secret-scan  fork-secret-scan.yml runs on every push (no branch, tag or path filter) on its own,
-               with no concurrency group (workflow or job), so a newer push never cancels the scan of
-               an older head (a pull request's head is a pushed branch: its push run stands in for a
-               pull_request run of its own, #1090); fork-tests.yml's `secrets` job calls it (the
+  secret-scan  fork-secret-scan.yml has no concurrency group (workflow or job), so no run cancels
+               another's scan (no push trigger since #1858: a pull request's run reads every earlier
+               head of its branch, the daily sweep the rest); fork-tests.yml's `secrets` job calls it (the
                check a ruleset requires), and no other fork workflow runs the scan script. Its scan
                step runs the script read from the default branch's tip (CONFIG_BRANCH), never the
                checkout's copy. In the job that scans, no step runs the checkout's code (only the
@@ -93,8 +92,8 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                title or body edit its check job runs only its first step, which copies the newest real
                check of the head (fork-checks-ran.py --copy), so a red check from a base change stays red
                (a skipped job would read as passed, #1134); outside_pr runs on every event (#1090).
-  windows      fork-windows-tests.yml (a nightly report, never in the merge path) runs on schedule and by
-               hand only, reads only, cancels an older run, hides no red result, keeps the recorded steps of
+  windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
+               reads only, cancels an older run, hides no red result, keeps the recorded steps of
                upstream's windows-tests.yml and its 45-minute limit on hosted Windows, and runs the Windows
                drift check itself; fork-tests.yml and its record never read or name windows-tests.yml.
 
@@ -1814,12 +1813,6 @@ def secret_scan_problems(wfs):
     scan = wfs.get(SCAN_FILE)
     if scan is None:
         return [f"{SCAN_FILE} is missing"]
-    on = scan.get(True, scan.get("on"))
-    if "push" not in triggers(scan):
-        problems.append(f"{SCAN_FILE}: no push trigger (a branch is public from its first push)")
-    elif isinstance(on, dict) and set(on.get("push") or {}) & {
-            "branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"}:
-        problems.append(f"{SCAN_FILE}: the push trigger is filtered (every push to any branch is scanned)")
     runs = [(j, step) for j, step in steps(scan) if "fork-secret-scan.sh" in str(step.get("run", ""))]
     if not runs:
         problems.append(f"{SCAN_FILE}: no step runs the scan script")
@@ -1854,7 +1847,7 @@ def secret_scan_problems(wfs):
     return problems
 
 
-check("secret-scan: fork-secret-scan.yml runs on every push, uncancelled, with the default "
+check("secret-scan: fork-secret-scan.yml runs uncancelled, with the default "
       "branch's script in a job that runs no checkout code; fork-tests.yml calls it with its tests, which "
       "cannot fail quietly; fork-secret-sweep.yml calls it daily and alerts by issue",
       not secret_scan_problems(real), "; ".join(secret_scan_problems(real)))
@@ -1918,9 +1911,6 @@ for label, mutate in {
     "a job concurrency group": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__("concurrency", GROUP),
     "a concurrency group that does not cancel": lambda w: w[SCAN_FILE].__setitem__(
         "concurrency", {"group": "scan", "cancel-in-progress": False}),
-    "no push trigger": lambda w: w[SCAN_FILE][True].pop("push"),
-    "a push trigger for main only": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["main"]}),
-    "a push trigger without tags": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["**"]}),
     "the scan step running the checkout's script": lambda w: scan_step(w).__setitem__(
         "run", re.sub(r'bash "[^"]*"\s*$', "bash .github/scripts/fork-secret-scan.sh\n", scan_step(w)["run"])),
     "the scan step copying the checkout's script": lambda w: scan_step(w).__setitem__(
@@ -4522,10 +4512,10 @@ QUIET_REFUSED = {
         jobs, "kit_tests", lambda lines: lines + ["!/.github/scripts/"]),
     "the lint checkout that drops the shim": lambda jobs: sparse_edit(
         jobs, "lint", lambda lines: lines + ["!/.github/scripts/fork-ci-unittest.py"]),
-    "a kit shard matrix with another key": lambda jobs: jobs["kit_tests"]["strategy"]["matrix"].__setitem__(
-        "os", ["a", "b"]),
-    "a fourth kit shard RECORD_JOBS does not know": lambda jobs: jobs["kit_tests"]["strategy"]["matrix"]["shard"]
-        .append(4),
+    "a kit matrix with another key": lambda jobs: jobs["kit_tests"].__setitem__(
+        "strategy", {"matrix": {"os": ["a", "b"]}}),
+    "kit shards RECORD_JOBS does not know": lambda jobs: jobs["kit_tests"].__setitem__(
+        "strategy", {"matrix": {"shard": [1, 2]}}),
     # and fork-ci-result not checking them.
     "fork_ci_result without the records download": lambda jobs: jobs["fork_ci_result"]["steps"].remove(
         result_step(jobs, "Download the fork test records")),
@@ -4542,7 +4532,7 @@ QUIET_REFUSED = {
     "the records download of one artifact": lambda jobs: result_step(jobs, "Download the fork test records")[
         "with"].__setitem__("pattern", "fork-test-records-workflows-*"),
     "RECORD_JOBS without lint": lambda jobs: result_step(jobs, RECORD_CHECK)["env"].__setitem__(
-        "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1}'),
+        "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1}'),
     "RECORD_JOBS with two kit shards": lambda jobs: result_step(jobs, RECORD_CHECK)["env"].__setitem__(
         "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 2, "kit_root_tests": 1, "lint": 1}'),
     "the records check's SHA from the event alone (a release run tests another)": lambda jobs: result_step(
@@ -4768,6 +4758,10 @@ check("records: each listed test the list says another workflow or script runs i
 CHECK_STEP = result_step(fork_tests["jobs"], RECORD_CHECK)
 CHECK_SCRIPT = check_script(CHECK_STEP["run"])
 REAL_RECORD_JOBS = json.loads(CHECK_STEP["env"]["RECORD_JOBS"])
+# The legs the cases below write and hand the check as its RECORD_JOBS: the real jobs, with kit_tests in three legs.
+# The check reads each job's legs from RECORD_JOBS, so a job of several legs stays covered (a missing, stale or
+# misnamed leg) while the workflow runs each job as one (no shards).
+FIX_RECORD_JOBS = {**REAL_RECORD_JOBS, "kit_tests": 3}
 FIX_RUN, FIX_SHA = "4242", "c0ffee" + "0" * 34
 # A Python test's result as the runner reads it, the list saying "unittest" for each (#702): the lines
 # fork-ci-unittest.py wrote (`unittest`: a plan, then its counts, each test by name, then its end line: the tests the
@@ -4798,9 +4792,9 @@ PLAIN_RUN = {"root": False, "vars": [], "only": None}
 
 
 def good_records():
-    """{artifact: [call]}: every job and leg of the real RECORD_JOBS, attempt 1, each call's results as
+    """{artifact: [call]}: every job and leg of FIX_RECORD_JOBS, attempt 1, each call's results as
     [key, test, own run or None, its result, the tests it may and must skip]."""
-    assert REAL_RECORD_JOBS == {"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1, "lint": 1}
+    assert REAL_RECORD_JOBS == {"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1, "lint": 1}
     calls = {
         ("workflows", 0): [("part", ["!fork-kit/"], [["fork-a.test.py", "fork-a.test.py", None, PY_SKIP1, ["A.test_net"]],
                                                      ["fork-s.test.sh", "fork-s.test.sh", None, SH_OK, []]]),
@@ -4824,8 +4818,8 @@ def good_records():
             body = {"job": job, "attempt": 1, "run_id": FIX_RUN, "sha": FIX_SHA, "results": rows,
                     "owed": sorted(row[0] for row in rows)}
             if kind == "part":
-                body.update(name=f"part-{index + 1}of{REAL_RECORD_JOBS[job]}-{'_'.join(what)}",
-                            call={"parts": what, "shard": f"{index + 1}/{REAL_RECORD_JOBS[job]}"}, all=every)
+                body.update(name=f"part-{index + 1}of{FIX_RECORD_JOBS[job]}-{'_'.join(what)}",
+                            call={"parts": what, "shard": f"{index + 1}/{FIX_RECORD_JOBS[job]}"}, all=every)
             else:
                 body.update(name=f"run-{what}", call={"run": what}, all=None)
             records.append(body)
@@ -4855,7 +4849,7 @@ def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", resu
         if tweak:
             tweak(folder)
         env = {"PATH": os.environ["PATH"], "RECORDS": str(folder), "RUN_ID": FIX_RUN, "RUN_ATTEMPT": str(attempt),
-               "SHA": sha, "RECORD_JOBS": CHECK_STEP["env"]["RECORD_JOBS"], "TOOLING": tooling,
+               "SHA": sha, "RECORD_JOBS": json.dumps(FIX_RECORD_JOBS), "TOOLING": tooling,
                "RESULTS": json.dumps(results or {}),
                "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "summary")}
         done = subprocess.run(["python3", "-I", "-"], input=CHECK_SCRIPT, env=env, capture_output=True, text=True,
@@ -5463,7 +5457,7 @@ for label, change in {
     check(f"policies: {label} fails", *policy_mutant(lambda p, w, t: None, {**POLICY_LIMITS, **change}))
 
 # --- windows -------------------------------------------------------------------------------------
-# fork-windows-tests.yml: a nightly report of upstream's windows-tests.yml on GitHub-hosted Windows. Its own `drift`
+# fork-windows-tests.yml: a report (by hand) of upstream's windows-tests.yml on GitHub-hosted Windows. Its own `drift`
 # job follows upstream's file (fork-tests-drift.cjs --windows); this contract reads only fork files, so an upstream
 # change or removal of windows-tests.yml never turns Fork tests (the merge path and the release) red.
 WINDOWS_FILE = "fork-windows-tests.yml"
@@ -5475,8 +5469,8 @@ WINDOWS_DRIFT = "node .github/scripts/fork-tests-drift.cjs --windows"
 
 def windows_problems(wf, recorded, tests_wf, tests_text, tests_record):
     problems = []
-    if triggers(wf) != {"schedule", "workflow_dispatch"}:
-        problems.append(f"{WINDOWS_FILE}: triggers are not exactly schedule and workflow_dispatch")
+    if triggers(wf) != {"workflow_dispatch"}:
+        problems.append(f"{WINDOWS_FILE}: triggers are not exactly workflow_dispatch (by hand only since #1858)")
     if wf.get("permissions") != {"contents": "read"}:
         problems.append(f"{WINDOWS_FILE}: permissions are not exactly contents: read")
     if (wf.get("concurrency") or {}).get("cancel-in-progress") is not True:
@@ -5521,7 +5515,7 @@ windows_inputs = (
     json.loads((root / ".github/fork-tests-upstream.json").read_text()),
 )
 problems = windows_problems(*windows_inputs)
-check("windows: fork-windows-tests.yml runs nightly and by hand only, cancels an older run, keeps the recorded "
+check("windows: fork-windows-tests.yml runs by hand only, cancels an older run, keeps the recorded "
       "upstream steps and 45-minute limit on hosted Windows, runs its own drift check; Fork tests never read "
       "windows-tests.yml", not problems, "; ".join(problems))
 for label, mutate in {
@@ -5961,6 +5955,60 @@ check("review-kit: every lens of a critical change, its code lens too, runs on O
       code == 0 and "weight: critical" in out and "medium" not in out
       and all(f"  {n}: prompt .github/fork-lens-{n}.md; runner claude-opus-5-5 high\n" in out
               for n in ("merge-path", "state", "code")), out + err)
+
+# The Test and Test Web steps on a pull request add vitest's --changed and --passWithNoTests to each package's test
+# script. vitest refuses an option given twice ("Expected a single value for option --passWithNoTests"), and some
+# scripts (apps/web, apps/desktop) already pass it: each step's vitest call gets it exactly once. The steps run here
+# as Actions runs them, with jq and vp stubbed (vp records its arguments).
+def vitest_calls(job, scripts, changed):
+    """The argument lists the job's Test step hands vp, for packages with these test scripts ({dir: script})."""
+    step = next(st for st in fork_tests["jobs"][job]["steps"] if st.get("name") == "Test")
+    with tempfile.TemporaryDirectory(prefix="fork-contracts-changed-") as tmp:
+        tmp = pathlib.Path(tmp)
+        bin_dir, calls = tmp / "bin", tmp / "calls"
+        bin_dir.mkdir()
+        (bin_dir / "jq").write_text("#!/bin/sh\nexec python3 -I -c 'import json, sys; "
+                                    "print(json.load(open(sys.argv[1]))[\"scripts\"][\"test\"])' \"$3\"\n")
+        (bin_dir / "vp").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n")
+        for tool in ("jq", "vp"):
+            (bin_dir / tool).chmod(0o755)
+        for name, script in scripts.items():
+            (tmp / name).mkdir(parents=True)
+            (tmp / name / "package.json").write_text(json.dumps({"scripts": {"test": script}}))
+        cwd = tmp / step.get("working-directory", ".")
+        env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "SHARD": "1/1", "CHANGED": changed, "WHOLE": "",
+               "SPLIT": " ".join(scripts)}
+        subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", step["run"]], cwd=cwd, env=env, check=True,
+                       capture_output=True, text=True, timeout=60)
+        return [line.split() for line in calls.read_text().splitlines()]
+
+
+def changed_env(job):
+    step = next(st for st in fork_tests["jobs"][job]["steps"] if st.get("name") == "Test")
+    m = re.fullmatch(r"\$\{\{ github\.event_name == 'pull_request' && inputs\.ref == '' && '([^']*)' \|\| '' \}\}",
+                     step["env"]["CHANGED"])
+    return m.group(1) if m else None
+
+
+WITH_FLAG, WITHOUT_FLAG = "vp test run --passWithNoTests", "vp test run"
+for job, scripts in (("test", {"a": WITH_FLAG, "b": WITHOUT_FLAG}), ("test_web", {"apps/web": WITH_FLAG}),
+                     ("test_web", {"apps/web": WITHOUT_FLAG})):
+    pr = changed_env(job)
+    try:
+        on_pr, off_pr = vitest_calls(job, scripts, pr or ""), vitest_calls(job, scripts, "")
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        on_pr = off_pr = None
+        detail = f"{e}: {getattr(e, 'stderr', '')}"
+    else:
+        detail = json.dumps({"CHANGED": pr, "pull request": on_pr, "other": off_pr})
+    check(f"changed tests: {job} with {sorted(set(scripts.values()))}: on a pull request each vitest call gets "
+          "--changed=HEAD^1 and --passWithNoTests once each",
+          pr is not None and on_pr is not None and len(on_pr) == len(scripts)
+          and all(c.count("--changed=HEAD^1") == 1 and c.count("--passWithNoTests") == 1 for c in on_pr), detail)
+    check(f"changed tests: {job} with {sorted(set(scripts.values()))}: any other run runs each script as it is",
+          off_pr is not None and len(off_pr) == len(scripts)
+          and all("--changed=HEAD^1" not in c and c.count("--passWithNoTests") == ("--passWithNoTests" in s) * 1
+                  for c, s in zip(off_pr, scripts.values())), detail)
 
 if failures:
     print(f"{len(failures)} failed")

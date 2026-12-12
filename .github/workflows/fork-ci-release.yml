@@ -18,7 +18,7 @@ name: Fork CI release
 
 on:
   schedule:
-    - cron: "41 7 * * *"
+    - cron: "51 7 * * *"
   workflow_dispatch:
     inputs:
       smoke-only:

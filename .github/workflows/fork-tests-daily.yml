@@ -8,10 +8,12 @@ name: Fork tests daily
 # per-commit Vitest module caches and, on a miss, the Cargo cache (whose key holds the runner's rustc), which only a
 # push to main saved before; the actions/cache steps (vp tasks, Electron, Playwright) save on a miss in any run. A run
 # by hand (workflow_dispatch) tests the same but saves only what those actions/cache steps save.
-# A red run here is red on main: look at it as at a red push run. By hand: Run workflow on main.
+# Since the fork CI cleanup (#1858) Fork tests has no push trigger, so this is main's only full run: Fork CI release
+# (fork-ci-release.yml, 40 minutes later) counts its fork-ci-result as a push run's. A red run here is red on main.
+# By hand: Run workflow on main.
 on:
   schedule:
-    - cron: "41 5 * * *"
+    - cron: "11 7 * * *"
   workflow_dispatch:
 
 permissions:
