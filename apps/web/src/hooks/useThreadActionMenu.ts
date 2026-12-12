@@ -56,6 +56,7 @@ import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import * as ForkRoles from "../components/fork/calmSidebar/threadRoleMenu"; // Fork (calm sidebar)
+import * as ForkAccountRule from "../components/fork/accountRule/threadAccountRuleMenu"; // Fork (account order)
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
@@ -166,6 +167,7 @@ export function useThreadActionMenu(input: {
         threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
       canTurnIntoProject: canTurnThreadIntoProject(threadRef),
       forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)
+      forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)
       forkHandoff: forkHandoff.state, // Fork (HO5)
     });
     const run = async (action: ThreadActionMenuId) => {
@@ -184,6 +186,7 @@ export function useThreadActionMenu(input: {
         return;
       }
       if (ForkRoles.runIfThreadRoleMenuAction(threadRef, action)) return; // Fork (calm sidebar)
+      if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, action)) return; // Fork (account order)
       if (action.startsWith("snooze:")) {
         const preset =
           action === "snooze:custom"
