@@ -303,7 +303,11 @@ All report only, and none needs root. Options as in each script's header.
   (git-lfs, a decrypting filter) would write files for is left by hand (`behind` says so; git before 2.40 judges by
   the checkout's committed attributes, never a hand edit hidden by skip-worktree, and by any configured filter when
   the update adds, changes or deletes a `.gitattributes`; any other failure to read them is `unreadable`, not
-  fast-forwarded); one the run's time cuts half-way is `fix-stopped`, naming the checkout and its `index.lock`.
+  fast-forwarded; an ignored `.gitattributes` in the working tree, in the top folder or above a file the update
+  writes, also counts every configured filter, since the checkout reads it where the new index has none). The
+  attributes are read from the checkout's top folder (an entry may name a folder inside it), never from a
+  configured `attr.tree`, and the merge goes to the very commit they were checked for. A fast-forward the run's
+  time cuts half-way is `fix-stopped`, naming the checkout and its `index.lock`.
   A caller's `GIT_ALLOW_PROTOCOL` stays a limit, without `ext`. Running twice is safe: the second run fetches again
   and finds only what is left. `where` is the checkout folder, a machine path, so the issue only counts them.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
