@@ -605,6 +605,40 @@ class CatchUp(Base):
             self.assertEqual(cu.main(['--config', self.cfg_path]), 1)
         self.assertIn('catch-up-rebase: stopped: gh pr list: not a list', err.getvalue())
 
+    def test_fetch_without_network_exits_0_and_writes_nothing(self):
+        """A short DNS outage on the host: the fetch cannot resolve github.com. The next timer run works, so the
+        unit does not fail (no alert): one log line, no state, nothing pushed or queued. A refusal (HTTP 403) that
+        git words the same way ("unable to access") is still an error."""
+        self.repo.catch_up()
+        real = cu.run_limited
+
+        def fetch_says(text):
+            def run_limited(cmd, timeout, what=None, **kw):
+                if 'fetch' in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, '', text)
+                return real(cmd, timeout, what, **kw)
+            return mock.patch.object(cu, 'run_limited', run_limited)
+        blip = "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com\n"
+        err = io.StringIO()
+        with fetch_says(blip), contextlib.redirect_stderr(err):
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 0)
+            self.assertEqual(cu.main(['--config', self.cfg_path, '--pr', '1']), cu.SKIPPED)
+        self.assertEqual(err.getvalue(), '')
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'catch-up.json')))
+        self.assertEqual([x for x in os.listdir(self.queue) if x != 'started'], [])
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        with open(os.path.join(self.tmp, 'filler.log')) as f:
+            log = f.read().splitlines()
+        self.assertEqual(len(log), 2, log)
+        self.assertTrue(all('no network' in x and 'next run tries again' in x for x in log), log)
+        with fetch_says("fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned "
+                        "error: 403\n"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 1)
+        # The network back: the run acts as if the blip never happened.
+        self.run_tool()
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
     def test_unreadable_clone_is_moved_aside(self):
         self.repo.catch_up()
         clone = os.path.join(self.state, 'catch-up.git')
