@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Did fork-checks.yml pass on this pull request's head? (issues #401 and #430, run by fork-tests.yml's fork_checks_ran job)
+"""Did fork-checks.yml pass on this pull request's head? (issues #401 and #430, run by fork-tests.yml's fork_ci_result job)
 
 fork-checks.yml runs on pull_request_target, which GitHub blocks from 2026-12-02 unless a repository Actions policy
 allows it for that file (.github/fork-actions-policies.json). Its checks are not required, so a blocked, failed or
@@ -30,7 +30,7 @@ then fails. The job's timeout leaves room for the checkout, the cap, one last po
 set-up: fork-contracts.test.py checks it with GIT_TIMEOUT, GIT_CALLS, API_TIMEOUT and API_CALLS_PER_POLL below, so
 the message shows. An API error fails closed: a rate limit or a server error is retried within the same cap (and
 named in the failure if it lasts), any other error (403, 404 ...) fails at once. A pull request from another fork
-fails at once (the job's if: skips those; fork-checks' only job for them always fails).
+fails at once (the step's if: skips those; fork-checks' only job for them always fails).
 
 Not a pull_request event: a run that another workflow called (GITHUB_WORKFLOW_REF names the caller) has nothing to
 check, since its check runs are named "<caller job> / ... / fork-ci-result", never the required "fork-ci-result". A

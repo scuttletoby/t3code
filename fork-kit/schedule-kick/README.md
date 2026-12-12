@@ -178,7 +178,7 @@ ones count too), the default branch first, then the pull requests updated last.
 Every head gets a **run**, not a **result**: a head with a run in any state counts as done, so a run cancelled by
 hand, lost with its runner or stuck queued is never dispatched again here (the fleet's watch and sweep and
 `fork-ci-rerun` deal with those), and a head run whose pull request also has no fork-checks run (both events dropped
-in one switch-off) fails in `fork_checks_ran` and is not dispatched again either.
+in one switch-off) fails in `fork_ci_result` and is not dispatched again either.
 
 The workflow needs a `workflow_dispatch` with a `ref` input and a boolean `head` input that makes the run test its
 own commit (`github.sha`, where its checks land), not the commit `ref` names: if the branch moved between the

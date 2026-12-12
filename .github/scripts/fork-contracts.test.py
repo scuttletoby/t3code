@@ -4,7 +4,8 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   pr-guard     every job of a workflow a pull request can start runs only for a branch in this
                repository, except `outside_pr`, which runs only for another fork's pull request,
                checks nothing out and fails, and fork-tests.yml's fork_ci_result, which needs it and
-               fails there too (a job skipped by its if: counts as passed); a fork workflow takes no
+               fails there too (a job skipped by its if: counts as passed; a step of it that checks out
+               or runs a script has the pull request guard as its if:); a fork workflow takes no
                trigger where that cannot be told.
   checkout     no actions/checkout with persist-credentials: false (its cleanup fails on upstream's
                gitlinks); every plain-git checkout is the one shared step, run here end to end
@@ -76,12 +77,15 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   policies     every workflow with a pull_request_target trigger is listed in
                .github/fork-actions-policies.json (#401): allowed (the fork workflows the repository's
                Actions policy allows; each there, with that trigger and no other) or upstream_blocked;
-               fork-checks' check names are its jobs' names, and fork-tests.yml's fork_checks_ran is
-               exactly the pinned job (#430): its if:, permissions, the shared checkout and the step
-               running fork-checks-ran.py with the pinned env (PR_NUMBER too, #433), no
-               continue-on-error, a checkout with its own timeout, and a job timeout that holds the worst
-               case: the checkout's timeout, the wait cap (or the script's git calls, if longer) and one
-               last poll, from the script's own limits, with a minute to spare for the job's set-up.
+               fork-checks' check names are its jobs' names, and fork-tests.yml's fork_ci_result holds
+               exactly the pinned fork-checks steps (#430; a job of their own until #1390 option D): the
+               shared checkout and, right after it, the step running fork-checks-ran.py with the pinned
+               env (PR_NUMBER too, #433), both with the pull request guard as their if: and before
+               `Tested main`, no continue-on-error, a checkout with its own timeout, the job's
+               permissions, no step of the job writing GITHUB_ENV or GITHUB_PATH, no fork_checks_ran job
+               left, and a job timeout that holds the worst case: the checkout's timeout, the wait cap (or
+               the script's git calls, if longer) and one last poll, from the script's own limits, with a
+               minute to spare for the job's set-up and 5 for the job's other steps.
   tests-concurrency  fork-tests.yml: a newer run of a pull request cancels the older one; a push to
                main, a dispatch (merge train, release mode) and a call each have a group of their own (the
                run id), so they never cancel, wait for or are cancelled by another run (#1090).
@@ -248,8 +252,11 @@ def result_job_problems(name, job, jobs):
         uses = str(step.get("uses", ""))
         if uses and not uses.startswith("actions/download-artifact@"):
             problems.append(f"{where}: uses {uses}")
-        if re.search(r"\bgit\b|\.github/scripts|\bnode\b|\bbash\b", str(step.get("run", ""))):
-            problems.append(f"{where}: a step runs git or a script from the checkout")
+        # Only the fork-checks steps (the shared checkout and fork-checks-ran.py, held by policies) check out, and
+        # the pull request guard skips them on an outside pull request (#1390 option D).
+        if re.search(r"\bgit\b|\.github/scripts|\bnode\b|\bbash\b", str(step.get("run", ""))) \
+                and expression(step.get("if")) != PR_GUARD:
+            problems.append(f"{where}: a step runs git or a script from the checkout without the pull request guard")
     first = job_steps[0] if job_steps else {}
     if RESULT_REFUSAL not in str(first.get("run", "")) or "if" in first or \
             expression((first.get("env") or {}).get("OUTSIDE_PR")) != OUTSIDE_IF:
@@ -313,6 +320,8 @@ mutants = {
         "run", wf["jobs"]["fork_ci_result"]["steps"][0]["run"].replace(RESULT_REFUSAL, "")),
     "fork_ci_result checking out": lambda wf: wf["jobs"]["fork_ci_result"]["steps"].insert(
         1, {"uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"}),
+    "fork_ci_result running a script without the guard": lambda wf: [
+        s.pop("if") for s in wf["jobs"]["fork_ci_result"]["steps"] if "fork-checks-ran.py" in str(s.get("run"))],
     "no outside_pr job": lambda wf: wf["jobs"].pop("outside_pr"),
     "outside_pr exiting 0": lambda wf: wf["jobs"]["outside_pr"]["steps"][0].__setitem__(
         "run", OUTSIDE_RUN.replace("exit 1", "exit 0")),
@@ -405,12 +414,17 @@ def checkout_problems(wfs):
     for name, job_id, step in shared:
         env = step.get("env") or {}
         same = {k: step.get(k) for k in ("name", "shell", "run")} == {k: first.get(k) for k in ("name", "shell", "run")}
-        if not same or set(step) - {"timeout-minutes"} != {"name", "shell", "env", "run"} \
+        if not same or set(step) - {"timeout-minutes", "if"} != {"name", "shell", "env", "run"} \
                 or set(env) != {"REF", "HISTORY", "SPARSE"} or env.get("HISTORY") not in ("full", "tip"):
             problems.append(f"{name}/{job_id}: not the shared checkout step")
-        # A job may bound its checkout (fork_checks_ran does, #443): a whole number of minutes, at least 1.
+        # A job may bound its checkout (fork_ci_result's fork-checks steps do, #443): a whole number of minutes, at
+        # least 1.
         if "timeout-minutes" in step and not (type(step["timeout-minutes"]) is int and step["timeout-minutes"] > 0):
             problems.append(f"{name}/{job_id}: the shared checkout's timeout-minutes is not a positive whole number")
+        # Its only if: the pull request guard (fork_ci_result runs on outside pull requests too, and must not check
+        # out there; #1390 option D).
+        if "if" in step and expression(step["if"]) != PR_GUARD:
+            problems.append(f"{name}/{job_id}: the shared checkout's if: is not the pull request guard alone")
     return problems
 
 
@@ -453,6 +467,10 @@ check("checkout: a copy with another key (continue-on-error) fails",
       checkout_mutant(lambda w: first_step(w, "fork-follow.yml", "advance").__setitem__("continue-on-error", True)))
 check("checkout: a copy with timeout-minutes 3 passes",
       not checkout_mutant(lambda w: first_step(w, "fork-follow.yml", "advance").__setitem__("timeout-minutes", 3)))
+check("checkout: a copy with the pull request guard as its if: passes, any other if: fails",
+      not checkout_mutant(lambda w: first_step(w, "fork-follow.yml", "advance").__setitem__(
+          "if", "${{ " + PR_GUARD + " }}"))
+      and checkout_mutant(lambda w: first_step(w, "fork-follow.yml", "advance").__setitem__("if", "always()")))
 check("checkout: a copy with a token in its env fails",
       checkout_mutant(lambda w: first_step(w, "fork-release.yml", "assemble")["env"].__setitem__(
           "GH_TOKEN", "${{ github.token }}")))
@@ -5192,10 +5210,10 @@ for label, tweak, reason in [
 # written down: every workflow in the tree with that trigger is either allowed (a fork workflow the
 # policy names) or upstream_blocked (upstream's, kept disabled and unnamed, so it stays blocked).
 # A rename or a new pull_request_target workflow fails here, at pull request time. fork-checks-ran.py
-# (fork-tests.yml's fork_checks_ran) proves the effect on each pull request.
+# (fork-tests.yml's fork_ci_result, its fork-checks steps) proves the effect on each pull request.
 policies_path = root / ".github/fork-actions-policies.json"
 POLICY_SCRIPT = "python3 -I .github/scripts/fork-checks-ran.py"
-# fork_checks_ran as it must be (#430): any other env value could turn it into a silent pass (EVENT_NAME
+# The fork-checks step as it must be (#430): any other env value could turn it into a silent pass (EVENT_NAME
 # from another expression, OUTSIDE_PR hard-coded, the base or head from elsewhere).
 POLICY_ENV = {
     "EVENT_NAME": "${{ github.event_name }}",
@@ -5208,7 +5226,7 @@ POLICY_ENV = {
     "GITHUB_TOKEN": "${{ github.token }}",
 }
 POLICY_CHECKOUT_ENV = {"REF": "${{ github.sha }}", "HISTORY": "tip", "SPARSE": "/.github/scripts/"}
-POLICY_JOB_KEYS = {"name", "if", "runs-on", "timeout-minutes", "permissions", "steps"}
+POLICY_STEP_NAMES = ("Checkout", "Require fork-checks to pass on the head commit")
 _fcr_spec = importlib.util.spec_from_file_location("fork_checks_ran", root / ".github/scripts/fork-checks-ran.py")
 _fcr = importlib.util.module_from_spec(_fcr_spec)
 sys.dont_write_bytecode = True   # no __pycache__ in the tree
@@ -5218,50 +5236,69 @@ POLICY_LIMITS = {k: getattr(_fcr, k) for k in ("GIT_TIMEOUT", "GIT_CALLS", "API_
 # Room the worst case leaves in the job timeout for the job's own set-up and the script's start (#449): a worst case
 # of exactly the timeout would be cancelled before its message.
 POLICY_MARGIN = 60
+# Room for fork_ci_result's other steps (the job verdict, the records, the notice and the marks): 5 minutes.
+POLICY_REST = 300
 
 
 def policy_worst_case(checkout, cap, limits):
-    """Seconds fork_checks_ran can take: the checkout (its step's own timeout, #443), then the cap (the git calls run
+    """Seconds the fork-checks steps can take: the checkout (its step's own timeout, #443), then the cap (the git calls run
     inside it, or past it if they take longer), then one last poll after the deadline."""
     return (checkout + max(cap, limits["GIT_TIMEOUT"] * limits["GIT_CALLS"])
             + limits["API_TIMEOUT"] * limits["API_CALLS_PER_POLL"])
 
 
+def policy_steps(job):
+    """fork_ci_result's fork-checks steps: (index of the shared checkout, index of the script step), each None when
+    missing."""
+    names = [str(st.get("name")) for st in job.get("steps") or []]
+    return tuple(names.index(n) if n in names else None for n in POLICY_STEP_NAMES)
+
+
 def policy_job_problems(job, fc, limits=POLICY_LIMITS):
-    """fork-tests.yml's fork_checks_ran: exactly the pinned shape (the shared checkout step itself is held by the
-    checkout section)."""
+    """fork-tests.yml's fork_ci_result and its fork-checks steps: exactly the pinned shape (the shared checkout step
+    itself is held by the checkout section, the job's needs and first step by pr-guard)."""
     problems = []
-    where = "fork-tests.yml: job fork_checks_ran"
-    if set(job) != POLICY_JOB_KEYS:
-        problems.append(f"{where} has keys {sorted(set(job))}, not {sorted(POLICY_JOB_KEYS)} (continue-on-error, needs, env ...)")
-    if expression(job.get("if", "")) != PR_GUARD:
-        problems.append(f"{where}: if: is not the pull request guard alone")
+    where = "fork-tests.yml: job fork_ci_result"
+    if "continue-on-error" in job or "env" in job:
+        problems.append(f"{where} has continue-on-error or a job env (either can turn the fork-checks step into a pass)")
     if job.get("permissions") != {"actions": "read", "contents": "read", "pull-requests": "read"}:
         problems.append(f"{where}: permissions are not exactly actions: read, contents: read, pull-requests: read "
                         "(a head run's pull request lookup)")
     steps_ = job.get("steps") or []
+    names = [str(st.get("name")) for st in steps_]
+    at, run_at = policy_steps(job)
     checkout_minutes = None
-    if len(steps_) != 2:
-        problems.append(f"{where}: not exactly two steps (checkout, script)")
+    if at is None or run_at != at + 1:
+        problems.append(f"{where}: no step {POLICY_STEP_NAMES[0]!r} right before {POLICY_STEP_NAMES[1]!r}")
     else:
-        checkout, script = steps_
+        checkout, script = steps_[at], steps_[run_at]
+        if "Tested main" not in names or names.index("Tested main") < run_at:
+            problems.append(f"{where}: the fork-checks steps do not come before `Tested main` (its notice runs only "
+                            "when every step before it passed)")
+        if any(expression(st.get("if")) != PR_GUARD for st in (checkout, script)):
+            problems.append(f"{where}: a fork-checks step's if: is not the pull request guard alone")
         # Its own timeout, so a slow checkout fails as that step, not as the job cancelled (#443).
         checkout_minutes = checkout.get("timeout-minutes")
         if type(checkout_minutes) is not int or checkout_minutes <= 0:
             problems.append(f"{where}: the checkout step has no timeout-minutes of its own (a positive whole number)")
             checkout_minutes = None
-        if "git init" not in str(checkout.get("run", "")) or checkout.get("env") != POLICY_CHECKOUT_ENV:
-            problems.append(f"{where}: the first step is not the shared checkout of github.sha with only the script")
-        if set(script) != {"name", "env", "run"} or str(script.get("run", "")).strip() != POLICY_SCRIPT \
+        if set(checkout) != {"name", "if", "shell", "timeout-minutes", "env", "run"} \
+                or "git init" not in str(checkout.get("run", "")) or checkout.get("env") != POLICY_CHECKOUT_ENV:
+            problems.append(f"{where}: {POLICY_STEP_NAMES[0]!r} is not the shared checkout of github.sha with only the "
+                            "script")
+        if set(script) != {"name", "if", "env", "run"} or str(script.get("run", "")).strip() != POLICY_SCRIPT \
                 or script.get("env") != POLICY_ENV:
-            problems.append(f"{where}: the second step is not `{POLICY_SCRIPT}` with the pinned env and nothing else")
+            problems.append(f"{where}: {POLICY_STEP_NAMES[1]!r} is not `{POLICY_SCRIPT}` with the pinned env and "
+                            "nothing else")
+    if any(re.search(r"GITHUB_(ENV|PATH)\b", str(st.get("run", ""))) for st in steps_):
+        problems.append(f"{where}: a step writes GITHUB_ENV or GITHUB_PATH (it could change the fork-checks step's env)")
     timeout, cap = job.get("timeout-minutes"), fc.get("wait_seconds")
     if not isinstance(timeout, int) or not isinstance(cap, int) or checkout_minutes is None \
-            or policy_worst_case(checkout_minutes * 60, cap, limits) + POLICY_MARGIN > timeout * 60:
+            or policy_worst_case(checkout_minutes * 60, cap, limits) + POLICY_MARGIN + POLICY_REST > timeout * 60:
         problems.append(f"{where}: its worst case (checkout {checkout_minutes!r} min, fork_checks.wait_seconds "
                         f"{cap!r} or the git calls {limits}, one last poll) plus {POLICY_MARGIN} s for the job's "
-                        f"set-up does not fit the timeout ({timeout!r} min), so a timeout would cancel the job before "
-                        "its message")
+                        f"set-up and {POLICY_REST} s for its other steps does not fit the timeout ({timeout!r} min), "
+                        "so a timeout would cancel the job before its message")
     return problems
 
 
@@ -5291,7 +5328,11 @@ def policy_problems(policies, wfs, tests_wf, limits=POLICY_LIMITS):
         names = {str(j.get("name")) for j in (wfs.get(fc["workflow"], {}).get("jobs") or {}).values()}
         problems += [f"{fc['workflow']} has no job named {fc.get(k)!r} (fork_checks.{k})"
                      for k in ("check", "outside_check") if fc.get(k) not in names]
-    problems += policy_job_problems((tests_wf.get("jobs") or {}).get("fork_checks_ran") or {}, fc, limits)
+    jobs = tests_wf.get("jobs") or {}
+    if "fork_checks_ran" in jobs:
+        problems.append("fork-tests.yml has a fork_checks_ran job again (a runner slot per run; its steps live in "
+                        "fork_ci_result, #1390)")
+    problems += policy_job_problems(jobs.get("fork_ci_result") or {}, fc, limits)
     return problems
 
 
@@ -5324,6 +5365,20 @@ def policy_mutant(mutate, limits=POLICY_LIMITS):
 
 
 FC = ".github/workflows/fork-checks.yml"
+
+
+def _r(t):
+    return t["jobs"]["fork_ci_result"]
+
+
+def _ck(t):
+    return _r(t)["steps"][policy_steps(_r(t))[0]]
+
+
+def _sc(t):
+    return _r(t)["steps"][policy_steps(_r(t))[1]]
+
+
 for label, mutate in {
     "fork-checks.yml renamed": lambda p, w, t: w.__setitem__(".github/workflows/fork-checks2.yml", w.pop(FC)),
     "a new fork workflow on pull_request_target": lambda p, w, t: w.__setitem__(
@@ -5337,67 +5392,58 @@ for label, mutate in {
     "fork-checks' job renamed": lambda p, w, t: w[FC]["jobs"]["no_schema_changes"].__setitem__("name", "Schema"),
     "fork_checks naming another workflow": lambda p, w, t: p["fork_checks"].__setitem__(
         "workflow", ".github/workflows/fork-tests.yml"),
-    "no fork_checks_ran job": lambda p, w, t: t["jobs"].pop("fork_checks_ran"),
-    "fork_checks_ran without actions: read": lambda p, w, t: t["jobs"]["fork_checks_ran"]["permissions"].pop("actions"),
-    "fork_checks_ran not running the script": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1].__setitem__(
-        "run", POLICY_SCRIPT + " || true"),
+    "no fork-checks steps": lambda p, w, t: [_r(t)["steps"].pop(i) for i in sorted(policy_steps(_r(t)), reverse=True)],
+    "a fork_checks_ran job again": lambda p, w, t: t["jobs"].__setitem__("fork_checks_ran", {"if": "${{ true }}"}),
+    "fork_ci_result without actions: read": lambda p, w, t: _r(t)["permissions"].pop("actions"),
+    "fork_ci_result not running the script": lambda p, w, t: _sc(t).__setitem__("run", POLICY_SCRIPT + " || true"),
     "fork-checks.yml also on push": lambda p, w, t: w[FC][True].__setitem__("push", None),
     "fork-checks.yml also on pull_request": lambda p, w, t: w[FC][True].__setitem__("pull_request", None),
-    "fork_checks_ran job may fail quietly": lambda p, w, t: t["jobs"]["fork_checks_ran"].__setitem__(
-        "continue-on-error", True),
-    "fork_checks_ran step may fail quietly": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1].__setitem__(
-        "continue-on-error", True),
-    "fork_checks_ran with another if": lambda p, w, t: t["jobs"]["fork_checks_ran"].__setitem__(
+    "fork_ci_result may fail quietly": lambda p, w, t: _r(t).__setitem__("continue-on-error", True),
+    "the fork-checks step may fail quietly": lambda p, w, t: _sc(t).__setitem__("continue-on-error", True),
+    "the fork-checks step with another if": lambda p, w, t: _sc(t).__setitem__(
         "if", "${{ " + PR_GUARD + " && github.actor != 'x' }}"),
-    "fork_checks_ran with OUTSIDE_PR hard-coded": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1]["env"]
-        .__setitem__("OUTSIDE_PR", "false"),
-    "fork_checks_ran with EVENT_NAME from elsewhere": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1]["env"]
-        .__setitem__("EVENT_NAME", "push"),
-    "fork_checks_ran with the base from the head": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1]["env"]
-        .__setitem__("BASE_SHA", "${{ github.event.pull_request.head.sha }}"),
-    "fork_checks_ran with an extra env": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1]["env"]
-        .__setitem__("BASH_ENV", "x"),
-    "fork_checks_ran with a job env": lambda p, w, t: t["jobs"]["fork_checks_ran"].__setitem__("env", {"X": "1"}),
-    "fork_checks_ran with a step between": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"].insert(
-        1, {"run": "echo 'EVENT_NAME=push' >> $GITHUB_ENV"}),
-    "fork_checks_ran checking out with actions/checkout": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"]
-        .__setitem__(0, {"uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"}),
-    "fork_checks_ran with write permissions": lambda p, w, t: t["jobs"]["fork_checks_ran"]["permissions"].__setitem__(
-        "actions", "write"),
+    "the fork-checks step with always() (it would run on an outside pull request)": lambda p, w, t: _sc(t).__setitem__("if", "always()"),
+    "the fork-checks steps after Tested main": lambda p, w, t: (lambda st, i: st.extend([st.pop(i), st.pop(i)]))(
+        _r(t)["steps"], policy_steps(_r(t))[0]),
+    "the fork-checks step with OUTSIDE_PR hard-coded": lambda p, w, t: _sc(t)["env"].__setitem__("OUTSIDE_PR", "false"),
+    "the fork-checks step with EVENT_NAME from elsewhere": lambda p, w, t: _sc(t)["env"].__setitem__("EVENT_NAME", "push"),
+    "the fork-checks step with the base from the head": lambda p, w, t: _sc(t)["env"].__setitem__(
+        "BASE_SHA", "${{ github.event.pull_request.head.sha }}"),
+    "the fork-checks step with an extra env": lambda p, w, t: _sc(t)["env"].__setitem__("BASH_ENV", "x"),
+    "fork_ci_result with a job env": lambda p, w, t: _r(t).__setitem__("env", {"X": "1"}),
+    "a step between the checkout and the script": lambda p, w, t: _r(t)["steps"].insert(
+        policy_steps(_r(t))[1], {"name": "x", "run": "true"}),
+    "an earlier step writing GITHUB_ENV": lambda p, w, t: _r(t)["steps"].insert(
+        1, {"name": "x", "run": "echo 'EVENT_NAME=push' >> $GITHUB_ENV"}),
+    "the fork-checks checkout with actions/checkout": lambda p, w, t: _r(t)["steps"].__setitem__(
+        policy_steps(_r(t))[0], {"name": "Checkout", "if": "${{ " + PR_GUARD + " }}", "timeout-minutes": 3,
+                                 "uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"}),
+    "fork_ci_result with write permissions": lambda p, w, t: _r(t)["permissions"].__setitem__("actions", "write"),
     "a wait cap equal to the job timeout": lambda p, w, t: p["fork_checks"].__setitem__(
-        "wait_seconds", t["jobs"]["fork_checks_ran"]["timeout-minutes"] * 60),
-    "a job timeout cut below the cap": lambda p, w, t: t["jobs"]["fork_checks_ran"].__setitem__("timeout-minutes", 10),
-    "a cap that leaves no room for the last poll": lambda p, w, t: p["fork_checks"].__setitem__(
-        "wait_seconds", (t["jobs"]["fork_checks_ran"]["timeout-minutes"]
-                         - (t["jobs"]["fork_checks_ran"]["steps"][0].get("timeout-minutes") or 0)) * 60 - 1),
+        "wait_seconds", _r(t)["timeout-minutes"] * 60),
+    "a job timeout cut below the cap": lambda p, w, t: _r(t).__setitem__("timeout-minutes", 10),
+    "a cap that leaves no room for the other steps": lambda p, w, t: p["fork_checks"].__setitem__(
+        "wait_seconds", (_r(t)["timeout-minutes"] - (_ck(t).get("timeout-minutes") or 0)) * 60 - POLICY_REST),
     # The checkout's own timeout (#443): there, a whole number, and counted in the worst case.
-    "fork_checks_ran's checkout without its own timeout": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]
-        .pop("timeout-minutes", None),
-    "fork_checks_ran's checkout timeout as text": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]
-        .__setitem__("timeout-minutes", "3"),
-    "fork_checks_ran's checkout timeout true": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]
-        .__setitem__("timeout-minutes", True),
-    "fork_checks_ran's checkout timeout zero": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]
-        .__setitem__("timeout-minutes", 0),
-    "a checkout timeout that breaks the budget": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]
-        .__setitem__("timeout-minutes", (t["jobs"]["fork_checks_ran"]["steps"][0].get("timeout-minutes") or 0) + 2),
+    "the fork-checks checkout without its own timeout": lambda p, w, t: _ck(t).pop("timeout-minutes", None),
+    "the fork-checks checkout timeout as text": lambda p, w, t: _ck(t).__setitem__("timeout-minutes", "3"),
+    "the fork-checks checkout timeout true": lambda p, w, t: _ck(t).__setitem__("timeout-minutes", True),
+    "the fork-checks checkout timeout zero": lambda p, w, t: _ck(t).__setitem__("timeout-minutes", 0),
+    "a checkout timeout that breaks the budget": lambda p, w, t: _ck(t).__setitem__(
+        "timeout-minutes", (_ck(t).get("timeout-minutes") or 0) + 2),
     # Worst case exactly the job timeout leaves nothing for the job's set-up: cancelled before the message (#449).
-    "a checkout timeout that fills the job timeout exactly": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]
-        .__setitem__("timeout-minutes", (t["jobs"]["fork_checks_ran"]["timeout-minutes"] * 60
-                                         - policy_worst_case(0, p["fork_checks"]["wait_seconds"], POLICY_LIMITS)) // 60),
-    "fork_checks_ran without PR_NUMBER": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1]["env"]
-        .pop("PR_NUMBER"),
-    "fork_checks_ran with PR_NUMBER from elsewhere": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][-1]["env"]
-        .__setitem__("PR_NUMBER", "${{ github.run_number }}"),
+    "a checkout timeout that fills the job timeout exactly": lambda p, w, t: _ck(t).__setitem__(
+        "timeout-minutes", (_r(t)["timeout-minutes"] * 60 - POLICY_REST
+                            - policy_worst_case(0, p["fork_checks"]["wait_seconds"], POLICY_LIMITS)) // 60),
+    "the fork-checks step without PR_NUMBER": lambda p, w, t: _sc(t)["env"].pop("PR_NUMBER"),
+    "the fork-checks step with PR_NUMBER from elsewhere": lambda p, w, t: _sc(t)["env"].__setitem__(
+        "PR_NUMBER", "${{ github.run_number }}"),
     # The checkout's env (#433 fix round 1, state finding 5): only github.sha, depth 1, only the scripts.
-    "fork_checks_ran checking out the pull request's head": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]
-        ["env"].__setitem__("REF", "${{ github.event.pull_request.head.sha }}"),
-    "fork_checks_ran checking out the whole tree": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]["env"]
-        .__setitem__("SPARSE", ""),
-    "fork_checks_ran checking out the full history": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]["env"]
-        .__setitem__("HISTORY", "full"),
-    "fork_checks_ran's checkout with an extra env": lambda p, w, t: t["jobs"]["fork_checks_ran"]["steps"][0]["env"]
-        .__setitem__("BASH_ENV", "x"),
+    "the fork-checks checkout of the pull request's head": lambda p, w, t: _ck(t)["env"].__setitem__(
+        "REF", "${{ github.event.pull_request.head.sha }}"),
+    "the fork-checks checkout of the whole tree": lambda p, w, t: _ck(t)["env"].__setitem__("SPARSE", ""),
+    "the fork-checks checkout of the full history": lambda p, w, t: _ck(t)["env"].__setitem__("HISTORY", "full"),
+    "the fork-checks checkout with an extra env": lambda p, w, t: _ck(t)["env"].__setitem__("BASH_ENV", "x"),
 }.items():
     check(f"policies: {label} fails", *policy_mutant(mutate))
 # A crash in a mutation or in the check is a contract bug: a named FAIL, so the later checks, the count and the

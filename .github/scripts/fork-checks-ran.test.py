@@ -517,7 +517,7 @@ class Check(unittest.TestCase):
         self.assertEqual(clock.slept, [])
 
     def test_outside_pull_request_is_refused_at_once(self):
-        # fork_checks_ran is skipped for them (its if:); its only fork-checks job, Outside pull request, always fails.
+        # fork_ci_result's fork-checks step is skipped for them (its if:); its only fork-checks job, Outside pull request, always fails.
         fake = Fake([[wr(1, [job(CFG['outside_check'])])]])
         code, out, _ = check(fake, OUTSIDE_PR='true')
         self.assertEqual(code, 1, out)
