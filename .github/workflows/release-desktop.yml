@@ -445,6 +445,10 @@ jobs:
       - uses: ./.github/actions/setup-apt-mirrors
         if: inputs.platform == 'linux'
 
+      - name: Read only Ubuntu apt sources (fork issue 1827)
+        if: ${{ inputs.platform == 'linux' }}
+        run: test ! -f /etc/apt/sources.list.d/ubuntu.sources || printf '%s\n' 'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' 'Dir::Etc::sourceparts "/dev/null";' | sudo tee /etc/apt/apt.conf.d/99-fork-ubuntu-sources-only > /dev/null
+
       # The Linux archive ships libatomic.so.1 and points t3's RUNPATH at it.
       - name: Install patchelf
         if: inputs.cli_archive && inputs.platform == 'linux'
