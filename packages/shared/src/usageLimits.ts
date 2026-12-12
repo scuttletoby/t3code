@@ -23,6 +23,9 @@ import {
 
 import * as DateTime from "effect/DateTime";
 
+import { forkAccountOrderSelection } from "./fork/accountOrderSelection.ts"; // Fork (account order)
+import { weeklyCappedMember } from "./fork/weeklyCap.ts"; // Fork (weekly cap)
+export * from "./fork/weeklyCap.ts"; // Fork (weekly cap)
 import { isMachineLocalUrlHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
@@ -164,6 +167,8 @@ export function resolveNewThreadModelSelection(input: {
 }) {
   const selection = input.explicitSelection ?? input.defaultSelection;
   const unchanged = { selection, fallback: null };
+  const forkOrdered = forkAccountOrderSelection(input, providerAccountIdentity); // Fork (account order)
+  if (forkOrdered !== null) return forkOrdered; // Fork (account order)
   if (input.explicitSelection || !selection || !input.fallbackSelection) return unchanged;
   const provider = input.providers.find((entry) => entry.instanceId === selection.instanceId);
   const window = exhaustedUsageWindow(provider, input.now, selection.model);
@@ -806,6 +811,8 @@ function poolKey(driver: ServerProvider["driver"], window: ServerProviderUsageWi
 }
 
 function poolMember(account: LimitAccount, reported: ServerProviderUsageWindow, now: number) {
+  const weeklyCapped = weeklyCappedMember(account, reported, now); // Fork (weekly cap)
+  if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)
   const spentWeekly =
     reported.kind === "session"
       ? account.limits.windows.find(
@@ -1353,3 +1360,6 @@ export function collectProviderUsageLimits(
   }
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
 }
+
+// Fork: the fleet usage views read it (upstream's export was removed as unused).
+export { providersWithLimits };
