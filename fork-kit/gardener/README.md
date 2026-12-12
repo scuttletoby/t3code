@@ -234,6 +234,20 @@ All report only, and none needs root. Options as in each script's header.
   next run goes on. A GitHub error fails the check and writes nothing; an old, broken or other-repository cache (one
   holding a time that is not a valid time, too) is read as empty and rewritten, a newer one is not used and not
   overwritten. Never fixes.
+- **queue-wait**: how long the project's own repository's pull requests waited in the merge queue: the ones merged
+  in the last `days` (7, from today's UTC date; `branch`: only those into one base branch) and the open ones waiting
+  now. A pull request waits while it carries the queue's `label` (default `fork:merge-ready`, the merge conveyor's);
+  its wait is the time it carried it, added up over every time it was put on and taken off, until its merge (an open
+  one: until now). One merged without the label went around the queue: counted, not timed. `queue-wait.summary`
+  (info) gives the merged ones that waited (median, longest), the ones merged around the queue and the open ones
+  waiting now (longest). With `maxMinutes` (off by default) a merged one that waited longer is a warning
+  (`queue-wait.pr-over`, `#N`), and so is an open one that has (`queue-wait.waiting`, `#N`), each with the command
+  that shows the conveyor's notices on it. GitHub: `gh api rate_limit` (free), then GraphQL searches of 100 pull
+  requests a call, each with its label events (a week of the fork's 130 merges is 3 calls, about 12 s); none below
+  `minRemaining` (200) GraphQL points left this hour (`queue-wait.partial`, warn). Nothing is kept between runs, so
+  a run that stops half-way leaves nothing and the next one reads again. What GitHub does not give (over 1000
+  search results, over 100 label events on one pull request) is left out and reported (`queue-wait.partial`). A
+  GitHub error fails the check. Never fixes.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.
