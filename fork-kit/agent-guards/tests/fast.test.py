@@ -81,7 +81,7 @@ def slow_event(hook):
     if hook == 'memory-index-guard':
         return json.dumps({'hook_event_name': 'PreToolUse', 'tool_name': 'Write',
                            'tool_input': {'file_path': '/x/MEMORY.md'}}).encode()
-    return event({'capacity-pipe-guard': 't3-capacity 1 && x', 'leak-guard': 'gh pr view 1'}.get(hook, 'pnpm test'))
+    return event({'capacity-pipe-guard': 't3-capacity 1 && x', 'leak-guard': 'gh api x'}.get(hook, 'pnpm test'))
 
 
 class QuickCopyTest(unittest.TestCase):
@@ -610,11 +610,21 @@ sys.exit(fast.main(''')
                 self.assertEqual((r.returncode, r.stdout), (1, b''))
                 self.assertIn(b'FileNotFoundError', r.stderr)
 
+    def short_guard(self):
+        """actions-disable-guard with a 5 s budget, so that a test does not wait 30."""
+        with open(os.path.join(fx.BIN, 'actions-disable-guard'), encoding='utf-8') as f:
+            text = f.read()
+        self.assertIn('\nBUDGET = 30.0\n', text)
+        path = os.path.join(self.tmp, 'actions-disable-guard')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text.replace('\nBUDGET = 30.0\n', '\nBUDGET = 5.0\n', 1))
+        return path
+
     def test_a_slow_start_never_refuses_a_command_the_fast_path_passes(self):
         """The process is held up 5.5 s before it reads its event (a machine under memory pressure; the event is
-        waiting on stdin): past the guard's 5 s budget, the plain command still passes (the fast check never looks at
+        waiting on stdin): past the guard's budget, the plain command still passes (the fast check never looks at
         the clock)."""
-        hook = os.path.join(fx.BIN, 'actions-disable-guard')
+        hook = self.short_guard()
         with subprocess.Popen([sys.executable, '-I', '-B', '-c', fx.FAST_RUNNER, fx.LIB, fx.NO_MACHINE,
                                str(os.geteuid()), hook], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=self.env) as p:
@@ -629,9 +639,9 @@ sys.exit(fast.main(''')
 
     def test_an_event_that_never_comes_gets_the_guards_own_refusal_in_time(self):
         """Fix round 1 of #1119: the fast path reads stdin under its own alarm (FAST_BUDGET), as the guard does. A
-        stdin that is never closed goes to the guard, which refuses with its own message well inside the hook's
-        10 s (as it does when started as before), instead of hanging until Claude Code ends the hook."""
-        hook = os.path.join(fx.BIN, 'actions-disable-guard')
+        stdin that is never closed goes to the guard, which refuses with its own message at its budget
+        (as it does when started as before), instead of hanging until Claude Code ends the hook."""
+        hook = self.short_guard()
         start = time.monotonic()
         with subprocess.Popen([sys.executable, '-I', '-B', '-c', fx.FAST_RUNNER, fx.LIB, fx.NO_MACHINE,
                                str(os.geteuid()), hook], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
