@@ -80,7 +80,8 @@ describe`), the agent's settings, the units (and the seed service's last result)
 against the machine file (text, mode and root owner), the runner users (each must exist, have no login shell, a
 locked password, a uid other than 0, its own group only (the main group is the group named after the user, and no
 other), no home that is there (`/nonexistent`) and no line in `cron.allow`/`at.allow`; and it names a user the kit
-made that a smaller `slots` no longer uses) and IPv4 forwarding.
+made that a smaller `slots` no longer uses), IPv4 forwarding and that the jobs' `/usr/bin/python3` imports PyYAML
+(`python3-yaml`; without it `fork-ci/actions/job-changed` counts every workflow edit as changed).
 
 A `fork-runner-N` user made by hand before the install is used, but only when it passes the same checks (no login
 shell, locked password, uid not 0, its own group only, no home that is there, not in an allow file; the launcher

@@ -1195,15 +1195,17 @@ class Desk(unittest.TestCase):
         self.write(self.path('/opt/fork-fleet/hook.sh'), '#!/bin/bash\nevil\n', 0o755)
         self.write(self.path('/proc/sys/net/ipv4/ip_forward'), '0\n')
         os.unlink(os.path.join(self.fakes, 'users'))
+        self.write(os.path.join(self.fakes, 'fail'), 'job-python\n')   # the jobs' python3 has no PyYAML (#929 item 7)
         code, out, _ = self.run_main('check')
         self.assertEqual(code, 1)
         for line in ('FAIL  kit  /opt/fork-fleet/hook.sh: differs', 'FAIL  vsock  closed: open',
                      'FAIL  agent-settings  bad settings', 'FAIL  unit  fork-fleet-desk-agent.service',
                      'PASS  unit  t3code-fleet-refresh.timer', 'PASS  unit  t3code-fleet-seed.timer',
                      'FAIL  unit  t3code-fleet-seed.service last run: exit-code', 'FAIL  template',
-                     'FAIL  runner-user  fork-runner-1', 'FAIL  ip-forward'):
+                     'FAIL  runner-user  fork-runner-1', 'FAIL  ip-forward',
+                     'FAIL  job-python  /usr/bin/python3 cannot import yaml: install python3-yaml'):
             self.assertIn(line, out)
-        self.assertTrue(out.endswith('9 FAIL\n'), out)
+        self.assertTrue(out.endswith('10 FAIL\n'), out)
 
     def test_check_fails_on_a_drop_in_and_on_settings_the_machine_file_no_longer_gives(self):
         self.assertEqual(self.install()[0], 0)

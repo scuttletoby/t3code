@@ -863,6 +863,10 @@ already have:
 
 - `git`, `curl`, `unzip`, `python3` (3.8 or later, at `/usr/bin/python3`),
   `pkg-config` and a C/C++ toolchain;
+- PyYAML for that `python3` (`python3-yaml`): `fork-ci/actions/job-changed`
+  reads workflows with it and, without it, counts every workflow edit as
+  changed, so the jobs it guards rebuild (`desk-install check` says FAIL for
+  `job-python`);
 - `node` on the `PATH` (any current LTS, such as the distribution's `nodejs`):
   some steps run a Node.js script before the setup action, as Test's shard
   picker does (GitHub-hosted runners have it built in);

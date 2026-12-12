@@ -60,6 +60,7 @@ FOREIGN = (OPT + '/fork-fleet-launch.sh', ETC + '/launch.conf', ETC + '/desk.con
            *(f'{UNIT_DIR}/{u}' for u in UNITS))
 CMD = {k: [k] for k in ('useradd', 'userdel', 'loginctl', 'systemctl', 'sysctl', 'ssh-keygen', 'ip', 'nft', 'bash',
                         'id', 'getent')}
+CMD['job-python'] = ['/usr/bin/python3']   # the python3 jobs run (.github/fork-fleet.md, "What jobs need on the host")
 NOLOGIN = ('/usr/sbin/nologin', '/sbin/nologin', '/bin/false', '/usr/bin/false')
 CMD['python3'] = ['/usr/bin/python3']
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C.UTF-8'}
@@ -757,6 +758,13 @@ def check():
     except OSError:
         forward = False
     row(forward, 'ip-forward', 'IPv4 forwarding is on (the runners\' namespaces need it)')
+    try:   # fork-ci job-changed fails closed without PyYAML: every workflow edit then rebuilds every job it guards
+        yaml = run('job-python', '-I', '-c', 'import yaml', check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        yaml = False
+    row(yaml, 'job-python', '/usr/bin/python3 imports yaml (PyYAML: fork-ci job-changed reads workflows with it)'
+        if yaml else '/usr/bin/python3 cannot import yaml: install python3-yaml (without it fork-ci job-changed '
+        'counts every workflow edit as changed, so the jobs it guards rebuild)')
     fails = rows.count(False)
     print('ALL PASS' if not fails else f'{fails} FAIL')
     return 0 if not fails else 1
