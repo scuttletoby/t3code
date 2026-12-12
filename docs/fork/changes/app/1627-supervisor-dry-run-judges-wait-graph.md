@@ -1,0 +1,5 @@
+- Change: Supervisor dry run: every minute the server reads its threads, runs, delegated tasks and their delivery, open waits, PR watches and links, samples each running run's progress (events, CPU time, bytes written), and judges the wait graph; `wait_list` and the fleet view show what it would send (a stalled, dead or unreported child, a wait nobody can receive, a PR that will not move). It sends nothing, wakes nobody and changes nothing.
+- Why: About eight watchers each kept their own ledger and none could say which running thing is stuck; the dry run shows the supervisor's events before any of them is delivered.
+- Setting: `server.waitFor`
+- Default: off
+- PR: [#1627](https://github.com/scuttletoby/t3code/issues/1627)
