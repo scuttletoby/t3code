@@ -265,6 +265,7 @@ class Desk(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(out.endswith('ALL PASS\n'), out)
         self.assertIn('PASS  vsock  closed', out)
+        self.assertIn('PASS  pyyaml', out)
 
     def test_runs_again_and_changes_nothing(self):
         self.assertEqual(self.install()[0], 0)
@@ -1194,6 +1195,7 @@ class Desk(unittest.TestCase):
         self.write(os.path.join(self.fakes, 'result'), 'exit-code\n')   # the seed service failed its last run
         self.write(self.path('/opt/fork-fleet/hook.sh'), '#!/bin/bash\nevil\n', 0o755)
         self.write(self.path('/proc/sys/net/ipv4/ip_forward'), '0\n')
+        self.write(os.path.join(self.fakes, 'fail'), 'pyyaml\n')   # import yaml fails
         os.unlink(os.path.join(self.fakes, 'users'))
         code, out, _ = self.run_main('check')
         self.assertEqual(code, 1)
@@ -1201,9 +1203,10 @@ class Desk(unittest.TestCase):
                      'FAIL  agent-settings  bad settings', 'FAIL  unit  fork-fleet-desk-agent.service',
                      'PASS  unit  t3code-fleet-refresh.timer', 'PASS  unit  t3code-fleet-seed.timer',
                      'FAIL  unit  t3code-fleet-seed.service last run: exit-code', 'FAIL  template',
-                     'FAIL  runner-user  fork-runner-1', 'FAIL  ip-forward'):
+                     'FAIL  runner-user  fork-runner-1', 'FAIL  ip-forward',
+                     'FAIL  pyyaml  PyYAML is missing: apt-get install python3-yaml'):
             self.assertIn(line, out)
-        self.assertTrue(out.endswith('9 FAIL\n'), out)
+        self.assertTrue(out.endswith('10 FAIL\n'), out)
 
     def test_check_fails_on_a_drop_in_and_on_settings_the_machine_file_no_longer_gives(self):
         self.assertEqual(self.install()[0], 0)
