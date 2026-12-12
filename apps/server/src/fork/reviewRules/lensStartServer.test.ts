@@ -958,15 +958,16 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       }),
     );
 
-    it.effect("fork-ci-result required: the full run is read from its check run's notices", () =>
+    // A pull request's own green run is enough: lens_arm does not read which tests the run chose, so a
+    // run that tested only the chosen tooling tests arms as a full one does.
+    it.effect("fork-ci-result required: a green run arms, whichever tests it chose", () =>
       Effect.gen(function* () {
-        for (const [scope, state] of [
-          ["all", "armed"],
-          ["chosen", "refused"],
-        ] as const) {
+        for (const scope of ["all", "chosen"] as const) {
           const gh = github(HEAD);
+          const notices: Array<string> = [];
           const script: Script = (command, args, stdin) => {
             if (args[1] === "repos/owner/repo/check-runs/31/annotations?per_page=100") {
+              notices.push(args[1]);
               return { stdout: JSON.stringify([{ title: "tooling tests", message: scope }]) };
             }
             if (args[1]?.includes("/check-runs?check_name=fork-ci-result&")) {
@@ -981,8 +982,9 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           };
           const built = yield* make(script, orchestrator()).server;
           const result = yield* built.arm({ threadId: THREAD, projectId: PROJECT, pr: 7 });
-          assert.strictEqual(result.state, state, result.next);
-          assert.lengthOf(gh.merges, state === "armed" ? 1 : 0);
+          assert.strictEqual(result.state, "armed", `${scope}: ${result.next}`);
+          assert.deepStrictEqual(gh.merges, [[...MERGE, "--match-head-commit", HEAD]]);
+          assert.deepStrictEqual(notices, []);
         }
       }),
     );

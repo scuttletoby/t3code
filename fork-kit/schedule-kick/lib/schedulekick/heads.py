@@ -1,18 +1,18 @@
 """heads: every trusted head gets a run (fork-kit/schedule-kick/README.md, Heads).
 
-GitHub drops the event of a workflow that is switched off at the time, so a pull request head (or the default
-branch's tip) can end up with no run at all, and nothing ever tests it. Each tick, for each `heads` entry of the
-config, this makes one GraphQL call: the default branch's tip and the open pull requests (the 100 most recently
-updated), each head commit with the GitHub Actions check suites on it. A head counts only when it is trusted: the
-default branch's tip, or the head of a pull request from a branch of this same repository (a pull request from
-another fork is never dispatched). A head that has a run of the entry's workflow (any event, any state: one that
+GitHub drops the event of a workflow that is switched off at the time, so a pull request head can end up with no
+run at all, and nothing ever tests it. Each tick, for each `heads` entry of the config, this makes one GraphQL call:
+the open pull requests (the 100 most recently updated), each head commit with the GitHub Actions check suites on it.
+A head counts only when it is trusted: the head of a pull request from a branch of this same repository (a pull
+request from another fork is never dispatched). The default branch's tip is never sent (#1858): a run of every merge
+is the compute a daily full run saves. A head that has a run of the entry's workflow (any event, any state: one that
 ran is enough here) needs nothing. One without:
 
 1. first seen now: recorded, nothing sent (GitHub's own run may still be on its way);
 2. seen less than graceMinutes ago: wait;
 3. else one workflow_dispatch on its branch with inputs ref=<the head's commit> and head=true (the workflow's head
-   run: it tests the run's own commit, where its checks land), at most maxPerPass a pass, the default branch first,
-   then the pull requests updated last first. The head is recorded as sent before the call, so it is sent once.
+   run: it tests the run's own commit, where its checks land), at most maxPerPass a pass, the pull requests updated
+   last first. The head is recorded as sent before the call, so it is sent once.
 
 A sent head whose run does not show within LOST_MINUTES is reported once ("lost", also through the alert channel)
 and not sent again: something else is wrong (a dispatch GitHub took and dropped, or a pass stopped between
@@ -92,7 +92,7 @@ def _run_of(commit, workflow_path):
 
 
 def snapshot(data, repo, workflow):
-    """(heads, notes) from one GraphQL answer: the trusted heads, the default branch first, one per commit."""
+    """(heads, notes) from one GraphQL answer: the trusted pull request heads, one per commit."""
     r = data.get('repository') if isinstance(data, dict) else None
     if not isinstance(r, dict) or str(r.get('nameWithOwner', '')).lower() != repo.lower():
         raise ApiError(f'GraphQL for {repo}: no such repository in the answer')
@@ -109,10 +109,8 @@ def snapshot(data, repo, workflow):
         seen.add(sha)
         heads.append(Head(branch, sha, what, has))
 
-    default = r.get('defaultBranchRef')
-    target = default.get('target') if isinstance(default, dict) else None
-    if isinstance(target, dict) and isinstance(default.get('name'), str):
-        add(default['name'], target.get('oid'), default['name'], target)
+    # The default branch's tip is not sent (#1858): a full run of every merge was the compute GitHub blocked the fork
+    # for, and a daily full run on it (the project's own schedule) covers it.
     prs = r.get('pullRequests')
     if not isinstance(prs, dict) or not isinstance(prs.get('nodes'), list):
         raise ApiError(f'GraphQL for {repo}: no pull request list in the answer')

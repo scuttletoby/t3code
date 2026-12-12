@@ -26,9 +26,9 @@ name: Fork Windows tests
 # Test step lists the failing files. A leg that hits its 45 minutes shows as
 # cancelled. To try one package or file on Windows, run upstream's commands in
 # the Test step on a branch that changes this file, never on main.
+# By hand only since the fork CI cleanup: upstream says nothing passes on Windows yet, so a
+# nightly red report was compute for nothing.
 on:
-  schedule:
-    - cron: "41 2 * * *"
   workflow_dispatch:
 
 permissions:
