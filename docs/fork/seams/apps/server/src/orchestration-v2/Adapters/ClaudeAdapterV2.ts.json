@@ -33,8 +33,6 @@
   ],
   "announced": {
     "since": "2026-12-12",
-    "added": [
-      "...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads"
-    ]
+    "added": ["...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads"]
   }
 }
