@@ -394,6 +394,7 @@ class Caps(Base):
                                                'options': [{'id': 'effort', 'value': 'high'}],
                                                'environmentId': 'env-north'})
         self.assertIn('Brief for w1.', b['task']['task'])   # another machine: the brief goes inline
+        self.assertIn('at most five short lines', b['task']['task'])
         self.assertEqual((b['task']['role'], b['task']['isolation']), ('worker', 'worktree'))
         rec = json.load(open(os.path.join(self.q, 'started', 'w1.json')))
         self.assertEqual((rec['taskId'], rec['machine']), ('task-1', 'north'))
@@ -2530,30 +2531,53 @@ class IdleAlarm(Base):
     def alarm_lines(self):
         return [l for l in self.log_lines() if 'idle alarm' in l]
 
-    def test_three_idle_runs_send_one_message_then_at_most_every_15_minutes(self):
+    def test_three_idle_runs_send_one_message_per_idle_streak(self):
         self.runs(2)
         self.assertEqual(self.w.api.notified, [])
         self.runs(1, start=2)
         self.assertEqual(len(self.w.api.notified), 1)
         parent, rid, text = self.w.api.notified[0]
         self.assertEqual(parent, 'thread-orch')
-        self.assertTrue(rid.startswith('idle-alarm:'))
+        self.assertEqual(rid, f'idle-alarm:{int(NOW.timestamp())}')    # the streak's start, not the alarm's time
         self.assertIn('slots idle: local 3/3 agents (2/2 writers) free since 2026-11-21T12:00:00Z', text)
         self.assertIn('queue+backlog empty for those machines', text)
         self.assertNotIn('north', text)
-        self.runs(14, start=3)                              # still idle: no second message inside 15 minutes
+        self.runs(40, start=3)                              # still idle: the same streak, no second message
         self.assertEqual(len(self.w.api.notified), 1)
-        self.runs(1, start=17)
+        self.busy_run(43)
+        self.runs(3, start=44)                              # a new streak: one more, with its own request id
+        self.assertEqual([n[1] for n in self.w.api.notified[1:]], [f'idle-alarm:{int(NOW.timestamp()) + 44 * 60}'])
+        self.busy_run(47)
+        self.runs(4, start=48)                              # another one at once: 15 minutes between two alarms
         self.assertEqual(len(self.w.api.notified), 2)
         self.assertEqual(len(self.alarm_lines()), 2)        # every alarm is logged
         self.assertTrue(all('idle alarm sent to thread-orch' in l for l in self.alarm_lines()))
         # idleAlarm.to: each parent named there gets it; a settled one is skipped, and the log says so
         self.cfg['idleAlarm'] = {'to': ['thread-orch', 'thread-reviews']}
         self.w.api.own, self.w.api.settled_ids = {'thread-reviews': []}, {'thread-orch'}
-        self.runs(1, start=33)
+        self.runs(1, start=62)
         self.assertEqual([n[0] for n in self.w.api.notified[2:]], ['thread-reviews'])
         self.assertTrue(any('idle alarm NOT sent to thread-orch: its parent thread thread-orch was settled' in l
                             for l in self.alarm_lines()))
+
+    def busy_run(self, minute):
+        self.w.api.live = [{'taskId': f't{i}', 'status': 'running', 'live': True, 'environmentId': None}
+                           for i in range(3)]
+        self.runs(1, start=minute)
+        self.w.api.live = []
+
+    def test_an_item_that_is_queued_but_not_ready_is_work_for_its_machines(self):
+        self.w.prs[7] = pending()
+        for ready in ({'type': 'pr-green', 'pr': 7}, {'type': 'pr-merged', 'pr': 7}):
+            with self.subTest(ready=ready):
+                path = self.item('w1', readyWhen=ready)
+                self.runs(5)
+                self.assertEqual((self.w.api.notified, self.started_ids()), ([], []))
+                os.remove(path)
+        self.item('w2', machines=['north'], readyWhen={'type': 'pr-green', 'pr': 7})   # no work for local
+        self.runs(3, start=5)
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('slots idle: local', self.w.api.notified[0][2])
 
     def test_a_busy_run_restarts_the_count(self):
         self.runs(2)
@@ -3595,17 +3619,21 @@ class AnyMachine(Base):
         self.assertIn(f'stopped: w1 on north: its retry was refused bad_request: task: Expected a string; check '
                       f'north\'s children, then delete {mk}', text)
 
-    def test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker(self):
+    def test_a_new_stopped_marker_is_told_once_and_logged_again_each_day(self):
         self.cfg['machines']['local']['maxAgents'] = 0
         self.cfg['machines']['north']['maxAgents'] = 1
+        self.w.api.notify_refuse = 'slots_full'
         mk = self.stop_w1()
-        for m in (2, 3, 4):                                       # north idle: its one slot is free
+        self.assertTrue(any('NOT delivered to thread-orch' in l and 'w1 on north' in l for l in self.log_lines()))
+        self.w.api.notify_refuse = None
+        for m in (2, 3, 4, 5):                                    # tried again until T3 takes it, then never again
             self.w.now = lambda m=m: NOW + datetime.timedelta(minutes=m)
             self.run_filler()
-        self.assertEqual(len(self.w.api.notified), 1)
-        text = self.w.api.notified[0][2]
-        self.assertIn('slots idle: north 1/1 agents', text)
-        self.assertIn(f'stopped (a person looks): w1 on north, retry refused bad_request; delete {mk}', text)
+        self.assertEqual(len(self.w.api.notified), 1)             # and no idle alarm: w1 is work for north
+        parent, rid, text = self.w.api.notified[0]
+        self.assertEqual((parent, rid), ('thread-orch', f'stopped:w1:{int(NOW.timestamp()) + 60}'))
+        self.assertIn('[slot filler] w1 on north: its retry was refused bad_request', text)
+        self.assertIn(f'then delete {mk}', text)
         lines = lambda: [l for l in self.log_lines() if 'stopped asking for w1 on north' in l]
         self.assertEqual(len(lines()), 1)
         for m in (60, 600):                                       # the same day: no new line
@@ -3723,6 +3751,7 @@ class AnyMachine(Base):
             iid = f'stopped-item-with-a-long-name-{i:02d}'
             with open(os.path.join(d, iid + '.json'), 'w') as f:
                 json.dump(dict(intent, item=dict(intent['item'], id=iid)), f)
+        self.w.api.notified.clear()
         f = sf.Filler(self.cfg, self.w)
         f.waiting_repeats = [(f'backlog/r{i}.json', [], 'repeats every 60 min, next after 2026-11-21T13:00:00Z')
                              for i in range(40)]
@@ -4164,6 +4193,11 @@ class FixRed(Base):
         self.assertTrue(any('not queueing a fix-red writer for PR #7' in l and '2 fix-red runs' in l for l in lines))
         self.assertIn('fix-red: PR #7 red on ccccccc: 2 fix-red runs on red heads already (fix-red-7-a1b2c3d, '
                       'fix-red-7-bbbbbbb); not queued again: look at it by hand', self.status_text())
+        self.w.prs[7] = red('d' * 40)                    # another red head: the same pull request, told already
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [
+            ('thread-orch', 'fix-red-max:7:2', '[slot filler] PR #7: fork-ci-result failed on ccccccc after 2 fix-red '
+             'runs (the most, fixRed.maxRuns), so no other is queued. Look at it by hand.')])
 
     def test_a_rerun_keeps_it_waiting_and_green_or_a_new_head_or_a_closed_pr_cancels_it(self):
         self.cfg['machines']['local']['maxWriters'] = 0      # nothing starts: the item stays queued
@@ -4794,12 +4828,25 @@ MUTATIONS = {
         "            text = alarm('; nothing else ready for those machines (repeats waiting below)' if False\n",
         'IdleAlarm.test_the_alarm_names_a_repeating_item_that_only_waits_for_its_gap'),
     'the alarm waits for its runs': (
-        "        ripe = [n for n, v in idle.items() if v['passes'] >= passes]\n",
-        "        ripe = list(idle)\n",
-        'IdleAlarm.test_three_idle_runs_send_one_message_then_at_most_every_15_minutes'),
+        "        ripe = [n for n, v in idle.items() if v['passes'] >= passes and not v.get('told')]\n",
+        "        ripe = [n for n, v in idle.items() if not v.get('told')]\n",
+        'IdleAlarm.test_three_idle_runs_send_one_message_per_idle_streak'),
+    'one alarm per idle streak': (
+        "if v['passes'] >= passes and not v.get('told')]\n", "if v['passes'] >= passes]\n",
+        'IdleAlarm.test_three_idle_runs_send_one_message_per_idle_streak'),
+    'an item that is not ready is work': (
+        "                self.note(key, f'waiting {it[\"id\"]}: {why}')\n                waits(it)\n",
+        "                self.note(key, f'waiting {it[\"id\"]}: {why}')\n",
+        'IdleAlarm.test_an_item_that_is_queued_but_not_ready_is_work_for_its_machines'),
+    'a message is told once': (
+        "        if rid in told:\n", "        if False:\n",
+        'AnyMachine.test_a_new_stopped_marker_is_told_once_and_logged_again_each_day'),
+    'fix-red: told past maxRuns': (
+        "                if len(runs) >= max_runs:\n", "                if False:\n",
+        'FixRed.test_one_per_head_a_new_head_gets_another_and_two_red_runs_are_listed_in_status'),
     'the alarm debounce': (
         "0 <= now.timestamp() - last < every", "False",
-        'IdleAlarm.test_three_idle_runs_send_one_message_then_at_most_every_15_minutes'),
+        'IdleAlarm.test_three_idle_runs_send_one_message_per_idle_streak'),
     'no alarm without usage': (
         "            if self.capacity(name, 'other') or self.startable(name):\n",
         "            if self.capacity(name, 'other'):\n",
@@ -4844,7 +4891,7 @@ MUTATIONS = {
     'the idle alarm names stopped markers': (
         "                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)\n",
         "                return text\n",
-        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+        'AnyMachine.test_the_idle_alarm_puts_what_a_person_does_first_when_cut'),
     'a half-written marker is no marker': (
         "        return self.queue_files(self.inflight_dir)\n",
         "        return [os.path.join(self.inflight_dir, n) for n in os.listdir(self.inflight_dir)]\n",
@@ -4875,11 +4922,11 @@ MUTATIONS = {
     'a stopped marker is logged again each day': (
         "if daily and str(st.get('at') or '')[:10] != day else '')",
         "if False else '')",
-        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
-    'a stopped item is no work for an idle machine': (
-        "            if it['id'] in self.stopped:\n",
-        "            if False:\n",
-        'AnyMachine.test_the_idle_alarm_and_a_daily_log_line_name_a_stopped_marker'),
+        'AnyMachine.test_a_new_stopped_marker_is_told_once_and_logged_again_each_day'),
+    'a stopped item is work for its machines': (
+        "                waits(it)\n                continue      # never starts by itself",
+        "                continue      # never starts by itself",
+        'AnyMachine.test_a_new_stopped_marker_is_told_once_and_logged_again_each_day'),
     'every form of a home path is a path': (
         "((?:~|\\$HOME|\\$\\{HOME\\})(?:/[\\w.@+-]+)+|", "((?:~)(?:/[\\w.@+-]+){2,}|",
         'AnyMachine.test_every_form_of_a_home_path_and_a_link_to_a_server_file_are_refused'),

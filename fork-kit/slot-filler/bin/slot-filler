@@ -43,9 +43,11 @@ Each run (one at a time: a flock; a second run exits at once):
     moved to the cancelled folder (marked as ours); one dropped by hand (moved there, or deleted) is not queued
     again for that head;
  7. counts idle machines: free agent slots that no ready queue or backlog item fits, while a usage meter would
-    let an account start there. After idleAlarm.passes such runs in a row (3) it sends each parent of idleAlarm.to
+    let an account start there. An item that waits (readyWhen, a stopped marker) is work too: no alarm for the
+    machines it may run on. After idleAlarm.passes such runs in a row (3) it sends each parent of idleAlarm.to
     (default: the config's parentThreadId; a settled or gone one is skipped) ONE message
-    (POST /api/fork/delegate/notify), at most every idleAlarm.everyMinutes (15), and logs every alarm.
+    (POST /api/fork/delegate/notify) per idle streak, two alarms at least idleAlarm.everyMinutes (15) apart;
+ 8. tells the parent once, in the run that sees it, about each new stopped marker and each PR past fixRed.maxRuns.
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
 `slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
 the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
@@ -67,10 +69,12 @@ import t3_api, t3_codex_usage  # noqa: E402
 KINDS = ('writer', 'lens', 'other')
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
+RESULT_RULE = ('\n\nYour final result goes to your parent thread: at most five short lines (what, PR and SHA, state, '
+               'anything the parent must do). Details go in the pull request or a comment, not in the result.')
 DEFAULT_TASK = ('Act as the {kind} sub-agent for this task.\n\n'
-                'Read {brief} fully and do what it says. It is your whole brief.')
+                'Read {brief} fully and do what it says. It is your whole brief.' + RESULT_RULE)
 INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief follows (from {brief}, a file on the '
-               'machine that queued this task).\n\n{preamble}{text}')
+               'machine that queued this task).\n\n{preamble}{text}' + RESULT_RULE)
 # A path in an inlined brief: absolute (two parts or more), or under the home folder (~/, $HOME/, ${HOME}/, one part
 # or more). When it is a file on this machine, the other machine cannot read it. A shell-quoted "$HOME"/x is read as
 # $HOME/x, and a path is also tried with each next word after a space (`$HOME/my notes.md`), up to PATH_SPACES words.
@@ -1302,6 +1306,7 @@ class Filler:
         self.requests_dir = os.path.join(self.state, 'requests')
         self.notes_path = os.path.join(self.state, 'notes.json')
         self.autostep_path = os.path.join(self.state, 'autostep.json')
+        self.told_path = os.path.join(self.state, 'told.json')
         try:
             self.notes = read_json(self.notes_path)
             if not isinstance(self.notes, dict):
@@ -1348,6 +1353,31 @@ class Filler:
             self.notes[key] = line
             self.notes_changed = True
             self.log(line)
+
+    def tell(self, rid, parent, text):
+        """One message to `parent` per request id: told.json keeps the ids T3 took, so it is never sent again. One T3
+        did not take is tried again on the next run. For a settled or gone parent the config's gets it."""
+        try:
+            told = read_json(self.told_path)
+        except (OSError, ValueError):
+            told = {}
+        told = told if isinstance(told, dict) else {}
+        if rid in told:
+            return
+        if self.parent_hold(parent):
+            parent = self.cfg['parentThreadId']
+        why = self.parent_hold(parent)
+        if not why:
+            try:
+                ans = self.w.api.notify(parent, rid, text[:NOTIFY_MAX])
+                if isinstance(ans, dict) and ans.get('state') == 'sent':
+                    write_json(self.told_path, dict(told, **{rid: iso(self.w.now())}))
+                    self.log(f'told {parent}: {text}')
+                    return
+                why = str(ans)[:160]
+            except ApiError as e:
+                why = str(e)
+        self.note(f'tell/{rid}', f'NOT delivered to {parent} ({why}), tried again each run: {text}')
 
     def save_notes(self):
         for k in [k for k in self.notes if k not in self.notes_seen]:
@@ -2097,6 +2127,14 @@ class Filler:
             if why:
                 stuck[sk] = {'head': head, 'why': why}
                 self.note(key, f'not queueing a fix-red writer for {pr}: {why}')
+                if len(runs) >= max_runs:
+                    parents = {w[4][0] for w in ws}    # as the writer's: fixRed's own, else the waiters' shared one
+                    own = fr if fr.get('parentThreadId') else {
+                        'parentThreadId': parents.pop() if len(parents) == 1 else None}
+                    self.tell(f'fix-red-max:{repo.replace("/", ".", 1) + "-" if other else ""}{n}:{len(runs)}',
+                              self.parent_of(own),
+                              f'[slot filler] {pr}: {check} failed on {head[:7]} after {len(runs)} fix-red runs (the '
+                              'most, fixRed.maxRuns), so no other is queued. Look at it by hand.')
                 continue
             template = expand(fr.get('brief'))
             if not isinstance(template, str) or not os.path.isabs(template) or not os.path.isfile(template):
@@ -4152,6 +4190,19 @@ class Filler:
                 out[iid] = (machine, st, path) if stopped else machine
         return out
 
+    def tell_stopped(self):
+        """One message per stopped marker, to its item's parent: only a person can clear it."""
+        for iid, (machine, st, path) in sorted(self.stopped.items()):
+            at = parse_time(st.get('at'))
+            try:
+                item = read_json(path)['item']
+            except (OSError, ValueError, KeyError):
+                continue                  # deleted just now
+            self.tell(f'stopped:{iid}:{int(at.timestamp()) if at else 0}', self.parent_of(item),
+                      f'[slot filler] {iid} on {machine}: its retry was refused {st.get("code")}: '
+                      f'{str(st.get("message"))[:200]}. Its first try may have started it, so it is not asked again: '
+                      f'check {machine}\'s children, then delete {path} (it then starts again with the same request id).')
+
     def markers(self):
         """The intent markers: inflight/<id>.json only. A write a stop cut short leaves <id>.json.tmp-<pid>
         (whole JSON, never renamed, no start asked yet): never a marker, removed by clean_tmp once old."""
@@ -4367,19 +4418,26 @@ class Filler:
 
     def fill(self, items, counts, pinned, full, wanted):
         """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
-        per machine, the kinds of the ready items that could run there (the idle alarm reads it). Returns the
+        per machine, the kinds of the ready items that could run there, and 'waiting' for one that is not ready
+        yet (the idle alarm reads it). Returns the
         items that did not start because a machine backs off for them (or refused them just now): [(item, the
         first such machine)], so the queue pass can keep that slot from the backlog."""
         items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
         backing = []
         machines = set(self.cfg['machines'])
+
+        def waits(it):      # queued but not ready: work for each machine it may run on, so no idle alarm there
+            for name in it.get('machines') or machines:
+                if self.takes(name, it['kind']):
+                    wanted.setdefault(name, set()).add('waiting')
         for it, _, key, src, keep in items:
             if machines <= full | set(self.offline):
                 break
             if it['id'] in self.stopped:
                 m, _, p = self.stopped[it['id']]
                 self.note(key, f'waiting {it["id"]}: its start on {m} is stopped until someone deletes {p}')
-                continue      # never starts by itself: it is no work waiting for an idle machine
+                waits(it)
+                continue      # never starts by itself: tell_stopped told its parent
             if it['id'] in pinned:
                 self.note(key, f'waiting {it["id"]}: its start on {pinned[it["id"]]} has no clear answer yet; asked '
                           'again only there')
@@ -4393,6 +4451,7 @@ class Filler:
             why = self.ready(it)
             if why:
                 self.note(key, f'waiting {it["id"]}: {why}')
+                waits(it)
                 continue
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
@@ -4663,8 +4722,8 @@ class Filler:
 
     def idle_check(self, counts, wanted):
         """Machines with free slots that no ready item fits, while an account could start there: after `passes`
-        such runs in a row, one message to the parent, at most every `everyMinutes`. Writes idle.json only when
-        it changes (the run-of-idle-passes counter stops at `passes`)."""
+        such runs in a row, one message to the parent per idle streak (`told`), two alarms at least `everyMinutes`
+        apart. Writes idle.json only when it changes (the run-of-idle-passes counter stops at `passes`)."""
         enabled, passes, every = self.alarm_cfg()
         old = self.read_idle()
         prev = old.get('machines') if isinstance(old.get('machines'), dict) else {}
@@ -4678,7 +4737,7 @@ class Filler:
                 continue
             kinds = wanted.get(name, set())
             if kinds - {'writer'} or ('writer' in kinds and free_w > 0):
-                continue                                    # a ready item fits there: not idle, just waiting
+                continue                                    # a ready item fits there, or one waits: not idle
             if self.capacity(name, 'other') or self.startable(name):
                 continue                                    # low memory or no usage left: nothing could start
             p = prev.get(name) if isinstance(prev.get(name), dict) else {}
@@ -4686,11 +4745,13 @@ class Filler:
                           'since': p.get('since') or iso(now),
                           'free': (f'{free_a}/{max_a} agents ({free_w}/{max_w} writers)' if self.capped(name) else
                                    f'room for {free_a} agents ({free_w} writers) by memory')}
+            if p.get('told'):
+                idle[name]['told'] = True
         st = {'machines': idle}
         for k in ('lastAlarmAt', 'lastAlarm'):
             if k in old:
                 st[k] = old[k]
-        ripe = [n for n, v in idle.items() if v['passes'] >= passes]
+        ripe = [n for n, v in idle.items() if v['passes'] >= passes and not v.get('told')]
         last = old.get('lastAlarmAt')
         if enabled and ripe and not (isinstance(last, (int, float)) and 0 <= now.timestamp() - last < every):
             # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
@@ -4715,9 +4776,12 @@ class Filler:
                              f'{"item waits" if one else "items wait"}, cut here: the slot filler log names '
                              f'{"it" if one else "them"})')[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
-            rid = f'idle-alarm:{int(now.timestamp())}'
+            since = [parse_time(idle[n]['since']) or now for n in ripe]
+            rid = f'idle-alarm:{int(min(since).timestamp())}'    # the streak's: a retry is the same message
+            for n in ripe:
+                idle[n]['told'] = True
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one
-            old = st
+            old, sent = st, False
             # To each parent named in idleAlarm.to (default: the config's), one message; a settled or gone one is
             # skipped (it runs nothing that could queue work).
             for to in (self.cfg.get('idleAlarm') or {}).get('to') or [self.cfg['parentThreadId']]:
@@ -4728,6 +4792,7 @@ class Filler:
                         continue
                     ans = self.w.api.notify(to, rid, text)
                     ok = isinstance(ans, dict) and ans.get('state') == 'sent'
+                    sent = sent or ok
                     self.log(f'idle alarm sent to {to}: {text}' if ok else
                              f'idle alarm NOT delivered ({ans.get("code") if isinstance(ans, dict) else ans}: '
                              f'{str((ans or {}).get("message"))[:120] if isinstance(ans, dict) else ""}) to {to}: '
@@ -4735,6 +4800,10 @@ class Filler:
                 except ApiError as e:
                     self.log(f'idle alarm NOT delivered ({e}; a T3 without /api/fork/delegate/notify?) to {to}: '
                              f'{text}')
+            if not sent:                                    # nobody got it: tried again after everyMinutes
+                for n in ripe:
+                    del idle[n]['told']
+                write_json(self.idle_path, st)
         if st != old:
             write_json(self.idle_path, st)
 
@@ -4770,6 +4839,7 @@ class Filler:
         self.read_pending(children)
         pinned = self.pinned()
         self.stopped = self.pinned(stopped=True)
+        self.tell_stopped()
         # An unclear start may hold a slot there that T3 does not show yet. A stopped one holds none: the server
         # has answered it, so a task its first try made is a live child in T3 and is counted there.
         for name in self.pinned(stopped=False).values():
