@@ -5039,14 +5039,17 @@ class Memory(Base):
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
 
-    def test_this_machines_learned_cost_places_its_writers_and_linked_ones_keep_the_cold_cost(self):
+    def test_each_machines_learned_cost_places_its_writers_this_ones_from_its_kit_a_linked_ones_from_its_reading(self):
         self.w.learned = {'writer': 2048}
+        self.w.api.mem['env-north']['learnedCostMb'] = {'agent-writer': 2400}
         for i in range(1, 9):
             self.item(f'w{i}')
         self.run_filler()
-        # local: 8000 - 1024 kept free fits 3 x 2048 (learned); north: 6000 - 1024 fits 3 x 1536 (cold)
-        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 3)
-        self.assertTrue(any('waiting w7:' in l and '2048 MB needed' in l for l in self.log_lines()))
+        # local: 8000 - 1024 kept free fits 3 x 2048 (its kit); north: 6000 - 1024 fits 2 x 2400 (its reading),
+        # its first start pending at 2400 too, not at the cold 1536
+        self.assertEqual(sorted(self.machine_of(i) for i in self.started_ids()), ['local'] * 3 + ['north'] * 2)
+        self.assertTrue(any('waiting w6:' in l and '2048 MB needed' in l and '2400 MB needed' in l
+                            for l in self.log_lines()))
         self.assertEqual(self.w.learned_reads, 1)         # once per pass (the World keeps it for the run)
 
     def test_a_learned_cost_below_the_cold_one_never_lowers_it(self):
@@ -5070,7 +5073,13 @@ class Memory(Base):
         self.w.learned = {'writer': 2500}
         f = sf.Filler(self.cfg, self.w)
         self.assertEqual(f.cost_mb({'kind': 'writer'}, 'local'), 2500)     # a higher learned cost raises it
-        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)     # a linked machine keeps the config
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)     # no reading there yet: the config
+        # a linked machine's learned cost, from its reading: the same rule, and only a whole number above 0 counts
+        for sent, cost in ((2500, 2500), (1024, 2000), (True, 2000), ('2600', 2000), (2600.5, 2000), (-1, 2000)):
+            f.readings['north'] = {'availableMb': 6000, 'learnedCostMb': {'agent-writer': sent}}
+            self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), cost, sent)
+        f.readings['north'] = {'availableMb': 6000, 'learnedCostMb': ['agent-writer', 2500]}
+        self.assertEqual(f.cost_mb({'kind': 'writer'}, 'north'), 2000)
 
     def test_the_kit_is_read_once_per_run_however_many_passes(self):
         reads = []

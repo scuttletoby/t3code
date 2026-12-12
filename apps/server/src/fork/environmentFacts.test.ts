@@ -71,6 +71,8 @@ interface World {
   readonly settings?: ServerSettings | "unreadable";
   /** This server's `factsCommand` runs; `"missing"`: no runner here. Default: never asked. */
   readonly facts?: ((factsCommand: string) => Effect.Effect<FactsCommandResult>) | "missing";
+  /** The slot gate's last read of the host kit's learned agent costs. Default: none yet. */
+  readonly kitCosts?: Readonly<Record<string, number>>;
 }
 
 const settingsGoneAfterFirstRead = () => {
@@ -119,7 +121,10 @@ const layerWorld = (world: World) =>
     }),
     world.usage === "missing"
       ? Layer.empty
-      : Layer.mock(SlotGate.SlotGate)({ usage: world.usage ?? Effect.succeed(usageOf(1)) }),
+      : Layer.mock(SlotGate.SlotGate)({
+          usage: world.usage ?? Effect.succeed(usageOf(1)),
+          kitCosts: Effect.succeed(world.kitCosts ?? {}),
+        }),
     world.facts === "missing"
       ? Layer.empty
       : Layer.mock(FactsCommands)({
@@ -160,6 +165,7 @@ const readFacts = (world: World) =>
       readonly hostResources?: unknown;
       readonly placement?: Record<string, unknown>;
       readonly fileLinks?: unknown;
+      readonly agentCostMb?: unknown;
     };
   }).pipe(
     Effect.provide(
@@ -169,10 +175,13 @@ const readFacts = (world: World) =>
     ),
   );
 
-it.effect("this machine's read carries hostResources and placement, with the facts time", () =>
+it.effect("this machine's read carries hostResources, placement and its kit's agent costs", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(1_800_000_000_000);
-    const result = yield* readFacts({});
+    const result = yield* readFacts({ kitCosts: { "agent-writer": 2048, "agent-light": 384 } });
+    expect(result.agentCostMb).toEqual({ "agent-writer": 2048, "agent-light": 384 });
+    // No kit, or none read yet: left out, never an empty object.
+    expect((yield* readFacts({})).agentCostMb).toBeUndefined();
     expect(result.hostResources).toEqual(host);
     expect(result.placement).toEqual({
       labels: [],
