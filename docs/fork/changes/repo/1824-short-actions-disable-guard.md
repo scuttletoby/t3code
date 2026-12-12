@@ -1,0 +1,5 @@
+- Change: actions-disable-guard is a short guard (about 600 lines, half of it comments, instead of 10,800): it refuses only the plain ways to switch off a workflow or Actions (`gh workflow disable`, `gh api` to a workflow's disable path or a write to an Actions permissions path other than `enabled=true`, `curl`/`wget` to the same), `refuseScripts`, and agent sessions without this machine's hooks; text that only mentions them passes. `agent-guards approve` and the fast path's copy of the old guard are gone.
+- Why: proving what arbitrary shell will do by reading it could not be finished (holes kept appearing, fix rounds went on), and the guard refused real work and slowed every Bash call; the agents' login and keep-on carry the protection now (#1824, option A).
+- Setting: none (`actionsDisable.stateDir` and `actionsDisable.refuseScripts` as before).
+- Default: always.
+- PR: [#1824](https://github.com/scuttletoby/t3code/issues/1824)
