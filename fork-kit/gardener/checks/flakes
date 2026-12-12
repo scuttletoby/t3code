@@ -149,8 +149,8 @@ def tests_of(annotation):
         return []
     title = (annotation.get('title') or '').strip()
     if title:
-        first, sep, rest = title.partition(' > ')
-        return [(path, rest if sep and path.endswith(first) else title)]
+        first, sep, rest = title.partition(' > ')     # "[project] src/x.test.ts > describe > test"
+        return [(path, rest if sep and path.endswith(first.split(' ')[-1]) else title)]
     m = RUNNER_MESSAGE.fullmatch((annotation.get('message') or '').split('\n')[0].strip())
     if m and m.group('names'):
         names = [n.strip() for n in MORE_NAMES.sub('', m.group('names')).split(', ') if n.strip()]
@@ -172,9 +172,18 @@ def plural(n, word):
     return f'{n} {word}{"" if n == 1 else "s"}'
 
 
+def run_count(runs):
+    """The runs of {(run id, attempt)}: a job can fail in two attempts of one run."""
+    return len({r for r, _ in runs})
+
+
 def runs_text(runs):
-    shown = ', '.join(f'{r} (attempt {a})' for r, a in sorted(runs)[:SHOWN])
-    return shown + (f' and {len(runs) - SHOWN} more' if len(runs) > SHOWN else '')
+    attempts = {}
+    for r, a in sorted(runs):
+        attempts.setdefault(r, []).append(str(a))
+    shown = ', '.join(f'{r} (attempt{"s" if len(a) > 1 else ""} {", ".join(a)})' for r, a in
+                      list(attempts.items())[:SHOWN])
+    return shown + (f' and {len(attempts) - SHOWN} more' if len(attempts) > SHOWN else '')
 
 
 def main():
@@ -270,10 +279,11 @@ def main():
              f'{plural(len(flaky_runs), "run")} {window} passed only on a re-run of the same commit: '
              f'{plural(failed_jobs, "failed job")} passed on the re-run; {plural(len(tests), "test")} failed in them '
              f'({named} by name), {plural(sum(len(v) for v in bare.values()), "job")} with no test named')
-    for (path, name), seen in sorted(tests.items(), key=lambda kv: (-len(kv[1]['runs']), kv[0][0], kv[0][1] or '')):
+    order = sorted(tests.items(), key=lambda kv: (-run_count(kv[1]['runs']), kv[0][0], kv[0][1] or ''))
+    for (path, name), seen in order:
         rid, attempt = min(seen['runs'])
         what = f'{name} failed' if name else 'it failed'
-        text = (f'{what}, then passed on a re-run of the same commit, in {plural(len(seen["runs"]), "run")} '
+        text = (f'{what}, then passed on a re-run of the same commit, in {plural(run_count(seen["runs"]), "run")} '
                 f'({runs_text(seen["runs"])}; {", ".join(sorted(seen["jobs"]))}): {seen["line"]}')
         q = live.get((path, name)) if name else None
         if path in known:
@@ -284,11 +294,11 @@ def main():
             emit('flakes.test', 'warn', f'{text}; no list holds it', path,
                  f'open an issue to fix it and list the test in {paths["knownFlakes"]}; the failed attempt: '
                  f'gh run view {rid} -R {shlex.quote(repo)} --attempt {attempt} --log-failed')
-    for (workflow, job, step), runs in sorted(bare.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+    for (workflow, job, step), runs in sorted(bare.items(), key=lambda kv: (-run_count(kv[1]), kv[0])):
         rid, attempt = min(runs)
-        emit('flakes.job', 'warn' if len(runs) >= 2 else 'info',
+        emit('flakes.job', 'warn' if run_count(runs) >= 2 else 'info',
              f'job "{job}" of {workflow} failed at step "{step}" with no test named, then passed on a re-run, in '
-             f'{plural(len(runs), "run")} ({runs_text(runs)})', '',
+             f'{plural(run_count(runs), "run")} ({runs_text(runs)})', '',
              f'a runner or network fault, or a setup step that flakes: gh run view {rid} -R {shlex.quote(repo)} '
              f'--attempt {attempt} --log-failed')
     parts = [why] if why else []

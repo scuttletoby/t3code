@@ -33,18 +33,18 @@ DONE = note('.github', 'Process completed with exit code 1.')
 
 def data():
     """Run 11: Test Web 1 failed (a Vitest test), Fork kit tests 1 failed (the runner names four tests, two shown) and
-    fork-ci-result failed with them; all passed on attempt 2. Run 12: the same Vitest test again, and Test 2 failed in
-    its setup step (no test named). Run 13 passed at once: its jobs are never read. Run 14 (another day) re-ran a job
-    that had passed: nothing failed."""
+    fork-ci-result failed with them; all passed on attempt 2. Run 12: the same Vitest test again, in attempts 1 and 2
+    (the second with the browser project's title), and Test 2 failed in its setup step (no test named). Run 13 passed
+    at once: its jobs are never read. Run 14 (another day) re-ran a job that had passed: nothing failed."""
     return {
         'remaining': 4000,
-        'runs': {'2026-11-23': [run(11, 2), run(13, 1)], '2026-11-22': [run(12, 2)], '2026-11-21': [run(14, 2)]},
+        'runs': {'2026-11-23': [run(11, 2), run(13, 1)], '2026-11-22': [run(12, 3)], '2026-11-21': [run(14, 2)]},
         'jobs': {
             '11': [job(111, 1, 'Test Web 1', 'failure', 'Test'), job(112, 1, 'Fork kit tests 1', 'failure', 'Test'),
                    job(113, 1, 'fork-ci-result', 'failure', 'Check'), job(114, 2, 'Test Web 1'),
                    job(115, 2, 'Fork kit tests 1'), job(116, 2, 'fork-ci-result'), job(117, 1, 'Lint')],
             '12': [job(121, 1, 'Test Web 1', 'failure', 'Test'), job(122, 1, 'Test 2', 'failure', 'Install packages'),
-                   job(123, 2, 'Test Web 1'), job(124, 2, 'Test 2')],
+                   job(125, 2, 'Test Web 1', 'failure', 'Test'), job(123, 3, 'Test Web 1'), job(124, 2, 'Test 2')],
             '14': [job(141, 1, 'Lint'), job(142, 2, 'Lint')],
         },
         'notes': {
@@ -52,7 +52,10 @@ def data():
                                'Composer > bolds a word'),
                     note('.github', 'a warning', level='warning')],
             '112': [DONE, note(KIT, f'{KIT} failed (exit 1): T.test_a, T.test_b and 2 more')],
-            '121': [note(WEB, 'AssertionError: expected 1 to be 3', 'src/a.browser.test.tsx > Composer > bolds a word')],
+            '121': [note(WEB, 'AssertionError: expected 1 to be 3',
+                         'src/a.browser.test.tsx > Composer > bolds a word')],
+            '125': [note(WEB, 'AssertionError: expected 1 to be 4',
+                         '[browser (chromium)] src/a.browser.test.tsx > Composer > bolds a word')],
             '122': [DONE],
         },
     }
@@ -129,17 +132,18 @@ class Flakes(gf.Temp):
     def test_a_test_that_failed_then_passed_on_a_re_run_is_reported_by_name_unless_a_list_holds_it(self):
         self.write('.github/fork-known-flakes.json', {'version': 1, 'flakes': [{'test': 'other.test.ts', 'issue': 8}]})
         self.write('.github/fork-quarantine/README.md', 'not an entry')
-        self.write('.github/fork-quarantine/9-a.json', {'test': KIT, 'name': 'T.test_a', 'issue': 9,
-                                                        'since': '2026-11-22T00:00:00Z', 'until': '2099-01-01T00:00:00Z'})
-        self.write('.github/fork-quarantine/7-b.json', {'test': KIT, 'name': 'T.test_b', 'issue': 7,     # ended
-                                                        'since': '2026-11-01T00:00:00Z', 'until': '2026-11-02T00:00:00Z'})
+        self.write('.github/fork-quarantine/9-a.json', {'test': KIT, 'name': 'T.test_a', 'issue': 9, 'since':
+                                                        '2026-11-22T00:00:00Z', 'until': '2099-01-01T00:00:00Z'})
+        # ended: it holds nothing
+        self.write('.github/fork-quarantine/7-b.json', {'test': KIT, 'name': 'T.test_b', 'issue': 7, 'since':
+                                                        '2026-11-01T00:00:00Z', 'until': '2026-11-02T00:00:00Z'})
         found = self.check({'ignoreJobs': ['fork-ci-result']})
         got = [(f['id'], f['severity'], f['where'], f['text']) for f in found]
         self.assertEqual(got, [
             ('flakes.summary', 'info', '', '2 runs in the last 2 days passed only on a re-run of the same commit: '
-             '4 failed jobs passed on the re-run; 3 tests failed in them (3 by name), 1 job with no test named'),
+             '5 failed jobs passed on the re-run; 3 tests failed in them (3 by name), 1 job with no test named'),
             ('flakes.test', 'warn', WEB, 'Composer > bolds a word failed, then passed on a re-run of the same commit, '
-             'in 2 runs (11 (attempt 1), 12 (attempt 1); Test Web 1): AssertionError: expected 1 to be 2; no list '
+             'in 2 runs (11 (attempt 1), 12 (attempts 1, 2); Test Web 1): AssertionError: expected 1 to be 2; no list '
              'holds it'),
             ('flakes.test', 'info', KIT, 'T.test_a failed, then passed on a re-run of the same commit, in 1 run '
              f'(11 (attempt 1); Fork kit tests 1): {KIT} failed (exit 1): T.test_a, T.test_b and 2 more; '
@@ -150,8 +154,9 @@ class Flakes(gf.Temp):
             ('flakes.job', 'info', '', 'job "Test 2" of Fork tests failed at step "Install packages" with no test '
              'named, then passed on a re-run, in 1 run (12 (attempt 1))'),
         ])
-        self.assertEqual(found[1]['fix'], 'open an issue to fix it and list the test in .github/fork-known-flakes.json; '
-                         'the failed attempt: gh run view 11 -R example-owner/app --attempt 1 --log-failed')
+        self.assertEqual(found[1]['fix'], 'open an issue to fix it and list the test in '
+                         '.github/fork-known-flakes.json; the failed attempt: gh run view 11 -R example-owner/app '
+                         '--attempt 1 --log-failed')
         calls = self.calls()
         self.assertEqual(calls[:4], [
             'rate_limit',
@@ -159,7 +164,8 @@ class Flakes(gf.Temp):
               '&per_page=100&page=1' for d in ('2026-11-21', '2026-11-22', '2026-11-23')]])
         # Jobs of the re-run runs only; annotations of the jobs that failed and then passed only (not the ignored one).
         self.assertEqual(sorted(c.split('/')[5] for c in calls if '/jobs?' in c), ['11', '12', '14'])
-        self.assertEqual(sorted(c.split('/')[4] for c in calls if '/annotations' in c), ['111', '112', '121', '122'])
+        self.assertEqual(sorted(c.split('/')[4] for c in calls if '/annotations' in c),
+                         ['111', '112', '121', '122', '125'])
         # A file-level list holds every test of its file; a broken list is a warning and holds nothing.
         self.write('.github/fork-known-flakes.json', {'version': 1, 'flakes': [{'test': WEB, 'issue': 8}]})
         web = [f for f in self.check() if f['where'] == WEB]
@@ -178,8 +184,8 @@ class Flakes(gf.Temp):
         self.assertEqual([(f['severity'], f['text']) for f in jobs], [
             ('info', 'job "Test 2" of Fork tests failed at step "Install packages" with no test named, then passed on '
              'a re-run, in 1 run (12 (attempt 1))'),
-            ('info', 'job "Test Web 1" of Fork tests failed at step "Test" with no test named, then passed on a re-run, '
-             'in 1 run (12 (attempt 1))')])
+            ('info', 'job "Test Web 1" of Fork tests failed at step "Test" with no test named, then passed on a '
+             're-run, in 1 run (12 (attempt 1))')])
         d['notes']['111'] = [DONE]
         self.serve(d)
         jobs = [f for f in self.check({'ignoreJobs': ['fork-ci-result']}) if f['id'] == 'flakes.job']
