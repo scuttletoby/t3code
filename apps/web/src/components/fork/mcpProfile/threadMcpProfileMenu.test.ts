@@ -193,6 +193,21 @@ describe("reading the entry as the sidebar's menu opens", () => {
     expect(state.facts).not.toHaveBeenCalled();
   });
 
+  it("reads the host tools' Outside input item with it, once a project may use host tools", async () => {
+    state.facts.mockResolvedValue(answered());
+    expect((await readMcpProfileMenuState(ref("child")))?.outsideInput).toBeUndefined();
+    state.settings = fromFile({
+      hostTools: { computers: {}, projects: ["project-1"] },
+      hostToolsOutsideInput: { parent: true },
+    });
+    expect((await readMcpProfileMenuState(ref("child")))?.outsideInput).toMatchObject({
+      threadId: "child",
+      marked: false,
+      through: { _tag: "Above" },
+      canWrite: true,
+    });
+  });
+
   it("a client that may not change settings gets the entry without picks", async () => {
     state.canWrite = false;
     state.facts.mockResolvedValue(answered());
@@ -209,6 +224,31 @@ describe("a click on the entry", () => {
       environmentId,
       input: { patch: { mcpThreadProfiles: { child: "narrow" } } },
     });
+  });
+
+  // Another window, or a deleted parent's mark moving down, can change the mark while the menu is open.
+  it.each([
+    ["marks it", {}, {}, true],
+    ["marks it, marked meanwhile", {}, { child: true }, true],
+    ["removes its mark", { child: true }, { child: true }, null],
+    ["removes its mark, removed meanwhile", { child: true }, {}, null],
+  ])("a click on Outside input does what the item said: %s", async (_name, opened, now, mark) => {
+    const { mcpProfileMenuItems } = await import("./threadMcpProfile.logic");
+    const settingsWith = (marks: unknown) =>
+      fromFile({
+        hostTools: { computers: {}, projects: ["project-1"] },
+        hostToolsOutsideInput: marks,
+      });
+    state.facts.mockResolvedValue(answered());
+    state.settings = settingsWith(opened);
+    const items = mcpProfileMenuItems(await readMcpProfileMenuState(ref("child")));
+    const { id } = items.find((item) => item.label === "Outside input")!;
+    state.settings = settingsWith(now);
+    // The second click repeats the first: it never flips the mark back.
+    expect(runIfMcpProfileMenuAction(ref("child"), id)).toBe(true);
+    expect(runIfMcpProfileMenuAction(ref("child"), id)).toBe(true);
+    const save = { environmentId, input: { patch: { hostToolsOutsideInput: { child: mark } } } };
+    expect(state.command.mock.calls.map((call) => call[2])).toEqual([save, save]);
   });
 
   it("claims the entry itself without a save, and leaves other ids to the caller", () => {
