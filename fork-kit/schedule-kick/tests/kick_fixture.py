@@ -49,13 +49,11 @@ class FakeApi:
                 if (self.ignore_filter or c >= github.iso(since)) and event in (None, e)][:github.LIST_LIMIT]
 
     def runs_created(self, repo, since):
-        """heads.py's run cap: (count, created times newest first) of every workflow's runs of the repository."""
+        """heads.py's run cap: how many runs of every workflow the repository has since then."""
         self.calls.append(('count', repo, github.iso(since)))
         if 'count' in self.fail:
             raise self.fail['count']
-        found = sorted((c for (r, _), runs in self.runs.items() if r == repo for c, _, _ in runs
-                        if self.ignore_filter or c >= github.iso(since)), reverse=True)
-        return len(found), found[:github.LIST_LIMIT]
+        return sum(c >= github.iso(since) for (r, _), runs in self.runs.items() if r == repo for c, _, _ in runs)
 
     def dispatch(self, repo, workflow, ref, inputs):
         self.calls.append(('dispatch', repo, workflow, ref, dict(inputs)))
