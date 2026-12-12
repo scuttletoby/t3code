@@ -207,6 +207,8 @@ describe("hostNamedRun", () => {
 
 describe("hostNamedOutput", () => {
   const bytes = (text: string) => new TextEncoder().encode(text);
+  // Built here: the secret scan reads a whole PEM line in this file as a real key.
+  const pemLine = (label: string) => `-----${label} PRIVATE KEY-----`;
 
   it("cuts a long output at a line start, so no half token or character shows", () => {
     expect(hostNamedOutput(bytes("_ABCDEFGHIJ1234\nline 2\nline 3"), 500, [])).toEqual({
@@ -226,11 +228,8 @@ describe("hostNamedOutput", () => {
     ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", "[redacted]"],
     ["Authorization: Bearer abcdefghijklmnop1234", "Authorization: Bearer [redacted]"],
     ["cloning https://me:hunter2@git.example/repo", "cloning https://[redacted]git.example/repo"],
-    [
-      "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n-----END OPENSSH PRIVATE KEY-----\nok",
-      "[redacted]\nok",
-    ],
-    ["-----BEGIN PRIVATE KEY-----\nMIIEv", "[redacted]"],
+    [`${pemLine("BEGIN OPENSSH")}\nb3Blbn\n${pemLine("END OPENSSH")}\nok`, "[redacted]\nok"],
+    [`${pemLine("BEGIN")}\nMIIEv`, "[redacted]"],
     ["token=longsecretvalue and short", "token=[redacted] and short"],
   ])("redacts %j", (text, output) => {
     expect(hostNamedOutput(bytes(text), text.length, ["longsecretvalue", "short"]).output).toBe(
