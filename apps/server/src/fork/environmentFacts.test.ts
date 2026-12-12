@@ -352,6 +352,10 @@ it.effect("this machine's read says how to link a file on it from another enviro
   }),
 );
 
+/** A full path on this system, as the setting needs. */
+const FACTS_COMMAND =
+  HostProcess.Platform.defaultValue() === "win32" ? "C:\\opt\\facts.exe" : "/opt/facts";
+
 const withPlacement = (placement: Record<string, unknown>) =>
   fromFile({ agentSlots: { enabled: true, maxPerMachine: 3, minFreeMemoryMb: 512 }, placement });
 
@@ -359,14 +363,14 @@ it.effect("labels are this machine's setting and its factsCommand's lines, canon
   Effect.gen(function* () {
     const asked: Array<string> = [];
     const { placement } = yield* readFacts({
-      settings: withPlacement({ labels: ["owner-logins", "GPU"], factsCommand: "/opt/facts" }),
+      settings: withPlacement({ labels: ["owner-logins", "GPU"], factsCommand: FACTS_COMMAND }),
       facts: (command) =>
         Effect.sync(() => {
           asked.push(command);
           return { available: true, labels: ["gpu", "ci-runner"] };
         }),
     });
-    expect(asked).toEqual(["/opt/facts"]);
+    expect(asked).toEqual([FACTS_COMMAND]);
     expect(placement).toEqual({
       labels: ["owner-logins", "gpu", "ci-runner"],
       available: true,
@@ -393,7 +397,7 @@ it.effect("no factsCommand set: the labels alone, nothing runs, even with no run
 it.effect("a factsCommand that says busy makes the machine not available, with its reason", () =>
   Effect.gen(function* () {
     const { placement } = yield* readFacts({
-      settings: withPlacement({ labels: ["gpu"], factsCommand: "/opt/facts" }),
+      settings: withPlacement({ labels: ["gpu"], factsCommand: FACTS_COMMAND }),
       facts: () =>
         Effect.succeed({ available: false, reason: "factsCommand exited with code 1: in a game" }),
     });
@@ -414,7 +418,7 @@ it.effect("a factsCommand that says busy makes the machine not available, with i
 it.effect("a full machine whose factsCommand also says no keeps both reasons, slots first", () =>
   Effect.gen(function* () {
     const { placement } = yield* readFacts({
-      settings: withPlacement({ factsCommand: "/opt/facts" }),
+      settings: withPlacement({ factsCommand: FACTS_COMMAND }),
       usage: Effect.succeed(usageOf(3)),
       facts: () => Effect.succeed({ available: false, reason: "factsCommand did not answer" }),
     });
@@ -431,7 +435,7 @@ it.effect("slots off, factsCommand says no: not available, the command's reason"
     const { placement } = yield* readFacts({
       settings: fromFile({
         agentSlots: { enabled: false },
-        placement: { factsCommand: "/opt/facts" },
+        placement: { factsCommand: FACTS_COMMAND },
       }),
       usage: Effect.die("not asked"),
       facts: () => Effect.succeed({ available: false, reason: "factsCommand exited with code 2" }),
@@ -447,7 +451,7 @@ it.effect("slots off, factsCommand says no: not available, the command's reason"
 
 it.effect("a factsCommand with no runner here, or a run that dies, is never free", () =>
   Effect.gen(function* () {
-    const settings = withPlacement({ labels: ["gpu"], factsCommand: "/opt/facts" });
+    const settings = withPlacement({ labels: ["gpu"], factsCommand: FACTS_COMMAND });
     const missing = yield* readFacts({ settings, facts: "missing" });
     expect(missing.placement).toMatchObject({
       labels: ["gpu"],

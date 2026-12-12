@@ -398,12 +398,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork MCP profile
 });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork playtest settings", (it) => {
+  /** A full path on this system, as a save needs. */
+  const GAME =
+    HostProcess.Platform.defaultValue() === "win32" ? "C:\\tools\\game.exe" : "/usr/local/bin/game";
   const ADAPTER = {
     enabled: true,
-    claim: { argv: ["/usr/local/bin/game", "claim"] },
-    renew: { argv: ["/usr/local/bin/game", "renew"] },
-    push: [{ name: "deploy", argv: ["/usr/local/bin/game", "deploy"], timeoutSeconds: 300 }],
-    release: { argv: ["/usr/local/bin/game", "release"] },
+    claim: { argv: [GAME, "claim"] },
+    renew: { argv: [GAME, "renew"] },
+    push: [{ name: "deploy", argv: [GAME, "deploy"], timeoutSeconds: 300 }],
+    release: { argv: [GAME, "release"] },
   };
   const savedStep = (argv: ReadonlyArray<string>, fields: Record<string, unknown> = {}) => ({
     argv,
@@ -414,12 +417,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("fork playtest se
   /** ADAPTER as the server saves it: steps whole, limits equal to their defaults left out. */
   const SAVED_ADAPTER = {
     enabled: true,
-    claim: savedStep(["/usr/local/bin/game", "claim"]),
-    renew: savedStep(["/usr/local/bin/game", "renew"]),
-    push: [
-      { name: "deploy", ...savedStep(["/usr/local/bin/game", "deploy"], { timeoutSeconds: 300 }) },
-    ],
-    release: savedStep(["/usr/local/bin/game", "release"]),
+    claim: savedStep([GAME, "claim"]),
+    renew: savedStep([GAME, "renew"]),
+    push: [{ name: "deploy", ...savedStep([GAME, "deploy"], { timeoutSeconds: 300 }) }],
+    release: savedStep([GAME, "release"]),
   };
   /** As read back: the limits the file leaves out (they are the defaults) filled in. */
   const READ_ADAPTER = { ...SAVED_ADAPTER, renewMinutes: 10, idleMinutes: 90, maxHours: 6 };

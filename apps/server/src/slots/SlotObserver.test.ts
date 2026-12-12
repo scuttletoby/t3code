@@ -1,11 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off - icacls makes a file unreadable on Windows.
 /**
  * Fork: the capacity rule beside the slot gate (`agentSlots.mode: "observe"`): it never changes or
  * delays a decision, reads nothing in `fixed` mode, and the state question (old settings, an unknown
  * mode, readings that fail, hang or come back half, a restart, two decisions at once).
  */
-import * as NodeChildProcess from "node:child_process";
-
 import { assert, describe, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -55,6 +52,7 @@ import {
   type SlotObserveInput,
   slicePath,
 } from "./SlotObserver.ts";
+import { denyAccess } from "../testUtils/forkFileAccess.ts";
 
 const MAIN = ProviderInstanceId.make("codex");
 const MB = 1024 * 1024;
@@ -225,17 +223,6 @@ const runGate = <A, E>(
     Effect.provide(layerFor(world, settings, ServerSettings.layerTest(settings), peaksFile, kit)),
   );
 const run = runGate;
-
-/** Makes a file unreadable (an atomic save could still replace it) and readable again. */
-const setReadable = Effect.fnUntraced(function* (file: string, readable: boolean) {
-  if (HostProcess.Platform.defaultValue() !== "win32") {
-    const fs = yield* FileSystem.FileSystem;
-    return yield* fs.chmod(file, readable ? 0o600 : 0o000);
-  }
-  // Windows has no mode bits: an access rule keeps everyone (S-1-1-0) from reading the data (RD).
-  const rule = readable ? ["/remove:d", "*S-1-1-0"] : ["/deny", "*S-1-1-0:(RD)"];
-  NodeChildProcess.execFileSync("icacls", [file, ...rule], { stdio: "ignore", windowsHide: true });
-});
 
 /** The server's agent peaks file in `baseDir`'s state folder: two gates over one are a restart. */
 const peaksFileIn = (baseDir: string) =>
@@ -1957,13 +1944,13 @@ describe("SlotGate enforce mode", () => {
       yield* fs.makeDirectory(stateDir, { recursive: true });
       const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(5000) } });
       yield* fs.writeFileString(file, kept);
-      yield* setReadable(file, false);
+      const restore = denyAccess(file, "read");
       // The read fails (EACCES): start costs, learned in memory only...
       const [next, shown] = yield* afterTwoRuns(1000, peaksFileIn(baseDir));
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
       // ...and the twenty runs it holds are still there (on main: replaced by this server's own).
-      yield* setReadable(file, true);
+      restore();
       assert.strictEqual(yield* fs.readFileString(file), kept);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -2055,7 +2042,7 @@ describe("SlotGate enforce mode", () => {
         Effect.gen(function* () {
           yield* warmUp;
           // Read at load; then it can no longer be read (mode changed, EIO).
-          yield* setReadable(file, false);
+          const restore = denyAccess(file, "read");
           yield* lightRun(world, "l1", 1000);
           yield* ask(LIGHT_KIND);
           yield* settle;
@@ -2066,7 +2053,7 @@ describe("SlotGate enforce mode", () => {
           // The writer met the unreadable file (its save is real I/O, not a scheduler turn).
           yield* Queue.take(saved);
           // Readable again: memory only still, so nothing is written over.
-          yield* setReadable(file, true);
+          restore();
           yield* TestClock.adjust(Duration.seconds(30));
           yield* settle;
         }),
