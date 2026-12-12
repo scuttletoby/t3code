@@ -46,6 +46,7 @@ FIRST, SECOND = CFG['pools'][0]['name'], CFG['pools'][1]['name']   # route fills
 WAITING = next(p for p in CFG['pools'] if p['waits'])['name']
 KEYS = [k for k, _ in ff.job_keys(CFG)]
 MEMORY = {k: j['memory_mb'] for k, j in ff.job_keys(CFG)}
+HELD = [k for k, j in ff.job_keys(CFG) if ff.holds(POOLS[WAITING], j)]   # the jobs route may send the waiting pool
 HOSTED = CFG['hosted']
 NONCE = '0123456789abcdef'
 NEWEST_RUNNER = '2.330.0'
@@ -667,18 +668,18 @@ class Route(unittest.TestCase):
         mode, out, _ = self.route('fleet', beacons={FIRST: beacon(1)})
         self.assertEqual(mode, 'fleet')
         self.assertEqual(out[KEYS[0]], labels(FIRST, KEYS[0]))
-        for key in KEYS[1:]:
-            self.assertEqual(out[key], labels(WAITING, key))
+        for key in KEYS[1:]:   # one it does not hold is GitHub-hosted (JobMemory)
+            self.assertEqual(out[key], labels(WAITING, key) if key in HELD else HOSTED)
 
     def test_jobs_that_do_not_run_stay_hosted(self):
         gates = {g: 'false' for j in CFG['jobs'] for g in j['gates']}
         gates['build'] = 'true'
         running = [k for k, j in ff.job_keys(CFG) if ff.runs(j, gates)]
         self.assertEqual(running, ['build', 'lint'])   # lint has no gates: it always runs
-        _, out, _ = self.route('fleet', gates=gates)
-        self.assertEqual(self.fleet(out), {'build': labels(WAITING, 'build'), 'lint': labels(WAITING, 'lint')})
-        _, out, _ = self.route(beacons={SECOND: beacon(2)}, gates=gates)
-        self.assertEqual(self.fleet(out), {'build': labels(SECOND, 'build'), 'lint': labels(SECOND, 'lint')})
+        _, out, _ = self.route('fleet', beacons={FIRST: beacon(5)}, gates=gates)
+        self.assertEqual(self.fleet(out), {'build': labels(FIRST, 'build'), 'lint': labels(FIRST, 'lint')})
+        _, out, _ = self.route(beacons={FIRST: beacon(2)}, gates=gates)
+        self.assertEqual(self.fleet(out), {'build': labels(FIRST, 'build'), 'lint': labels(FIRST, 'lint')})
 
     def test_untrusted_runs_are_hosted_in_every_mode(self):
         for mode in ('auto', 'fleet'):
@@ -699,7 +700,7 @@ class Route(unittest.TestCase):
     def test_each_run_gets_labels_of_its_own_that_the_dispatcher_reads_back(self):
         _, a, _ = self.route('fleet', nonce=None)
         _, b, _ = self.route('fleet', nonce=None)
-        for key in KEYS:
+        for key in HELD:
             self.assertNotEqual(a[key], b[key])
             self.assertEqual(ff.fleet_job(CFG, a[key]), None)   # runs-on adds the attempt; without it, no runner
             self.assertEqual(ff.fleet_job(CFG, [a[key][0], a[key][1] + '-a3']), (POOLS[WAITING], key, 3))
@@ -732,7 +733,8 @@ class Route(unittest.TestCase):
         self.assertEqual((lines['mode'], lines['attempt'], lines['watch']), ('fleet', '3', 'true'))
         runners = json.loads(lines['runners'])
         self.assertEqual(runners['test-1'], HOSTED)   # gate test is false: it only prints a skip
-        self.assertEqual(runners['lint'][0], POOLS[WAITING]['label'])
+        self.assertEqual(runners['test_server-1'][0], POOLS[WAITING]['label'])
+        self.assertEqual(runners['lint'], HOSTED)   # above the waiting pool's job_memory_mb (JobMemory)
         lines, _ = self.outputs(**{POOLS[FIRST]['beacon']: beacon(1, at=int(ff.time.time()))})
         self.assertEqual(lines['watch'], 'true')
         self.assertEqual(lines['rerun'], '{}')   # the fork's config has no reruns: always the line, {} for none
@@ -740,7 +742,94 @@ class Route(unittest.TestCase):
     def test_cmd_route_with_unreadable_outputs_counts_every_job(self):
         lines, log = self.outputs(FLEET_MODE='fleet', GATES='{')
         self.assertIn('::warning::', log)
-        self.assertNotIn(HOSTED, json.loads(lines['runners']).values())
+        self.assertEqual([k for k, v in json.loads(lines['runners']).items() if v == HOSTED],
+                         [k for k in KEYS if k not in HELD])
+
+
+class JobMemory(unittest.TestCase):
+    """A pool's job_memory_mb (the most one job may use there, its unit's MemoryHigh) against each job's memory_mb:
+    route never sends a job to a pool it does not fit; with no pool to hold it, the job is GitHub-hosted."""
+    CAP = POOLS[WAITING].get('job_memory_mb')
+    BIG = [k for k in KEYS if MEMORY[k] > (POOLS[WAITING].get('job_memory_mb') or 0)]
+    SMALL = [k for k in KEYS if MEMORY[k] <= (POOLS[WAITING].get('job_memory_mb') or 0)]
+
+    def route(self, cfg=CFG, mode='auto', beacons=None, gates=None):
+        e = env()
+        for name, value in (beacons or {}).items():
+            e[POOLS[name]['beacon']] = value
+        got = {}
+        (_, out, _), log = quiet(ff.route_all, cfg, e, PUSH, mode, gates, now=lambda: T0, nonce=NONCE, rerun=got)
+        return out, log, got
+
+    def test_the_repository_keeps_lint_and_build_off_the_pool_that_waits(self):
+        """12-05: Lint sat at the waiting pool's MemoryHigh until its timeout cancelled it."""
+        self.assertIsNotNone(self.CAP)
+        self.assertEqual(sorted(self.BIG), ['build', 'lint'])
+        self.assertNotIn('job_memory_mb', POOLS[FIRST])   # a pool without one holds every job, as before
+
+    def test_a_job_above_a_pools_job_memory_is_hosted_in_every_mode(self):
+        for mode in ('auto', 'fleet'):
+            with self.subTest(mode):
+                out, log, _ = self.route(mode=mode, beacons={SECOND: beacon(len(KEYS))})
+                for key in self.BIG:
+                    self.assertEqual(out[key], HOSTED)
+                self.assertRegex(log, rf'pool {WAITING}: not for build, lint: memory_mb .* above its job_memory_mb '
+                                      rf'{self.CAP} MB')
+        out, log, _ = self.route(mode='fleet')   # no free slot anywhere: fleet mode queues only what the pool holds
+        self.assertEqual({k: out[k] for k in self.BIG}, {k: HOSTED for k in self.BIG})
+        self.assertIn(f'GitHub-hosted, no fleet pool holds it: build, lint', log)
+        out, _, _ = self.route(beacons={FIRST: beacon(len(KEYS)), SECOND: beacon(len(KEYS))})
+        self.assertEqual(out['lint'], labels(FIRST, 'lint'))   # a pool without a cap still takes it
+        cfg = {**copy.deepcopy(CFG), 'reruns': WAITING}   # nor may a person's re-run ask for that pool
+        _, _, got = self.route(cfg, beacons={SECOND: beacon(1)})
+        self.assertEqual(sorted(got['labels']), sorted(self.SMALL))
+
+    def test_a_job_under_the_cap_still_goes_to_the_fleet(self):
+        """The slots the big jobs cannot take go to the next jobs that fit, not to GitHub-hosted runners."""
+        for mode in ('auto', 'fleet'):
+            with self.subTest(mode):
+                out, _, _ = self.route(mode=mode, beacons={SECOND: beacon(len(self.SMALL))})
+                self.assertEqual({k: out[k] for k in self.SMALL}, {k: labels(WAITING, k) for k in self.SMALL})
+        cfg = copy.deepcopy(CFG)   # a job of exactly the cap fits
+        next(p for p in cfg['pools'] if p['name'] == WAITING)['job_memory_mb'] = MEMORY['lint']
+        out, _, _ = self.route(cfg, mode='fleet')
+        self.assertEqual(out['lint'], labels(WAITING, 'lint'))
+
+    def test_a_missing_memory_mb_or_cap_is_refused_and_never_routed_to_a_capped_pool(self):
+        cfg = copy.deepcopy(CFG)
+        lint = next(j for j in cfg['jobs'] if j['job'] == 'lint')
+        for name, change in {'missing': lambda: lint.pop('memory_mb', None),
+                             'not a number': lambda: lint.__setitem__('memory_mb', '512')}.items():
+            with self.subTest(name):
+                change()
+                self.assertTrue(any('memory_mb' in p for p in ff.check_config(cfg)))   # load fails: route fails red
+                lint['avoid'] = {FIRST: list(ff.KINDS)}   # only the capped pool could take it
+                for mode in ('auto', 'fleet'):
+                    out, _, _ = self.route(cfg, mode=mode, beacons={FIRST: beacon(1), SECOND: beacon(len(KEYS))})
+                    self.assertEqual(out['lint'], HOSTED)
+                del lint['avoid']
+                out, _, _ = self.route(cfg, beacons={FIRST: beacon(len(KEYS))})   # an uncapped pool: as before
+                self.assertEqual(out['lint'], labels(FIRST, 'lint'))
+        for cap in (0, '6656', None, True):
+            with self.subTest(cap=cap):
+                bad = copy.deepcopy(CFG)
+                next(p for p in bad['pools'] if p['name'] == WAITING)['job_memory_mb'] = cap
+                self.assertTrue(any('job_memory_mb' in p for p in ff.check_config(bad)))
+                out, _, _ = self.route(bad, mode='fleet', beacons={SECOND: beacon(len(KEYS))})
+                self.assertEqual(set(out.values()), {HOSTED})   # a cap that cannot be read holds no job
+        static = copy.deepcopy(GEN)
+        static['pools'][-1]['job_memory_mb'] = 4096
+        self.assertTrue(any('job_memory_mb' in p for p in ff.check_config(static)))
+
+    def test_the_heartbeat_counts_the_biggest_job_the_pool_holds(self):
+        """The pool that waits never gets lint or build: its free slots are counted in its biggest job that fits."""
+        held = max(MEMORY[k] for k in self.SMALL)
+        self.assertLess(held, max(MEMORY.values()))
+        d = Dispatch()
+        d.setUp()
+        d.fake[WAITING].memory_ok = lambda mb: mb <= POOLS[WAITING]['slots'] * held
+        d.dispatch()
+        self.assertEqual(json.loads(d.gh.variables[POOLS[WAITING]['beacon']])['free'], POOLS[WAITING]['slots'])
 
 
 class Watch(unittest.TestCase):
@@ -1090,7 +1179,7 @@ class Dispatch(unittest.TestCase):
         self.dispatch()
         self.dispatch()
         self.assertEqual(self.started(), [])
-        self.assertEqual(self.log.count(f'waits for {MEMORY["lint"]} MB'), 1)
+        self.assertEqual(len(re.findall(r'job 1[12] .* waits for \d+ MB', self.log)), 2)   # once a job, not a pass
         self.setUp()
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
         self.fake[WAITING].memory_ok = lambda mb: mb <= MEMORY['lint'] + MEMORY['build'] - 1
@@ -1438,14 +1527,14 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(json.loads(self.gh.variables[POOLS[WAITING]['beacon']])['free'], POOLS[WAITING]['slots'] - 1)
 
     def test_no_free_slot_without_memory_for_the_biggest_job(self):
-        self.fake[WAITING].memory_ok = lambda mb: mb < max(MEMORY.values())
+        self.fake[WAITING].memory_ok = lambda mb: mb < max(MEMORY[k] for k in HELD)   # the biggest it holds
         self.dispatch()
         self.assertEqual(json.loads(self.gh.variables[POOLS[WAITING]['beacon']])['free'], 0)
 
     def test_free_counts_how_many_of_the_biggest_job_fit_not_only_whether_one_does(self):
         """Fix 1: a pool with slots for 4 but memory for 2 tells route 2. Route hands a pool up to `free` jobs of a
         run; a job routed there that never fits waits until the watch cancels the run and re-runs it hosted."""
-        biggest = max(MEMORY.values())
+        biggest = max(MEMORY[k] for k in HELD)   # the biggest job route may send it (JobMemory)
         many = {**CFG, 'pools': [{**p, 'slots': 4} for p in CFG['pools']]}
         self.hosts = {name: ff.Host(many['pools'][i], run=self.fake[name].run) for i, name in enumerate(POOLS)}
         self.fake[WAITING].memory_ok = lambda mb: mb <= 2 * biggest

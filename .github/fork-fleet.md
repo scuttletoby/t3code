@@ -47,8 +47,15 @@ A repository variable. If it is unset or empty, the mode is `auto`.
 The route calls no API and reads no secret. In `auto` it reads only the pools'
 heartbeat variables (`FLEET_BEACON_PC`, `FLEET_BEACON_VM`), which each
 dispatcher writes: `{"at": <unix time>, "free": <free slots>}`. `free` counts only
-slots with memory for them: how many of the config's biggest job (`memory_mb`) fit
-on the host together, so a pool is never sent more jobs of a run than it can start.
+slots with memory for them: how many of the biggest job the pool holds (`memory_mb`)
+fit on the host together, so a pool is never sent more jobs of a run than it can start.
+
+In every mode a job goes only to a pool that holds it: a pool with `job_memory_mb`
+(the most one job may use there, the launcher's MemoryHigh) never gets a job whose
+`memory_mb` is bigger, or unknown. Such a job takes the next pool with a free slot,
+and when none holds it (in `fleet` mode: the pool that waits does not either), it
+runs GitHub-hosted with a log line. A pool without `job_memory_mb` holds every job.
+`vm`'s is 6656, below the 7372 of `lint` and `build`: they never run there.
 
 ## The trust rule
 
@@ -638,8 +645,10 @@ chmod 600 /etc/fork-fleet/launch.conf
 # defaults fit this host; add a line only to change one):
 #   JOB_MEMORY_MAX_MB   MemoryMax: above it the kernel kills the job. Empty (default): MemTotal minus RESERVE_MB,
 #                       shared by the RUNNER_USERS (each slot's share: all jobs together never reach the reserve).
-#                       Under 1024 starts nothing. Keep it at least the biggest job's memory_mb in fork-fleet.json.
+#                       Under 1024 starts nothing. Keep it at least the biggest memory_mb the pool holds.
 #   JOB_MEMORY_HIGH_MB  MemoryHigh: above it the job is slowed and its memory taken back. Empty: 90% of MemoryMax.
+#                       The pool's job_memory_mb in fork-fleet.json is this number: change both together (route
+#                       keeps a job whose memory_mb is bigger off the pool).
 #   JOB_SWAP_MAX_MB     MemorySwapMax (0): a job never fills the host's swap.
 #   JOB_CPU_WEIGHT      CPUWeight, 1 to 10000 (50): half a normal unit's CPU share when the host is busy.
 #   JOB_CPU_QUOTA       CPUQuota in percent, 100 = one CPU (empty: no cap).
