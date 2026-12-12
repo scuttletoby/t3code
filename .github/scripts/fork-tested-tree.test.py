@@ -472,7 +472,7 @@ def needs(gates=None, **results):
     """toJSON(needs) of a green release-mode run (a merge train): every test job passed, secrets and macOS skipped."""
     n = {'changes': {'result': 'success', 'outputs': {**GATES, **(gates or {})}},
          'outside_pr': {'result': 'skipped', 'outputs': {}}, 'fleet_watch': {'result': 'skipped', 'outputs': {}},
-         'fork_checks_ran': {'result': 'success', 'outputs': {}}, 'secrets': {'result': 'skipped', 'outputs': {}},
+         'secrets': {'result': 'skipped', 'outputs': {}},
          'mobile_native_static_analysis': {'result': 'skipped', 'outputs': {}},
          **{j: {'result': 'success', 'outputs': {}} for j in SUITE}}
     for k, v in results.items():
@@ -560,10 +560,12 @@ class PassRule(unittest.TestCase):
         self.assertIn('[run 10](https://example.invalid/runs/10)', summ)
 
     def test_a_skipping_push_still_needs_its_secret_scan_and_fork_checks(self):
-        for job in ('secrets', 'fork_checks_ran'):
-            for result in ('skipped', 'failure'):
-                with self.subTest(job=job, result=result):
-                    self.assertNotEqual(self.run_step(self.skipping_push(**{job: result}))[0], 0)
+        for result in ('skipped', 'failure'):
+            with self.subTest(result=result):
+                self.assertNotEqual(self.run_step(self.skipping_push(secrets=result))[0], 0)
+        # fork-checks is a step of this job (#1390): only the pull request guard skips it, never a tested tree.
+        guard = '${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}'
+        self.assertEqual(step('fork_ci_result', 'Require fork-checks to pass on the head commit')['if'], guard)
 
     def test_a_skipping_push_fails_on_a_job_that_ran_and_failed(self):
         self.assertNotEqual(self.run_step(self.skipping_push(test='failure'))[0], 0)
@@ -632,7 +634,7 @@ class Wiring(unittest.TestCase):
         # The jobs a full suite need not pass are exactly the ones that never skip for a tested tree, plus the macOS
         # lint (judged by its result) and fleet_watch (off when `route` did not run).
         never = set(self.jobs) - skipping - {'changes', 'fork_ci_result'}
-        self.assertEqual(never, {'outside_pr', 'fleet_watch', 'fork_checks_ran', 'secrets'})
+        self.assertEqual(never, {'outside_pr', 'fleet_watch', 'secrets'})
         self.assertEqual(step('changes', 'Route')['if'], "inputs.ref == '' && !steps.already.outputs.tested_by")
 
     def test_the_full_suite_step_knows_every_changes_output(self):
@@ -643,8 +645,7 @@ class Wiring(unittest.TestCase):
             known |= set(eval(re.sub(r'\s+', ' ', m[1])))
         self.assertEqual(known, set(self.jobs['changes']['outputs']))
         m = re.search(r'^NOT_SUITE = (\{.*?\})$', src, re.M | re.S)
-        self.assertEqual(eval(m[1]), {'outside_pr', 'fleet_watch', 'fork_checks_ran', 'secrets',
-                                      'mobile_native_static_analysis'})
+        self.assertEqual(eval(m[1]), {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis'})
         self.assertEqual(set(self.jobs) - eval(m[1]) - {'changes', 'fork_ci_result'}, set(SUITE))
 
     def test_the_mark_steps_end_the_result_job_and_run_only_after_every_check(self):
