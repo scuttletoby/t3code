@@ -1,18 +1,29 @@
 name: Fork Windows tests
 
-# Fork only. A nightly report of upstream's test suite on Windows, on GitHub-hosted
-# Windows runners (free for a public repository). It is never a required check and
-# never in the merge path: upstream's own Windows lane (windows-tests.yml) says
-# nothing in the suite passes on Windows yet, so expect red until that changes.
+# Fork only. The test suite on Windows every night, on GitHub-hosted Windows runners (free for a
+# public repository). It is never a required check and never in the merge path.
 #
-# The job follows upstream's windows-tests.yml step for step. Only these differ:
-# the runner (GitHub's windows-2025, not upstream's Blacksmith runner, which the
-# fork does not have), the trigger (a nightly schedule and a manual run, not
-# upstream's manual run with inputs), and the package, which comes from the matrix
-# (upstream's default run, every package but apps/server, and the apps/server run
-# that default leaves out). The fork does not run upstream's file itself:
-# fork-follow's sweep (fork-workflows.sh) disables every upstream workflow and
-# cancels its runs, and a changed runs-on line there would be a seam line.
+# Reading a night's result: Actions, "Fork Windows tests", the newest run. The run's summary lists
+# every failing file by leg (a leg is one job of the matrix below).
+# - "fork" legs run the fork's own test files and must be green. Red there is a bug to fix: in the
+#   fork's code, or in a test that assumes Linux.
+# - "packages", "web" and "server" legs run everything, upstream's files included. They are red only
+#   while a file in them fails on Windows; issue #1838 lists those files. The fork does not patch
+#   upstream's tests, so compare a red leg with that list: a file that is not on it is new.
+# - "Upstream drift" red: see below.
+# A leg that hits its 45 minutes shows as cancelled, and its summary lists what ran before.
+# To see what a leg runs, or to run it on a Windows PC:
+#   node .github/scripts/fork-windows-tests.cjs "fork 1/3" --list
+#
+# The test job has the steps of upstream's windows-tests.yml. These differ:
+# - the runner: GitHub's windows-2025, as the fork does not have upstream's Blacksmith runners;
+# - the trigger: nightly and by hand, not upstream's manual run with inputs;
+# - Install also installs Chromium, which apps/web's browser tests need, and turns off git's line
+#   ending conversion, so that the repositories the tests make hold what the tests wrote;
+# - Test runs fork-windows-tests.cjs: every package to its end, where upstream's `vp run` stops at
+#   the first one that fails, and apps/server in parts, as it does not fit in 45 minutes.
+# The fork does not run upstream's file itself: fork-follow's sweep (fork-workflows.sh) disables
+# every upstream workflow and cancels its runs, and a changed runs-on line there would be a seam line.
 #
 # Following upstream: the `drift` job (fork-tests-drift.cjs --windows) fails when
 # upstream's windows-tests.yml changed since .github/fork-windows-tests-upstream.json
@@ -20,12 +31,6 @@ name: Fork Windows tests
 # actions) differ from upstream's. It runs only here, so an upstream change turns
 # this report red, never Fork tests, a pull request or a release: nothing in
 # fork-tests.yml reads windows-tests.yml (contract: fork-contracts.test.py, windows).
-#
-# Reading a night's result: Actions, "Fork Windows tests", the newest run. Each
-# leg (all non-server, apps/server) passes or fails on its own; a failed leg's
-# Test step lists the failing files. A leg that hits its 45 minutes shows as
-# cancelled. To try one package or file on Windows, run upstream's commands in
-# the Test step on a branch that changes this file, never on main.
 on:
   schedule:
     - cron: "41 2 * * *"
@@ -55,13 +60,25 @@ jobs:
         run: node .github/scripts/fork-tests-drift.cjs --windows
 
   test:
-    name: Test (${{ matrix.package || 'all non-server' }})
+    name: Test (${{ matrix.leg }})
     runs-on: windows-2025
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        package: ["", "apps/server"]
+        leg:
+          - fork 1/3
+          - fork 2/3
+          - fork 3/3
+          - packages
+          - web 1/2
+          - web 2/2
+          - server 1/6
+          - server 2/6
+          - server 3/6
+          - server 4/6
+          - server 5/6
+          - server 6/6
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -95,21 +112,21 @@ jobs:
           key: windows-tests-packages-v1-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Install
-        run: vp install
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.autocrlf false
+          vp install
+          node apps/web/node_modules/playwright/cli.js install --only-shell chromium
 
       - name: Ensure Electron runtime is installed
-        if: matrix.package == '' || matrix.package == 'apps/desktop'
+        if: matrix.leg == 'packages' || startsWith(matrix.leg, 'fork ')
         run: vp run --filter "@t3tools/desktop" ensure:electron
 
-      # Upstream's Test step without its files branch (a nightly run tests whole suites).
       - name: Test
         shell: pwsh
         env:
-          PACKAGE: ${{ matrix.package }}
-        run: |
-          $package = $env:PACKAGE
-          if ($package -eq '') {
-            vp run --parallel --concurrency-limit 4 --filter '!t3' --filter '!@t3tools/monorepo' test
-          } else {
-            vp run --filter "./$package" test
-          }
+          LEG: ${{ matrix.leg }}
+          # As in fork-tests.yml's Test Web: Chromium frees a test page's memory after every file.
+          VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "1000000"
+        run: node .github/scripts/fork-windows-tests.cjs "$env:LEG"
