@@ -1434,16 +1434,17 @@ class StopsHalfWay(Base):
         self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
         self.assertTrue(any('finished w1: it was started and recorded before a stop' in l for l in self.log_lines()))
 
-    def test_t3_down_keeps_the_marker_and_logs_once(self):
+    def test_t3_down_keeps_the_marker_and_each_run_logs_why(self):
         self.item('w1')
         self.w.api.crash_after_start = True
         with self.assertRaises(Crash):
             self.run_filler()
         self.w.api.down = True
-        self.assertEqual(self.run_filler(), 1)
-        self.assertEqual(self.run_filler(), 1)
+        self.assertEqual(self.run_filler(), 0)   # one missed answer is a skipped tick
+        self.assertEqual(self.run_filler(), 1)   # the second in a row fails the run
         self.assertEqual(len(os.listdir(os.path.join(self.state, 'inflight'))), 1)
-        self.assertEqual(sum('stopped this run' in l for l in self.log_lines()), 1)
+        self.assertEqual(sum('stopped this run: ' in l for l in self.log_lines()), 1)
+        self.assertEqual(sum('stopped this run too, it exits 1: ' in l for l in self.log_lines()), 1)
         self.assertEqual(sum('asking again for w1' in l for l in self.log_lines()), 0)   # the parent check comes first
         self.w.api.down = False
         self.assertEqual(self.run_filler(), 0)
