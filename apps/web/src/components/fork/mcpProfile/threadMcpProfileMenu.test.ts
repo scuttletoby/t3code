@@ -226,16 +226,29 @@ describe("a click on the entry", () => {
     });
   });
 
+  // Another window, or a deleted parent's mark moving down, can change the mark while the menu is open.
   it.each([
-    [{}, true],
-    [{ child: true }, null],
-  ])("with marks %j, a click on Outside input saves the thread's own mark as %s", (marks, mark) => {
-    state.settings = fromFile({ hostToolsOutsideInput: marks });
-    expect(runIfMcpProfileMenuAction(ref("child"), "host-tools:outside-input")).toBe(true);
-    expect(state.command.mock.calls[0]![2]).toEqual({
-      environmentId,
-      input: { patch: { hostToolsOutsideInput: { child: mark } } },
-    });
+    ["marks it", {}, {}, true],
+    ["marks it, marked meanwhile", {}, { child: true }, true],
+    ["removes its mark", { child: true }, { child: true }, null],
+    ["removes its mark, removed meanwhile", { child: true }, {}, null],
+  ])("a click on Outside input does what the item said: %s", async (_name, opened, now, mark) => {
+    const { mcpProfileMenuItems } = await import("./threadMcpProfile.logic");
+    const settingsWith = (marks: unknown) =>
+      fromFile({
+        hostTools: { computers: {}, projects: ["project-1"] },
+        hostToolsOutsideInput: marks,
+      });
+    state.facts.mockResolvedValue(answered());
+    state.settings = settingsWith(opened);
+    const items = mcpProfileMenuItems(await readMcpProfileMenuState(ref("child")));
+    const { id } = items.find((item) => item.label === "Outside input")!;
+    state.settings = settingsWith(now);
+    // The second click repeats the first: it never flips the mark back.
+    expect(runIfMcpProfileMenuAction(ref("child"), id)).toBe(true);
+    expect(runIfMcpProfileMenuAction(ref("child"), id)).toBe(true);
+    const save = { environmentId, input: { patch: { hostToolsOutsideInput: { child: mark } } } };
+    expect(state.command.mock.calls.map((call) => call[2])).toEqual([save, save]);
   });
 
   it("claims the entry itself without a save, and leaves other ids to the caller", () => {

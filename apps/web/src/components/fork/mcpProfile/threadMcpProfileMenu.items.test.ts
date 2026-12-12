@@ -67,7 +67,11 @@ describe("the thread menu's MCP profile entry", () => {
       forkMcpProfile: { ...forkMcpProfile, outsideInput },
     }).map((item) => item.id);
     const at = withItem.indexOf("mcp-profile");
-    expect(withItem.slice(at, at + 3)).toEqual(["mcp-profile", "host-tools:outside-input", "copy"]);
+    expect(withItem.slice(at, at + 3)).toEqual([
+      "mcp-profile",
+      "host-tools:outside-input:mark",
+      "copy",
+    ]);
   });
 
   it("is not in the menu when its caller leaves it out", () => {

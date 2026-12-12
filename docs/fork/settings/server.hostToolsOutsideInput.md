@@ -9,10 +9,13 @@ contributions, public issues, web research). Such a thread gets the host tools t
 writes or acts. No host tool exists yet, so nothing checks a call against it yet.
 
 **In the thread menu:** right-click a thread in the sidebar → **Outside input** marks that one thread,
-or removes its own mark (a one-thread save, as below). It sits after the MCP profile entry and shows
+or removes its own mark (a one-thread save, as below). The click does what the item said as the menu
+opened, even when the mark changed meanwhile. It sits after the MCP profile entry and shows
 once a project may use host tools (Settings → Fork → Host tools) or any thread is marked. It is
 checked while the thread counts as marked; a mark that comes from a thread above it, or from `"*"`,
-is named there and can only be removed where it is set. Past the 500 marks it cannot add one. A
+is named there and can only be removed where it is set. Above an archived or deleted parent the menu
+knows only that parent's own mark and the top thread's; for a mark between them it says "May be
+marked above". Past the 500 marks it cannot add one. A
 client that may not change settings only shows it. Marks set by a launcher for outside work come
 later.
 

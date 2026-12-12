@@ -64,16 +64,8 @@ export async function readMcpProfileMenuState(
   };
 }
 
-type SettingsValue = NonNullable<ReturnType<typeof readSettings>>;
-
-/** Sends `patchOf`'s save (none for null) and shows `failed` with the server's reason on a refusal. */
-function save(
-  threadRef: ScopedThreadRef,
-  failed: string,
-  patchOf: (settings: SettingsValue) => ServerSettingsPatch | null,
-): void {
-  const settings = readSettings(threadRef);
-  const patch = settings == null ? null : patchOf(settings);
+/** Sends the save (none for null) and shows `failed` with the server's reason on a refusal. */
+function save(threadRef: ScopedThreadRef, failed: string, patch: ServerSettingsPatch | null): void {
   if (patch === null) return;
   void runAtomCommand(
     appAtomRegistry,
@@ -99,14 +91,17 @@ function save(
  */
 export function runIfMcpProfileMenuAction(threadRef: ScopedThreadRef, id: string): boolean {
   if (isOutsideInputMenuAction(id)) {
-    save(threadRef, "Outside input mark not saved", (settings) =>
-      outsideInputMenuPatch(settings.hostToolsOutsideInput, threadRef.threadId),
-    );
+    save(threadRef, "Outside input mark not saved", outsideInputMenuPatch(threadRef.threadId, id));
     return true;
   }
   if (!isMcpProfileMenuAction(id)) return false;
-  save(threadRef, "MCP profile not saved", (settings) =>
-    mcpProfileMenuPatch(settings.mcpThreadProfiles, threadRef.threadId, id),
+  const settings = readSettings(threadRef);
+  save(
+    threadRef,
+    "MCP profile not saved",
+    settings == null
+      ? null
+      : mcpProfileMenuPatch(settings.mcpThreadProfiles, threadRef.threadId, id),
   );
   return true;
 }
