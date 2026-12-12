@@ -169,7 +169,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -c 'import yaml' 2> /dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+          python3 -c 'import yaml' 2> /dev/null || { sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y python3-yaml; }
           python3 .github/scripts/fork-release-workflow.test.py
 
       # Refuses unreleased upstream commits, a stray upstream tag, and a base upstream has not
@@ -292,7 +292,7 @@ jobs:
       - name: Install browser secret helper build libraries
         if: steps.bundle_build.outputs.script == 'build:desktop'
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+        run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y libsecret-1-dev pkg-config
 
       - name: Build JS bundle
         shell: bash

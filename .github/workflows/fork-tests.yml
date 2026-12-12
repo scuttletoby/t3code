@@ -690,7 +690,7 @@ jobs:
       - name: Install PyYAML
         run: |
           if ! python3 -c 'import yaml' 2>/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+            sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y -qq python3-yaml
           fi
       # fork-fleet-refresh.test.py runs the refresh service's sandbox for real, as a transient unit of the runner
       # user's systemd manager. Ubuntu 24.04's AppArmor keeps unprivileged user namespaces from that manager, so it
@@ -713,7 +713,7 @@ jobs:
       # directory a runner user can write, and check-net proves a runner's network
       # with real namespaces and the real nft table (hence nftables).
       - name: Install nftables for the launcher's network test
-        run: command -v nft >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq nftables; }
+        run: command -v nft >/dev/null || { sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y -qq nftables; }
 
       # The test file's own run (its `fork-ci: run` line: as root, FORK_FLEET_ROOT_TESTS=1, only LauncherAsRoot, -v so
       # the log names every test); none of its tests may skip.
@@ -829,7 +829,7 @@ jobs:
       - name: Install PyYAML
         run: |
           if ! python3 -c 'import yaml' 2>/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+            sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y -qq python3-yaml
           fi
       - name: Fork action and fleet walls tests
         env:
@@ -1259,9 +1259,12 @@ jobs:
               echo 1 > "$RUNNER_TEMP/apt-status"
             fi
           else
+            # apt reads only Ubuntu's own sources: a third-party repo on the runner image going down
+            # (packages.microsoft.com answered 403 on 2026-12-11) must not fail these Ubuntu installs.
             (
               set +e
               sudo apt-get update -o Acquire::Languages=none \
+                -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null \
                 -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
                 -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
                 sudo apt-get install -y libsecret-1-dev pkg-config xvfb
@@ -1495,9 +1498,12 @@ jobs:
               echo 1 > "$RUNNER_TEMP/apt-status"
             fi
           else
+            # apt reads only Ubuntu's own sources: a third-party repo on the runner image going down
+            # (packages.microsoft.com answered 403 on 2026-12-11) must not fail these Ubuntu installs.
             (
               set +e
               sudo apt-get update -o Acquire::Languages=none \
+                -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null \
                 -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
                 -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false &&
                 sudo apt-get install -y libsecret-1-dev pkg-config
