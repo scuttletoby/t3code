@@ -16,11 +16,30 @@ import install_fixture as fx  # noqa: E402
 SHA1, SHA2 = fx.SHA1, fx.SHA2
 UNITS = ('/etc/systemd/user/schedule-kick.service', '/etc/systemd/user/schedule-kick.timer',
          '/etc/systemd/user/schedule-kick-keep-on.service', '/etc/systemd/user/schedule-kick-keep-on.timer')
+SYSTEM = ('/etc/systemd/system/schedule-kick-keep-on.service',
+          '/etc/systemd/system/schedule-kick-keep-on.timer')
 FOREIGN = '[Timer]\nOnCalendar=daily\n'
 
 
 class Install(fx.FakeHost):
     KIT_DIR, INSTALLER = KIT, os.path.join(KIT, 'sbin', 'schedule-kick-install')
+
+    def setUp(self):
+        super().setUp()
+        self.user = None                                    # the fake host's schedule-kick user, or none
+        patch = mock.patch.object(self.mod.pwd, 'getpwnam', self.getpwnam)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def getpwnam(self, name):
+        if self.user is None:
+            raise KeyError(name)
+        return mock.Mock(pw_uid=self.user[0], pw_gid=self.user[1], pw_shell=self.user[2])
+
+    def keep_on_config(self):
+        os.makedirs(self.path('/etc/schedule-kick'), exist_ok=True)
+        with open(self.path('/etc/schedule-kick/keep-on.json'), 'w') as f:
+            f.write('{}')
 
     def config(self):
         with open(self.path('/etc/schedule-kick/config.json')) as f:
@@ -32,7 +51,7 @@ class Install(fx.FakeHost):
     def test_fresh_install_writes_the_config_and_no_timer(self):
         code, out, err = self.install()
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.config(), {'version': 1, 'timer': False})
+        self.assertEqual(self.config(), {'version': 1, 'timer': False, 'systemKeepOn': False})
         self.assertEqual(self.units(), [False] * 4)                 # no timer unless asked
         self.assertIn(', no timer', out)
         self.assertEqual(self.run_main('self-check')[0], 0)
@@ -143,6 +162,73 @@ class Install(fx.FakeHost):
         os.symlink(self.path('/elsewhere'), self.path(UNITS[1]))
         self.assertEqual(self.install('--timer')[0], 1)
 
+    def test_system_keep_on_runs_as_its_own_user_and_is_kept_by_an_upgrade(self):
+        code, _, err = self.install('--system-keep-on')
+        self.assertEqual(code, 1)                                       # no config yet: nothing is written
+        self.assertIn('write /etc/schedule-kick/keep-on.json', err)
+        self.assertFalse(os.path.exists(self.path('/usr/local/libexec/schedule-kick')))
+        self.keep_on_config()
+        code, out, err = self.install('--system-keep-on')
+        self.assertEqual(code, 0, err)
+        self.assertIn('keep-on runs as the user schedule-kick', out)
+        self.assertEqual([c[:2] for c in self.m.calls], [('useradd', '--system'), ('systemctl', 'daemon-reload'),
+                                                         ('systemctl', 'enable')])
+        with open(self.path(SYSTEM[0])) as f:
+            unit = f.read()
+        for line in ('User=schedule-kick', 'NoNewPrivileges=yes', 'StateDirectory=schedule-kick'):
+            self.assertIn(f'\n{line}\n', unit)
+        self.assertIn('\nExecStart=!/usr/bin/python3 -I -B /usr/local/libexec/schedule-kick/current/bin/schedule-kick '
+                      'keep-on --config /etc/schedule-kick/keep-on.json --state-dir /var/lib/schedule-kick '
+                      '--run-as schedule-kick\n', unit)
+        self.user, self.m.calls = (991, 990, '/usr/sbin/nologin'), []
+        self.assertEqual(self.install(sha=SHA2)[0], 0)                  # an upgrade without the option: kept
+        self.assertNotIn('useradd', [c[0] for c in self.m.calls])
+        self.assertTrue(os.path.isfile(self.path(SYSTEM[1])))
+        self.assertEqual(self.units(), [False] * 4)                     # the user units are a choice of their own
+        self.assertEqual(self.run_main('self-check')[0], 0)
+        self.m.calls = []
+        self.assertEqual(self.install('--no-system-keep-on', sha=SHA2)[0], 0)
+        self.assertEqual(self.m.calls[0], ('systemctl', 'disable', '--now', 'schedule-kick-keep-on.timer'))
+        self.assertFalse(any(os.path.lexists(self.path(u)) for u in SYSTEM))
+        self.assertTrue(os.path.isfile(self.path('/etc/schedule-kick/keep-on.json')))
+        self.assertEqual(self.install('--system-keep-on', sha=SHA2)[0], 0)
+        self.assertEqual(self.run_main('uninstall')[0], 0)
+        self.assertFalse(any(os.path.lexists(self.path(u)) for u in SYSTEM))
+
+    def test_system_keep_on_stopped_half_way_then_run_again(self):
+        self.keep_on_config()
+        real = self.m.host
+        for what in ('useradd', 'daemon-reload', 'enable'):
+            with self.subTest(what=what):
+                def fail(*argv):
+                    if what in argv:
+                        raise self.m.Refused(f'{what} failed (test)')
+                    real(*argv)
+                with mock.patch.object(self.m, 'host', fail):
+                    self.assertEqual(self.install('--system-keep-on')[0], 1)
+                self.assertTrue(self.config()['systemKeepOn'])          # a run without the option goes on with it
+                self.assertEqual(self.install()[0], 0)
+                self.assertEqual(self.m.calls[-1][:3], ('systemctl', 'enable', '--now'))
+                self.assertEqual(self.run_main('self-check')[0], 0)
+
+    def test_system_keep_on_refuses_a_foreign_unit_and_a_user_with_rights(self):
+        self.keep_on_config()
+        for user in ((0, 990, '/usr/sbin/nologin'), (991, 0, '/usr/sbin/nologin'), (1000, 1000, '/bin/bash')):
+            self.user = user
+            code, _, err = self.install('--system-keep-on')
+            self.assertEqual(code, 1, user)
+            self.assertIn('keep-on needs a user of its own', err)
+        self.user = None
+        os.makedirs(self.path('/etc/systemd/system'))
+        with open(self.path(SYSTEM[1]), 'w') as f:
+            f.write(FOREIGN)
+        code, _, err = self.install('--system-keep-on')
+        self.assertEqual(code, 1)
+        self.assertIn('was not written by this kit', err)
+        self.assertEqual(self.install()[0], 0)                          # without the option it is left alone
+        with open(self.path(SYSTEM[1])) as f:
+            self.assertEqual(f.read(), FOREIGN)
+
     def test_a_unit_someone_writes_during_the_install_is_refused_and_kept(self):
         """The units are checked again right before they are written: one written while the installer ran (after
         its first check) is not overwritten."""
@@ -173,6 +259,15 @@ MUTATIONS = {
     'units: a link is never ours': (
         'installer', '        if os.path.islink(real):\n            return False\n', '',
         'test_units_someone_else_wrote_are_refused_and_kept'),
+    'system keep-on: kept by a run without the option': (
+        'installer', "bool(self.read_config().get('systemKeepOn'))", 'False',
+        'test_system_keep_on_runs_as_its_own_user_and_is_kept_by_an_upgrade'),
+    'system keep-on: its config first': (
+        'installer', 'if not os.path.isfile(self.p(SYSTEM_CONFIG)):', 'if False:',
+        'test_system_keep_on_runs_as_its_own_user_and_is_kept_by_an_upgrade'),
+    'system keep-on: a user without rights': (
+        'installer', 'if user is not None and (0 in user[:2] or user[2] not in NO_LOGIN):', 'if False:',
+        'test_system_keep_on_refuses_a_foreign_unit_and_a_user_with_rights'),
     'timer: kept by a run without the option': (
         'installer', "bool(self.read_config().get('timer'))", 'False',
         'test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall'),
