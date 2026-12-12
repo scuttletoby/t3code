@@ -26,13 +26,15 @@
     "input = { ...input, message: yield* overloads.hold(input) }; // Fork: continue after a 529"
   ],
   "announced": {
-    "since": "2026-12-07",
+    "since": "2026-12-12",
     "added": [
       "import * as RoleQuestionSeat from \"../../fork/roleQuestionSeat.ts\"; // Fork: role-thread questions",
       "const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions",
       "const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions",
       "if (kept !== null) return kept; // Fork: role-thread questions",
-      "...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads"
+      "...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads",
+      "import * as DelegatedCacheTtl from \"../../fork/delegatedCacheTtl.ts\"; // Fork: remote delegates' cache TTL",
+      "yield* DelegatedCacheTtl.follow(queryOptions, turnInput, resolveSubagentPromptCacheTtl); // Fork: remote delegates' cache TTL"
     ]
   }
 }
