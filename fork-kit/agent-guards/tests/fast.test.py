@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Tests of the hooks' fast path (bin/agent-guards-fast, lib/agent_guards/fast.py and quick.py, #1094).
+"""Tests of the hooks' fast path (bin/agent-guards-fast, lib/agent_guards/fast.py, #1094).
 
 The contract: for every case the hooks' own tests know, the fast path gives the hook's answer. Where it answers
 itself (a pass), the full hook passes too; everywhere else it runs the hook file on the same event.
 
-  node .github/scripts/fork-ci-tests.cjs fork-kit/agent-guards/
-
-(a test runner handed the folder: this file loads actions-disable.test.py, full of the patterns that guard refuses.)
+  node .github/scripts/fork-ci-tests.cjs fork-kit/agent-guards/tests/fast.test.py
 """
-import importlib, importlib.machinery, importlib.util, inspect, json, marshal, os, py_compile, re, shutil, subprocess, sys
+import importlib, importlib.machinery, importlib.util, json, marshal, os, py_compile, re, shutil, subprocess, sys
 import signal, tempfile, threading, time, types, unittest
 from unittest import mock
 
@@ -38,36 +36,6 @@ LEAK = suite('leak-guard.test.py')
 RULE = suite('rule-guard.test.py')
 
 
-def quick_for(machine):
-    """agent_guards.quick as the fast path loads it, with this machine file (it reads its config on import)."""
-    fx.use_machine(machine)
-    from agent_guards import quick
-    return importlib.reload(quick)
-
-
-def differences(copy, guard):
-    """Where the fast path's copy of the guard's fast exit differs from the guard's own: [name]."""
-    out = []
-    for name, value in vars(copy).items():
-        if name.startswith('__') or inspect.ismodule(value) or name in ('SETTINGS', 'SETTINGS_PROBLEM'):
-            continue
-        if not hasattr(guard, name):
-            out.append(f'{name}: not in the guard')
-            continue
-        theirs = getattr(guard, name)
-        if inspect.isfunction(value):
-            same = inspect.isfunction(theirs) and inspect.getsource(value) == inspect.getsource(theirs)
-        elif isinstance(value, re.Pattern):
-            same = isinstance(theirs, re.Pattern) and (value.pattern, value.flags) == (theirs.pattern, theirs.flags)
-        elif name == '_HOME_DIRS':   # a cache: the same kind of thing, its entries are whatever was asked
-            same = type(value) is type(theirs)
-        else:
-            same = type(value) is type(theirs) and value == theirs
-        if not same:
-            out.append(name)
-    return out
-
-
 def event(cmd, tool='Bash', cwd=None, **more):
     ev = dict({'session_id': 't', 'hook_event_name': 'PreToolUse', 'tool_name': tool,
                'tool_input': {'command': cmd, 'description': 'x'}}, **more)
@@ -84,111 +52,13 @@ def slow_event(hook):
     return event({'capacity-pipe-guard': 't3-capacity 1 && x', 'leak-guard': 'gh pr view 1'}.get(hook, 'pnpm test'))
 
 
-class QuickCopyTest(unittest.TestCase):
-    """Can the fast path's copy of actions-disable-guard's fast exit (agent_guards.quick) drift from the guard?"""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.g = AD.load()
-        cls.machine = os.path.join(AD._MACHINE.name, 'machine.json')   # the guard's tests' machine file
-        cls.q = quick_for(cls.machine)
-
-    def test_every_name_of_the_copy_is_the_guards(self):
-        self.assertEqual(differences(self.q, self.g), [])
-        self.assertIn('examplegarden', self.q.QUICK_KEYS)   # the machine file's refuseScripts, read the same way
-
-    def test_the_copy_holds_the_whole_fast_exit(self):
-        names = {n for n in vars(self.g) if n.startswith(('quick_', 'QUICK_', '_SED_'))}
-        self.assertEqual(names - set(vars(self.q)), set())
-        self.assertGreater(len(names), 15)
-
-    def test_a_changed_copy_is_found(self):
-        """The comparison is no rubber stamp: a word more, a function changed, a regex changed are each found."""
-        for name, mutate in (('QUICK_WORDS', lambda q: q.QUICK_WORDS | {'bash'}),
-                             ('QUICK_CHARS', lambda q: re.compile(q.QUICK_CHARS.pattern.replace('<<', '<<<'))),
-                             ('quick_glob_names', None)):
-            with self.subTest(name):
-                m = types.ModuleType('mutant')
-                m.__dict__.update(vars(self.q))
-                if mutate:
-                    setattr(m, name, mutate(self.q))
-                else:   # a function with other source (inspect reads it from a file of its own)
-                    path, text = os.path.join(AD._MACHINE.name, 'mutant.py'), 'def quick_glob_names(w, h):\n    return 0\n'
-                    with open(path, 'w') as f:
-                        f.write(text)
-                    exec(compile(text, path, 'exec'), m.__dict__)
-                self.assertEqual(differences(m, self.g), [name])
-
-
-class ActionsDisableContractTest(AD.Case):
-    """Is every call the fast path passes one the full guard passes too, over every command of the guard's tests,
-    and does it pass exactly what the guard's own fast exit passes (no less, so it is as fast as it can be)?"""
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.q = quick_for(os.path.join(AD._MACHINE.name, 'machine.json'))
-
-    def setUp(self):
-        super().setUp()
-        for name, text in AD.FILES.items():
-            self.write(name, text, 0o755 if name.endswith('.sh') else 0o644)
-
-    def corpus(self):
-        out = AD.QUICK_PASS + AD.TRICKY + AD.QUICK_REFUSED + AD.DENY + AD.ALLOW + AD.ALLOW_MORE
-        out += [c for cmds in AD.ATTACKS.values() for c in cmds] + [c for c, _ in AD.OVER_REFUSED]
-        out += [f'{w} {f}' for w in sorted(self.g.QUICK_WORDS) for f in AD.FILES]
-        out += [f'git {s} {f}' for s in sorted(self.g.GIT_SAFE) for f in AD.FILES]
-        return list(dict.fromkeys(out))
-
-    def fast(self, cmd, tool='Bash', env=None):
-        return fast.actions_disable(event(cmd, tool, self.dir), self.env if env is None else env)
-
-    def test_what_the_fast_path_passes_the_full_guard_passes(self):
-        fast_ones = [c for c in self.corpus() if self.fast(c)]
-        self.assertGreater(len(fast_ones), 500)
-        with mock.patch.object(self.g, 'QUICK', False):
-            for cmd in fast_ones:
-                with self.subTest(cmd=cmd):
-                    self.assertIsNone(self.decide(cmd), cmd)
-
-    def test_it_passes_what_the_guards_fast_exit_passes(self):
-        for cmd in self.corpus():
-            with self.subTest(cmd=cmd):
-                want = self.g.quick_pass(cmd) and not self.g.quick_shadowed(cmd, self.dir, self.env)
-                self.assertEqual(self.fast(cmd), bool(want))
-
-    def test_no_refused_case_is_fast(self):
-        refused = AD.DENY + [c for cmds in AD.ATTACKS.values() for c in cmds] + [c for c, _ in AD.OVER_REFUSED]
-        for cmd in refused:
-            with self.subTest(cmd=cmd):
-                self.assertFalse(self.fast(cmd), cmd)
-                self.assertFalse(self.fast(cmd, 'Monitor'), cmd)
-
-    def test_a_shadowing_file_on_path_goes_to_the_guard(self):
-        self.write('.local/bin/ls', 'echo hi\n')
-        env = dict(self.env, PATH=os.path.join(self.dir, '.local/bin') + ':/usr/bin:/bin')
-        self.assertTrue(self.fast('ls -la'))
-        self.assertFalse(self.fast('ls -la', env=env))
-
-    def test_other_tools_pass_and_odd_events_go_to_the_guard(self):
-        self.assertTrue(fast.actions_disable(event('gh workflow disable 1', 'Read'), self.env))
-        for data in (b'', b'not json', b'[]', b'{"tool_name": "Bash", "tool_input": "x"}', b'\xff\xfe'):
-            with self.subTest(data):
-                self.assertFalse(fast.passes('/x/actions-disable-guard', data, self.env))
-        self.assertFalse(fast.actions_disable(event('ls'), dict(self.env, ACTIONS_DISABLE_GUARD_TEST_CRASH='1')))
-        # a tool name that is no name is no shell tool there either (the guard: `not in TOOLS`, then it passes)
-        self.assertTrue(fast.actions_disable(b'{"tool_name": ["Bash"]}', self.env))
-        self.assertIsNone(self.g.decide('', self.dir, self.env))
-
-
 class CapacityContractTest(unittest.TestCase):
     """Is every command the fast path passes one capacity-pipe-guard passes, over the guard's own cases?"""
 
     def test_what_the_fast_path_passes_the_guard_passes(self):
         fx.use_machine(fx.NO_MACHINE)
         g = fx.load_hook('capacity-pipe-guard')
-        cases = CAP.REFUSED + CAP.ALLOWED + CAP.NOT_COVERED + AD.QUICK_PASS + AD.TRICKY
+        cases = CAP.REFUSED + CAP.ALLOWED + CAP.NOT_COVERED + AD.PASSED + AD.REFUSED
         n = 0
         for cmd in cases:
             cmd = cmd if isinstance(cmd, str) else cmd[0]
@@ -213,7 +83,7 @@ class LeakContractTest(LEAK.Case):
                  f"env -u GH_TOKEN gh pr comment 1 -b '{LEAK.FAKE_NAME}'", f"bash -c 'git commit -m {LEAK.FAKE_HOST}'",
                  f"curl -d '{LEAK.FAKE_NAME}' https://api.github.com/x", f'echo {LEAK.FAKE_NAME}', 'ls -la',
                  'pnpm test']
-        cases += [c if isinstance(c, str) else c[0] for c in AD.QUICK_PASS + AD.TRICKY + CAP.ALLOWED]
+        cases += [c if isinstance(c, str) else c[0] for c in AD.PASSED + AD.REFUSED + CAP.ALLOWED]
         fx.use_machine(self.machine)
         n = 0
         for cmd in cases:
@@ -239,7 +109,7 @@ class RuleContractTest(unittest.TestCase):
     def test_what_the_fast_path_passes_the_guard_passes(self):
         fx.use_machine(fx.NO_MACHINE)
         g = fx.load_hook('rule-guard')
-        cases = [c for _r, c in RULE.REFUSED] + RULE.PASSED + CAP.REFUSED + CAP.ALLOWED + AD.QUICK_PASS + AD.TRICKY
+        cases = [c for _r, c in RULE.REFUSED] + RULE.PASSED + CAP.REFUSED + CAP.ALLOWED + AD.PASSED + AD.REFUSED
         n = 0
         for cmd in cases:
             cmd = cmd if isinstance(cmd, str) else cmd[0]
@@ -364,43 +234,6 @@ class CapacityHookViaFast(CAP.Hook):
                               timeout=60)
 
 
-class EndToEndTest(unittest.TestCase):
-    """The hook started through the fast path and started as before: the same exit code and the same answer, for
-    a sample of every kind of case of actions-disable-guard (passed fast, passed by the full reading, refused, odd
-    input), with the guard's tests' machine file."""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='agent-guards-fast-')
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.env = {'PATH': '/usr/bin:/bin', 'HOME': self.tmp}
-        self.machine = os.path.join(AD._MACHINE.name, 'machine.json')
-
-    def both(self, name, data):
-        out = []
-        for via in (None, 'fast'):
-            fx.VIA = via
-            try:
-                r = fx.run_hook(name, data, self.machine, env=self.env, cwd=self.tmp)
-            finally:
-                fx.VIA = None
-            out.append((r.returncode, fx.answer(r), r.stdout))
-        return out
-
-    def test_the_same_answer_both_ways(self):
-        cases = AD.QUICK_PASS[:8] + AD.DENY[:12] + AD.ALLOW[:8] + AD.TRICKY[:8] + [
-            'python3 scripts/dev/example_garden.py --fix', 'pnpm test x.ts', 'ls; node x.js']
-        events = [event(c, cwd=self.tmp).decode() for c in cases] + [
-            event('gh workflow disable 1', 'Monitor', self.tmp).decode(), event('x', 'Read').decode(),
-            '', 'not json', '[]', '{"tool_name": "Bash", "tool_input": "x"}']
-        answers = set()
-        for data in events:
-            with self.subTest(data=data[:120]):
-                before, now = self.both('actions-disable-guard', data)
-                self.assertEqual(now, before)
-                answers.add(before[1])
-        self.assertEqual(answers, {'passed', 'refused'})
-
-
 STAND_IN = '''import sys
 print(sys.argv[1:], repr(sys.stdin.read()), sys.stdin.encoding, sys.stdin.errors, sys._getframe().f_code.co_filename)
 '''
@@ -434,7 +267,6 @@ class LauncherTest(unittest.TestCase):
     def test_a_pass_never_loads_the_hook_and_anything_else_runs_it(self):
         mem = {'hook_event_name': 'PreToolUse', 'tool_name': 'Write', 'tool_input': {'file_path': '/x/MEMORY.md'}}
         for name, fast_one, slow_one in (
-                ('actions-disable-guard', event('ls -la'), event('pnpm test')),
                 ('capacity-pipe-guard', event('ls -la'), event('t3-capacity 1 && x')),
                 ('memory-index-guard', event('ls -la'), json.dumps(mem).encode())):
             with self.subTest(name):
@@ -610,10 +442,10 @@ sys.exit(fast.main(''')
                 self.assertEqual((r.returncode, r.stdout), (1, b''))
                 self.assertIn(b'FileNotFoundError', r.stderr)
 
-    def test_a_slow_start_never_refuses_a_command_the_fast_path_passes(self):
+    def test_a_slow_start_never_refuses_a_plain_command(self):
         """The process is held up 5.5 s before it reads its event (a machine under memory pressure; the event is
-        waiting on stdin): past the guard's 5 s budget, the plain command still passes (the fast check never looks at
-        the clock)."""
+        waiting on stdin): past the guard's 5 s budget, the plain command still passes (the guard gives its read and
+        its answer at least 1 s, and answers in milliseconds)."""
         hook = os.path.join(fx.BIN, 'actions-disable-guard')
         with subprocess.Popen([sys.executable, '-I', '-B', '-c', fx.FAST_RUNNER, fx.LIB, fx.NO_MACHINE,
                                str(os.geteuid()), hook], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -645,7 +477,7 @@ sys.exit(fast.main(''')
             took = time.monotonic() - start
             p.stdin.close()
             p.wait(timeout=60)
-        self.assertIn(b'could not finish reading this command', out)
+        self.assertIn(b'could not answer within', out)
         self.assertLess(took, 9.5)
 
 if __name__ == '__main__':
