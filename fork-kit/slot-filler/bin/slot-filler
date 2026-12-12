@@ -116,6 +116,9 @@ CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are 
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
 NEEDS = ('workflowPush',)   # what an item can need of a machine beyond memory: a token that can push workflows
+LABEL_OS = 'os:'   # + a machine's system: what a linked machine's facts give, and the `needs` entry asking for one
+SYSTEMS = ('linux', 'macos', 'windows')
+OS_NEEDS = tuple(LABEL_OS + x for x in SYSTEMS)   # ... at most one per item: the machine runs that system
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
 WORKFLOWS_PATH = '.github/workflows/'
@@ -999,6 +1002,18 @@ def read_learned_costs(path=HEAVY_PATH, timeout=HEAVY_TIMEOUT_S):
     return out
 
 
+def local_system(platform=None):
+    """This machine's system as `os:` labels name it (SYSTEMS), or None when it is none of them."""
+    p = platform or sys.platform
+    return ('linux' if p.startswith('linux') else 'macos' if p == 'darwin'
+            else 'windows' if p in ('win32', 'cygwin') else None)
+
+
+def item_system(it):
+    """The system an item needs of its machine (its `os:` need, without the prefix), or None."""
+    return next((n[len(LABEL_OS):] for n in it.get('needs') or [] if isinstance(n, str) and n in OS_NEEDS), None)
+
+
 def read_local_memory(meminfo='/proc/meminfo', psi='/proc/pressure/memory'):
     """This machine's memory now, read in-process (no subprocess): {'availableMb', 'totalMb', 'swapFreeMb',
     'swapTotalMb', 'pressure'}. pressure is 'none' | 'elevated' | 'severe' from memory PSI avg10 (some >= PSI_SOME or
@@ -1268,6 +1283,7 @@ class World:
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
         self.memory = read_local_memory
+        self.system = local_system
         self._learned = None
         self.scopes = lambda: token_scopes(cfg)
         self.fingerprint = lambda: token_fingerprint(cfg)
@@ -1451,8 +1467,10 @@ class Filler:
                               'project\'s checkout; worktreeIsolation is false there): drop "isolation" or name '
                               'other machines')
         needs = it.get('needs')
-        if needs is not None and not (isinstance(needs, list) and all(n in NEEDS for n in needs)):
-            return None, f'"needs" must list what the item needs of its machine, from: {", ".join(NEEDS)}'
+        if needs is not None and not (isinstance(needs, list) and all(n in NEEDS + OS_NEEDS for n in needs)
+                                      and len([n for n in needs if n in OS_NEEDS]) <= 1):
+            return None, (f'"needs" must list what the item needs of its machine, from: {", ".join(NEEDS + OS_NEEDS)} '
+                          '(one system at most)')
         if it.get('account') is not None and account_list(it['account']) is None:
             return None, '"account" must be an account or a non-empty list of accounts, in order of preference'
         if 'provider' in it:
@@ -1702,7 +1720,7 @@ class Filler:
         for d in [it] + [x for x in [self.queue_item_json(it.get('id'))] if x is not None]:
             d.pop('needsUnsure', None)
             if t:
-                d['needs'] = ['workflowPush']
+                d['needs'] = list(dict.fromkeys((d.get('needs') or []) + ['workflowPush']))
             else:
                 d['needs'] = [x for x in d.get('needs') or [] if x != 'workflowPush']
                 if not d['needs']:
@@ -3106,6 +3124,9 @@ class Filler:
         _, why = self.project_on(name, it)
         if why:
             return why
+        why = self.lacks_system(name, it)
+        if why:
+            return why
         if not self.needs_workflow_push(it):
             return None
         if self.cfg['machines'][name].get('environmentId'):
@@ -3123,6 +3144,25 @@ class Filler:
         if name not in self.workflow_caps:
             self.workflow_caps[name] = workflow_record(self.caps_path, name, self.w)[0]
         return workflow_why(name, self.workflow_caps[name])
+
+    def lacks_system(self, name, it):
+        """Why the machine does not run the system the item needs (`needs: ["os:linux"]`), or None. Measured, never
+        listed by hand: this machine's from the running filler (World.system), a linked one's from the `os:` label its
+        T3 reports (its placement facts). A machine that does not say counts as one that does not run it."""
+        want = item_system(it)
+        if want is None:
+            return None
+        if self.cfg['machines'][name].get('environmentId'):
+            r = self.reading(name)
+            labels = (r.get('labels') or []) if isinstance(r, dict) else []
+            has = [x[len(LABEL_OS):] for x in labels if isinstance(x, str) and x.startswith(LABEL_OS)]
+        else:
+            has = [x for x in [self.w.system()] if x]
+        if not has:
+            return f'{name} does not say its system (no "{LABEL_OS}" label in its facts); the item needs {want}'
+        if want not in has:
+            return f'{name} runs {", ".join(has)}; the item needs {want}'
+        return None
 
     def capacity(self, name, kind, mb=None):
         """None when the machine's capacity check for this kind passes, else why not. `mb` (an item's capacityMb)
@@ -4849,6 +4889,11 @@ def status(cfg, world=None, out=None):
                 tok = next((x[len(LABEL_TOKEN):] for x in labels if x.startswith(LABEL_TOKEN)), None)
                 mem += (f'; workflow push {"yes" if LABEL_WORKFLOW in labels else "no"} (its facts'
                         f'{f", token {tok}" if tok else ""})')
+            sys_ = ([f.w.system()] if not cfg['machines'][name].get('environmentId') else
+                    [x[len(LABEL_OS):] for x in r.get('labels') or [] if isinstance(x, str) and x.startswith(LABEL_OS)]
+                    if isinstance(r, dict) else None)
+            if sys_ is not None:
+                mem += f'; system {", ".join(x for x in sys_ if x) or "not said"}'
             if f.capped(name):
                 print(f'{name}: {c["agents"]}/{max_a} agents, {c["writers"]}/{max_w} writers live (T3); '
                       f'{free_a} agent / {free_w} writer slots free{mem}', file=out)
@@ -5197,6 +5242,10 @@ def add_problem(f, it, backlog):
     no_project = [why for why in (f.project_on(m, it)[1] for m in runs) if why]
     if len(no_project) == len(runs):
         return f'no machine can run an item of {f.item_repo(it)}: {"; ".join(no_project)}'
+    want = item_system(it)
+    if want and all(not f.cfg['machines'][m].get('environmentId') and f.w.system() not in (None, want) for m in runs):
+        return (f'it needs {LABEL_OS}{want}, and no machine of {", ".join(runs)} runs {want} (this machine runs '
+                f'{f.w.system()}; a linked machine\'s facts are read only by a run)')
     if 'workflowPush' in (it.get('needs') or []) and all(lacks_workflow_known(f, m) for m in runs):
         return (f'it needs workflowPush, and no machine of {", ".join(runs)} can push workflow files (their GitHub '
                 f'token scopes, as last measured in {f.caps_path})')

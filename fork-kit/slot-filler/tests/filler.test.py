@@ -177,12 +177,16 @@ class FakeWorld:
         self.token_scopes = ['repo']
         self.scope_reads = 0
         self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
+        self.system_name = 'linux'              # this machine's system (local_system's answer)
         self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
         self.probes = []                        # the machine of every push probe
         self.refs = []                          # GitHub's recovery/* branches (matching-refs rows)
 
     def fingerprint(self):
         return self.token_fp
+
+    def system(self):
+        return self.system_name
 
     def learned_costs(self):
         self.learned_reads += 1
@@ -1911,7 +1915,11 @@ class AddItem(Base):
         self.write('state/capabilities.json', json.dumps({'local': {         # a no for another token: not known
             'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:0000ffff0000', 'at': self.w.now().timestamp()}}))
         self.assertEqual(self.add(self.spec('n4', needs=['workflowPush'], machines=['local']))[0], 0)
-        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'p2.json'])
+        rc, _, err = self.add(self.spec('o1', needs=['os:windows'], machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('it needs os:windows, and no machine of local runs windows (this machine runs linux', err)
+        self.assertEqual(self.add(self.spec('o2', needs=['os:windows']))[0], 0)    # north's facts: not read here
+        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'o2.json', 'p2.json'])
 
     def test_check_writes_nothing(self):
         it = self.spec('w1')
@@ -5299,6 +5307,28 @@ class Memory(Base):
         self.assertEqual(self.machine_of('w2'), 'local')
         self.assertEqual(self.w.scope_reads, 2)
 
+    def test_an_os_need_goes_only_where_the_measured_system_matches(self):
+        self.w.local_memory['availableMb'] = 60000          # local has the most room, but runs linux
+        self.item('m1', needs=['os:macos'])
+        self.item('l1', needs=['os:linux'], machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        lines = self.log_lines()
+        self.assertTrue(any('local runs linux; the item needs macos' in l for l in lines))
+        self.assertTrue(any('north does not say its system (no "os:" label in its facts); the item needs macos' in l
+                            for l in lines))
+        self.w.api.mem['env-north']['labels'] = ['os:macos']
+        self.run_filler()
+        self.assertEqual(self.machine_of('m1'), 'north')
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'started', 'l1.json')))   # north says macos
+        self.assertTrue(any('north runs macos; the item needs linux' in l for l in self.log_lines()))
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('; system linux', out.getvalue())
+        self.assertIn('; system macos', out.getvalue())
+        self.assertEqual([sf.local_system(p) for p in ('linux', 'darwin', 'win32', 'sunos5')],
+                         ['linux', 'macos', 'windows', None])
+
     def test_unknown_token_scopes_are_asked_again_in_minutes_not_hours(self):
         self.w.api.mem = {}
         self.w.token_scopes = None
@@ -5515,10 +5545,12 @@ class Memory(Base):
         cfg['memory'] = {'floorMb': -5}
         with self.assertRaises(sf.ConfigError):
             sf.load_config(self.write('cfg.json', json.dumps(cfg)))
-        self.item('g1', needs=['gpu'])
+        for iid, needs in (('g1', ['gpu']), ('g2', ['os:amiga']), ('g3', ['os:linux', 'os:macos'])):
+            self.item(iid, needs=needs)
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
-        self.assertTrue(any('refused g1.json' in l and 'needs' in l for l in self.log_lines()))
+        for iid in ('g1', 'g2', 'g3'):
+            self.assertTrue(any(f'refused {iid}.json' in l and 'needs' in l for l in self.log_lines()), iid)
 
     def test_a_lens_watch_with_machines_renders_items_with_none(self):
         self.w.prs[7] = green()
