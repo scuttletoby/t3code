@@ -30,7 +30,11 @@
     "if (kept !== null) return kept; // Fork: role-thread questions"
   ],
   "announced": {
-    "since": "2026-12-07",
-    "added": ["...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads"]
+    "since": "2026-12-12",
+    "added": [
+      "...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads",
+      "import * as DelegatedCacheTtl from \"../../fork/delegatedCacheTtl.ts\"; // Fork: remote delegates' cache TTL",
+      "yield* DelegatedCacheTtl.follow(queryOptions, turnInput, resolveSubagentPromptCacheTtl); // Fork: remote delegates' cache TTL"
+    ]
   }
 }

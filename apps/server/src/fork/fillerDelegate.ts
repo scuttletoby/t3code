@@ -689,6 +689,10 @@ export interface MachineMemory {
   /** Its placement labels (placement.labels and its factsCommand lines): e.g. a token scope it reports. */
   readonly labels?: ReadonlyArray<string>;
   readonly sampledAt?: number;
+  /**
+   * That machine's learned memory cost per agent start, by capacity kind (its `agentCostMb`): whole numbers above 0 only. Left out when it gives none (no kit there, an older T3).
+   */
+  readonly learnedCostMb?: Readonly<Record<string, number>>;
   readonly error?: string;
   /** Set with `error` when that machine answered but its read carries no memory (an older T3 there): the filler places
    * it by its count cap, if it keeps one, instead of skipping it. */
@@ -734,6 +738,10 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
   const pressure = record(machine?.pressure)?.memory;
   const labels = record(content.placement)?.labels;
   const sampledAt = count(host?.sampledAt);
+  const learned = Object.entries(record(content.agentCostMb) ?? {}).filter(
+    (entry): entry is [string, number] =>
+      typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] > 0,
+  );
   return {
     environmentId,
     availableMb,
@@ -747,6 +755,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
       ? { labels: labels.filter((label): label is string => typeof label === "string") }
       : {}),
     ...(sampledAt === undefined ? {} : { sampledAt }),
+    ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
   };
 }
 
