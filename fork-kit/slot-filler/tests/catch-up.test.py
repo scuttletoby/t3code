@@ -636,6 +636,10 @@ class CatchUp(Base):
         with fetch_says("fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned "
                         "error: 403\n"), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cu.main(['--config', self.cfg_path]), 1)
+        # A full disk also ends in "early EOF": an error, not a blip.
+        with fetch_says('fatal: write error: No space left on device\nfatal: early EOF\n'), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 1)
         # The network back: the run acts as if the blip never happened (a state of only the count is a first run).
         self.run_tool()
         self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
@@ -705,7 +709,48 @@ class CatchUp(Base):
         self.assertEqual(len(self.notes), 2, self.notes)   # the network note and PR 1's error note
         posted = [c['body'] for c in self.comments() if 'catch-up-rebase error' in c['body']]
         self.assertEqual(len(posted), 1)
+        self.assertIn('catch-up-rebase: 2 runs since ', posted[0])
         self.assertIn('no answer from GitHub', posted[0])
+
+    def test_a_blip_past_pending_hours_keeps_the_catch_up_pending_and_the_earlier_error(self):
+        """PR 1 has a real error on record (an entry as main wrote it: no `runs`), then blips in merge-base past
+        pendingHours: the catch-up stays pending and the error is kept. The networkRuns-th blip in a row reports
+        that error, with no made-up count, and the PR is replayed once the network is back."""
+        self.set_cu(networkRuns=2)
+        r = self.repo
+        r.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+        says = ['fatal: bad object']
+
+        class Broken(cu.Tool):
+            def git(self, *args, **kw):
+                if args[:1] == ('merge-base',) and '--is-ancestor' not in args:
+                    return subprocess.CompletedProcess(args, 128, '', says[0])
+                return super().git(*args, **kw)
+        t0 = datetime.datetime.now(UTC)
+        self.run_tool(now=t0, tool_cls=Broken)
+        st = self.read_state()
+        self.assertEqual(st['errors']['1'].pop('runs'), 1)
+        with open(os.path.join(self.state, 'catch-up.json'), 'w') as f:
+            json.dump(st, f)
+        before = st['errors']['1']
+        says[0] = 'fatal: unable to access origin: Could not resolve host: github.com'
+        out = self.run_tool(now=t0 + datetime.timedelta(hours=7), tool_cls=Broken)
+        st = self.read_state()
+        self.assertEqual((st['tags'][TAG]['state'], st['errors']['1'], st['network']['runs']),
+                         ('pending', before, 1), out)
+        self.assertEqual((self.comments(), self.notes), ([], []))
+        self.run_tool(now=t0 + datetime.timedelta(hours=8), tool_cls=Broken)
+        st = self.read_state()
+        self.assertEqual((st['tags'][TAG]['state'], st['errors']['1']['error'], st['errors']['1']['reported']),
+                         ('pending', before['error'], True))
+        posted = [c['body'] for c in self.comments() if 'catch-up-rebase error' in c['body']]
+        self.assertEqual(len(posted), 1)
+        self.assertIn(f'catch-up-rebase: runs since {before["since"]} stopped with a git or GitHub error', posted[0])
+        out = self.run_tool(now=t0 + datetime.timedelta(hours=9))
+        st = self.read_state()
+        self.assertEqual((st['tags'][TAG]['state'], st['errors']), ('done', {}), out)
+        self.assertNotEqual(r.branch('pr1'), r.pr_heads[1], out)
 
     def test_unreadable_clone_is_moved_aside(self):
         self.repo.catch_up()

@@ -1114,12 +1114,13 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   merge-base check, a git or gh error or a timeout is an error, not "none": that PR is tried again (the others
   still run), and one that keeps failing for `pendingHours` on the same head gets one note to the parent thread
   (with the error) and one "## Rebase" comment in fixed words (git text can hold local paths); never on a PR
-  closed, merged, left alone or on another head since (its `errors.<n>` entry is dropped). No network (a name
-  not resolved, a connection refused or timed out, an HTTP 5xx; a 4xx or an auth failure is an error): one log
-  line and exit 0; in one PR's handling that PR is skipped this run and the others still run. Timer runs in a row
-  with such a blip are counted (`network` in the state; the first run without one drops it); from the
-  `networkRuns`-th on (default 6) one note goes to the parent thread, a run stopped by it exits 1 with the reason
-  on stderr, and a PR skipped for it gets its error entry reported at once. Every run still tries.
+  closed, merged, left alone or on another head since (its `errors.<n>` entry is dropped). No network (a name not
+  resolved, a connection refused or timed out, an HTTP 5xx; a 4xx, an auth failure or a full disk is an error): one
+  log line and exit 0; in one PR's handling that PR is skipped this run, the others still run and the catch-up stays
+  pending, also past `pendingHours`. Timer runs in a row with such a blip are counted (`network` in the state; the
+  first run without one drops it); from the `networkRuns`-th on (default 6) one note goes to the parent thread, a run
+  stopped by it exits 1 with the reason on stderr, and a PR skipped for it gets its error entry reported at once (a
+  real error on record stays the one reported). Every run still tries.
 - **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
   branch moved on or back since it was read is refused, never overwritten). The head is read again first from
   `refs/pull/<n>/head`; GitHub can leave that ref stale for hours on a conflicting PR, so when it differs from the
