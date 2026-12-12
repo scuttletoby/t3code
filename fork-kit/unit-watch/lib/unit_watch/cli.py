@@ -1,5 +1,5 @@
 """unit-watch: tells a T3 thread within minutes when a systemd unit fails, once per failure streak, with a reminder
-every few hours while it stays failed and a line when it recovers. It starts, stops and resets nothing but its own
+every day while it stays failed; a recovery alone sends nothing. It starts, stops and resets nothing but its own
 failed runs (fork-kit/unit-watch/README.md).
 
   unit-watch scan [--woken-by UNIT]   read the failed units, keep the state, send what is new (what the timer and
@@ -73,7 +73,7 @@ SPEC = {
     'scopes': (list, ['user'], _scopes),
     'allow': (list, [], _names),               # units failed on purpose or not ours: never alerted
     'transient': (bool, False, None),          # also systemd-run's run-u<N> units
-    'remindHours': (int, 6, _between(1, 168)),
+    'remindHours': (int, 24, _between(1, 168)),
     'holdMinutes': (int, 15, _between(0, 120)),     # a first failure waits this long for the unit's next run; 0: none
     'journalLines': (int, 5, _between(0, 20)),
     'machineName': (str, '', lambda v: None if len(v) <= 64 and '\n' not in v else 'must be one short line'),
@@ -317,7 +317,8 @@ def enqueue(state, texts, now, say, events=(), fold=None):
 
     While T3 cannot take them, batches are folded: every waiting batch with events, except the oldest message (the
     only one that may have reached T3 already, so it keeps its request id), becomes one digest of all their events,
-    each unit named once per kind. An outage ends with a few messages, not one per scan, and no unit goes unnamed."""
+    each unit named once per kind. An outage ends with a few messages, not one per scan, and no unit that is still
+    failed goes unnamed."""
     outbox = list(state['outbox'])
     seq, outbox = _add(outbox, state['seq'], texts, now, say,
                        [[kind, k, facts, {'since': kept.get('since')}] for kind, k, facts, kept in events], 1)
@@ -352,11 +353,44 @@ def _batch_has_events(outbox, batch):
 
 
 def _merge(events):
-    """One event per unit and kind, the latest; a reminder is left out where the same unit's failure is there."""
+    """One event per unit and kind, the latest; a reminder is left out where the same unit's failure is there. A
+    recovery takes the unit's waiting failure and reminder with it: nobody heard of them, so none of it is said."""
     last = {}
     for e in events:
+        if e[0] == 'recovered' and [x for x in ('failed', 'reminder') if last.pop((x, e[1]), None)]:
+            continue
         last[(e[0], e[1])] = e
     return [list(e) for (kind, k), e in last.items() if not (kind == 'reminder' and ('failed', k) in last)]
+
+
+def _alerts(events):
+    """Whether the events ask for a look: a recovery alone does not."""
+    return any(e[0] != 'recovered' for e in events)
+
+
+def drop_ended(state, now, say, fold):
+    """`state` without the queued failures and reminders of units that ended well since (the scan no longer keeps
+    them), in the messages T3 was never asked to take (tries 0). What is left of such a message is written again;
+    one with no failure left is dropped."""
+    seq, out = state['seq'], []
+    redone = set()
+    for m in state['outbox']:
+        if m.get('batch') in redone:
+            continue                      # the other parts of a message written again or dropped
+        events = m.get('events') or []
+        live = [e for e in events if e[0] == 'recovered' or e[1] in state['units']]
+        if m['tries'] or not events or (live == events and _alerts(events)):
+            out.append(m)
+            continue
+        redone.add(m.get('batch'))
+        say(f'unit-watch: {m["id"]} was never sent and names units that ended well since: '
+            + ('written again without them' if _alerts(live) else 'dropped'))
+        if _alerts(live):
+            n = m.get('count', 1)
+            texts = fold([tuple(e) for e in live], (n, m['queuedAt']) if n > 1 else None)
+            seq, new = _add([], seq, texts, now, say, live, n, m['queuedAt'])
+            out += new
+    return dict(state, seq=seq, outbox=out)
 
 
 def flush(cfg, world, state, path, say):
@@ -446,11 +480,15 @@ def _scan(cfg, world, say, woken_by, path):
     failed = {k: (f if k in state['units'] and not f.get('again') and not _due(state['units'][k], now, cfg)
                   else add_journal(cfg, world, f, k)) for k, f in failed.items()}
     state, events = judge.step(state, failed, judged, now, cfg['remindHours'] * 3600, lambda k: allowed(cfg, k))
-    if events:
-        def render(evs, waited=None):
-            return judge.message(evs, cfg['machineName'], now, cfg['remindHours'], t3_api.NOTIFY_MAX, waited)
+
+    def render(evs, waited=None):
+        return judge.message(evs, cfg['machineName'], now, cfg['remindHours'], t3_api.NOTIFY_MAX, waited)
+    if _alerts(events):
         # journal lines are redacted where they are read (journal_lines); unit names and systemd's facts are not
         state = enqueue(state, render(events), now, say, events, render)
+    elif events:
+        say('unit-watch: journal only:\n' + '\n'.join(render(events)))
+    state = drop_ended(state, now, say, render)
     save(path, state)          # the verdict and its message together: a stop after this sends it on the next scan
     state, code = flush(cfg, world, state, path, say)
     if code == 0 and own:
