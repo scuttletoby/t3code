@@ -6,7 +6,9 @@ Host tools on the agent machine ([#885](https://github.com/scuttletoby/t3code/is
 [host-tools.md](../host-tools.md) §4.3 rule 9): the two convenience switches that say whether an agent
 here may use host tools on a linked computer. They never hold the policy: the reach map, the secret
 patterns and the ask answers live on the computer itself, and its own pause, wind-down and kill
-switch win over these. No host tool exists yet, so nothing reads the setting yet.
+switch win over these. The read tools (`host_read`, `host_stat`, `host_list`) read it: they are
+listed only to a thread whose project it allows, and a call goes to a computer only while
+`hostToolsAccess` says yes.
 
 **Settings → Fork → Host tools** edits it, one machine at a time (each has its own links and
 projects; with several selected it asks for one, and a project screen does not show it). It lists the
@@ -47,3 +49,24 @@ then a bad setting, then the computer, then the project.
   }
 }
 ```
+
+## The computer's read policy
+
+The computer keeps its own policy in `host-tools/read-policy.json` in its T3 state folder
+(`userdata`), written by a person at that computer; no setting and no linked machine can change it.
+Without that file, or with one that cannot be used, host tools are off on that computer, whatever this
+setting says: an empty policy would still read most of the computer, so it is never assumed.
+
+```json
+{ "reach": ["/home/me/Documents"], "granted": [], "extraSecretPatterns": [] }
+```
+
+- `reach`: your data folders (design §4.3 rule 1). Outside them, your profile's config areas and other
+  users' profiles need the owner's ask (a later part), and secrets are never read anywhere.
+- `granted`: areas the ask opened; `extraSecretPatterns`: patterns added to the built-in ones.
+- Each path is absolute on that computer; an unknown key, a relative path or a pattern that does not
+  compile turns host tools off there, with the reason in the refusal.
+
+The computer reads the file on every call, so an edit counts at once. It answers only a call that came
+over a link; on the agent machine a call without `environmentId` is refused. Reading works on Linux
+only for now (other systems refuse before anything is opened; see `hostRead.ts`).

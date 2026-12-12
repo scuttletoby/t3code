@@ -55,6 +55,12 @@ import {
   lensStartSearchable,
   makeLensStartOn,
 } from "./reviewRules/lensStartVisibility.ts";
+import { HOST_READ_TOOLS } from "../hostTools/hostReadTools.ts";
+import {
+  HOST_TOOLS_OFF,
+  hostToolsSearchable,
+  makeHostToolsOn,
+} from "../hostTools/hostToolsVisibility.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { installT3ToolSearchCheck } from "./mcpT3ToolFilter.ts";
 import {
@@ -205,13 +211,16 @@ const searchable = (threadId: string, name: string) =>
   // Fork (review rules): off means off, also for a search.
   (!LENS_TOOLS.has(name) || lensStartSearchable(threadId)) &&
   // Fork (lanes): off means off, also for a search.
-  (!LANE_TOOLS.has(name) || laneToolsSearchable());
+  (!LANE_TOOLS.has(name) || laneToolsSearchable()) &&
+  // Fork (host tools): only for a thread whose project may use them, also for a search.
+  (!HOST_READ_TOOLS.has(name) || hostToolsSearchable(threadId));
 
 /** The rule's check of one tool for one request, as {@link layer} runs it. */
 const makeVisible = Effect.gen(function* () {
   const profileById = yield* makeThreadMcpProfilesById;
   const lensStartOn = yield* makeLensStartOn;
   const laneToolsOn = yield* makeLaneToolsOn;
+  const hostToolsOn = yield* makeHostToolsOn;
   /** Worked out now from the settings: kept when it applies, reused briefly when refused. */
   const workedOut = Effect.fnUntraced(function* (threadId: ThreadId) {
     const now = yield* Clock.currentTimeMillis;
@@ -282,6 +291,11 @@ const makeVisible = Effect.gen(function* () {
     if (LANE_TOOLS.has(target) && !(yield* laneToolsOn)) {
       if (method === "tools/list") return false;
       return yield* new T3ToolOutsideProfile({ message: LANE_TOOLS_OFF(target) });
+    }
+    // Fork (host tools): host_read, host_stat and host_list only where the thread's project may use them.
+    if (HOST_READ_TOOLS.has(target) && !(yield* hostToolsOn(thread.threadId))) {
+      if (method === "tools/list") return false;
+      return yield* new T3ToolOutsideProfile({ message: HOST_TOOLS_OFF(target) });
     }
     // Fork (review rules): lens_start, lens_report and lens_arm only where the thread's project has review rules on.
     if (!LENS_TOOLS.has(target) || (yield* lensStartOn(thread.threadId))) return true;

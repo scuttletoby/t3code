@@ -68,6 +68,7 @@ import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
 import * as LensArm from "./reviewRules/lensArmTool.ts";
 import { LaneStore } from "./lanes/LaneStore.ts";
 import * as LaneToolsVisibility from "./lanes/laneToolsVisibility.ts";
+import * as HostToolsVisibility from "../hostTools/hostToolsVisibility.ts";
 import * as LensReport from "./reviewRules/lensReport.ts";
 import * as LensStartVisibility from "./reviewRules/lensStartVisibility.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
@@ -802,6 +803,49 @@ describe("the lane tools: off means off (lanes, fork issue #1156)", () => {
           ).not.toContain("lane_board");
         }),
       { ...SETTINGS, lanes: { enabled: true } },
+    ),
+  );
+});
+
+describe("the host read tools: only for a project hostTools allows (host tools, fork issue #885)", () => {
+  const HOST = ["host_read", "host_stat", "host_list"];
+  const found = (reply: RpcReply) =>
+    (
+      (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })?.tools ?? []
+    ).map((tool) => tool.name);
+
+  it.effect("no project allowed (the default): not listed, refused, not found by tool_search", () =>
+    withServer(({ list, call }) =>
+      Effect.gen(function* () {
+        HostToolsVisibility.__testing.clear();
+        const listedNow = yield* list("all");
+        // None is sent, so they add 0 bytes to what the model sees outside an allowed project.
+        expect(listedNow.filter((name) => name.startsWith("host_"))).toEqual([]);
+        for (const name of HOST) {
+          const refused = yield* call("all", name, { path: "/tmp" });
+          expect(refused.error?.message).toBe(HostToolsVisibility.HOST_TOOLS_OFF(name));
+          expect(
+            found(yield* call("all", "tool_search", { query: `${name} computer` })),
+          ).not.toContain(name);
+        }
+      }),
+    ),
+  );
+
+  it.effect("the thread's project allowed: listed in the environment group only, and called", () =>
+    withServer(
+      ({ list, call }) =>
+        Effect.gen(function* () {
+          HostToolsVisibility.__testing.clear();
+          const all = yield* list("all");
+          for (const name of HOST) expect(all).toContain(name);
+          const waits = yield* list("waits");
+          for (const name of HOST) expect(waits).not.toContain(name);
+          // Past the rule: with no environmentId the call stays here, where host tools never read.
+          const here = yield* call("all", "host_stat", { path: "/tmp" });
+          expect(JSON.stringify(here)).toContain("reads a linked computer: name its environmentId");
+        }),
+      { ...SETTINGS, hostTools: { computers: {}, projects: [PROJECT] } },
     ),
   );
 });
