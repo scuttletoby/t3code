@@ -1,14 +1,7 @@
 /**
- * Fork (issue 808): the answer card's routes over the kept owner questions (ownerQuestionStore.ts).
- * `GET ROLE_QUESTIONS_PATH?threadId=` lists a thread's open ones (read scope). `POST
- * ROLE_QUESTION_ANSWER_PATH` with `{ id, answers }` sends the answer to the thread as one message
- * and then records it answered; `POST ROLE_QUESTION_DISMISS_PATH` with `{ id }` closes it with no
- * message (operate scope). Other callers get 401 or 403.
- *
- * The message goes before the record is written, under a command id made from the record's id: a
- * stop between the two leaves the card open, and answering again sends no second message (the
- * engine replays that command) and then records the answer. A record answered or withdrawn first
- * takes no answer and sends nothing.
+ * Fork (issue 808): the answer card's routes over the kept owner questions. The answer message goes
+ * before the record is written, under a command id made from the record's id, so a stop between
+ * the two leaves the card open and answering again sends no second message (the engine replays it).
  */
 import {
   AuthOrchestrationOperateScope,

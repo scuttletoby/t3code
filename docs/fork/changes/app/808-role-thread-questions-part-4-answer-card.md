@@ -1,0 +1,5 @@
+- Change: Role-thread questions, part 4: the answer card. A role thread (the assistant or a project's orchestrator) shows each open owner question kept for it as a card above its composer: every question with its options and a text field, **Answer** and **Dismiss**. Answer sends the answers to that thread once, as a message from you, queued after its current turn; Dismiss closes the question with no message. A question answered or withdrawn first (its thread ended, or it was dismissed) takes no answer and sends nothing. The message goes before the record is written, under a command id made from the question's id, so a stop between the two leaves the card open and answering again sends no second message. Routes: `GET /api/fork/role-questions?threadId=` (read scope), `POST /api/fork/role-questions/answer` and `.../dismiss` (operate scope).
+- Why: One blocking question froze an orchestrator for a night and its queue ran dry; a kept question needs a place where the owner answers it.
+- Setting: `server.roleQuestionsWait`
+- Default: off (`true`: questions wait)
+- PR: [#808](https://github.com/scuttletoby/t3code/issues/808)

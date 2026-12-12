@@ -21,6 +21,11 @@ waiting, so no question is lost. A record file that cannot be read is kept as it
 overwritten. Open records kept while this was off stay open, listed and answerable after it is set
 back on.
 
+A role thread shows its open kept questions as answer cards above its composer (this machine's
+threads only): Answer sends the answers to the thread once, as a message from you queued after its
+current turn, and Dismiss closes the question with no message. A question answered, dismissed or
+withdrawn takes no answer and sends nothing.
+
 ```json
 { "roleQuestionsWait": false }
 ```

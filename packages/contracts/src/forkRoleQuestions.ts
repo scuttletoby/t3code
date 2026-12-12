@@ -47,12 +47,9 @@ export type RoleQuestionAnswerBody = typeof RoleQuestionAnswerBody.Type;
 /** What an Answer or Dismiss press did. */
 export const RoleQuestionActionAnswer = Schema.Struct({
   /**
-   * `answered`: the thread got the answer as a message; `dismissed`: closed, nothing sent;
-   * `already_answered` / `withdrawn`: it took no answer any more (the first answer stands, or its
-   * thread ended or it was dismissed); `empty`: no question has an answer; `unknown_question`: an
-   * answer names no question of it; `unknown`: no such kept question; `unsent`: the message could
-   * not be sent, nothing changed; `unreadable`: its record cannot be read or written (an answer
-   * already sent is not sent again: answer again to record it).
+   * `already_answered` / `withdrawn`: it takes no answer any more; `unsent`: the message could not
+   * be sent, nothing changed; `unreadable`: its record cannot be read or written (an answer already
+   * sent is not sent again: answer again to record it).
    */
   state: Schema.Literals([
     "answered",
