@@ -258,8 +258,12 @@ def read_ledger(path):
 
 # -- outside sources -------------------------------------------------------------------------------------------------
 
+class Slow(str):
+    """Why a command gave no answer, when it ran out of time (every other reason is a plain str)."""
+
+
 def run_json(argv, timeout):
-    """(parsed JSON, None) or (None, why not)."""
+    """(parsed JSON, None) or (None, why not: a Slow when it ran out of time)."""
     timeout = budget(timeout)
     if timeout <= 0:
         return None, f'no time left in the hook\'s {HOOK_BUDGET} s to run {os.path.basename(argv[0])}'
@@ -268,7 +272,7 @@ def run_json(argv, timeout):
     except FileNotFoundError:
         return None, f'{argv[0]} not found'
     except subprocess.TimeoutExpired:
-        return None, f'{argv[0]} took over {timeout:.1f} s'
+        return None, Slow(f'{argv[0]} took over {timeout:.1f} s')
     except OSError as e:
         return None, f'{argv[0]}: {e}'
     if r.returncode != 0:
@@ -299,7 +303,8 @@ def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=Fal
     """([wait record], [why a source could not be read]): the records of every source that answered (each command
     of `waitListCommand`), merged, the first record of an id kept; `first_error`: no source run after a failing one.
     Takes T3's wait store shape ({"waits": [...]}) or a plain list, each record made the guard's shape (normal_wait).
-    A command that fails while a file it names does not exist lists no waits (said in `notes`)."""
+    A command that fails while a file it names does not exist lists no waits (said in `notes`). The reason of a
+    command that ran out of time is a Slow."""
     cmds = project.get('waitListCommand') or []
     out, seen, errs = [], set(), []
     for cmd in cmds:
@@ -310,7 +315,8 @@ def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=Fal
             if notes is not None:
                 notes.append(f'no wait store yet ({missing_store(cmd)}): no waits')
         elif err or not isinstance(waits, list):
-            errs.append(f'{which} failed ({err})' if err else f'{which} printed no list of waits')
+            kind = Slow if isinstance(err, Slow) else str
+            errs.append(kind(f'{which} failed ({err})' if err else f'{which} printed no list of waits'))
             if first_error:
                 break
         else:

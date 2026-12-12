@@ -50,12 +50,12 @@ class Entries(unittest.TestCase):
     def test_the_entries_are_the_ones_settings_had(self):
         self.assertEqual(sorted((e, x.get('matcher'), [h['timeout'] for h in x['hooks']])
                                 for e, xs in wiring.hooks().items() for x in xs),
-                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [10]),
+                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [60]),
                                  ('PreToolUse', 'Bash|Monitor', [10]),
                                  ('PreToolUse', 'Bash|Monitor', [60]),   # leak-guard: a big push is read whole
                                  ('PreToolUse', 'Bash|Monitor|Read|Grep', [10]),   # rule-guard (#1220, #870)
                                  ('PreToolUse', issuedup.TOOL_MATCHER, [10]),   # rule-guard (#1769)
-                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [10]),
+                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [60]),
                                  ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [5]),
