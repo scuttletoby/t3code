@@ -667,6 +667,7 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
         sent, why = (alert or channel_alert)(text)
         if not sent:
             print(f'schedule-kick: alert not sent ({why}): {text}', file=err)
+        return sent
 
     def limited(e):
         pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after else epoch(e.reset))

@@ -30,9 +30,13 @@ for MARK_DAYS, so it is not sent again when it comes back.
 GitHub's 422 "Actions has been disabled for this repository" (github.actions_blocked: GitHub blocks Actions on the
 whole repository, while its Actions setting may still read enabled) is about the repository, not the commit: the
 entry pauses with the `blocked` mark, the head keeps its tries (its mark is undone as for any entry-wide error), ONE
-alert says so, and the entry tries again every BLOCKED_RECHECK (one GraphQL read and one dispatch: the next head due
-is the probe). The first dispatch GitHub answers otherwise ends the block and the heads go on, none given up. A pass
-in which no head is without a run ends it too (nothing waits; a later block is a new one, alerted again).
+alert says so (`told` is set only once it went out; a failed send is tried again on a recheck at most every
+ALERT_EVERY), and the entry tries again every BLOCKED_RECHECK (one GraphQL read and one dispatch: the next head due is
+the probe; the block does not count toward the doubling wait of other errors). A pass in which a dispatch is answered
+otherwise and none gets the block ends it, and the heads go on, none given up; so does a pass in which no head is
+without a run (nothing waits; a later block is a new one, alerted again). State from before this rule may hold heads
+refused (or waiting on a try) because of the block's 422, then counted against the head: they are let go on load, so
+those heads are sent again.
 
 A second net for a stall of any other kind: when a head has waited for a run (first seen, or tried again) at least
 quietMinutes (QUIET_MINUTES by default, 0 = off) and the repository's newest run of any workflow is that old too (or
@@ -46,7 +50,7 @@ also missing fails in fork_checks_ran and is not sent again either. Every head g
 """
 import datetime, re
 
-from .github import ApiError, actions_blocked, iso
+from .github import ACTIONS_BLOCKED, ApiError, actions_blocked, iso
 
 ACTIONS_APP_ID = 15368          # GitHub Actions' App id on github.com: its check suites are workflow runs
 PR_LIMIT = 100                  # the most one GraphQL page holds
@@ -58,6 +62,7 @@ PER_PASS = 3
 MAX_PER_PASS = 20
 MARK_DAYS = 7                   # a sent, lost or refused mark outlives its head's absence from a snapshot this long
 BLOCKED_RECHECK = datetime.timedelta(minutes=15)    # a repository GitHub blocks: the next try (one read, one dispatch)
+ALERT_EVERY = datetime.timedelta(hours=1)           # a block alert that failed to send: the next try at most this often
 QUIET_MINUTES = 30              # a head waits this long and no run of any kind was created: one alert (0 = off)
 MAX_QUIET_MINUTES = 24 * 60
 HEAD_TRIES = 3                  # a 422 about one commit (not PERMANENT, not ENTRY_WIDE): tries before it is refused
@@ -160,14 +165,18 @@ def _bucket(state, key):
         old = {}
     old['seen'] = {k: v for k, v in (old.get('seen') or {}).items() if isinstance(v, str)} \
         if isinstance(old.get('seen'), dict) else {}
-    old['sent'] = {k: v for k, v in (old.get('sent') or {}).items() if isinstance(v, dict)} \
+    # a head refused (or waiting on its next try) because of GitHub's block of the whole repository was counted
+    # against that head by state from before the block was entry-wide: let go, the head is sent again
+    old['sent'] = {k: v for k, v in (old.get('sent') or {}).items() if isinstance(v, dict) and not (
+        v.get('result') in ('refused', 'retry') and ACTIONS_BLOCKED.search(str(v.get('error', ''))))} \
         if isinstance(old.get('sent'), dict) else {}
     heads[key] = old
     return old
 
 
 def blocked(b):
-    """The entry's `blocked` mark ({'since', 'error'}), or None (none, or one of another shape: old state)."""
+    """The entry's `blocked` mark ({'since', 'error', 'told', 'tellTriedAt'}), or None (none, or one of another
+    shape: old state)."""
     mark = b.get('blocked')
     return mark if isinstance(mark, dict) and isinstance(mark.get('since'), str) else None
 
@@ -198,11 +207,11 @@ def head_only(e):
 
 
 def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, save=lambda: None,
-              limited=lambda e: None, alert=lambda text: None, budget_low=lambda: False):
+              limited=lambda e: None, alert=lambda text: True, budget_low=lambda: False):
     """(result, message) for one heads entry; state['heads'][key] updated in place. save() writes the state (called
     before each dispatch, so a head is recorded as sent before it is sent); limited(e) on a rate limit (kick.py
-    pauses the tick); alert(text) for a head that is lost or refused (once each); budget_low() true stops the
-    dispatches of this pass (the REST budget; kick.py then pauses)."""
+    pauses the tick); alert(text) for a head that is lost or refused (once each), true when the message went out;
+    budget_low() true stops the dispatches of this pass (the REST budget; kick.py then pauses)."""
     b = _bucket(state, entry.key)
     wait = waiting_until(b.get('retryAfter'), now)
     if wait is not None:
@@ -236,7 +245,8 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     b['sent'] = {k: v for k, v in b['sent'].items()
                  if k in current or (parse_time(v.get('at')) or keep_after) > keep_after}
     sent, lost, waiting, errors, tried, entry_error = [], [], 0, [], 0, False
-    answered = False    # a dispatch GitHub answered with anything but the block: the block (if any) is over
+    answered = False    # a dispatch GitHub answered with anything but the block
+    hit = False         # a dispatch of this pass got the block: it is on, whatever another dispatch got
     for h in heads:
         if h.has_run:
             b['seen'].pop(h.sha, None)
@@ -300,20 +310,19 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
             else:
                 del b['sent'][h.sha]
             entry_error = True
-            fail(state, entry.key, now, str(e), backoff, most)
             if actions_blocked(e):
-                b['retryAfter'] = iso(now + BLOCKED_RECHECK)       # a steady, cheap recheck, not the doubling wait
+                hit = True
+                # a steady, cheap recheck, not the doubling wait: the block adds nothing to `failures`, so the first
+                # error after it waits from the start of the doubling (5 minutes), not from where rechecks left it
+                b.pop('failures', None)
+                b.update(retryAfter=iso(now + BLOCKED_RECHECK), error=str(e))
                 errors.append(f'GitHub blocks Actions on {entry.repo}: {h.what} {h.sha[:12]} keeps its tries, next try '
                               f'after {b["retryAfter"]}: {e}')
                 if blocked(b) is None:
-                    b['blocked'] = {'since': iso(now), 'error': str(e)[:300]}
-                    save()              # the mark before the message: a pass run again never sends it twice
-                    alert(f'{entry.repo}: GitHub refuses every workflow_dispatch: "Actions has been disabled for this '
-                          'repository", while its Actions setting may still read enabled (a block on GitHub\'s side: '
-                          'see the Actions tab and the account\'s mail). schedule-kick heads waits and tries again '
-                          f'every {int(BLOCKED_RECHECK.total_seconds()) // 60} minutes; no head is given up. Heads '
-                          'without a run need a new push or a rerun only if this lasts past their pull request.')
+                    b['blocked'] = {'since': iso(now), 'error': str(e)[:300], 'told': False}
+                _tell_block(entry, b['blocked'], now, parse_time, save, alert, errors)
                 break
+            fail(state, entry.key, now, str(e), backoff, most)
             errors.append(f'{h.what} {h.sha[:12]}: {e}')
             if e.rate_limited:
                 limited(e)
@@ -323,7 +332,7 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         b['seen'].pop(h.sha, None)
     waits = [t for t in (_waiting_since(b, h, parse_time) for h in heads if not h.has_run) if t is not None]
     was = blocked(b)
-    if was is not None and (answered or not waits):
+    if was is not None and not hit and (answered or not waits):
         b.pop('blocked', None)
         notes.append(f'GitHub no longer blocks Actions on {entry.repo} (since {was["since"]})' if answered
                      else f'no head waits for a run: the block noted since {was["since"]} is let go')
@@ -346,6 +355,27 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     parts += errors + notes
     result = 'error' if errors or lost or quiet_alert else ('dispatched' if sent else 'ran')
     return result, '; '.join(parts)
+
+
+def _tell_block(entry, mark, now, parse_time, save, alert, errors):
+    """The one block alert: `told` once it went out; a failed send is tried again on a recheck ALERT_EVERY later. A
+    mark without `told` is from before it, when the alert was sent with the mark: told."""
+    if mark.get('told', True) is True:
+        return
+    tried = parse_time(mark.get('tellTriedAt'))
+    if tried is not None and now - ALERT_EVERY < tried <= now:
+        return
+    mark['tellTriedAt'] = iso(now)
+    save()                      # the try before the message: a pass run again within the hour never sends it twice
+    if alert(f'{entry.repo}: GitHub refuses every workflow_dispatch: "Actions has been disabled for this repository", '
+             'while its Actions setting may still read enabled (a block on GitHub\'s side: see the Actions tab and the '
+             'account\'s mail). schedule-kick heads waits and tries again every '
+             f'{int(BLOCKED_RECHECK.total_seconds()) // 60} minutes; no head is given up. Heads without a run need a '
+             'new push or a rerun only if this lasts past their pull request.'):
+        mark['told'] = True
+        mark.pop('tellTriedAt', None)
+    else:
+        errors.append(f'the block alert was not sent: tried again after {iso(now + ALERT_EVERY)}')
 
 
 def _quiet(entry, api, b, now, parse_time, waits, save, limited, alert, notes):

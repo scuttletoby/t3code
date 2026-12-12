@@ -8,8 +8,8 @@ Neither reads GH_TOKEN, GITHUB_TOKEN or gh's own login: a person's login is neve
 Each has runs_since(repo, workflow, ref, since) -> [{'created', 'event', 'branch'}, ...] (runs of that workflow
 created at or after `since`; the caller picks the ones that count), dispatch(repo, workflow, ref, inputs),
 graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), workflows(repo, etag=None) ->
-(rows [{'id', 'path', 'state'}, ...] or None, etag) and enable(repo, workflow_id) (keepon.py), and
-latest_run(repo) -> the created time of the newest run of any workflow in the repository, or None (heads.py: the "no
+(rows [{'id', 'path', 'state'}, ...] or None, etag), enable(repo, workflow_id) and branch_exists(repo, branch)
+(keepon.py: True or False, GitHub's 404 being False), and latest_run(repo) -> the created time of the newest run of any workflow in the repository, or None (heads.py: the "no
 run for N minutes" alert).
 There is no call that switches a workflow off: keep-on only ever turns the workflows it names back on.
 
@@ -286,6 +286,15 @@ class TokenApi(_Deadline):
     def enable(self, repo, workflow_id):
         self._call('PUT', f'/repos/{repo}/actions/workflows/{int(workflow_id)}/enable')
 
+    def branch_exists(self, repo, branch):
+        try:
+            self._call('GET', f'/repos/{repo}/branches/{urllib.parse.quote(branch, safe="")}')
+        except ApiError as e:
+            if e.status == 404:
+                return False
+            raise
+        return True
+
     def latest_run(self, repo):
         got = self._call('GET', f'/repos/{repo}/actions/runs?per_page=1')
         if not isinstance(got, dict) or not isinstance(got.get('workflow_runs'), list):
@@ -365,6 +374,15 @@ class GhAsApi(_Deadline):
 
     def enable(self, repo, workflow_id):
         self._gh(repo, ['workflow', 'enable', str(int(workflow_id))])
+
+    def branch_exists(self, repo, branch):
+        try:
+            self._gh(repo, ['api', f'repos/{repo}/branches/{urllib.parse.quote(branch, safe="")}'])
+        except ApiError as e:
+            if e.status == 404:
+                return False
+            raise
+        return True
 
     def latest_run(self, repo):
         out = self._gh(repo, ['run', 'list', '--limit', '1', '--json', 'createdAt'])

@@ -197,9 +197,12 @@ the tick. With `ghAs` the App needs Actions write and read access to pull reques
 **GitHub blocks Actions on the repository.** GitHub can refuse every dispatch of a repository with HTTP 422 "Actions
 has been disabled for this repository" while its Actions setting still reads enabled (a block on GitHub's side; on
 12-12 it lasted hours). That is about the repository, not the commit: the entry pauses (`blocked` in the state), the
-head keeps its tries, **one** alert-channel message says so, and the entry tries again every 15 minutes (one GraphQL
-call and one dispatch). The first dispatch GitHub answers otherwise ends the block; the heads go on and none is given
-up. A tick in which no head is without a run lets the mark go too (a later block is alerted again).
+head keeps its tries, **one** alert-channel message says so (marked told only once it went out; a failed send is tried
+again on a recheck an hour later), and the entry tries again every 15 minutes (one GraphQL call and one dispatch; the
+block does not add to the doubling wait of other errors). A tick in which a dispatch is answered otherwise and none
+gets the block ends it; the heads go on and none is given up. A tick in which no head is without a run lets the mark
+go too (a later block is alerted again). State from before this rule may hold heads refused (or waiting on a try)
+because of the block's 422: they are let go on load and sent again.
 
 **No run for a while.** A second net for any other stall: when a head has waited for a run for `quietMinutes`
 (above `graceMinutes`, at most 1440; default 30, or twice the grace when that is 30 or more; 0 is off) and the
@@ -217,7 +220,7 @@ a tick, only while such a head waits; it also runs while the entry waits after e
 | More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                 |
 | API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses |
 | A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                          |
-| GitHub blocks Actions (422 "Actions has been disabled")  | the entry waits, one try every 15 minutes, one alert; no head uses a try; old state has no `blocked` mark: read as none              |
+| GitHub blocks Actions (422 "Actions has been disabled")  | the entry waits, one try every 15 minutes, one alert; no head uses a try; old state: no `blocked` mark is none, heads refused for the block are sent again |
 | Heads wait, no new run for `quietMinutes`                | one alert a stretch (marked before it is sent: never twice); a new run ends it; old state has no `quiet` mark: read as none          |
 
 Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour) plus at most `maxPerPass` dispatches.
@@ -269,14 +272,18 @@ record: one full list call, as before.
 disabled for this repository" while each workflow reads `active` and the repository's Actions setting reads enabled,
 so the workflow list cannot show it. Every 15 minutes each entry's repository gets one probe: a `workflow_dispatch` of
 one of its active workflows (one the entry keeps on) on the branch `schedule-kick-probe-no-such-branch`, which does not
-exist, so no run starts. GitHub's usual answer (a 422 or 404 about the ref) means Actions takes dispatches. The
-block's 422 makes the status target `OWNER/REPO#actions` read "Actions off (blocked by GitHub)": an error on every
-pass (exit 1) until a later probe is answered otherwise, and **one** alert-channel message (marked told only after a
-send works; a failed send is tried again an hour later). Nothing on the machine can lift such a block: the message
+exist, so no run starts. Only GitHub's usual answer to that (422 "No ref found for: ...") means Actions takes
+dispatches; GitHub answers the block before it looks for the branch (tested on a blocked repository). The block's 422
+makes the status target `OWNER/REPO#actions` read "Actions off (blocked by GitHub)": an error on every pass (exit 1)
+until a later probe gets "No ref found", and **one** alert-channel message (marked told only after a send works; a
+failed send is tried again an hour later). Nothing on the machine can lift such a block: the message
 points at the repository's Actions tab and the account's mail. The probe time and the block are in `keep-on.json`
-(`probes`); state from before it has none and the next pass probes. A probe without a usable answer (5xx, no
-network, a rate limit) is a warning and keeps what the last one found; a probe GitHub takes (a branch of that name
-exists and got a run) is a warning to delete that branch.
+(`probes`); state from before it has none and the next pass probes. Any other answer (another 4xx, a 5xx, no
+network, a rate limit; a 404 may be a login that lost access) is a warning and keeps what the last probe found; a pass
+whose list call fails makes no probe and shows the last one's status. A probe GitHub takes (a branch of that name
+exists and got a real run) is an error on every pass with **one** message to delete the branch, and that repository
+is not probed again: every 15 minutes one read asks whether the branch is still there, and the probe starts again
+once it is gone.
 
 Each re-enable line also says what GitHub's state tells about who switched it off: `disabled_manually` is a person or
 a token (the repository's API does not say which; the owner's security log does, `action:workflows.disable_workflow`),

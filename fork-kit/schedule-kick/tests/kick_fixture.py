@@ -33,6 +33,8 @@ class FakeApi:
         self.reset = None           # x-ratelimit-reset of the last answer (epoch seconds)
         self.after_dispatch = None  # called after a dispatch is made (a stop half-way)
         self.blocked = False        # GitHub blocks Actions on every repository: each dispatch gets the 422
+        self.branches = set()       # (repo, branch) that exist for branch_exists (the keep-on probe's branch)
+        self.probe_answer = None    # an ApiError the keep-on probe gets instead of GitHub's usual "No ref found"
 
     def add_run(self, repo, workflow, created, event='schedule', branch='main'):
         self.runs.setdefault((repo, workflow), []).append((created, event, branch))
@@ -51,7 +53,9 @@ class FakeApi:
         if self.blocked:
             raise github.ApiError(f'POST /repos/{repo}/actions/workflows/{workflow}/dispatches: HTTP 422 Actions has '
                                   'been disabled for this repository.', status=422)
-        if ref == keepon.PROBE_REF:     # keep-on's probe: a branch that does not exist starts no run
+        if ref == keepon.PROBE_REF and self.probe_answer is not None:
+            raise self.probe_answer
+        if ref == keepon.PROBE_REF and (repo, ref) not in self.branches:   # no such branch: no run
             raise github.ApiError(f'POST /repos/{repo}/actions/workflows/{workflow}/dispatches: HTTP 422 No ref '
                                   f'found for: {ref}', status=422)
         if 'dispatch' in self.fail:
@@ -82,6 +86,10 @@ class FakeApi:
         hashed = [{k: v for k, v in r.items() if k != 'state'} for r in found] if self.etag_ignores_state else found
         now = 'W/"%08x"' % (zlib.crc32(json.dumps(hashed, sort_keys=True).encode()))
         return (None, etag) if etag == now else (found, now)
+
+    def branch_exists(self, repo, branch):
+        self.calls.append(('branch', repo, branch))
+        return (repo, branch) in self.branches
 
     def enable(self, repo, workflow_id):
         self.calls.append(('enable', repo, workflow_id))
