@@ -2,7 +2,8 @@
 the clock, and keeps the state (fork-kit/unit-watch/README.md, "The state question").
 
 A unit's failure streak starts when a scan first finds it failed and ends at the first scan that finds it not
-failed. One streak gives one alert, a reminder every `remindHours` while it lasts, and one "recovered" line."""
+failed. One streak gives one alert, a reminder every `remindHours` while it lasts, and one "recovered" line (which
+the caller sends only along with an alert)."""
 import shlex, time
 
 STATE_VERSION = 1
@@ -128,8 +129,8 @@ def message(events, machine, now, remind_hours, limit, waited=None):
                  'here they are as one (each one\'s whole text is in the journal of unit-watch@*). ')
     head = lead + (f'{n_failed} systemd unit{"s" if n_failed != 1 else ""} failed. Find out why and fix it (or '
                    'allowlist a unit that fails on purpose).' if n_failed else 'units recovered.')
-    foot = (f'\n(One alert per failure, a reminder every {remind_hours} h while it stays failed, a line when it '
-            'recovers.)' if n_failed else '')
+    foot = (f'\n(One alert per failure, a reminder every {remind_hours} h while it stays failed. A recovery alone sends '
+            'nothing.)' if n_failed else '')
     full = [block(*e, now) for e in events]
     bare = [block(*e, now, lines=False) for e in events]
 
