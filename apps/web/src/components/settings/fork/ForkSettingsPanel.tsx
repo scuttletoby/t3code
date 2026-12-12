@@ -28,6 +28,7 @@ import {
   WaitForPrimaryRow,
 } from "../WaitsAndSlotsSettings";
 import { AGENT_SLOTS_NUMBER_FIELDS, WAIT_FOR_NUMBER_FIELDS } from "../waitsAndSlotsSettings.logic";
+import { ArmedSweepSettings } from "./ArmedSweepSettings";
 import { AssistantLookRow } from "./AssistantLookSettings";
 import { AssistantRows } from "./AssistantSettings";
 import { CalmSidebarRow, ThreadRolesRow } from "./CalmSidebarSettings";
@@ -79,6 +80,12 @@ const SERVER_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
   ...WAIT_FOR_NUMBER_FIELDS.map((field) => `waitFor-${field.key}`),
   "stop-finished-children",
   "stop-finished-children-grace",
+  "armed-sweep",
+  "armed-sweep-scope",
+  "armed-sweep-interval",
+  "armed-sweep-stall",
+  "armed-sweep-rerun-grace",
+  "armed-sweep-cap",
   "model-policy",
   "model-policy-allow",
   "model-policy-picks",
@@ -160,7 +167,7 @@ export function ForkSettingsPanel() {
         <AssistantLookRow />
       </SettingsSection>
       <ForkAdvancedSection
-        summary="Models, tool profiles, host tools, placement, playtests, reserves, waits & tuning"
+        summary="Models, tool profiles, host tools, placement, playtests, reserves, waits, armed PR sweep & tuning"
         targetIds={SERVER_ADVANCED_TARGET_IDS}
         problems={advancedProblems}
       >
@@ -179,6 +186,7 @@ export function ForkSettingsPanel() {
           <WaitForAdvancedRows />
         </SettingsSection>
         <WaitChecksSettingsSection />
+        <ArmedSweepSettings />
         <SettingsSection id="handoff-advanced-section" title="Handoff overrides & tuning">
           <HandoffAdvancedRows isProjectScope={false} />
         </SettingsSection>
