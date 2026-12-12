@@ -103,8 +103,8 @@ const encodeEnded = Schema.encodeEffect(Schema.fromJsonString(EndedContents));
  * again and ends again writes again. Runs until `events` ends. A failed write only logs: the filler's
  * timer still runs it.
  */
-export const writeOnEnds = Effect.fn("fork.agentEndedFile.writeOnEnds")(function* (
-  events: Stream.Stream<OrchestrationV2DomainEvent>,
+export const writeOnEnds = Effect.fn("fork.agentEndedFile.writeOnEnds")(function* <E>(
+  events: Stream.Stream<OrchestrationV2DomainEvent, E>,
 ) {
   const config = yield* ServerConfig.ServerConfig;
   const path = yield* Path.Path;
