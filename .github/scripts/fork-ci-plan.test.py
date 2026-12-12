@@ -155,8 +155,8 @@ class RedCheck(unittest.TestCase):
         # The kit job sharded in the workflow alone: its name, matrix and shard env, but not the plan.
         sharded = (self.text
                    .replace('    name: Fork kit tests\n', '    name: Fork kit tests ${{ matrix.shard }}\n')
-                   .replace('    timeout-minutes: 20\n    steps:\n      # The same files as in `workflows`',
-                            '    timeout-minutes: 20\n    strategy:\n      matrix:\n        shard: [1, 2]\n'
+                   .replace('    timeout-minutes: 30\n    steps:\n      # The same files as in `workflows`',
+                            '    timeout-minutes: 30\n    strategy:\n      matrix:\n        shard: [1, 2]\n'
                             '    steps:\n      # The same files as in `workflows`')
                    .replace('      - name: Fork kit tests\n        env:\n',
                             '      - name: Fork kit tests\n        env:\n'

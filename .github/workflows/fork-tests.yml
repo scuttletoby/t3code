@@ -853,7 +853,9 @@ jobs:
     needs: changes
     runs-on: ubuntu-24.04
     # One job, no shards, since the fork CI cleanup (#1858): the three shards each paid setup for a few minutes of tests.
-    timeout-minutes: 20
+    # 30 minutes: the whole kit took 13 on a pull request's run, and fork-ci-tests.test.cjs wants twice the weights'
+    # estimate (about 10) under the limit.
+    timeout-minutes: 30
     steps:
       # The same files as in `workflows` (its comment says why each); the kits' tests read some.
       - name: Checkout
@@ -1593,8 +1595,9 @@ jobs:
           SPLIT: ${{ steps.shard.outputs.split }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           # A pull request runs only the test files its change can reach (vitest --changed against the merge commit's
-          # first parent; a changed package.json or vitest/vite config runs them all). Others run every file.
-          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1 --passWithNoTests' || '' }}
+          # first parent; a changed package.json or vitest/vite config runs them all). Others run every file. The
+          # loop adds --passWithNoTests to a script that lacks it: vitest refuses the option twice.
+          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1' || '' }}
           T3CODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-client-wire-benchmark.md
           T3CODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/client-wire-benchmark.json
         run: |
@@ -1616,7 +1619,9 @@ jobs:
           for dir in $SPLIT; do
             echo "::group::$dir slice $SHARD"
             script=$(jq -r .scripts.test "$dir/package.json")
-            (cd "$dir" && eval "$script --shard=$SHARD $CHANGED") 2>&1 | ascii || status=1
+            no_tests=""
+            if [[ -n "$CHANGED" && "$script" != *--passWithNoTests* ]]; then no_tests=--passWithNoTests; fi
+            (cd "$dir" && eval "$script --shard=$SHARD $CHANGED $no_tests") 2>&1 | ascii || status=1
             echo "::endgroup::"
           done
           exit "$status"
@@ -1767,11 +1772,16 @@ jobs:
       - name: Test
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          # As the Test job: a pull request runs only the files its change can reach.
-          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1 --passWithNoTests' || '' }}
+          # As the Test job: a pull request runs only the files its change can reach, with --passWithNoTests added
+          # only when the script lacks it (vitest refuses the option twice).
+          CHANGED: ${{ github.event_name == 'pull_request' && inputs.ref == '' && '--changed=HEAD^1' || '' }}
           VITEST_CHROMIUM_GC_DISK_THRESHOLD_GB: "1000000"
         working-directory: apps/web
-        run: eval "$(jq -r .scripts.test package.json) --shard=$SHARD $CHANGED"
+        run: |
+          script=$(jq -r .scripts.test package.json)
+          no_tests=""
+          if [[ -n "$CHANGED" && "$script" != *--passWithNoTests* ]]; then no_tests=--passWithNoTests; fi
+          eval "$script --shard=$SHARD $CHANGED $no_tests"
 
       # A push to main or Fork tests daily saves (as the test job's step says).
       - name: Save Vitest module cache

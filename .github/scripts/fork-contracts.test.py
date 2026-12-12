@@ -5910,6 +5910,60 @@ check("review-kit: every lens of a critical change, its code lens too, runs on O
       and all(f"  {n}: prompt .github/fork-lens-{n}.md; runner claude-opus-5-5 high\n" in out
               for n in ("merge-path", "state", "code")), out + err)
 
+# The Test and Test Web steps on a pull request add vitest's --changed and --passWithNoTests to each package's test
+# script. vitest refuses an option given twice ("Expected a single value for option --passWithNoTests"), and some
+# scripts (apps/web, apps/desktop) already pass it: each step's vitest call gets it exactly once. The steps run here
+# as Actions runs them, with jq and vp stubbed (vp records its arguments).
+def vitest_calls(job, scripts, changed):
+    """The argument lists the job's Test step hands vp, for packages with these test scripts ({dir: script})."""
+    step = next(st for st in fork_tests["jobs"][job]["steps"] if st.get("name") == "Test")
+    with tempfile.TemporaryDirectory(prefix="fork-contracts-changed-") as tmp:
+        tmp = pathlib.Path(tmp)
+        bin_dir, calls = tmp / "bin", tmp / "calls"
+        bin_dir.mkdir()
+        (bin_dir / "jq").write_text("#!/bin/sh\nexec python3 -I -c 'import json, sys; "
+                                    "print(json.load(open(sys.argv[1]))[\"scripts\"][\"test\"])' \"$3\"\n")
+        (bin_dir / "vp").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n")
+        for tool in ("jq", "vp"):
+            (bin_dir / tool).chmod(0o755)
+        for name, script in scripts.items():
+            (tmp / name).mkdir(parents=True)
+            (tmp / name / "package.json").write_text(json.dumps({"scripts": {"test": script}}))
+        cwd = tmp / step.get("working-directory", ".")
+        env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "SHARD": "1/1", "CHANGED": changed, "WHOLE": "",
+               "SPLIT": " ".join(scripts)}
+        subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", step["run"]], cwd=cwd, env=env, check=True,
+                       capture_output=True, text=True, timeout=60)
+        return [line.split() for line in calls.read_text().splitlines()]
+
+
+def changed_env(job):
+    step = next(st for st in fork_tests["jobs"][job]["steps"] if st.get("name") == "Test")
+    m = re.fullmatch(r"\$\{\{ github\.event_name == 'pull_request' && inputs\.ref == '' && '([^']*)' \|\| '' \}\}",
+                     step["env"]["CHANGED"])
+    return m.group(1) if m else None
+
+
+WITH_FLAG, WITHOUT_FLAG = "vp test run --passWithNoTests", "vp test run"
+for job, scripts in (("test", {"a": WITH_FLAG, "b": WITHOUT_FLAG}), ("test_web", {"apps/web": WITH_FLAG}),
+                     ("test_web", {"apps/web": WITHOUT_FLAG})):
+    pr = changed_env(job)
+    try:
+        on_pr, off_pr = vitest_calls(job, scripts, pr or ""), vitest_calls(job, scripts, "")
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        on_pr = off_pr = None
+        detail = f"{e}: {getattr(e, 'stderr', '')}"
+    else:
+        detail = json.dumps({"CHANGED": pr, "pull request": on_pr, "other": off_pr})
+    check(f"changed tests: {job} with {sorted(set(scripts.values()))}: on a pull request each vitest call gets "
+          "--changed=HEAD^1 and --passWithNoTests once each",
+          pr is not None and on_pr is not None and len(on_pr) == len(scripts)
+          and all(c.count("--changed=HEAD^1") == 1 and c.count("--passWithNoTests") == 1 for c in on_pr), detail)
+    check(f"changed tests: {job} with {sorted(set(scripts.values()))}: any other run runs each script as it is",
+          off_pr is not None and len(off_pr) == len(scripts)
+          and all("--changed=HEAD^1" not in c and c.count("--passWithNoTests") == ("--passWithNoTests" in s) * 1
+                  for c, s in zip(off_pr, scripts.values())), detail)
+
 if failures:
     print(f"{len(failures)} failed")
     sys.exit(1)
