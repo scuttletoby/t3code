@@ -137,9 +137,10 @@ it.effect("a file that cannot be written fails nothing: the hook then counts pro
       const file = countFile(config);
       NodeFS.mkdirSync(file);
       NodeFS.writeFileSync(NodePath.join(file, "keep"), "x");
+      // Windows waits between tries at a rename that is refused, so this needs a clock that moves.
       yield* Layer.build(
         AgentSlotsCountFile.layer.pipe(Layer.provide(gateLayer(() => usage(1, 6)))),
-      ).pipe(Effect.scoped);
+      ).pipe(Effect.scoped, TestClock.withLive);
       assert.isTrue(NodeFS.lstatSync(file).isDirectory());
     }),
   ),

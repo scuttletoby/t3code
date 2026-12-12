@@ -37,7 +37,9 @@ function scratch() {
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "fork-precommit-")),
   );
   const repo = NodePath.join(dir, "repo");
-  const bin = NodePath.join(dir, "bin");
+  // The tasks look in each node_modules/.bin above the repository first, then beside node (where a
+  // vp may be installed), then on the PATH.
+  const bin = NodePath.join(dir, "node_modules", ".bin");
   const hooks = NodePath.join(dir, "hooks");
   const log = NodePath.join(dir, "vp.log");
   // Nothing from an outer git (a hook's GIT_DIR or GIT_INDEX_FILE) reaches the scratch repository, but CI's
@@ -67,8 +69,10 @@ function scratch() {
     NodeFS.writeFileSync(NodePath.join(repo, file), text);
   };
   try {
-    for (const d of [repo, bin, hooks]) NodeFS.mkdirSync(d);
+    for (const d of [repo, bin, hooks]) NodeFS.mkdirSync(d, { recursive: true });
     NodeFS.writeFileSync(NodePath.join(bin, "vp"), SHIM, { mode: 0o755 });
+    // Windows starts a program by its ending.
+    NodeFS.writeFileSync(NodePath.join(bin, "vp.cmd"), '@sh "%~dp0vp" %*\r\n');
     // The hook's own text, run the way vp's hook wrapper runs it (sh -e).
     NodeFS.writeFileSync(
       NodePath.join(hooks, "pre-commit"),
@@ -106,9 +110,11 @@ function scratch() {
           .split("\n")
           .filter(Boolean)
           .map((line) =>
-            (JSON.parse(line) as Array<string>).map((w) =>
-              w.startsWith(`${repo}/`) ? w.slice(repo.length + 1) : w,
-            ),
+            (JSON.parse(line) as Array<string>).map((w) => {
+              const word = w.replaceAll("\\", "/");
+              const root = `${repo.replaceAll("\\", "/")}/`;
+              return word.startsWith(root) ? word.slice(root.length) : word;
+            }),
           )
           .toSorted((a, b) => a.join(" ").localeCompare(b.join(" ")))
       : [];

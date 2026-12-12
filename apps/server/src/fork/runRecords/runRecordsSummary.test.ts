@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import { afterEach, assert, describe, it } from "@effect/vitest";
 
+import { denyAccess } from "../../testUtils/forkFileAccess.ts";
 import { parseRateTable } from "../../usage/usagePricing.ts";
 import type { RunRecord } from "./runRecord.ts";
 import {
@@ -258,9 +259,11 @@ describe("summarizeRunRecords", () => {
 });
 
 describe("runSummaryCli", () => {
-  const files = (entries: Record<string, string>) => (path: string) => entries[path] ?? null;
+  // The command joins paths with this system's separator.
+  const files = (entries: Record<string, string>) => (path: string) =>
+    entries[path.replaceAll("\\", "/")] ?? null;
   const io = (entries: Record<string, string>) => ({
-    readLines: (path: string) => entries[path]?.split("\n") ?? null,
+    readLines: (path: string) => files(entries)(path)?.split("\n") ?? null,
     readFile: files(entries),
     env: {},
     homeDir: "/home/someone",
@@ -426,14 +429,14 @@ describe("reading real files", () => {
       NodeFS.mkdirSync(NodePath.join(dir, "run-records"));
       const own = NodePath.join(dir, "run-records", "runs.jsonl");
       NodeFS.writeFileSync(own, lines(record("here")));
-      NodeFS.chmodSync(own, 0o000);
+      const restore = denyAccess(own, "read");
       const real = { ...nodeSummaryIo(), nowMs: NOW_MS };
       try {
-        assert.throws(() => runSummaryCli(["--state-dir", dir], real), /EACCES/);
+        assert.throws(() => runSummaryCli(["--state-dir", dir], real), /EACCES|EPERM/);
         // A file named on the command line too.
-        assert.throws(() => runSummaryCli(["--state-dir", tempDir(), own], real), /EACCES/);
+        assert.throws(() => runSummaryCli(["--state-dir", tempDir(), own], real), /EACCES|EPERM/);
       } finally {
-        NodeFS.chmodSync(own, 0o600);
+        restore();
       }
     },
   );

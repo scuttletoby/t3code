@@ -45,6 +45,7 @@ import { delegateCommandId } from "./fillerDelegate.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import * as PlacementEnforce from "./placementEnforce.ts";
 import { PLACEMENT_PICKS_FILE, pickKey } from "./placementPicks.ts";
+import { denyAccess, withAccessDenied } from "../testUtils/forkFileAccess.ts";
 
 const NOW = 1_800_000_000_000;
 const GB = 1024 ** 3;
@@ -364,17 +365,6 @@ const recordRemote = (world: World, environmentId: string | undefined) => {
     );
   }
 };
-
-/** Runs `body` with `target`'s mode set to `mode`, restoring it after (the file stays readable). */
-const withMode = <A, E, R>(target: string, mode: number, body: Effect.Effect<A, E, R>) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    return yield* Effect.acquireUseRelease(
-      fs.chmod(target, mode).pipe(Effect.orDie),
-      () => body,
-      () => fs.chmod(target, 0o755).pipe(Effect.orDie),
-    );
-  });
 
 const run = <A, E>(
   world: World,
@@ -882,12 +872,14 @@ describe("fork placement enforce (P8)", () => {
         Effect.gen(function* () {
           const path = yield* Path.Path;
           const folder = path.dirname(yield* picksFile);
-          const fs = yield* FileSystem.FileSystem;
+          let restore = () => {};
           // The second machine's pick is stored, then the folder takes no more writes.
           world.onSend = (there) =>
-            there === box2Id ? fs.chmod(folder, 0o555).pipe(Effect.orDie) : Effect.void;
+            Effect.sync(() => {
+              if (there === box2Id) restore = denyAccess(folder, "write");
+            });
           const result = yield* delegateIn(world).pipe(
-            Effect.ensuring(fs.chmod(folder, 0o755).pipe(Effect.orDie)),
+            Effect.ensuring(Effect.sync(() => restore())),
           );
           assert.strictEqual(failure(result)?.code, "orchestration_error");
           assert.deepStrictEqual(world.sent, [boxId, box2Id]);
@@ -905,11 +897,14 @@ describe("fork placement enforce (P8)", () => {
         Effect.gen(function* () {
           const path = yield* Path.Path;
           const folder = path.dirname(yield* picksFile);
-          const fs = yield* FileSystem.FileSystem;
+          let restore = () => {};
           // The box's pick is stored, then the folder takes no more writes.
-          world.onSend = () => fs.chmod(folder, 0o555).pipe(Effect.orDie);
+          world.onSend = () =>
+            Effect.sync(() => {
+              restore = denyAccess(folder, "write");
+            });
           const result = yield* delegateIn(world).pipe(
-            Effect.ensuring(fs.chmod(folder, 0o755).pipe(Effect.orDie)),
+            Effect.ensuring(Effect.sync(() => restore())),
           );
           // Not run here while the file names the box: a retry goes there and starts it once.
           assert.strictEqual(failure(result)?.code, "orchestration_error");
@@ -932,7 +927,7 @@ describe("fork placement enforce (P8)", () => {
           const path = yield* Path.Path;
           const folder = path.dirname(yield* picksFile);
           // Run here unstored, a second try before upstream's receipt exists would rank again.
-          const result = yield* withMode(folder, 0o555, delegateIn(world));
+          const result = yield* withAccessDenied(folder, "write", delegateIn(world));
           assert.strictEqual(failure(result)?.code, "orchestration_error");
           assert.deepStrictEqual(world.sent, []);
           assert.strictEqual(yield* storedPick(), undefined);
@@ -954,7 +949,7 @@ describe("fork placement enforce (P8)", () => {
           const file = yield* picksFile;
           yield* writePicks({ "call-other": box2Id });
           const before = yield* fs.readFileString(file);
-          const result = yield* withMode(file, 0o000, delegateIn(world));
+          const result = yield* withAccessDenied(file, "read", delegateIn(world));
           assert.strictEqual(failure(result)?.code, "orchestration_error");
           assert.deepStrictEqual(world.sent, []);
           assert.strictEqual(yield* fs.readFileString(file), before);
