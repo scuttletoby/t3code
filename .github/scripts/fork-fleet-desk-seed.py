@@ -109,8 +109,9 @@ ITEM = {'everyHours': 'every_hours', 'maxAgeHours': 'max_age_hours', 'maxMb': 'm
 SECRET_NAMES = frozenset({'.netrc', '_netrc', '.git-credentials', '.pgpass', '.pypirc', 'settings-security.xml',
                           'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'id_ecdsa_sk', 'id_ed25519_sk'})
 SECRET_FOLDERS = frozenset({'.ssh', '.gnupg'})
-SECRET_PATHS = (('.aws', 'credentials'), ('.docker', 'config.json'), ('.cargo', 'credentials'),
-                ('.cargo', 'credentials.toml'), ('.kube', 'config'), ('gh', 'hosts.yml'))
+SECRET_PATHS = tuple(tuple(x.split('/')) for x in (
+    '.aws/credentials', '.docker/config.json', '.cargo/credentials', '.cargo/credentials.toml', '.kube/config',
+    'gh/hosts.yml'))
 SECRET_TOP = frozenset({'gradle.properties', '.npmrc', '.yarnrc.yml', 'settings.xml'})
 
 
