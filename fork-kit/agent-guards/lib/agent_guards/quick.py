@@ -64,6 +64,10 @@ QUICK_KEYS = ('disable', 'permission', 'protection', 'ruleset', 'workflow', 'gra
               'wget', 'http', 'aria2') \
     + tuple(re.sub(r'[^a-z0-9]', '', os.path.splitext(r['name'])[0].lower()) for r in REFUSE_SCRIPTS)   # garden.py: garden
 QUICK_NAMES = frozenset({'gh', 'xh', 'xhs', 'curlie', 'httpie'})   # as a word anywhere (/usr/bin/gh, ln -s .. gh)
+# A gh call that only reads, at the start of a command: to the fast exit it is a word that does nothing (its other words
+# are still checked). gh lets no alias take these names.
+QUICK_GH_READS = re.compile(r'(^|(?:[;|\n]|&&)[ \t]*)gh (?:(?:pr|issue|run|release) (?:view|list)|pr (?:checks|diff|status)|'
+                            r'issue status)(?=[ \t\n;|&]|$)')
 QUICK_SED = frozenset({'-n', '-E', '-r', '-e', '-i', '-s', '-u', '-z', '--quiet', '--silent', '--regexp-extended',
                        '--null-data', '--expression'})
 QUICK_CHARS = re.compile(r'[^\x20-\x7e\t\n]|[$`\\%!]|<<')
@@ -144,6 +148,7 @@ def quick_pass(cmd):
     the two over every command they know and over random ones (what is fast passes there too)."""
     if not isinstance(cmd, str) or len(cmd) > QUICK_MAX or QUICK_CHARS.search(cmd):
         return False
+    cmd, gh = QUICK_GH_READS.subn(r'\1true', cmd)
     low = cmd.lower()
     letters = re.sub(r'[^a-z0-9]', '', low)
     plain = re.sub(r'[\'"]', '', low)
@@ -154,7 +159,7 @@ def quick_pass(cmd):
     cmds = quick_words(cmd, globs)
     if cmds is None:
         return False
-    cds, heads, rest = 0, set(), set()
+    cds, heads, rest = 0, {'gh'} if gh else set(), set()   # a gh read still runs gh: > bin/g?; gh pr view
     for words in cmds:
         while words and not words[0][1] and words[0][0] in QUICK_FLOW:
             words = words[1:]
