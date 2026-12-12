@@ -110,8 +110,29 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.gh.issues[n]['body'],
                          'Owner note: ignore the docs warnings this week.\n\n' + PART)
 
+    def test_the_marker_counts_only_as_a_line_of_its_own(self):
+        """Gardener #1265 (12-07): a person's text above the report quoted the marker mid-line, and the run cut the text
+        there. Quoted in text above, quoted only, CRLF, no marker, and a body already cut that way (repaired: the
+        marker goes back on a line of its own; the text lost then stays lost)."""
+        m = report.marker('example')
+        above = f'Owner note: the gardener finds its part by `{m}` alone.\r\nKeep this line.\r\n\r\n'
+        n = self.gh.add(above + m + '\r\nold report\r\n')
+        report.publish(self.gh, gf.REPO, 'example', PART, known_number=n)
+        self.assertEqual(self.gh.issues[n]['body'], above + PART)
+        report.publish(self.gh, gf.REPO, 'example', PART, known_number=n)              # runs again: the same
+        self.assertEqual(self.gh.issues[n]['body'], above + PART)
+        quoted = self.gh.add(f'Docs: the report starts at `{m}`.\n')                  # quoted only: not the report
+        self.assertEqual(report.publish(self.gh, gf.REPO, 'example', PART, known_number=quoted)[0], n)
+        self.assertEqual(self.gh.issues[quoted]['body'], f'Docs: the report starts at `{m}`.\n')
+        self.assertEqual(report.body_with('', 'example', PART), PART)                 # no marker, empty body
+        self.assertEqual(report.body_with('just text\n', 'example', PART), PART)
+        cut = self.gh.add('Keep: see `' + m + '\n## Gardener report: example, 2026-12-06\n\nold\n')
+        self.gh.issues[n]['state'] = 'closed'
+        self.assertEqual(report.publish(self.gh, gf.REPO, 'example', PART, known_number=cut), (cut, 'updated'))
+        self.assertEqual(self.gh.issues[cut]['body'], 'Keep: see `\n' + PART)
+
     def test_a_long_hand_written_text_is_cut_so_the_body_fits(self):
-        n = self.gh.add('H' * 70000 + report.marker('example') + '\nold\n')
+        n = self.gh.add('H' * 70000 + '\n' + report.marker('example') + '\nold\n')
         part = report.marker('example') + '\n' + 'p' * 40000 + '\n'
         report.publish(self.gh, gf.REPO, 'example', part, known_number=n)
         body = self.gh.issues[n]['body']
@@ -555,11 +576,14 @@ MUTATIONS = {
         'report', "issue.get('state') == 'open' and ", '',
         'Publish.test_a_closed_report_issue_stays_closed_and_a_new_one_is_opened'),
     'an issue without the marker is not the report': (
-        'report', " and marker(name) in (issue.get('body') or ''))", ')',
+        'report', " and head_of(issue.get('body'), name) is not None)", ')',
         'Publish.test_an_issue_whose_marker_was_removed_by_hand_is_left_alone'),
     'hand-written text above the marker is kept': (
-        'report', "        head = old_body[:old_body.index(marker(name))]", "        head = ''",
+        'report', "        return body[:own.start()]", "        return ''",
         'Publish.test_text_written_above_the_marker_by_hand_is_kept'),
+    'the marker counts only as a line of its own': (
+        'report', "    own = re.search(r'(?m)^[ \\t]*' + re.escape(m) + r'[ \\t]*\\r?$', body)",
+        '    own = re.search(re.escape(m), body)', 'Publish.test_the_marker_counts_only_as_a_line_of_its_own'),
     'the root is shown as "."': (
         'report', "            text = re.sub(re.escape(path) + _END, short, text)", '            pass',
         'Render.test_local_paths_are_redacted'),
