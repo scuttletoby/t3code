@@ -11,6 +11,7 @@ import {
   NodeId,
   type OrchestrationV2ServerCommand,
   PeerLinkError,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -20,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import {
   OrchestratorCommandPreviouslyRejectedError,
@@ -27,8 +29,12 @@ import {
 } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as MachineLost from "./remoteTaskMachineLost.ts";
 import { slotGateOver, slotWorld } from "./slotWorld.testkit.ts";
 
@@ -57,6 +63,8 @@ const makeWorld = (
     onRemote: { kind: "unread", why: "not set" } as MachineLost.OnRemote,
     lookups: [] as Array<string>,
     archived: false,
+    /** The parent cannot be read now. */
+    parentUnread: false,
     task: {
       id: taskId,
       threadId: parentThreadId,
@@ -102,18 +110,18 @@ const makeWorld = (
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       getThreadRecords: () =>
-        Effect.sync(
-          () =>
-            ({
-              thread: {
-                id: parentThreadId,
-                archivedAt: world.archived ? "2026-11-29T00:00:00.000Z" : null,
-                deletedAt: null,
-                modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
-              },
-              subagents: tasks(),
-            }) as never,
-        ),
+        Effect.sync(() => {
+          if (world.parentUnread) throw new Error("parent not read");
+          return {
+            thread: {
+              id: parentThreadId,
+              archivedAt: world.archived ? "2026-11-29T00:00:00.000Z" : null,
+              deletedAt: null,
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+            },
+            subagents: tasks(),
+          } as never;
+        }),
       dispatch: ((command: Command) =>
         Effect.suspend(
           (): Effect.Effect<
@@ -164,7 +172,12 @@ const makeWorld = (
       return world.there;
     });
   const where: MachineLost.TaskWhere = {
-    branchThere: () => Effect.sync(() => world.branch),
+    threadThere: () =>
+      Effect.sync(() =>
+        world.branch === undefined
+          ? undefined
+          : { branch: world.branch, repository: "github.com/acme/ship" },
+      ),
     onRemote: (_parent, branch) =>
       Effect.sync(() => {
         world.lookups.push(branch);
@@ -459,6 +472,7 @@ describe("a parent whose task runs on a linked machine that stops answering", ()
 });
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
+const LONG = `work/${"x".repeat(200)}`;
 
 describe("the lost notice names the branch its thread there was last seen on", () => {
   it.effect.each([
@@ -470,10 +484,25 @@ describe("the lost notice names the branch its thread there was last seen on", (
       lookups: ["work/ship"],
     },
     {
-      what: "not on the remote",
+      what: "not on the remote now: never pushed, or merged and deleted",
       branch: "work/ship",
       onRemote: { kind: "absent", remote: "origin" } as MachineLost.OnRemote,
-      says: "and origin has no branch work/ship: nothing was pushed under that name.",
+      says: "and origin has no branch work/ship now: it was never pushed under that name, or it was merged and deleted.",
+      lookups: ["work/ship"],
+    },
+    {
+      what: "a long name: shown cut, looked up whole",
+      branch: LONG,
+      onRemote: { kind: "absent", remote: "origin" } as MachineLost.OnRemote,
+      says: `on branch ${LONG.slice(0, 120)}… (read 1970-01-01T00:01:00.000Z), and origin has no branch ${LONG.slice(0, 120)}… now`,
+      lookups: [LONG],
+    },
+    {
+      what: "one failed read of the parent during the outage: still remembered",
+      branch: "work/ship",
+      parentUnread: true,
+      onRemote: { kind: "at", remote: "origin", commitSha: SHA } as MachineLost.OnRemote,
+      says: "on branch work/ship (read 1970-01-01T00:01:00.000Z), and origin has work/ship",
       lookups: ["work/ship"],
     },
     {
@@ -517,6 +546,7 @@ describe("the lost notice names the branch its thread there was last seen on", (
     readonly what: string;
     readonly first?: string | undefined;
     readonly branch: string | null | undefined;
+    readonly parentUnread?: boolean;
     readonly onRemote: MachineLost.OnRemote;
     readonly says: string;
     readonly lookups: ReadonlyArray<string>;
@@ -534,6 +564,9 @@ describe("the lost notice names the branch its thread there was last seen on", (
       world.onRemote = onRemote;
       world.branch = "read while silent";
       world.there = "silent";
+      world.parentUnread = row.parentUnread === true;
+      yield* watcher.tick;
+      world.parentUnread = false;
       yield* watcher.tick;
       yield* minutes(10);
       yield* watcher.tick;
@@ -541,6 +574,92 @@ describe("the lost notice names the branch its thread there was last seen on", (
       assert.include(lost?.text, says);
       assert.include(lost?.text, "do not run it again by itself");
       assert.deepStrictEqual(world.lookups, lookups);
+    }),
+  );
+
+  const identityOf = (canonicalKey: string) => ({
+    canonicalKey,
+    locator: {
+      source: "git-remote" as const,
+      remoteName: "origin",
+      remoteUrl: `https://${canonicalKey}`,
+    },
+  });
+
+  it.effect.each([
+    {
+      what: "the parent's repository: looked up there, with no credential prompt",
+      there: "github.com/acme/ship",
+      onRemote: { kind: "at", remote: "origin", commitSha: SHA } as MachineLost.OnRemote,
+    },
+    {
+      what: "another repository (target.projectId): not checked",
+      there: "github.com/acme/other",
+      onRemote: {
+        kind: "unread",
+        why: "not checked: it ran in another repository than the parent's",
+      } as MachineLost.OnRemote,
+    },
+    {
+      what: "a repository not known: not checked",
+      there: null,
+      onRemote: {
+        kind: "unread",
+        why: "not checked: the repository it ran in is not known",
+      } as MachineLost.OnRemote,
+    },
+  ])("a task that ran in $what", ({ there, onRemote }) =>
+    Effect.gen(function* () {
+      const commands: Array<{
+        readonly args: ReadonlyArray<string>;
+        readonly prompt: string | undefined;
+      }> = [];
+      const where = yield* MachineLost.makeWhere().pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getEnvironmentId: Effect.succeed("environment:here" as EnvironmentId),
+            }),
+            Layer.mock(PeerForwarding.PeerForwarding)({
+              readThread: () =>
+                Effect.succeed({
+                  thread: { branch: "work/ship", projectId: ProjectId.make("project:there") },
+                } as never),
+              call: () =>
+                Effect.succeed({
+                  repositoryIdentity: there === null ? null : identityOf(there),
+                } as never),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: () => Effect.succeed({ worktreePath: "/parent" } as never),
+            }),
+            Layer.mock(ProjectService.ProjectService)({}),
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
+              resolve: () => Effect.succeed(identityOf("github.com/acme/ship")),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              execute: ({ args, env }) =>
+                Effect.sync(() => {
+                  commands.push({ args, prompt: env?.GIT_TERMINAL_PROMPT });
+                  return { stdout: `${SHA}\trefs/heads/work/ship\n` } as never;
+                }),
+            }),
+          ),
+        ),
+      );
+      const seen = yield* where.threadThere(
+        { threadId: parentThreadId, instanceId: ProviderInstanceId.make("codex") },
+        { environmentId: box, threadId: childThread, label: "box" },
+      );
+      assert.deepStrictEqual(seen, { branch: "work/ship", repository: there });
+      assert.deepStrictEqual(yield* where.onRemote(parentThreadId, "work/ship", there), onRemote);
+      assert.deepStrictEqual(
+        commands,
+        onRemote.kind === "at"
+          ? [{ args: ["ls-remote", "--", "origin", "refs/heads/work/ship"], prompt: "0" }]
+          : [],
+      );
     }),
   );
 

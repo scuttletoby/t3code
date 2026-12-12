@@ -33,9 +33,11 @@ refusal there (`slots_full`, `usage_pacing_hold`).
 When a machine that runs a delegated task has not answered for 10 minutes, the task's parent gets
 one notice, and one more when the machine answers again. Nothing is re-run. While the machine still
 answers, T3 reads the branch the task's thread there shows once a minute. The notice names the
-last branch seen and whether the primary remote of the parent's checkout has that branch, at which
-commit (`git ls-remote`, read when the notice is sent). It says when the branch is not known, for
-example when this server restarted while the machine was away.
+last branch seen and whether the primary remote of the parent's checkout has that branch now, at
+which commit (`git ls-remote`, read when the notice is sent). A branch that is not there was never
+pushed, or was merged and deleted. A task that ran in another repository than the parent's is not
+looked up, and the notice says so. It also says when the branch is not known, for example when this
+server restarted while the machine was away.
 
 ## Set up a machine
 
