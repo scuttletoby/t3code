@@ -462,6 +462,17 @@ kept in `stateDir/offline.json`. An offline machine counts no free slots: it is 
 `slot-filler status` prints it as offline. A T3 without the links route is logged once ("link status unknown"),
 and every machine is then asked as before.
 
+## Run cap
+
+A writer's pushes start CI runs, and GitHub blocks a repository's Actions when it starts too many (#1858). So a
+ready writer item starts only while the item's repository (its `repo`, else the config's) started fewer than
+`runCap.maxRunsPer10Minutes` (default 5) Actions runs in the last 10 minutes and fewer than `runCap.maxRunsPerHour`
+(default 40) in the last hour. Every workflow and every event counts, also runs the filler did not cause. One
+runs-list call per repository a pass, made only once a writer is ready; each writer the pass starts takes one more
+from that room. A held item waits, logged as "the run cap holds writer starts: ...", and starts on a later pass. A
+count that fails holds the writers too. Lenses and other kinds push nothing and never wait for it. `slot-filler
+status` prints the config repository's counts and whether writers start.
+
 ## Idle alarm
 
 A machine is idle on a run when it has a free agent slot, its capacity check passes, at least one account
@@ -556,7 +567,8 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
       "maxAgents": 2
     }
   },
-  "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } }
+  "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } },
+  "runCap": { "maxRunsPer10Minutes": 5, "maxRunsPerHour": 40 }
 }
 ```
 
@@ -652,6 +664,7 @@ checkout:
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
+- `runCap` (optional, whole numbers from 1 to 100): the [run cap](#run-cap); each left out keeps its default.
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen

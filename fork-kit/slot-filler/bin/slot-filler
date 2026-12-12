@@ -60,7 +60,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -117,6 +117,10 @@ SETTLE_S = 120         # a start's cost counts as pending this long: then its ow
 FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
 PSI_SOME, PSI_FULL = 10.0, 2.0   # memory pressure avg10 (%) at which nothing starts there (as capacity_rule's elevated)
 RERUNS = 3             # extra passes in one run when queue items arrive while it runs
+# The run cap (#1858): a writer starts only while the item's repository started fewer Actions runs (every workflow,
+# every event: GitHub blocked the whole fork's Actions for its compute) than these. A writer's pushes start CI runs.
+RUN_CAP = {'maxRunsPer10Minutes': 5, 'maxRunsPerHour': 40}
+RUN_CAP_MOST = 100     # the most one runs-list page holds: a larger cap could not be read
 CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
@@ -881,6 +885,11 @@ def load_config(path):
         if cost is not None and not (isinstance(cost, dict) and all(
                 k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
             raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
+    rc = c.get('runCap')
+    if rc is not None and not (isinstance(rc, dict) and all(
+            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST for k, v in rc.items())):
+        raise ConfigError(f'config {path}: "runCap" must map "maxRunsPer10Minutes" and/or "maxRunsPerHour" to a whole '
+                          f'number from 1 to {RUN_CAP_MOST}')
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
         raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
@@ -1328,6 +1337,8 @@ class Filler:
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
+        self.run_rooms = {}     # repo -> [writer starts the run cap still allows, runs in 10 minutes, in the hour],
+        #                         or why the count failed; one runs-list call per repository a pass (run_room)
         self.recs = None        # the started/ records, read once per pass (count)
         self.learned = None     # this machine's learned cost per start class (heavy facts; the World reads it once)
         self.caps_path = os.path.join(self.state, 'capabilities.json')
@@ -3006,10 +3017,62 @@ class Filler:
         return sum(self.cost_mb(it, m) for m, it, _ in self.pending if m == name)
 
     def add_pending(self, name, it):
-        """After a start: its cost counts there now, and this machine is read again before the next start here."""
+        """After a start: its cost counts there now, and this machine is read again before the next start here. A
+        writer also takes one of its repository's run-cap room for this pass."""
         self.pending.append((name, it, it.get('id')))
+        room = self.run_rooms.get(self.item_repo(it)) if it.get('kind') == 'writer' else None
+        if isinstance(room, list):
+            room[0] -= 1
         if not self.cfg['machines'][name].get('environmentId'):
             self.readings.pop(name, None)
+
+    def run_cap(self):
+        return dict(RUN_CAP, **(self.cfg.get('runCap') or {}))
+
+    def run_room(self, repo):
+        """[room, runs created in the last 10 minutes, in the last hour] for `repo`, of every workflow and event, from
+        one runs-list call a pass; or why it could not be counted (a str). room: how many more writers may start."""
+        if repo not in self.run_rooms:
+            now, cap = self.w.now(), self.run_cap()
+            query = urllib.parse.urlencode({'created': f'>={iso(now - datetime.timedelta(hours=1))}',
+                                            'per_page': RUN_CAP_MOST})
+            try:
+                got = self.w.gh(['api', f'repos/{repo}/actions/runs?{query}', '--jq',
+                                 '{total: .total_count, created: [.workflow_runs[].created_at]}'])
+            except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: writers wait (fail closed)
+                self.run_rooms[repo] = f'could not count its runs ({str(e)[:160]})'
+                return self.run_rooms[repo]
+            times = got.get('created') if isinstance(got, dict) else None
+            times = [parse_time(t) for t in times] if isinstance(times, list) else [None]
+            if None in times:
+                self.run_rooms[repo] = 'could not count its runs (an answer without their created times)'
+                return self.run_rooms[repo]
+            total = got.get('total')
+            hour = total if type(total) is int and total >= len(times) else len(times)
+            recent = sum(t >= now - datetime.timedelta(minutes=10) for t in times)
+            self.run_rooms[repo] = [min(cap['maxRunsPer10Minutes'] - recent, cap['maxRunsPerHour'] - hour), recent,
+                                    hour]
+        return self.run_rooms[repo]
+
+    def run_cap_hold(self, it):
+        """Why a writer item waits for its repository's run cap this pass, else None. Its words stay the same while
+        the counts move, so a held item logs once."""
+        repo = self.item_repo(it)
+        if it['kind'] != 'writer' or not repo:
+            return None
+        room = self.run_room(repo)
+        if isinstance(room, str):
+            return f'the run cap holds writer starts: {repo}: {room}'
+        if room[0] > 0:
+            return None
+        cap = self.run_cap()
+        if room[1] >= cap['maxRunsPer10Minutes']:
+            why = f'{repo} started {cap["maxRunsPer10Minutes"]} or more runs in the last 10 minutes'
+        elif room[2] >= cap['maxRunsPerHour']:
+            why = f'{repo} started {cap["maxRunsPerHour"]} or more runs in the last hour'
+        else:
+            why = 'this pass started as many writers as the run cap leaves room for'
+        return f'the run cap holds writer starts: {why}'
 
     def mem_room(self, name, it):
         """(MB left there after the item's start, None), (None, why it cannot start there now), or (None, None):
@@ -4505,6 +4568,11 @@ class Filler:
                 else:
                     waits(it)
                 continue
+            why = self.run_cap_hold(it)     # ready, but its pushes would start CI runs: asked only of a ready writer
+            if why:
+                self.note(key, f'waiting {it["id"]}: {why}')
+                waits(it)
+                continue
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
                 if name not in self.offline and self.takes(name, it['kind']) and not (
@@ -5002,6 +5070,12 @@ def status(cfg, world=None, out=None):
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
+    repo, cap = cfg.get('repo'), f.run_cap()
+    room = f.run_room(repo) if repo else 'no "repo" in the config: nothing counted'
+    print(f'run cap: {repo}: {room}: writers wait' if isinstance(room, str) else
+          f'run cap: {repo} started {room[1]} runs in the last 10 minutes (at most {cap["maxRunsPer10Minutes"]}) and '
+          f'{room[2]} in the last hour (at most {cap["maxRunsPerHour"]}): writers {"start" if room[0] > 0 else "wait"}',
+          file=out)
     inflight = sorted(f.pinned(stopped=False).items())
     print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)

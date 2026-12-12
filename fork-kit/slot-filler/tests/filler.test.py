@@ -6,7 +6,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
 import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
-import unittest
+import unittest, urllib.parse
 from unittest.mock import patch
 
 # RedCheck loads a copied filler outside its normal kit directory.
@@ -180,6 +180,8 @@ class FakeWorld:
         self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
         self.probes = []                        # the machine of every push probe
         self.refs = []                          # GitHub's recovery/* branches (matching-refs rows)
+        self.runs = []                          # created times of the repository's Actions runs (the run cap)
+        self.runs_down = False                  # gh cannot list the runs
 
     def fingerprint(self):
         return self.token_fp
@@ -216,6 +218,12 @@ class FakeWorld:
             raise RuntimeError('gh: could not connect')
         if len(args) > 1 and '/git/matching-refs/heads/recovery/' in args[1]:
             return list(self.refs)
+        if len(args) > 1 and '/actions/runs?' in args[1]:
+            if self.runs_down:
+                raise RuntimeError('gh: HTTP 502')
+            since = urllib.parse.parse_qs(args[1].split('?', 1)[1])['created'][0].removeprefix('>=')
+            got = sorted((t for t in self.runs if t >= since), reverse=True)
+            return {'total': len(got), 'created': got[:100]}
         prs = self.prs_of(args)
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
@@ -383,6 +391,45 @@ class Caps(Base):
         self.assertEqual(len(self.w.api.starts), 5)
         self.assertTrue(any(l.endswith('waiting w2: no machine has room (local has no writer slot (2/2 writers); '
                                        'north has no writer slot (1/1 writers))') for l in self.log_lines()))
+
+    def test_the_run_cap_holds_writer_starts_while_the_repository_started_enough_runs(self):
+        # #1858: the runs of every workflow of the item's repository; a lens pushes nothing and never waits for it
+        def ago(minutes):
+            return sf.iso(NOW - datetime.timedelta(minutes=minutes))
+        for runs, cap, started, why in (
+                ([ago(1)] * 4 + [ago(30)] * 35, None, ['l1', 'w1'],
+                 'this pass started as many writers as the run cap leaves room for'),
+                ([ago(9)] * 5, None, ['l1'], 'example/app started 5 or more runs in the last 10 minutes'),
+                ([ago(30)] * 40 + [ago(61)] * 9, None, ['l1'], 'example/app started 40 or more runs in the last hour'),
+                ([ago(1)] * 5, {'maxRunsPer10Minutes': 7}, ['l1', 'w1', 'w2'], None)):
+            with self.subTest(runs=len(runs), cap=cap):
+                self.setUp()
+                self.w.runs = runs
+                if cap:
+                    self.cfg['runCap'] = cap
+                self.item('w1', priority=2)
+                self.item('w2', priority=1)
+                self.item('l1', kind='lens')
+                self.run_filler()
+                self.assertEqual(sorted(self.started_ids()), started)
+                held = [l for l in self.log_lines() if 'waiting w2' in l]
+                if why:
+                    self.assertTrue(held and held[-1].endswith('waiting w2: the run cap holds writer starts: ' + why),
+                                    held)
+                else:
+                    self.assertEqual(held, [])
+                counts = [c for c in self.w.gh_calls if '/actions/runs?' in c[1]]
+                self.assertEqual(len(counts), 1)          # one count a pass, only once a writer is ready
+                self.assertTrue(counts[0][1].startswith('repos/example/app/actions/runs?'))
+
+    def test_a_failed_run_count_holds_writer_starts(self):
+        self.w.runs_down = True
+        self.item('w1')
+        self.item('l1', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        self.assertTrue(any(l.endswith('waiting w1: the run cap holds writer starts: example/app: could not count '
+                                       'its runs (gh: HTTP 502)') for l in self.log_lines()))
 
     def test_the_start_asks_for_the_model_effort_parent_and_machine(self):
         self.cfg['machines']['north']['worktreeIsolation'] = True     # opted in: its project is a git checkout
@@ -1229,7 +1276,8 @@ class ReadyWhen(Base):
         self.item('l2', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1', 'l2', 'w1'])
-        self.assertEqual(len(self.w.gh_calls), 2)   # one pr view, one check-runs read
+        # one pr view, one check-runs read (and the run cap's one count, as the writer is ready)
+        self.assertEqual(len([c for c in self.w.gh_calls if '/actions/runs?' not in c[1]]), 2)
 
 
 class StopsHalfWay(Base):
@@ -1723,7 +1771,9 @@ class BrokenQueueFiles(Base):
         r = subprocess.run([sys.executable, '-I', '-B', BIN, '--config', cfg], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertIn('"stateDir" is required', r.stderr)
-        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}}):
+        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}},
+                    {'runCap': 5}, {'runCap': {'maxRunsPerHour': 0}}, {'runCap': {'maxRunsPer10Minutes': 101}},
+                    {'runCap': {'maxRunsPerHour': '40'}}, {'runCap': {'perHour': 40}}):
             with self.subTest(bad=bad):
                 with self.assertRaises(sf.ConfigError):
                     sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, **bad))))
@@ -2761,6 +2811,8 @@ class IdleAlarm(Base):
         text = out.getvalue()
         self.assertIn('local: 0/3 agents, 0/2 writers live (T3); 3 agent / 2 writer slots free', text)
         self.assertIn('queue: 0 item(s); backlog: 0 item(s)', text)
+        self.assertIn('run cap: example/app started 0 runs in the last 10 minutes (at most 5) and 0 in the last hour '
+                      '(at most 40): writers start', text)
         self.assertIn('idle: local 3/3 agents (2/2 writers) free since 2026-11-21T12:00:00Z, 3/3 runs with nothing '
                       'ready for it; last alarm 2026-11-21T12:02:00Z', text)
         self.assertEqual(self.snapshot(), before)           # status writes nothing
@@ -5170,6 +5222,7 @@ class Memory(Base):
         super().setUp()
         self.cfg['machines'] = {'local': {}, 'north': {'environmentId': 'env-north'}}
         self.cfg['memory'] = {'floorMb': 1024}
+        self.cfg['runCap'] = {'maxRunsPer10Minutes': 100}   # many writers a pass: memory alone places them here
         self.w.local_memory = {'availableMb': 8000, 'totalMb': 16000, 'swapFreeMb': 4000, 'swapTotalMb': 4096,
                                'pressure': 'none'}
         self.w.api.mem = {'env-north': {'availableMb': 6000, 'totalMb': 8192, 'pressure': 'none'}}
