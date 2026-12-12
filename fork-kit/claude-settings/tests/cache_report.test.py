@@ -4,7 +4,8 @@
 
 What would mislead a reader if it broke: a streamed call (several lines, one message id) counted once, with its
 last usage; sidechain lines and synthetic messages left out; a call after a gap longer than the TTL that rereads
-little counted as a rewrite; the replay keeping tools + system warm under messages-5m and not under all-5m.
+little counted as a rewrite; the replay keeping tools + system warm under messages-5m and not under all-5m, and
+writing a cold tools + system prefix at the 1h rate under messages-5m; odd lines and regex misses not crashing.
 """
 import io, json, os, shutil, sys, tempfile, unittest
 from contextlib import redirect_stdout
@@ -106,6 +107,29 @@ class Case(unittest.TestCase):
         self.assertAlmostEqual(row['replay_messages_5m_saving'], round(1 - msgs5m / now, 3))
         self.assertAlmostEqual(row['replay_all_5m_saving'], round(1 - all5m / now, 3))
         self.assertGreater(row['replay_messages_5m_saving'], row['replay_all_5m_saving'])
+
+    def test_a_cold_first_call_writes_the_base_at_1h_under_messages_5m(self):
+        # Nothing warm: messages-5m still writes tools + system (the 30K base) at 1h; only the rest is 5m.
+        self.session('a', [user('x'), call('m1', 0, 40000, 0), call('m2', 1, 1000, 40000)])
+        row = self.run_json()['all']
+        now = 2 * 40000 + 2 + 2 * 1000 + 0.1 * 40000 + 2
+        msgs5m = 2 * 30000 + 1.25 * 10000 + 2 + 1.25 * 1000 + 0.1 * 40000 + 2
+        all5m = 1.25 * 40000 + 2 + 1.25 * 1000 + 0.1 * 40000 + 2
+        self.assertAlmostEqual(row['replay_messages_5m_saving'], round(1 - msgs5m / now, 3))
+        self.assertAlmostEqual(row['replay_all_5m_saving'], round(1 - all5m / now, 3))
+        self.assertAlmostEqual(row['replay_messages_5m_saving'], 0.096)
+        self.assertAlmostEqual(row['replay_all_5m_saving'], 0.358)
+
+    def test_lines_that_are_not_objects_or_have_no_message_are_skipped(self):
+        self.session('a', [[1, 2], 'text', None, {'type': 'user', 'message': None},
+                           user('Act as the writer here'), call('m1', 0, 10, 20000)])
+        self.assertEqual(sorted(self.run_json('--kind-regex', r'Act as the ([\w-]+)')), ['writer'])
+
+    def test_an_optional_group_that_does_not_match_is_other(self):
+        self.session('a', [user('Act as somebody'), call('m1', 0, 10, 20000)])
+        self.session('b', [user('Act as the lens'), call('m2', 0, 10, 20000)])
+        grouped = self.run_json('--kind-regex', r'Act as (?:the ([\w-]+))?')
+        self.assertEqual(sorted(grouped), ['ALL', 'lens', 'other'])
 
     def test_no_sessions_is_exit_1(self):
         self.assertEqual(cr.main(['--dir', self.dir]), 1)

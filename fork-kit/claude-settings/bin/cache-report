@@ -35,10 +35,13 @@ def parse_ts(value):
 
 
 def first_text(entry):
+    if not isinstance(entry, dict):
+        return None
     if entry.get("type") == "queue-operation" and isinstance(entry.get("content"), str):
         return entry["content"]
     if entry.get("type") == "user":
-        content = entry.get("message", {}).get("content")
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if isinstance(content, str):
             return content
         if isinstance(content, list):
@@ -56,6 +59,8 @@ def read_session(path):
             try:
                 entry = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(entry, dict):
                 continue
             if first is None:
                 first = first_text(entry)
@@ -85,7 +90,8 @@ def kind_of(first, kind_regex):
     if kind_regex is None:
         return "all"
     match = kind_regex.search(first or "")
-    return match.group(1).lower() if match and match.groups() else "other"
+    group = match.group(1) if match and match.groups() else None
+    return group.lower() if group else "other"
 
 
 def cost_now(call):
@@ -98,6 +104,7 @@ def replay(calls, policy, any_call_before, base):
     A call more than 5 minutes after the previous one rewrites what it read, except the first `base` tokens
     (tools + system) when they are still warm: always under msgs5m (they keep 1h), under all5m only when some
     session called within the 5 minutes before. A first call reads the shared prefix only if it is warm.
+    Under msgs5m the part of `base` the call did not read (a cold prefix) is written at the 1h rate.
     """
     total = 0.0
     previous = None
@@ -109,9 +116,11 @@ def replay(calls, policy, any_call_before, base):
             else:
                 base_warm = policy == "msgs5m" or any_call_before(call["t"])
                 warm = min(base, read) if base_warm else 0
-            total += W5M * (write + read - warm) + READ * warm + call["i"]
+            written = write + read - warm
         else:
-            total += W5M * write + READ * read + call["i"]
+            warm, written = read, write
+        cold_base = min(written, max(0, base - read)) if policy == "msgs5m" else 0
+        total += W1H * cold_base + W5M * (written - cold_base) + READ * warm + call["i"]
         previous = call["t"]
     return total
 
