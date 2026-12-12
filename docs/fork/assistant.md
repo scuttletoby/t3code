@@ -27,7 +27,10 @@ Settings shows which thread it is, with **Open**.
 
 - The thread sits at the top of the sidebar under the heading Assistant, with the assistant's round
   face (a white ball with two black oval eyes, drawn in the app), also with the calm view off; with
-  calm on it is the first role row, as before. A search shows the list as it is.
+  calm on it is the first role row, as before. Its row names no project and shows no provider logo:
+  with both, it read as a "No project" folder holding a working thread
+  ([#1597](https://github.com/scuttletoby/t3code/issues/1597)). The row's hover card still names
+  the provider, and a run shows in the time's place, as on every row. A search shows the list as it is.
 - It cannot be archived, deleted, settled (manually or automatically) or renamed: the server refuses
   those commands for it from every client, agent and tool (and automatic settlement skips it), with
   a text that says to switch the assistant off first. The thread menu has no Role entry for it, and
