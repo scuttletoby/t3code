@@ -61,8 +61,55 @@ which is what keeps machines in step. Nothing is removed. A key the config does 
 Exit 0 in step or brought in step, 1 not in step (`check`), 2 an error. With several `--file`s, an error in one does
 not stop the others.
 
+## Prompt cache
+
+A cache hit needs the exact same prompt start: tools, then system prompt, then messages, same model and account,
+within the TTL. Claude Code (2.1.326) sends two cache points in the system prompt and one at the end of the
+messages. Tools and system prompt are the same for every agent on a machine that runs them the same way (same
+permission mode, same project folder: its memory path is in the system prompt), so each new agent reads them
+(about 30K tokens) from the cache. Everything after the first user message (the brief, then the environment, the
+skill and agent lists, the deferred tool names) is the agent's own, so each new agent writes it.
+
+Who pays what (base input price = 1): a 1h write costs 2, a 5m write 1.25, a read 0.1. On a Claude subscription
+Claude Code writes everything at 1h. Its knobs:
+
+| Setting or env                                                     | Applies to                                        |
+| ------------------------------------------------------------------ | ------------------------------------------------- |
+| `promptCacheTtl` / `CLAUDE_CODE_PROMPT_CACHE_TTL` (`5m`, `1h`)     | the main conversation: tools, system and messages |
+| `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`                         | messages only; tools and system keep the main TTL |
+| `subagentPromptCacheTtl` / `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` | Claude's own subagents and helper requests        |
+
+A task one T3 machine delegates to another runs as its own main conversation on that machine, so only the first
+two rows reach it. Calls in such a task come seconds apart; an orchestrator waits minutes between wakes. So:
+
+- **A machine that only runs delegated tasks**: messages 5m, tools and system 1h
+  ([claude-settings.delegates.example.json](claude-settings.delegates.example.json)). The 1h prefix stays warm for
+  the next agent even when none ran in the last 5 minutes.
+- **A machine with orchestrator threads**: leave the TTL alone (1h); an orchestrator's wake after 5-60 minutes
+  then reads its context instead of writing it again.
+
+Measured on one delegates-only machine (7 days, 105 sessions, Claude Code 2.1.326), replaying every call:
+
+| Kind   | Sessions | Median calls / minutes | Writes share of cost | All 5m | Messages 5m |
+| ------ | -------- | ---------------------- | -------------------- | ------ | ----------- |
+| lens   | 29       | 23 / 6                 | 48%                  | -13.1% | -14.7%      |
+| writer | 65       | 39 / 12                | 29%                  | -2.6%  | -3.3%       |
+| all    | 105      | 26 / 7                 | 32%                  | -4.3%  | -5.3%       |
+
+98% of first calls read the shared 30K prefix; each new agent then wrote a median 11K tokens of its own. One call
+in 4,300 came after a gap over 1h and wrote its whole context again (690K tokens). Measure a machine with:
+
+```sh
+fork-kit/claude-settings/bin/cache-report --days 7 --kind-regex 'Act as the ([\w-]+)'
+```
+
+It reads the transcripts under `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`; `--dir` for others),
+groups sessions by the regex's first group in the first user message, and prints per group the first call's
+shared-prefix share, writes and reads, gaps and rewrites, and what all-5m and messages-5m would have cost.
+
 ## Tests
 
 ```sh
 python3 -I -B fork-kit/claude-settings/tests/settings.test.py
+python3 -I -B fork-kit/claude-settings/tests/cache_report.test.py
 ```

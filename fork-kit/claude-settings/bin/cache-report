@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""cache-report: how much of each Claude Code session's prompt is cache writes, and what other TTLs would cost.
+
+Reads Claude Code transcripts (<config dir>/projects/*/*.jsonl), one row per session (its main conversation, each
+API call once), and prints per group:
+  - first call: how many read a shared prefix (cache read over --shared-min tokens), median read and write
+  - the whole run: tokens written (1h and 5m), read, uncached; cost in base-input-token units
+    (1h write 2.0, 5m write 1.25, read 0.1, uncached 1.0)
+  - gaps between calls (<5m, 5-60m, >=60m) and the calls after a gap that rewrote most of the context
+  - the same calls replayed under other TTLs: all 5m, and messages 5m with tools + system at 1h
+    (CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m)
+
+Groups come from the session's first user message: --kind-regex's first group (lowercased), else "other";
+without --kind-regex every session is "all".
+
+Python 3 standard library only. Reads transcripts, writes nothing.
+"""
+import argparse
+import bisect
+import glob
+import json
+import os
+import re
+import statistics
+import sys
+import time
+from datetime import datetime
+
+W1H, W5M, READ = 2.0, 1.25, 0.1
+TTL_5M = 300
+
+
+def parse_ts(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def first_text(entry):
+    if entry.get("type") == "queue-operation" and isinstance(entry.get("content"), str):
+        return entry["content"]
+    if entry.get("type") == "user":
+        content = entry.get("message", {}).get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            text = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+            return text or None
+    return None
+
+
+def read_session(path):
+    """(first user text, [call dicts sorted by time]) for one transcript; calls deduped by message id."""
+    first = None
+    calls = {}
+    with open(path, errors="replace") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if first is None:
+                first = first_text(entry)
+            if entry.get("type") != "assistant" or entry.get("isSidechain"):
+                continue
+            message = entry.get("message") or {}
+            usage = message.get("usage")
+            model = str(message.get("model") or "<")
+            if not usage or not message.get("id") or model.startswith("<") or "timestamp" not in entry:
+                continue
+            split = usage.get("cache_creation") or {}
+            write = usage.get("cache_creation_input_tokens") or 0
+            # Streaming writes one line per content block; the last one carries the final usage.
+            calls[message["id"]] = {
+                "t": parse_ts(entry["timestamp"]),
+                "model": model,
+                "w": write,
+                "w1h": split.get("ephemeral_1h_input_tokens", 0),
+                "w5m": split.get("ephemeral_5m_input_tokens", write if not split else 0),
+                "r": usage.get("cache_read_input_tokens") or 0,
+                "i": usage.get("input_tokens") or 0,
+            }
+    return first, sorted(calls.values(), key=lambda c: c["t"])
+
+
+def kind_of(first, kind_regex):
+    if kind_regex is None:
+        return "all"
+    match = kind_regex.search(first or "")
+    return match.group(1).lower() if match and match.groups() else "other"
+
+
+def cost_now(call):
+    return W1H * call["w1h"] + W5M * call["w5m"] + READ * call["r"] + call["i"]
+
+
+def replay(calls, policy, any_call_before, base):
+    """Cost of one session's calls under policy "all5m" or "msgs5m".
+
+    A call more than 5 minutes after the previous one rewrites what it read, except the first `base` tokens
+    (tools + system) when they are still warm: always under msgs5m (they keep 1h), under all5m only when some
+    session called within the 5 minutes before. A first call reads the shared prefix only if it is warm.
+    """
+    total = 0.0
+    previous = None
+    for call in calls:
+        write, read = call["w"], call["r"]
+        if previous is None or call["t"] - previous > TTL_5M:
+            if previous is None:
+                warm = read if (policy == "msgs5m" or any_call_before(call["t"])) else 0
+            else:
+                base_warm = policy == "msgs5m" or any_call_before(call["t"])
+                warm = min(base, read) if base_warm else 0
+            total += W5M * (write + read - warm) + READ * warm + call["i"]
+        else:
+            total += W5M * write + READ * read + call["i"]
+        previous = call["t"]
+    return total
+
+
+def report(sessions, shared_min, base):
+    times = sorted(c["t"] for _, calls in sessions for c in calls)
+
+    def any_call_before(t):
+        i = bisect.bisect_left(times, t)
+        return i > 0 and t - times[i - 1] < TTL_5M
+
+    groups = {}
+    for kind, calls in sessions:
+        groups.setdefault(kind, []).append(calls)
+    out = {}
+    for kind in sorted(groups) + (["ALL"] if len(groups) > 1 else []):
+        runs = [c for k, cs in groups.items() if kind in (k, "ALL") for c in cs]
+        firsts = [c[0] for c in runs]
+        gaps = [(b["t"] - a["t"], a, b) for c in runs for a, b in zip(c, c[1:])]
+
+        def bucket(lo, hi):
+            inside = [(g, a, b) for g, a, b in gaps if lo <= g < hi]
+            rewrites = [b for g, a, b in inside if (a["w"] + a["r"] + a["i"]) > 20000 and b["r"] < 0.5 * (a["w"] + a["r"] + a["i"])]
+            return {"gaps": len(inside), "rewrites": len(rewrites), "rewrite_tokens": sum(b["w"] for b in rewrites)}
+
+        now = sum(cost_now(x) for c in runs for x in c)
+        all5m = sum(replay(c, "all5m", any_call_before, base) for c in runs)
+        msgs5m = sum(replay(c, "msgs5m", any_call_before, base) for c in runs)
+        writes1h = sum(x["w1h"] for c in runs for x in c)
+        writes5m = sum(x["w5m"] for c in runs for x in c)
+        out[kind] = {
+            "sessions": len(runs),
+            "first_call_shared_prefix": f"{sum(1 for f in firsts if f['r'] >= shared_min)}/{len(firsts)}",
+            "first_call_read_median": statistics.median(f["r"] for f in firsts),
+            "first_call_write_median": statistics.median(f["w"] for f in firsts),
+            "calls_median": statistics.median(len(c) for c in runs),
+            "minutes_median": round(statistics.median(c[-1]["t"] - c[0]["t"] for c in runs) / 60, 1),
+            "written_1h": writes1h,
+            "written_5m": writes5m,
+            "read": sum(x["r"] for c in runs for x in c),
+            "cost_units": round(now),
+            "write_share_of_cost": round((W1H * writes1h + W5M * writes5m) / now, 3) if now else 0,
+            "gap_lt_5m": bucket(0, TTL_5M),
+            "gap_5_60m": bucket(TTL_5M, 3600),
+            "gap_ge_60m": bucket(3600, float("inf")),
+            "replay_all_5m_saving": round(1 - all5m / now, 3) if now else 0,
+            "replay_messages_5m_saving": round(1 - msgs5m / now, 3) if now else 0,
+        }
+    return out
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="cache-report", description=__doc__.split("\n\n")[0])
+    default_root = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects")
+    parser.add_argument("--dir", action="append", help=f"transcript folder (repeatable; default every folder in {default_root})")
+    parser.add_argument("--days", type=float, default=7, help="sessions whose transcript changed in the last N days (default 7)")
+    parser.add_argument("--kind-regex", help='group by this regex\'s first group in the first user message, e.g. "Act as the ([\\w-]+)"')
+    parser.add_argument("--shared-min", type=int, default=10000, help="a first call reading at least this many tokens read a shared prefix (default 10000)")
+    parser.add_argument("--base", type=int, default=30000, help="tokens of tools + system prompt kept warm under the messages-5m replay (default 30000)")
+    parser.add_argument("--json", action="store_true", help="print JSON")
+    args = parser.parse_args(argv)
+    kind_regex = re.compile(args.kind_regex) if args.kind_regex else None
+    folders = args.dir or sorted(glob.glob(os.path.join(default_root, "*")))
+    cutoff = time.time() - args.days * 86400
+    sessions = []
+    for folder in folders:
+        for path in glob.glob(os.path.join(folder, "*.jsonl")):
+            if os.path.getmtime(path) < cutoff:
+                continue
+            first, calls = read_session(path)
+            if calls:
+                sessions.append((kind_of(first, kind_regex), calls))
+    if not sessions:
+        print("cache-report: no sessions with API calls found", file=sys.stderr)
+        return 1
+    result = report(sessions, args.shared_min, args.base)
+    if args.json:
+        json.dump(result, sys.stdout, indent=1)
+        print()
+        return 0
+    for kind, row in result.items():
+        print(f"{kind}: {row['sessions']} sessions, {row['calls_median']} calls and {row['minutes_median']} min (median)")
+        print(f"  first call: shared prefix {row['first_call_shared_prefix']}, read {row['first_call_read_median']:.0f}, "
+              f"wrote {row['first_call_write_median']:.0f} (median tokens)")
+        print(f"  run: wrote {row['written_1h']} (1h) + {row['written_5m']} (5m), read {row['read']}; "
+              f"cost {row['cost_units']} units, {row['write_share_of_cost']:.0%} of it writes")
+        for name in ("gap_lt_5m", "gap_5_60m", "gap_ge_60m"):
+            g = row[name]
+            print(f"  {name}: {g['gaps']} gaps, {g['rewrites']} rewrote the context ({g['rewrite_tokens']} tokens)")
+        print(f"  replay: all 5m {row['replay_all_5m_saving']:+.1%}, messages 5m (tools + system 1h) "
+              f"{row['replay_messages_5m_saving']:+.1%} (positive = cheaper than now)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
