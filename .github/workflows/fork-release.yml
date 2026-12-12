@@ -102,7 +102,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -169,7 +169,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -c 'import yaml' 2> /dev/null || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+          python3 -c 'import yaml' 2> /dev/null || { sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y python3-yaml; }
           python3 .github/scripts/fork-release-workflow.test.py
 
       # Refuses unreleased upstream commits, a stray upstream tag, and a base upstream has not
@@ -188,7 +188,7 @@ jobs:
     # A called workflow's job may not ask for more than its caller grants, even a job that is
     # skipped: fork-tests.yml's fleet_watch asks for actions: write (it cancels a run stuck waiting
     # for the fleet; never in a release run, which is GitHub-hosted). Its changes and
-    # fork_checks_ran jobs ask for pull-requests: read (a head run's pull request lookup; a
+    # fork_ci_result jobs ask for pull-requests: read (a head run's pull request lookup; a
     # release run never makes it). fork-tests.yml's own top-level permissions keep its other
     # jobs at contents: read.
     permissions:
@@ -209,7 +209,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -292,7 +292,7 @@ jobs:
       - name: Install browser secret helper build libraries
         if: steps.bundle_build.outputs.script == 'build:desktop'
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+        run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y libsecret-1-dev pkg-config
 
       - name: Build JS bundle
         shell: bash
@@ -571,7 +571,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -793,7 +793,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:

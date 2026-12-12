@@ -18,6 +18,9 @@ def at(text):
     return datetime.datetime.fromisoformat(text).replace(tzinfo=UTC)
 
 
+DEFAULT_POLICY = {'allowed_actions': 'all', 'sha_pinning_required': False}    # GitHub's for a new repository
+
+
 class FakeApi:
     """GitHub's run list and dispatch for some workflows. GitHub has its own clock (`github_now`): a run a
     dispatch makes is created then, whatever the host's clock says."""
@@ -69,7 +72,10 @@ class FakeApi:
     # heads.py: one GraphQL answer a pass (set `answer`, or a function of the call), and keepon.py's two calls
     answer = None
     workflow_rows = None            # repo -> [{'id', 'path', 'state'}]
+    actions_on = None               # repo -> is Actions on for it (missing: yes)
     etag_ignores_state = False      # an ETag that does not change with a workflow's state (GitHub's does)
+    policies = None                 # repo -> its Actions policy (missing: DEFAULT_POLICY)
+    keeps_policy = False            # GitHub keeps the policy when Actions is turned on without one
 
     def graphql(self, repo, query, variables):
         self.calls.append(('graphql', repo, dict(variables)))
@@ -106,6 +112,26 @@ class FakeApi:
             raise self.fail['latest']
         found = [c for (r, _), rows in self.runs.items() if r == repo for c, _, _ in rows]
         return max(found) if found else None
+
+    def actions_enabled(self, repo, etag=None):
+        """(on, etag, policy) as github.py answers; the same ETag asked again is a 304: (None, etag, None)."""
+        self.calls.append(('actions_enabled', repo, etag))
+        if 'actions_enabled' in self.fail:
+            raise self.fail['actions_enabled']
+        on = (self.actions_on or {}).get(repo, True)
+        policy = dict((self.policies or {}).get(repo, DEFAULT_POLICY))
+        now = 'W/"actions-%s-%08x"' % (on, zlib.crc32(json.dumps(policy, sort_keys=True).encode()))
+        return (None, etag, None) if etag == now else (on, now, policy)
+
+    def turn_actions_on(self, repo, policy=None):
+        """GitHub's PUT: what is not sent is GitHub's default again (`keeps_policy`: GitHub keeps the old one)."""
+        self.calls.append(('turn_actions_on', repo, policy))
+        if 'turn_actions_on' in self.fail:
+            raise self.fail['turn_actions_on']
+        self.actions_on[repo] = True
+        self.policies = self.policies or {}
+        if not self.keeps_policy:
+            self.policies[repo] = dict(DEFAULT_POLICY, **(policy or {}))
 
     def dispatches(self):
         return [c for c in self.calls if c[0] == 'dispatch']

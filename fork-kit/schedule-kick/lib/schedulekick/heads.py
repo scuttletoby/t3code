@@ -46,7 +46,7 @@ waits after errors (then from the heads first seen without a run at the last rea
 
 A head that has a run in any state counts as done: a run cancelled by hand, lost with its runner or stuck queued is
 never sent again here (fork-ci-rerun and the watch and sweep handle those), and a head run whose fork-checks run is
-also missing fails in fork_checks_ran and is not sent again either. Every head gets a run, not a result.
+also missing fails in fork_ci_result and is not sent again either. Every head gets a run, not a result.
 """
 import datetime, re
 
