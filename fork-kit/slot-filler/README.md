@@ -89,7 +89,13 @@ without printing it).
   The fix-red and autostep writers of a PR that touches `.github/workflows/` get it by themselves, and so does one
   whose PR's files gh cannot list (fail closed). That one is a guess, marked `"needsUnsure": true`: before a machine
   is skipped for it, gh is asked again (once a run), and once it answers the queue file keeps `needs` only for a
-  workflow change.
+  workflow change. `["os:linux"]` (or `os:macos`, `os:windows`; one at most): the machine runs that system, so an
+  item whose brief says "a Linux machine" can say so here instead of naming machines. Measured, never listed by
+  hand: this machine's system is the running filler's, a linked machine's is the `os:` label its T3 reports (its
+  placement facts; the [example scripts](../placement-facts/README.md) print it). A machine that does not say is
+  skipped ("does not say its system"), like one that runs another ("north runs macos; the item needs linux"); when
+  none fits, the item waits. `add` refuses one whose allowed machines are all this one and it runs another system.
+  `status` shows each machine's system.
 - `account` (in an item or in `defaults`): one account, or a list in order of preference, e.g.
   `["claudeAgent_claude_second", "claudeAgent"]`. On each machine the filler uses the first account that passes
   the usage rules below; when none does, the item waits and the log line gives each account's reason. The account
@@ -850,6 +856,10 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **System need (`os:`):** nothing is stored: each pass reads this machine's system and linked machines' facts
+  anew, so a run again, a stop half-way or an old queue item without `needs` changes nothing. A linked T3 too old to
+  give facts labels counts as "does not say", never as a match. When gh settles a guessed workflow need, the queue
+  file keeps its other needs (an `os:` one stays).
 - **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
   second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
   either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and

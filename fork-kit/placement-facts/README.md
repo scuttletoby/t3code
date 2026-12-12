@@ -21,8 +21,9 @@ What each one does, in this order (the settings at the top of each file change i
    is the reason), while a program in the busy list runs (a game, a video call), or while the machine runs on
    battery.
 2. **Free** (exit 0) otherwise, printing one label per line: the extra labels from the settings, then `gpu` and
-   `cuda` when `nvidia-smi` lists an NVIDIA GPU (Linux, Windows), and `ci-runner` when a GitHub Actions
-   self-hosted runner runs there.
+   `cuda` when `nvidia-smi` lists an NVIDIA GPU (Linux, Windows), `ci-runner` when a GitHub Actions
+   self-hosted runner runs there, and last the script's system: `os:linux`, `os:macos` or `os:windows`
+   (slot-filler places an item with `needs: ["os:linux"]` only where its machine says so).
 
 The busy file is a switch a person (or their own scripts) can flip without opening Settings: `echo "gaming" >
 ~/.config/t3-placement/busy` stops new work there, deleting it frees the machine again.
