@@ -51,6 +51,11 @@ const makeWorld = (
   const world = {
     there: "answers" as MachineLost.Probe,
     probes: 0,
+    /** The branch the task's thread there shows; `undefined`: it cannot be read. */
+    branch: undefined as string | null | undefined,
+    /** What the parent's checkout's remote says of a branch; every lookup is kept. */
+    onRemote: { kind: "unread", why: "not set" } as MachineLost.OnRemote,
+    lookups: [] as Array<string>,
     archived: false,
     task: {
       id: taskId,
@@ -158,11 +163,20 @@ const makeWorld = (
       world.probes += 1;
       return world.there;
     });
+  const where: MachineLost.TaskWhere = {
+    branchThere: () => Effect.sync(() => world.branch),
+    onRemote: (_parent, branch) =>
+      Effect.sync(() => {
+        world.lookups.push(branch);
+        return world.onRemote;
+      }),
+  };
   /** A start of the server: a new watcher on the same parent and receipts. */
-  const start = MachineLost.make(probe, {
-    interval: Duration.minutes(1),
-    lostAfter: MachineLost.LOST_AFTER,
-  }).pipe(Effect.provide(layer));
+  const start = MachineLost.make(
+    probe,
+    { interval: Duration.minutes(1), lostAfter: MachineLost.LOST_AFTER },
+    where,
+  ).pipe(Effect.provide(layer));
   const notices = () =>
     [...world.receipts.values()].filter(
       (command): command is MessageDispatch => command.type === "message.dispatch",
@@ -442,6 +456,104 @@ describe("a parent whose task runs on a linked machine that stops answering", ()
       assert.strictEqual(world.probes, 1);
     }),
   );
+});
+
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+describe("the lost notice names the branch its thread there was last seen on", () => {
+  it.effect.each([
+    {
+      what: "pushed: the remote's commit",
+      branch: "work/ship" as string | null | undefined,
+      onRemote: { kind: "at", remote: "origin", commitSha: SHA } as MachineLost.OnRemote,
+      says: "on branch work/ship (read 1970-01-01T00:01:00.000Z), and origin has work/ship at 0123456789ab: what it pushed is there.",
+      lookups: ["work/ship"],
+    },
+    {
+      what: "not on the remote",
+      branch: "work/ship",
+      onRemote: { kind: "absent", remote: "origin" } as MachineLost.OnRemote,
+      says: "and origin has no branch work/ship: nothing was pushed under that name.",
+      lookups: ["work/ship"],
+    },
+    {
+      what: "a remote that cannot be read",
+      branch: "work/ship",
+      onRemote: { kind: "unread", why: "origin could not be read now" } as MachineLost.OnRemote,
+      says: "whether it was pushed is not known (origin could not be read now).",
+      lookups: ["work/ship"],
+    },
+    {
+      what: "a name that is no plain branch, never looked up",
+      branch: "--upload-pack=x",
+      onRemote: { kind: "absent", remote: "origin" } as MachineLost.OnRemote,
+      says: "on branch --upload-pack=x (read 1970-01-01T00:01:00.000Z); whether it was pushed is not known (the name is not one to look up).",
+      lookups: [],
+    },
+    {
+      what: "no branch there",
+      branch: null,
+      onRemote: { kind: "absent", remote: "origin" } as MachineLost.OnRemote,
+      says: "Its thread there showed no branch when last read (1970-01-01T00:01:00.000Z).",
+      lookups: [],
+    },
+    {
+      what: "a read that fails: the one seen before",
+      first: "work/old",
+      branch: undefined,
+      onRemote: { kind: "absent", remote: "origin" } as MachineLost.OnRemote,
+      says: "on branch work/old (read 1970-01-01T00:00:00.000Z), and origin has no branch work/old",
+      lookups: ["work/old"],
+    },
+    {
+      what: "a thread there never read",
+      first: undefined,
+      branch: undefined,
+      onRemote: { kind: "absent", remote: "origin" } as MachineLost.OnRemote,
+      says: "Its branch there is not known: its thread there was not read while the machine still answered",
+      lookups: [],
+    },
+  ] as ReadonlyArray<{
+    readonly what: string;
+    readonly first?: string | undefined;
+    readonly branch: string | null | undefined;
+    readonly onRemote: MachineLost.OnRemote;
+    readonly says: string;
+    readonly lookups: ReadonlyArray<string>;
+  }>)("$what", (row) =>
+    Effect.gen(function* () {
+      const { world, start, notices } = makeWorld();
+      const watcher = yield* start;
+      const { branch, onRemote, says, lookups } = row;
+      world.branch = "first" in row ? row.first : "main";
+      yield* watcher.tick;
+      // The last read before the silence wins; a read that fails keeps what was seen before.
+      yield* minutes(1);
+      world.branch = branch;
+      yield* watcher.tick;
+      world.onRemote = onRemote;
+      world.branch = "read while silent";
+      world.there = "silent";
+      yield* watcher.tick;
+      yield* minutes(10);
+      yield* watcher.tick;
+      const [lost] = notices();
+      assert.include(lost?.text, says);
+      assert.include(lost?.text, "do not run it again by itself");
+      assert.deepStrictEqual(world.lookups, lookups);
+    }),
+  );
+
+  it("reads the remote's commit of exactly that branch", () => {
+    const other = "fedcba9876543210fedcba9876543210fedcba98";
+    const out = `${other}\trefs/heads/work/ship-2\n${SHA}\trefs/heads/work/ship\r\n`;
+    assert.strictEqual(MachineLost.remoteTipOf(out, "work/ship"), SHA);
+    assert.strictEqual(
+      MachineLost.remoteTipOf(`${other}\trefs/heads/work/ship-2\n`, "work/ship"),
+      null,
+    );
+    assert.strictEqual(MachineLost.remoteTipOf("", "work/ship"), null);
+  });
 });
 
 describe("a notice waits for an agent slot in the gate's one line", () => {
