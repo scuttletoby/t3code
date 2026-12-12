@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "rollups": ["fork-ci-result"],
   "flakes": [
     {
       "test": "apps/web/src/components/ComposerPromptEditorTiptap.input.browser.test.tsx",

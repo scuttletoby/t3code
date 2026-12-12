@@ -6,6 +6,16 @@
 /** Where the list lives in the repository, read at the pull request's base. */
 export const KNOWN_FLAKES_PATH = ".github/fork-known-flakes.json";
 
+/** The list as read: the flaky tests, and the checks that fail only because another part failed. */
+export interface KnownFlakeList {
+  readonly flakes: ReadonlyArray<KnownFlake>;
+  /**
+   * Checks that only gather the others' results (a job that needs every other job and fails when one did): a red
+   * one is read past when another part is red too, never alone.
+   */
+  readonly rollups: ReadonlyArray<string>;
+}
+
 export interface KnownFlake {
   /** The test file's repository path, exactly as CI names it (no globs). */
   readonly test: string;
@@ -20,10 +30,13 @@ export interface RedPart {
   readonly tests: ReadonlyArray<string> | null;
 }
 
-export type IssueState = "open" | "closed";
+/** "pull": the number is a pull request, not an issue. */
+export type IssueState = "open" | "closed" | "pull";
 
 export interface RedHeadInput {
   readonly flakes: ReadonlyArray<KnownFlake>;
+  /** The list's rollup checks (KnownFlakeList.rollups); absent: none. */
+  readonly rollups?: ReadonlyArray<string>;
   /** Every failed part of the head's CI. */
   readonly failures: ReadonlyArray<RedPart>;
   /** The paths the pull request changes (`changedPaths` of base...head). */
@@ -57,8 +70,8 @@ function pathProblem(path: string): string | null {
  * The list, or why it cannot be used. A missing file (null) is an empty list: no red counts as a flake. A file that
  * is there but wrong is refused as a whole, so a typo never lets a test through.
  */
-export function parseKnownFlakes(text: string | null): ReadonlyArray<KnownFlake> | string {
-  if (text === null) return [];
+export function parseKnownFlakes(text: string | null): KnownFlakeList | string {
+  if (text === null) return { flakes: [], rollups: [] };
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -66,10 +79,17 @@ export function parseKnownFlakes(text: string | null): ReadonlyArray<KnownFlake>
     return `it is not JSON (${error instanceof Error ? error.message : String(error)})`;
   }
   if (!isRecord(raw)) return "it is not a JSON object";
-  const extra = Object.keys(raw).filter((key) => key !== "version" && key !== "flakes");
+  const extra = Object.keys(raw).filter((key) => !["version", "flakes", "rollups"].includes(key));
   if (extra.length > 0) return `it has keys this version does not know: ${extra.join(", ")}`;
   if (raw.version !== 1) return "`version` is not 1";
   if (!Array.isArray(raw.flakes)) return "`flakes` is not a list";
+  const rollups = raw.rollups ?? [];
+  if (!Array.isArray(rollups)) return "`rollups` is not a list";
+  for (const [index, name] of rollups.entries()) {
+    if (typeof name !== "string" || name.trim() === "" || name.trim() !== name)
+      return `rollups[${index}] is not a check name`;
+    if (rollups.indexOf(name) !== index) return `rollups[${index}] ${name} is listed twice`;
+  }
   const flakes: KnownFlake[] = [];
   const seen = new Set<string>();
   for (const [index, entry] of raw.flakes.entries()) {
@@ -92,7 +112,7 @@ export function parseKnownFlakes(text: string | null): ReadonlyArray<KnownFlake>
       ...(entry.note === undefined ? {} : { note: entry.note }),
     });
   }
-  return flakes;
+  return { flakes, rollups: rollups as ReadonlyArray<string> };
 }
 
 /** The issues to read for `judgeRedHead`, each once, in list order. */
@@ -116,7 +136,13 @@ export function judgeRedHead(input: RedHeadInput): RedHeadVerdict {
   const reasons: string[] = [];
   const used = new Map<string, KnownFlake>();
   if (input.failures.length === 0) reasons.push("no failed part of its CI was read");
-  for (const part of input.failures) {
+  const rollups = new Set(input.rollups ?? []);
+  const own = input.failures.filter((part) => !rollups.has(part.where));
+  if (input.failures.length > 0 && own.length === 0) {
+    for (const part of input.failures)
+      reasons.push(`${part.where} failed and no other part did, so its red is its own`);
+  }
+  for (const part of own) {
     if (part.tests === null || part.tests.length === 0) {
       reasons.push(`${part.where} failed without naming a failed test`);
       continue;
@@ -131,6 +157,10 @@ export function judgeRedHead(input: RedHeadInput): RedHeadVerdict {
       if (state === "closed") {
         reasons.push(
           `${test} failed in ${part.where}; its issue #${flake.issue} is closed, so fix it first`,
+        );
+      } else if (state === "pull") {
+        reasons.push(
+          `${test} failed in ${part.where}; #${flake.issue} is a pull request, not an issue`,
         );
       } else if (state === undefined) {
         reasons.push(
@@ -147,4 +177,66 @@ export function judgeRedHead(input: RedHeadInput): RedHeadVerdict {
   }
   if (reasons.length > 0) return { readable: false, reasons: [...new Set(reasons)] };
   return { readable: true, flakes: [...used.values()] };
+}
+
+/** One annotation of a check run, as GitHub lists it (its file is a repository path). */
+export interface CheckAnnotation {
+  readonly level: string;
+  readonly path: string;
+  readonly title: string | null;
+  readonly message: string;
+}
+
+/** One failed check run of the head, as GitHub gave it. */
+export interface RedCheck {
+  readonly name: string;
+  readonly conclusion: string;
+  /** Each step's conclusion (GitHub Actions); null: no steps were read (another app's check, or not a failure). */
+  readonly steps: ReadonlyArray<string | null> | null;
+  readonly annotations: ReadonlyArray<CheckAnnotation>;
+}
+
+/** GitHub keeps at most this many error annotations of one step: as many may mean some were dropped. */
+export const STEP_ERRORS_KEPT = 10;
+
+/** The runner's own line for each failed step: names no test. */
+const STEP_EXIT = /^Process completed with exit code \d+\.$/u;
+/** A Vitest failure's title: `[project] ` optional, the file from the package, then ` > ` and the test. */
+const VITEST_TITLE = /^(?:\[[^\]]+\] )?(\S+) > /u;
+
+const escapeRegExp = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+/** The test file one failure annotation names, or null when it is no failed test (a list problem, a crash). */
+function testOf(annotation: CheckAnnotation): string | null {
+  const { path, title, message } = annotation;
+  // fork-ci-tests.cjs: `<file>[ --run <label>] failed (exit N)` or `... timed out after N s`; nothing else it says.
+  const runner = new RegExp(
+    `^${escapeRegExp(path)}(?: --run .+)? (?:failed \\(exit [^)]+\\)|timed out after [0-9.]+ s)$`,
+    "u",
+  );
+  if ((title ?? "") === "" && runner.test(message)) return path;
+  const vitest = VITEST_TITLE.exec(title ?? "");
+  if (vitest !== null && (path === vitest[1] || path.endsWith(`/${vitest[1]}`))) return path;
+  return null;
+}
+
+/**
+ * The failed part one red check is: the test files it names, only when the job ended "failure" (not cancelled or
+ * timed out) in exactly one step and every error it annotated is a failed test. Any other red names none (null).
+ */
+export function redPartOf(check: RedCheck): RedPart {
+  const none = { where: check.name, tests: null };
+  if (check.conclusion !== "failure" || check.steps === null) return none;
+  if (check.steps.filter((step) => step === "failure").length !== 1) return none;
+  const errors = check.annotations.filter(
+    (annotation) => annotation.level === "failure" && !STEP_EXIT.test(annotation.message),
+  );
+  if (errors.length === 0 || errors.length >= STEP_ERRORS_KEPT) return none;
+  const tests = new Set<string>();
+  for (const annotation of errors) {
+    const test = testOf(annotation);
+    if (test === null) return none;
+    tests.add(test);
+  }
+  return { where: check.name, tests: [...tests] };
 }

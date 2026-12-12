@@ -539,6 +539,91 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
     }),
   );
 
+  it.effect("a red head's failed checks: an Actions job's steps and errors; an issue's state", () =>
+    Effect.gen(function* () {
+      const asked: string[] = [];
+      const runs = {
+        total_count: 4,
+        check_runs: [
+          {
+            id: 11,
+            name: "Test Web 1",
+            status: "completed",
+            conclusion: "failure",
+            app: { slug: "github-actions" },
+          },
+          {
+            id: 12,
+            name: "Lint",
+            status: "completed",
+            conclusion: "success",
+            app: { slug: "github-actions" },
+          },
+          {
+            id: 13,
+            name: "Test 2",
+            status: "in_progress",
+            conclusion: null,
+            app: { slug: "github-actions" },
+          },
+          {
+            id: 14,
+            name: "outside",
+            status: "completed",
+            conclusion: "failure",
+            app: { slug: "other" },
+          },
+        ],
+      };
+      const { current, server } = make((_, args) => {
+        const url = args[1] ?? "";
+        asked.push(url);
+        if (url.includes("/check-runs?")) return { stdout: JSON.stringify(runs) };
+        if (url.endsWith("/actions/jobs/11")) {
+          return {
+            stdout: JSON.stringify({
+              steps: [{ conclusion: "success" }, { conclusion: "failure" }],
+            }),
+          };
+        }
+        if (url.includes("/check-runs/11/annotations")) {
+          return {
+            stdout: JSON.stringify([
+              {
+                annotation_level: "failure",
+                path: "a.test.ts",
+                title: "a.test.ts > t",
+                message: "x",
+              },
+            ]),
+          };
+        }
+        if (url.endsWith("/issues/5")) return { stdout: JSON.stringify({ state: "open" }) };
+        if (url.endsWith("/issues/6"))
+          return { stdout: JSON.stringify({ state: "open", pull_request: {} }) };
+        return { code: 1, stderr: "gh: Not Found (HTTP 404)" };
+      });
+      const world = yield* worldOf(yield* server);
+      assert.deepStrictEqual(yield* world.readRedChecks!(HEAD), [
+        {
+          name: "Test Web 1",
+          conclusion: "failure",
+          steps: ["success", "failure"],
+          annotations: [
+            { level: "failure", path: "a.test.ts", title: "a.test.ts > t", message: "x" },
+          ],
+        },
+        { name: "outside", conclusion: "failure", steps: null, annotations: [] },
+      ]);
+      assert.include(asked[0]!, `repos/owner/repo/commits/${HEAD}/check-runs?filter=latest`);
+      assert.strictEqual(yield* world.readIssue!(5), "open");
+      assert.strictEqual(yield* world.readIssue!(6), "pull");
+      assert.isNull(yield* world.readIssue!(7));
+      current.current = () => ({ stdout: JSON.stringify({ ...runs, total_count: 101 }) });
+      assert.include((yield* world.readRedChecks!(HEAD).pipe(Effect.flip)).message, "not all read");
+    }),
+  );
+
   it.effect("a stored child runs while new, or while its thread has a run", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-22T12:00:00Z"));

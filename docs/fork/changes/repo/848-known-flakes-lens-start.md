@@ -1,0 +1,5 @@
+- Change: `lens_start {afterCi}` reads the known-flake list: a head whose CI ended red only on listed flaky tests (open fix issue, test not changed by the pull request, list read at the base) still gets its lenses, at once or from the CI wait's wake, and the thread is told which flakes were read past. The list's new `rollups` names checks that only gather the others' results (`fork-ci-result`).
+- Why: A known flaky test held the lenses back until someone re-ran CI or judged the red by hand; merging still needs green.
+- Setting: none
+- Default: always (only tests listed in `.github/fork-known-flakes.json` count)
+- PR: [#848](https://github.com/scuttletoby/t3code/issues/848)
