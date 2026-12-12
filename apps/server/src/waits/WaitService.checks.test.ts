@@ -7,6 +7,7 @@
 import { assert, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import type { WaitCheck, WaitRecord } from "@t3tools/contracts/waitFor";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { Judgement } from "@t3tools/shared/waitFor";
 import * as DateTime from "effect/DateTime";
 import * as Clock from "effect/Clock";
@@ -194,6 +195,9 @@ const warnings = () => {
   });
   return { lines, layer: Logger.layer([logger], { mergeWithExisting: false }) };
 };
+
+/** A Linux server, on any host: only there are unit waits taken, and no program is looked up on disk. */
+const onLinux = Effect.provideService(HostProcess.Platform, "linux");
 
 const notYet: Judgement = { type: "notYet" };
 /** A judge that answers not yet and counts its runs. */
@@ -529,7 +533,7 @@ it.effect(
       const [stored] = store.stored();
       assert.strictEqual(stored?.result?.outcome, "check_error");
       assert.include(stored?.result?.detail ?? "", "not available");
-    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON)), onLinux),
 );
 
 it.effect(
@@ -574,7 +578,7 @@ it.effect(
       assert.deepStrictEqual(yield* restarted.judgeDue(), { judged: 1, ended: 1 });
       const [stored] = store.stored();
       assert.strictEqual(stored?.result?.outcome, "ended");
-    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON)), onLinux),
 );
 
 it.effect(
@@ -628,7 +632,7 @@ it.effect(
       // With missing ended an unknown unit ends anyway, so it is still stored for the next sweep.
       const ended = yield* registerUnit("child-job.service", "ended");
       assert.isTrue(Result.isSuccess(ended) && ended.success.state === "waiting");
-    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON)), onLinux),
 );
 
 it.effect("with waits off, check and unit waits never run and the store is not touched", () =>
@@ -932,6 +936,7 @@ it.effect("a thread moved to another project: its check is timed by the check th
         },
       } as never),
     ),
+    onLinux,
   ),
 );
 
