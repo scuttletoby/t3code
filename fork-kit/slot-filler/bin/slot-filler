@@ -57,7 +57,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -2307,6 +2307,8 @@ class Filler:
                         f.write(text)
                     os.replace(path + '.tmp', path)
                     it['brief'] = path
+                    with contextlib.suppress(FileNotFoundError):   # wanted again: no longer cancelled
+                        os.remove(os.path.join(a['cancelledDir'], it['id'] + '.json'))
                     write_json(os.path.join(self.q, it['id'] + '.json'), it)
                 self.log(f'autostep #{n}: queued {", ".join(it["id"] for it, _ in missing)} '
                          f'({t} on {head[:7]})')
@@ -4274,6 +4276,13 @@ class Filler:
                 continue
             if os.path.exists(os.path.join(self.started_dir, name)):
                 self.note(f'item/{name}', f'refused {name}: started/{name} exists (already started); use a new id; kept')
+                continue
+            # Never one being started; the filler's own marked fix-red cancels may be queued again.
+            cancelled = None if os.path.exists(os.path.join(self.inflight_dir, name)) else \
+                self.dropped_by_hand(name[:-5])
+            if cancelled:
+                shutil.move(path, cancelled)
+                self.log(f'not starting {name[:-5]}: it was cancelled; moved to {cancelled}')
                 continue
             try:
                 mtime = os.path.getmtime(path)
