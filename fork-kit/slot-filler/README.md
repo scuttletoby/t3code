@@ -1012,6 +1012,13 @@ T3 has no reading (this T3 has no route, or that machine's environment read carr
 it is placed by its count alone, as before; without, it waits (logged once). Capacity rules (`capacity.<kind>`)
 still run when set, after memory, as the outer guard: the example keeps `t3-capacity` on `main` for that.
 
+**Link read times.** Each linked machine's reading says how long T3's read over its link took (`readMs`, whole
+ms, a failed or timed-out read too). A run appends one line per pass that read a link to
+`stateDir/link-latency.jsonl` (`{"at", "ms": {machine: ms}, "failed": [machines]}`; a T3 without `readMs` writes no
+line); past 512 KB the file keeps its newer half (still days of passes). `slot-filler status` (which writes
+nothing) adds to each linked machine `link read 412 ms now, median 380 / p95 900 / max 3001 ms over 40 passes (2
+failed)`, from the kept lines: the numbers to set the 3 s read limit and to judge a pass's remote cost on real links.
+
 A run takes the lock; a queue or backlog file written while it runs makes it run once more at once (at most 3
 more), so an item written during a run does not wait for the timer.
 

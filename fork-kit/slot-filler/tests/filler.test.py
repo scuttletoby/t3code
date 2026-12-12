@@ -5156,16 +5156,37 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.machine_of('w4'), 'local')     # read again next pass, never taken as full after it
 
-    def test_a_linked_machine_whose_reading_fails_is_skipped_for_the_pass(self):
+    def test_a_linked_machine_whose_reading_fails_is_skipped_for_the_pass_and_its_read_times_are_kept(self):
         self.w.local_memory['availableMb'] = 2000           # nothing fits here
-        self.w.api.mem = {'env-north': {'error': 'no answer in 3 seconds'}}
+        self.w.api.mem = {'env-north': {'error': 'no answer in 3 seconds', 'readMs': 3000}}
         self.item('w1')
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
         self.assertTrue(any('north memory unreadable (no answer in 3 seconds)' in l for l in self.log_lines()))
-        self.w.api.mem = {'env-north': {'availableMb': 6000, 'pressure': 'none'}}
+        self.w.api.mem = {'env-north': {'availableMb': 6000, 'pressure': 'none', 'readMs': 400}}
         self.run_filler()
         self.assertEqual(self.machine_of('w1'), 'north')
+        # each pass's read time over the link is kept (an older T3 sends none: no line); status sums them, writes none
+        path = os.path.join(self.state, 'link-latency.jsonl')
+        with open(path) as f:
+            rows = [json.loads(l) for l in f]
+        self.assertEqual([(r['ms'], r.get('failed')) for r in rows],
+                         [({'north': 3000}, ['north']), ({'north': 400}, None)])
+        self.w.api.mem['env-north']['readMs'] = 450
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('link read 450 ms now, median 400 / p95 3000 / max 3000 ms over 2 passes (1 failed)',
+                      out.getvalue())
+        del self.w.api.mem['env-north']['readMs']
+        self.run_filler()
+        with open(path) as f:
+            self.assertEqual(len(f.read().splitlines()), 2)
+        # past its size the file keeps its newer half
+        for n in range(6):
+            sf.append_link_latency(path, {'at': str(n), 'ms': {'north': n}}, max_bytes=200)
+        with open(path) as f:
+            kept = [json.loads(l)['ms']['north'] for l in f]
+        self.assertEqual(kept, list(range(6 - len(kept), 6)))    # the older passes went, the newest stay in order
 
     def test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count(self):
         self.w.local_memory['availableMb'] = 2000

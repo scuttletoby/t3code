@@ -21,6 +21,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -31,6 +32,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -662,6 +664,27 @@ describe("a machine's memory from its t3_environment_read answer", () => {
       } as unknown as McpSchema.CallToolResult),
     ).toEqual({ environmentId: "e", error: "capability_denied" });
   });
+
+  it.effect("carries how long the read over the link took, a failed read too", () =>
+    Effect.gen(function* () {
+      const slow = (ms: number, machine: FillerDelegate.MachineMemory) =>
+        Effect.as(Effect.sleep(Duration.millis(ms)), machine);
+      const read = FillerDelegate.timedMemoryRead((_parent, environment) =>
+        environment === "e"
+          ? slow(1250, { environmentId: "e", availableMb: 6000 })
+          : slow(3000, { environmentId: environment, error: "no answer in 3 seconds" }),
+      );
+      const parent = {} as FillerDelegate.FillerParent;
+      const both = yield* Effect.forkChild(
+        Effect.all([read(parent, "e"), read(parent, "far")], { concurrency: "unbounded" }),
+      );
+      yield* TestClock.adjust(Duration.seconds(3));
+      expect(yield* Fiber.join(both)).toEqual([
+        { environmentId: "e", availableMb: 6000, readMs: 1250 },
+        { environmentId: "far", error: "no answer in 3 seconds", readMs: 3000 },
+      ]);
+    }),
+  );
 });
 
 // One source: the answer as the MCP server really writes it. delegate_task's refusals are "return"-mode failures,
@@ -1165,8 +1188,9 @@ describe("the slot filler routes in the server's router", () => {
               pressure: "none",
               labels: ["os:macos", "github-scope:workflow"],
               sampledAt: 1700000000000,
+              readMs: expect.any(Number),
             },
-            { environmentId: "env-gone", error: "unreachable" },
+            { environmentId: "env-gone", error: "unreachable", readMs: expect.any(Number) },
           ],
         });
         // a read starts nothing and needs no run of the parent
