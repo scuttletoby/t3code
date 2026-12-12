@@ -1313,18 +1313,69 @@ class ForkConfig(unittest.TestCase):
 
     def test_only_the_gate_trust_page_of_docs_fork_is_critical(self):
         # docs/fork/gate-trust.md holds the owner's paste commands that set up the gate App's key and tokens (a gate
-        # setting, like fork-kit/gh-apps); the other docs/fork pages are runbooks and stay normal, with the code lens,
-        # never a no-lens rule (a changed owner command would merge unread).
+        # setting, like fork-kit/gh-apps); the other docs/fork pages are runbooks people paste from, and seam and CI
+        # test entries the checks read, so they stay normal, with the code lens, never a no-lens rule (a changed owner
+        # command would merge unread), though other docs are light (rule agent-instructions, #1878).
         self.assertEqual(self.judge('docs/fork/gate-trust.md').hits[0].rule, self.critical.name)
         for name in sorted(os.listdir(os.path.join(ROOT, 'docs', 'fork'))):
             if name == 'gate-trust.md':
                 continue
             with self.subTest(name):
-                j = self.judge(f'docs/fork/{name}')
+                j = self.judge(f'docs/fork/{name}' + ('/x' if os.path.isdir(os.path.join(ROOT, 'docs', 'fork', name))
+                                                      else ''))
                 self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
         j = rj.judge(self.review, [('M', ('docs/fork/gate-trust.md',)), ('M', ('docs/fork/host-tools.md',))],
                      FORK_CONFIG)
         self.assertEqual((j.weight, j.lenses), ('critical', self.critical.lenses + ('code',)))
+
+    # Owner decision 2026-12-12: a change of only test files or docs needs no lens (the rule `tests-and-docs`).
+    def change(self, *changes):
+        j = rj.judge(self.review, [(status, tuple(paths)) for status, *paths in changes], FORK_CONFIG)
+        return j.weight, j.lenses
+
+    def test_a_docs_only_change_needs_no_lens_and_the_summary_says_why(self):
+        changes = [('M', ('README.md',)), ('A', ('docs/user/x.mdx',)), ('D', ('fork-kit/heavy/README.md',))]
+        j = rj.judge(self.review, changes, FORK_CONFIG)
+        self.assertEqual((j.weight, j.lenses), ('light', ()))
+        self.assertEqual(j.text(), 'light, lenses none (3 changed paths; tests-and-docs (light): README.md, '
+                                   'docs/user/x.mdx, fork-kit/heavy/README.md)')
+
+    def test_docs_is_only_pages_and_images(self):   # a script or data file under docs/ is not a doc
+        for path in ('docs/x.ts', 'docs/user/x.json', 'fork-kit/heavy/lib/testing.py', 'fork-kit/golive/bin/test-run'):
+            with self.subTest(path):
+                self.assertEqual(self.change(('M', path)), ('normal', ('code',)))
+        self.assertEqual(self.change(('M', 'docs/user/a.png'), ('A', 'docs/b.svg')), ('light', ()))
+
+    def test_files_that_steer_agents_or_that_people_paste_from_keep_the_code_lens(self):   # #1878
+        # They change what agents, review lenses and tools do as soon as they are on main, so they are never light.
+        for path in ('AGENTS.md', 'CLAUDE.md', 'apps/mobile-nitro/AGENTS.md', '.agents/skills/x/SKILL.md',
+                     'skills/t3-workflows/SKILL.md', 'fork-kit/toolfit/SKILL.md', '.macroscope/approvability.md',
+                     'fork-kit/agent-guards/COMMANDS.md', 'docs/fork/host-tools.md',
+                     'docs/fork/seams/apps/web/src/main.tsx.json', 'docs/fork/ci-tests/x.json'):
+            with self.subTest(path):
+                j = self.judge(path)
+                self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'agent-instructions'))
+        self.assertEqual(self.change(('M', 'fork-kit/agent-guards/README.md')), ('light', ()))
+
+    def test_a_test_only_change_needs_no_lens(self):
+        self.assertEqual(self.change(
+            ('M', 'apps/server/src/x.test.ts'), ('D', 'apps/web/src/x.spec.tsx'), ('A', 'apps/web/test/render.tsx'),
+            ('M', 'fork-kit/heavy/tests/fake_tools.py'), ('M', 'packages/a/src/__tests__/b.ts'),
+            ('A', 'fork-kit/heavy/test_x.py'), ('R100', 'a/old.test.ts', 'a/new.test.ts')), ('light', ()))
+
+    def test_a_test_with_one_source_file_needs_the_code_lens(self):
+        test = ('M', 'apps/server/src/x.test.ts')
+        for other in (('M', 'apps/server/src/x.ts'), ('D', 'apps/server/src/x.ts'), ('M', 'package.json'),
+                      ('R100', 'apps/server/src/x.ts', 'apps/server/src/y.test.ts')):   # the old path counts too
+            with self.subTest(other):
+                self.assertEqual(self.change(test, other), ('normal', ('code',)))
+
+    def test_a_workflow_or_gate_test_with_a_test_needs_the_gate_lenses(self):
+        for path in ('.github/workflows/ci.yml', '.github/scripts/fork-contracts.test.py',
+                     'fork-ci/actions/pr-queue/lens.test.py'):
+            with self.subTest(path):
+                self.assertEqual(self.change(('M', 'apps/server/src/x.test.ts'), ('M', path)),
+                                 ('critical', self.critical.lenses))
 
     def test_the_answer_rules_file_keeps_the_code_lens_and_gets_the_gate_lenses(self):   # #808
         # childPromptAnswer.ts decides which provider prompts an orchestrator may answer for the owner: a change to it
@@ -1361,7 +1412,8 @@ class ForkConfig(unittest.TestCase):
                     self.assertIn(name, OTHER_KITS, f'{path} is new: add it to the gate rule of {FORK_CONFIG} and '
                                   'GATE_KITS (it decides what the gate checks or holds its keys, #82), or to '
                                   'OTHER_KITS with why')
-                    self.assertEqual(weight, 'normal', f'{path} is in OTHER_KITS but judged {weight}')
+                    self.assertEqual(weight, 'light' if name == 'README.md' else 'normal',
+                                     f'{path} is in OTHER_KITS but judged {weight}')
 
     def test_an_app_change_that_lists_a_test_needs_the_code_lens(self):   # the dry run's refusals
         # Since #1390 most tests are listed by their own entry file under docs/fork/ci-tests/ (outside .github, so no
@@ -1374,15 +1426,16 @@ class ForkConfig(unittest.TestCase):
                 self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
 
     def test_a_seam_list_change_needs_the_code_lens_and_with_a_gate_file_the_gate_lenses_too(self):   # #1287
-        # The list and its entry files (docs/fork/seams/, one per upstream file, #1390) alike.
-        for seams in ('.github/fork-seams.json', 'docs/fork/seams/apps/web/src/main.tsx.json'):
+        # The list and its entry files (docs/fork/seams/, one per upstream file, #1390) alike: the checks read them.
+        for seams, alone in (('.github/fork-seams.json', ('normal', ('code',), 'code')),
+                             ('docs/fork/seams/apps/web/src/main.tsx.json', ('normal', ('code',), 'agent-instructions'))):
             with self.subTest(seams):
                 j = self.judge(seams)   # an announcement alone, a list-only pull request (#1253, #1304)
-                self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'code'))
+                self.assertEqual((j.weight, j.lenses, j.hits[0].rule), alone)
                 j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', (seams,))], FORK_CONFIG)
                 self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))   # #1252, #1296
                 j = rj.judge(self.review, [('M', ('fork-ci/actions/x.py',)), ('M', (seams,))], FORK_CONFIG)
-                self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))   # not weaker
+                self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state') + alone[1]))   # not weaker
 
     def test_an_app_change_plus_a_gate_file_needs_the_code_lens_and_the_gate_lenses(self):   # #82: one EXTRA review
         for gate in ('.github/workflows/ci.yml', '.github/SECURITY.md', 'fork-ci/actions/x.py',
