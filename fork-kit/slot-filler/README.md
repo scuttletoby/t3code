@@ -1019,10 +1019,13 @@ starts nothing. A linked machine without `maxAgents` also waits until this machi
 
 The units belong to the machine's private config: a user service running
 `/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), a path unit that starts it
-when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once), and a timer with
-`OnUnitInactiveSec=15s` as the fallback: a child that ends shows only in T3's answer, so its freed memory is used
-within 15 s (a completion event from T3 is a follow-up). Enable with `systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing
-to start reads, counts and writes nothing new; it takes well under a second (its time is T3's answers).
+when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
+child ends (`PathChanged=<T3 home>/agent-ended.json`: T3 writes that file beside its `server-runtime.json` each
+time one ends, so the freed slot fills at once), and a timer with `OnUnitInactiveSec=15s` as the fallback. The
+timer still covers what has no event: a child that ends while a run is going (the run holds the lock), memory a
+finished child frees later when its session stops, and a T3 older than the file. Enable with
+`systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing to start reads, counts and
+writes nothing new; it takes well under a second (its time is T3's answers).
 
 ## After an upstream catch-up: `catch-up-rebase`
 
