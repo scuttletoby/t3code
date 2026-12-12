@@ -49,7 +49,15 @@ with placeholder names:
       "inputs": { "mode": "quick" }
     }
   ],
-  "heads": [{ "repo": "OWNER/REPO", "workflow": "tests.yml", "graceMinutes": 10, "maxPerPass": 3, "quietMinutes": 30 }],
+  "heads": [
+    {
+      "repo": "OWNER/REPO",
+      "workflow": "tests.yml",
+      "graceMinutes": 10,
+      "maxPerPass": 3,
+      "quietMinutes": 30
+    }
+  ],
   "keepOn": [
     { "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"], "maxBackoffSeconds": 60 },
     {
@@ -210,18 +218,18 @@ repository's newest run of any workflow is as old (or there is none), one ALERT 
 alert-channel message for that stretch (`quiet` keeps the newest run's time; a new run ends it). It costs one REST call
 a tick, only while such a head waits; it also runs while the entry waits after errors, not while GitHub blocks it.
 
-| Case                                                     | What happens                                                                                                                        |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Runs again                                               | a head is recorded as sent before the call and never sent twice, also when its run is slow to show                                  |
-| Stops half-way                                           | sent, state not written: the run's check suite shows next tick, nothing is sent again                                               |
-| Sent, but no run shows within 30 minutes                 | one ALERT line, an error exit and one alert-channel message (`lost`), not sent again                                                |
-| No runs at all, empty or broken state                    | first tick records the heads; the check suites are what stop a second dispatch, not the state file                                  |
-| A head force-pushed mid-pass                             | a pull request whose head moved while GitHub answered waits a tick; marks of heads gone stay 7 days                                 |
-| More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                 |
-| API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses |
-| A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                          |
+| Case                                                     | What happens                                                                                                                                               |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runs again                                               | a head is recorded as sent before the call and never sent twice, also when its run is slow to show                                                         |
+| Stops half-way                                           | sent, state not written: the run's check suite shows next tick, nothing is sent again                                                                      |
+| Sent, but no run shows within 30 minutes                 | one ALERT line, an error exit and one alert-channel message (`lost`), not sent again                                                                       |
+| No runs at all, empty or broken state                    | first tick records the heads; the check suites are what stop a second dispatch, not the state file                                                         |
+| A head force-pushed mid-pass                             | a pull request whose head moved while GitHub answered waits a tick; marks of heads gone stay 7 days                                                        |
+| More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                                        |
+| API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses                        |
+| A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                                                 |
 | GitHub blocks Actions (422 "Actions has been disabled")  | the entry waits, one try every 15 minutes, one alert; no head uses a try; old state: no `blocked` mark is none, heads refused for the block are sent again |
-| Heads wait, no new run for `quietMinutes`                | one alert a stretch (marked before it is sent: never twice); a new run ends it; old state has no `quiet` mark: read as none          |
+| Heads wait, no new run for `quietMinutes`                | one alert a stretch (marked before it is sent: never twice); a new run ends it; old state has no `quiet` mark: read as none                                |
 
 Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour) plus at most `maxPerPass` dispatches.
 
