@@ -9,10 +9,12 @@ import {
 } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  type ClientSettings,
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   type LocalApi,
   ProjectId,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -62,6 +64,25 @@ vi.mock(import("../../../state/server"), async (original) => {
   ]);
   return { ...(await original()), primaryServerKeybindingsAtom: OwnAtom.make(keybindings) };
 });
+// Claude on the machine, so a row can show its provider's logo (a test id stands for the drawing).
+vi.mock(import("../../../state/presentation"), async (original) => {
+  const { Atom: OwnAtom } = await import("effect/reactivity");
+  const actual = await original();
+  const claude = { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, models: [] };
+  const config = { environment: { capabilities: {} } };
+  return {
+    ...actual,
+    environmentPresentations: {
+      ...actual.environmentPresentations,
+      serverConfigsAtom: OwnAtom.make(new Map([["local", config]])) as never,
+      providersByEnvironmentAtom: OwnAtom.make(new Map([["local", [claude]]])) as never,
+    },
+  };
+});
+vi.mock(import("../../chat/ProviderInstanceIcon"), async (original) => ({
+  ...(await original()),
+  ProviderInstanceIcon: (() => <i data-testid="provider-logo" />) as never,
+}));
 vi.mock("../../../commandPaletteBus", () => ({
   openCommandPalette: vi.fn(),
   isCommandPaletteOpen: () => false,
@@ -96,17 +117,27 @@ const keyOf = (shell: EnvironmentThreadShell) =>
   scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id));
 
 /** The real sidebar with calm on; `worker` (no role) is the open thread, so it stays listed. */
-async function renderCalmSidebar(threads: ReadonlyArray<EnvironmentThreadShell>) {
+async function renderCalmSidebar(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+  over: {
+    readonly settings?: Partial<ClientSettings>;
+    readonly projects?: ReadonlyArray<Project>;
+  } = {},
+) {
   const stack = new DisposableStack();
   const previousSettings = getClientSettings();
   stack.defer(() => __setClientSettingsForTests(previousSettings));
-  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, calmSidebarEnabled: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    calmSidebarEnabled: true,
+    ...over.settings,
+  });
   localStorage.removeItem(CALM_OTHER_EXPANDED_KEY);
   const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   stack.defer(() => platform.mockRestore());
   const show = vi.fn().mockResolvedValue(null);
   vi.mocked(readLocalApi).mockReturnValue({ contextMenu: { show } } as unknown as LocalApi);
-  vi.mocked(useProjects).mockReturnValue([webProject]);
+  vi.mocked(useProjects).mockReturnValue([...(over.projects ?? [webProject])]);
   vi.mocked(useQuietThreadShells).mockReturnValue([...threads]);
   vi.mocked(useServerConfigs).mockReturnValue(
     new Map([
@@ -257,6 +288,40 @@ describe("calm role rows in the sidebar's own order", () => {
     await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1));
     const settle = show.mock.lastCall?.[0].find((item: { id: string }) => item.id === "settle");
     expect(settle?.label).toBe("Settle (2)");
+  });
+
+  // Fork issue 1597: the assistant's card started with its Scratch project and ended with Claude's
+  // logo, so it read as a "No project" folder holding a working thread.
+  it("a kept assistant that never ran is on top with its face, with no project and no provider logo", async () => {
+    using _drafts = emptyDraftStore();
+    const scratch = ProjectId.make("scratch");
+    // As the keeper makes it: in Scratch, on Claude, with no run.
+    const claude = { providerInstanceId: ProviderInstanceId.make("claudeAgent") };
+    const made = thread("assistant", { projectId: scratch, ...claude });
+    const worker = thread("worker", claude);
+    await using sidebar = await renderCalmSidebar([worker, made], {
+      settings: {
+        calmSidebarEnabled: false,
+        boringSidebarEnabled: true,
+        boringSidebarMultilineRows: true,
+      },
+      projects: [webProject, { ...webProject, id: scratch, title: "No project", isScratch: true }],
+    });
+    const { container } = sidebar.screen;
+    const rowOf = (shell: EnvironmentThreadShell) =>
+      container.querySelector<HTMLElement>(`[data-sidebar-row="${keyOf(shell)}"]`);
+    await vi.waitFor(() => expect(rowOf(made)).not.toBeNull());
+    const row = rowOf(made)!;
+    const face = container.querySelector('[data-testid="fork-assistant-face"]')!;
+    const logo = '[data-testid="provider-logo"]';
+    const FOLLOWS = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(face.compareDocumentPosition(row) & FOLLOWS).toBe(FOLLOWS);
+    expect(row.compareDocumentPosition(rowOf(worker)!) & FOLLOWS).toBe(FOLLOWS);
+    expect(container.textContent).not.toContain("No project");
+    expect(row.getAttribute("aria-label")).toBe("Thread assistant");
+    // Another row on Claude still has the logo, so its absence here is the assistant's own look.
+    expect(rowOf(worker)!.querySelector(logo)).not.toBeNull();
+    expect(row.querySelector(logo)).toBeNull();
   });
 
   it("a settled role row's menu offers Un-settle, and a snoozed one's offers Wake", async () => {
