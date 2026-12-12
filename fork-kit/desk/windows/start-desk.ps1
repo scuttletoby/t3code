@@ -312,7 +312,7 @@ until timeout 10 getent ahostsv4 "$host" >/dev/null 2>&1; do
 done
 echo "DNS: $host answers (after $SECONDS s)"
 '@
-$Packages = 'set -eu; export DEBIAN_FRONTEND=noninteractive; need=; for p in python3 nftables iproute2 curl ca-certificates openssh-client tar; do dpkg -s $p >/dev/null 2>&1 || need="$need $p"; done; [ -z "$need" ] || { apt-get update -q && apt-get install -y -q $need; }'
+$Packages = 'set -eu; export DEBIAN_FRONTEND=noninteractive; need=; for p in python3 python3-yaml nftables iproute2 curl ca-certificates openssh-client tar; do dpkg -s $p >/dev/null 2>&1 || need="$need $p"; done; [ -z "$need" ] || { apt-get update -q && apt-get install -y -q $need; }'
 
 try {
   Head 'This PC'
