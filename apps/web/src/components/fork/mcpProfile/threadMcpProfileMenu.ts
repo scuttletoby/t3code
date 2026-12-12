@@ -1,8 +1,7 @@
 /**
- * Fork (MCP profiles, fork issue 875): the sidebar thread menu's MCP profile entry. One awaited
- * read fills the entry's state as the menu opens; one call runs a click on it. The entry shows the
- * profile the server applies, from the server's `fork.mcpProfileFacts`; when they are not read in
- * time, or cannot be (an older server), the profile shows as unknown, never as a wider one.
+ * Fork (MCP profiles, fork issue 875): the sidebar thread menu's MCP profile entry, and the host
+ * tools' Outside input item drawn after it (issue 885). The entry shows the profile the server
+ * applies (`fork.mcpProfileFacts`); facts not read in time show it as unknown, never wider.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -11,7 +10,11 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthSettingsWriteScope, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  AuthSettingsWriteScope,
+  type ScopedThreadRef,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts";
 
 import { m } from "../../../i18n/messages";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
@@ -19,6 +22,11 @@ import { readThreadShells } from "../../../state/entities";
 import { serverEnvironment } from "../../../state/server";
 import { readEnvironmentScope } from "../../../state/session";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
+import {
+  isOutsideInputMenuAction,
+  outsideInputMenuPatch,
+  outsideInputMenuState,
+} from "../hostTools/outsideInputMenu.logic";
 import { readMcpProfileFacts } from "./mcpProfileFactsAtom";
 import {
   type McpProfileMenuState,
@@ -49,24 +57,24 @@ export async function readMcpProfileMenuState(
   );
   const settings = readSettings(threadRef);
   if (settings == null) return undefined;
-  return mcpProfileMenuState(
-    settings,
-    threadRef.threadId,
-    shells,
-    facts,
-    readEnvironmentScope(threadRef.environmentId, AuthSettingsWriteScope),
-  );
+  const canWrite = readEnvironmentScope(threadRef.environmentId, AuthSettingsWriteScope);
+  return {
+    ...mcpProfileMenuState(settings, threadRef.threadId, shells, facts, canWrite),
+    outsideInput: outsideInputMenuState(settings, threadRef.threadId, shells, canWrite),
+  };
 }
 
-/** Saves a pick (or its clear) and answers true; any other menu id answers false (the caller's). */
-export function runIfMcpProfileMenuAction(threadRef: ScopedThreadRef, id: string): boolean {
-  if (!isMcpProfileMenuAction(id)) return false;
+type SettingsValue = NonNullable<ReturnType<typeof readSettings>>;
+
+/** Sends `patchOf`'s save (none for null) and shows `failed` with the server's reason on a refusal. */
+function save(
+  threadRef: ScopedThreadRef,
+  failed: string,
+  patchOf: (settings: SettingsValue) => ServerSettingsPatch | null,
+): void {
   const settings = readSettings(threadRef);
-  const patch =
-    settings == null
-      ? null
-      : mcpProfileMenuPatch(settings.mcpThreadProfiles, threadRef.threadId, id);
-  if (patch === null) return true;
+  const patch = settings == null ? null : patchOf(settings);
+  if (patch === null) return;
   void runAtomCommand(
     appAtomRegistry,
     serverEnvironment.updateSettings,
@@ -77,11 +85,28 @@ export function runIfMcpProfileMenuAction(threadRef: ScopedThreadRef, id: string
     toastManager.add(
       stackedThreadToast({
         type: "error",
-        title: "MCP profile not saved",
+        title: failed,
         description:
           thrownErrorMessage(squashAtomCommandFailure(result), m) ?? "The server refused it.",
       }),
     );
   });
+}
+
+/**
+ * Saves a pick (or its clear), or the thread's own outside input mark (or its removal), and
+ * answers true; any other menu id answers false (the caller's).
+ */
+export function runIfMcpProfileMenuAction(threadRef: ScopedThreadRef, id: string): boolean {
+  if (isOutsideInputMenuAction(id)) {
+    save(threadRef, "Outside input mark not saved", (settings) =>
+      outsideInputMenuPatch(settings.hostToolsOutsideInput, threadRef.threadId),
+    );
+    return true;
+  }
+  if (!isMcpProfileMenuAction(id)) return false;
+  save(threadRef, "MCP profile not saved", (settings) =>
+    mcpProfileMenuPatch(settings.mcpThreadProfiles, threadRef.threadId, id),
+  );
   return true;
 }

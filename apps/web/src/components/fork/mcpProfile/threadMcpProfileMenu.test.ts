@@ -193,6 +193,21 @@ describe("reading the entry as the sidebar's menu opens", () => {
     expect(state.facts).not.toHaveBeenCalled();
   });
 
+  it("reads the host tools' Outside input item with it, once a project may use host tools", async () => {
+    state.facts.mockResolvedValue(answered());
+    expect((await readMcpProfileMenuState(ref("child")))?.outsideInput).toBeUndefined();
+    state.settings = fromFile({
+      hostTools: { computers: {}, projects: ["project-1"] },
+      hostToolsOutsideInput: { parent: true },
+    });
+    expect((await readMcpProfileMenuState(ref("child")))?.outsideInput).toMatchObject({
+      threadId: "child",
+      marked: false,
+      through: { _tag: "Above" },
+      canWrite: true,
+    });
+  });
+
   it("a client that may not change settings gets the entry without picks", async () => {
     state.canWrite = false;
     state.facts.mockResolvedValue(answered());
@@ -208,6 +223,18 @@ describe("a click on the entry", () => {
     expect(state.command.mock.calls[0]![2]).toEqual({
       environmentId,
       input: { patch: { mcpThreadProfiles: { child: "narrow" } } },
+    });
+  });
+
+  it.each([
+    [{}, true],
+    [{ child: true }, null],
+  ])("with marks %j, a click on Outside input saves the thread's own mark as %s", (marks, mark) => {
+    state.settings = fromFile({ hostToolsOutsideInput: marks });
+    expect(runIfMcpProfileMenuAction(ref("child"), "host-tools:outside-input")).toBe(true);
+    expect(state.command.mock.calls[0]![2]).toEqual({
+      environmentId,
+      input: { patch: { hostToolsOutsideInput: { child: mark } } },
     });
   });
 
