@@ -6,6 +6,7 @@ import {
   ClaudeSettings,
   type OrchestrationV2AppThread,
   ProjectId,
+  type ProviderReplayTranscript,
   ProviderInstanceId,
   ProviderSessionId,
   type ServerSettings,
@@ -14,6 +15,8 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { formatClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -27,11 +30,24 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
+import { provideDeterministicTestRuntime } from "../orchestration-v2/testkit/DeterministicRuntime.ts";
+import {
+  materializeFixtureInput,
+  type OrchestratorFixtureInput,
+} from "../orchestration-v2/testkit/fixtures/shared.ts";
+import {
+  findReplayFixture,
+  readReplayFixtureTranscript,
+} from "../orchestration-v2/testkit/ProviderReplayFixtures.ts";
+import { runOrchestratorV2ProviderReplayScenario } from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import { materializeReplayTranscriptRuntimeInstructions } from "../orchestration-v2/testkit/ReplayRuntimeInstructions.ts";
 import { layerTest as settingsLayerTest, ServerSettingsService } from "../serverSettings.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
-import { ownerQuestionId } from "./roleQuestion.ts";
+import { ownerQuestionId, ownerQuestionReply } from "./roleQuestion.ts";
 import * as RoleQuestionSeat from "./roleQuestionSeat.ts";
 
 const PROJECT = ProjectId.make("project-1");
@@ -265,14 +281,18 @@ describe("RoleQuestionSeat in the Claude adapter", () => {
           now: yield* DateTime.now,
         }),
       );
-      const signal = new AbortController().signal;
+      const signal = yield* Effect.abortSignal;
 
       // The agent's question on the orchestrator's thread: kept, the call refused with the note.
       const asked = yield* Effect.promise(() =>
-        opened!.canUseTool!("AskUserQuestion", claudeInput, { signal, toolUseID: "toolu_role" }),
+        opened!.canUseTool!("AskUserQuestion", claudeInput, {
+          signal,
+          toolUseID: "toolu_role",
+          requestId: "request-role",
+        }),
       );
-      assert.strictEqual(asked.behavior, "deny");
-      if (asked.behavior === "deny") assert.include(asked.message, "Not answered yet.");
+      assert.strictEqual(asked?.behavior, "deny");
+      if (asked?.behavior === "deny") assert.include(asked.message, "Not answered yet.");
 
       // T3's own resume dialog goes through the same branch: it waits for the owner's choice.
       const dialog = yield* Effect.promise(() =>
@@ -319,5 +339,194 @@ describe("RoleQuestionSeat in the Claude adapter", () => {
         ).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
+  );
+});
+
+describe("RoleQuestionSeat in the Codex adapter", () => {
+  // The recorded run where an orchestrator's Codex sub-agent asks for approval: the root thread asks
+  // a question first, and the child's approval call is swapped for a question.
+  const fixture = findReplayFixture("subagent_v2_approval")!;
+  const variant = fixture.providers.find((provider) => provider.driver === "codex")!;
+  const CHILD_NATIVE_THREAD = "01a0da41-bc86-72e1-a30c-e59a4079f55a";
+  const CHILD_NATIVE_TURN = "01a0da41-bcb8-7a32-ad7a-f16d41eac795";
+  const ROOT_NATIVE_THREAD = "01a0da41-a28d-7271-b6f6-59123b5bb248";
+  const question = (id: string) => ({
+    id,
+    header: "Branch",
+    question: "Which branch?",
+    isOther: false,
+    isSecret: false,
+    options: [{ label: "main", description: "The main branch." }],
+  });
+
+  const withQuestions =
+    (rootTurnId: string, rootReply: string) =>
+    (transcript: ProviderReplayTranscript): ProviderReplayTranscript => {
+      type Entry = ProviderReplayTranscript["entries"][number];
+      const labelOf = (entry: Entry) => ("label" in entry ? entry.label : undefined);
+      const entries = transcript.entries.flatMap((entry): ReadonlyArray<Entry> => {
+        const frame = ("frame" in entry ? entry.frame : undefined) as {
+          method?: string;
+          params?: { item?: { type?: string } };
+        };
+        if (frame?.params?.item?.type === "commandExecution") return [];
+        if (
+          entry.type === "emit_inbound" &&
+          labelOf(entry) === "item/commandExecution/requestApproval"
+        ) {
+          return [
+            {
+              ...entry,
+              label: "child question",
+              frame: {
+                method: "item/tool/requestUserInput",
+                id: 0,
+                params: {
+                  threadId: CHILD_NATIVE_THREAD,
+                  turnId: CHILD_NATIVE_TURN,
+                  itemId: "child-question",
+                  questions: [question("child_branch")],
+                },
+              },
+            },
+          ];
+        }
+        if (frame?.method === "item/completed" && frame.params?.item?.type === "userMessage") {
+          return [
+            entry,
+            {
+              type: "emit_inbound",
+              label: "root question",
+              frame: {
+                method: "item/tool/requestUserInput",
+                id: 100,
+                params: {
+                  threadId: ROOT_NATIVE_THREAD,
+                  turnId: rootTurnId,
+                  itemId: "root-question",
+                  questions: [question("root_branch")],
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: "root kept",
+              frame: { id: 100, result: { answers: { root_branch: { answers: [rootReply] } } } },
+            },
+          ];
+        }
+        return [entry];
+      });
+      // It ends at the child's question: a kept one would send its answer, which nothing expects.
+      const asked = entries.findIndex((entry) => labelOf(entry) === "child question");
+      return { ...transcript, entries: entries.slice(0, asked + 1) };
+    };
+
+  it.effect("keeps the orchestrator's question; its sub-agent's waits for the owner", () =>
+    Effect.gen(function* () {
+      const fixtureInput = {
+        ...fixture.buildInput(),
+        steps: [
+          fixture.buildInput().steps[0]!,
+          { type: "answer_next_user_input_request", answers: { child_branch: "main" } },
+        ],
+      } as OrchestratorFixtureInput;
+      const { materialized, child, run } = yield* Effect.gen(function* () {
+        const materialized = yield* materializeFixtureInput({
+          scenario: fixture.name,
+          fixtureInput,
+          driver: variant.driver,
+          modelSelection: variant.modelSelection,
+        });
+        const ids = (yield* IdAllocator.IdAllocatorV2).derive;
+        const child = ids.subagentThread({
+          driver: variant.driver,
+          nativeThreadId: CHILD_NATIVE_THREAD,
+        });
+        const created = materialized.commands.find((command) => command.type === "thread.create");
+        const run = ids.run({ threadId: created!.threadId, ordinal: 1 });
+        return { materialized, child, run };
+      }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
+      const created = materialized.commands.find((command) => command.type === "thread.create");
+      if (created?.type !== "thread.create") return assert.fail("the fixture creates no thread");
+      const recorded = yield* readReplayFixtureTranscript(variant.transcriptFile);
+      const rootTurnId = recorded.entries.flatMap((entry) => {
+        const frame = ("frame" in entry ? entry.frame : undefined) as {
+          method?: string;
+          params?: { threadId?: string; turn?: { id?: string } };
+        };
+        return frame?.method === "turn/started" && frame.params?.threadId === ROOT_NATIVE_THREAD
+          ? [frame.params.turn?.id ?? ""]
+          : [];
+      })[0]!;
+      const rootReply = ownerQuestionReply({
+        id: ownerQuestionId(created.threadId, "root-question"),
+        threadId: created.threadId,
+        role: "orchestrator",
+        toolCallId: "root-question",
+        // The reply names how many questions there are; their text is not in it.
+        questions: [
+          { id: "root_branch", header: "Branch", question: "Which branch?", options: [] },
+        ],
+        askedAt: "",
+        status: "open",
+      });
+      const workspace = yield* checkpointWorkspace(fixture.name);
+      const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
+        materializeReplayTranscriptWorkspace(
+          materializeReplayTranscriptRuntimeInstructions(
+            withQuestions(rootTurnId, rootReply)(recorded),
+            { driver: variant.driver, model: variant.modelSelection.model },
+          ),
+          workspace,
+        ),
+      );
+      // With roleQuestionsWait off and the fixture's thread its project's orchestrator.
+      const settings = settingsLayerTest({
+        roleQuestionsWait: false,
+        threadRoles: { orchestrators: { [created.projectId]: created.threadId } },
+      });
+      const result = yield* runOrchestratorV2ProviderReplayScenario(
+        {
+          name: `${fixture.name}/role-questions`,
+          transcript,
+          commands: materialized.commands,
+          // Up to the answer, which the child's question waits for: it is left pending.
+          steps: [
+            ...materialized.steps.slice(
+              0,
+              materialized.steps.findIndex(
+                (step) => step.type === "respond_to_next_runtime_request",
+              ),
+            ),
+            {
+              type: "await_run_turn_item",
+              threadId: created.threadId,
+              runId: run,
+              itemType: "user_input_request",
+              inSubagentThreads: true,
+            },
+          ],
+          projectionThreadIds: materialized.projectionThreadIds,
+          runtimePolicyOverride: { ...variant.runtimePolicyOverride, cwd: workspace },
+        },
+        {
+          ...CodexOrchestratorReplayHarness,
+          makeProviderAdapterRegistryLayer: (replay, options) =>
+            CodexOrchestratorReplayHarness.makeProviderAdapterRegistryLayer(replay, options).pipe(
+              // The scenario's own store (one in-memory database), where MCP profiles read threads.
+              Layer.provide(Layer.merge(settings, SqlitePersistence.layerMemory)),
+            ),
+        },
+      ).pipe(provideDeterministicTestRuntime);
+      // The root's question was answered at once with the kept reply (the replay checks the frame)
+      // and has no card; the child's waits on the child's own thread for the owner.
+      const questionItems = (thread: ThreadId) =>
+        (result.projections.get(thread)?.turnItems ?? []).flatMap((item) =>
+          item.type === "user_input_request" ? [item.status] : [],
+        );
+      assert.deepStrictEqual(questionItems(created.threadId), []);
+      assert.deepStrictEqual(questionItems(child), ["waiting"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

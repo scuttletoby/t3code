@@ -9,8 +9,10 @@ does. Off, the question is meant to be kept as an open owner question: the call 
 yet" at once, so the thread can carry on, and the owner's answer arrives later as a message in that
 thread. Claude's `AskUserQuestion` and Codex's `requestUserInput` read it (`fork/roleQuestionSeat.ts`):
 Claude's call is refused with the "not answered yet" note as its result, and each Codex question gets
-that note as its answer. The thread is the one its turn started with; the role is read from the settings
-at the call. The card that answers a kept question is not built yet, so until it is, the owner cannot
+that note as its answer. The thread is the one that asked (a Codex sub-agent's own thread, which holds no
+role, so its question waits); the role is read from the settings at the call. T3's own prompts, such as
+Claude's "Resume session" dialog, always wait. A kept question whose thread is deleted or archived is
+withdrawn. The card that answers a kept question is not built yet, so until it is, the owner cannot
 answer one from T3: leave this on unless that is fine.
 
 Only the person can change it. Anything but `false` in the file reads as on; a save with a value that
