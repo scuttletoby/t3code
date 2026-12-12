@@ -471,6 +471,8 @@ const knownFlakesNote = (head: string, flakes: ReadonlyArray<KnownFlake>) =>
  * its own red), the head's failed checks but the gate's own, and the listed issues those name. A read that fails
  * leaves it red.
  */
+const notReadable = (reason: string): RedHeadVerdict => ({ readable: false, reasons: [reason] });
+
 const readRedHead = Effect.fn("lensStart.readRedHead")(
   function* (
     world: LensStartWorld,
@@ -480,13 +482,13 @@ const readRedHead = Effect.fn("lensStart.readRedHead")(
     changes: ReadonlyArray<ReadonlyArray<string>>,
   ) {
     if (world.readRedChecks === undefined || world.readIssue === undefined) {
-      return { readable: false, reasons: ["this server cannot read a red head's failed tests"] };
+      return notReadable("this server cannot read a red head's failed tests");
     }
     const list = parseKnownFlakes(yield* world.readFile(base, KNOWN_FLAKES_PATH));
     if (typeof list === "string") {
-      return { readable: false, reasons: [`${KNOWN_FLAKES_PATH} at ${base} is refused: ${list}`] };
+      return notReadable(`${KNOWN_FLAKES_PATH} at ${base} is refused: ${list}`);
     }
-    if (list.flakes.length === 0) return { readable: false, reasons: ["no test is a known flake"] };
+    if (list.flakes.length === 0) return notReadable("no test is a known flake");
     const failures = (yield* world.readRedChecks(head))
       .filter((check) => check.name !== headCheck)
       .map(redPartOf);
@@ -502,11 +504,9 @@ const readRedHead = Effect.fn("lensStart.readRedHead")(
       failures,
       changed: changedPaths(changes),
       issues,
-    }) as RedHeadVerdict;
+    });
   },
-  Effect.catch((error: LensReadError) =>
-    Effect.succeed<RedHeadVerdict>({ readable: false, reasons: [error.message] }),
-  ),
+  Effect.catch((error: LensReadError) => Effect.succeed(notReadable(error.message))),
 );
 
 /**
