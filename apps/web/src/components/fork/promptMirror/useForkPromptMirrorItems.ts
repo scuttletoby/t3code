@@ -14,6 +14,7 @@ import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entiti
 import { useConnectedEnvironmentIds } from "../../../state/environments";
 import { environmentThreadDetails } from "../../../state/threads";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
+import { useRoleQuestionItems } from "../roleQuestions/useRoleQuestionItems";
 import { PromptMirrorAnswer, PromptMirrorMachineName } from "./PromptMirrorAnswer";
 import { answerHere } from "./promptMirrorAnswer.logic";
 import type { PromptMirrorRead } from "./promptMirrorApi";
@@ -98,6 +99,8 @@ export function useForkPromptMirrorItems(
   const environmentId = threadRef?.environmentId ?? null;
   const threadId = threadRef?.threadId ?? null;
   const shell = useQuietThreadShell(threadRef);
+  // A role thread's own kept questions (issue 808), shown first: this thread holds them.
+  const roleQuestionItems = useRoleQuestionItems(threadRef);
   // Upstream's children asking this parent, from every machine's last thread list (one this app is
   // not connected to now included); only those on connected machines are answerable here.
   const shownHere = useChildThreadInputs(threadRef);
@@ -153,10 +156,11 @@ export function useForkPromptMirrorItems(
     connected: connectedSet,
     childQuestionsHidden,
   });
-  if (kept.length === 0) return NONE;
-  return promptMirrorItems(
+  if (kept.length === 0) return roleQuestionItems;
+  const items = promptMirrorItems(
     kept,
     connectedSet,
     promptMirrorAnswerCard({ environmentId, threadId }, connected),
   );
+  return roleQuestionItems.length === 0 ? items : [...roleQuestionItems, ...items];
 }
