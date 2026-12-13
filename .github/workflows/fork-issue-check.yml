@@ -18,7 +18,7 @@ concurrency:
 jobs:
   issues:
     name: Issues named
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -43,7 +43,7 @@ jobs:
 
   outside_pr:
     name: Outside pull request (issues)
-    if: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}

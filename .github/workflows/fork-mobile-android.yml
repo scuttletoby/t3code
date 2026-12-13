@@ -31,7 +31,7 @@ concurrency:
 jobs:
   outside_pr:
     name: Outside pull request
-    if: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}
@@ -43,7 +43,7 @@ jobs:
 
   plan:
     name: Plan
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -129,7 +129,7 @@ jobs:
   build:
     name: Build the APK
     needs: plan
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     permissions:
@@ -254,7 +254,7 @@ jobs:
   sign:
     name: Sign with the fork's key
     needs: [plan, build]
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch') }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Its secrets reach only runs on main (the Environment's branch rule, docs/fork/phone-build.md).
@@ -368,7 +368,7 @@ jobs:
   sign_check:
     name: Check signing (a key for this run only)
     needs: [plan, build]
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request') }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name == 'pull_request') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:

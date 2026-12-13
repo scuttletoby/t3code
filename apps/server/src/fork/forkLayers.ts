@@ -53,7 +53,9 @@ import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
+import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
 import * as SteerIn from "./steerIn.ts";
+import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
@@ -111,6 +113,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   QueuedRunsAtReady.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
+  // An open owner question whose thread is deleted is withdrawn (fork issue 808).
+  OwnerQuestionThreadEnd.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
   // With assistant.enabled on, T3 makes and keeps the assistant's thread; provided ThreadRoleTargets
@@ -201,6 +205,9 @@ export const layerRoutes = Layer.mergeAll(
   ChildPullRequestWatch.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
   ArmedSweep.layer,
+  // The supervisor in dry run (issue 1627): judges the wait graph every minute and writes what it
+  // would send for wait_list and the work panel; sends nothing. With server.waitFor.
+  Supervisor.layer,
   // POST /api/fork/pr-steps: each open pull request's next step, for the slot filler; a session token only.
   PrSteps.layer,
 );
