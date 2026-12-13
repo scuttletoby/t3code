@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import type * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ForkLayers from "./forkLayers.ts";
@@ -76,7 +77,8 @@ it.effect("a marker that cannot be written fails nothing: the guard then keeps c
       );
       NodeFS.mkdirSync(marker);
       NodeFS.writeFileSync(NodePath.join(marker, "keep"), "x");
-      yield* Layer.build(ModelPolicyRoutesMarker.layer).pipe(Effect.scoped);
+      // Windows waits between tries at a rename that is refused, so this needs a clock that moves.
+      yield* Layer.build(ModelPolicyRoutesMarker.layer).pipe(Effect.scoped, TestClock.withLive);
       assert.isTrue(NodeFS.lstatSync(marker).isDirectory());
     }),
   ),
