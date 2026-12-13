@@ -122,10 +122,11 @@ def tail_lines(path, size):
     return lines[1:] if start > 0 else lines
 
 
-def streak(path, settings):
-    """How many turns in a row, the latest last, made exactly one tool call and that one read-only."""
-    turns = []          # oldest first: [message id, [(tool, input)]], or None for a user's prompt
-    for raw in tail_lines(path, settings['tailBytes']):
+def turns(lines):
+    """The turns in a transcript's lines (bytes), oldest first: (message id, [(tool, input)], timestamp) for one
+    assistant message, or None for a user's prompt. The gardener's tool-turns check counts with it too."""
+    cur = None
+    for raw in lines:
         if not raw.strip():
             continue
         if b'"type":"user"' in raw[:4096] or b'"type": "user"' in raw[:4096]:
@@ -136,7 +137,10 @@ def streak(path, settings):
             except ValueError:
                 continue
             if d.get('type') == 'user' and not d.get('isMeta') and not d.get('isSidechain'):
-                turns.append(None)          # a prompt: the count starts again after it
+                if cur:
+                    yield cur
+                cur = None
+                yield None          # a prompt: the count starts again after it
             continue
         if b'"assistant"' not in raw:
             continue
@@ -148,14 +152,27 @@ def streak(path, settings):
             continue
         msg = d.get('message') or {}
         mid = msg.get('id') or d.get('uuid')
-        if not turns or turns[-1] is None or turns[-1][0] != mid:
-            turns.append([mid, []])
+        if cur is None or cur[0] != mid:
+            if cur:
+                yield cur
+            cur = (mid, [], d.get('timestamp'))
         for block in msg.get('content') or []:
             if isinstance(block, dict) and block.get('type') == 'tool_use':
-                turns[-1][1].append((block.get('name'), block.get('input')))
+                cur[1].append((block.get('name'), block.get('input')))
+    if cur:
+        yield cur
+
+
+def single_read(turn, settings):
+    """True for a turn whose only tool call was a read-only one."""
+    return turn is not None and len(turn[1]) == 1 and read_only(*turn[1][0], settings)
+
+
+def streak(path, settings):
+    """How many turns in a row, the latest last, made exactly one tool call and that one read-only."""
     n = 0
-    for t in reversed(turns):
-        if t is None or len(t[1]) != 1 or not read_only(t[1][0][0], t[1][0][1], settings):
+    for t in reversed(list(turns(tail_lines(path, settings['tailBytes'])))):
+        if not single_read(t, settings):
             break
         n += 1
     return n
