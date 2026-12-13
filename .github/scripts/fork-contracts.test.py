@@ -6042,6 +6042,47 @@ for job, scripts in (("test", {"a": WITH_FLAG, "b": WITHOUT_FLAG}), ("test_web",
           and all("--changed=HEAD^1" not in c and c.count("--passWithNoTests") == ("--passWithNoTests" in s) * 1
                   for c, s in zip(off_pr, scripts.values())), detail)
 
+
+
+def server_call(changed, files):
+    """(exit code, what the Test Server step hands vp, or None) with fork-server-shards.cjs printing `files`."""
+    step = next(st for st in fork_tests["jobs"]["test_server"]["steps"] if st.get("name") == "Test")
+    run = re.sub(r"\$\{\{.*?\}\}", "1", step["run"])
+    with tempfile.TemporaryDirectory(prefix="fork-contracts-server-") as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "bin").mkdir()
+        (tmp / "bin/node").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > '{tmp}/node'\nprintf '%s' '{files}'\n")
+        (tmp / "bin/vp").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > '{tmp}/vp'\n")
+        for tool in ("node", "vp"):
+            (tmp / "bin" / tool).chmod(0o755)
+        # macOS's bash has no mapfile: one that reads the one list the step has.
+        run = "type mapfile >/dev/null 2>&1 || mapfile() { files=(); while IFS= read -r x; do files+=(\"$x\"); done; }\n" + run
+        r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run], cwd=tmp, timeout=60,
+                           capture_output=True, text=True,
+                           env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "CHANGED": changed})
+        vp = (tmp / "vp").read_text().split() if (tmp / "vp").exists() else None
+        return r.returncode, (tmp / "node").read_text().split(), vp
+
+
+two = "apps/server/a.test.ts\napps/server/b.test.ts"
+pr = changed_env("test_server")
+code, node_args, vp_args = server_call(pr or "", two)
+check("changed tests: on a pull request Test Server asks for the files its change reaches and runs exactly those",
+      pr is not None and code == 0 and node_args[-1:] == [pr] and (vp_args or [])[-2:] == two.split("\n"),
+      json.dumps([code, node_args, vp_args]))
+check("changed tests: Test Server runs nothing, and passes, when a pull request's change reaches no server test",
+      server_call(pr or "", "")[::2] == (0, None))
+code, node_args, vp_args = server_call("", two)
+check("changed tests: every other Test Server run asks for every file, and an empty list fails it",
+      code == 0 and "--changed" not in " ".join(node_args) and (vp_args or [])[-2:] == two.split("\n")
+      and server_call("", "")[0] == 1 and server_call("", "")[2] is None, json.dumps([code, node_args, vp_args]))
+BENCH = ("Require transfer measurements", "Require wire benchmark measurements")
+bench_ifs = {st["name"]: st.get("if", "") for st in fork_tests["jobs"]["fork_ci_result"]["steps"] if st.get("name") in BENCH}
+check("changed tests: the server benchmarks' measurements are required of every run in which Test Server ran every file",
+      set(bench_ifs) == set(BENCH) and set(bench_ifs.values()) == {
+          "needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false' "
+          "&& needs.changes.outputs.vitest_changed == ''"}, json.dumps(bench_ifs))
+
 if failures:
     print(f"{len(failures)} failed")
     sys.exit(1)

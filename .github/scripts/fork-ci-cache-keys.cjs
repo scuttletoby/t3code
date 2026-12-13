@@ -9,15 +9,16 @@ const root = path.resolve(__dirname, "../..");
 
 // download: the key names the tool's version. output (built here): the key hashes the lockfiles, every restore key
 // keeps that hash, it ends with the commit (exact ones: names only their inputs, has no restore key and is saved only
-// on a miss), and it is saved under the key the job restored; pushOnly ones save only with actions/cache/save on a
-// push after every earlier step passed, so no PR or failed run writes them.
+// on a miss), and it is saved under the key the job restored. `events`: it saves only with actions/cache/save, after
+// every earlier step passed (no failed run writes it), and its if: names the events it saves on, only these. A pull
+// request's save is safe: GitHub keeps it for that pull request's merge ref, so neither main nor another one reads it.
 const FAMILIES = [
   { prefix: "electron-", kind: "download" },
   { prefix: "playwright-chromium-shell-", kind: "download" },
   { prefix: "windows-tests-packages-v1-", kind: "download" },
   { prefix: "vp-tasks-v1-", kind: "output", lockfiles: ["pnpm-lock.yaml"] },
-  { prefix: "vitest-modules-", kind: "output", lockfiles: ["pnpm-lock.yaml"], pushOnly: true },
-  { prefix: "cargo-", kind: "output", lockfiles: ["Cargo.lock"], pushOnly: true, exact: true },
+  { prefix: "vitest-modules-", kind: "output", lockfiles: ["pnpm-lock.yaml"], events: ["push", "schedule", "pull_request"] },
+  { prefix: "cargo-", kind: "output", lockfiles: ["Cargo.lock"], events: ["push", "schedule"], exact: true },
 ];
 
 const CACHE_USES = /^actions\/cache(\/restore|\/save)?@/;
@@ -359,14 +360,15 @@ function check(text, file = "workflow") {
       }
     }
 
-    if (family.pushOnly) {
+    if (family.events) {
       if (step.kind === "both")
         say(
-          "a pushOnly cache restores with actions/cache/restore and saves with actions/cache/save",
+          "this cache restores with actions/cache/restore and saves with actions/cache/save",
         );
       if (step.kind === "save") {
-        if (!/github\.event_name\s*==\s*'push'/.test(step.if))
-          say("its save must run only on a push: if: github.event_name == 'push'");
+        const named = [...step.if.matchAll(/github\.event_name\s*(==|!=)\s*'([^']*)'/g)];
+        if (!named.length || named.some(([, op, on]) => op !== "==" || !family.events.includes(on)))
+          say(`its save must name its events: github.event_name == ${family.events.join(" or ")}`);
         if (/\b(always|failure|cancelled)\(\)/.test(step.if))
           say("its save must run only when every step before it passed");
       }

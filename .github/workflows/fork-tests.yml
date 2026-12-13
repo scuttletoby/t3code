@@ -163,7 +163,8 @@ jobs:
       # secret scan's own among them (a pull request: only when the scanner's files change)?
       tooling: ${{ steps.tooling.outputs.tooling || 'all' }}
       tooling_tests: ${{ steps.tooling.outputs.tooling_tests || 'true' }}
-      secret_tests: ${{ steps.tooling.outputs.secret_tests || 'true' }}
+      # (a head run tests a pull request, whose own run had them if it changed the scanner)
+      secret_tests: ${{ steps.tooling.outputs.secret_tests || (inputs.head && 'false') || 'true' }}
       # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
       tested_main: ${{ steps.tested.outputs.tested_main }}
       # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
@@ -1453,8 +1454,9 @@ jobs:
 
       # Saved by a push to main and by Fork tests daily (a schedule, always on main, so pull requests read it too):
       # a push whose tree was already tested skips this job, so the daily run keeps main's entry at most a day old.
+      # A pull request saves its own too, for its next push: GitHub keeps it for that pull request alone.
       - name: Save Vitest module cache
-        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
+        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1610,9 +1612,9 @@ jobs:
           if [[ -n "$CHANGED" && "$script" != *--passWithNoTests* ]]; then no_tests=--passWithNoTests; fi
           eval "$script --shard=$SHARD $CHANGED $no_tests"
 
-      # A push to main or Fork tests daily saves (as the test job's step says).
+      # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1721,8 +1723,7 @@ jobs:
             node apps/server/node_modules/playwright-core/cli.js install-deps chromium
           fi
 
-      # As upstream: Vitest's module cache, saved only by pushes to main so
-      # pull requests never evict each other's entries.
+      # Upstream's Vitest module cache. Fork: pull requests save their own too (the save step below).
       - name: Restore Vitest module cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -1737,12 +1738,19 @@ jobs:
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
           T3CODE_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-wire-benchmark.md
           T3CODE_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/wire-transfer-benchmark.json
+          # As the Test job: a pull request runs only the files its change can reach (unless the detector runs every
+          # package), maybe none. Every other run, and Fork tests daily, runs every file.
+          CHANGED: ${{ needs.changes.outputs.vitest_changed }}
         # As upstream: one process per file spends ~2s starting before its tests run; one file per
         # vCPU overlaps that. Fork: this shard's files come from fork-server-shards.cjs, which cuts
         # upstream's file list as upstream's sequencer does but by .github/fork-server-test-seconds.json
         # (upstream's shardWeights.json lacks most fork files); test:cached runs exactly the files named.
         run: |
-          list=$(node .github/scripts/fork-server-shards.cjs --shard ${{ matrix.shard }}/${{ strategy.job-total }})
+          list=$(node .github/scripts/fork-server-shards.cjs --shard ${{ matrix.shard }}/${{ strategy.job-total }} ${CHANGED:+"$CHANGED"})
+          if [[ -n "$CHANGED" && -z "$list" ]]; then
+            echo "::notice title=Test Server::No server test file imports what this pull request changes: none runs here, all run in Fork tests daily."
+            exit 0
+          fi
           mapfile -t files <<< "$list"
           # With no file arguments test:cached would run every server test.
           if [ "${#files[@]}" -eq 0 ] || [ -z "${files[0]}" ]; then echo "::error::no test files for this shard"; exit 1; fi
@@ -1751,9 +1759,9 @@ jobs:
             --uncached apps/server/integration/wireTransferBenchmark.integration.test.ts \
             --verify-hits 1 "${files[@]}"
 
-      # A push to main or Fork tests daily saves (as the test job's step says).
+      # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -2155,15 +2163,17 @@ jobs:
 
       # A run whose server tests ran must have produced the transfer measurements (and, as upstream since
       # 5812, the wire benchmark's; a run whose tests ran client-runtime, the client wire benchmark's).
+      # Fork: these two only when Test Server ran every file. A pull request runs the benchmarks only when its change
+      # reaches them (vitest_changed); Fork tests daily always does.
       - name: Require transfer measurements
-        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false'
+        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false' && needs.changes.outputs.vitest_changed == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: thread-transfer-results
           path: ${{ runner.temp }}/thread-transfer
 
       - name: Require wire benchmark measurements
-        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false'
+        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false' && needs.changes.outputs.vitest_changed == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: wire-transfer-benchmark-results
@@ -2352,10 +2362,12 @@ jobs:
           # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
           FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
                   'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '', 'vitest_changed': '',
-                  'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}
-          # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
+                  'tooling': 'all', 'tooling_tests': 'true'}
+          # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result; the secret
+          # scan's own tests run for a scanner change and in the daily run only).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
-                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url'}
+                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
+                       'secret_tests'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # secret scan, which a release run skips and a skipping push still runs), or
           # judged apart (the macOS lint, which runs only for some changes).

@@ -7,6 +7,7 @@ const {
   readTable,
   weigh,
   split,
+  reached,
   parseLog,
   buildTable,
   tableText,
@@ -99,6 +100,16 @@ test("missing, broken, empty, not-seconds or negative timing data falls back to 
   // Without upstream's table too, every file is upstream's default.
   assert.deepEqual(weigh(["x"], undefined, "{broken").seconds, { x: UPSTREAM_UNRECORDED });
   assert.equal(readTable(table({ a: 0 })).files.a, 0);
+});
+
+test("with a change, only the shard's files it reaches, maybe none; without one, every file", () => {
+  const mine = ["b.test.ts", "a.test.ts", "c.test.ts"];
+  assert.deepEqual(reached(mine, null), mine);
+  assert.deepEqual(reached(mine, new Set(["c.test.ts", "b.test.ts", "other-shard.test.ts"])), [
+    "b.test.ts",
+    "c.test.ts",
+  ]);
+  assert.deepEqual(reached(mine, new Set()), []);
 });
 
 test("the log parser takes each file's Duration and skips interleaved, ambiguous ones", () => {

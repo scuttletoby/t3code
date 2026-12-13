@@ -462,10 +462,8 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'test_packages': '', 'test_web': 'true', 'test_server': 'true', 'rust': 'true', 'release_smoke': 'true',
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'tested_by': '',
-         'tested_by_url': '', 'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true',
-         'kit_root_tests': 'true', 'secret_tests': 'true'}
-SUITE = ['workflows', 'action_tests', 'kit_tests', 'kit_root_tests', 'lint', 'build', 'test', 'test_web',
-         'test_server']
+         'tested_by_url': '', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}
+SUITE = ['workflows', 'tooling_tests', 'lint', 'build', 'test', 'test_web', 'test_server']
 
 
 def needs(gates=None, **results):
@@ -521,7 +519,7 @@ class Mark(unittest.TestCase):
             'a skipping push, jobs green': needs({'tested_by': '10'}),
             'tree unknown': needs({'tested_tree': ''}),
             'a new changes output': needs({'test_tooling': 'some'}),
-            'a test job skipped': needs(kit_tests='skipped'),
+            'a test job skipped': needs(tooling_tests='skipped'),
             'a test job failed': needs(test_web='failure'),
             'a test job missing': {k: v for k, v in needs().items() if k != 'lint'} | {},
             'changes failed': needs() | {'changes': {'result': 'failure', 'outputs': {}}},
@@ -571,7 +569,7 @@ class PassRule(unittest.TestCase):
         self.assertNotEqual(self.run_step(self.skipping_push(test='failure'))[0], 0)
 
     def test_without_tested_by_a_skipped_test_job_still_fails(self):
-        self.assertNotEqual(self.run_step(needs(secrets='success', kit_tests='skipped'))[0], 0)
+        self.assertNotEqual(self.run_step(needs(secrets='success', tooling_tests='skipped'))[0], 0)
         self.assertEqual(self.run_step(needs(secrets='success'))[0], 0)
 
 

@@ -1,5 +1,6 @@
 // Fork only: cuts Test Server's file list as upstream's sequencer does, but by .github/fork-server-test-seconds.json
 // (upstream's shardWeights.json lacks most fork files), and prints one shard's files for `vp run test:cached`.
+// With `--changed=<commit>` only the shard's files that change can reach (vitest's own --changed), so maybe none.
 // Usage and the table: .github/fork-server-test-seconds.md (`--shard i/n`, `--plan n`, `--refresh --logs <dir>`).
 const fs = require("node:fs");
 const path = require("node:path");
@@ -75,6 +76,10 @@ function split(seconds, count) {
   return shards;
 }
 
+// The shard's files a change reaches (null: no --changed, every file), in the shard's order.
+const reached = (files, affected) =>
+  affected ? files.filter((file) => affected.has(file)) : files;
+
 const readOptional = (file) => {
   try {
     return fs.readFileSync(path.join(root, file), "utf8");
@@ -88,7 +93,27 @@ async function discover() {
   const lib = url.pathToFileURL(path.join(root, "scripts/lib/sharded-tests.ts")).href;
   const { shardedTestFiles } = await import(lib);
   const files = await shardedTestFiles(path.join(root, SERVER), "1/1");
-  return files.map((file) => path.relative(path.join(root, SERVER), file).replaceAll("\\", "/"));
+  return files.map(serverPath);
+}
+
+const serverPath = (file) =>
+  path.relative(path.join(root, SERVER), file).replaceAll("\\", "/");
+
+// The server's test files the change since a commit can reach, as `vitest --changed=<commit>` picks them in the Test
+// jobs: by imports, every file when a package.json or a vite config changed.
+async function changedFiles(since) {
+  const { createVitest } = await import("vite-plus/test/node");
+  const context = await createVitest("test", {
+    root: path.join(root, SERVER),
+    watch: false,
+    changed: since,
+  });
+  try {
+    const specs = await context.getRelevantTestSpecifications();
+    return new Set(specs.map((spec) => serverPath(spec.moduleId)));
+  } finally {
+    await context.close();
+  }
 }
 
 // Refresh: test:cached runs each file in its own vitest process, which prints ` ✓ <file> (N tests) <ms>ms` and then
@@ -193,7 +218,14 @@ async function main(argv) {
   const mine = shards[index - 1].files;
   // An empty list would make test:cached run every server test.
   if (mine.length === 0) throw new Error(`shard ${index}/${count} has no test files`);
-  for (const key of mine) console.log(`${SERVER}/${key}`);
+  const since = argv.find((word) => word.startsWith("--changed="))?.slice("--changed=".length);
+  if (since === "") throw new Error("--changed= needs a commit");
+  const run = reached(mine, since === undefined ? null : await changedFiles(since));
+  if (since !== undefined)
+    console.error(
+      `fork-server-shards: the change since ${since} reaches ${run.length} of ${mine.length} files`,
+    );
+  for (const key of run) console.log(`${SERVER}/${key}`);
 }
 
 if (require.main === module)
@@ -206,6 +238,7 @@ module.exports = {
   readTable,
   weigh,
   split,
+  reached,
   parseLog,
   buildTable,
   tableText,
