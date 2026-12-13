@@ -8,6 +8,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import { NO_HEADER, NO_MARKER, REPOST, lensKey, lensScan } from "./lensComment.ts";
 import { readFindings } from "./findings.ts";
+import { gateRounds } from "./lensArm.ts";
 import { byCodePoint } from "./pyText.ts";
 import { vectorPosts, type VectorPost } from "./vectors.testkit.ts";
 import {
@@ -378,9 +379,11 @@ describe("lens_start reads the posts as the gate does (the shared `reads` vector
         {
           reads: Object.fromEntries([...reads].map(([key, r]) => [key, r.sha])),
           again: [...again.keys()].toSorted(byCodePoint),
+          // head_check: the verdict and every round problem (an open finding too), as review_judge.test.py replays it
           passes:
             again.size === 0 &&
-            gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange),
+            gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange) &&
+            gateRounds(review, posts, v.head, sameChange, undefined, prefix).problems.length === 0,
         },
         v.expect,
         v.name,
@@ -1599,7 +1602,7 @@ describe("lens_start plans what the gate reads (fix round A+B)", () => {
     );
     assert.deepStrictEqual(shadow.refused, []);
     assert.deepStrictEqual(shadow.starts, []);
-    // In enforce the gate fails the head past the cap: a person decides.
+    // In enforce no lens round starts past the cap (planning only; the gate never holds for it): a person decides.
     const enforce = planLensStart(input({ pullList: [pull(1, { posts })] }));
     assert.deepStrictEqual(enforce.starts, []);
     assert.include(enforce.refused[0]!.reason, "review round 5, past the cap of 4");

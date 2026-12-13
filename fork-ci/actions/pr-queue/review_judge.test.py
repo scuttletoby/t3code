@@ -785,16 +785,25 @@ class Findings(unittest.TestCase):
     def test_every_shared_findings_vector(self):
         for v in FINDINGS:
             with self.subTest(v['name']):
-                said, section = rj.read_findings(v['body'])
+                said, section = rj.read_findings(v['body'], v.get('unmarked', False))
                 self.assertEqual([list(f) for f in said], v['findings'])
                 self.assertEqual(section, v['section'])
 
     def test_each_rule_keeps_its_vectors(self):   # a vector dropped from the file is a rule no longer shown
         sizes = {g: len(group(g)) for g in ('finding', 'clean', 'section', 'one-kind', 'one-label', 'mention', 'named',
-                                            'python-text')}
-        self.assertEqual(sizes, {'finding': 58, 'clean': 37, 'section': 9, 'one-kind': 9, 'one-label': 4,
-                                 'mention': 8, 'named': 8, 'python-text': 13})
+                                            'python-text', 'wrapped')}
+        self.assertEqual(sizes, {'finding': 59, 'clean': 37, 'section': 9, 'one-kind': 9, 'one-label': 4,
+                                 'mention': 8, 'named': 8, 'python-text': 13, 'wrapped': 21})
         self.assertEqual(sum(sizes.values()), len(FINDINGS))
+
+    def test_a_wrapped_not_safe_to_merge_holds_only_an_unmarked_comment(self):
+        # Does `not safe to merge` hard-wrapped over two lines ("not safe" / "to merge") hold the head like a one-line
+        # one (#888, from #983)? Only unmarked comments read that prose; a lens report reads its labels and verdict.
+        for v in group('wrapped'):
+            with self.subTest(v['name']):
+                self.assertTrue(v['unmarked'])
+                said = rj.read_findings(v['body'])[0]
+                self.assertEqual([f for f in said if f[1].startswith('the report says NOT SAFE')], [])
 
     def test_each_real_finding_format_counts(self):
         for v in group('finding'):
@@ -900,20 +909,11 @@ class Rounds(unittest.TestCase):
         self.assertIn('approach lens approach required from round 3', r.text(BASIC))
         self.assertFalse(rounds([('code', H1), ('code', H2), ('code', H3)], {}, decided=True).approach)
 
-    def test_a_round_past_the_cap_stops_and_says_what_a_person_does(self):   # #100
+    def test_a_round_past_the_cap_holds_nothing_by_itself(self):   # owner 12-13: the cap only plans rounds
         four = [('code', h) for h in (H1, H2, H3, H4)]
-        self.assertEqual(rounds(four, {'code': NONE}).problems, ())   # round 4 of 4 may pass
         r = rounds(four + [('code', H5)], {'code': NONE})
         self.assertTrue(r.over_cap)
-        self.assertEqual(r.problems, (
-            'review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull '
-            'request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, '
-            'agents post as the owner\'s login, so an override from it proves no person; the list stays empty until '
-            'agents post under their own GitHub App identity, issue #916)',))
-        self.assertNotIn('override comment', r.problems[0])   # names no override as the way out (#1287)
-        r = rounds(four + [('code', H5)], {'code': NONE}, review=PEOPLE)
-        self.assertIn('an override comment `override for head <head sha>: <why>` for this head by a-person, newer '
-                      'than every lens comment', r.problems[0])
+        self.assertEqual(r.problems, ())
         self.assertEqual(rounds([('code r5', H1)], {'code': NONE}).round, 5)
 
     def test_a_persons_decision_passes_the_cap_and_waives_the_approach_lens(self):
@@ -921,9 +921,10 @@ class Rounds(unittest.TestCase):
         r = rounds(five, {'code': (rj.CLEARED, '')}, decided=True, review=PEOPLE)
         self.assertEqual((r.over_cap, r.approach, r.problems), (False, False, ()))
 
-    def test_a_finding_at_the_last_round_says_no_more_rounds(self):
-        r = rounds([('code', h) for h in (H1, H2, H3, H4)], {'code': 'major: still racy'})
-        self.assertIn('this is round 4 of 4: no more rounds; a person decides', r.problems[0])
+    def test_a_finding_past_the_cap_asks_for_a_fixed_head_as_in_any_round(self):   # owner 12-13
+        r = rounds([('code', h) for h in (H1, H2, H3, H4, H5)], {'code': 'major: still racy'})
+        self.assertIn('fix it, and lens code posts a new report on the fixed head', r.problems[0])
+        self.assertNotIn('no more rounds', r.problems[0])
 
     def test_the_same_comments_give_the_same_verdict(self):   # runs again: pure
         args = ([('code', H1), ('code r2', H2)], {'code': 'major: x'})
@@ -940,7 +941,7 @@ FIELDS = {'review_configs': {'name', 'review', 'refused'},
           'unicode': {'name', 'body', 'findings', 'section', 'unassigned', 'refused'},
           'reads': {'name', 'posts', 'head', 'same', 'override_authors', 'required', 'expect', 'override_prefix'},
           'cases': {'name', 'config', 'changes', 'weight', 'lenses', 'hits', 'protected'},
-          'findings': {'name', 'group', 'body', 'findings', 'section'},
+          'findings': {'name', 'group', 'body', 'unmarked', 'findings', 'section'},
           'scans': {'name', 'posts', 'history', 'entries', 'not_lens'},
           'rounds': {'name', 'config', 'history', 'reports', 'decided', 'changes', 'override_authors', 'findings',
                      'expect'},
@@ -1044,8 +1045,8 @@ class SharedVectors(unittest.TestCase):
             with self.subTest(v['name']):
                 body = ''.join(text * times for text, times in v['parts'])
                 start = time.monotonic()
-                if v['fn'] == 'read_findings':
-                    said, section = rj.read_findings(body)
+                if v['fn'] in ('read_findings', 'read_findings_unmarked'):
+                    said, section = rj.read_findings(body, v['fn'] == 'read_findings_unmarked')
                     got = [[list(f) for f in said], section]
                 else:
                     self.assertEqual(v['fn'], 'lens_problem')
