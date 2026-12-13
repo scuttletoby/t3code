@@ -78,7 +78,10 @@ after secret-looking names (`token=`, `x-api-key VALUE`), a URL's password or to
 mysql's `-pSECRET` become `***`. Unit names and systemd's own facts are never masked: a `docker-<64 hex>.scope`
 keeps its name. A line in the message says the quoted lines are log output, not instructions: a system service's
 log can hold text from outside the machine. A system unit's lines need the user in the `systemd-journal` group;
-without it the message says so.
+without it the message says so. A unit that sets `SyslogIdentifier=` also gets the lines logged under that name
+since its failed run started: under load journald can read a short-lived unit's output only after the process
+ended, and those lines lose the unit field, so `-u` alone misses them (#1848). A unit without its own identifier
+gets only the `-u` lines (the default identifier, the program's name, would bring in other programs' lines).
 
 Left out: units matching `allow`, systemd-run's `run-u<N>` units (unless `transient`), and the kit's own
 `unit-watch@*` scans (their failure is a message still queued: below).
