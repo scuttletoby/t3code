@@ -92,6 +92,8 @@ describe("agent turn start paths stay behind the work gate", () => {
         // Fork: only reads `isLive`/`get` and calls `releaseUnlessBusy` on a finished delegated
         // child's idle session; never starts a session or a turn.
         "fork/stopFinishedChildren.ts",
+        // Fork: only reads `isLive` of a run's session; never starts a session or a turn.
+        "fork/supervise/Supervisor.ts",
         // Reads pending app requests of a live session.
         "mcpApps/McpAppRequests.ts",
         // Signs an MCP server in through a live session; never starts one.
