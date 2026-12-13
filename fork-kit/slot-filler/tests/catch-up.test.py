@@ -833,6 +833,8 @@ class CatchUp(Base):
                              ({'kind': 'writer', 'pr': 1, 'readyWhen': {'type': 'pr-merged', 'pr': 7}}, True),
                              ({'kind': 'writer', 'pr': 1, 'title': '#1 minors',
                                'readyWhen': {'type': 'pr-merged', 'pr': 1}}, False),
+                             ({'kind': 'writer', 'pr': 1, 'title': '#1 minors',
+                               'waitsFor': [{'type': 'pr-merged', 'pr': 9}, {'type': 'pr-merged', 'pr': 1}]}, False),
                              ({'kind': 'lens', 'title': '#1 lens'}, False),
                              ({'kind': 'writer', 'title': '#12 something'}, False)):
             with self.subTest(item=item):
