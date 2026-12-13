@@ -2,4 +2,4 @@
 - Why: a mutation run or a content review that stopped near its end started again from nothing.
 - Setting: none
 - Default: when a project adds it
-- PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858)
+- PR: [#1979](https://github.com/scuttletoby/t3code/pull/1979)
