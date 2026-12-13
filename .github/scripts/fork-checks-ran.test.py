@@ -82,10 +82,11 @@ class Fake:
     """GitHub's runs of fork-checks.yml on SHA (one list per poll, the last one repeats) and each run's jobs (the
     latest attempt only: the script must ask for filter=latest)."""
 
-    def __init__(self, polls, errors=(), pulls=None):
+    def __init__(self, polls, errors=(), pulls=None, pr_states=('open',)):
         self.polls, self.errors, self.paths = list(polls), list(errors), []
         self.current = []
         self.pulls = pulls          # the open pull requests a head run looks up (pulls?head=OWNER:BRANCH)
+        self.pr_states = list(pr_states)   # pull request #7 at each read (the last one repeats): open, merged, closed
 
     def get(self, path):
         self.paths.append(path)
@@ -95,6 +96,10 @@ class Fake:
                 raise e
         url = urllib.parse.urlsplit(path)
         q = urllib.parse.parse_qs(url.query)
+        if url.path == 'pulls/7':
+            st = self.pr_states.pop(0) if len(self.pr_states) > 1 else self.pr_states[0]
+            return {'number': 7, 'state': 'open' if st == 'open' else 'closed', 'closed_at': None if st == 'open'
+                    else '2026-01-01T00:00:00Z', 'merged_at': '2026-01-01T00:00:00Z' if st == 'merged' else None}
         if url.path == 'pulls' and self.pulls is not None:
             assert q['state'] == ['open'] and q['head'] == ['o:feature'], path
             return self.pulls
@@ -508,6 +513,20 @@ class Check(unittest.TestCase):
         self.assertLessEqual(sum(clock.slept), CFG['wait_seconds'])
         self.assertGreaterEqual(sum(clock.slept), CFG['wait_seconds'] - CFG['poll_seconds'])
 
+    def test_a_pull_request_merged_or_closed_while_waiting_fails_at_once_saying_so(self):
+        # GitHub lists only open pull requests on a run: once #7 is merged, its run no longer names it (prs=()).
+        for ended in ('merged', 'closed'):
+            going = [wr(1, [job(CFG['check'], 'in_progress', None)], status='in_progress')]
+            fake = Fake([going, [wr(1, [job(CFG['check'])], prs=())]], pr_states=(ended,))
+            code, out, clock = check(fake)
+            self.assertEqual(code, 1, out)
+            self.assertIn(f'pull request #7 was {ended} at 2026-01-01T00:00:00Z', out)
+            self.assertNotIn('Actions policy', out)
+            self.assertEqual(clock.slept, [20])   # not MISSING_SECONDS
+            self.assertEqual(len(fake.paths), 2 + fcr.API_CALLS_PER_POLL)   # the second poll stays in the budget
+        code, out, clock = check(Fake([[], [wr(1, [job(CFG['check'])])]], pr_states=('open',)))
+        self.assertEqual(code, 0, out)   # an open pull request whose run is not there yet is still waited for
+
     def test_a_slow_check_is_waited_for_past_the_time_a_missing_one_gets(self):
         # #1891: a check that runs is only slow; one that never started still fails after MISSING_SECONDS
         cfg = {**CFG, 'wait_seconds': 4200}
@@ -913,7 +932,7 @@ class Real(unittest.TestCase):
         self.assertTrue(Handler.seen[0][0].startswith('/repos/o/r/actions/workflows/fork-checks.yml/runs?head_sha=' + SHA), Handler.seen)
 
     def test_not_found_fails(self):
-        r = self.script([(200, {}, {'workflow_runs': []})] * 3, fast=True)
+        r = self.script([(200, {}, {'workflow_runs': []}), (200, {}, {'state': 'open'})] * 3, fast=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('::error::fork-checks did not run: check the Actions policy (#401)', r.stdout)
 
