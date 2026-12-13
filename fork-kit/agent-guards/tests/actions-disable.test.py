@@ -8236,6 +8236,12 @@ class ClearOnlyTest(Case):
                             't="$(gh pr view 1)"\n' * 401 + 'r="$(bash d.sh)"\n',       # past the first 400
                             't="$(gh pr view 1)"\n' * 401 + 'D=.; r="$(bash "$D/d.sh")"\n',
                             '$(cat f) d.sh', 'xargs gh < args.txt', 'for f in d*; do $SH "$f"; done'])
+        # the search for named files has no limit that ends in a pass
+        self.refused_forms(['gh $X ' + ' '.join(f'w{i}' for i in range(6000)) + ' d.sh'])
+        with mock.patch.object(self.g, 'SWEEP_MAX', 1):
+            self.write('m/a.sh', 'echo a\n')
+            self.write('m/b.sh', 'echo b\n')
+            self.assertTrue(self.decide('for f in m/*; do $SH "$f"; done'))
         for g in (self.g, self.strict):   # out of time before it read a file
             self.assertIn('could not finish', g.decide('bash d.sh', self.dir, self.env, budget=-1) or '')
         self.assertIsNone(self.g.decide('ls -la', self.dir, self.env, budget=-1))

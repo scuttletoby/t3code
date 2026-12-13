@@ -10813,13 +10813,17 @@ def strict_reading(cmd):
 BARE_DISABLE = re.compile(r"""(?:^|[\s"'=({,`])disable(?=$|[\s"';)},&|`])""")
 
 
+SWEEP_MAX = 5000   # made_hides(): the globs of one text, and the files one glob names
+
+
 def made_hides(cmd, ctx):
     """Whether the words made at run time that clear-only mode would pass with a note (MADE) may stand for something the
     command shows elsewhere, so that the strict reading must answer: the command or a script it runs holds the bare word
     `disable` (`g(){ gh "$2" "$1" 1; }` called as `g disable workflow`), or names a file that names a guarded token
     (`$X d.sh`, `$X *.sh`, `gh $X < args.txt`, `$(bash d.sh)` past the first 400 $(..)), which the reading may have
-    stopped short of. Of a file the agent's own command names the kind does not matter (up to MAX_FILE); a script's counts only when it
-    looks like a script (script_like), as its data files are many. At most 4000 words of each text."""
+    stopped short of. Of a file the agent's own command names the kind does not matter (up to MAX_FILE); a script's
+    counts only when it looks like a script (script_like), as its data files are many. More globs or matches than it
+    looks through (SWEEP_MAX) count as a yes, and too long a search is Slow: no limit here ends in a pass."""
     memo = ctx['memo']
     dirs = list(dict.fromkeys([ctx['cwd']] + memo.get(FOLDERS, [])))
     texts = [(cmd, dirs, False)] + [(t, dirs + [os.path.dirname(p)], True) for p in dict.fromkeys(memo.get(SCRIPTS, ()))
@@ -10831,14 +10835,20 @@ def made_hides(cmd, ctx):
         words = re.findall(r'[\w.~/+@%,:-]+', text) + [a or b for a, b in re.findall(r'"([^"\n]*)"|\'([^\'\n]*)\'', text)]
         # "$D/d.sh": d.sh is tried in every folder of the command and in those its words name (D=/srv/x)
         tails = re.findall(r'\$(?:\w+|\{[^}\n]*\})/+([\w.~/+@%,:-]+)', text)
-        named_dirs = [q for w in dict.fromkeys(words[:2000]) if '/' in w for q in [resolve_path(w, ctx['cwd'])]
+        named_dirs = [q for w in dict.fromkeys(words) if '/' in w for q in [resolve_path(w, ctx['cwd'])]
                       if os.path.isdir(q)][:16] if tails else []
-        for g in list(dict.fromkeys(re.findall(r'[\w.~/+@%,:-]*[*?\[][\w.~/+@%,:*?\[\]!^-]*', text)))[:50]:
-            for d in places:   # for f in *.sh; do $SH "$f"; done: the scripts among the first 500 files a glob names
-                words += [q for q in itertools.islice(glob.iglob(resolve_path(g, d)), 500)
-                          if os.path.isfile(q) and script_like(q, False)]   # isfile: a named pipe's open would hang
-        for w, at in [(w, places) for w in list(dict.fromkeys(words))[:4000]] + [
-                (w, places + named_dirs) for w in list(dict.fromkeys(tails))[:2000]]:
+        globs = set(re.findall(r'[\w.~/+@%,:-]*[*?\[][\w.~/+@%,:*?\[\]!^-]*', text))
+        if len(globs) > SWEEP_MAX:
+            return True
+        for pattern in {resolve_path(g, d) for g in globs for d in places}:   # for f in *.sh; do $SH "$f"; done
+            if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
+                raise Slow()
+            found = list(itertools.islice(glob.iglob(pattern), SWEEP_MAX + 1))
+            if len(found) > SWEEP_MAX:
+                return True
+            words += [q for q in found if os.path.isfile(q) and script_like(q, False)]   # isfile: no open of a pipe
+        for w, at in [(w, places) for w in dict.fromkeys(words)] + [
+                (w, places + named_dirs) for w in dict.fromkeys(tails)]:
             if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
                 raise Slow()
             for q in {resolve_path(w, d) for d in at if re.search(r'\w', w)} - seen:
