@@ -75,9 +75,10 @@ without printing it).
   `cancelled/` next to the queue folder). An id in there never starts: a queue file with the same id is moved there too
   and logged. To queue it again, delete the cancelled file first or use a new id.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
-  `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
-  field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
-  items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
+  `ciCheck` (the repo's own, see `parents`) on the PR's current head succeeded; the PR is open), or
+  `{"type": "pr-merged", "pr": n}`. A `head` field pins `pr-green` to one head. `{"type": "pr-red", "pr": n,
+  "head": "<sha>"}` (the filler's own fix-red items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on
+  that head failed; a rerun makes it wait.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -175,6 +176,10 @@ per workstream, that each queue their own work and get their own children's resu
   on the server's own machine runs in its parent thread's project, so it starts there only when the item's `repo`
   is its parent's (`parents[].repo`, else the config's `repo`); a linked machine needs that repository in its
   `projects`.
+  When that repository's CI check has another name than the config's `ciCheck`, the entry names it too
+  (`"ciCheck": "CI / test"`): green, red (fix-red) and the `label` step then read that check for its PRs. One
+  repository has one check name (the loader refuses two, or a `ciCheck` without `repo`). An item that waits on a PR
+  with no run of its check on the head says so in the log (`has no <check> run on <head7> yet (another name? ...)`).
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
