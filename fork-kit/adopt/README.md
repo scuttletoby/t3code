@@ -126,9 +126,31 @@ fork reference, and one pinned to a third tag or sha. In `check`, each fork refe
 on its line the loose tags must include the index's tag (an older tag there is history) and the loose shas the index's
 sha or a prefix of it. The scheduled update runs the pinned release's `project.py`, so add `pinFiles` once the pin is at
 a release that knows the key (`project check` refuses it otherwise). `project pin --open-pr` is the scheduled
-workflow's entry point. It uses the project checkout's Git credentials, and expects a clean checkout at the current
-default branch tip.
-An interrupted run can reuse its own already-pushed branch if it contains the same changes. A PR does not merge itself.
+workflow's entry point. It expects a clean checkout at the current default branch tip. An interrupted run can reuse its
+own already-pushed branch if it contains the same changes. A PR does not merge itself.
+
+The scheduled workflow runs on `ubuntu-latest`. `"pinRunsOn"` in the index names another runner: one label, or a list
+of labels the runner must all carry (`"pinRunsOn": ["self-hosted", "light"]`). That runner needs `git` 2.31 or newer
+(the step stops on an older one), `bash`, `gh` and `python3` on its path. Git gets `FORK_ADOPT_TOKEN` from `gh`
+through the step's environment only (`GIT_CONFIG_*`, which also skips any credential helper the runner has); both
+checkouts keep no credentials. So nothing is written to the runner's git config, and a self-hosted runner keeps no
+token after the job. The step stops when `FORK_ADOPT_TOKEN` is missing or empty, as `gh` would then use the runner's
+own login. It is a top-level key, so a pinned release whose pin update keeps index keys it does not know (see the
+secret scan above) moves the pin with it set.
+
+Use a runner that never runs pull request code, or one thrown away after each job: code that ran earlier as the
+runner's user (a git hook left in the work folder, for example) can read the token while the step pushes. Two things
+on the runner bypass the step's token, and the step cannot see them: a `.netrc` entry for github.com (git tries it
+before any helper) and a `url.*.pushInsteadOf` rewrite in the runner's git config. Keep both off that runner.
+
+A pin workflow generated before `pinRunsOn` ran `gh auth setup-git`, which writes a credential helper into the
+runner user's global git config. `plan` names that file `needs reconciliation`: delete it and run `apply` again. On a
+self-hosted runner that ran it, also remove both helpers it wrote:
+
+```sh
+git config --global --unset-all credential.https://github.com.helper
+git config --global --unset-all credential.https://gist.github.com.helper
+```
 
 ## Simplify first
 
