@@ -55,7 +55,7 @@ CONFIG = os.path.join(os.path.dirname(HERE), 'fork-ci-rerun.json')
 API = os.environ.get('GITHUB_API_URL') or 'https://api.github.com'
 NOTE_TITLE = 'fork-ci-pressure'          # fork-ci-pressure.py's
 NOTE_HEAD = 'fork-ci-pressure v1 '
-PROBE_WARNS = 'fork-ci-pressure:'         # how each of its warnings (and the probe steps' own stop warning) starts
+PROBE_WARNS = 'fork-ci-pressure:'         # how each of its warnings (and the probe steps' and pressure-note's) starts
 RED = ('failure', 'cancelled', 'timed_out')
 CHECK_RUN = re.compile(r'/check-runs/([0-9]{1,20})$')
 MARK = re.compile(r'<!-- fork-ci-rerun run=([0-9]{1,20}) attempt=([0-9]{1,5}) what=(rerun|report) -->')
