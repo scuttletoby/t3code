@@ -13,12 +13,15 @@ const ROUND_RE = /^r(\p{Nd}{1,9})$/u;
 export const REPORT = "report";
 export const LOOSE = "loose";
 export const UNREAD = "unread";
+/** A report of an older commit an override that is no person's covers: its findings hold until that lens reads. */
+export const STALE = "stale";
 export const CLEARED = "cleared";
 export const NOT_JUDGED = "skip";
 export type EntryHow =
   | typeof REPORT
   | typeof LOOSE
   | typeof UNREAD
+  | typeof STALE
   | typeof CLEARED
   | typeof NOT_JUDGED;
 
@@ -135,7 +138,7 @@ export function judgeRounds(
       // line and its `not safe to merge` prose are findings too, so an agent's override clears none of them
       const [said, section] = readFindings(body, how === LOOSE && !hasMarker(body));
       for (const [kind, line] of said) found.push([key, kind, line]);
-      if (how === REPORT && said.length === 0 && !section) {
+      if ((how === REPORT || how === STALE) && said.length === 0 && !section) {
         problems.push(
           `lens ${key}: its newest report has no findings section, so it cannot be judged (issue #99): write ` +
             "`blocker: none` and `major: none`, or the findings, as lines of the report body (findings in inline " +
@@ -144,6 +147,15 @@ export function judgeRounds(
       }
     }
     for (const [key, kind, line] of found) {
+      if (reports[key]![0] === STALE) {
+        // lens_start starts that lens again: its report reads an older commit
+        problems.push(
+          `lens ${key} reported a ${kind} at an older commit that no later round cleared (issue #99): ${repr(line)}; ` +
+            "an override that is no person's stands in for its read, never for its finding: " +
+            `lens ${key} posts a new report on this head with no blocker or major (\`major: none\`); or ${way}`,
+        );
+        continue;
+      }
       const again = `fix it, and lens ${key} posts a new report on the fixed head with no blocker or major (\`major: none\`); or ${way}`;
       problems.push(
         `lens ${key} reported a ${kind} that no later round cleared (issue #99): ${repr(line)}; ${again}`,

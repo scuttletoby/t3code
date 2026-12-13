@@ -147,14 +147,16 @@ describe("lens_arm judges rounds as the gate does (the shared `reads` vectors)",
       };
       const sameChange = (read: string) => (v.same as string[]).includes(read);
       const rounds = gateRounds(review, posts, v.head, sameChange, undefined, prefix);
-      const again = rounds.problems
-        .flatMap(
-          (p) =>
-            /^lens (.+?): its newest report (?:reads nothing|has no findings section)/u.exec(
-              p,
-            )?.[1] ?? [],
-        )
-        .toSorted(byCodePoint);
+      const again = [
+        ...new Set(
+          rounds.problems.flatMap(
+            (p) =>
+              /^lens (.+?)(?:: its newest report (?:reads nothing|has no findings section)| reported a (?:blocker|major) at an older commit)/u.exec(
+                p,
+              )?.[1] ?? [],
+          ),
+        ),
+      ].toSorted(byCodePoint);
       const reads = gateReads(posts, prefix);
       const passes =
         gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange) &&
@@ -375,6 +377,11 @@ describe("lens_arm arms only a head the gate passes", () => {
       "findings",
       /lost write/u,
     );
+    // Once an agent's override is posted, state is a lens still to read the head (lens_start starts it): the
+    // round step waits for it, it asks no writer to fix what is fixed.
+    const vouched = arm({ posts: [stale, post("code", A), overrideNow(A)], base: { review } });
+    refusedWith(vouched, "findings", /lens state reported a major at an older commit/u);
+    if (vouched.kind === "refused") assert.deepStrictEqual(vouched.judged?.unread, ["state"]);
     const reread = arm({
       posts: [stale, post("code", A), post("state r2", A)],
       base: { review },

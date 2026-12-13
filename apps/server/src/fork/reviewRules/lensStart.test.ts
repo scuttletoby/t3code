@@ -1696,6 +1696,46 @@ describe("lens_start plans what the gate reads (fix round A+B)", () => {
     assert.deepStrictEqual(unjudged.alreadyRead, [{ pr: 1, lens: "code" }]);
   });
 
+  it("enforce: a lens's blocker at an older commit that only an agent's override covers starts that lens", () => {
+    // data-1 found a blocker at B; the fix is A, read clean by the others; an agent vouched for A. The gate holds A
+    // until data-1 reads it, so lens_start must start data-1 there, not count the override as its read.
+    const clean = report("data-1", B);
+    const blocker = { ...clean, body: clean.body.replace("blocker: none", "blocker: data lost") };
+    const posts = [blocker, report("data-2", A), report("code", A), override(A)];
+    const storage = (over: Partial<LensStartPullRequest> = {}) =>
+      pull(1, { changes: [["M", "src/storage/x.ts"]], posts, ...over });
+    for (const p of [storage(), pull(1, { posts })]) {
+      const plan = planLensStart(input({ pullList: [p] }));
+      assert.deepStrictEqual(plan.refused, []);
+      assert.deepStrictEqual(lensesOf(plan), ["data-1"]);
+      assert.notInclude(
+        plan.alreadyRead.map((r) => r.lens),
+        "data-1",
+      );
+      // runs again: the same plan
+      assert.deepStrictEqual(planLensStart(input({ pullList: [p] })), plan);
+    }
+    assert.include(
+      planLensStart(input({ pullList: [storage()] })).notes,
+      "#1: lens data-1 has a blocker or major in its newest report, of an older commit (an override that is no " +
+        "person's covers its read, never its finding), so the gate fails this head until it posts again: it reads " +
+        "the head again",
+    );
+    // A person's override for this head clears it; a read of the head's own change (a rebase) is no stale read: the
+    // writer fixes that finding. Neither starts anything.
+    const person = planLensStart(
+      input({
+        review: { ...basic, override_authors: ["someone"] },
+        pullList: [storage({ posts: [...posts, { ...override(A), author: "someone" }] })],
+      }),
+    );
+    assert.deepStrictEqual(person.starts, []);
+    const rebased = planLensStart(
+      input({ pullList: [storage({ sameChange: (read) => read === B })] }),
+    );
+    assert.deepStrictEqual(rebased.starts, []);
+  });
+
   it("enforce: a report of the head with no findings section is read again; the gate fails it until it posts again", () => {
     const bare = {
       ...report("code", A),

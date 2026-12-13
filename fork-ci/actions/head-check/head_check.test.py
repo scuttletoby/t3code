@@ -1559,8 +1559,9 @@ class FindingsAndRounds(unittest.TestCase):
                         [self.p.override(head), self.said('code', head)]
                     code, out = self.check(base, head, comments=[stale] + posts)
                     self.assertEqual(code, 1, out)
-                    self.assertIn(f"lens state reported a {finding.split(':')[0]} that no later round cleared "
-                                  f"(issue #99): '{finding}'", out)
+                    # STALE (#888): the problem names the lens that posts again, so lens_start starts it
+                    self.assertIn(f"lens state reported a {finding.split(':')[0]} at an older commit that no later "
+                                  f"round cleared (issue #99): '{finding}'", out)
                     again = self.check(base, head, comments=[stale] + posts)   # runs again: the same answer
                     self.assertEqual(again, (code, out))
                     # only that lens's own clean read of the fix clears it
@@ -1580,11 +1581,11 @@ class FindingsAndRounds(unittest.TestCase):
         posts = [self.said('state', OLD[0], 'blocker: x'), self.p.override(OLD[1]), self.said('code', head)]
         code, out = self.check(base, head, comments=posts)
         self.assertEqual(code, 1, out)
-        self.assertIn('lens state reported a blocker that no later round cleared', out)
+        self.assertIn('lens state reported a blocker at an older commit that no later round cleared', out)
         # the same once a vouch for the head itself follows
         code, out = self.check(base, head, comments=posts + [self.p.override(head)])
         self.assertEqual(code, 1, out)
-        self.assertIn('lens state reported a blocker that no later round cleared', out)
+        self.assertIn('lens state reported a blocker at an older commit that no later round cleared', out)
 
     def test_an_old_report_without_a_lens_name_is_cleared_by_no_lens_and_no_override(self):   # old state
         base, head = self.pair()

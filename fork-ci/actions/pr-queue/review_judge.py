@@ -1187,8 +1187,11 @@ LOOSE = 'loose'         # a comment that looks like a report but reads nothing, 
 #                         person's: its finding lines block, it needs no section (it may be a fix-round note)
 UNREAD = 'unread'       # a lens report that reads nothing (edited, hidden, a short sha), covered by such an override:
 #                         its findings cannot be read, so it blocks
-CLEARED = 'cleared'     # a person's override is newer, or a later read of the head with no blocker or major
-#                         (head_check.review_rounds): nothing of it is judged
+STALE = 'stale'         # a report of an older commit (a full sha, neither the head nor its change), covered by such
+#                         an override: judged as a REPORT, but the override stands in for its read, not for its
+#                         findings, so a blocker or major in it holds the head until that lens reads the head (#888)
+CLEARED = 'cleared'     # a person's override for this head is newer (head_check.review_rounds): nothing of it is
+#                         judged
 NOT_JUDGED = 'skip'     # it reads nothing and nothing covers it: the head fails for it already
 
 
@@ -1228,7 +1231,7 @@ def person_way(review, prefix='override for head'):
 def judge_rounds(review, history, reports, decided=False, change_of=None, prefix='override for head'):
     """Rounds of a pull request's lens comments under the parsed `review` rules. history: fix_rounds' (lens name, sha)
     or (lens name, sha, body or None) of every lens header that counts (lens.Review.scan_posts); reports: {lens key:
-    (how, body)} of each lens's newest entry, how one of REPORT, LOOSE, UNREAD, CLEARED, NOT_JUDGED
+    (how, body)} of each lens's newest entry, how one of REPORT, STALE, LOOSE, UNREAD, CLEARED, NOT_JUDGED
     (head_check.review_rounds); decided: a person's override (one of review.override_authors) for this head is newer
     than every lens comment; change_of: fix_rounds'. prefix: the config's override prefix, for the
     reasons."""
@@ -1252,11 +1255,18 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
             said, section = read_findings(body, how == LOOSE and not lens.has_marker(body))
             for kind, line in said:
                 found.append((key, kind, line))
-            if how == REPORT and not said and not section:
+            if how in (REPORT, STALE) and not said and not section:
                 problems.append(f'lens {key}: its newest report has no findings section, so it cannot be judged '
                                 f'(issue #99): write `blocker: none` and `major: none`, or the findings, as lines of '
                                 f'the report body (findings in inline review comments are not read)')
+        stale = {key for key in reports if reports[key][0] == STALE}
         for key, kind, line in found:
+            if key in stale:   # lens_start starts that lens again: its report reads an older commit (#888)
+                problems.append(f'lens {key} reported a {kind} at an older commit that no later round cleared (issue '
+                                f'#99): {lens.py_repr(line)}; an override that is no person\'s stands in for its '
+                                f'read, never for its finding: lens {key} posts a new report on this head with no '
+                                f'blocker or major (`major: none`); or {way}')
+                continue
             again = (f'fix it, and lens {key} posts a new report on the fixed head with no blocker or major '
                      f'(`major: none`); or {way}')
             problems.append(f'lens {key} reported a {kind} that no later round cleared (issue #99): {lens.py_repr(line)}; {again}')

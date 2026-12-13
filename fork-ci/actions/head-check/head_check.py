@@ -612,7 +612,8 @@ def review_rounds(rules, review, pr, checkout, prefix):
     clears it; any other override clears no finding (owner 12-04). Only the same lens's later report clears a lens's
     report: entries holds each lens's newest one, so a re-read replaces the older. Another lens's clean read clears
     nothing: an override may stand in for the stale lens's read (lens_reads), so the head would pass with a finding no
-    one re-read. Any error is a why, never a pass."""
+    one re-read. Such a report of an older commit is STALE: its findings hold the head, and lens_start starts that
+    lens again (its problem names it). Any error is a why, never a pass."""
     try:
         head = str(pr.get('headRefOid') or '').lower()
         parents = checkout.merge_parents()
@@ -641,7 +642,10 @@ def review_rounds(rules, review, pr, checkout, prefix):
             elif key.startswith(lens.NO_HEADER):
                 how = review_judge.LOOSE if newest is not None and at < newest else review_judge.NOT_JUDGED
             elif lens.FULL_SHA.fullmatch(sha or ''):
-                how = review_judge.REPORT
+                # an override that is no person's stands in for an older read, not for its findings (STALE, #888)
+                stale = newest is not None and at < newest and sha != head \
+                    and not same_change(checkout, head, sha)[0]
+                how = review_judge.STALE if stale else review_judge.REPORT
             else:
                 how = review_judge.UNREAD if newest is not None and at < newest else review_judge.NOT_JUDGED
             reports[key] = (how, post.get('body') or '')
