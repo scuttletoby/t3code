@@ -471,6 +471,9 @@ export interface LensEntry {
   readonly body: string;
 }
 
+/** One read for the fix-round count: [lens name, sha or null, body or null (not read: its findings are unknown)]. */
+export type RoundRead = readonly [string, string | null, string | null];
+
 export interface LensScan {
   /** [lens name, sha or null] of every post with a lens header, old, edited and hidden ones too: the rounds. */
   readonly history: Array<[string, string | null]>;
@@ -494,12 +497,18 @@ export function lensEntries(
   skip: (post: LensPost) => boolean = () => false,
 ): {
   history: Array<[string, string | null]>;
+  /**
+   * lens.Review.round_history: history with each post's body, null when the post reads nothing (edited, hidden,
+   * flags unread). review_judge.fix_rounds counts the fix rounds by it.
+   */
+  roundHistory: Array<RoundRead>;
   entries: Map<string, LensEntry>;
   notLens: Array<[string, string]>;
   /** Every post with a lens header, as its entry would be, with its lens key, in post order: the newest is in `entries`. */
   headers: Array<LensEntry & { readonly key: string }>;
 } {
   const history: Array<[string, string | null]> = [];
+  const roundHistory: Array<RoundRead> = [];
   const entries = new Map<string, LensEntry>();
   const headers: Array<LensEntry & { readonly key: string }> = [];
   const notLens: Array<[string, string]> = [];
@@ -532,13 +541,14 @@ export function lensEntries(
     if (!header) return;
     history.push(header);
     const why = post.unread ? FLAGS_UNREAD : hidden ? HIDDEN : post.edited ? EDITED : null;
+    roundHistory.push([header[0], header[1], why ? null : body]);
     const entry: LensEntry = { at, sha: why ? null : header[1], why, name: header[0], body };
     headers.push({ ...entry, key });
     const was = entries.get(key);
     if (was && olderThan(at, was.at)) return;
     entries.set(key, entry);
   });
-  return { history, entries, notLens, headers };
+  return { history, roundHistory, entries, notLens, headers };
 }
 
 /** lens.Review.lens_scan on posts that count, with the repository's override prefix. */

@@ -112,8 +112,10 @@ WGET_WRITES = ('--post-data', '--post-file', '--body-data', '--body-file')
 FILE_FLAGS = {'gh': {'--body-file', '--notes-file', '--input', '-F'},   # -F: a body file, except in `gh api`
               'git': {'-F', '--file'},
               'net': {'-T', '--upload-file', '--post-file', '--body-file'}}
-# options of a gh post whose value is a repo
-GH_REPO_FLAGS = {'-R', '--repo'}
+# options of a gh post whose value is a repo it writes to. `issue develop` has two more: --branch-repo (where it makes
+# the branch; the issue's own repo is written to as well) and the old, hidden --issue-repo (the issue's repo)
+GH_REPO_FLAGS = {'-R', '--repo', '--branch-repo', '--issue-repo'}
+GH_REPO_EQ = ('--repo=', '--branch-repo=', '--issue-repo=')
 # git push options that take a value
 PUSH_VALUE = {'-o', '--push-option', '--repo', '--receive-pack', '--exec'}
 REDIRECT_OUT = {'>', '>>', '>|', '&>', '&>>', '>&'}
@@ -694,12 +696,20 @@ API_REPO = re.compile(r'^(?:https://api\.github\.com)?/*repos/([^/?#]+)/([^/?#]+
 # options of gh whose value a `$X` may be without adding words gh reads as options
 GH_VALUE = GH_TEXT | GH_API_VALUE | {'--body-file', '--notes-file', '-l', '--label', '-a', '--assignee', '-B',
                                      '--base', '--head', '-r', '--reviewer', '-m', '--milestone'}
-# gh options that take no value (a word after one of them is no value of it)
+# gh options that take no value (a word after one of them is no value of it): a -R after one is taken as the repo.
+# Check a new one in `gh help reference`; a command where one of them takes a value goes in GH_BOOL_NOT.
 GH_BOOL = set('''-w --web -f --fill --fill-first --fill-verbose -d --draft --no-maintainer-edit --dry-run -y --yes
     --admin --auto --disable-auto -s --squash --merge --rebase --delete-branch --edit-last --delete-last
     --create-if-none -e --editor --force --verbose --paginate --silent -i --include --slurp --approve
     --request-changes --comment -c --remove-milestone --prerelease --latest --generate-notes --verify-tag
-    --notes-from-tag --undo --confirm'''.split())
+    --notes-from-tag --undo --confirm --failed --debug --clobber --cleanup-tag --fail-on-no-commits --remove-parent
+    --remove-type --checkout'''.split())
+# the GH_BOOL options that take a value in a gh command that may post (`gh label create x -d -Ro/x`: -Ro/x is the
+# description), from `gh help reference` (gh 2.107.0)
+GH_BOOL_NOT = {'issue close': {'-c', '--comment'}, 'issue reopen': {'-c', '--comment'},
+               'pr close': {'-c', '--comment'}, 'pr reopen': {'-c', '--comment'}, 'label create': {'-c', '-d'},
+               'label edit': {'-c', '-d'}, 'project edit': {'-d'}, 'attestation verify': {'-d', '-i'},
+               'attestation download': {'-d'}}
 # what runs a command elsewhere or with words the guard does not see: every target is not known
 ELSEWHERE = {'ssh', 'wsl', 'wsl.exe', 'find'}
 # wrappers that keep the folder, the environment and the words: `timeout 30 gh ...` is a plain gh command
@@ -873,24 +883,65 @@ def loose(args):
     `-R o/x`): one that is not the value of an option that takes one."""
     for i, a in enumerate(args):
         if ('$' in a or '`' in a) and not (i and args[i - 1] in GH_VALUE) and not (
-                a.startswith('--') and '=' in a and a.index('=') < a.find('$') and not a.startswith('--repo=')):
+                a.startswith('--') and '=' in a and a.index('=') < a.find('$') and not a.startswith(GH_REPO_EQ)):
             return True
+    return False
+
+
+def command_first(args):
+    """gh's words with a `-R`/`--repo` before its command (`gh -R o/x run rerun 1`) moved behind it, as gh reads them;
+    [] for such a flag before `api`, which has none (its value must not be taken for the endpoint)."""
+    i = 0
+    while i < len(args) and (args[i] in GH_REPO_FLAGS or args[i].startswith(('-R',) + GH_REPO_EQ)):
+        i += 2 if args[i] in GH_REPO_FLAGS else 1
+    if i and args[i:i + 1] == ['api']:
+        return []
+    return args[i:i + 1] + args[:i] + args[i + 1:]
+
+
+def braces(cmd):
+    """Whether a command line of `cmd` has a brace bash expands (`{-Ro/x,}`, `{a..b}`): an unquoted `{` and `}` in one
+    word, with an unquoted `,` or `..` between them. Heredoc bodies are text, not words."""
+    for line in lines_and_bodies(cmd)[0]:
+        q, word, j = None, '', 0
+        while j <= len(line):
+            c = line[j] if j < len(line) else ' '
+            if q:
+                if q == '"' and c == '\\':
+                    j += 1
+                q = None if c == q else q
+                word += 'x'
+            elif c == '\\':
+                word, j = word + 'xx', j + 1
+            elif c in '\'"':
+                q, word = c, word + 'x'
+            elif c.isspace() or c in ';&|<>()':
+                if re.search(r'(?<!\$)\{[^}]*(?:,|\.\.)[^{]*\}', word):
+                    return True
+                word = ''
+            else:
+                word += c
+            j += 1
     return False
 
 
 def gh_targets(segs, k, h, here, cwd, cmd):
     """The repos a gh post may go to; None in the list: not known (the post is read).
-      - every repo it names counts: `-R`/`--repo` (also `-Rx`, `-R=x`), and an item URL (`gh pr comment URL`);
+      - every repo it names counts: `-R`/`--repo` (also `-Rx`, `-R=x`, before or after the command), `--issue-repo`
+        and an item URL (`gh pr comment URL`);
+      - `--branch-repo` counts on top of the others, never instead of them: the issue's own repo is still the one
+        `-R`, the URL or the base repo names, and gh records the branch there too;
       - `gh api repos/OWNER/NAME/...`: that repo (it wins over GH_REPO, as in gh); `{owner}`/`{repo}` are filled
         from the base repo below; `:owner`/`:repo`, another endpoint (graphql, user/...) or `--hostname`: not known;
       - the base repo, for a post with no -R or item URL, and for the placeholders: `GH_REPO=x` right before gh
         (no wrapper), else the folder's one remote, and only for a plain command (see plain() and checkout_repo()).
-    Not known at all: GH_HOST anywhere, an alias or extension, words gh may read from a variable or xargs, a post
-    run by ssh, wsl or find -exec."""
+    Not known at all: GH_HOST anywhere, an alias or extension, words gh may read from a variable, xargs or a brace,
+    a post run by ssh, wsl or find -exec."""
     seg, s = segs[k].words, segs[k]
-    args = seg[h + 1:]
+    args = command_first(seg[h + 1:])
     if (s.via in ELSEWHERE or any(os.path.basename(w) == 'xargs' for w in seg[:h]) or os.environ.get('GH_HOST')
-            or re.search(r'(?<!\w)GH_HOST(?!\w)', cmd) or not args or args[0] not in GH_COMMANDS or loose(args)):
+            or re.search(r'(?<!\w)GH_HOST(?!\w)', cmd) or not args or args[0] not in GH_COMMANDS or loose(args)
+            or (s.via or braces(cmd)) and any(re.search(r'\{.*(?:,|\.\.).*\}', a) for a in args)):
         return [None]
     own = [w.split('=', 1)[1] for w in lead(seg, h) if w.startswith('GH_REPO=')]
     wrapped = any(os.path.basename(w) in WRAPPERS and os.path.basename(w) not in SAFE_WRAPPERS for w in seg[:h])
@@ -916,17 +967,22 @@ def gh_targets(segs, k, h, here, cwd, cmd):
             out.append(b and norm(owner.replace('{owner}', bo).replace('{repo}', bn),
                                   name.replace('{owner}', bo).replace('{repo}', bn)))
         return out
-    if args[0] in ('gist', 'repo', 'org', 'ssh-key', 'gpg-key', 'secret', 'variable', 'codespace'):
-        return [None]
-    named, urls, unsure = [], [], False
+    if args[0] in ('gist', 'repo', 'org', 'ssh-key', 'gpg-key', 'secret', 'variable', 'codespace', 'copilot',
+                   'extension'):
+        return [None]   # copilot runs an agent, `extension exec` a program: either may post anywhere
+    named, urls, extra, unsure = [], [], [], False
+    develop = args[0] == 'issue' and 'develop' in args
+    boolean = GH_BOOL - GH_BOOL_NOT.get(' '.join(args[:2]), set())
     for i, a in enumerate(args):
         if a in GH_REPO_FLAGS:
-            named.append(repo_arg(args[i + 1]) if i + 1 < len(args) else None)
-        elif a.startswith('--repo='):
-            named.append(repo_arg(a.split('=', 1)[1]))
+            (extra if a == '--branch-repo' else named).append(repo_arg(args[i + 1]) if i + 1 < len(args) else None)
+        elif a.startswith(GH_REPO_EQ):
+            (extra if a.startswith('--branch-repo=') else named).append(repo_arg(a.split('=', 1)[1]))
         elif a.startswith('-R'):   # -Ro/x, -R=o/x
             named.append(repo_arg(a[2:].removeprefix('=')))
         elif re.match(r'^-[A-Za-z]+R', a):   # -wR o/x, -wRo/x: an -R inside a group of short options
+            named.append(None)
+        elif develop and re.match(r'^-[A-Za-z]*i', a):   # `issue develop -i o/x`: the short --issue-repo
             named.append(None)
         elif GH_ITEM.match(a):
             urls.append(item_repo(a))
@@ -936,14 +992,14 @@ def gh_targets(segs, k, h, here, cwd, cmd):
         # one is not known. Any option but a known flag with no value may take it.
         prev = args[i - 1] if i else ''
         unsure = unsure or prev in GH_VALUE | FILE_FLAGS['gh'] or (
-            prev.startswith('-') and '=' not in prev and prev not in GH_BOOL and not prev.startswith('-R'))
+            prev.startswith('-') and '=' not in prev and prev not in boolean and not prev.startswith('-R'))
     if unsure:
         return [None]
     if named:
-        return named + urls
+        return named + urls + extra
     if urls and args[0] in ('pr', 'issue'):   # the item's repo is where it posts
-        return urls
-    return urls + base()
+        return urls + extra
+    return urls + extra + base()
 
 
 def net_targets(seg, h):
