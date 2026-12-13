@@ -11,6 +11,7 @@ Two reports are written from the same findings:
   (the gardener's own findings excepted: their words are fixed). With counts_only (a private project repository
   reporting to a public one) every finding is only counted and there is no judgment. Notes are the gardener's own
   words; the judgment is masked like the text. Nothing a check printed on stderr goes there.
+  Only what is new, regressed or overdue is listed (a finding's "why", from gardener.repairs); the rest is counted.
 - The local report (render_local, report.md in the state folder) holds everything, as it is.
 
 The issue is found by a hidden marker line, `<!-- gardener-report:NAME -->` (a line of its own; the marker quoted
@@ -172,23 +173,51 @@ def public_findings(findings, root, home, report_repo='', text_checks=(), counts
     out, hidden = [], {}
     for f in findings:
         w = public_where(f.get('where'), root, report_repo, repo)
+        why = f['why'] + ' ' if f.get('why') else ''
         if counts_only:
-            key = (f['severity'], f['check'], '', '', 'in the local report only')
+            key = (f['severity'], f['check'], '', '', f'{why}finding(s), in the local report only')
         elif w is None or (w == '' and not f.get('own')):
-            key = (f['severity'], f['check'], '', OUTSIDE if w is None else '', 'in the local report only')
+            key = (f['severity'], f['check'], '', OUTSIDE if w is None else '',
+                   f'{why}finding(s), in the local report only')
         elif not f.get('own') and f['check'] not in text_checks:
-            key = (f['severity'], f['check'], f['id'], w, 'text in the local report only (the check is not set to '
-                   'publicText)')
+            key = (f['severity'], f['check'], f['id'], w, f'{why}finding(s), text in the local report only (the check '
+                   'is not set to publicText)')
         else:
             out.append({'severity': f['severity'], 'check': f['check'], 'id': f['id'], 'where': w,
-                        'text': public_text(f['text'], root, home),
+                        'text': public_text(f['text'], root, home) + _since(f),
                         'fix': public_text(f.get('fix') or '', root, home)})
             continue
         hidden[key] = hidden.get(key, 0) + 1
-    for (severity, check, id_, where, why), n in hidden.items():
-        out.append({'severity': severity, 'check': check, 'id': id_, 'where': where,
-                    'text': f'{n} finding(s), {why}', 'fix': ''})
+    for (severity, check, id_, where, what), n in hidden.items():
+        out.append({'severity': severity, 'check': check, 'id': id_, 'where': where, 'text': f'{n} {what}', 'fix': ''})
     return out
+
+
+def _since(f):
+    """Why a finding is listed: " (overdue, since 2026-11-01, #12)". The owner is free text: local report only."""
+    if not f.get('why'):
+        return ''
+    since = f', since {f["since"]}' if f['why'] != 'new' and f.get('since') else ''
+    return f' ({f["why"]}{since}{f", #" + str(f["issue"]) if f.get("issue") else ""})'
+
+
+def known_line(findings):
+    """The findings the issue does not list (open and reported before), counted per check; () when there are none."""
+    known = [f for f in findings if 'why' in f and not f['why']]
+    if not known:
+        return ()
+    per = {}
+    for f in known:
+        per[f['check']] = per.get(f['check'], 0) + 1
+    alone = sum(1 for f in known if f['severity'] != 'info' and not f.get('issue') and not f.get('owner'))
+    return ('', f'Listed: only what is new, regressed or overdue. {len(known)} other finding(s) are unchanged since an '
+                f'earlier report ({", ".join(f"{c} {n}" for c, n in sorted(per.items()))}); {alone} of them have no '
+                'owner and no issue.')
+
+
+def news(findings):
+    """The findings the issue lists: those with a "why"; all of them when none was compared with the record."""
+    return [f for f in findings if f.get('why') or 'why' not in f]
 
 
 COUNTS_ONLY = ('Counts only: the project\'s repository is private (or not set, or its visibility could not be read) '
@@ -199,16 +228,19 @@ def render_issue(name, today, findings, notes, judgment=None, root='', home='', 
                  counts_only=False, repo=''):
     """The issue part, from the marker down (markdown), from the allow-list (module doc)."""
     rows = [(f['severity'], f['check'], f'{f["id"]}: {f["text"]}' if f['id'] else f['text'], f['where'], f['fix'])
-            for f in public_findings(findings, root, home, report_repo, text_checks, counts_only, repo)]
+            for f in public_findings(news(findings), root, home, report_repo, text_checks, counts_only, repo)]
     return _document(name, 'Gardener report', today, _counts(findings), rows,
                      [public_text(n, root, home) for n in notes],
                      public_text(judgment, root, home) if judgment and not counts_only else None, MAX_PART,
-                     'the local report has them all', ('', LOCAL_HINT) + (('', COUNTS_ONLY) if counts_only else ()))
+                     'the local report has them all',
+                     known_line(findings) + ('', LOCAL_HINT) + (('', COUNTS_ONLY) if counts_only else ()))
 
 
 def render_local(name, today, findings, notes, judgment=None):
     """The local report (report.md): every finding, its detail and its full where, as they are."""
-    rows = [(f['severity'], f['check'], f'{f["id"]}: {f["text"]}' + (f' ({f["detail"]})' if f.get('detail') else ''),
+    rows = [(f['severity'], f['check'], f'{f["id"]}: {f["text"]}' + (f' ({f["detail"]})' if f.get('detail') else '')
+             + (f' [{f.get("why") or "known"}, since {f["since"]}' + (f', owner {f["owner"]}' if f.get('owner') else '')
+                + (f', #{f["issue"]}' if f.get('issue') else '') + ']' if f.get('since') else ''),
              f.get('where') or '', f.get('fix') or '') for f in findings]
     return _document(name, 'Gardener report (local, in full)', today, _counts(findings), rows, notes, judgment,
                      None, '')
