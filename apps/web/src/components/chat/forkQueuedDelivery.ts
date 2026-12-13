@@ -1,13 +1,22 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own note is English only; upstream's translation catalogs hold no fork keys. */
 // Fork (issue 1499 part 3): what a queued row in the composer waits for, and why. A person's
 // steer parked for the turn's next step (upstream's `steerWhenReadyRunId`) is not queued for the
-// turn's end: the server sends it into the next step (server fork/steerIn.ts).
-import type { OrchestrationV2ProviderCapabilities, RunId } from "@t3tools/contracts";
+// turn's end: the server sends it into the next step (server fork/steerIn.ts). A row of a held
+// queue says it is paused, why, and what starts it (issue 1499 S5).
+import type {
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ThreadProjection,
+  RunId,
+} from "@t3tools/contracts";
 import type { QueuedThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 
 export interface QueuedDelivery {
-  readonly kind: "steering_in" | "queued";
+  readonly kind: "steering_in" | "queued" | "paused";
   readonly label: string;
   /** Why it waits, for the row's tooltip. */
   readonly why: string;
@@ -22,9 +31,42 @@ export interface QueuedDeliveryContext {
    * and not a compaction or sign-out (`/compact`, `/logout`), which takes no steer.
    */
   readonly takesEarlierSteers: boolean;
+  /** Why the thread's queue is held, from `heldQueueReason`. */
+  readonly heldWhy: string;
 }
 
 const UNTIL_TURN_ENDS = "Runs when the current turn ends.";
+const HELD_UNSEEN =
+  "The queue was paused before this started: a Stop, a server restart or a provider switch.";
+const RESUMES_HELD = "Resume thread or Send now starts it.";
+
+/**
+ * Why the server holds the queue, read from the turn before it (the server holds a queue after a
+ * failed turn, a Stop, a restart or a provider switch, Orchestrator.ts and
+ * ProviderRuntimeRecoveryService.ts). The projection carries no hold reason, so a cause the turn
+ * does not show reads as the general one.
+ */
+export function heldQueueReason(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems" | "thread">,
+): string {
+  const last = latestExecutedRun(projection.runs);
+  if (last?.status === "failed") {
+    if (
+      last.startedAt === null &&
+      last.workspacePreparation?.type === "worktree" &&
+      projection.thread.worktreePath === null
+    ) {
+      return "The thread's worktree is missing, so nothing starts in the wrong folder.";
+    }
+    return latestRootProviderFailure(last, projection.turnItems)?.class === "usage_limit"
+      ? "The last turn hit the provider's usage limit."
+      : "The last turn failed.";
+  }
+  if (last?.status === "interrupted" || last?.status === "cancelled") {
+    return "The last turn was stopped.";
+  }
+  return HELD_UNSEEN;
+}
 
 type Entry = Pick<QueuedThreadRun, "run" | "text" | "attachments" | "message">;
 
@@ -58,8 +100,14 @@ export function queuedDelivery(
   context: QueuedDeliveryContext | null = null,
 ): QueuedDelivery | null {
   const { run } = entry;
-  // A held queue shows its own pause and Resume.
-  if (run.status !== "queued" || run.queueHeld === true) return null;
+  if (run.status !== "queued") return null;
+  if (run.queueHeld === true) {
+    return {
+      kind: "paused",
+      label: "Paused",
+      why: `${context?.heldWhy ?? HELD_UNSEEN} ${RESUMES_HELD}`,
+    };
+  }
   if (run.steerWhenReadyRunId !== undefined && steersIn(entry, context)) {
     return {
       kind: "steering_in",

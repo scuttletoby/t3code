@@ -1,8 +1,9 @@
 import type { QueuedThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { RunId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { expect, it } from "vite-plus/test";
 
-import { queuedDelivery } from "./forkQueuedDelivery";
+import { heldQueueReason, queuedDelivery } from "./forkQueuedDelivery";
 
 const entry = (
   run: Partial<QueuedThreadRun["run"]>,
@@ -24,6 +25,7 @@ const thread = (turns: unknown, takesEarlierSteers = true) => ({
   activeRunId: active,
   turns: turns as never,
   takesEarlierSteers,
+  heldWhy: "The last turn failed.",
 });
 
 it.each([
@@ -78,7 +80,58 @@ it.each([
   ["a message sent as Queue", entry({}), null, "queued"],
   ["a command", entry({}, {}, "/review"), null, "queued"],
   ["a fresh session", entry({ freshContext: true }), null, "queued"],
-  ["a held queue (it shows its own Resume)", entry({ queueHeld: true }), null, null],
+  [
+    "a held queue, even a parked steer",
+    entry({ queueHeld: true, steerWhenReadyRunId: active }),
+    thread(steering),
+    "paused",
+  ],
+  ["a run no longer queued", entry({ status: "running" }), null, null],
 ] as const)("%s", (_name, queued, context, kind) => {
   expect(queuedDelivery(queued, context)?.kind ?? null).toBe(kind);
+});
+
+it("a held row says why it is paused and what starts it", () => {
+  expect(queuedDelivery(entry({ queueHeld: true }), thread(steering))?.why).toBe(
+    "The last turn failed. Resume thread or Send now starts it.",
+  );
+});
+
+const at = (seconds: number) => DateTime.makeUnsafe(seconds * 1000);
+const ran = (status: string, extra: Record<string, unknown> = {}) => ({
+  id: RunId.make(`run:${status}`),
+  rootNodeId: "node:root",
+  status,
+  requestedAt: at(1),
+  startedAt: at(2),
+  completedAt: at(3),
+  ordinal: 1,
+  ...extra,
+});
+const failure = (cls: string) => ({
+  type: "error",
+  status: "failed",
+  runId: RunId.make("run:failed"),
+  nodeId: "node:root",
+  updatedAt: at(3),
+  ordinal: 1,
+  id: "item:error",
+  failure: { class: cls, message: "stopped" },
+});
+
+it.each([
+  ["usage limit", [ran("failed")], [failure("usage_limit")], "/c/wt", "usage limit"],
+  ["provider error", [ran("failed")], [failure("provider_error")], "/c/wt", "last turn failed"],
+  [
+    "worktree gone before the turn started",
+    [ran("failed", { startedAt: null, workspacePreparation: { type: "worktree" } })],
+    [],
+    null,
+    "worktree is missing",
+  ],
+  ["a Stop", [ran("interrupted")], [], "/c/wt", "was stopped"],
+  ["a restart after a finished turn", [ran("completed")], [], "/c/wt", "server restart"],
+  ["no turn ran yet", [ran("queued")], [], "/c/wt", "server restart"],
+] as const)("held queue reason: %s", (_name, runs, turnItems, worktreePath, says) => {
+  expect(heldQueueReason({ runs, turnItems, thread: { worktreePath } } as never)).toContain(says);
 });
