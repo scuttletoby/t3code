@@ -290,11 +290,16 @@ check("workflow: `workflows`, which runs this test, checks out that workspace to
       str(sorted(WORKSPACE - set(tests_sparse))))
 
 
+# The fork workflows' jobs run only in this repository, told by its id (fork-contracts.test.py, rule `home`).
+REPO = "scuttletoby/t3code"
+REPO_ID = "1455037189"
+
+
 def ctx(event, release=False, fork_only_out=None, detect=None, status="success", base="main"):
     return {"github": {"event_name": event, "base_ref": base if event == "pull_request" else "",
                        "event": {"repository": {"default_branch": "main"},
-                                 **({"pull_request": {"head": {"repo": {"full_name": "o/r"}}}} if event == "pull_request" else {})},
-                       "repository": "o/r"},
+                                 **({"pull_request": {"head": {"repo": {"full_name": REPO}}}} if event == "pull_request" else {})},
+                       "repository": REPO, "repository_id": REPO_ID},
             "inputs": {"ref": "abc" if release else ""}, "status": status,
             "steps": {"fork_only": {"outputs": fork_only_out or {}}, "detect": {"outputs": detect or {}},
                       "release": {"outputs": {g: "true" for g in UPSTREAM_GATES} if release else {}},

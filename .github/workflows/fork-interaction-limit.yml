@@ -33,6 +33,7 @@ concurrency:
 jobs:
   check:
     name: Check the interaction limit
+    if: github.repository_id == '1455037189'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
