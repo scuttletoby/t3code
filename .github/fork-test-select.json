@@ -287,7 +287,7 @@
     },
     {
       "test": "fork-ci/actions/resumable-batch/**",
-      "reads": ["fork-ci/actions/resumable-batch/**"],
+      "reads": ["fork-ci/actions/resumable-batch/**", "fork-ci/actions/git-clean/git_clean.py"],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
     },
     {

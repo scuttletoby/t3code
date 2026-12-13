@@ -231,6 +231,39 @@ class Resume(Batch):
         git('commit', '-am', 'two')
         self.assertEqual(self.tool()[::2], (0, CASES))
 
+    def test_a_killed_runs_command_that_edits_after_the_next_checkout_is_refused(self):
+        """A kept workspace: after a SIGKILL, actions/checkout cleans, resets or moves the files while the killed run's
+        command is still alive, and that command edits them again before the resume ends it."""
+        def git(*args):
+            subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=self.d,
+                           check=True, capture_output=True)
+        self.state = os.path.join(self.top, 'kept-state')   # where git clean does not reach
+        self.write('batch.json', self.config)
+        git('init')
+        git('add', '.')
+        git('commit', '-m', 'one')
+        for how, new_commit in (('plant a bug, SIGKILL', False),
+                                ('plant a bug, SIGKILL, put it back when ended', True)):
+            with self.subTest(how):
+                shutil.rmtree(self.state, ignore_errors=True)
+                self.write('do.json', {**DO, 'p2/a': how})
+                self.assertEqual(self.tool()[0], -signal.SIGKILL)
+                git('clean', '-ffdx')
+                git('reset', '--hard')
+                if new_commit:   # the checkout moves to a commit with another source; the command's SIGTERM puts back
+                    self.write('source.txt', 'source B\n')   # the old commit's text, which the mark has
+                    git('commit', '-am', 'two')
+                else:            # the command plants its next bug in the files the checkout reset
+                    self.write('source.txt', 'a planted bug')
+                if not LINUX:
+                    os.kill(int(self.read('left.pid')), signal.SIGTERM)
+                    self.wait_for_the_killed_runs_command()
+                code, report, ran, err = self.tool()
+                self.assertEqual((code, report, ran), (2, None, []), err)
+                self.assertIn('source.txt', err)
+                git('checkout', '--', 'source.txt')
+                self.assertEqual(self.tool()[0], 0)
+
     def test_a_result_that_is_stored_larger_than_the_limit_of_a_result_is_kept(self):
         self.config['scratch_mb'] = 100
         self.write('do.json', {**DO, 'p2/a': 'a long story'})

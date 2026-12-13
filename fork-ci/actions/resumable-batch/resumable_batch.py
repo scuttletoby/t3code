@@ -17,11 +17,12 @@ Every case is in exactly one group:
 State: DIR/part-<hash of the id>.json, one file per part, written to a temporary name and renamed, so a file is whole
 or not there. Only this process writes there. One run at a time holds the state folder and the checkout, with flocks
 that a killed run's command keeps (Store.locked); such a command is ended by the next run (take). While commands run,
-the checkout has a MARK of what its versions were, so an edit that a stopped command left is never taken for the source
-(left_changed). An unreadable file, or one of another format, is no result. Scratch: each part gets an
-empty folder that is removed when the part ends; what a killed run left is removed by the next run on the machine
-(make_scratch). The report holds no times and nothing about which run did what, so an interrupted batch that was
-resumed writes the same bytes as one that never stopped.
+the checkout has a MARK of what its versions were and of the commit, inside the .git folder where the next
+actions/checkout does not clean, so an edit that a stopped command left is never taken for the source (left_changed). An
+unreadable file, or one of another format, is no result. Scratch: each part gets an empty folder that is removed when
+the part ends; what a killed run left is removed by the next run on the machine (make_scratch). The report holds no
+times and nothing about which run did what, so an interrupted batch that was resumed writes the same bytes as one that
+never stopped.
 
 Exit: 0 every case is settled or surviving (survivors are a number to read, not a failure); 1 some are stale or
 unknown; 2 bad config or use, or a checkout that a stopped command left changed; 75 another run holds the state or the
@@ -37,7 +38,7 @@ CONFIG_KEYS = {'version', 'run', 'key', 'outcomes', 'parts', 'scratch_mb', 'part
 SCRATCH_MB = 2048         # the default bound of one part's scratch folder
 MAX_RESULT = 64 << 20     # bytes of a result read from the command
 TERM_GRACE_S = 2.0        # SIGTERM to SIGKILL: a cancelled GitHub job has 10 s in all
-MARK = '.resumable-batch-running.json'   # at the root of the checkout
+MARK = '.resumable-batch-running.json'   # in the checkout's .git folder (mark_path)
 SUMMARY_ROWS = 50         # cases of one group listed in the job summary; the report has all
 BUSY = 75
 
@@ -392,38 +393,81 @@ def specs_of(config):
     return list({json.dumps(s): s for s in every}.values())
 
 
+def mark_path(root):
+    """Where the mark is kept: in the .git folder, which the clean and reset of the next actions/checkout leave alone
+    (a mark in the files would go while a killed run's command still edits them). At the root without a .git folder."""
+    dot = os.path.join(root, '.git')
+    return os.path.join(dot, MARK) if os.path.isdir(dot) and not os.path.islink(dot) else os.path.join(root, MARK)
+
+
+def marks(root):
+    """The mark's places: its own, and the root, where runs before the .git place kept it."""
+    return list(dict.fromkeys((mark_path(root), os.path.join(root, MARK))))
+
+
+def git(root, *args):
+    """git's stdout as bytes, or None without git or when it fails."""
+    try:
+        r = subprocess.run(['git', '--literal-pathspecs', '-C', root, *args], stdin=subprocess.DEVNULL,
+                           capture_output=True, env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'})
+    except OSError:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def head(root):
+    """The commit that is checked out, or None (no git, or no commit yet)."""
+    out = git(root, 'rev-parse', '--verify', '-q', 'HEAD^{commit}')
+    return out.decode().strip() if out else None
+
+
 def mark_of(config, versions, root):
-    return {'format': FORMAT, 'folder': os.path.relpath(os.getcwd(), root), 'versions': [
+    return {'format': FORMAT, 'folder': os.path.relpath(os.getcwd(), root), 'commit': head(root), 'versions': [
         {'spec': s, 'is': versions.of(s), 'files': versions.matched(s['files']) if 'files' in s else {}}
         for s in specs_of(config)]}
 
 
-def not_committed(root, paths):
-    """Those of paths (from root) that are not as in the commit that is checked out; all of them without git."""
-    out = []
+def status(root, paths):
+    """{path: git's two-letter status} of those of paths (from root) that are not as in the commit that is checked
+    out, '??' or '!!' for one git does not track; None without git."""
+    out = {}
     for i in range(0, len(paths), 500):
-        some = paths[i:i + 500]
-        try:
-            r = subprocess.run(['git', '--literal-pathspecs', '-C', root, 'status', '--porcelain=v1', '-z', '--ignored',
-                                '--untracked-files=all', '--no-renames', '--', *some], stdin=subprocess.DEVNULL,
-                               capture_output=True, env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'})
-        except OSError:
-            return paths
-        if r.returncode != 0:
-            return paths
-        out += [os.fsdecode(row[3:]) for row in r.stdout.split(b'\0') if row]
+        rows = git(root, 'status', '--porcelain=v1', '-z', '--ignored', '--untracked-files=all', '--no-renames', '--',
+                   *paths[i:i + 500])
+        if rows is None:
+            return None
+        out |= {os.fsdecode(row[3:]): os.fsdecode(row[:2]) for row in rows.split(b'\0') if row}
     return out
+
+
+def in_commit(root, commit, paths):
+    """Those of paths that the commit holds; none when it is not known here."""
+    found = set()
+    for i in range(0, len(paths), 500) if commit else ():
+        rows = git(root, 'ls-tree', '-r', '-z', '--name-only', '--full-tree', commit, '--', *paths[i:i + 500])
+        found |= {os.fsdecode(row) for row in (rows or b'').split(b'\0') if row}
+    return found
 
 
 def left_changed(config, root):
     """What a command that was stopped left changed in the checkout, as texts; [] when it put everything back, when the
-    files are those of the commit again, or when none was stopped."""
-    mark, why = read_json(os.path.join(root, MARK))
-    if why == 'no file':
-        return []
-    versions, files, rest = Versions(), set(), []
+    files are those of the commit again, or when none was stopped. A file counts as put back when it is as the mark has
+    it only while the commit is the one the mark names: at another commit, a file git tracks must be as in it (the old
+    commit's text is not), and only one it does not track may be as it was."""
+    out = []
+    for path in marks(root):
+        mark, why = read_json(path)
+        if why != 'no file':
+            out += [f'{p} ({os.path.relpath(path, root)})' if p.startswith(MARK) else p
+                    for p in left_by(config, root, mark, why) if p not in out]
+    return out
+
+
+def left_by(config, root, mark, why):
+    versions, files, gone, rest = Versions(), {}, set(), []
     try:
         need(why is None and mark['format'] == FORMAT, why or 'another format')
+        moved = mark.get('commit') != head(root)   # a mark of before the commit was kept has moved under git
         folder = os.path.join(root, mark['folder'])
         ours = specs_of(config) if os.path.realpath(folder) == os.path.realpath(os.getcwd()) else []
         for v in mark['versions']:
@@ -433,27 +477,37 @@ def left_changed(config, root):
                 now = {}
                 with contextlib.suppress(FileNotFoundError), contextlib.chdir(folder):
                     now = versions.matched(what, strict=False)
-                files |= {os.path.normpath(os.path.join(mark['folder'], p)) for p in set(now) | set(v['files'])
-                          if now.get(p) != v['files'].get(p)}
+                for p in set(now) | set(v['files']):
+                    at = os.path.normpath(os.path.join(mark['folder'], p))
+                    if moved or now.get(p) != v['files'].get(p):
+                        files[at] = files.get(at, True) and now.get(p) == v['files'].get(p)
+                    if p not in now:
+                        gone.add(at)
             elif v['spec'] in ours and versions.of(v['spec']) != v['is']:
                 rest.append(f'the output of {what}')
     except (Bad, KeyError, TypeError, ValueError, AttributeError) as e:
         return [f'{MARK} cannot be read ({line(e)})']
-    return sorted(not_committed(root, sorted(files))) + rest
+    seen = status(root, sorted(files))
+    if seen is None:   # without git only "as it was" counts
+        return sorted(files) + rest
+    left = {p for p, code in seen.items() if p in files and not (code in ('??', '!!') and files[p])}
+    # git says nothing of a file it does not track that is gone: it is put back only when a new commit removed it.
+    left |= gone - set(seen) - in_commit(root, mark.get('commit'), sorted(gone - set(seen)))
+    return sorted(left) + rest
 
 
 def need_unchanged(config, root):
     if left := left_changed(config, root):
         raise Bad(f'a command that was stopped, or still runs, left the checkout changed: {", ".join(left[:10])}'
                   + (f' and {len(left) - 10} more' if len(left) > 10 else '')
-                  + f'. Restore it; if it is right as it is, delete {os.path.join(root, MARK)}')
+                  + f'. Restore it; if it is right as it is, delete {" and ".join(marks(root))}')
 
 
 @contextlib.contextmanager
 def marked(config, versions, root):
     """Yields what to call before a command starts. The mark stays when the checkout is not as it was, and after a
     SIGKILL; the next run then looks at it (left_changed)."""
-    path, mark, there = os.path.join(root, MARK), mark_of(config, versions, root), []
+    path, mark, there = mark_path(root), mark_of(config, versions, root), []
 
     def begin():
         if there:
@@ -465,7 +519,7 @@ def marked(config, versions, root):
                 raise Bad(f'checkout {root}: {e}')
         there.append(path)
 
-    for old in glob.glob(os.path.join(glob.escape(root), f'{MARK}*')):   # looked at by need_unchanged
+    for old in {o for at in marks(root) for o in glob.glob(glob.escape(at) + '*')}:   # looked at by need_unchanged
         os.unlink(old)
     yield begin
     if there:
@@ -635,6 +689,7 @@ def wanted(config, part, record, now):
 def run_batch(config, store, versions, plan, args, stop, locks, begin):
     """Asks for every case without a current result, part by part. {part id: why it has none}."""
     whys, ran, kept_cases = {}, 0, 0
+    every = {json.dumps(s): versions.of(s) for s in specs_of(config)}   # as plan saw them: no look in between
     deadline = time.monotonic() + args.stop_after * 60 if args.stop_after else None
     with make_scratch(args.scratch or os.environ.get('RUNNER_TEMP') or tempfile.gettempdir()) as (scratch, lock_fd):
         for part in config['parts']:
@@ -650,10 +705,12 @@ def run_batch(config, store, versions, plan, args, stop, locks, begin):
                 whys[pid] = f'not run: the {args.stop_after:g} minutes of this run were used up'
                 continue
 
-            def moved():
+            def moved(also_others=False):
                 versions.again()
                 try:
-                    return changed(now, versions_of(config, part, versions))
+                    own = changed(now, versions_of(config, part, versions))
+                    return own or [f'the version {next(iter(json.loads(s).values()))} of another part'
+                                   for s, was in every.items() if also_others and versions.of(json.loads(s)) != was]
                 except Bad as e:
                     return [str(e)]
 
@@ -667,7 +724,7 @@ def run_batch(config, store, versions, plan, args, stop, locks, begin):
             ran += 1
             begin()
             cases, why = run_command(config, pid, ask, scratch, (lock_fd, *locks), stop)
-            if now_other := moved():   # also after a stop or a limit: the command may not have put its edit back
+            if now_other := moved(True):   # also after a stop or a limit: the command may not have put its edit back
                 why = (f'{why}; ' if why else '') + f'{", ".join(now_other)} changed while it ran'
             if why:
                 whys[pid] = why

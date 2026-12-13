@@ -138,10 +138,13 @@ starts.
 
 **A command that edits the checkout must also put it back on SIGTERM.** A stop, a limit, or the next run after a SIGKILL
 ends it with SIGTERM and, 2 seconds later, SIGKILL. SIGTERM skips a Python `finally`, so handle the signal. When an edit
-is left all the same, every later run and `status` in that checkout exits 2 and names the files, until they are as they
-were or as in the commit that is checked out (`actions/checkout` does that by default). The tool restores nothing itself.
-It knows from `.resumable-batch-running.json`, at the root of the checkout from a run's first command to its end; if the
-files are right as they are, delete it.
+is left all the same, every later run and `status` in that checkout exits 2 and names the files, until they are as in
+the commit that is checked out (`actions/checkout` does that by default), or as they were when that commit is still the
+one checked out. A file git does not track must be as it was. The tool restores nothing itself. It knows from
+`.git/.resumable-batch-running.json` (at the root of the checkout when `.git` is not a folder), there from a run's
+first command to its end, with the files' hashes and the commit; the clean and reset of `actions/checkout` leave it, so
+an edit that the killed run's command makes after the next checkout is still refused. If the files are right as they
+are, delete it. A checkout that is deleted and cloned again loses it.
 
 A case the command leaves out, or gives a word `outcomes` does not name, is asked again by the next run; its other cases
 are kept. Details of a surviving case are in the report.
