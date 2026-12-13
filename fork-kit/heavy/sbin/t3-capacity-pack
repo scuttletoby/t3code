@@ -17,7 +17,7 @@ two packs never share one. Stops half-way: the folder is unpacked under a tempor
 with the hash's name is always whole.
 Exit 0 written, 1 a source file missing or OUT not written, 2 a wrong call.
 """
-import base64, hashlib, importlib.machinery, importlib.util, io, os, sys, zipfile
+import base64, hashlib, io, os, sys, zipfile
 
 SBIN = os.path.dirname(os.path.realpath(__file__))
 KIT = os.path.dirname(SBIN)
@@ -96,11 +96,10 @@ if __name__ == '__main__':
 def installer():
     """sbin/heavy-install of this kit, for its SOURCE_FILES, EXECUTABLE and source_file (one list of what the kit
     runs)."""
-    path = os.path.join(SBIN, 'heavy-install')
-    loader = importlib.machinery.SourceFileLoader('heavy_install', path)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('heavy_install', loader))
-    loader.exec_module(mod)
-    return mod
+    lib = os.path.join(KIT, 'lib')
+    sys.path[:] = [lib] + [p for p in sys.path if p != lib]
+    import kit_load     # the kit's one loader (#800 item 5)
+    return kit_load.load('heavy_install', 'sbin/heavy-install', __file__)
 
 
 def pack(source=KIT):
