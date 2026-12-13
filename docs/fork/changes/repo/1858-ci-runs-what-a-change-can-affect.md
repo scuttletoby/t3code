@@ -2,4 +2,4 @@
 - Why: GitHub limits the fork's CI compute; most of it found nothing.
 - Setting: repository variable `FORK_CI_TOOLING_SELECT` (`off` runs every tooling test on every pull request)
 - Default: on
-- PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858)
+- PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858), [#1972](https://github.com/scuttletoby/t3code/pull/1972)

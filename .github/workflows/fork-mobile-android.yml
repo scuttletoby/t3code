@@ -9,7 +9,8 @@ name: Fork phone build (Android)
 # scripts builds only when it gets the label fork:merge-ready (not on a push, the label on or not: add it again, or
 # dispatch on main after the merge), and main's tip builds once a day. Both build the same way and sign with a key
 # made for that run only (sign_check), so the signing path is tested and nothing they make can be installed as
-# the fork's app. A red daily build opens an issue (alert); the next green one closes it. The build job runs the package's code with no secrets; only the sign job sees the
+# the fork's app. A red daily build opens an issue (alert); the next green one closes it.
+# The build job runs the package's code with no secrets; only the sign job sees the
 # key, and it runs no package code (only fork-android.py, Android's build tools and pinned actions).
 # The numbers and every check are in .github/scripts/fork-android.py; fork-android.test.py tests it
 # and this workflow's shape.
