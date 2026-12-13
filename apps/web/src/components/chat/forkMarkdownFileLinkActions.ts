@@ -48,6 +48,9 @@ import {
 } from "./forkEnvironmentFileLink";
 import { markdownFileRemoteEditorUrl } from "./forkMarkdownFileLinkMenu";
 
+// MarkdownFileLink.tsx takes both fork helpers from here: one import line in that upstream file.
+export { forkMarkdownFileMenu } from "./forkMarkdownFileLinkMenu";
+
 const LONG_PRESS_MS = 500;
 const LONG_PRESS_SLOP_PX = 10;
 
