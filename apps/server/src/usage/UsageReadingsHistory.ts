@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The account hash must be a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- The account hash must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
 import {

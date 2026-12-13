@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalTimers:off - a plain read-only CLI
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-timers -- a plain read-only CLI
 // probe like forkReport.ts: it must not start the server runtime (migrations, lock, writes).
 /**
  * Fork: asks the T3 server running in a home whether it is busy, on loopback via its activity probe.

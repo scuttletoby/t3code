@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- the file check process is an external runtime boundary.
+// oxlint-disable effecttsgo/node-builtin-import -- the file check process is an external runtime boundary.
 /**
  * Fork (waits): the judges, one per kind, that read a condition once. A judge never fails: an error
  * is a `failed` judgement, and the wait service decides what it means. Here: the `file` judge (in
@@ -323,7 +323,7 @@ export const lookUpCheck: (
     return {
       ok: false,
       judgement: permanent(
-        // @effect-diagnostics-next-line globalJsonInEffect:off - quotes the argument for the message.
+        // oxlint-disable-next-line effecttsgo/global-json-in-effect -- quotes the argument for the message.
         `Check "${spec.name}" was changed in settings and no longer allows this wait: argument ${JSON.stringify(messageText(tested.arg, 100))} does not match its pattern.`,
       ),
     } as const;

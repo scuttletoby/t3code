@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - makes real workspace folders, as the server reads them.
+// oxlint-disable effecttsgo/node-builtin-import -- makes real workspace folders, as the server reads them.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads the fork's docs from the repository.
+// oxlint-disable effecttsgo/node-builtin-import -- reads the fork's docs from the repository.
 /// <reference types="vite-plus/client" />
 
 // Fork: the settings pages (docs/fork/settings/<id>.md, one per setting so pull requests never edit the

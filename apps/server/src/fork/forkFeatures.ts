@@ -113,6 +113,7 @@ export const readForkFeatures = Effect.fn("fork.features.read")(function* (
     return Option.getOrElse(Option.flatMap(body, decodeForkFeatures), () => ({}) as ForkFeatures);
   }).pipe(
     Effect.timeout(peer.timeout),
+    // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
     Effect.mapError(() => new ForkFeaturesUnanswered({ message: `${peer.url} did not answer.` })),
   );
 });

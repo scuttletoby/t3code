@@ -1,5 +1,5 @@
 /** Fork (issue 386): delegated task rows for the tests of `task_list` and the reminder. */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Rebuilds the first reminder format's digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Rebuilds the first reminder format's digest.
 import * as NodeCrypto from "node:crypto";
 
 import {

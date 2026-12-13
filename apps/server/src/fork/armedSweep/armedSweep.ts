@@ -7,7 +7,7 @@ import type { ArmedSweepSettings, ProjectId, ThreadId } from "@t3tools/contracts
 import type { WaitArmedPullRequest } from "@t3tools/contracts/waitFor";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The command id must be a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- The command id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
 import {

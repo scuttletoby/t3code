@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the signing hook for macOS builds without Apple signing (scripts/fork-codesign.cjs) and the
 // seam line in build-desktop-artifact.ts that picks it only for unsigned builds.
 import * as NodeChildProcess from "node:child_process";

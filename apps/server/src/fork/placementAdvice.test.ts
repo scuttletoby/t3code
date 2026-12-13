@@ -131,7 +131,7 @@ const answer = (there: There, tool: string): Effect.Effect<unknown> => {
 
 const linksTo = (enabled = true) =>
   Layer.mock(PeerLinks.PeerLinks)({
-    enabled: Effect.succeed(enabled),
+    disabled: enabled ? undefined : "Linked environments are off here.",
     names: Effect.succeed([{ environmentId: boxId, label: "Build box" }]),
     get: () =>
       Effect.succeedSome({
@@ -203,7 +203,7 @@ describe("fork placement advice (P6)", () => {
       yield* TestClock.setTime(NOW);
       const calls: Array<string> = [];
       const layer = Layer.mergeAll(
-        Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.die("links read") }),
+        Layer.mock(PeerLinks.PeerLinks)({ names: Effect.die("links read") }),
         forwardingTo("never", calls),
         Layer.mock(SlotGate.SlotGate)({ usage: Effect.die("slots read") }),
       );
@@ -391,7 +391,8 @@ describe("fork placement advice (P6)", () => {
       const layer = Layer.mergeAll(
         hereServices(),
         // Outside every window of its own: the last-resort bound cuts it.
-        Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.never }),
+        Layer.mock(ServerSettings.ServerSettingsService)({ getSettings: Effect.never }),
+        linksTo(true),
         forwardingTo("never", []),
       );
       const fiber = yield* adviseWith("advise", layer).pipe(Effect.forkChild);

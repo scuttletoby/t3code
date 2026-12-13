@@ -19,7 +19,6 @@ import { FORK_WHOLE_MANAGED_SETTINGS } from "./forkManagedSettings.ts";
 import { listManageableSettings, makeManagedSettings } from "./managedSettings.ts";
 
 const KIT_POLICY = {
-  linkedEnvironmentsEnabled: { value: true, locked: true },
   automaticUpdates: { value: false, locked: true },
   "agentSlots.enabled": { value: true, locked: true },
   "agentSlots.maxPerMachine": { value: 2, locked: true },
@@ -33,7 +32,6 @@ const managed = () => {
 
 const userSettings: ServerSettings = {
   ...DEFAULT_SERVER_SETTINGS,
-  linkedEnvironmentsEnabled: false,
   automaticUpdates: true,
   agentSlots: { ...DEFAULT_SERVER_SETTINGS.agentSlots, enabled: false, maxPerMachine: 9 },
 };
@@ -43,13 +41,11 @@ it("accepts the pc-agents kit's locks on fork settings", () => {
     "agentSlots.enabled",
     "agentSlots.maxPerMachine",
     "automaticUpdates",
-    "linkedEnvironmentsEnabled",
   ]);
 });
 
 it("lays the locked fork values over the user's", () => {
   const applied = managed().applyLocks(userSettings);
-  assert.strictEqual(applied.linkedEnvironmentsEnabled, true);
   assert.strictEqual(applied.automaticUpdates, false);
   assert.strictEqual(applied.agentSlots.enabled, true);
   assert.strictEqual(applied.agentSlots.maxPerMachine, 2);
@@ -66,10 +62,10 @@ it("refuses a write that raises the locked child ceiling or turns the beta off",
   assert.deepEqual(raise, { _tag: "Locked", path: "agentSlots.maxPerMachine" });
   const off = settings.vetWrite(
     current,
-    { ...current, linkedEnvironmentsEnabled: false },
-    { linkedEnvironmentsEnabled: false },
+    { ...current, automaticUpdates: true },
+    { automaticUpdates: true },
   );
-  assert.deepEqual(off, { _tag: "Locked", path: "linkedEnvironmentsEnabled" });
+  assert.deepEqual(off, { _tag: "Locked", path: "automaticUpdates" });
 });
 
 it("locks one field of a fork setting and leaves the others to the user", () => {

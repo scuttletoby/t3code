@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the T3 side of the review rules replays the CI gate's own vectors (one source, never copied):
 // fork-ci/actions/pr-queue/review.vectors.json and the gate's lens corpus. A section or field this side does not run
 // fails here, so a vector added for the Python gate cannot be skipped by T3.

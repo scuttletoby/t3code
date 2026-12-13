@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the marker is read back as model-guard reads it, from disk.
+// oxlint-disable effecttsgo/node-builtin-import -- the marker is read back as model-guard reads it, from disk.
 /**
  * Fork: the marker model-guard needs before it leaves `delegate_task` and `create_threads` to T3
  * (modelPolicyRoutesMarker.ts): written at start beside server-runtime.json, naming this process

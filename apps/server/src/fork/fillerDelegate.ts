@@ -849,6 +849,7 @@ const keepTrying = <E>(effect: Effect.Effect<void, E>, threadId: ThreadId) =>
         Effect.andThen(
           effect.pipe(
             Effect.sandbox,
+            // oxlint-disable-next-line t3code/no-unbounded-retry -- never gives up by design: it runs beside the server until the store answers.
             Effect.retry(Schedule.spaced("10 seconds")),
             Effect.interruptible,
             Effect.forkDetach,
@@ -1144,6 +1145,7 @@ export const layerRoutes = Layer.unwrap(
           Effect.tapError((cause) =>
             Effect.logWarning("slot filler: could not look for held wakes", { cause }),
           ),
+          // oxlint-disable-next-line t3code/no-unbounded-retry -- never gives up by design: it runs beside the server until the store answers.
           Effect.retry(Schedule.spaced("10 seconds")),
           Effect.flatMap((threadIds) =>
             Effect.forEach(threadIds, (threadId) => letGoLeftHeld(threads, inUse, threadId), {

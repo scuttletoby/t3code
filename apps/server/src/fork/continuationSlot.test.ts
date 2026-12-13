@@ -2,6 +2,7 @@
  * Fork: agent slots (issue 724) for upstream's provider continuation, through upstream's real
  * continuation worker over a gate with a set number of free slots.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   type OrchestrationV2ServerCommand,
@@ -142,7 +143,7 @@ const server = (
     Layer.provide(ContinuationSlot.layerOver),
     Layer.provide(
       Layer.mergeAll(
-        IdAllocator.layer,
+        IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
         ProviderContinuationRequests.layer,
         threads,
         ...(gate === null ? [] : [gateOf(world)]),

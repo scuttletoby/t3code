@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Boots the real CLI in a child process on a temp home.
+// oxlint-disable effecttsgo/node-builtin-import -- Boots the real CLI in a child process on a temp home.
 /**
  * Fork (`serve --hold-work`): boots the real `t3 serve` on one seeded temp home (work, a Connect link
  * and analytics on a local fake server, a task in a linked environment): held, which starts none of
@@ -238,7 +238,7 @@ const stop = async (child: NodeChildProcess.ChildProcess) => {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exit = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   child.kill("SIGTERM");
-  // @effect-diagnostics-next-line globalTimers:off - A watchdog for a hung child outside any Effect runtime; it must never fire.
+  // oxlint-disable-next-line effecttsgo/global-timers -- A watchdog for a hung child outside any Effect runtime; it must never fire.
   const watchdog = setTimeout(() => child.kill("SIGKILL"), 30_000);
   await exit;
   clearTimeout(watchdog);

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the pre-commit hook (.vite-hooks/pre-commit: `vp staged` with vite.config.ts's `staged` block), run by
 // `git commit` in a scratch repository on this vite.config.ts. A `vp` shim hands `vp staged` to the real one and
 // logs every other call (the hook's tasks), so each test sees what one commit runs, on which files.
@@ -88,6 +88,14 @@ function scratch() {
     write(
       "vite.config.ts",
       `export { default } from ${JSON.stringify(NodePath.join(ROOT, "vite.config.ts"))};\n`,
+    );
+    // The hook's linter script, handing its files to the shim as the real one does to the linter.
+    write(
+      "scripts/lint-staged.ts",
+      `import { spawnSync } from "node:child_process";
+const args = ["lint", "--no-error-on-unmatched-pattern", ...process.argv.slice(2)];
+process.exitCode = spawnSync("vp", args, { stdio: "inherit" }).status ?? 1;
+`,
     );
     write("keep.ts", "export const keep = 1;\n");
     write("old name.ts", "export const old = 1;\n");

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- fake systemd binaries and cgroup folders live in a temp dir.
+// oxlint-disable effecttsgo/node-builtin-import -- fake systemd binaries and cgroup folders live in a temp dir.
 /**
  * Fork (dynamic slots D5): the kind the slot gate gives a thread's agent (`markKind`) is in the unit
  * name of that agent's own scope, and only there. The host kit learns each kind from these units

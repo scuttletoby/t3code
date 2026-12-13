@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the adapter tests make real links, sockets and drives in a temporary folder.
+// oxlint-disable effecttsgo/node-builtin-import -- the adapter tests make real links, sockets and drives in a temporary folder.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";

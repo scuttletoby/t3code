@@ -1464,7 +1464,7 @@ describe("a slot filler start on the real orchestrator", () => {
             Effect.provide(
               Layer.mergeAll(
                 ServerSettingsService.ServerSettingsService.layerTest(),
-                IdAllocator.layer,
+                IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
               ),
             ),
             Effect.provideService(WorkAdmission.WorkAdmission, gate),

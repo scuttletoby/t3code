@@ -269,6 +269,14 @@ export interface SlotAcquireInput {
   readonly kind?: string | undefined;
 }
 
+/**
+ * True only in upstream's replay tests, whose graph brings the gate along: no slot limit applies to
+ * a wake there and no 30 s reading runs, as their clock jumps over years.
+ */
+export const Replay = Context.Reference<boolean>("t3/slots/SlotGate/Replay", {
+  defaultValue: () => false,
+});
+
 export class SlotGate extends Context.Service<
   SlotGate,
   {
@@ -1847,7 +1855,8 @@ const make = Effect.gen(function* () {
       Effect.logWarning("agent slots: the 30 s capacity reading failed", { cause }),
     ),
   );
-  yield* sample.pipe(Effect.repeat(Schedule.spaced(ENFORCE_SAMPLE_INTERVAL)), Effect.forkScoped);
+  if (!(yield* Replay))
+    yield* sample.pipe(Effect.repeat(Schedule.spaced(ENFORCE_SAMPLE_INTERVAL)), Effect.forkScoped);
 
   return SlotGate.of({
     acquire,

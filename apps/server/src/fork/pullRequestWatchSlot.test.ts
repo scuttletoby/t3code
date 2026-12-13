@@ -4,6 +4,8 @@
  * upstream's own watch reactor and orchestrator through it: a refused wake waits for a slot, is
  * sent once when one frees, survives a restart, and a refused "stopped watching" is not lost.
  */
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -382,6 +384,8 @@ const layerRuntimeTest = Layer.mergeAll(
   EffectOutbox.layer,
   ThreadCommandExecutor.layer,
 ).pipe(
+  Layer.provide(Layer.mock(HostResources.HostResources)({})),
+  Layer.provide(FetchHttpClient.layer),
   Layer.provide(McpSessionRegistryTestkit.layer),
   Layer.provide(McpProviderSessions.layer),
   Layer.provide(SqlitePersistence.layerMemory),

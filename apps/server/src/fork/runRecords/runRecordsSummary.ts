@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDate:off - pure and free of the Effect runtime: summaryCli.ts runs it under plain node.
+// oxlint-disable effecttsgo/global-date -- pure and free of the Effect runtime: summaryCli.ts runs it under plain node.
 /**
  * Fork: the weekly summary of run records (issue 315): runs per kind, role and model, the median
  * wall time and tokens, cut-off runs, and estimate against actual per delegated task. Pure and free

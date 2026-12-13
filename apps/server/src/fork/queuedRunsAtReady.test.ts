@@ -3,6 +3,8 @@
  * orchestrator and recovery over one database: each thread is left as a stop leaves it, recovery
  * runs, then the server is ready.
  */
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -90,6 +92,8 @@ const layerRuntime = Layer.mergeAll(
   ProjectionStore.layer,
   ThreadCommandExecutor.layer,
 ).pipe(
+  Layer.provide(Layer.mock(HostResources.HostResources)({})),
+  Layer.provide(FetchHttpClient.layer),
   Layer.provide(McpSessionRegistryTestkit.layer),
   Layer.provide(McpProviderSessions.layer),
   Layer.provideMerge(SqlitePersistence.layerMemory),

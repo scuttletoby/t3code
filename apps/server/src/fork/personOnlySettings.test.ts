@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Lists the server sources and toolkit modules to find every T3 tool.
+// oxlint-disable effecttsgo/node-builtin-import -- Lists the server sources and toolkit modules to find every T3 tool.
 /**
  * Fork: only a person changes fork settings. No T3 tool's input may name a fork setting
  * (`FORK_PERSON_ONLY_KEYS`: every fork key not in `FORK_AGENT_WRITABLE_KEYS`), so an agent has no
@@ -276,26 +276,14 @@ const OPEN_KEYS_REVIEWED: Readonly<Record<string, string>> = {
     "a pending question's answers, handed to the provider as the reply; never merged into settings",
   "t3_thread_launch $.outputSchema": OUTPUT_SCHEMA,
   "t3_thread_send $.outputSchema": OUTPUT_SCHEMA,
-  "t3_project_create $.defaultModelSelection.instanceId": MODEL_SELECTION,
-  "t3_project_create $.defaultModelSelection.model": MODEL_SELECTION,
   "t3_project_create $.defaultModelSelection.options": MODEL_SELECTION,
-  "t3_project_create $.defaultModelSelection.provider": MODEL_SELECTION,
-  "t3_project_update $.defaultModelSelection.instanceId": MODEL_SELECTION,
-  "t3_project_update $.defaultModelSelection.model": MODEL_SELECTION,
   "t3_project_update $.defaultModelSelection.options": MODEL_SELECTION,
-  "t3_project_update $.defaultModelSelection.provider": MODEL_SELECTION,
-  "t3_thread_configure $.modelSelection.instanceId": MODEL_SELECTION,
-  "t3_thread_configure $.modelSelection.model": MODEL_SELECTION,
   "t3_thread_configure $.modelSelection.options": MODEL_SELECTION,
-  "t3_thread_configure $.modelSelection.provider": MODEL_SELECTION,
   "t3_thread_import $.modelSelection.instanceId": MODEL_SELECTION,
   "t3_thread_import $.modelSelection.model": MODEL_SELECTION,
   "t3_thread_import $.modelSelection.options": MODEL_SELECTION,
   "t3_thread_import $.modelSelection.provider": MODEL_SELECTION,
-  "t3_thread_launch $.modelSelection.instanceId": MODEL_SELECTION,
-  "t3_thread_launch $.modelSelection.model": MODEL_SELECTION,
   "t3_thread_launch $.modelSelection.options": MODEL_SELECTION,
-  "t3_thread_launch $.modelSelection.provider": MODEL_SELECTION,
   // Upstream's workflow runs: the run's input and a stored or signalled value stay in the
   // workflow store; workflows only read settings, never write them.
   "t3_workflow $.input":
