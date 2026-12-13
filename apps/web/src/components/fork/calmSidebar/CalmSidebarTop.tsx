@@ -10,6 +10,7 @@ import type { ReactNode } from "react";
 
 import { Badge } from "../../ui/badge";
 import { AssistantFace } from "./AssistantFace";
+import { assistantRow } from "./assistantRow";
 import { CollapsibleSectionHeader } from "../../ui/collapsible-section-header";
 import {
   calmGroupText,
@@ -61,7 +62,7 @@ export function CalmSidebarTop(props: {
           Assistant
         </RoleHeading>
       ) : null}
-      {assistants.map((row) => props.render(row.thread, row.section))}
+      {assistants.map((row) => assistantRow(props.render(row.thread, row.section)))}
     </>
   );
   if (view.kind === "assistant") return assistantRows;
