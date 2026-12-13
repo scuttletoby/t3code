@@ -3,7 +3,9 @@ and the rules a script for Windows PowerShell 5.1 must keep. With pwsh on PATH, 
 
   python3 -I -B fork-kit/desk/tests/windows.test.py
 """
-import importlib.machinery, importlib.util, os, re, shutil, subprocess, tempfile, time, unittest
+import importlib.machinery, importlib.util, os, re, shutil, subprocess, sys, tempfile, time, unittest, unittest.mock
+
+sys.dont_write_bytecode = True   # the CI runner has no -B: a __pycache__ in the walls folder fails install.test.py
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(os.path.dirname(KIT))
@@ -191,6 +193,18 @@ def walls(root):
         return mod
     finally:
         del os.environ['FORK_FLEET_WALLS_ROOT']
+
+
+class Walls(unittest.TestCase):
+    def test_reading_the_walls_file_leaves_nothing_beside_it(self):
+        """The walls folder is a list of files to install.test.py and desk-install: a __pycache__ that walls() left in
+        the checkout failed install.test.py whenever this file ran before it."""
+        tmp = tempfile.mkdtemp(prefix='desk-windows-test-')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        shutil.copy(WSL2, tmp)
+        with unittest.mock.patch.dict(globals(), WSL2=os.path.join(tmp, 'wsl2')):
+            walls(tmp)
+        self.assertEqual(os.listdir(tmp), ['wsl2'])
 
 
 class Prepare(unittest.TestCase):
