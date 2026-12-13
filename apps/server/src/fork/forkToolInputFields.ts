@@ -5,10 +5,42 @@
  */
 import * as Predicate from "effect/Predicate";
 
-/** Each upstream tool's fork input fields, by tool name. */
+/**
+ * Each upstream tool's fork input fields, by tool name. `list[].field` is a field of each item of
+ * the array `list` (create_threads' requests).
+ */
 export const FORK_INPUT_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  create_threads: ["threads[].outsideInput"],
   delegate_task: ["narrowMcpProfile"],
   t3_pending_request: ["decision"],
+  t3_thread_launch: ["outsideInput"],
+};
+
+type Json = { readonly [key: string]: unknown };
+
+/** `schema` without the object fields `fields` names; nested ones in their array's items. */
+const without = (schema: Json, fields: ReadonlyArray<string>): Json => {
+  const properties = schema.properties;
+  if (!Predicate.isObject(properties)) return schema;
+  const own = fields.filter((field) => !field.includes("[]."));
+  const kept = Object.fromEntries(
+    Object.entries(properties)
+      .filter(([name]) => !own.includes(name))
+      .map(([name, property]) => {
+        const inner = fields.flatMap((field) =>
+          field.startsWith(`${name}[].`) ? [field.slice(name.length + 3)] : [],
+        );
+        if (inner.length === 0 || !Predicate.isObject(property)) return [name, property];
+        const items = property.items;
+        return Predicate.isObject(items)
+          ? [name, { ...property, items: without(items, inner) }]
+          : [name, property];
+      }),
+  );
+  const required = Array.isArray(schema.required)
+    ? { required: schema.required.filter((name: unknown) => !own.includes(String(name))) }
+    : {};
+  return { ...schema, properties: kept, ...required };
 };
 
 /**
@@ -24,13 +56,6 @@ export const withoutForkInputFields = (tool: {
     : undefined;
   const schema = tool.inputSchema;
   if (fields === undefined || !Predicate.isObject(schema)) return {};
-  const properties = schema.properties;
-  if (!Predicate.isObject(properties)) return {};
-  const kept = Object.fromEntries(
-    Object.entries(properties).filter(([name]) => !fields.includes(name)),
-  );
-  const required = Array.isArray(schema.required)
-    ? { required: schema.required.filter((name: unknown) => !fields.includes(String(name))) }
-    : {};
-  return { inputSchema: { ...schema, properties: kept, ...required } };
+  if (!Predicate.isObject(schema.properties)) return {};
+  return { inputSchema: without(schema, fields) };
 };

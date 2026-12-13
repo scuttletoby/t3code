@@ -166,9 +166,10 @@ const untouched = Layer.merge(
 );
 /**
  * As {@link untouched}, but settings read the defaults (every thread on MCP profile `all`), and
- * each read counts: a new `create_threads` thread reads them for its MCP profile check.
+ * each read counts: a new `create_threads` thread reads them for its MCP profile check. Saves go
+ * to `saved`.
  */
-const settingsCounted = (reads: { count: number }) =>
+const settingsCounted = (reads: { count: number }, saved: Array<unknown> = []) =>
   Layer.merge(
     untouchedButSettings,
     Layer.mock(ServerSettings.ServerSettingsService)({
@@ -176,6 +177,11 @@ const settingsCounted = (reads: { count: number }) =>
         reads.count += 1;
         return DEFAULT_SERVER_SETTINGS;
       }),
+      updateSettings: (patch) =>
+        Effect.sync(() => {
+          saved.push(patch);
+          return DEFAULT_SERVER_SETTINGS;
+        }),
     }),
   );
 const host: DelegateChecks.DelegateChecksHost = {
@@ -203,7 +209,8 @@ describe("fork delegation checks: runs again", () => {
   );
 
   const reads = { count: 0 };
-  it.effect("create_threads' seat on a retry reads nothing and keeps the target", () =>
+  const saved: Array<unknown> = [];
+  it.effect("create_threads' seat on a retry reads and saves nothing and keeps the target", () =>
     Effect.gen(function* () {
       const checks = yield* DelegateChecks.make(host);
       // A target without options reads nothing on a retry; a new thread reads the settings for
@@ -247,7 +254,15 @@ describe("fork delegation checks: runs again", () => {
       });
       assert.deepStrictEqual(before, { target: withAgent });
       assert.strictEqual(reads.count, 4, "the retries read nothing");
-    }).pipe(Effect.provide(settingsCounted(reads))),
+      // A request that asks for the outside input mark (host tools): saved before the thread is
+      // made, and not again on its retry.
+      const asked = { ...child, batch: [{ outsideInput: true as const }] };
+      const call = { child: asked, parent, requested: { model: "gpt-5.4" }, target };
+      yield* checks.beforeCreateThread({ isRetry: true, ...call });
+      assert.deepStrictEqual(saved, []);
+      yield* checks.beforeCreateThread({ isRetry: false, ...call });
+      assert.deepStrictEqual(saved, [{ hostToolsOutsideInput: { [child.threadId]: true } }]);
+    }).pipe(Effect.provide(settingsCounted(reads, saved))),
   );
 });
 
