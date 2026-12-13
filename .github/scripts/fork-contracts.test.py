@@ -60,7 +60,8 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                never fork-full-result (#1858).
   required     every check in .github/fork-pr-queue.json's required_checks (the ruleset's list) but the
                gate App's head_check is the name of a job a pull request starts in a fork workflow (#1769).
-  quiet       nothing in fork-tests.yml may fail quietly: no continue-on-error on a job or a step. A step whose
+  quiet       nothing in fork-tests.yml may fail quietly: no continue-on-error on a job or a step, but on a
+               non-test job's step whose outcome a later step reads and warns about (the record upload). A step whose
                run's code lines (not its comment lines) name a fork test, fork-kit, fork-ci or a test file is a
                test step, held to an allowlist, so its exit status is its tests': its run is only lines of the
                allowed test forms (the runner with path prefixes, or `--run <listed fork test>` for the runs the
@@ -3966,7 +3967,9 @@ for label, mutate in {
 
 # --- quiet ---------------------------------------------------------------------------------------
 # fork_ci_result trusts each job's result, so nothing in fork-tests.yml may fail quietly: no continue-on-error on a
-# job or a step (any value: an expression can turn it on for one matrix shard). A step that runs tests the fork
+# job or a step (any value: an expression can turn it on for one matrix shard), but for a failure shown aloud
+# (shown_failure: true, on a step with an id in a job with no test steps, its outcome read by a later step's env that
+# warns; check_record's upload, whose artifact service blip must not fail the required check). A step that runs tests the fork
 # relies on is held to an allowlist, not a blocklist: a blocklist of shell tricks keeps missing one (`sh -c '... ||
 # true'`, `set -n`, a function named node, `python3 -m py_compile <test>`). The allowlist:
 #   - its run is only lines (backslash continuations joined, whole comment lines skipped) of one TEST_FORMS shape;
@@ -4247,6 +4250,18 @@ def own_problems(owns, own_runs=None):
     return problems
 
 
+def shown_failure(job_steps, i):
+    """True when step i's continue-on-error shows its failure: exactly true, on a step with an id, in a job with no
+    test steps, and a later step of the job reads `steps.<id>.outcome` in its env and its run writes a ::warning:: or
+    ::error:: (check_record's upload: an artifact service blip is a warning, never a failure of the required check)."""
+    step = job_steps[i]
+    if step.get("continue-on-error") is not True or not step.get("id") or any(is_test_step(st) for st in job_steps):
+        return False
+    outcome = f"${{{{ steps.{step['id']}.outcome }}}}"
+    return any(outcome in (later.get("env") or {}).values() and re.search(r"::(warning|error)\b", str(later.get("run")))
+               for later in job_steps[i + 1:])
+
+
 def quiet_problems(wf, tests=RUN_BY_HERE, own_runs=None):
     problems, ran, calls_by_job, owns, record_jobs = [], set(), {}, [], set()
     for key in ("defaults", "env"):
@@ -4257,9 +4272,11 @@ def quiet_problems(wf, tests=RUN_BY_HERE, own_runs=None):
             problems.append(f"fork-tests.yml/{j}: continue-on-error on the job (its failure would pass)")
         job_steps = job.get("steps") or []
         for i, step in enumerate(job_steps):
-            if "continue-on-error" in step:
+            if "continue-on-error" in step and not shown_failure(job_steps, i):
                 where = f"fork-tests.yml/{j} step {i + 1} ({step.get('name', 'unnamed')})"
-                problems.append(f"{where}: continue-on-error (its failure would pass)")
+                problems.append(f"{where}: continue-on-error (its failure would pass; allowed only as true on a step "
+                                "with an id, in a job with no test steps, whose outcome a later step's env reads and "
+                                "whose run warns)")
         if not any(is_test_step(st) for st in job_steps):
             continue
         for key in sorted(set(job) - JOB_KEYS):
@@ -4545,6 +4562,20 @@ QUIET_REFUSED = {
         "continue-on-error", False),
     "a non-test step of the build job with continue-on-error": lambda jobs: jobs["build"]["steps"][0].__setitem__(
         "continue-on-error", True),
+    # The record upload's continue-on-error passes only while its failure is shown (shown_failure).
+    "the record upload with continue-on-error, its warning step gone": lambda jobs: jobs["check_record"]["steps"].remove(
+        next(st for st in jobs["check_record"]["steps"] if "steps.upload.outcome" in str(st.get("env")))),
+    "the record upload with continue-on-error, its warning step not warning": lambda jobs: next(
+        st for st in jobs["check_record"]["steps"] if "steps.upload.outcome" in str(st.get("env"))).__setitem__(
+        "run", 'echo "Record sha256 ${SHA256:-none}"'),
+    "the record upload with continue-on-error, without its id": lambda jobs: next(
+        st for st in jobs["check_record"]["steps"] if st.get("name") == "Upload the record").pop("id"),
+    "the record upload with continue-on-error as an expression": lambda jobs: next(
+        st for st in jobs["check_record"]["steps"] if st.get("name") == "Upload the record").__setitem__(
+        "continue-on-error", "${{ github.event_name == 'push' }}"),
+    "a shown continue-on-error in a job with test steps": lambda jobs: jobs["lint"]["steps"][0].update(
+        {"id": "first", "continue-on-error": True}) or jobs["lint"]["steps"].append(
+        {"name": "warn", "env": {"O": "${{ steps.first.outcome }}"}, "run": 'echo "::warning::$O"'}),
     # The first review's dodge: the test run from its folder under an if:, its path only in a comment.
     "the heavy test run after a cd, under an if:, its path in a comment": lambda jobs: with_heavy(
         jobs, run=lambda line: f"# {HEAVY}\ncd fork-kit/heavy && HEAVY_REAL_TESTS=1 python3 -I -B tests/heavy.test.py",
