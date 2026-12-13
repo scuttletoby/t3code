@@ -3,7 +3,9 @@
 // Fork only (host tools, issue 885, design docs/fork/host-tools.md §9 and §9.1): named commands, stage 1. The core of
 // `host_named` (no tool wiring yet). A person at the computer writes its named commands in its own file; an agent
 // asks for one by name and gets its exit and the tail of its output. It never passes a program, an argument, a folder
-// or a variable: those come from the file only, so a named command is exactly what the person wrote.
+// or a variable: those come from the file only, so a named command is exactly what the person wrote. That holds only as
+// far as the computer guards the file and what it runs: until the guard service (design §3) an agent that runs there as
+// the same user can edit both (a `make` command also runs whatever the folder's Makefile says).
 //
 // The file (`host-tools/named-commands.json`, beside the read policy in the computer's T3 state folder; a person at
 // the computer writes it, no tool does) is one object, name to command:
@@ -15,17 +17,28 @@
 // that does not fit, or a bad value refuses every name, with the reason. No file means named commands are off there.
 //
 // How it runs (stage 1, before the guard service and the agent account of design §3): as the user T3 runs as on the
-// computer, with no shell (`shell: false`), in the command's own folder, killed with its process group at its timeout.
+// computer, with no shell (`shell: false`), in the command's own folder, killed at its timeout with what it started.
+// The timeout does not reach a process that left the command's group (`setsid`), nor one still running after the
+// command itself ended: that may be a service it was meant to start. T3 keeps the time, so when T3 stops mid-run nothing
+// enforces the timeout any more: the command dies at its next output (its pipe is closed) or, if silent, runs on.
 // It gets only a short list of variables from T3's environment (`HOST_NAMED_BASE_ENV`: the path, home, locale, temp
 // folders and the SSH agent; never T3's own settings or provider keys) plus the command's own `env`. Its output
 // (stdout and stderr as they came) is cut to the last 64 KB at a line start, and token shapes and every value of the
-// command's own `env` are redacted from it. Frozen copies (§4.3 rule 4) need the guard's protected folder: a later part.
+// command's own `env` (8 characters or more, as written or percent-encoded) are redacted from it; a value the command
+// changes in another way, or prints in UTF-16, is not found. Frozen copies (§4.3 rule 4) need the guard's protected
+// folder: a later part.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 
 import type { HostPlatform } from "./hostPath.ts";
+import { type RedactSpan, redactSpans, tokenSpans } from "./hostRedact.ts";
 
 /** §9: `host_run`'s output limit, the same for named commands. */
 export const HOST_NAMED_OUTPUT_BYTES = 64 * 1024;
+/** What is read for redaction: as much again before the part shown, so a secret the cut falls inside is still seen. */
+export const HOST_NAMED_TAIL_BYTES = 2 * HOST_NAMED_OUTPUT_BYTES;
 const DEFAULT_TIMEOUT_SECONDS = 60;
 const MAX_TIMEOUT_SECONDS = 60 * 60;
 /** An `env` value shorter than this is not redacted from the output (it would blank ordinary words). */
@@ -90,12 +103,13 @@ export interface HostNamedSpawn {
 }
 
 export interface HostNamedExit {
+  /** `exitCode` and `signal` both null: the timeout's kill did not end it in time, so it may still run. */
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
   /** The last output bytes, stdout and stderr as they came. */
   readonly tail: Uint8Array;
-  /** All output bytes, so the core knows whether the tail was cut. */
+  /** All output bytes, so the core knows whether the output is cut. */
   readonly totalBytes: number;
 }
 
@@ -224,57 +238,70 @@ export function parseHostNamedCommands(
   return { ok: true, commands };
 }
 
-function baseEnv(
+/** The command's variables: its own, and the base ones it does not name itself (on Windows in any case). */
+function commandEnv(
   platform: HostPlatform,
   env: Readonly<Record<string, string | undefined>>,
+  own: Readonly<Record<string, string>>,
 ): Record<string, string> {
-  const wanted = new Map(
-    HOST_NAMED_BASE_ENV.map((name) => [platform === "win32" ? name.toUpperCase() : name, name]),
-  );
+  const fold = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
+  const wanted = new Set(HOST_NAMED_BASE_ENV.map(fold));
+  for (const name of Object.keys(own)) wanted.delete(fold(name));
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) continue;
-    if (wanted.has(platform === "win32" ? key.toUpperCase() : key)) out[key] = value;
+    if (value !== undefined && wanted.has(fold(key))) out[key] = value;
   }
-  return out;
+  return { ...out, ...own };
 }
 
 const escapeRegExp = (value: string) => value.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-/** Token shapes (design §4.3 rule 2): provider and forge keys, JWTs, bearer values, a URL's user part, private keys. */
-const TOKEN_SHAPES: ReadonlyArray<RegExp> = [
-  /\b(?:sk-|sk_live_|pk_live_|rk_live_|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|xapp-|npm_|hf_|AIza|AKIA|ASIA)[A-Za-z0-9_-]{8,}/gu,
-  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gu,
-  /\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/giu,
-  /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/giu,
-  // A block cut by the end of the output is redacted to the end.
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gu,
-];
+/** Where the text holds one of the values, as written (with either line end) or percent-encoded. */
+function valueSpans(text: string, secrets: ReadonlyArray<string>): ReadonlyArray<RedactSpan> {
+  const spans: RedactSpan[] = [];
+  const forms = secrets.flatMap((secret) => {
+    const value = secret.trim();
+    return value.length < REDACT_MIN_CHARS ? [] : [value, encodeURIComponent(value.toWellFormed())];
+  });
+  for (const value of new Set(forms)) {
+    const pattern = value.split(/\r?\n/u).map(escapeRegExp).join("\\r?\\n");
+    for (const match of text.matchAll(new RegExp(pattern, "gu"))) {
+      spans.push({ start: match.index, end: match.index + match[0].length });
+    }
+    // The output can stop inside a value (a kill): then its start is the end of the text.
+    for (let length = value.length - 1; length >= REDACT_MIN_CHARS; length--) {
+      if (!text.endsWith(value.slice(0, length))) continue;
+      spans.push({ start: text.length - length, end: text.length });
+      break;
+    }
+  }
+  return spans;
+}
 
-/** The output the agent sees: from a line start when cut (no half token or character), redacted. */
+/**
+ * The output the agent sees: its last 64 KB, from a line start when cut (no half token or character), redacted. Values
+ * and token shapes are both looked for in the raw text, the part before the cut included, so neither one's replacement
+ * can hide the rest of the other.
+ */
 export function hostNamedOutput(
   tail: Uint8Array,
   totalBytes: number,
   secrets: ReadonlyArray<string>,
 ): { readonly output: string; readonly outputCut: boolean } {
-  const outputCut = totalBytes > tail.length;
-  let text = new TextDecoder().decode(tail);
+  const outputCut = totalBytes > HOST_NAMED_OUTPUT_BYTES;
+  let shownFrom = 0;
   if (outputCut) {
-    const lineStart = text.indexOf("\n");
-    text = lineStart < 0 ? "" : text.slice(lineStart + 1);
+    const newline = tail.indexOf(0x0a, Math.max(0, tail.length - HOST_NAMED_OUTPUT_BYTES - 1));
+    if (newline < 0 || newline === tail.length - 1) {
+      return { output: "[the last line is longer than 64 KB: left out]\n", outputCut };
+    }
+    shownFrom = newline + 1;
   }
-  for (const shape of TOKEN_SHAPES) {
-    text = text.replace(shape, (_match, keep?: string) =>
-      typeof keep === "string" ? `${keep}[redacted]` : "[redacted]",
-    );
-  }
-  // Longest first, so a value that holds another is not left half shown.
-  const values = [...new Set(secrets.filter((value) => value.length >= REDACT_MIN_CHARS))].sort(
-    (a, b) => b.length - a.length,
-  );
-  for (const value of values)
-    text = text.replace(new RegExp(escapeRegExp(value), "gu"), "[redacted]");
-  return { output: text, outputCut };
+  const decoder = new TextDecoder();
+  const before = decoder.decode(tail.subarray(0, shownFrom));
+  const text = before + decoder.decode(tail.subarray(shownFrom));
+  const spans = [...valueSpans(text, secrets), ...tokenSpans(text).spans];
+  return { output: redactSpans(text, spans, before.length), outputCut };
 }
 
 /** Runs one named command from the computer's file. The caller gives only the name. */
@@ -311,9 +338,9 @@ export async function hostNamedRun(name: string, deps: HostNamedDeps): Promise<H
       program: command.program,
       args: command.args,
       cwd: command.cwd,
-      env: { ...baseEnv(deps.platform, deps.env), ...command.env },
+      env: commandEnv(deps.platform, deps.env, command.env),
       timeoutMs: command.timeoutMs,
-      tailBytes: HOST_NAMED_OUTPUT_BYTES,
+      tailBytes: HOST_NAMED_TAIL_BYTES,
     });
   } catch (error) {
     return {
@@ -332,17 +359,54 @@ export async function hostNamedRun(name: string, deps: HostNamedDeps): Promise<H
   };
 }
 
-/** After the process ended, how long its pipes may stay open (a child it left holding them) before they are closed. */
-const PIPE_GRACE_MS = 1000;
+/** How long to wait for the pipes to close after the process ended (a child can hold them), and for a kill to work. */
+const END_GRACE_MS = 1000;
 
 /**
- * The real runner: no shell, its own process group on Linux and macOS, so the timeout kills what it started too (on
- * Windows only the process itself for now). Output is kept as a ring of the last `tailBytes`.
+ * Kills the command and what it started: its process group, on Windows its process tree. Best effort, and it never
+ * throws: what the OS refuses to kill, the runner stops waiting for.
  */
-export function makeNodeHostNamedRunner(platform: HostPlatform): HostNamedDeps["run"] {
+function killTree(
+  platform: HostPlatform,
+  child: NodeChildProcess.ChildProcess,
+  spawnChild: typeof NodeChildProcess.spawn,
+): void {
+  const killChild = () => {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+  };
+  if (child.pid === undefined) return;
+  try {
+    if (platform !== "win32") {
+      process.kill(-child.pid, "SIGKILL");
+      return;
+    }
+    spawnChild(
+      windowsSystem32Path(process.env, "taskkill.exe"),
+      ["/PID", String(child.pid), "/T", "/F"],
+      { stdio: "ignore", windowsHide: true },
+    )
+      .on("error", killChild)
+      .on("exit", (code) => {
+        if (code !== 0) killChild();
+      });
+  } catch {
+    killChild();
+  }
+}
+
+/**
+ * The real runner: no shell, its own process group on Linux and macOS. The raw output chunks are kept as a ring of the
+ * last `tailBytes` and joined at the end, so a secret split over two chunks is whole again before it is redacted.
+ */
+export function makeNodeHostNamedRunner(
+  platform: HostPlatform,
+  spawnChild: typeof NodeChildProcess.spawn = NodeChildProcess.spawn,
+): HostNamedDeps["run"] {
   return (spawn) =>
     new Promise((resolve, reject) => {
-      const child = NodeChildProcess.spawn(spawn.program, [...spawn.args], {
+      const child = spawnChild(spawn.program, [...spawn.args], {
         cwd: spawn.cwd,
         env: spawn.env,
         shell: false,
@@ -350,59 +414,56 @@ export function makeNodeHostNamedRunner(platform: HostPlatform): HostNamedDeps["
         detached: platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
       });
+      // First of all: without a listener this event ends T3. It also reports a refused kill, which the grace handles.
+      child.on("error", (error: NodeJS.ErrnoException) => {
+        if (child.pid !== undefined) return;
+        // Node reports a missing folder as a missing program.
+        const noFolder = error.code === "ENOENT" && !NodeFS.existsSync(spawn.cwd);
+        reject(noFolder ? new Error(`its folder ${spawn.cwd} does not exist`) : error);
+      });
+      // Not started: the error event follows. Out of file handles, the child has no pipes either.
+      if (child.pid === undefined) return;
       const chunks: Uint8Array[] = [];
       let kept = 0;
       let totalBytes = 0;
-      const keep = (chunk: Uint8Array) => {
-        totalBytes += chunk.length;
-        chunks.push(chunk);
-        kept += chunk.length;
-        while (chunks.length > 1 && kept - chunks[0]!.length >= spawn.tailBytes) {
-          kept -= chunks.shift()!.length;
-        }
-      };
-      child.stdout.on("data", keep);
-      child.stderr.on("data", keep);
+      for (const pipe of [child.stdout, child.stderr]) {
+        pipe.on("error", () => {});
+        pipe.on("data", (chunk: Uint8Array) => {
+          totalBytes += chunk.length;
+          chunks.push(chunk);
+          kept += chunk.length;
+          while (chunks.length > 1 && kept - chunks[0]!.length >= spawn.tailBytes) {
+            kept -= chunks.shift()!.length;
+          }
+        });
+      }
       let timedOut = false;
-      const kill = () => {
-        try {
-          if (platform !== "win32" && child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
-          else child.kill("SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      };
-      const timer = setTimeout(() => {
-        timedOut = true;
-        kill();
-      }, spawn.timeoutMs);
-      let settled = false;
-      const finish = (exitCode: number | null, signal: NodeJS.Signals | null) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
+      const finish = () => {
         const all = Buffer.concat(chunks);
         resolve({
-          exitCode,
-          signal,
+          exitCode: child.exitCode,
+          signal: child.signalCode,
           timedOut,
           tail: all.subarray(Math.max(0, all.length - spawn.tailBytes)),
           totalBytes,
         });
       };
-      child.once("error", (error) => {
-        if (child.pid !== undefined) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(error);
-      });
-      child.once("close", finish);
-      child.once("exit", (exitCode, signal) => {
+      const finishSoon = () => {
         setTimeout(() => {
           child.stdout.destroy();
           child.stderr.destroy();
-          finish(exitCode, signal);
-        }, PIPE_GRACE_MS).unref();
+          finish();
+        }, END_GRACE_MS).unref();
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killTree(platform, child, spawnChild);
+        finishSoon();
+      }, spawn.timeoutMs);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        finishSoon();
       });
+      child.once("close", finish);
     });
 }

@@ -13,6 +13,7 @@ const KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/u;
 /** Token shapes (design §4.3 rule 2) besides private keys. Group 1, where a shape has one, is kept. */
 const TOKEN_SHAPES: ReadonlyArray<RegExp> = [
   /\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/giu,
+  /\b(Authorization["']?\s*[:=]\s*["']?Basic\s+)[A-Za-z0-9+/]{8,}=*/giu,
   // A URL's user and password, to the last "@": the password can hold "@" and "/". A port before a path
   // ("http://localhost:5173/@vite") is no password.
   /(:\/\/)[^\s/@:]+:(?!\d{1,5}\/)(?:(?!:\/\/)[^\s"'<>])*@/gu,
@@ -23,30 +24,69 @@ const TOKEN_SHAPES: ReadonlyArray<RegExp> = [
   /(?<![A-Za-z0-9])(?:sk-|[spr]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|xapp-|npm_|hf_|AIza|AKIA|ASIA)[A-Za-z0-9_-]{8,}/gu,
 ];
 
+/** A part of a text to redact, from `start` up to `end`. */
+export interface RedactSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Where a text holds a token shape. Every shape is looked for in the text as given, so no match hides another. */
+export function tokenSpans(text: string): {
+  readonly spans: ReadonlyArray<RedactSpan>;
+  /** The text ends inside a private key: its END is missing. */
+  readonly openKey: boolean;
+} {
+  const spans: RedactSpan[] = [];
+  let openKey = false;
+  for (const match of text.matchAll(KEY_BLOCK)) {
+    spans.push({ start: match.index, end: match.index + match[0].length });
+    if (match[1] === undefined) openKey = true;
+  }
+  for (const shape of TOKEN_SHAPES) {
+    for (const match of text.matchAll(shape)) {
+      spans.push({
+        start: match.index + (match[1]?.length ?? 0),
+        end: match.index + match[0].length,
+      });
+    }
+  }
+  return { spans, openKey };
+}
+
+/** The text from `from` on, with every span replaced by `[redacted]`; spans that overlap become one. */
+export function redactSpans(text: string, spans: ReadonlyArray<RedactSpan>, from = 0): string {
+  let out = "";
+  let at = from;
+  let previousEnd = -1;
+  for (const { start, end } of spans.toSorted((a, b) => a.start - b.start)) {
+    if (end <= at) continue;
+    if (start > at) out += text.slice(at, start);
+    if (start >= previousEnd) out += REDACTED;
+    at = end;
+    previousEnd = end;
+  }
+  return out + text.slice(at);
+}
+
 /**
- * A redactor for texts that belong together, in order (the lines of one window, the chunks of one output): a private
- * key that one text opens stays redacted through the next texts until its END.
+ * A redactor for texts that belong together, in order (the lines of one window): a private key that one text opens
+ * stays redacted through the next texts until its END. Each text must be whole: a token or a key's BEGIN line split
+ * over two texts is not seen, so join the raw chunks of a process's output first (as `hostNamed.ts` does).
  */
 export function tokenRedactor(): (text: string) => string {
   let inKey = false;
   return (text) => {
-    let out = text;
+    let rest = text;
+    let lead = "";
     if (inKey) {
       const end = KEY_END.exec(text);
       if (end === null) return text === "" ? "" : REDACTED;
-      inKey = false;
-      out = REDACTED + text.slice(end.index + end[0].length);
+      lead = REDACTED;
+      rest = text.slice(end.index + end[0].length);
     }
-    out = out.replace(KEY_BLOCK, (_match, end?: string) => {
-      if (end === undefined) inKey = true;
-      return REDACTED;
-    });
-    for (const shape of TOKEN_SHAPES) {
-      out = out.replace(shape, (_match, keep?: unknown) =>
-        typeof keep === "string" ? keep + REDACTED : REDACTED,
-      );
-    }
-    return out;
+    const { spans, openKey } = tokenSpans(rest);
+    inKey = openKey;
+    return lead + redactSpans(rest, spans);
   };
 }
 

@@ -1,11 +1,16 @@
+// @effect-diagnostics nodeBuiltinImport:off - the runner under test wraps node:child_process; its fakes are built from node parts.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 import * as NodeOS from "node:os";
+import * as NodeStream from "node:stream";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import type { HostPlatform } from "./hostPath.ts";
 import {
   HOST_NAMED_OUTPUT_BYTES,
+  HOST_NAMED_TAIL_BYTES,
   type HostNamedDeps,
   type HostNamedSpawn,
   hostNamedOutput,
@@ -191,17 +196,21 @@ describe("hostNamedRun", () => {
           DEPLOY_TOKEN: "s3cr3t-value",
         },
         timeoutMs: 5000,
-        tailBytes: HOST_NAMED_OUTPUT_BYTES,
+        tailBytes: HOST_NAMED_TAIL_BYTES,
       },
     ]);
-    // Windows names its variables in any case.
+    // Windows names its variables in any case: the command's own one replaces T3's, not stands beside it.
     const windows = make(
       "win32",
-      { deploy: { program: "C:\\tools\\deploy.exe", cwd: "C:\\site" } },
-      { Path: "C:\\Windows", SYSTEMROOT: "C:\\Windows", GITHUB_TOKEN: "ghp_x" },
+      { deploy: { program: "C:\\tools\\deploy.exe", cwd: "C:\\site", env: { Temp: "D:\\tmp" } } },
+      { Path: "C:\\Windows", SYSTEMROOT: "C:\\Windows", TEMP: "C:\\tmp", GITHUB_TOKEN: "ghp_x" },
     );
     await hostNamedRun("deploy", windows.deps);
-    expect(windows.started[0]?.env).toEqual({ Path: "C:\\Windows", SYSTEMROOT: "C:\\Windows" });
+    expect(windows.started[0]?.env).toEqual({
+      Path: "C:\\Windows",
+      SYSTEMROOT: "C:\\Windows",
+      Temp: "D:\\tmp",
+    });
   });
 });
 
@@ -210,31 +219,68 @@ describe("hostNamedOutput", () => {
   // Built here: the secret scan reads a whole PEM line in this file as a real key.
   const pemLine = (label: string) => `-----${label} PRIVATE KEY-----`;
 
+  /** The output of a command that wrote `before`, then `end` as the last `shownBytes` bytes of its 64 KB. */
+  const cut = (before: string, end: string, secrets: ReadonlyArray<string> = []) => {
+    const fill = "x".repeat(HOST_NAMED_OUTPUT_BYTES - end.length - 1);
+    const all = bytes(`${before}${end}\n${fill}`);
+    const result = hostNamedOutput(all, all.length, secrets);
+    expect(result.outputCut).toBe(true);
+    expect(result.output.endsWith(`\n${fill}`)).toBe(true);
+    return result.output.slice(0, -fill.length - 1);
+  };
+
   it("cuts a long output at a line start, so no half token or character shows", () => {
-    expect(hostNamedOutput(bytes("_ABCDEFGHIJ1234\nline 2\nline 3"), 500, [])).toEqual({
-      output: "line 2\nline 3",
-      outputCut: true,
-    });
-    expect(hostNamedOutput(bytes("one long line"), 500, [])).toEqual({
-      output: "",
+    expect(cut("token ghp_", "ABCDEFGHIJ1234\nline 2\nline 3")).toBe("line 2\nline 3");
+    const long = bytes(`first\n${"x".repeat(HOST_NAMED_OUTPUT_BYTES)}\n`);
+    expect(hostNamedOutput(long, long.length, [])).toEqual({
+      output: "[the last line is longer than 64 KB: left out]\n",
       outputCut: true,
     });
     expect(hostNamedOutput(bytes("a\nb"), 3, [])).toEqual({ output: "a\nb", outputCut: false });
   });
 
-  it.each([
-    ["ghp_abcdefghij0123456789", "[redacted]"],
-    ["key sk-ant-api03-abcdefghijk", "key [redacted]"],
-    ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", "[redacted]"],
-    ["Authorization: Bearer abcdefghijklmnop1234", "Authorization: Bearer [redacted]"],
-    ["cloning https://me:hunter2@git.example/repo", "cloning https://[redacted]git.example/repo"],
-    [`${pemLine("BEGIN OPENSSH")}\nb3Blbn\n${pemLine("END OPENSSH")}\nok`, "[redacted]\nok"],
-    [`${pemLine("BEGIN")}\nMIIEv`, "[redacted]"],
-    ["token=longsecretvalue and short", "token=[redacted] and short"],
-  ])("redacts %j", (text, output) => {
-    expect(hostNamedOutput(bytes(text), text.length, ["longsecretvalue", "short"]).output).toBe(
-      output,
+  it("redacts the rest of a key or a value that starts before the cut", () => {
+    expect(
+      cut(`${pemLine("BEGIN RSA")}\nMIIEv\n`, `AAAAB3Nza\nC1yc2E\n${pemLine("END RSA")}\nstep 2`),
+    ).toBe("[redacted]\nstep 2");
+    const value = "user=deploy\npassword=hunter2\nhost=db";
+    expect(cut("user=deploy\npass", "word=hunter2\nhost=db\nstep 2", [value])).toBe(
+      "[redacted]\nstep 2",
     );
+  });
+
+  it.each([
+    ["a token shape", "key ghp_abcdefghij0123456789", "x", "key [redacted]"],
+    [
+      "a private key cut off at the end",
+      `${pemLine("BEGIN")}\nMIIEv`,
+      "longsecretvalue",
+      "[redacted]",
+    ],
+    [
+      "a value, but not a short one",
+      "token=longsecretvalue x",
+      "longsecretvalue",
+      "token=[redacted] x",
+    ],
+    ["no value under 8 characters", "a short word", "short", "a short word"],
+    [
+      "a value that holds a token shape",
+      "to postgres://app:p@ssw0rd-long@db/x?key=hunter2 ok",
+      "postgres://app:p@ssw0rd-long@db/x?key=hunter2",
+      "to [redacted] ok",
+    ],
+    ["a token that holds a value", "key sk_live_abcdefghij0123", "sk_live_", "key [redacted]"],
+    ["a percent-encoded value", "?t=p%40ss%2Fword%201 ok", "p@ss/word 1", "?t=[redacted] ok"],
+    [
+      "a value printed with other line ends",
+      "line one\r\nline two\r\nok",
+      "line one\nline two\n",
+      "[redacted]\r\nok",
+    ],
+    ["a value cut off at the end", "token=longsecretv", "longsecretvalue", "token=[redacted]"],
+  ])("redacts %s", (_label, text, secret, output) => {
+    expect(hostNamedOutput(bytes(text), bytes(text).length, [secret]).output).toBe(output);
   });
 });
 
@@ -265,20 +311,117 @@ describe("makeNodeHostNamedRunner", () => {
     ).toBe("$NAMED from-env\n");
   });
 
-  it("kills a command at its timeout and refuses one that cannot start", async () => {
-    await expect(node("setInterval(() => {}, 1000)", 300)).resolves.toMatchObject({
-      timedOut: true,
-      signal: "SIGKILL",
-    });
-    await expect(
-      run({
-        program: "/no/such/program",
-        args: [],
+  it("redacts a secret that came in two chunks", async () => {
+    const { deps } = make(platform, {
+      deploy: {
+        program: process.execPath,
+        // The second half is written only after the first one left the process.
+        args: [
+          "-e",
+          "const [a, b] = process.env.HOOK.split('|'); const t = 'ghp_abcdefghij0123456789';" +
+            "process.stdout.write(a + '|', () => setTimeout(() => process.stdout.write(b + ' ' + t.slice(0, 9), () =>" +
+            "setTimeout(() => process.stdout.write(t.slice(9) + ' ok'), 50)), 50))",
+        ],
         cwd: NodeOS.tmpdir(),
-        env: {},
-        timeoutMs: 1000,
-        tailBytes: 10,
-      }),
-    ).rejects.toThrow(/ENOENT/u);
+        env: { HOOK: "https://bot:pw123456@hooks.example/T000|SECRETPATH" },
+      },
+    });
+    await expect(hostNamedRun("deploy", { ...deps, run })).resolves.toMatchObject({
+      ok: true,
+      output: "[redacted] [redacted] ok",
+    });
+  });
+
+  const fakeTimeouts = () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+  };
+  const spawnOf = (program: string, cwd = NodeOS.tmpdir()): HostNamedSpawn => ({
+    program,
+    args: [],
+    cwd,
+    env: {},
+    timeoutMs: 5000,
+    tailBytes: 100,
+  });
+  /** A child process that does only what the test makes it do. */
+  const fakeChild = (fields: Readonly<Record<string, unknown>>) =>
+    Object.assign(new NodeEvents.EventEmitter(), {
+      stdout: new NodeStream.PassThrough(),
+      stderr: new NodeStream.PassThrough(),
+      exitCode: null,
+      signalCode: null,
+      kill: () => false,
+      ...fields,
+    }) as unknown as NodeChildProcess.ChildProcess;
+
+  it("kills what the command started too at its timeout", async () => {
+    fakeTimeouts();
+    // The command's child says it runs, and a second later that it was not killed.
+    const child = "console.log('ready'); setTimeout(() => console.log('survived'), 1000)";
+    const script = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { stdio: "inherit" })`;
+    let commandStarted = false;
+    const runWatched = makeNodeHostNamedRunner(platform, ((
+      ...args: Parameters<typeof NodeChildProcess.spawn>
+    ) => {
+      const started = NodeChildProcess.spawn(...args);
+      // On Windows the kill starts a program as well.
+      if (!commandStarted) started.stdout?.once("data", () => vi.advanceTimersByTime(5000));
+      commandStarted = true;
+      return started;
+    }) as typeof NodeChildProcess.spawn);
+    const exit = await runWatched({
+      ...spawnOf(process.execPath),
+      args: ["-e", script],
+    });
+    expect(exit.timedOut).toBe(true);
+    expect(new TextDecoder().decode(exit.tail)).toBe("ready\n");
+  });
+
+  it("kills the process tree on Windows, and stops waiting when the kill is refused", async () => {
+    fakeTimeouts();
+    const command = fakeChild({ pid: 4242 });
+    const taskkill = fakeChild({ pid: 4243 });
+    const spawnChild = vi.fn().mockReturnValueOnce(command).mockReturnValueOnce(taskkill);
+    const exit = makeNodeHostNamedRunner("win32", spawnChild)(spawnOf("C:\\cmd.exe"));
+    vi.advanceTimersByTime(5000);
+    expect(spawnChild).toHaveBeenLastCalledWith(
+      expect.stringMatching(/\\System32\\taskkill\.exe$/u),
+      ["/PID", "4242", "/T", "/F"],
+      expect.anything(),
+    );
+    taskkill.emit("exit", 1);
+    command.emit("error", new Error("kill EPERM"));
+    vi.advanceTimersByTime(1000);
+    await expect(exit).resolves.toMatchObject({ exitCode: null, signal: null, timedOut: true });
+  });
+
+  it("is not timed out when the command ended in time but something holds its output open", async () => {
+    fakeTimeouts();
+    const command = fakeChild({ pid: 4242, exitCode: 0 });
+    const exit = makeNodeHostNamedRunner(
+      "win32",
+      vi.fn().mockReturnValue(command),
+    )(spawnOf("C:\\deploy.exe"));
+    vi.advanceTimersByTime(4500);
+    command.emit("exit", 0);
+    vi.advanceTimersByTime(1000);
+    await expect(exit).resolves.toMatchObject({ exitCode: 0, timedOut: false });
+  });
+
+  it("refuses a command that cannot start", async () => {
+    await expect(run(spawnOf("/no/such/program"))).rejects.toThrow(/program ENOENT/u);
+    await expect(run(spawnOf(process.execPath, "/no/such/folder"))).rejects.toThrow(
+      "its folder /no/such/folder does not exist",
+    );
+    // Out of file handles Node gives a child with no pid and no pipes, and then the error event.
+    const unstarted = fakeChild({ stdout: undefined, stderr: undefined });
+    const exit = makeNodeHostNamedRunner(
+      platform,
+      vi.fn().mockReturnValue(unstarted),
+    )(spawnOf("/usr/bin/make"));
+    const refused = expect(exit).rejects.toThrow("spawn EMFILE");
+    unstarted.emit("error", new Error("spawn EMFILE"));
+    await refused;
   });
 });
