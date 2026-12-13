@@ -2485,3 +2485,5 @@ export function WorkspaceLargeTextPreview(props: {
     />
   );
 }
+
+export { useFileLineReveal as useForkFileLineReveal }; // Fork
