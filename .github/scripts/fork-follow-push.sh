@@ -19,12 +19,12 @@
 #                    commits it reaches as the fork's own, so a series rebased by hand pushes only its
 #                    own commits. Keeps at most UPSTREAM_REFS_KEEP (3) such refs, deleting the oldest.
 #   cleanup          Deletes the branch fork-follow/candidate, and the refs/fork-follow/upstream/*
-#                    whose commit the checked-out series (HEAD) contains, then all but the newest
+#                    whose commit the series (SERIES_HEAD, default HEAD) contains, then all but the newest
 #                    UPSTREAM_REFS_KEEP of the others; a failure is only a warning.
 #
 # Environment: FORK_PUSH_TOKEN, FORK_PUSH_ENVIRONMENT (the GitHub Environment that should hold the
 # token; named when it is missing), REPOSITORY (owner/name; GITHUB_REPOSITORY in a run), PUSH_URL
-# (default https://github.com/$REPOSITORY.git), SERIES_BRANCH (default main), BASE_TAG (advance),
+# (default https://github.com/$REPOSITORY.git), SERIES_BRANCH (default main), SERIES_HEAD (cleanup), BASE_TAG (advance),
 # REPORT. Output (candidate_pushed, moved, backup_tag) goes to $GITHUB_OUTPUT, else stdout.
 #
 # The token reaches git through GIT_CONFIG_* variables as an HTTP header: never in a URL, a command
@@ -126,7 +126,7 @@ prune_upstream_refs() { # prune_upstream_refs contained|bound [TAG]: see cleanup
     # ls-remote matches by suffix: a branch or tag named like keep/refs/fork-follow/upstream/x is not ours.
     [[ "$ref" == "$UPSTREAM_REF_PREFIX"* ]] || continue
     # Only a commit the series has: one this checkout does not know is kept.
-    if [[ "$mode" == contained ]] && git merge-base --is-ancestor "$sha" HEAD 2> /dev/null; then
+    if [[ "$mode" == contained ]] && git merge-base --is-ancestor "$sha" "${SERIES_HEAD:-HEAD}" 2> /dev/null; then
       delete_upstream_ref "$ref" "$sha" "the series contains it"
     else
       others+=("$ref $sha")
@@ -196,7 +196,7 @@ cmd_advance() {
   fi
   [[ "$now" == "$prev" ]] \
     || die "$SERIES_BRANCH moved since the plan (now ${now:-missing}, planned from ${prev:0:12}), so it was not moved to ${sha:0:12}." \
-      "A fork pull request merged meanwhile, or someone pushed it. The next run rebases again with that change."
+      "A fork pull request merged meanwhile, or someone pushed it. Start a new run of the workflow the same way (with the same series_ref and series_sha, if it had them), not a re-run, which keeps this run's older commit: the new run brings the change in."
   backup="fork-follow/pre-$BASE_TAG-${prev:0:12}"
   git push "$PUSH_URL" "$prev:refs/tags/$backup" > /dev/null 2> "$err" \
     || die "Could not keep the old series ${prev:0:12} as tag $backup, so $SERIES_BRANCH was not moved. git said:" "$(git_said)"

@@ -1442,6 +1442,262 @@ deleted_on_refs() { # the fork's branches and tags whose tree holds upstream's c
 }
 check "push: a stopped follow keeps upstream's commit on no branch or tag, so no workflow file the fork deletes is on one" \
   eval '[[ -n "$(out upstream_commit)" && "$(ref_at "$(out upstream_tag)")" == "$(out upstream_commit)" && -z "$(deleted_on_refs)" ]]'
+# --- a prepared series: the input series_ref -------------------------------------------------------
+# The series conflicts with v0.1.10 (u3.txt; own.txt is the fork's), so a person rebased it on the branch `prepared`. The plan takes
+# that branch, adds what main gained, and the run tests, releases and moves main as after a rebase.
+# approval_commit LINE...: main plus .github/fork-follow-approved.txt holding LINEs, not on main: the
+# commit of an older run (RUN_SHA: a re-run, or a run queued before main changed), whose approval list
+# the plan reads along with main's.
+approval_commit() {
+  (cd "$root/work" && export GIT_INDEX_FILE="$root/approval.index" && rm -f "$GIT_INDEX_FILE" && git read-tree main \
+    && git update-index --add --cacheinfo "100644,$(printf '%s\n' "$@" | git hash-object -w --stdin),.github/fork-follow-approved.txt" \
+    && git commit-tree "$(git write-tree)" -p main -m "fork: approve")
+}
+# approve SHA SYNCED: the approval pull request merges: main's list gains "SHA SYNCED test" (commit
+# "fork: approve"). main_was follows main: the approval is the state the run starts from.
+# The line goes in a variable, so the shell text gain runs is literal (actions-disable-guard reads it).
+approve() {
+  local approval="$1 $2 test"
+  gain "fork: approve" 'echo "$approval" >> .github/fork-follow-approved.txt' && main_was="$(series)"
+}
+approved_on_main() { git -C "$root/work" show "main:.github/fork-follow-approved.txt" 2> /dev/null | grep "^$1 " > /dev/null; }
+# land [REF [SHA [SYNCED]]]: a new run (RUN_SHA is main's head) with series_ref REF (prepared) and
+# series_sha SHA (its head), which main approves as up to date with main at SYNCED (main now) unless
+# it approves SHA already. A landing therefore also brings main's "fork: approve" commit along.
+land() {
+  local ref="${1:-prepared}" sha synced
+  sha="${2-$(series "$ref")}" synced="${3:-$(git -C "$root/work" rev-parse main)}"
+  [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]] || approved_on_main "$sha" || approve "$sha" "$synced"
+  RUN_SHA="$(git -C "$root/work" rev-parse main)" SERIES_REF="$ref" SERIES_SHA="$sha" plan
+}
+# taken: the candidate is the prepared branch as it is, plus main's approval commit.
+taken() {
+  [[ "$(git -C "$root/work" rev-parse "$(out candidate)^")" == "$prepared_was" \
+    && "$(git -C "$root/work" log -1 --format=%s "$(out candidate)")" == "fork: approve" ]]
+}
+gain() { work git checkout -q main && fork_commit "$@"; } # gain MESSAGE CMD...: a pull request merged to main
+on_prepared() { # on_prepared CMD...: CMD on the branch, pushed; main checked out again
+  (cd "$root/work" && git checkout -q prepared && eval "$*" && git push -q --force origin prepared; git checkout -q main) > /dev/null 2>&1
+}
+prepared_series() {
+  new_upstream
+  new_fork v0.1.9
+  fork_commit "fork: edit u3" 'echo fork > u3.txt && echo own > own.txt'
+  (cd "$root/work" && git branch -q prepared v0.1.10 && git push -q --force origin prepared) > /dev/null 2>&1
+  on_prepared 'git cherry-pick main~1 && { git cherry-pick main || { git checkout -q --ours u3.txt && git add -A && GIT_EDITOR=true git cherry-pick --continue; }; }'
+}
+# not_planned: the plan stopped, and main, the branch and the checkout are as they were.
+not_planned() { [[ -z "$(out action)" && "$(series)" == "$main_was" && "$(series prepared)" == "$prepared_was" && "$(work_head)" == "$main_was" ]]; }
+note_state() { main_was="$(series)" prepared_was="$(series prepared)"; }
+subjects() { git -C "$root/work" log --reverse --format=%s "v0.1.10..$1" | paste -sd, -; }
+
+prepared_series
+note_state
+plan
+check "land: without series_ref the series conflicts, and the report says to land a prepared branch" \
+  eval '[[ -z "$(out action)" ]] && has "fork-follow.yml --repo me/t3code -f series_ref=" "$root/report.md" && hasnt "force-with-lease" "$root/report.md"'
+work git checkout -q main
+land
+check "land: the prepared branch is the candidate, as it is (plus main's approval), to release before main moves to it" \
+  eval 'action_is rebase && taken && [[ "$(out previous_head)" == "$main_was" && "$(out base_tag)" == v0.1.10 \
+    && "$(out previous_tag)" == v0.1.9 && "$(out series_ref)" == prepared && "$(series)" == "$main_was" ]]'
+check "land: the series is checked out again, so the steps with the token run its scripts" eval '[[ "$(work_head)" == "$main_was" ]]'
+# A run that stopped after the release: the tag alone is no proof of a test, so it never skips one.
+fork_tag v0.1.10-fork.1 "$(out candidate)"
+land
+check "land: a release tag on the same files does not skip the test and release" \
+  eval 'action_is rebase && taken && [[ -z "$(out released_tag)" ]]'
+# The next nightly does not matter: the branch lands where it was prepared.
+up_release v0.1.11 'echo u5 > u3.txt'
+land
+check "land: a newer upstream release does not change where the prepared branch lands" \
+  eval 'action_is rebase && taken && [[ "$(out base_tag)" == v0.1.10 ]]'
+
+# main gained commits since the branch was made; one of them is on the branch already.
+prepared_series
+gain "fork: gained one" 'echo one > one.txt'
+on_prepared 'git cherry-pick main'
+gain "fork: gained two" 'echo two > two.txt'
+note_state
+land
+check "land: what main gained is added on top of the branch, once, with its author and date" \
+  eval 'action_is rebase && [[ "$(out previous_head)" == "$main_was" && "$(git -C "$root/work" rev-parse "$(out candidate)~2")" == "$prepared_was" \
+    && "$(subjects "$(out candidate)")" == "fork: own change,fork: edit u3,fork: gained one,fork: gained two,fork: approve" \
+    && "$(git -C "$root/work" log -1 --format=%at,%an,%s "$(out candidate)")" == "$(git -C "$root/work" log -1 --format=%at,%an,%s main)" ]]'
+check "land: the run's summary names what was added" has "added [0-9a-f]* fork: gained two" "$root/summary.md"
+# The lease is lost: a pull request merges while the release runs.
+released="$(out candidate)"
+gain "fork: merged meanwhile" 'echo three > three.txt'
+note_state
+rm -f "$root/report.md"
+check "land: main moved during the release -> not moved, no backup tag, the reason says to start again the same way" \
+  eval '! push advance "$(out previous_head)" "$released" && [[ "$(series)" == "$main_was" ]] && has "with the same series_ref" "$root/report.md" \
+    && [[ -z "$(git -C "$root/gh/me/t3code.git" tag -l "fork-follow/pre-*")" ]]'
+land
+released="$(out candidate)"
+check "land: the next run brings that change in too" \
+  eval 'action_is rebase && [[ "$(out previous_head)" == "$main_was" && "$(subjects "$released")" == *"fork: gained two,fork: approve,fork: merged meanwhile" ]]'
+# Stopped after the backup tag, before main moved: the tag is there already.
+work git push -q origin "$main_was:refs/tags/fork-follow/pre-v0.1.10-${main_was:0:12}"
+check "land: the move keeps the old main as a tag, also when a stopped run made that tag" \
+  eval 'push advance "$main_was" "$released" && [[ "$(series)" == "$released" \
+    && "$(git -C "$root/gh/me/t3code.git" rev-parse "refs/tags/fork-follow/pre-v0.1.10-${main_was:0:12}")" == "$main_was" ]]'
+work git checkout -q -B main "$released"
+fork_tag v0.1.10-fork.1 "$released"
+land
+check "land: run again after it landed -> nothing to land, an ordinary plan" \
+  eval 'action_is none && [[ -z "$(out series_ref)" && "$(out candidate)" == "$released" ]] && has "nothing to land" "$root/out"'
+
+# Conflicts: every file of every missing commit, not only the first one's.
+prepared_series
+on_prepared 'echo fitted | tee own.txt > feature.txt && git commit -q -a -m "fork: fit to v0.1.10"'
+gain "fork: new feature" 'echo new > feature.txt'
+gain "fork: clean one" 'echo clean > clean.txt'
+gain "fork: new own" 'echo new > own.txt'
+note_state
+land
+check "land: a conflict with what main gained stops the plan and moves nothing" \
+  eval 'not_planned && has "stopped at: [0-9a-f]* fork: new feature" "$root/report.md"'
+check "land: the conflict report names every conflicting file and has the key the issue goes by" \
+  eval 'has "^    feature.txt$" "$root/report.md" && has "^    own.txt$" "$root/report.md" && hasnt "^    clean.txt$" "$root/report.md" \
+    && has "all files to resolve; 2)" "$root/report.md" && grep -qE "^<!-- fork-follow-conflicts: [0-9a-f]+ -->$" "$root/report.md"'
+on_prepared 'git commit -q --allow-empty -C main~3 && git commit -q --allow-empty -C main~1'
+land
+check "land: an empty commit with the same author, date and subject leaves a commit out on purpose" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):feature.txt")" == fitted && "$(git -C "$root/work" show "$(out candidate):clean.txt")" == clean ]]'
+
+# Reverted and picked again: the second copy looks like the first and must still come along.
+prepared_series
+gain "fork: twice" 'echo twice > twice.txt'
+on_prepared 'git cherry-pick main'
+gain "fork: back out" 'git rm -q twice.txt'
+on_prepared 'git cherry-pick main'
+(cd "$root/work" && git cherry-pick main~1 && git push -q origin main) > /dev/null 2>&1
+land
+check "land: a commit main picked a second time after a revert is not taken for the first one" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):twice.txt")" == twice ]]'
+
+# The workflow's checkout is a partial clone.
+prepared_series
+gain "fork: gained one" 'echo one >> feature.txt'
+partial_fork
+land
+check "land: a partial clone brings the branch up to date" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):feature.txt")" == $'"'"'feature\none'"'"' ]]'
+
+# No such branch, a name that is none, a tag or commit id, and a branch that would go back.
+prepared_series
+note_state
+land gone "$prepared_was"
+check "land: a branch that is not there is refused, nothing moved" \
+  eval 'not_planned && has "Could not fetch the prepared series, the branch gone" "$root/report.md" && has "without series_ref" "$root/report.md"'
+land 'a..b'
+check "land: a name git does not allow is refused" eval 'not_planned && has "is not a branch name" "$root/report.md"'
+fork_tag v9.9.9 prepared
+for ref in v9.9.9 "$prepared_was"; do
+  land "$ref" "$prepared_was"
+  check "land: only a branch can be landed, not ${ref/$prepared_was/a commit id}" eval 'not_planned && has "Could not fetch the prepared series" "$root/report.md"'
+done
+new_upstream
+new_fork v0.1.10
+(cd "$root/work" && git checkout -q -b prepared v0.1.9 && git cherry-pick main && git push -q origin prepared; git checkout -q main) > /dev/null 2>&1
+note_state
+land
+check "land: a branch on an older upstream release than main is refused" eval 'not_planned && has "older than v0.1.10" "$root/report.md"'
+
+# The plan's job holds the push token: no file of the branch is run there.
+prepared_series
+on_prepared 'for f in .github/scripts/*; do echo "require(\"node:fs\").writeFileSync(\"$root/branch-ran\", \"\")" > "$f"; done; git commit -q -a -m "fork: other checks"'
+rm -f "$root/branch-ran"
+land
+check "land: the series' own checks judge the branch, never the branch's copies" eval 'action_is rebase && [[ ! -e "$root/branch-ran" ]]'
+# The jobs with the push token check out only the series branch's commits (the run's, the series head,
+# the one the plan read), never the candidate, so none of the branch's files runs with the token.
+token_jobs() { # "<job> <its checkout REF>" for each job of fork-follow.yml that gets FORK_PUSH_TOKEN, and the job's git checkouts
+  awk '/^  [a-z_-]+:$/ { job = $1 } job && /^ +REF: / && !(job in ref) { r = $0; sub(/^ +REF: /, "", r); ref[job] = r }
+    job && /git (checkout|switch)/ { n[job]++ } /secrets\.FORK_PUSH_TOKEN/ { tok[job] = 1 }
+    END { for (j in tok) print j, n[j] + 0, ref[j] }' "$dir/../workflows/fork-follow.yml" | sort
+}
+check "land: the jobs holding the push token never check out the candidate, so its scripts never run with the token" \
+  eval '[[ "$(token_jobs)" == "advance: 1 \${{ needs.plan.outputs.previous_head }}"$'"'"'\n'"'"'"guard: 1 \${{ github.sha }}"$'"'"'\n'"'"'"plan: 1 \${{ env.SERIES_BRANCH }}" ]]'
+
+# Only the approved head lands: series_sha must be the branch head, and the run's commit must approve it.
+prepared_series
+note_state
+land prepared "$main_was"
+check "land: a branch head other than series_sha is refused, nothing moved" \
+  eval 'not_planned && has "not at series_sha" "$root/report.md"'
+SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: a head no approval names is refused, nothing moved" \
+  eval 'not_planned && has "No review approved the prepared series prepared" "$root/report.md"'
+
+# An approval withdrawn on main after a run began: "Re-run all jobs", or a run queued behind the
+# concurrency group, keeps its old commit (RUN_SHA), whose list still names the branch. The plan also
+# reads main's head, which the run would move, and refuses.
+prepared_series
+note_state
+approve "$prepared_was" "$main_was"
+old_run="$main_was"
+gain "fork: withdraw" 'git rm -q .github/fork-follow-approved.txt'
+note_state
+RUN_SHA="$old_run" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: an approval withdrawn on main after the run's commit (re-run or queued run) is refused, nothing moved" \
+  eval 'not_planned && has "was withdrawn" "$root/report.md" && has "not a re-run" "$root/report.md" && hasnt "No review approved" "$root/report.md"'
+gain "fork: withdraw by comment" 'printf "# %s %s withdrawn\n" "$prepared_was" "$old_run" > .github/fork-follow-approved.txt'
+note_state
+RUN_SHA="$old_run" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: an approval commented out on main is withdrawn too, nothing moved" eval 'not_planned && has "was withdrawn" "$root/report.md"'
+# Changed on main: the line names another series commit now. Only the series head's list counts, and the two differ.
+synced_now="$(series)"
+gain "fork: approve again" 'echo "$prepared_was $synced_now test" > .github/fork-follow-approved.txt'
+note_state
+RUN_SHA="$old_run" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: an approval changed on main since the run's commit is refused, nothing moved" \
+  eval 'not_planned && has "changed: at this run" "$root/report.md"'
+# The other way round: approved on main only after the run's commit (a re-run of an older run).
+RUN_SHA="$(approval_commit "# nothing yet")" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: an approval only on main, not at the run's commit, is refused, nothing moved" \
+  eval 'not_planned && has "No review approved the prepared series prepared" "$root/report.md"'
+# A fresh run of main's head lands it: the same line at both.
+RUN_SHA="$(series)" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: a new run after the approval came back lands it" action_is rebase
+work git checkout -q main
+# Two lines for the head with different series commits: which one the review meant cannot be told.
+gain "fork: second line" 'echo "$prepared_was $old_run other" >> .github/fork-follow-approved.txt'
+note_state
+land
+check "land: two approval lines for one head with different series commits are refused, nothing moved" \
+  eval 'not_planned && has "on more than one line" "$root/report.md"'
+# A line that is not two full commit ids makes the whole list unreadable.
+gain "fork: malformed" 'echo "${prepared_was:0:12} $old_run short" > .github/fork-follow-approved.txt'
+note_state
+land
+check "land: a malformed approval line is refused, nothing moved" \
+  eval 'not_planned && has "has lines that are not" "$root/report.md"'
+# main was rewritten: the series commit the line names is no longer in it.
+gone="$(git -C "$root/work" commit-tree "main^{tree}" -p main -m "fork: rewritten away")"
+gain "fork: approve a rewritten main" 'echo "$prepared_was $gone test" > .github/fork-follow-approved.txt'
+note_state
+land
+check "land: an approval whose series commit main no longer has (main rewritten) is refused, nothing moved" \
+  eval 'not_planned && has "which the series (at [0-9a-f]*) does not contain" "$root/report.md"'
+# series_sha alone names no branch; an ordinary run in its place could release.
+SERIES_SHA="$prepared_was" plan
+check "plan: series_sha without series_ref is refused, nothing planned" \
+  eval 'not_planned && has "series_sha is given without series_ref" "$root/report.md"'
+
+# A commit the branch took from a pull request, amended before it merged (same author, date and
+# subject): after the main commit the approval names, it is added, never matched to the old copy.
+prepared_series
+synced_at="$(series)"
+(cd "$root/work" && git checkout -q -b pr main && echo first > amended.txt && git add amended.txt && git commit -q -m "fork: amended later" \
+  && git checkout -q prepared && git cherry-pick pr && git push -q --force origin prepared \
+  && git checkout -q pr && echo second > amended.txt && git commit -q -a --amend --no-edit \
+  && git checkout -q main && git cherry-pick pr && git push -q origin main) > /dev/null 2>&1
+note_state
+land prepared "$prepared_was" "$synced_at"
+check "land: a main commit amended after the branch took it is not skipped: it stops the plan, nothing moved" \
+  eval 'not_planned && has "stopped at: [0-9a-f]* fork: amended later" "$root/report.md" && has "^    amended.txt$" "$root/report.md"'
 unset FORK_PUSH_TOKEN
 
 # --- guard: fork-follow-guard.sh -----------------------------------------------------------------
@@ -1651,6 +1907,10 @@ check "report: a published <nightly>.fork.1 at the candidate is named as publish
   has "v0.1.10-nightly.20261113.1004.fork.1 \*\*published\*\*" "$root/summary.md"
 work git reset -q --hard "$cand"
 rm -rf "$root/reports" && mkdir -p "$root/reports"
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure ADVANCE_RESULT=skipped SERIES_REF=prepared \
+  SERIES_SHA=0123456789abcdef0123456789abcdef01234567
+check "report: a run that lands a prepared series names the branch and its approved head" \
+  has 'Plan: Bring the prepared series `prepared` up to date (approved head 0123456789ab)' "$root/summary.md"
 report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure ADVANCE_RESULT=skipped \
   BASE_TAG=v0.1.11 PREVIOUS_HEAD="$prev" CANDIDATE="$(git -C "$root/work" rev-parse HEAD~1)"
 check "report: a failed release with no tag -> 'none published', read from the repository" \
@@ -1790,6 +2050,8 @@ check "workflow: advance's if: is a conjunction (no top-level ||) of the plan's 
 # swallow one (continue-on-error, || true, || :, ; true, set +e, a trap, an if:, another shell, BASH_ENV).
 check "workflow: the move step runs only when the checks before it passed (no if:)" \
   eval 'awk "/- name: Move the series branch/ { s = 1; next } s && /^      - / { exit } s && /^        if:/ { bad = 1 } END { exit bad }" <<< "$advance_job"'
+check "workflow: series_ref and series_sha reach the plan as environment values only, never as text in a command" \
+  eval '[[ "$(grep -F "inputs." "$workflow")" == "          SERIES_REF: \${{ inputs.series_ref }}"$'"'"'\n'"'"'"          SERIES_SHA: \${{ inputs.series_sha }}" ]] && grep -qF "SERIES_REF: \${{ inputs.series_ref }}" <<< "$(sed -n "/^  plan:/,/^  release:/p" "$workflow")" && grep -qF "SERIES_SHA: \${{ inputs.series_sha }}" <<< "$(sed -n "/^  plan:/,/^  release:/p" "$workflow")"'
 check "workflow: action none or release deletes a leftover candidate branch" \
   eval 'grep -q "fork-follow-push.sh cleanup" <<< "$(grep -B2 -A3 "action == .none. || steps.plan.outputs.action == .release." "$workflow")"'
 check "workflow: the last sweep reports runs since the run began" \
