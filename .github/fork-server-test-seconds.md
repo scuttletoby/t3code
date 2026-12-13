@@ -11,6 +11,24 @@ the same way, longest first onto the lightest shard, ties by name. It uses
 `.github/fork-server-test-seconds.json` for the weights and prints one shard's files, and the Test
 step passes exactly those files to `test:cached`. Upstream's files are not changed.
 
+## Pull requests: `--changed=<commit>`
+
+On a pull request the step passes `--changed=<base>` and the script prints only the shard's files the change
+reaches: those vitest's own `--changed` picks (by imports), plus every test that imports a file counted as changed
+because it opens a changed file by path. The script finds those reads in every code file under `apps/server` and
+`packages` (oxc's parser), from `import.meta.url`/`dirname`/`filename` and `__dirname`/`__filename`:
+
+- a fixture, a recorded transcript or a source read as text: the reader counts when that file changes;
+- a script it starts (`bin.ts`, `acp-mock-agent.ts`): also when what the script imports changes. For production
+  code that starts a script (`DocumentText.ts` starts `bin.ts`, the whole server), that case runs only the tests
+  that import it themselves;
+- a folder (a path with a part worked out at run time): when anything under it changes;
+- a path the scan cannot tell: the reader counts on every change, unless the script's `DECLARED_READS` names the
+  folders it reads.
+
+`apps/server/src/fork/serverTestReads.test.ts` pins the scan. A read the scan cannot see (a path made from
+`process.cwd()`, or from a value another module hands in) is not followed; Fork tests daily runs every file.
+
 ## What the table holds
 
 - `files`: each file's cost in seconds, keyed relative to `apps/server` as upstream's table is. A

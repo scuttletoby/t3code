@@ -30,11 +30,10 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                steps (one right before start, a fresh one right before finish: a token lasts an hour),
                and the tokens reach only the start step and the finish step (the last). No other fork
                workflow names the key.
-  secret-scan  fork-secret-scan.yml runs on every push (no branch, tag or path filter) on its own,
-               with no concurrency group (workflow or job), so a newer push never cancels the scan of
-               an older head (a pull request's head is a pushed branch: its push run stands in for a
-               pull_request run of its own, #1090); fork-tests.yml's `secrets` job calls it (the
-               check a ruleset requires), and no other fork workflow runs the scan script. Its scan
+  secret-scan  fork-secret-scan.yml runs on every push to main only (#1858: a pull request's own scan and
+               the daily sweep read every other tip), with no concurrency group (workflow or job);
+               fork-tests.yml's `secrets` job calls it (the check a ruleset requires), and no other fork
+               workflow runs the scan script. Its scan
                step runs the script read from the default branch's tip (CONFIG_BRANCH), never the
                checkout's copy. In the job that scans, no step runs the checkout's code (only the
                pinned checkout action and steps that run no workspace file or interpreter), nothing
@@ -130,6 +129,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -346,8 +346,8 @@ mutants = {
     "fork_ci_result skipped on outside pull requests (guard && (always()))":
         set_if("fork_ci_result", "${{ " + PR_GUARD + " && (always()) }}"),
     "fork_ci_result not needing outside_pr": lambda wf: wf["jobs"]["fork_ci_result"]["needs"].remove("outside_pr"),
-    "fork_ci_result not needing a job (action_tests)":
-        lambda wf: wf["jobs"]["fork_ci_result"]["needs"].remove("action_tests"),
+    "fork_ci_result not needing a job (tooling_tests)":
+        lambda wf: wf["jobs"]["fork_ci_result"]["needs"].remove("tooling_tests"),
     "a new guarded job fork_ci_result does not need":
         lambda wf: wf["jobs"].__setitem__("extra", {"if": "${{ " + PR_GUARD + " }}", "runs-on": "ubuntu-24.04"}),
     "fork_ci_result without its outside refusal": lambda wf: wf["jobs"]["fork_ci_result"]["steps"][0].__setitem__(
@@ -1158,7 +1158,6 @@ for label, mutate in gate_mutants.items():
 # --- secret-scan -------------------------------------------------------------------------------
 SCAN_FILE = "fork-secret-scan.yml"
 SCAN_CALL = "./.github/workflows/" + SCAN_FILE
-SCAN_TEST = "${{ needs.changes.outputs.secret_tests != 'false' }}"
 SWEEP_FILE = "fork-secret-sweep.yml"
 # The default branch: from the event, or for a schedule (whose payload may have no repository, and which
 # runs on the default branch) the ref's name.
@@ -1350,7 +1349,7 @@ with open(dst, "xb") as f:
 EOF
 rm -f -- "$zip"
 echo "read=found" >> "${GITHUB_OUTPUT:?}"
-echo "::notice title=Secret scan::the sweep's record from run $from: $(($(wc -l < "$dir/deleted-tips") - 1)) deleted tip(s) a scan read"
+echo "::notice title=Secret scan::the sweep's record from run $from: $(($(wc -l < "$dir/deleted-tips") - 1)) tip(s) a scan read"
 '''
 RECORD_STEPS = {
     "read": {"id": "read",
@@ -1629,6 +1628,22 @@ done
 mv -f -- "$record.new" "$record"
 echo "record=written" >> "${GITHUB_OUTPUT:?}"
 }
+# lookup ARG...: one GitHub API call of the lookups below, tried again after a server or connection error: a
+# sweep makes hundreds, and one HTTP 502 failed the whole sweep. Any other failure (a rate limit) is final.
+lookup() {
+local answer wait
+for wait in ${LOOKUP_WAITS:-5 15 30} last; do
+if answer="$(GH_TOKEN="$LOOKUP_TOKEN" gh api "$@" 2> "${RUNNER_TEMP:?}/lookup-error")"; then
+printf '%s\n' "$answer"
+return 0
+fi
+cat -- "${RUNNER_TEMP:?}/lookup-error" >&2
+if [[ "$wait" == last ]] || ! grep -qiE 'HTTP 5[0-9][0-9]|connection reset|timeout|unexpected EOF' "${RUNNER_TEMP:?}/lookup-error"; then
+return 1
+fi
+sleep "$wait"
+done
+}
 # Which deleted tips a scan read: on the record as read, no lookup (a scan read it for
 # good); on the reviewed list, none either (no evidence needed); any other, the runs that
 # had it as their head commit, one whose secret-scan job succeeded (fork-secret-scan.yml's
@@ -1651,7 +1666,7 @@ echo "::error::Secret scan: this step passed 100 minutes before the lookups of d
 [[ -z "$partial" ]] || keep
 exit 2
 fi
-if ! runs="$(GH_TOKEN="$LOOKUP_TOKEN" TIP="$tip" gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/runs" \
+if ! runs="$(TIP="$tip" lookup --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/runs" \
 -f head_sha="$tip" -f per_page=100 --jq '.workflow_runs[] |
 if .head_sha != env.TIP then error("not the asked commit") else . end |
 select(.path == ".github/workflows/fork-secret-scan.yml" or .path == ".github/workflows/fork-tests.yml") | .id')"; then
@@ -1662,7 +1677,7 @@ fi
 mapfile -t ids <<< "$runs"
 for id in "${ids[@]}"; do
 [[ "$id" =~ ^[0-9]+$ ]] || continue
-if ! scanned="$(GH_TOKEN="$LOOKUP_TOKEN" TIP="$tip" gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+if ! scanned="$(TIP="$tip" lookup --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
 -f filter=all -f per_page=100 --jq '.jobs[] | select(.head_sha == env.TIP and .conclusion == "success" and
 (.name == "Secret scan" or .name == "Secret scan / Secret scan")) | .id')"; then
 echo "::error::Secret scan: cannot list the jobs of run $id of deleted tip $tip, so whether a scan read it is unknown. $again" >&2
@@ -1705,6 +1720,18 @@ echo "::error::Secret scan: the default branch's scan script reads the lists onl
 exit 2
 fi
 bash "${RUNNER_TEMP:?}/scan-from-default-branch.sh"
+# The scan passed, so it read every listed tip it could: the sweep's record keeps those too, not only the deleted
+# ones. When GitHub deletes one later, the next sweep knows it was read and looks nothing up (a tip no
+# pull request had leaves no other trace). Written whole, then renamed, as `keep` does.
+if [[ -n "${record:-}" && -f "$record" ]]; then
+declare -A is_deleted=()
+for tip in "${deleted[@]}"; do is_deleted[$tip]=1; done
+{
+cat -- "$record"
+for tip in "${tips[@]}"; do [[ -n "${is_deleted[$tip]:-}" ]] || echo "$tip scanned"; done
+} > "$record.new"
+mv -f -- "$record.new" "$record"
+fi
 '''
 
 
@@ -1765,78 +1792,60 @@ def lookup_problems(scan):
     return problems
 
 
-def run_context(event_name, ref="refs/heads/main", test=None, deleted=False, pr_repo=None):
+def run_context(event_name, ref="refs/heads/main", deleted=False, pr_repo=None):
     event = {"repository": {"default_branch": "main"}, "deleted": deleted}
     if pr_repo:
         event["pull_request"] = {"head": {"repo": {"full_name": pr_repo}}}
     return {"github": {"event_name": event_name, "ref": ref, "repository": HOME_REPO, "repository_id": HOME_ID,
-                       "event": event},
-            "inputs": {"test": test} if test is not None else {}}
+                       "event": event}, "inputs": {}}
 
 
-# Which kinds of run each job of the scan workflow runs for: (context, scan job, tests job). The
-# scan: every push but the default branch's own and a deletion (fork-tests.yml calls it with `test`
-# for the default branch), every pull request of this repository, the call with `test`, the sweep.
-# Its tests: only the call with `test`.
+# Which kinds of run the scan job runs for: a push to the default branch, every pull request of this repository (its
+# own run's call), the sweep.
 SCAN_RUNS = {
-    "a push to a branch": (run_context("push", "refs/heads/feature"), True, False),
-    "a push of a tag": (run_context("push", "refs/tags/v1"), True, False),
-    "a push to the default branch (fork-tests.yml scans it)": (run_context("push"), False, False),
-    "a branch deletion": (run_context("push", "refs/heads/feature", deleted=True), False, False),
-    "fork-tests.yml's call on a push to the default branch": (run_context("push", test=True), True, True),
-    "a pull request from this repository": (run_context("pull_request", pr_repo=HOME_REPO), True, False),
-    "fork-tests.yml's call on a pull request": (
-        run_context("pull_request", pr_repo=HOME_REPO, test=True), True, True),
-    "a pull request from another fork": (run_context("pull_request", pr_repo="other/repo"), False, False),
-    "the daily schedule": (run_context("schedule"), True, False),
-    "a manual sweep (workflow_dispatch)": (run_context("workflow_dispatch", "refs/heads/feature"), True, False),
+    "a push to the default branch": (run_context("push"), True),
+    "a push to another branch": (run_context("push", "refs/heads/feature"), False),
+    "a push of a tag": (run_context("push", "refs/tags/v1"), False),
+    "the default branch's deletion": (run_context("push", deleted=True), False),
+    "a pull request from this repository": (run_context("pull_request", pr_repo=HOME_REPO), True),
+    "a pull request from another fork": (run_context("pull_request", pr_repo="other/repo"), False),
+    "the daily schedule": (run_context("schedule"), True),
+    "a manual sweep (workflow_dispatch)": (run_context("workflow_dispatch", "refs/heads/feature"), True),
 }
 
 
 def scan_if_problems(scan):
     problems = []
-    jobs = scan.get("jobs") or {}
-    scan_job = next((j for j, job in jobs.items()
-                     if any("scan-from-default-branch" in str(s.get("run", "")) for s in job.get("steps") or [])), None)
-    test_job = next((j for j, job in jobs.items()
-                     if any("fork-secret-scan.test.sh" in str(s.get("run", "")) for s in job.get("steps") or [])), None)
-    if test_job is None:
-        problems.append(f"{SCAN_FILE}: no job runs the scan's tests")
-    for j, index in ((scan_job, 1), (test_job, 2)):
-        if j is None:
+    for j, job in (scan.get("jobs") or {}).items():
+        if not any("scan-from-default-branch" in str(s.get("run", "")) for s in job.get("steps") or []):
             continue
-        for label, values in SCAN_RUNS.items():
-            ctx, want = values[0], values[index]
+        for label, (ctx, want) in SCAN_RUNS.items():
             try:
-                got = gh_eval(expression(jobs[j].get("if", "true")), ctx)
+                got = gh_eval(expression(job.get("if", "true")), ctx)
             except ValueError as e:
                 problems.append(f"{SCAN_FILE}/{j}: if: cannot be evaluated ({e})")
                 break
-            if got != want:
+            if bool(got) != want:
                 problems.append(f"{SCAN_FILE}/{j}: {'runs' if got else 'does not run'} on {label}")
     return problems
 
 
-def tests_job_problems(scan):
-    """The job that runs the scan's tests: exactly that script against the installed gitleaks, and
-    nothing in it may fail quietly (c3 of PR #214 round 1: continue-on-error on the job would keep
-    fork-ci-result green with the tests red)."""
+# The scan's own tests: these two steps of fork-tests.yml's tooling job, whole, so neither can fail quietly or test
+# nothing. They leave no record (fork-ci-tests.cjs, PLAIN_STEP) and have the one gate a fork test step may have.
+SECRET_TESTS_JOB, SECRET_TEST = "tooling_tests", ".github/scripts/fork-secret-scan.test.sh"
+SECRET_TESTS_IF = "needs.changes.outputs.secret_tests != 'false'"
+SECRET_TESTS_STEP = {"name": "Secret scan tests", "if": SECRET_TESTS_IF,
+                     "env": {"GITLEAKS_BIN": "${{ runner.temp }}/gitleaks"}, "run": TESTS_RUN}
+
+
+def secret_tests_problems(wfs):
+    job_steps = (((wfs.get("fork-tests.yml") or {}).get("jobs") or {}).get(SECRET_TESTS_JOB) or {}).get("steps") or []
+    install = next((s for _, s in steps(wfs.get(SCAN_FILE) or {}) if s.get("name") == "Install gitleaks"), {})
     problems = []
-    for j, job in (scan.get("jobs") or {}).items():
-        job_steps = job.get("steps") or []
-        runs = [s for s in job_steps if "fork-secret-scan.test.sh" in str(s.get("run", ""))]
-        if not runs:
-            continue
-        if "continue-on-error" in job:
-            problems.append(f"{SCAN_FILE}/{j}: continue-on-error (failed scan tests would pass)")
-        for i, step in enumerate(job_steps):
-            if "continue-on-error" in step:
-                problems.append(f"{SCAN_FILE}/{j} step {i + 1}: continue-on-error (a failed step would pass)")
-        for step in runs:
-            if str(step.get("run", "")).strip() != TESTS_RUN or "if" in step:
-                problems.append(f"{SCAN_FILE}/{j}: the tests step is not exactly `{TESTS_RUN}`")
-            if (step.get("env") or {}).get("GITLEAKS_BIN") != "${{ runner.temp }}/gitleaks":
-                problems.append(f"{SCAN_FILE}/{j}: the tests do not run against the installed gitleaks (GITLEAKS_BIN)")
+    for want in ({**install, "if": SECRET_TESTS_IF}, SECRET_TESTS_STEP):
+        if job_steps.count(want) != 1:
+            problems.append(f"fork-tests.yml/{SECRET_TESTS_JOB}: not exactly one step {want.get('name')!r} in its exact "
+                            f"form (the scan's own tests against the scan's own gitleaks): {json.dumps(want)[:300]}")
     return problems
 
 
@@ -1954,11 +1963,9 @@ def secret_scan_problems(wfs):
     if scan is None:
         return [f"{SCAN_FILE} is missing"]
     on = scan.get(True, scan.get("on"))
-    if "push" not in triggers(scan):
-        problems.append(f"{SCAN_FILE}: no push trigger (a branch is public from its first push)")
-    elif isinstance(on, dict) and set(on.get("push") or {}) & {
-            "branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"}:
-        problems.append(f"{SCAN_FILE}: the push trigger is filtered (every push to any branch is scanned)")
+    if not isinstance(on, dict) or on.get("push") != {"branches": ["main"]}:
+        problems.append(f"{SCAN_FILE}: the push trigger is not exactly every push to main (a pull request's scan and "
+                        "the daily sweep read the rest, #1858)")
     runs = [(j, step) for j, step in steps(scan) if "fork-secret-scan.sh" in str(step.get("run", ""))]
     if not runs:
         problems.append(f"{SCAN_FILE}: no step runs the scan script")
@@ -1976,11 +1983,10 @@ def secret_scan_problems(wfs):
     problems += [f"{SCAN_FILE}: job {j} has a concurrency group"
                  for j, job in (scan.get("jobs") or {}).items() if "concurrency" in job]
     problems += (scan_job_problems(scan) + record_problems(scan) + lookup_problems(scan) + scan_if_problems(scan)
-                 + tests_job_problems(scan))
+                 + secret_tests_problems(wfs))
     caller = ((wfs.get("fork-tests.yml") or {}).get("jobs") or {}).get("secrets") or {}
-    # The scan's own tests: every run, except a pull request none of whose affected tooling tests is one (#1390).
-    if caller.get("uses") != SCAN_CALL or (caller.get("with") or {}).get("test") != SCAN_TEST:
-        problems.append(f"fork-tests.yml: job secrets does not call {SCAN_CALL} with test: {SCAN_TEST}")
+    if caller.get("uses") != SCAN_CALL:
+        problems.append(f"fork-tests.yml: job secrets does not call {SCAN_CALL}")
     if caller.get("needs", "changes") != "changes":
         problems.append("fork-tests.yml: job secrets needs more than changes")
     if not set(caller) <= {"name", "if", "needs", "uses", "with"}:
@@ -1993,8 +1999,8 @@ def secret_scan_problems(wfs):
     return problems
 
 
-check("secret-scan: fork-secret-scan.yml runs on every push, uncancelled, with the default "
-      "branch's script in a job that runs no checkout code; fork-tests.yml calls it with its tests, which "
+check("secret-scan: fork-secret-scan.yml runs on every push to main, uncancelled, with the default "
+      "branch's script in a job that runs no checkout code; fork-tests.yml calls it and runs its tests, which "
       "cannot fail quietly; fork-secret-sweep.yml calls it daily and alerts by issue",
       not secret_scan_problems(real), "; ".join(secret_scan_problems(real)))
 
@@ -2044,6 +2050,10 @@ def scan_step(wfs):
     return next(s for _, s in steps(wfs[SCAN_FILE]) if "scan-from-default-branch" in str(s.get("run", "")))
 
 
+def secret_tests_step(wfs):
+    return next(s for s in wfs["fork-tests.yml"]["jobs"][SECRET_TESTS_JOB]["steps"] if s.get("name") == "Secret scan tests")
+
+
 def read_step(wfs):
     return next((s for s in wfs[SCAN_FILE]["jobs"]["scan"]["steps"] if s.get("name") == READ_RECORD_NAME), None)
 
@@ -2058,10 +2068,10 @@ for label, mutate in {
     "a concurrency group that does not cancel": lambda w: w[SCAN_FILE].__setitem__(
         "concurrency", {"group": "scan", "cancel-in-progress": False}),
     "no push trigger": lambda w: w[SCAN_FILE][True].pop("push"),
-    "a push trigger for main only": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["main"]}),
+    "a push trigger for another branch": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["dev"]}),
     "a push trigger without tags": lambda w: w[SCAN_FILE][True].__setitem__("push", {"branches": ["**"]}),
     "the scan step running the checkout's script": lambda w: scan_step(w).__setitem__(
-        "run", re.sub(r'bash "[^"]*"\s*$', "bash .github/scripts/fork-secret-scan.sh\n", scan_step(w)["run"])),
+        "run", scan_step(w)["run"].replace(SCAN_RUN_LINE, "bash .github/scripts/fork-secret-scan.sh")),
     "the scan step copying the checkout's script": lambda w: scan_step(w).__setitem__(
         "run", scan_step(w)["run"].replace(
             "git show ", "cp ./.github/scripts/fork-secret-scan.sh \"$RUNNER_TEMP/x.sh\"\ngit show ", 1)),
@@ -2071,15 +2081,10 @@ for label, mutate in {
         "CONFIG_BRANCH", "${{ github.head_ref }}"),
     "fork-tests.yml scanning in a step of its own": lambda w: w["fork-tests.yml"]["jobs"].__setitem__(
         "secrets", {"runs-on": "ubuntu-24.04", "steps": [{"run": "bash .github/scripts/fork-secret-scan.sh"}]}),
-    "fork-tests.yml calling it without its tests": lambda w: w["fork-tests.yml"]["jobs"]["secrets"].pop("with"),
-    "fork-tests.yml calling it with its tests off": lambda w: w["fork-tests.yml"]["jobs"]["secrets"]["with"].__setitem__(
-        "test", False),
-    "fork-tests.yml's scan tests on another gate": lambda w: w["fork-tests.yml"]["jobs"]["secrets"]["with"].__setitem__(
-        "test", "${{ needs.changes.outputs.kit_tests != 'false' }}"),
     # s1: nothing from the checkout in the job that scans.
-    "the tests back in the scan job, before the scan": lambda w: before_scan(w, w[SCAN_FILE]["jobs"]["tests"]["steps"][-1]),
+    "the tests back in the scan job, before the scan": lambda w: before_scan(w, SECRET_TESTS_STEP),
     "the tests in the scan job, after the scan": lambda w: w[SCAN_FILE]["jobs"]["scan"]["steps"].append(
-        w[SCAN_FILE]["jobs"]["tests"]["steps"][-1]),
+        SECRET_TESTS_STEP),
     "a local action before the scan": lambda w: before_scan(w, {"uses": "./.github/actions/setup"}),
     "a package install before the scan": lambda w: before_scan(w, {"run": "pnpm install --frozen-lockfile"}),
     "a checkout file run by path before the scan": lambda w: before_scan(w, {"run": "scripts/prepare"}),
@@ -2089,7 +2094,8 @@ for label, mutate in {
     "a scan step that may fail quietly": lambda w: scan_step(w).__setitem__("continue-on-error", True),
     "a scan job that may fail quietly": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__("continue-on-error", True),
     "the scan job needing the tests job": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__("needs", "tests"),
-    "no tests job": lambda w: w[SCAN_FILE]["jobs"].pop("tests"),
+    "fork-tests.yml without the scan's tests": lambda w: w["fork-tests.yml"]["jobs"]["tooling_tests"]["steps"].remove(
+        SECRET_TESTS_STEP),
     # c2: the earlier-heads lookup.
     "a failed earlier-heads lookup ignored (|| true)": lambda w: scan_step(w).__setitem__(
         "run", scan_step(w)["run"].replace("--jq '.[] | .before, .after')\"; then",
@@ -2228,28 +2234,17 @@ for label, mutate in {
     "a sweep without its reset input": lambda w: (w[SWEEP_FILE][True]["workflow_dispatch"] or {}).pop("inputs", None),
     # c2: the jobs' if: as GitHub evaluates it.
     "every push skipped": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__(
-        "if", w[SCAN_FILE]["jobs"]["scan"]["if"].replace("(github.event.deleted ||", "(true || github.event.deleted ||")),
-    "tag pushes skipped": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__(
-        "if", w[SCAN_FILE]["jobs"]["scan"]["if"].replace(
-            "github.event.deleted ||", "github.event.deleted || startsWith(github.ref, 'refs/tags/') ||")),
-    "the default branch's call skipped": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__(
-        "if", w[SCAN_FILE]["jobs"]["scan"]["if"].replace("!inputs.test && ", "")),
+        "if", w[SCAN_FILE]["jobs"]["scan"]["if"].replace("(!github.event.deleted &&", "(false && !github.event.deleted &&")),
+    "every branch's push scanned": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__(
+        "if", w[SCAN_FILE]["jobs"]["scan"]["if"].replace("github.event_name != 'push' ||", "true ||")),
     "the sweep skipped": lambda w: w[SCAN_FILE]["jobs"]["scan"].__setitem__(
         "if", w[SCAN_FILE]["jobs"]["scan"]["if"].replace(
-            "(!(github.event_name == 'push'", "(github.event_name != 'schedule' && !(github.event_name == 'push'")),
-    "the tests job on every pull request": lambda w: w[SCAN_FILE]["jobs"]["tests"].__setitem__(
-        "if", w[SCAN_FILE]["jobs"]["tests"]["if"].replace("(inputs.test)", "(true)")),
-    # c3 of round 1: the tests job, its steps and the call cannot fail quietly or test nothing.
-    "a tests job that may fail quietly": lambda w: w[SCAN_FILE]["jobs"]["tests"].__setitem__("continue-on-error", True),
-    "a tests step that may fail quietly": lambda w: w[SCAN_FILE]["jobs"]["tests"]["steps"][-1].__setitem__(
-        "continue-on-error", True),
-    "a gitleaks install that may fail quietly in the tests job": lambda w: w[SCAN_FILE]["jobs"]["tests"]["steps"][
-        1].__setitem__("continue-on-error", "${{ true }}"),
-    "a tests step that tests nothing (exit 0)": lambda w: w[SCAN_FILE]["jobs"]["tests"]["steps"][-1].__setitem__(
-        "run", "exit 0"),
-    "a tests step that ignores its failure": lambda w: w[SCAN_FILE]["jobs"]["tests"]["steps"][-1].__setitem__(
-        "run", TESTS_RUN + " || true"),
-    "the tests without the real gitleaks": lambda w: w[SCAN_FILE]["jobs"]["tests"]["steps"][-1].pop("env"),
+            "(github.event_name != 'push' ||", "(github.event_name != 'schedule') && (github.event_name != 'push' ||")),
+    # c3 of round 1: the scan's tests and the call cannot fail quietly or test nothing.
+    "a tests step that may fail quietly": lambda w: secret_tests_step(w).__setitem__("continue-on-error", True),
+    "a tests step that ignores its failure": lambda w: secret_tests_step(w).__setitem__("run", TESTS_RUN + " || true"),
+    "the tests without the real gitleaks": lambda w: secret_tests_step(w).pop("env"),
+    "the tests on another gate": lambda w: secret_tests_step(w).__setitem__("if", "false"),
     "fork-tests.yml's scan call that may fail quietly": lambda w: w["fork-tests.yml"]["jobs"]["secrets"].__setitem__(
         "continue-on-error", True),
     # The daily sweep (the gaps no push run covers) and its alert.
@@ -2382,6 +2377,12 @@ case "$*" in
       fi
     done ;;
   *actions/runs*)
+    # FAKE_HICCUP: GitHub answers the first Actions call with a server error, then works.
+    if [[ -n "${FAKE_HICCUP:-}" && ! -e "$GH_LOG.hiccup" ]]; then
+      : > "$GH_LOG.hiccup"
+      echo "gh stub: HTTP 502: Bad Gateway" >&2
+      exit 1
+    fi
     # FAKE_BUDGET: the token's lookups left; past them every Actions call fails, as at a rate limit.
     if [[ -n "${FAKE_BUDGET:-}" ]]; then
       used=$(( $(cat "$GH_LOG.used" 2> /dev/null || echo 0) + 1 ))
@@ -2447,7 +2448,7 @@ def sweep_lookup(dest, old_heads, label, code=None, temp=None, gone=None, scanne
                             "GH_LOG": str(gh_log), "FAKE_GONE": " ".join([sweep_gone, sweep_gone2]) if gone is None else gone,
                             "FAKE_SCANNED": sweep_gone if scanned is None else scanned,
                             "GIT_TRACE": str(trace), "GIT_CEILING_DIRECTORIES": str(sweep_work),
-                            "RECORD_READ": read, **env},
+                            "RECORD_READ": read, "LOOKUP_WAITS": "0 0 0", **env},
                        capture_output=True, text=True)
 
     def listed(name):
@@ -2552,6 +2553,30 @@ s = sweep_lookup(s.temp.parent / "cut", all_heads, "cut-again", temp=cut)
 check("secret-scan e2e: and run again: passes, and the record holds this run's deleted tips only (the old one dropped)",
       s.r.returncode == 0 and s.gone == [sweep_gone] and s.record == first_record and s.output == "record=written\n",
       sweep_detail(s))
+s = sweep_lookup(sweep_clone("hiccup"), all_heads, "hiccup", FAKE_HICCUP="1")
+check("secret-scan e2e: one server error on a lookup is tried again: the sweep passes with the same record",
+      s.r.returncode == 0 and s.gone == [sweep_gone] and s.record == first_record
+      and s.calls.count(f"head_sha={sweep_gone}") == 2, sweep_detail(s))
+
+
+def keep_read_tips(tips, deleted):
+    """The record after a scan of `tips` that passed (the scan step's last part, run alone)."""
+    run = scan_step(real)["run"]
+    start = run.find("# The scan passed, so it read every listed tip")
+    code = run[start:run.find("\nfi\n", start) + 4]
+    record = sweep_work / "keep-record"
+    record.write_text(first_record)
+    words = lambda xs: " ".join(shlex.quote(x) for x in xs)
+    subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                    f"record={shlex.quote(str(record))}; tips=({words(tips)}); deleted=({words(deleted)})\n{code}"],
+                   check=True, capture_output=True, text=True)
+    return record.read_text()
+
+
+check("secret-scan e2e: after a scan that passed, the record also keeps every tip it read, so one GitHub deletes "
+      "later needs no lookup",
+      keep_read_tips([sweep_main, sweep_gone, sweep_vanished[0]], [sweep_gone])
+      == first_record + f"{sweep_main} scanned\n{sweep_vanished[0]} scanned\n")
 s = sweep_lookup(sweep_clone("net"), all_heads, "net", FAKE_NET_FAIL=sweep_gone)
 check("secret-scan e2e (#691): git's fetch of a tip GitHub has no commit for fails for another reason (a network "
       "error): the job fails, the tip is not taken as deleted, no record",
@@ -4008,7 +4033,7 @@ JOB_IFS = {"${{ " + PR_GUARD + " && (!needs.changes.outputs.tested_by) }}",
 # The jobs that run only tooling tests skip on a pull request none of whose affected tooling tests is theirs (#1390:
 # fork-tooling-select.py's gates, each named as its job), or on a push to main whose tree a green full suite already
 # tested (`tested_by`); each only by those gates.
-GATED_JOBS = ("action_tests", "kit_tests", "kit_root_tests")
+GATED_JOBS = ("tooling_tests",)
 GATED_JOB_IFS = {j: "${{ " + PR_GUARD + f" && (needs.changes.outputs.{j} != 'false' && !needs.changes.outputs.tested_by) }}}}" for j in GATED_JOBS}
 TEST_FORMS = (
     "a fork test step's run is only lines of these forms, each optionally ending in 2>&1, with no trailing # comment: "
@@ -4171,12 +4196,10 @@ def test_step_problems(step):
 
 
 # The runner calls each job makes, as read from its accepted test lines: one call per job (two in one job run one after
-# the other). The kits sharded, the composite actions with the fleet walls (about two thirds of the non-kit script
-# tests' time), the rest: each of the three jobs stays well under its time limit.
+# the other): the kits, the composite actions and the fleet walls in the tooling job, the rest beside the lints.
 RUNNER_PARTS = {
     "workflows": [["!fork-kit/", "!fork-ci/", "!.github/scripts/fork-fleet-walls"]],
-    "action_tests": [["fork-ci/", ".github/scripts/fork-fleet-walls"]],
-    "kit_tests": [["fork-kit/"]],
+    "tooling_tests": [["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"]],
 }
 
 
@@ -4243,7 +4266,9 @@ def quiet_problems(wf, tests=RUN_BY_HERE, own_runs=None):
                 problems.append(f"{where}: names GITHUB_ENV, GITHUB_PATH or BASH_ENV in a job with test steps (it "
                                 "changes what a later step's command runs)")
             mention = test_mention(step)
-            if mention:
+            if step == SECRET_TESTS_STEP and j == SECRET_TESTS_JOB:   # pinned whole (secret_tests_problems)
+                ran.add(SECRET_TEST)
+            elif mention:
                 found, step_ran, calls, step_owns = test_step_problems(step)
                 problems += [f"{where}, a test step (its run names `{mention}`): {why}" for why in found]
                 if not found:
@@ -4406,7 +4431,7 @@ check("quiet: no job or step of fork-tests.yml may fail quietly, every test step
       not quiet_problems(fork_tests), "; ".join(quiet_problems(fork_tests)))
 check("quiet: the check sees the fork's test steps (script tests, actions, kit shards, kit as root, lint) and upstream's",
       {j for j, job in fork_tests["jobs"].items() for st in job.get("steps") or []
-       if is_test_step(st)} >= {"workflows", "action_tests", "kit_tests", "kit_root_tests", "lint", "test"})
+       if is_test_step(st)} >= {"workflows", "tooling_tests", "lint", "test"})
 check("quiet: the list's run-by-fork-tests.yml entries are read (the kit-as-root ones, the owned-reads one, "
       "upstream's release checks)",
       {"fork-kit/gh-apps/tests/root.test.py", "fork-kit/heavy/tests/heavy.test.py",
@@ -4420,11 +4445,11 @@ def quiet_mutant(mutate, whole=None, own_runs=None):
 
 HEAVY = "fork-kit/heavy/tests/heavy.test.py"
 ROOT_TEST = "fork-kit/gh-apps/tests/root.test.py"
-KIT = f"node {RUNNER} fork-kit/"
+KIT = f"node {RUNNER} fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls"
 
 
 def heavy_step(jobs):
-    return test_step(jobs, "kit_root_tests", HEAVY)
+    return test_step(jobs, "tooling_tests", HEAVY)
 
 
 def with_heavy(jobs, **step):
@@ -4441,7 +4466,7 @@ def test_step(jobs, job, needle):
 
 
 def kit_run(run):
-    return lambda jobs: test_step(jobs, "kit_tests", RUNNER).__setitem__("run", run)
+    return lambda jobs: test_step(jobs, "tooling_tests", RUNNER).__setitem__("run", run)
 
 
 def heavy_run(run):
@@ -4493,16 +4518,16 @@ def result_step(jobs, name):
 
 
 HEAVY_LINE = next(line for _, line in step_runs(heavy_step(fork_tests["jobs"])) if HEAVY in line)
-ROOT_LINE = next(line for _, line in step_runs(test_step(fork_tests["jobs"], "kit_root_tests", ROOT_TEST)))
+ROOT_LINE = next(line for _, line in step_runs(test_step(fork_tests["jobs"], "tooling_tests", ROOT_TEST)))
 QUIET_REFUSED = {
-    "a kit shard's test step skipped in one shard": lambda jobs: test_step(jobs, "kit_tests", RUNNER)
+    "a kit shard's test step skipped in one shard": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)
         .__setitem__("if", "matrix.shard != 3"),
-    "the kit tests' job with continue-on-error": job_set("kit_tests", "continue-on-error", True),
-    "one kit shard with continue-on-error": job_set("kit_tests", "continue-on-error", "${{ matrix.shard == 3 }}"),
-    "the kit tests as root with continue-on-error": job_set("kit_root_tests", "continue-on-error", True),
-    "a root kit test step with continue-on-error": lambda jobs: test_step(jobs, "kit_root_tests", ROOT_TEST)
+    "the kit tests' job with continue-on-error": job_set("tooling_tests", "continue-on-error", True),
+    "one kit shard with continue-on-error": job_set("tooling_tests", "continue-on-error", "${{ matrix.shard == 3 }}"),
+    "the kit tests as root with continue-on-error": job_set("tooling_tests", "continue-on-error", True),
+    "a root kit test step with continue-on-error": lambda jobs: test_step(jobs, "tooling_tests", ROOT_TEST)
         .__setitem__("continue-on-error", True),
-    "a root kit test step under an if:": lambda jobs: test_step(jobs, "kit_root_tests", ROOT_TEST)
+    "a root kit test step under an if:": lambda jobs: test_step(jobs, "tooling_tests", ROOT_TEST)
         .__setitem__("if", "github.event_name == 'push'"),
     "the script tests' step under an if:": lambda jobs: test_step(jobs, "workflows", RUNNER)
         .__setitem__("if", "always()"),
@@ -4529,16 +4554,16 @@ QUIET_REFUSED = {
     "the heavy test's path only echoed": heavy_run(lambda line: f"echo {HEAVY}"),
     "the heavy test with a working-directory and its full path": lambda jobs: with_heavy(
         jobs, **{"working-directory": "."}),
-    "a listed root kit test no step runs": lambda jobs: test_step(jobs, "kit_root_tests", ROOT_TEST).__setitem__(
+    "a listed root kit test no step runs": lambda jobs: test_step(jobs, "tooling_tests", ROOT_TEST).__setitem__(
         "run", f"echo {ROOT_TEST}"),
     "an upstream test the list says this file runs, run by no step": lambda jobs: test_step(
         jobs, "test", "stage-preview-bundle.test.py").__setitem__("run", "true"),
     # A status hidden after the test, or the test not reached.
     "a kit shard's tests || true": kit_run(f"{KIT} || true"),
     "a kit shard's tests || exit 0 on a continued line": kit_run(f"node {RUNNER} \\\n  fork-kit/ \\\n  || exit 0\n"),
-    "a kit shard's tests under shell: bash {0}, then true": lambda jobs: test_step(jobs, "kit_tests", RUNNER).update(
+    "a kit shard's tests under shell: bash {0}, then true": lambda jobs: test_step(jobs, "tooling_tests", RUNNER).update(
         shell="bash {0}", run=f"{KIT}\ntrue\n"),
-    "a kit shard's tests under shell: sh": lambda jobs: test_step(jobs, "kit_tests", RUNNER).update(shell="sh"),
+    "a kit shard's tests under shell: sh": lambda jobs: test_step(jobs, "tooling_tests", RUNNER).update(shell="sh"),
     "a kit shard's tests; true": kit_run(f"{KIT}; true"),
     "a kit shard's tests;true (no space)": kit_run(f"{KIT};true"),
     "a kit shard's tests && true": kit_run(f"{KIT} && true"),
@@ -4551,7 +4576,7 @@ QUIET_REFUSED = {
     "a heavy step with set +o errexit before its test": heavy_run(lambda line: "set +o errexit\n" + line),
     "a heavy step with a trap that exits 0": heavy_run(lambda line: "trap 'exit 0' EXIT\n" + line),
     "the heavy test || true": heavy_run(lambda line: line + " || true"),
-    "the root kit test under shell: bash {0}": lambda jobs: test_step(jobs, "kit_root_tests", ROOT_TEST)
+    "the root kit test under shell: bash {0}": lambda jobs: test_step(jobs, "tooling_tests", ROOT_TEST)
         .__setitem__("shell", "bash {0}"),
     # The second round's dodges (both reviews of the blocklist): the test inside a quoted string,
     "sh -c '<kit tests> || true'": kit_run(f"sh -c '{KIT} || true'"),
@@ -4559,17 +4584,17 @@ QUIET_REFUSED = {
     "eval \"<kit tests> || true\"": kit_run(f'eval "{KIT} || true"'),
     # the shell or folder set for the job or the whole workflow,
     "job-level defaults.run.shell: bash {0}, then true": lambda jobs: (
-        jobs["kit_tests"].__setitem__("defaults", {"run": {"shell": "bash {0}"}}),
+        jobs["tooling_tests"].__setitem__("defaults", {"run": {"shell": "bash {0}"}}),
         kit_run(f"{KIT}\ntrue")(jobs)),
-    "job-level defaults.run.working-directory": job_set("kit_root_tests", "defaults",
+    "job-level defaults.run.working-directory": job_set("tooling_tests", "defaults",
                                                         {"run": {"working-directory": "fork-kit/heavy"}}),
-    "job-level env: NODE_OPTIONS": job_set("kit_tests", "env", {"NODE_OPTIONS": "--require=/tmp/x.js"}),
-    "a container for the job": job_set("kit_tests", "container", "ubuntu:24.04"),
-    "a job-level if: that skips the job": job_set("kit_root_tests", "if", "${{ false }}"),
+    "job-level env: NODE_OPTIONS": job_set("tooling_tests", "env", {"NODE_OPTIONS": "--require=/tmp/x.js"}),
+    "a container for the job": job_set("tooling_tests", "container", "ubuntu:24.04"),
+    "a job-level if: that skips the job": job_set("tooling_tests", "if", "${{ false }}"),
     "a tooling-only job skipped by another job's gate": job_set(
-        "kit_root_tests", "if", GATED_JOB_IFS["kit_tests"]),
+        "tooling_tests", "if", GATED_JOB_IFS["tooling_tests"].replace("outputs.tooling_tests", "outputs.secret_tests")),
     "a tooling-only job skipped by its gate without the pull request guard": job_set(
-        "kit_tests", "if", "${{ needs.changes.outputs.kit_tests != 'false' }}"),
+        "tooling_tests", "if", "${{ needs.changes.outputs.tooling_tests != 'false' }}"),
     # lines around the test that stop it running or hide its status,
     "exit 0 before the test": heavy_run(lambda line: "exit 0\n" + line),
     "set -n before the test (reads the rest, runs none of it)": heavy_run(lambda line: "set -n\n" + line),
@@ -4601,25 +4626,25 @@ QUIET_REFUSED = {
     "NODE_OPTIONS=--require=... before the kit tests": kit_run(f"NODE_OPTIONS=--require=/tmp/x.js {KIT}"),
     "PATH=/tmp/f:$PATH before the heavy test": heavy_run(lambda line: "PATH=/tmp/f:$PATH " + line),
     "step env: BASH_ENV": lambda jobs: heavy_step(jobs).__setitem__("env", {"BASH_ENV": "/tmp/x"}),
-    "step env: NODE_OPTIONS": lambda jobs: test_step(jobs, "kit_tests", RUNNER)["env"].__setitem__(
+    "step env: NODE_OPTIONS": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)["env"].__setitem__(
         "NODE_OPTIONS", "--require=/tmp/x.js"),
-    "step env: another FORK_CI_TEST_SHARD": lambda jobs: test_step(jobs, "kit_tests", RUNNER)["env"].__setitem__(
+    "step env: another FORK_CI_TEST_SHARD": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)["env"].__setitem__(
         "FORK_CI_TEST_SHARD", "1/1"),
-    "an earlier step that writes NODE_OPTIONS to GITHUB_ENV": lambda jobs: jobs["kit_tests"]["steps"].insert(
+    "an earlier step that writes NODE_OPTIONS to GITHUB_ENV": lambda jobs: jobs["tooling_tests"]["steps"].insert(
         1, {"run": 'echo "NODE_OPTIONS=--require=/tmp/x.js" >> "$GITHUB_ENV"'}),
-    "an earlier step that puts a folder on GITHUB_PATH": lambda jobs: jobs["kit_root_tests"]["steps"].insert(
+    "an earlier step that puts a folder on GITHUB_PATH": lambda jobs: jobs["tooling_tests"]["steps"].insert(
         1, {"run": 'echo /tmp/f >> "$GITHUB_PATH"'}),
     # sudo anywhere: a test that runs as root says so itself (`fork-ci: run as root`), and the runner runs it so,
     "sudo env before the kit runner": kit_run(f"sudo env {KIT}"),
     "sudo env before a listed .sh test run by bash": kit_run(f"{KIT}\nsudo env bash .github/scripts/fork-follow.test.sh"),
     "sudo env before node --test <upstream tests>": lambda jobs: (lambda st: st.__setitem__(
         "run", "sudo env " + st["run"]))(test_step(jobs, "test", "check-nightly-release.test.cjs")),
-    "sudo before the root test's own run": lambda jobs: test_step(jobs, "kit_root_tests", ROOT_TEST).__setitem__(
+    "sudo before the root test's own run": lambda jobs: test_step(jobs, "tooling_tests", ROOT_TEST).__setitem__(
         "run", f"sudo -E {ROOT_LINE}"),
     # a fork test run by hand, so nothing records what it ran (the pre-#664 lines),
     "the fleet launcher run directly as root": lambda jobs: test_step(jobs, "workflows", FLEET_TEST).__setitem__(
         "run", f"sudo env FORK_FLEET_ROOT_TESTS=1 python3 -B {FLEET_TEST} -v LauncherAsRoot"),
-    "the root test run directly as root": lambda jobs: test_step(jobs, "kit_root_tests", ROOT_TEST).__setitem__(
+    "the root test run directly as root": lambda jobs: test_step(jobs, "tooling_tests", ROOT_TEST).__setitem__(
         "run", f'sudo env GH_APPS_ROOT_TESTS=1 GITHUB_ACTIONS="$GITHUB_ACTIONS" python3 -I -B {ROOT_TEST}'),
     "the heavy test run directly": heavy_run(
         lambda line: f'XDG_RUNTIME_DIR="/run/user/$(id -u)" python3 -I -B {HEAVY}'),
@@ -4634,42 +4659,42 @@ QUIET_REFUSED = {
     "the fleet launcher's own run dropped": without_step("workflows", FLEET_TEST),
     "the owned-reads test's own run dropped": without_step("lint", "fork-owned-reads.test.py"),
     # the records not written or not uploaded,
-    "the kit shards' runner step without the records folder": lambda jobs: test_step(jobs, "kit_tests", RUNNER)[
+    "the kit shards' runner step without the records folder": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)[
         "env"].pop(RECORDS_VAR),
     "the root test's own run without the records folder": lambda jobs: test_step(
-        jobs, "kit_root_tests", ROOT_TEST).pop("env"),
-    "the records folder elsewhere": lambda jobs: test_step(jobs, "kit_tests", RUNNER)["env"].__setitem__(
+        jobs, "tooling_tests", ROOT_TEST).pop("env"),
+    "the records folder elsewhere": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)["env"].__setitem__(
         RECORDS_VAR, "/tmp/r"),
     # the Changes job's tooling selection not passed, or another one (#1390),
-    "the kit shards' runner step without the tooling selection": lambda jobs: test_step(jobs, "kit_tests", RUNNER)[
+    "the kit shards' runner step without the tooling selection": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)[
         "env"].pop(SELECT_VAR),
     "the root test's own run with a selection of its own": lambda jobs: test_step(
-        jobs, "kit_root_tests", ROOT_TEST)["env"].__setitem__(SELECT_VAR, "[]"),
-    "the kit shards' records upload dropped": without_step_uses("kit_tests", "upload-artifact"),
+        jobs, "tooling_tests", ROOT_TEST)["env"].__setitem__(SELECT_VAR, "[]"),
+    "the kit shards' records upload dropped": without_step_uses("tooling_tests", "upload-artifact"),
     "the lint job's records upload dropped": without_step_uses("lint", "upload-artifact"),
-    "a records upload that may find no files": upload_set("kit_tests", "if-no-files-found", "warn"),
+    "a records upload that may find no files": upload_set("tooling_tests", "if-no-files-found", "warn"),
     "a records upload named without the attempt": upload_set(
-        "kit_tests", "name", "fork-test-records-${{ github.job }}-${{ strategy.job-index }}"),
+        "tooling_tests", "name", "fork-test-records-${{ github.job }}-${{ strategy.job-index }}"),
     "a records upload named without the leg": upload_set(
-        "kit_tests", "name", "fork-test-records-${{ github.job }}-${{ github.run_attempt }}"),
+        "tooling_tests", "name", "fork-test-records-${{ github.job }}-${{ github.run_attempt }}"),
     "a records upload of another folder": upload_set("workflows", "path", "/tmp/r/"),
-    "a records upload under an if:": lambda jobs: upload_step(jobs, "kit_root_tests").__setitem__("if", "success()"),
-    "a records upload before the heavy test's own run": lambda jobs: move_upload_before(jobs, "kit_root_tests", HEAVY),
+    "a records upload under an if:": lambda jobs: upload_step(jobs, "tooling_tests").__setitem__("if", "success()"),
+    "a records upload before the heavy test's own run": lambda jobs: move_upload_before(jobs, "tooling_tests", HEAVY),
     "a second records upload in a job": lambda jobs: jobs["lint"]["steps"].append(copy.deepcopy(
         upload_step(jobs, "lint"))),
-    "the kit-as-root checkout without the unittest shim": lambda jobs: sparse_edit(
-        jobs, "kit_root_tests", lambda lines: [x for x in lines if "fork-ci-unittest" not in x]),
-    "the kit-as-root checkout without the node reporter": lambda jobs: sparse_edit(
-        jobs, "kit_root_tests", lambda lines: [x for x in lines if "fork-ci-node-counts" not in x]),
-    "the kit-as-root checkout without the runner": lambda jobs: sparse_edit(
-        jobs, "kit_root_tests", lambda lines: [x for x in lines if "fork-ci-tests.cjs" not in x]),
+    "the tooling job's checkout without the unittest shim": lambda jobs: sparse_edit(
+        jobs, "tooling_tests", lambda lines: lines + ["!/.github/scripts/fork-ci-unittest.py"]),
+    "the tooling job's checkout without the node reporter": lambda jobs: sparse_edit(
+        jobs, "tooling_tests", lambda lines: lines + ["!/.github/scripts/fork-ci-node-counts.cjs"]),
+    "the tooling job's checkout without the runner": lambda jobs: sparse_edit(
+        jobs, "tooling_tests", lambda lines: lines + ["!/.github/scripts/fork-ci-tests.cjs"]),
     "a kit shard checkout that drops the scripts folder": lambda jobs: sparse_edit(
-        jobs, "kit_tests", lambda lines: lines + ["!/.github/scripts/"]),
+        jobs, "tooling_tests", lambda lines: lines + ["!/.github/scripts/"]),
     "the lint checkout that drops the shim": lambda jobs: sparse_edit(
         jobs, "lint", lambda lines: lines + ["!/.github/scripts/fork-ci-unittest.py"]),
-    "a kit matrix with another key": lambda jobs: jobs["kit_tests"].__setitem__(
+    "a kit matrix with another key": lambda jobs: jobs["tooling_tests"].__setitem__(
         "strategy", {"matrix": {"os": ["a", "b"]}}),
-    "kit shards RECORD_JOBS does not know": lambda jobs: jobs["kit_tests"].__setitem__(
+    "kit shards RECORD_JOBS does not know": lambda jobs: jobs["tooling_tests"].__setitem__(
         "strategy", {"matrix": {"shard": [1, 2]}}),
     # and fork-ci-result not checking them.
     "fork_ci_result without the records download": lambda jobs: jobs["fork_ci_result"]["steps"].remove(
@@ -4687,9 +4712,9 @@ QUIET_REFUSED = {
     "the records download of one artifact": lambda jobs: result_step(jobs, "Download the fork test records")[
         "with"].__setitem__("pattern", "fork-test-records-workflows-*"),
     "RECORD_JOBS without lint": lambda jobs: result_step(jobs, RECORD_CHECK)["env"].__setitem__(
-        "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1}'),
+        "RECORD_JOBS", '{"workflows": 1, "tooling_tests": 1}'),
     "RECORD_JOBS with two kit shards": lambda jobs: result_step(jobs, RECORD_CHECK)["env"].__setitem__(
-        "RECORD_JOBS", '{"workflows": 1, "action_tests": 1, "kit_tests": 2, "kit_root_tests": 1, "lint": 1}'),
+        "RECORD_JOBS", '{"workflows": 1, "tooling_tests": 2, "lint": 1}'),
     "the records check's SHA from the event alone (a release run tests another)": lambda jobs: result_step(
         jobs, RECORD_CHECK)["env"].__setitem__("SHA", "${{ github.sha }}"),
     "the records check's SHA from the release ref alone (empty on a pull request)": lambda jobs: result_step(
@@ -4738,13 +4763,13 @@ QUIET_TEXT_REFUSED = {
     "the kit runner with ./ cut to fork-kit/pc-agents/, the whole call in a YAML comment": (
         KIT_TEXT, f"        run: node ./{RUNNER} fork-kit/pc-agents/ # {KIT}\n"),
     "the kit runner with ./ cut to fork-kit/pc-agents/, the whole call in the step's name": (
-        f"      - name: Fork kit tests\n", f"      - name: Fork kit tests {KIT}\n",
+        f"      - name: Fork kit, action and fleet walls tests\n", f"      - name: Fork kit tests {KIT}\n",
         KIT_TEXT, f"        run: node ./{RUNNER} fork-kit/pc-agents/\n"),
     "the kit runner cut to fork-kit/pc-agents/, the whole call on a comment line of the run": (
         KIT_TEXT, f"        run: |\n          # {KIT}\n          node {RUNNER} fork-kit/pc-agents/\n"),
 }
 check("quiet: the kit step's text is as the text mutants expect", fork_tests_text.count(KIT_TEXT) == 1
-      and fork_tests_text.count("      - name: Fork kit tests\n") == 1)
+      and fork_tests_text.count("      - name: Fork kit, action and fleet walls tests\n") == 1)
 for label, pairs in QUIET_TEXT_REFUSED.items():
     text = fork_tests_text
     for old, new in zip(pairs[::2], pairs[1::2]):
@@ -4761,17 +4786,17 @@ check("records: the entry files a part job's checkout must hold are where the ru
       _ENTRIES == PART_FILES[0] and (root / "docs/fork/ci-tests/README.md").is_file(), json.dumps(_ENTRIES))
 check("records: every real runner job's checkout holds what it reads",
       not [p for p in quiet_problems(fork_tests) if "checkout leaves out" in p])
-_KIT_SPARSE = "            /.github/\n            /.t3code/issues.json\n            /docs/fork/\n"
-_kit_job = fork_tests_text[fork_tests_text.index("\n  kit_tests:\n"):fork_tests_text.index("\n  kit_root_tests:\n")]
+_KIT_SPARSE = "            /.github/\n            /.gitleaks.toml\n            /.gitleaksignore\n            /.t3code/issues.json\n            /docs/fork/\n"
+_kit_job = fork_tests_text[fork_tests_text.index("\n  tooling_tests:\n"):fork_tests_text.index("\n  secrets:\n")]
 check("records: the kit job's checkout is as the mutant expects", _kit_job.count(_KIT_SPARSE) == 1)
 _found = quiet_problems(yaml.safe_load(fork_tests_text.replace(
     _kit_job, _kit_job.replace(_KIT_SPARSE, "            /.github/\n            /.t3code/issues.json\n"))))
 check("records: a part job whose checkout leaves out docs/fork/ci-tests/ fails",
-      any(p.startswith("fork-tests.yml/kit_tests: calls the runner, but its checkout leaves out "
+      any(p.startswith("fork-tests.yml/tooling_tests: calls the runner, but its checkout leaves out "
                        "['docs/fork/ci-tests/x.txt']") for p in _found), "; ".join(_found))
 check("quiet: the real runner calls are the pinned ones, read from the accepted lines",
       not part_problems(RUNNER_PARTS) and any(st.get("run", "").strip() == KIT
-                                              for st in fork_tests["jobs"]["kit_tests"]["steps"]))
+                                              for st in fork_tests["jobs"]["tooling_tests"]["steps"]))
 # A refusal names the right reason.
 REASONS = {
     "a trailing # comment on the kit runner line": (
@@ -4785,7 +4810,7 @@ REASONS = {
         QUIET_REFUSED["the kit shards' runner step without the records folder"],
         f"calls the runner without env {RECORDS_VAR}", False),
     "a set-up step named a test step by its code": (
-        lambda jobs: jobs["kit_root_tests"]["steps"].insert(1, {"run": "cp fork-kit/heavy/x /tmp/x"}),
+        lambda jobs: jobs["tooling_tests"]["steps"].insert(1, {"run": "cp fork-kit/heavy/x /tmp/x"}),
         "a test step (its run names `fork-kit`)"),
     "a test step that runs nothing": (kit_run(f"echo {KIT}"), "`echo` with these arguments is not a test command"),
 }
@@ -4805,24 +4830,24 @@ check("quiet: the heavy test as its step runs it today is seen as run whole, and
       and is_test_step(heavy_step(fork_tests["jobs"])))
 QUIET_ACCEPTED = {
     "shell: bash and a runner line split by \\ with a quoted part": lambda jobs: test_step(
-        jobs, "kit_tests", RUNNER).update(shell="bash", run=f"node {RUNNER} \\\n  'fork-kit/'\n"),
+        jobs, "tooling_tests", RUNNER).update(shell="bash", run=f"node {RUNNER} \\\n  'fork-kit/' fork-ci/ .github/scripts/fork-fleet-walls\n"),
     "the heavy test's path quoted": heavy_run(lambda line: line.replace(HEAVY, f'"{HEAVY}"')),
     "the heavy test's path with ./": heavy_run(lambda line: line.replace(HEAVY, f"./{HEAVY}")),
-    "the runner with ./ and 2>&1": kit_run(f"node ./{RUNNER} fork-kit/ 2>&1"),
+    "the runner with ./ and 2>&1": kit_run(f"node ./{RUNNER} fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls 2>&1"),
     "the heavy test's own run with 2>&1": heavy_run(lambda line: line + " 2>&1"),
     "upstream's .py test with -I -B -u and 2>&1": upstream_py_run(
         lambda run: run.rstrip("\n").replace("python3 -B", "python3 -I -B -u") + " 2>&1\n"),
     "a whole comment line before the test": heavy_run(lambda line: "# the heavy kit\n" + line),
     "two own runs in one step (the heavy one's step gone)": lambda jobs: (
-        jobs["kit_root_tests"]["steps"].remove(heavy_step(jobs)),
-        test_step(jobs, "kit_root_tests", ROOT_TEST).__setitem__("run", f"{ROOT_LINE}\n{HEAVY_LINE}\n")),
+        jobs["tooling_tests"]["steps"].remove(heavy_step(jobs)),
+        test_step(jobs, "tooling_tests", ROOT_TEST).__setitem__("run", f"{ROOT_LINE}\n{HEAVY_LINE}\n")),
     "a step timeout and id": lambda jobs: heavy_step(jobs).update({"timeout-minutes": 5, "id": "heavy"}),
     # A kit path in a set-up step's comment line only: the step runs no test, so it is not a test step.
     "a set-up step with a kit path in a comment line": lambda jobs: next(
-        st for st in jobs["kit_root_tests"]["steps"] if "loginctl" in str(st.get("run", ""))).__setitem__(
+        st for st in jobs["tooling_tests"]["steps"] if "loginctl" in str(st.get("run", ""))).__setitem__(
         "run", "# slice as in fork-kit/heavy/README.md\n" + next(
-            st for st in jobs["kit_root_tests"]["steps"] if "loginctl" in str(st.get("run", "")))["run"]),
-    "the kit runner quoted and with ./": kit_run(f"node './{RUNNER}' \"fork-kit/\""),
+            st for st in jobs["tooling_tests"]["steps"] if "loginctl" in str(st.get("run", "")))["run"]),
+    "the kit runner quoted and with ./": kit_run(f"node './{RUNNER}' \"fork-kit/\" fork-ci/ .github/scripts/fork-fleet-walls"),
 }
 for label, mutate in QUIET_ACCEPTED.items():
     check(f"quiet: {label} passes", not quiet_mutant(mutate), "; ".join(quiet_mutant(mutate)))
@@ -4876,8 +4901,7 @@ check("records: the tests a part run may skip are exactly the pinned ones, each 
 # The listed tests another workflow or script runs (their `run by`): any other `run by` but fork-tests.yml could take a
 # fork test out of the records, whatever its name, so the runner refuses it and still expects the test's record
 # (fork-ci-tests.cjs, RUN_ELSEWHERE). A change here is a change of its own, which review sees.
-RUN_ELSEWHERE = {".github/scripts/fork-secret-scan.test.sh": ".github/workflows/fork-secret-scan.yml",
-                 ".github/scripts/relay-state-output.test.cjs": "scripts/release-smoke.ts"}
+RUN_ELSEWHERE = {".github/scripts/relay-state-output.test.cjs": "scripts/release-smoke.ts"}
 _ELSEWHERE = json.loads(subprocess.run(
     ["node", "-e", "const r = require(process.argv[1]); console.log(JSON.stringify(r.RUN_ELSEWHERE ?? null))",
      str(scripts_dir / "fork-ci-tests.cjs")], check=True, capture_output=True, text=True).stdout)
@@ -4913,10 +4937,10 @@ check("records: each listed test the list says another workflow or script runs i
 CHECK_STEP = result_step(fork_tests["jobs"], RECORD_CHECK)
 CHECK_SCRIPT = check_script(CHECK_STEP["run"])
 REAL_RECORD_JOBS = json.loads(CHECK_STEP["env"]["RECORD_JOBS"])
-# The legs the cases below write and hand the check as its RECORD_JOBS: the real jobs, with kit_tests in three legs.
+# The legs the cases below write and hand the check as its RECORD_JOBS: the runner and the check take any job names, so made-up ones, one in three legs.
 # The check reads each job's legs from RECORD_JOBS, so a job of several legs stays covered (a missing, stale or
 # misnamed leg) while the workflow runs each job as one (no shards).
-FIX_RECORD_JOBS = {**REAL_RECORD_JOBS, "kit_tests": 3}
+FIX_RECORD_JOBS = {"workflows": 1, "action_tests": 1, "kit_tests": 3, "kit_root_tests": 1, "lint": 1}
 FIX_RUN, FIX_SHA = "4242", "c0ffee" + "0" * 34
 # A Python test's result as the runner reads it, the list saying "unittest" for each (#702): the lines
 # fork-ci-unittest.py wrote (`unittest`: a plan, then its counts, each test by name, then its end line: the tests the
@@ -4949,7 +4973,7 @@ PLAIN_RUN = {"root": False, "vars": [], "only": None}
 def good_records():
     """{artifact: [call]}: every job and leg of FIX_RECORD_JOBS, attempt 1, each call's results as
     [key, test, own run or None, its result, the tests it may and must skip]."""
-    assert REAL_RECORD_JOBS == {"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1, "lint": 1}
+    assert REAL_RECORD_JOBS == {"workflows": 1, "tooling_tests": 1, "lint": 1}
     calls = {
         ("workflows", 0): [("part", ["!fork-kit/"], [["fork-a.test.py", "fork-a.test.py", None, PY_SKIP1, ["A.test_net"]],
                                                      ["fork-s.test.sh", "fork-s.test.sh", None, SH_OK, []]]),
@@ -5263,7 +5287,7 @@ def selected_records(selection, skipped=(), gates_true=()):
                 c["all"] = [k for k in c["every"] if k.split(" ")[0] in selection]
     outputs = {"tooling": json.dumps(selection), **{j: "false" for j in skipped}, **{j: "true" for j in gates_true}}
     results = {"changes": {"result": "success", "outputs": outputs},
-               **{j: {"result": "skipped" if j in skipped else "success", "outputs": {}} for j in REAL_RECORD_JOBS}}
+               **{j: {"result": "skipped" if j in skipped else "success", "outputs": {}} for j in FIX_RECORD_JOBS}}
     return records, results
 
 
@@ -6298,6 +6322,47 @@ for job, scripts in (("test", {"a": WITH_FLAG, "b": WITHOUT_FLAG}), ("test_web",
           off_pr is not None and len(off_pr) == len(scripts)
           and all("--changed=HEAD^1" not in c and c.count("--passWithNoTests") == ("--passWithNoTests" in s) * 1
                   for c, s in zip(off_pr, scripts.values())), detail)
+
+
+
+def server_call(changed, files):
+    """(exit code, what the Test Server step hands vp, or None) with fork-server-shards.cjs printing `files`."""
+    step = next(st for st in fork_tests["jobs"]["test_server"]["steps"] if st.get("name") == "Test")
+    run = re.sub(r"\$\{\{.*?\}\}", "1", step["run"])
+    with tempfile.TemporaryDirectory(prefix="fork-contracts-server-") as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "bin").mkdir()
+        (tmp / "bin/node").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > '{tmp}/node'\nprintf '%s' '{files}'\n")
+        (tmp / "bin/vp").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" > '{tmp}/vp'\n")
+        for tool in ("node", "vp"):
+            (tmp / "bin" / tool).chmod(0o755)
+        # macOS's bash has no mapfile: one that reads the one list the step has.
+        run = "type mapfile >/dev/null 2>&1 || mapfile() { files=(); while IFS= read -r x; do files+=(\"$x\"); done; }\n" + run
+        r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run], cwd=tmp, timeout=60,
+                           capture_output=True, text=True,
+                           env={"PATH": f"{tmp}/bin:{os.environ['PATH']}", "CHANGED": changed})
+        vp = (tmp / "vp").read_text().split() if (tmp / "vp").exists() else None
+        return r.returncode, (tmp / "node").read_text().split(), vp
+
+
+two = "apps/server/a.test.ts\napps/server/b.test.ts"
+pr = changed_env("test_server")
+code, node_args, vp_args = server_call(pr or "", two)
+check("changed tests: on a pull request Test Server asks for the files its change reaches and runs exactly those",
+      pr is not None and code == 0 and node_args[-1:] == [pr] and (vp_args or [])[-2:] == two.split("\n"),
+      json.dumps([code, node_args, vp_args]))
+check("changed tests: Test Server runs nothing, and passes, when a pull request's change reaches no server test",
+      server_call(pr or "", "")[::2] == (0, None))
+code, node_args, vp_args = server_call("", two)
+check("changed tests: every other Test Server run asks for every file, and an empty list fails it",
+      code == 0 and "--changed" not in " ".join(node_args) and (vp_args or [])[-2:] == two.split("\n")
+      and server_call("", "")[0] == 1 and server_call("", "")[2] is None, json.dumps([code, node_args, vp_args]))
+BENCH = ("Require transfer measurements", "Require wire benchmark measurements")
+bench_ifs = {st["name"]: st.get("if", "") for st in fork_tests["jobs"]["fork_ci_result"]["steps"] if st.get("name") in BENCH}
+check("changed tests: the server benchmarks' measurements are required of every run in which Test Server ran every file",
+      set(bench_ifs) == set(BENCH) and set(bench_ifs.values()) == {
+          "needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false' "
+          "&& needs.changes.outputs.vitest_changed == ''"}, json.dumps(bench_ifs))
 
 if failures:
     print(f"{len(failures)} failed")

@@ -18,8 +18,7 @@ name: Fork tests
 # fleet launcher (shellcheck), and fails
 # when upstream's ci.yml or release.yml test jobs change and this copy did not
 # follow (.github/scripts/fork-tests-drift.cjs). The fork's own script tests run
-# side by side in `workflows`, `action_tests`, the `kit_tests` shards and
-# `kit_root_tests`.
+# side by side in `workflows` and `tooling_tests`.
 #
 # Require only `fork-ci-result` in a ruleset: it needs every other job, so jobs
 # can be added, split or resharded without touching the ruleset.
@@ -45,7 +44,7 @@ name: Fork tests
 #   upstream's detector; every skip is named with its reason in the run summary.
 #   A pull request has two tiers (#1858: one full run per pull request; the `tooling` step of `changes`,
 #   .github/scripts/fork-tooling-select.py). A push runs the cheap tier: Changes, Lint, the secret scan and the
-#   chosen tooling tests of the short jobs (workflows, action_tests); the app jobs, the kit tests and the secret
+#   chosen tooling tests of the short jobs (workflows, tooling_tests without the kit tests); the app jobs and the secret
 #   scan's tests skip, and the run posts no `tested main`, so its green fork-ci-result says only "cheap tier green"
 #   and the merge conveyor never merges on it (review_kit.py merge holds a head whose newest green fork-ci-result
 #   has no `tested main`). Adding fork:merge-ready starts the full run (a `labeled` run; still only the jobs and
@@ -104,7 +103,8 @@ permissions:
 # keeps one waiting run per group and a newer one would cancel it, even without cancel-in-progress.
 # `inputs.ref` is set only by workflow_call and workflow_dispatch, so a call from a caller that runs
 # on pull_request is never put in the pull request's group. A called run's run id is its caller's.
-# The secret scan does not depend on this: fork-secret-scan.yml also runs on its own for each push.
+# The secret scan does not depend on this: the newest head's scan reads every earlier head of the branch too, and the
+# daily sweep every tip any branch had.
 # A `labeled` run for another label than fork:merge-ready runs nothing, so it too has a group of its own: it must not
 # cancel the pull request's run. Adding fork:merge-ready cancels the pull request's older run (its cheap run, or a
 # full run when the label was taken off and put on again: a deliberate new full run).
@@ -188,11 +188,11 @@ jobs:
       # `cheap` step turns the app gates off above.
       tier: ${{ steps.tooling.outputs.tier || 'full' }}
       # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
-      # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does each job that runs only tooling tests have one?
+      # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does the tooling job have a test to run, and are the
+      # secret scan's own among them (a pull request: only when the scanner's files change)?
       tooling: ${{ steps.tooling.outputs.tooling || 'all' }}
-      action_tests: ${{ steps.tooling.outputs.action_tests || 'true' }}
-      kit_tests: ${{ steps.tooling.outputs.kit_tests || 'true' }}
-      kit_root_tests: ${{ steps.tooling.outputs.kit_root_tests || 'true' }}
+      tooling_tests: ${{ steps.tooling.outputs.tooling_tests || 'true' }}
+      # (a run without the `tooling` step, a head run among them, runs them: a pull request's own run may not have)
       secret_tests: ${{ steps.tooling.outputs.secret_tests || 'true' }}
       # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
       tested_main: ${{ steps.tested.outputs.tested_main }}
@@ -522,6 +522,8 @@ jobs:
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
       # docs/fork/: the fork's pages, which some tests read.
       # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
+      # .gitleaks.toml, .gitleaksignore: the secret scan's settings, which the tooling job's scan tests read; here so
+      # fork-tooling-select.test.py's trace of those tests finds them on disk (it traces them in this checkout).
       # apps/, packages/: only the T3 source files the kits' contract tests pin
       # (fork-kit/golive/tests/contract.test.py; UsagePacingGate.ts: the effort option ids and
       # model.ts: the ultracode mapping, ModelManifest.ts and model-manifest.json: T3's model list and its
@@ -544,6 +546,8 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.gitleaks.toml
+            /.gitleaksignore
             /.t3code/issues.json
             /docs/fork/
             /fork-ci/
@@ -639,8 +643,8 @@ jobs:
           tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" "shellcheck-v${VERSION}/shellcheck"
           "$RUNNER_TEMP/shellcheck-v${VERSION}/shellcheck" .github/scripts/fork-fleet-launch.sh
 
-      # The tests under .github/scripts, checked against .github/fork-ci-tests.txt (the fork-kit/
-      # ones run in kit_tests, the fork-ci/ and fleet walls' ones in action_tests, beside this job):
+      # The tests under .github/scripts, checked against .github/fork-ci-tests.txt (the fork-kit/,
+      # fork-ci/ and fleet walls' ones run in tooling_tests, beside this job):
       # the fork's tests run here, longest first by their weight in the list; the others must be
       # named by the job or script that runs them. An unlisted test, or a listed one deleted from
       # history, fails; a listed one whose pull request has not merged yet is a note. Every test is
@@ -711,118 +715,22 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
         run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD
 
-  # The composite actions' tests (fork-ci/) and the fleet walls' (.github/scripts/fork-fleet-walls*),
-  # split from `workflows`: together they were about two thirds of its script tests' time, which
-  # is CPU-bound (all tests at once on the runner's cores), so `workflows` took 3 to 6 minutes.
-  action_tests:
-    name: Fork action and fleet walls tests
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.action_tests != 'false' && !needs.changes.outputs.tested_by) }}
+  # Every other fork tooling test in one job: the composite actions' (fork-ci/), the fleet walls'
+  # (.github/scripts/fork-fleet-walls*), the host kits' (fork-kit/), the kits' that need root, and the secret scan's
+  # own. A pull request none of whose affected tests is here starts no runner for them (the `tooling` step of
+  # `changes`). One job, no shards (#1858): apart, each paid its own set-up. The tests are CPU-bound (all at once on
+  # the runner's cores), longest first by the weights in docs/fork/ci-tests/; those that change the machine (users,
+  # sudoers, linger) come after them.
+  tooling_tests:
+    name: Fork tooling tests
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.tooling_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
+    # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out);
+    # fork-ci-tests.test.cjs wants twice the weights' estimate under it.
     timeout-minutes: 120
     steps:
-      # The same files and depth as in `workflows` (its comment says why each), where these tests ran.
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-          fetch-depth: 2
-          sparse-checkout: |
-            /.github/
-            /.t3code/issues.json
-            /docs/fork/
-            /fork-ci/
-            /fork-kit/
-            /scripts/
-            /apps/server/src/auth/EnvironmentAuth.ts
-            /apps/server/src/claudeModelOptions.ts
-            /apps/server/src/cli/auth.ts
-            /apps/server/src/cli/config.ts
-            /apps/server/src/cli/forkReport.ts
-            /apps/server/src/cli/server.ts
-            /apps/server/src/cli/servicePreflight.ts
-            /apps/server/src/cli/sshHelper.ts
-            /apps/server/src/cloud/bootService.ts
-            /apps/server/src/cloud/servicePreflight.ts
-            /apps/server/src/cloud/serviceProtocol.ts
-            /apps/server/src/config.ts
-            /apps/server/src/desktopUpdate/DesktopUpdateMarker.ts
-            /apps/server/src/fork/agentSlotsCountFile.ts
-            /apps/server/src/fork/modelPolicyRoutesMarker.ts
-            /apps/server/src/golive/forkReport.ts
-            /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
-            /apps/server/src/persistence/Sqlite.ts
-            /apps/server/src/provider/Drivers/AntigravityDriver.ts
-            /apps/server/src/provider/Drivers/ClaudeDriver.ts
-            /apps/server/src/provider/Drivers/CodexDriver.ts
-            /apps/server/src/provider/ModelManifest.ts
-            /apps/server/src/provider/builtInDrivers.ts
-            /apps/server/src/provider/model-manifest.json
-            /apps/server/src/serverOwnership.ts
-            /apps/server/src/serverRuntimeState.ts
-            /apps/server/src/serviceLauncher.ts
-            /apps/server/src/usage/UsagePacingGate.ts
-            /packages/contracts/src/desktopBootstrap.ts
-            /packages/contracts/src/modelPolicy.ts
-            /packages/provider-acp-registry/src/client.ts
-            /packages/provider-cursor/src/client.ts
-            /packages/provider-fx/src/client.ts
-            /packages/provider-fx/src/server/acpSupport.ts
-            /packages/provider-kiro/src/client.ts
-            /packages/provider-kiro/src/server/acpSupport.ts
-            /packages/provider-kiro/src/server/adapter.ts
-            /packages/provider-muse/src/client.ts
-            /packages/provider-muse/src/server/adapter.ts
-            /packages/provider-opencode/src/client.ts
-            /packages/provider-opencode/src/server/OpenCodeRuntime.ts
-            /packages/provider-opencode/src/server/adapter.ts
-            /packages/provider-opencode/src/server/v2/adapter.ts
-            /packages/provider-pi/src/client.ts
-            /packages/provider-pi/src/server/adapter.ts
-            /packages/shared/src/capacity/
-            /packages/shared/src/cliRelease.ts
-            /packages/shared/src/model.ts
-            /packages/ssh/src/tunnel.ts
-          sparse-checkout-cone-mode: false
-
-      # These tests, checked against .github/fork-ci-tests.txt as in `workflows`.
-      - name: Install PyYAML
-        run: |
-          if ! python3 -c 'import yaml' 2>/dev/null; then
-            sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y -qq python3-yaml
-          fi
-      - name: Fork action and fleet walls tests
-        env:
-          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
-          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
-        run: node .github/scripts/fork-ci-tests.cjs fork-ci/ .github/scripts/fork-fleet-walls
-      # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
-      # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
-      - name: Upload the fork test records
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: fork-test-records-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fork-test-records/
-          if-no-files-found: error
-          retention-days: 7
-
-  # The host kits' tests (fork-kit/), split from `workflows` so the fork's script tests run
-  # side by side: one job of all of them was the longest in the run. They are CPU-bound (every
-  # file at once on the runner's cores), so they are split again into shards of about equal
-  # weight (the ~Ns weights in .github/fork-ci-tests.txt; a weight far from a file's time gets
-  # a warning with the one to write). One job of them reached 8 to 9 minutes of its 10. More shards:
-  # add a number here; nothing else names them.
-  kit_tests:
-    name: Fork kit tests
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.kit_tests != 'false' && !needs.changes.outputs.tested_by) }}
-    needs: changes
-    runs-on: ubuntu-24.04
-    # One job, no shards, since the fork CI cleanup (#1858): the three shards each paid setup for a few minutes of tests.
-    # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out): the whole
-    # kit took 13 on a pull request's run, and fork-ci-tests.test.cjs wants twice the weights' estimate under it.
-    timeout-minutes: 120
-    steps:
-      # The same files as in `workflows` (its comment says why each); the kits' tests read some.
+      # The same files as in `workflows` (its comment says why each).
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -832,6 +740,8 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.gitleaks.toml
+            /.gitleaksignore
             /.t3code/issues.json
             /docs/fork/
             /fork-ci/
@@ -890,47 +800,17 @@ jobs:
             /packages/ssh/src/tunnel.ts
           sparse-checkout-cone-mode: false
 
-      # The tests under fork-kit, checked against .github/fork-ci-tests.txt as in `workflows`.
-      - name: Fork kit tests
+      # These tests, checked against .github/fork-ci-tests.txt as in `workflows`.
+      - name: Install PyYAML
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y -qq python3-yaml
+          fi
+      - name: Fork kit, action and fleet walls tests
         env:
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
           FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
-        run: node .github/scripts/fork-ci-tests.cjs fork-kit/
-      # What each fork test of this job ran (fork-ci-tests.cjs's records), for fork-ci-result, keyed by job, leg and
-      # attempt so no other job's, leg's or attempt's records can stand in; none fails the job (fork-contracts.test.py).
-      - name: Upload the fork test records
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: fork-test-records-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fork-test-records/
-          if-no-files-found: error
-          retention-days: 7
-
-  # The kits' tests that need root or a real systemd user manager, on their own runner: they
-  # change the machine (users, sudoers, linger), and beside the shards they add no time.
-  kit_root_tests:
-    name: Fork kit tests as root
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.kit_root_tests != 'false' && !needs.changes.outputs.tested_by) }}
-    needs: changes
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      # Both tests read only their kits, and the heavy kit the capacity rule it shares with the app (#866: without
-      # it every job without --kind refuses, as heavy-install's copy would); the runner reads the list (and the
-      # tests' `fork-ci:` lines) and runs each Python test through fork-ci-unittest.py (a node test with
-      # fork-ci-node-counts.cjs).
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.changes.outputs.sha }}
-          sparse-checkout: |
-            /fork-kit/
-            /packages/shared/src/capacity/
-            /.github/fork-ci-tests.txt
-            /.github/scripts/fork-ci-tests.cjs
-            /.github/scripts/fork-ci-unittest.py
-            /.github/scripts/fork-ci-node-counts.cjs
-          sparse-checkout-cone-mode: false
+        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls
 
       # The gh-apps host kit installed for real (fork-kit/gh-apps/README.md): real service
       # users, the real sudoers file and sudo, an agent user that tries to reach the keys,
@@ -974,21 +854,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # The secret scan's own tests against the gitleaks the scan uses (the range rules, the sweep, the repository's
+      # .gitleaks.toml): on a pull request only when the scanner's own files change, else in the daily run. Pinned
+      # release, verified by checksum, as in fork-secret-scan.yml. No record: fork-contracts.test.py pins both steps.
+      - name: Install gitleaks
+        if: needs.changes.outputs.secret_tests != 'false'
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          archive="gitleaks_${VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 120 \
+            -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/${archive}"
+          echo "$SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+
+      - name: Secret scan tests
+        if: needs.changes.outputs.secret_tests != 'false'
+        env:
+          GITLEAKS_BIN: ${{ runner.temp }}/gitleaks
+        run: bash .github/scripts/fork-secret-scan.test.sh
+
   # Every commit a pull request or a push to main adds, history included: a
   # secret committed and then deleted is still public. Release runs test a
   # commit that already passed this on its way to main, so they skip it; a head
   # run on a pull request's branch scans as that pull request's run (head_ref).
-  # The job, the ranges and why: fork-secret-scan.yml, which a pull request
-  # also runs on its own, so a newer push cancelling this run cannot leave a
-  # head unscanned.
+  # The job, the ranges and why: fork-secret-scan.yml. A newer push cancels
+  # this run, and the newer head's scan reads every earlier head too.
   secrets:
     name: Secret scan
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}
     needs: changes
     uses: ./.github/workflows/fork-secret-scan.yml
     with:
-      # The scan's own tests: on a pull request only when they are among its affected tooling tests (#1390).
-      test: ${{ needs.changes.outputs.secret_tests != 'false' }}
       head_ref: ${{ inputs.head && github.ref_name || '' }}
 
   lint:
@@ -1602,8 +1501,9 @@ jobs:
 
       # Saved by a push to main and by Fork tests daily (a schedule, always on main, so pull requests read it too):
       # a push whose tree was already tested skips this job, so the daily run keeps main's entry at most a day old.
+      # A pull request saves its own too, for its next push: GitHub keeps it for that pull request alone.
       - name: Save Vitest module cache
-        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
+        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1759,9 +1659,9 @@ jobs:
           if [[ -n "$CHANGED" && "$script" != *--passWithNoTests* ]]; then no_tests=--passWithNoTests; fi
           eval "$script --shard=$SHARD $CHANGED $no_tests"
 
-      # A push to main or Fork tests daily saves (as the test job's step says).
+      # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1870,8 +1770,7 @@ jobs:
             node apps/server/node_modules/playwright-core/cli.js install-deps chromium
           fi
 
-      # As upstream: Vitest's module cache, saved only by pushes to main so
-      # pull requests never evict each other's entries.
+      # Upstream's Vitest module cache. Fork: pull requests save their own too (the save step below).
       - name: Restore Vitest module cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -1886,12 +1785,20 @@ jobs:
           T3CODE_TRANSFER_BUDGET_SCENARIOS_PATH: ${{ runner.temp }}/thread-transfer-scenarios.json
           T3CODE_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-wire-benchmark.md
           T3CODE_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/wire-transfer-benchmark.json
+          # As the Test job: a pull request runs only the files its change can reach (unless the detector runs every
+          # package), maybe none: by imports, and by the files a test or its testkit opens by path (the script's scan).
+          # Every other run, and Fork tests daily, runs every file.
+          CHANGED: ${{ needs.changes.outputs.vitest_changed }}
         # As upstream: one process per file spends ~2s starting before its tests run; one file per
         # vCPU overlaps that. Fork: this shard's files come from fork-server-shards.cjs, which cuts
         # upstream's file list as upstream's sequencer does but by .github/fork-server-test-seconds.json
         # (upstream's shardWeights.json lacks most fork files); test:cached runs exactly the files named.
         run: |
-          list=$(node .github/scripts/fork-server-shards.cjs --shard ${{ matrix.shard }}/${{ strategy.job-total }})
+          list=$(node .github/scripts/fork-server-shards.cjs --shard ${{ matrix.shard }}/${{ strategy.job-total }} ${CHANGED:+"$CHANGED"})
+          if [[ -n "$CHANGED" && -z "$list" ]]; then
+            echo "::notice title=Test Server::No server test file imports or reads what this pull request changes: none runs here, all run in Fork tests daily."
+            exit 0
+          fi
           mapfile -t files <<< "$list"
           # With no file arguments test:cached would run every server test.
           if [ "${#files[@]}" -eq 0 ] || [ -z "${files[0]}" ]; then echo "::error::no test files for this shard"; exit 1; fi
@@ -1900,9 +1807,9 @@ jobs:
             --uncached apps/server/integration/wireTransferBenchmark.integration.test.ts \
             --verify-hits 1 "${files[@]}"
 
-      # A push to main or Fork tests daily saves (as the test job's step says).
+      # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'schedule') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -2039,9 +1946,7 @@ jobs:
         changes,
         fleet_watch,
         workflows,
-        action_tests,
-        kit_tests,
-        kit_root_tests,
+        tooling_tests,
         secrets,
         lint,
         build,
@@ -2080,16 +1985,14 @@ jobs:
               then "release run: upstream release.yml has no macOS lint"
               else "no native mobile source, Brewfile or CI workflow changed" end),
             secrets: "release run: the commit was scanned on its way to main",
-            action_tests: "a pull request none of whose affected tooling tests is an action or fleet walls test",
-            kit_tests: "a pull request none of whose affected tooling tests is a kit test",
-            kit_root_tests: "a pull request none of whose affected tooling tests is a root kit test",
+            tooling_tests: "a pull request none of whose affected tooling tests is a kit, action, fleet walls, root or secret scan test",
             outside_pr: "not a pull request from another fork",
             fleet_watch: "no job of this run went to the fleet"
           }'
           # The jobs the cheap tier skips (`changes` tier, see the header).
           # shellcheck disable=SC2016
           cheap='if $tier == "cheap" and (.key | IN("build", "test", "test_web", "test_server",
-            "mobile_native_static_analysis", "kit_tests", "kit_root_tests")) then "cheap tier: fork:merge-ready starts the full run" else null end'
+            "mobile_native_static_analysis")) then "cheap tier: fork:merge-ready starts the full run" else null end'
           {
             echo "### fork-ci-result"
             echo
@@ -2156,7 +2059,7 @@ jobs:
           # The commit every job's checkout tests: a release run's resolved one, else the run's own.
           SHA: ${{ needs.changes.outputs.sha || github.sha }}
           # Each job that runs listed fork tests, with its number of legs (fork-contracts.test.py keeps it so).
-          RECORD_JOBS: '{"workflows": 1, "action_tests": 1, "kit_tests": 1, "kit_root_tests": 1, "lint": 1}'
+          RECORD_JOBS: '{"workflows": 1, "tooling_tests": 1, "lint": 1}'
           # The tooling tests this run ran (`all`, or a pull request's affected ones: the `tooling` step of `changes`,
           # #1390), and each job's result: a job that ran only tooling tests skips when its gate says it has none.
           TOOLING: ${{ needs.changes.outputs.tooling }}
@@ -2318,15 +2221,17 @@ jobs:
 
       # A run whose server tests ran must have produced the transfer measurements (and, as upstream since
       # 5812, the wire benchmark's; a run whose tests ran client-runtime, the client wire benchmark's).
+      # Fork: these two only when Test Server ran every file. A pull request runs the benchmarks only when its change
+      # reaches them (vitest_changed); Fork tests daily always does.
       - name: Require transfer measurements
-        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false'
+        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false' && needs.changes.outputs.vitest_changed == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: thread-transfer-results
           path: ${{ runner.temp }}/thread-transfer
 
       - name: Require wire benchmark measurements
-        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false'
+        if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false' && needs.changes.outputs.vitest_changed == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: wire-transfer-benchmark-results
@@ -2515,11 +2420,12 @@ jobs:
           # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
           FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
                   'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '', 'vitest_changed': '',
-                  'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true', 'kit_root_tests': 'true',
-                  'secret_tests': 'true', 'tier': 'full'}
-          # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
+                  'tooling': 'all', 'tooling_tests': 'true', 'tier': 'full'}
+          # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result; the secret
+          # scan's own tests run for a scanner change and in the daily run only).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
-                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url'}
+                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
+                       'secret_tests'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # secret scan, which a release run skips and a skipping push still runs), or
           # judged apart (the macOS lint, which runs only for some changes).

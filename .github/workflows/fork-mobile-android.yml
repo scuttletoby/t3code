@@ -5,16 +5,21 @@ name: Fork phone build (Android)
 #
 # A dispatch (the current tip of main only) builds, signs with the key in the Environment
 # fork-android-release and keeps the signed APK on the run; without the key it is refused, never signed
-# with a shared debug key. A pull
-# request that changes this workflow or its scripts builds the same way and signs with a key made for
-# that run only (sign_check), so the signing path is tested and nothing it makes can be installed as
-# the fork's app. The build job runs the package's code with no secrets; only the sign job sees the
+# with a shared debug key. A build takes over 20 minutes, so a pull request that changes this workflow or its
+# scripts builds only when it gets the label fork:merge-ready (not on a push, the label on or not: add it again, or
+# dispatch on main after the merge), and main's tip builds once a day. Both build the same way and sign with a key
+# made for that run only (sign_check), so the signing path is tested and nothing they make can be installed as
+# the fork's app. A red daily build opens an issue (alert); the next green one closes it.
+# The build job runs the package's code with no secrets; only the sign job sees the
 # key, and it runs no package code (only fork-android.py, Android's build tools and pinned actions).
 # The numbers and every check are in .github/scripts/fork-android.py; fork-android.test.py tests it
 # and this workflow's shape.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "41 5 * * *"
   pull_request:
+    types: [labeled]
     paths:
       - .github/workflows/fork-mobile-android.yml
       - .github/scripts/fork-android.*
@@ -25,7 +30,8 @@ permissions: {}
 
 # Dispatches run one at a time, so no two plan in the same minute (the same version code).
 concurrency:
-  group: fork-mobile-android-${{ github.event.pull_request.number || 'dispatch' }}
+  # Another label on the pull request starts a run whose jobs all skip: in a group of its own, so it stops no build.
+  group: fork-mobile-android-${{ github.event_name == 'workflow_dispatch' && 'dispatch' || github.event.label.name == 'fork:merge-ready' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -43,7 +49,8 @@ jobs:
 
   plan:
     name: Plan
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    # Every other job that builds or signs needs this one, so a pull request's other labels skip them all.
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request' || github.event.label.name == 'fork:merge-ready') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -368,7 +375,7 @@ jobs:
   sign_check:
     name: Check signing (a key for this run only)
     needs: [plan, build]
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name == 'pull_request') }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -461,3 +468,35 @@ jobs:
             --alias t3-fork --expected-sha256 "$expected" \
             --application-id "$APPLICATION_ID" --version-code "$VERSION_CODE" \
             --version-name-suffix="$VERSION_NAME_SUFFIX" --label "$APP_NAME"
+
+  alert:
+    name: Daily alert
+    needs: [plan, build, sign_check]
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && github.event_name == 'schedule') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Two runs at once would both find no open issue and open two.
+    concurrency:
+      group: fork-mobile-android-alert
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            /.github/scripts/fork-gh-guard.sh
+            /.github/scripts/fork-run-alert.sh
+          sparse-checkout-cone-mode: false
+
+      # The last job of the chain: skipped, so not success, when the plan or the build failed.
+      - name: Open, update or close the phone build issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.sign_check.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          bash .github/scripts/fork-run-alert.sh --title "Fork phone build (Android) daily failed" --result "$RESULT"
+          --message "The daily Android build of main failed (see the run): the phone app does not build or sign. Pull requests build it only when they get the label fork:merge-ready, so one merged since the last green run broke it."

@@ -7,9 +7,12 @@ const {
   readTable,
   weigh,
   split,
+  reached,
   parseLog,
   buildTable,
   tableText,
+  changedReaders,
+  importersOf,
   UPSTREAM_UNRECORDED,
 } = require("./fork-server-shards.cjs");
 
@@ -101,6 +104,16 @@ test("missing, broken, empty, not-seconds or negative timing data falls back to 
   assert.equal(readTable(table({ a: 0 })).files.a, 0);
 });
 
+test("with a change, only the shard's files it reaches, maybe none; without one, every file", () => {
+  const mine = ["b.test.ts", "a.test.ts", "c.test.ts"];
+  assert.deepEqual(reached(mine, null), mine);
+  assert.deepEqual(reached(mine, new Set(["c.test.ts", "b.test.ts", "other-shard.test.ts"])), [
+    "b.test.ts",
+    "c.test.ts",
+  ]);
+  assert.deepEqual(reached(mine, new Set()), []);
+});
+
 test("the log parser takes each file's Duration and skips interleaved, ambiguous ones", () => {
   const stamp = "2026-11-28T00:56:55.8591062Z ";
   const log = [
@@ -165,4 +178,50 @@ test("Test Server runs this script's files, not upstream's --shard cut", () => {
     job,
     /if \[ "\$\{#files\[@\]\}" -eq 0 \] \|\| \[ -z "\$\{files\[0\]\}" \]; then .*exit 1; fi/,
   );
+});
+
+test("a reader counts as changed when a file it reads by path changes", () => {
+  const reads = [
+    { reader: "s/fixture.test.ts", kind: "file", target: "s/fixtures/a/t.ndjson" },
+    { reader: "s/scenarios.test.ts", kind: "folder", target: "s/fixtures" },
+    { reader: "s/source.test.ts", kind: "text", target: "s/server.ts" },
+    { reader: "s/boot.test.ts", kind: "file", target: "s/bin.ts" },
+    { reader: "s/Worker.ts", kind: "file", target: "s/bin.ts" },
+    { reader: "s/mock.testkit.ts", kind: "file", target: "scripts/mock.ts" },
+    { reader: "scripts/mock.ts", kind: "folder", target: "s/recorded" },
+    { reader: "s/odd.test.ts", kind: "unknown", target: "s/odd.test.ts" },
+  ];
+  const counted = (changed, reached) => [...changedReaders(reads, changed, reached).counted].sort();
+  assert.deepEqual(counted(["s/fixtures/a/t.ndjson"]), [
+    "s/fixture.test.ts",
+    "s/odd.test.ts",
+    "s/scenarios.test.ts",
+  ]);
+  assert.deepEqual(counted(["s/fixtures/b/new.json"]), ["s/odd.test.ts", "s/scenarios.test.ts"]);
+  // A source read as text: its own change only, never what it imports.
+  assert.deepEqual(counted(["s/server.ts"]), ["s/odd.test.ts", "s/source.test.ts"]);
+  assert.deepEqual(counted(["s/x.ts"], new Set(["s/server.ts"])), ["s/odd.test.ts"]);
+  // A started script: also when its imports reach the change (test code); production code only for its own change.
+  const viaImports = changedReaders(reads, ["s/x.ts"], new Set(["s/bin.ts"]));
+  assert.deepEqual([...viaImports.counted].sort(), ["s/boot.test.ts", "s/odd.test.ts"]);
+  assert.deepEqual([...viaImports.direct], ["s/Worker.ts"]);
+  assert.ok(changedReaders(reads, ["s/bin.ts"]).counted.has("s/Worker.ts"));
+  // A started script that reads a changed file counts its starter too.
+  assert.deepEqual(counted(["s/recorded/x.ndjson"]), [
+    "s/mock.testkit.ts",
+    "s/odd.test.ts",
+    "scripts/mock.ts",
+  ]);
+  // Nothing changed: nothing counts, not even an unknown read.
+  assert.equal(changedReaders(reads, []).counted.size, 0);
+});
+
+test("the direct tests of a module: those whose own imports name it", () => {
+  const texts = {
+    "s/a.test.ts": 'import { x } from "./Worker.ts";',
+    "s/b.test.ts": 'import { y } from "./Other.ts";\nconst m = await import("../s/Worker.js");',
+    "s/deep/c.test.ts": 'import { Worker } from "../uses-worker.ts";',
+  };
+  const got = importersOf(Object.keys(texts), new Set(["s/Worker.ts"]), (file) => texts[file]);
+  assert.deepEqual(got, ["s/a.test.ts", "s/b.test.ts"]);
 });

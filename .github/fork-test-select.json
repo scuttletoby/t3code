@@ -210,7 +210,10 @@
     "fork-kit/update-policy/tests/exposure.test.py",
     "fork-kit/update-policy/tests/idle.test.py",
     "fork-kit/update-policy/tests/install.test.py",
-    "fork-kit/update-policy/tests/tick.test.py"
+    "fork-kit/update-policy/tests/tick.test.py",
+    "fork-ci/actions/issue-state/issue_state.test.py",
+    "fork-kit/playtest-web/tests/install.test.py",
+    "fork-kit/playtest-web/tests/steps.test.py"
   ],
   "always_all": [
     {
@@ -284,17 +287,17 @@
     {
       "test": "fork-ci/actions/checkout-state/**",
       "reads": ["fork-ci/actions/checkout-state/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/ci-demand/**",
       "reads": ["fork-ci/actions/ci-demand/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/deploy/**",
       "reads": ["fork-ci/actions/deploy/**", "fork-ci/laws/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/resumable-batch/**",
@@ -304,12 +307,12 @@
     {
       "test": "fork-ci/actions/frame-time/**",
       "reads": ["fork-ci/actions/frame-time/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/doc-check/**",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": ["docs/**", "fork-ci/actions/doc-check/**", "fork-ci/actions/docs-scope/**"],
+      "why": "its own folder and the docs page it measures"
     },
     {
       "test": "fork-ci/actions/docs-scope/**",
@@ -405,7 +408,7 @@
         "fork-ci/README.md",
         "fork-ci/actions/docs-scope/**"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/fleet-route/**",
@@ -417,7 +420,7 @@
         ".github/scripts/fork-fleet.test.py",
         "fork-ci/actions/fleet-route/**"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/fleet-watch/**",
@@ -426,17 +429,17 @@
         ".github/scripts/fork-fleet.py",
         "fork-ci/actions/fleet-watch/**"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/git-clean/**",
       "reads": [".github/fork-fleet.md", "fork-ci/actions/**"],
-      "why": "every action of fork-ci/actions: git_clean.test.py walks each action.yml and the scripts beside it (a new action that runs git is caught too); and the fleet doc it names (bounded by what the action_tests job checks out)"
+      "why": "every action of fork-ci/actions: git_clean.test.py walks each action.yml and the scripts beside it (a new action that runs git is caught too); and the fleet doc it names (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/gradle-cache/**",
       "reads": [".github/fork-ci-tests.txt", "fork-ci/actions/gradle-cache/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/handoff-put/**",
@@ -448,32 +451,32 @@
         "fork-ci/actions/handoff-get/**",
         "fork-ci/actions/handoff-put/**"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/head-check/**",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**", "docs/fork/**", "fork-ci/**"],
+      "why": "the gate actions it loads, this repository's configs and the gate docs"
     },
     {
       "test": "fork-ci/actions/issue-labels/**",
       "reads": [".t3code/issues.json", "fork-ci/actions/issue-labels/**", "fork-kit/labels/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/job-changed/**",
       "reads": [".github/fork-ci-tests.txt", "fork-ci/actions/job-changed/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/mutation-report/**",
       "reads": ["fork-ci/actions/mutation-report/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/nightly-lock/**",
       "reads": ["fork-ci/actions/nightly-lock/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/owner-questions/**",
@@ -484,7 +487,7 @@
         "packages/contracts/src/desktopBootstrap.ts",
         "packages/contracts/src/modelPolicy.ts"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out); owner_questions.test.py checks the template docs/fork/owner-questions.md"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out); owner_questions.test.py checks the template docs/fork/owner-questions.md"
     },
     {
       "test": "fork-ci/actions/pinned/**",
@@ -502,17 +505,24 @@
         "fork-ci/actions/pr-queue/**",
         "fork-ci/actions/test-select/**"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/pr-queue/**",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [
+        ".github/**",
+        ".t3code/issues.json",
+        "docs/fork/**",
+        "fork-ci/**",
+        "fork-kit/**",
+        "scripts/**"
+      ],
+      "why": "its own folder, the gate's configs, and the names of every fork tooling folder (each must be sorted into a review rule)"
     },
     {
       "test": "fork-ci/actions/test-select/**",
       "reads": ["fork-ci/actions/docs-scope/**", "fork-ci/actions/test-select/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/actions/weakened-tests/**",
@@ -521,17 +531,17 @@
         "fork-ci/README.md",
         "fork-ci/actions/weakened-tests/**"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/lanes/**",
       "reads": ["fork-ci/lanes/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-ci/laws/**",
       "reads": ["fork-ci/actions/pr-queue/**", "fork-ci/laws/**"],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-kit/adopt/**",
@@ -863,7 +873,7 @@
         ".github/scripts/fork-ci-tests.cjs",
         "fork-kit/gh-apps/**"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_root_tests/kit_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-kit/heartbeat/**",
@@ -882,7 +892,7 @@
         "packages/shared/src/cliRelease.ts",
         "packages/shared/src/model.ts"
       ],
-      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_root_tests/kit_tests job checks out)"
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": "fork-kit/homelab/**",
@@ -1030,7 +1040,6 @@
         ".github/fork-seams.json",
         ".gitignore",
         "README.md",
-        "apps/server/**",
         "docs/fork/**",
         "fork-ci/actions/head-check/**",
         "fork-ci/actions/pr-queue/**",
@@ -1141,8 +1150,15 @@
     },
     {
       "test": ".github/scripts/fork-ci-tests.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [
+        ".github/**",
+        ".t3code/issues.json",
+        "docs/fork/**",
+        "fork-ci/**",
+        "fork-kit/**",
+        "scripts/**"
+      ],
+      "why": "every fork script, workflow and kit file (it lists the fork tooling tree): not the app"
     },
     {
       "test": ".github/scripts/fork-ci-cache-keys.test.cjs",
@@ -1151,8 +1167,16 @@
     },
     {
       "test": ".github/scripts/fork-merge-skip.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [
+        ".github/**",
+        "docs/fork/ci-tests/**",
+        "docs/fork/seams/**",
+        "fork-ci/actions/pr-queue/**",
+        "native/*/Cargo.lock",
+        "native/*/Cargo.toml",
+        "scripts/**"
+      ],
+      "why": "its script and config, and every path its config names (each must still name a file)"
     },
     {
       "test": ".github/scripts/fork-checks-ran.test.py",
@@ -1186,8 +1210,15 @@
     },
     {
       "test": ".github/scripts/fork-contracts.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [
+        ".github/**",
+        ".t3code/issues.json",
+        "docs/fork/**",
+        "fork-ci/**",
+        "fork-kit/**",
+        "scripts/**"
+      ],
+      "why": "every fork script, workflow and kit file (it lists the fork tooling tree): not the app"
     },
     {
       "test": ".github/scripts/fork-fleet-desk-agent.test.py",
@@ -1211,8 +1242,8 @@
     },
     {
       "test": ".github/scripts/fork-fleet.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**"],
+      "why": "the fleet scripts, configs and the workflow they route, all under .github"
     },
     {
       "test": ".github/scripts/fork-fleet-refresh.test.py",
@@ -1222,17 +1253,17 @@
     {
       "test": ".github/scripts/fork-fleet-walls.test.py",
       "reads": [".github/**"],
-      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the action_tests job checks out)"
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": ".github/scripts/fork-fleet-walls-contract.test.py",
       "reads": [".github/**"],
-      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the action_tests job checks out)"
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": ".github/scripts/fork-fleet-walls-wsl2.test.py",
       "reads": [".github/**"],
-      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the action_tests job checks out)"
+      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name (bounded by what the tooling_tests job checks out)"
     },
     {
       "test": ".github/scripts/fork-head-gate-workflow.test.py",
@@ -1246,8 +1277,8 @@
     },
     {
       "test": ".github/scripts/fork-git-retry.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**", "fork-ci/**"],
+      "why": "every workflow, script and action that may hold a copy of git_retry"
     },
     {
       "test": ".github/scripts/fork-follow.test.sh",
@@ -1266,8 +1297,18 @@
     },
     {
       "test": ".github/scripts/fork-owned-paths.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [
+        "*/*/package.json",
+        ".github/**",
+        ".t3code/issues.json",
+        "docs/fork/**",
+        "fork-ci/**",
+        "fork-kit/**",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "scripts/**"
+      ],
+      "why": "the fork tooling tree, and the workspace's packages that a partly fork-owned change is narrowed with"
     },
     {
       "test": ".github/scripts/fork-owned-reads.test.py",
@@ -1276,23 +1317,23 @@
     },
     {
       "test": ".github/scripts/fork-pr-queue-workflow.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**", "fork-ci/actions/pr-queue/**"],
+      "why": "the queue workflow and the action it calls"
     },
     {
       "test": ".github/scripts/fork-ci-release.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**", "fork-ci/**"],
+      "why": "the release script, configs and workflows, and the folder it releases"
     },
     {
       "test": ".github/scripts/fork-ci-release-cleanup.test.py",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**", "fork-ci/**"],
+      "why": "the release test it loads, with what that reads"
     },
     {
       "test": ".github/scripts/fork-changes-list.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**", "docs/fork/README.md", "docs/fork/changes/**"],
+      "why": "its script and the list of changes"
     },
     {
       "test": ".github/scripts/fork-release-workflow.test.py",
@@ -1398,18 +1439,23 @@
     },
     {
       "test": ".github/scripts/fork-schema-check.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [
+        "*/*/package.json",
+        ".github/**",
+        "docs/fork/tooling-tests.md",
+        "pnpm-workspace.yaml"
+      ],
+      "why": "its script and the workflow that runs it; it checks repositories it makes"
     },
     {
       "test": ".github/scripts/fork-seam-check.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**", "docs/fork/seams/**"],
+      "why": "its script, the seam list and the workflows that run it; it checks repositories it makes"
     },
     {
       "test": ".github/scripts/fork-server-shards.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [".github/**"],
+      "why": "its script, the recorded times and the workflow that cuts by them"
     },
     {
       "test": ".github/scripts/fork-temp-files.test.sh",
@@ -1419,15 +1465,15 @@
     {
       "test": ".github/scripts/fork-secret-scan.test.sh",
       "reads": [
-        ".gitattributes",
-        ".github/**",
+        ".github/fork-secret-sweep-gone-tips.txt",
+        ".github/scripts/fork-secret-scan.sh",
+        ".github/scripts/fork-secret-scan.test.sh",
+        ".github/workflows/fork-secret-scan.yml",
+        ".github/workflows/fork-secret-sweep.yml",
         ".gitleaks.toml",
-        ".gitleaksignore",
-        "apps/server/**",
-        "fork-kit/heavy/**",
-        "pnpm-lock.yaml"
+        ".gitleaksignore"
       ],
-      "why": "all of .github, the fork files a trace of it reaches, and the other paths it and its script name"
+      "why": "the scanner's own files: its script, workflows, settings and reviewed lists (fork-tooling-select.py runs it only when one of them changes, and the daily run always does)"
     },
     {
       "test": ".github/scripts/fork-setup-copy-check.test.cjs",
@@ -1436,13 +1482,13 @@
     },
     {
       "test": ".github/scripts/fork-test-seconds.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": ["*/*/package.json", ".github/**", "package.json", "pnpm-workspace.yaml"],
+      "why": "its script, and the workspace's packages"
     },
     {
       "test": ".github/scripts/fork-test-shards.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": ["*/*/package.json", ".github/**", "pnpm-workspace.yaml", "scripts/**"],
+      "why": "its script and the recorded times; it cuts packages it makes up"
     },
     {
       "test": ".github/scripts/fork-tests-drift.test.cjs",
@@ -1456,8 +1502,13 @@
     },
     {
       "test": ".github/scripts/fork-upstream-files-check.test.cjs",
-      "reads": ["**"],
-      "why": "lists or reads the whole repository (git ls-files, the repository root)"
+      "reads": [
+        "*/*/package.json",
+        ".github/**",
+        "docs/fork/tooling-tests.md",
+        "pnpm-workspace.yaml"
+      ],
+      "why": "its script and the workflow that runs it; it checks repositories it makes"
     },
     {
       "test": ".github/scripts/fork-vitest-gc-check.test.cjs",
@@ -1494,6 +1545,20 @@
         "fork-kit/review/**"
       ],
       "why": "the wrapper, the selector it runs, and the real map with the kits whose cross-folder reads it checks"
+    },
+    {
+      "test": "fork-ci/actions/issue-state/**",
+      "reads": [
+        ".t3code/issues.json",
+        "fork-ci/actions/issue-state/**",
+        "fork-ci/actions/root-cause/**"
+      ],
+      "why": "its own folder and the config it reads"
+    },
+    {
+      "test": "fork-kit/playtest-web/tests/*.test.py",
+      "reads": ["fork-kit/playtest-web/**"],
+      "why": "its own folder"
     }
   ]
 }
