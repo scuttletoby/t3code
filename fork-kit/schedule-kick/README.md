@@ -173,7 +173,25 @@ dispatched (#1858: a run of every merge is what a daily full run of the project 
 (any event, any state) needs nothing. A head without one is recorded the first time it is seen, and once it has been
 seen for `graceMinutes` (0 to 60, default 10) it gets **one** `workflow_dispatch` on its branch with the inputs
 `ref` (the head's commit) and `head` (`true`); at most `maxPerPass` (1 to 20, default 3) attempts a tick (refused
-ones count too), the pull requests updated last first.
+ones count too), the heads due longest first.
+
+**Run cap** (#1858): before the first dispatch of a tick, two small runs-list calls count the runs the repository
+started in the last 10 minutes and the last hour, of every workflow and every event (GitHub blocks a whole
+repository's Actions for its compute, not one workflow's). A tick dispatches only while fewer than
+`maxRunsPer10Minutes` (1 to 100, default 20) were created in the last 10 minutes and fewer than `maxRunsPerHour` (1 to
+100, default 100) in the last hour, its own dispatches included. The other due heads are held for a later tick
+(nothing is recorded for them), so a burst of heads without a run, as after Actions is turned back on, cannot start a
+burst of runs. The count includes runs this tool did not start (pull request pushes, schedules; one push can start
+several), so set the caps above the repository's normal rate: the defaults are for one that starts 50 to 75 runs in a
+busy hour.
+
+A hold is never silent and never endless. The tick's line and `schedule-kick status` say how many heads are held, the
+counts and how long the oldest has waited. When room opens, the head held longest goes first. A head held for
+`maxHoldMinutes` (1 to 1440, default 30) is sent although the cap is reached, at most one a tick and only when the
+cap left the tick no room at all, and the line says so. So on a repository that never drops under the cap this adds at
+most 12 runs an hour per entry, and with several heads held each next one waits 5 minutes more. Two entries of one
+repository share one count a tick. A count that fails is an error about the whole entry: nothing is sent and the entry
+waits, as for any error.
 
 Every head gets a **run**, not a **result**: a head with a run in any state counts as done, so a run cancelled by
 hand, lost with its runner or stuck queued is never dispatched again here (the fleet's watch and sweep and
@@ -204,8 +222,12 @@ the tick. With `ghAs` the App needs Actions write and read access to pull reques
 | More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                 |
 | API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses |
 | A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                          |
+| Run cap reached (#1858)                                  | due heads held for a later tick, nothing recorded, the oldest first; after `maxHoldMinutes` one a tick goes anyway                  |
+| Counted, then stopped before a dispatch                  | nothing recorded, the next tick counts again; a failed count waits like an API error, an empty run list is full room                |
+| A config without the run cap's keys                      | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                                                |
 
-Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour) plus at most `maxPerPass` dispatches.
+Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour), two small runs-list calls a repository
+in a tick with a head due, plus at most `maxPerPass` dispatches.
 
 ## Keep-on: turn workflows back on
 

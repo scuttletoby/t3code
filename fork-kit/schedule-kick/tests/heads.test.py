@@ -9,10 +9,11 @@ show; a lost state file with the run showing sends nothing), stops half-way (the
 call; a stop after the call, before the state is written, sends nothing again), old, broken or empty state (no runs
 at all, an empty repository, a broken heads part), a head force-pushed mid-pass (skipped this pass, the old head
 dropped from the state), and API errors (wait and retry; a rate limit or a low budget pauses; a refusal of the
-inputs is recorded and not sent again). Trust: a pull request from another fork is never dispatched.
+inputs is recorded and not sent again). The run cap: an empty run list gives full room, a failed count sends nothing,
+an old config gets the default caps, and no head is held without end. Trust: a pull request from another fork is never dispatched.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then fails.
 """
-import datetime, io, json, os, shutil, sys, tempfile, unittest
+import datetime, io, json, os, shutil, sys, tempfile, unittest, urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kick_fixture import FakeApi, at, github, heads, kick, red_check  # noqa: E402
@@ -150,6 +151,130 @@ class Heads(unittest.TestCase):
         self.assertEqual([s[0] for s in self.sent()], ['feature-1', 'feature-2', 'feature-3'])
         self.tick(NOW + datetime.timedelta(minutes=15))
         self.assertEqual(len(self.sent()), 5)
+
+    def capped(self, per_pass=3, per_10=5, per_hour=40, hold=30, workflows=(WF,)):
+        self.cfg = kick.Config('cfg.json', ('tokenFile', '/x'), [],
+                               [kick.HeadsEntry(REPO, w, 10, per_pass, per_10, per_hour, hold) for w in workflows])
+
+    def busy(self, t, runs=5):
+        """The repository started `runs` runs (a push each) in the minute before t."""
+        for _ in range(runs):
+            self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=1)), 'push')
+        self.api.github_now = t
+
+    def test_the_run_cap_holds_due_heads_while_the_repository_started_enough_runs(self):
+        # caps 5 a 10 minutes and 40 an hour, counted over every workflow of the repository
+        self.capped()
+        self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 6)])
+        self.tick(NOW)
+        t = NOW + datetime.timedelta(minutes=10)
+        for minutes in (1, 2, 3, 4):
+            self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=minutes)), 'push')
+        self.api.github_now = t
+        code, out = self.tick(t)
+        self.assertEqual((code, [s[0] for s in self.sent()]), (0, ['feature-1']), out)    # 4 runs in 10 minutes
+        self.assertIn('4 without a run held by the run cap (4 runs in the last 10 minutes, at most 5', out)
+        t += datetime.timedelta(minutes=15)
+        self.api.github_now = t
+        self.tick(t)                                                        # 5 in the hour: maxPerPass is the limit
+        self.assertEqual([s[0] for s in self.sent()], ['feature-1', 'feature-2', 'feature-3', 'feature-4'])
+        for _ in range(32):
+            self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=30)), 'push')
+        t += datetime.timedelta(minutes=5)
+        self.tick(t)                                                        # 40 in the hour: #5 is held
+        self.assertEqual(len(self.sent()), 4)
+        self.tick(t + datetime.timedelta(minutes=60))
+        self.assertEqual(self.sent()[-1][0], 'feature-5')
+        counts = [c for c in self.api.calls if c[0] == 'count']
+        self.assertEqual(len(counts), 8)                                    # two small calls a pass with a head due
+
+    def test_the_default_caps_let_a_normal_busy_hour_pass_and_stop_a_burst(self):
+        self.api.answer = answer(prs=[pr(7, A)])
+        self.tick(NOW)
+        t = NOW + datetime.timedelta(minutes=10)
+        for minute in range(60):                                            # 60 runs an hour, one a minute
+            self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=minute)), 'push')
+        self.tick(t)
+        self.assertEqual(self.sent(), [('feature-7', A)])
+        self.api.answer = answer(prs=[pr(8, B)])
+        self.tick(t)
+        t += datetime.timedelta(minutes=10)
+        self.busy(t, 50)                                                    # 50 runs in a minute
+        code, out = self.tick(t)
+        self.assertEqual((code, len(self.sent())), (0, 1), out)
+
+    def test_a_head_held_too_long_is_sent_anyway_one_a_pass_and_the_wait_is_said(self):
+        self.capped()
+        self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 4)])
+        self.tick(NOW)
+        for minutes in range(10, 40, 5):                                    # due at 10, the cap reached all the time
+            self.busy(NOW + datetime.timedelta(minutes=minutes))
+            code, out = self.tick(NOW + datetime.timedelta(minutes=minutes))
+            self.assertEqual((code, self.sent()), (0, []), out)
+            self.assertIn('3 without a run held by the run cap', out)
+            self.assertIn(f'the oldest for {minutes - 10} minutes (after 30 one goes anyway)', out)
+        for minutes, sent in ((40, 1), (45, 2), (50, 3)):
+            self.busy(NOW + datetime.timedelta(minutes=minutes))
+            code, out = self.tick(NOW + datetime.timedelta(minutes=minutes))
+            self.assertEqual((code, len(self.sent())), (0, sent), out)
+            self.assertIn('tried although the run cap is reached', out)
+            self.assertIn('held 30 minutes or more', self.status()['message'])
+        self.assertEqual([s[0] for s in self.sent()], ['feature-1', 'feature-2', 'feature-3'])
+
+    def test_the_head_held_longest_goes_first_when_room_opens(self):
+        self.capped()
+        self.api.answer = answer(prs=[pr(1, A)])
+        self.tick(NOW)
+        self.api.answer = answer(prs=[pr(3, C), pr(2, B), pr(1, A)])        # two newer ones, updated later
+        self.tick(NOW + datetime.timedelta(minutes=5))
+        self.busy(NOW + datetime.timedelta(minutes=12), 4)                  # room for one in the passes below
+        self.tick(NOW + datetime.timedelta(minutes=16))
+        self.assertEqual(self.sent(), [('feature-1', A)])
+
+    def test_two_entries_of_one_repository_share_one_count_a_tick(self):
+        # GitHub's list may lag: the second entry counts the first one's dispatches itself, with no call of its own
+        self.capped(workflows=(WF, 'other.yml'))
+        self.api.answer = answer(main_runs=(), prs=[pr(n, f'{n:040x}') for n in range(1, 6)])
+        self.tick(NOW)
+        self.api.github_now = NOW - datetime.timedelta(days=1)              # no dispatch of this tick shows
+        self.tick(NOW + datetime.timedelta(minutes=10))
+        self.assertEqual([c[2] for c in self.api.dispatches()], [WF] * 3 + ['other.yml'] * 2)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 2)
+
+    def test_token_api_counts_a_large_run_list_within_the_reply_limit(self):
+        # GitHub's rows of real size (13 KB): a page of 100 is over MAX_REPLY, the count must not need one
+        created = [github.iso(NOW - datetime.timedelta(seconds=20 * n)) for n in range(1000)]
+        totals = [True]
+
+        class Opener:
+            def open(self, req, timeout):
+                asked = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+                found = [c for c in created if c >= asked['created'][0].removeprefix('>=')]
+                rows = [{'created_at': c, 'pad': 'x' * 13000} for c in found[:int(asked['per_page'][0])]]
+                total = {'total_count': len(found)} if totals[0] else {}
+                body = io.BytesIO(json.dumps({**total, 'workflow_runs': rows}).encode())
+                body.headers = {}
+                return body
+        api = github.TokenApi('t')
+        api.opener = Opener()
+        self.assertEqual([api.runs_created(REPO, NOW - datetime.timedelta(minutes=m)) for m in (10, 60)], [31, 181])
+        created.clear()
+        self.assertEqual(api.runs_created(REPO, NOW), 0)
+        totals[0] = False
+        with self.assertRaises(github.ApiError):                            # no total: not read as no runs
+            api.runs_created(REPO, NOW)
+
+    def test_a_failed_run_count_sends_nothing_and_the_entry_waits(self):
+        self.api.answer = answer(prs=[pr(7, A)])
+        self.tick(NOW)
+        self.api.fail['count'] = github.ApiError('GET runs: HTTP 502', status=502)
+        code, out = self.tick(NOW + datetime.timedelta(minutes=10))
+        self.assertEqual((code, self.sent(), self.status()['result']), (1, [], 'error'), out)
+        del self.api.fail['count']
+        self.tick(NOW + datetime.timedelta(minutes=12))
+        self.assertEqual(self.sent(), [])                                   # waits 5 minutes, as for any error
+        self.tick(NOW + datetime.timedelta(minutes=16))
+        self.assertEqual(self.sent(), [('feature-7', A)])
 
     def test_one_graphql_call_a_pass_whatever_the_number_of_heads(self):
         self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 40)])
@@ -432,7 +557,9 @@ class Config(unittest.TestCase):
 
     def test_heads_and_keep_on_alone_are_a_config(self):
         cfg = self.load(heads=[{'repo': REPO, 'workflow': WF}], keepOn=[{'repo': REPO, 'workflows': [WF]}])
-        self.assertEqual((cfg.entries, cfg.heads[0].per_pass, cfg.heads[0].grace), ([], 3, datetime.timedelta(minutes=10)))
+        h = cfg.heads[0]
+        self.assertEqual((cfg.entries, h.per_pass, h.grace, h.runs_per_10, h.runs_per_hour, h.max_hold),
+                         ([], 3, datetime.timedelta(minutes=10), 20, 100, datetime.timedelta(minutes=30)))
         self.assertEqual(cfg.keep_on[0].workflows, [WF])
 
     def test_bad_heads_and_keep_on_are_refused(self):
@@ -441,6 +568,9 @@ class Config(unittest.TestCase):
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'inputs': {}}]}, "unknown key 'inputs'"),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'maxPerPass': 0}]}, 'maxPerPass'),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'graceMinutes': True}]}, 'graceMinutes'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxRunsPer10Minutes': 0}]}, 'maxRunsPer10Minutes'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxRunsPerHour': 101}]}, 'maxRunsPerHour'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxHoldMinutes': 0}]}, 'maxHoldMinutes'),
                 ({'heads': [{'repo': REPO, 'workflow': WF}] * 2}, 'listed twice'),
                 ({'heads': [{'repo': 'nope', 'workflow': WF}]}, 'OWNER/NAME'),
                 ({'keepOn': [{'repo': REPO, 'workflows': []}]}, 'workflows must be a list'),
@@ -457,7 +587,7 @@ class Config(unittest.TestCase):
 class RedCheck(unittest.TestCase):
     def test_each_rule_has_a_test_that_fails_without_it(self):
         red_check(self, THIS, {
-            'the grace': ('heads', 'if now - first < entry.grace or', 'if False or',
+            'the grace': ('heads', 'if now - first < entry.grace:', 'if False:',
                           'Heads.test_a_head_without_a_run_is_sent_once_after_the_grace'),
             'trust: same repository only': ('heads', "if pr.get('isCrossRepository') is not False or",
                                             'if False and', 'Heads.test_a_pull_request_from_another_fork_is_never_sent'),
@@ -467,7 +597,7 @@ class RedCheck(unittest.TestCase):
                                          'Heads.test_the_head_is_recorded_as_sent_before_the_call'),
             'a run counts': ('heads', 'return True\n    total', 'return False\n    total',
                              'Heads.test_a_head_with_a_run_of_the_workflow_needs_nothing'),
-            'max per pass': ('heads', 'entry.grace or tried >= entry.per_pass', 'entry.grace',
+            'max per pass': ('heads', 'if tried >= entry.per_pass or', 'if',
                              'Heads.test_at_most_max_per_pass_then_the_rest_on_later_passes'),
             'moved head skipped': ('heads', "commit.get('oid') != pr.get('headRefOid')", 'False',
                                    'Heads.test_a_head_that_moved_while_github_answered_waits_for_the_next_pass'),
@@ -486,13 +616,26 @@ class RedCheck(unittest.TestCase):
             'marks kept a while': ('heads', "if k in current or (parse_time(v.get('at')) or keep_after) > keep_after}",
                                    'if k in current}',
                                    'Heads.test_a_head_missing_from_one_snapshot_keeps_its_lost_mark'),
+            'the run cap': ('heads', 'if runs[0] >= entry.runs_per_10 or runs[1] >= entry.runs_per_hour:', 'if False:',
+                            'Heads.test_the_run_cap_holds_due_heads_while_the_repository_started_enough_runs'),
+            'a hold ends': ('heads', 'if tried or now - since < entry.max_hold:', 'if True:',
+                            'Heads.test_a_head_held_too_long_is_sent_anyway_one_a_pass_and_the_wait_is_said'),
+            'one past the cap a pass': ('heads', 'if tried or now - since', 'if now - since',
+                                        'Heads.test_a_head_held_too_long_is_sent_anyway_one_a_pass_and_the_wait_is_said'),
+            'oldest first': ('heads', '    due.sort(key=lambda d: d[0])', '    pass',
+                             'Heads.test_the_head_held_longest_goes_first_when_room_opens'),
+            'one count a repository a tick': ('heads', '{} if counts is None else counts', '{}',
+                                              'Heads.test_two_entries_of_one_repository_share_one_count_a_tick'),
+            'a small page': ('github', "'per_page': 1}", "'per_page': LIST_LIMIT}",
+                             'Heads.test_token_api_counts_a_large_run_list_within_the_reply_limit'),
             'budgets apart': ('kick', "('GraphQL', 'graphql_remaining', 'graphql_reset')", "('GraphQL', 'remaining', 'reset')",
                               'Heads.test_a_rest_answer_after_the_graphql_call_does_not_hide_a_low_graphql_budget'),
             'entry wait kept across a read': ('heads', '    if not entry_error:\n', '    if True:\n',
                                               'Heads.test_dispatch_errors_back_off_doubling_across_successful_reads'),
             "one head's refusal skips only it": ('heads', 'if head_only(e):', 'if False:',
                                                  'Heads.test_one_heads_refusal_does_not_hold_up_the_others'),
-            'REST budget stops the dispatches': ('kick', 'and api.remaining < MIN_REMAINING),', 'and False),',
+            'REST budget stops the dispatches': ('kick', 'and api.remaining < MIN_REMAINING, run_counts),',
+                                                 'and False, run_counts),',
                                                  'Heads.test_a_low_rest_budget_stops_the_dispatches_of_a_pass'),
             'GraphQL headers kept apart': ('github', "dict(variables)}, GRAPHQL_BUDGET)", "dict(variables)})",
                                            'Heads.test_token_api_keeps_the_graphql_budget_out_of_the_rest_one'),

@@ -775,7 +775,9 @@ class Transports(Temp):
             ('GET', runs): (200, {'x-ratelimit-remaining': '4321', 'x-ratelimit-reset': '1790000000'},
                             {'total_count': 1, 'workflow_runs': [{'created_at': '2026-11-21T05:00:00Z',
                                                                   'event': 'schedule', 'head_branch': 'main'}]}),
-            ('POST', f'/repos/{R1}/actions/workflows/nightly.yml/dispatches'): (204, {}, None)}
+            ('POST', f'/repos/{R1}/actions/workflows/nightly.yml/dispatches'): (204, {}, None),
+            ('GET', f'/repos/{R1}/actions/runs'): (200, {}, {'total_count': 120, 'workflow_runs': [
+                {'created_at': '2026-11-21T05:00:00Z'}]})}
         api = github.TokenApi('tok123', base=base)
         self.assertEqual(api.runs_since(R1, 'nightly.yml', 'main', at('2026-11-21T04:17:00')),
                          [{'created': '2026-11-21T05:00:00Z', 'event': 'schedule', 'branch': 'main'}])
@@ -785,6 +787,10 @@ class Transports(Temp):
         self.assertEqual((m1, p1), ('GET', f'{runs}?created=%3E%3D2026-11-21T04%3A17%3A00Z&branch=main&per_page=100'))
         self.assertEqual(h1['Authorization'], 'Bearer tok123')
         self.assertEqual((m2, json.loads(b2)), ('POST', {'ref': 'main', 'inputs': {'mode': 'quick'}}))
+        # heads.py's run cap: every workflow of the repository; GitHub's total, with the smallest page
+        self.assertEqual(api.runs_created(R1, at('2026-11-21T04:17:00')), 120)
+        self.assertEqual(TokenServer.seen[2][1],
+                         f'/repos/{R1}/actions/runs?created=%3E%3D2026-11-21T04%3A17%3A00Z&per_page=1')
 
     def test_token_api_reads_a_rate_limit(self):
         base = self.server()
@@ -848,12 +854,15 @@ class Transports(Temp):
         api = github.GhAsApi(self.gh_as, self.tmp)
         with mock.patch.dict(os.environ, {'GH_TOKEN': 'person', 'GITHUB_TOKEN': 'person', 'GH_CONFIG_DIR': '/x'}):
             self.assertEqual(api.runs_since(R1, 'nightly.yml', 'main', at('2026-11-21T04:17:00')), [])
+            self.assertEqual(api.runs_created(R1, at('2026-11-21T04:17:00')), 0)
             api.dispatch(R1, 'nightly.yml', 'main', {'mode': 'quick', 'x': 'a=b'})
         with open(os.path.join(os.path.dirname(self.gh_as), 'calls.json')) as f:
             calls = json.load(f)
         self.assertEqual([c['argv'] for c in calls], [
             ['--repo', R1, 'gh', 'run', 'list', '--workflow', 'nightly.yml', '--branch', 'main', '--created',
              '>=2026-11-21T04:17:00Z', '--limit', '100', '--json', 'createdAt,event,headBranch'],
+            ['--repo', R1, 'gh', 'run', 'list', '--created', '>=2026-11-21T04:17:00Z', '--limit', '100', '--json',
+             'createdAt'],
             ['--repo', R1, 'gh', 'workflow', 'run', 'nightly.yml', '--ref', 'main', '-f', 'mode=quick', '-f',
              'x=a=b']])
         for c in calls:
