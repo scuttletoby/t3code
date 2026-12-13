@@ -5,14 +5,19 @@ Each kit's installer writes <etc>/<kit>/installed.tsv: one row per installed pat
 link and its target, or a file and its sha256; the gh-apps kit's rows have owner, group and mode in between). This
 check reads every such record it can (as the user the gardener runs as) and reports, per kit, paths that differ from
 it, the way `<kit>-install self-check` does without needing root. It also names the release each kit runs (its
-`current` link) and, with "release" set, each kit on another one.
+`current` link) and, with "release" set, each kit on another one. With "claudeSettings" set, it also runs the
+claude-settings kit's `claude-settings check` (that kit has no installer or install record) and reports a settings
+file that is not in step.
 
 Options:
   etc       "/etc": the folder of the kits' etc folders
   kits      [kit etc folder name] to read (default: every folder with an installed.tsv)
   release   a release commit (40 hex): kits on another release are reported
+  claudeSettings  {"config": path, "files": [settings.json paths], "command": path}: run `claude-settings check`
+            with that config (paths may start with ~/); "command" defaults to claude-settings on PATH, "files" to
+            the tool's own default. Not set: not run
 """
-import glob, hashlib, os, sys
+import glob, hashlib, os, shutil, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
@@ -78,3 +83,28 @@ for kit in kits:
     if release and running and running != release:
         emit('install-drift.old-release', 'warn', f'kit {kit} runs release {running[:12]}, not {release[:12]}',
              record, 'install the release with the bootstrap')
+
+cs = opt.get('claudeSettings')
+if cs:
+    tool = os.path.expanduser(cs.get('command') or '') or shutil.which('claude-settings')
+    config = os.path.expanduser(cs.get('config') or '')
+    if not tool or not os.path.exists(tool) or not config:
+        why = ('no "config" in this check\'s claudeSettings' if tool and os.path.exists(tool) else
+               f'the command is not there ({cs.get("command") or "claude-settings on PATH"})')
+        emit('install-drift.claude-settings-missing', 'warn', f'claude-settings: {why}', config or 'claudeSettings',
+             'put bin/claude-settings from a fork checkout on PATH (or set "command"), and set "config"')
+    else:
+        argv = [tool, 'check', '--config', config]
+        for f in cs.get('files') or []:
+            argv += ['--file', os.path.expanduser(f)]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            code, said = r.returncode, (r.stdout + r.stderr).strip()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            code, said = 2, str(e)
+        if code:   # the tool prints key paths only, never values
+            lines = [ln for ln in said.splitlines() if 'in step' not in ln or 'not in step' in ln] or ['no output']
+            emit('install-drift.claude-settings', 'error' if code == 1 else 'warn',
+                 'claude-settings check: ' + ('settings not in step: ' if code == 1 else f'failed (exit {code}): ')
+                 + '; '.join(lines[:5]) + (' ...' if len(lines) > 5 else ''), config,
+                 f'run claude-settings apply --config {config} (with the same --file list)')
