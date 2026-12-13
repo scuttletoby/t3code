@@ -438,7 +438,7 @@ describe("IssueService with .t3code/issues.json", () => {
   );
 
   // While the file is broken, the reason a link fails is the file, not "no project is on the
-  // host". What the seam lines announced in .github/fork-seams.json will return:
+  // host". What `unreadableFileFailure` returns:
   it.effect("names the broken file as the reason the project serves none of its git host", () =>
     Effect.gen(function* () {
       const root = yield* workspace("{ nope");
