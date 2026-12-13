@@ -1,8 +1,7 @@
 /**
- * Fork: a remote `delegate_task` goes under the parent's settled latest run while a live
- * background subagent of the caller's provider instance still acts, as a local one does, and is
- * refused `parent_not_active` otherwise. The slot filler calls as the parent between its turns. A
- * record refused after the launch is `parent_not_active` too once that run no longer qualifies.
+ * Fork: a remote `delegate_task` goes under the parent's settled latest run while a live background subagent of the
+ * caller's provider instance still acts (a slot filler start needs none), and is refused `parent_not_active`
+ * otherwise, also for a record refused after the launch once that run no longer qualifies.
  */
 import { assert, it } from "@effect/vitest";
 import {
@@ -36,6 +35,7 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
 import * as ForkRemoteParentRun from "./remoteParentRun.ts";
 
 const box = "environment-box" as EnvironmentId;
@@ -74,9 +74,11 @@ const input = {
 
 interface Parent {
   /** The latest run's status; an older run is always completed. */
-  readonly latestStatus: "running" | "completed";
+  readonly latestStatus: "running" | "completed" | "interrupted";
   /** The provider instance the parent thread and its runs belong to. */
   readonly owner?: ProviderInstanceId;
+  /** The instance its runs ran on, when the thread has moved to `owner` since. */
+  readonly runsOwner?: ProviderInstanceId;
   /** A native background subagent of this instance is still running. */
   readonly backgroundOf?: ProviderInstanceId;
   readonly archived?: boolean;
@@ -105,8 +107,8 @@ const makeHarness = (parent: Parent) =>
     const records: Array<RunId> = [];
     const stops: Array<ThreadId> = [];
     const runs = [
-      run(olderRunId, 1, "completed", owner),
-      run(settledRunId, 2, parent.latestStatus, owner),
+      run(olderRunId, 1, "completed", parent.runsOwner ?? owner),
+      run(settledRunId, 2, parent.latestStatus, parent.runsOwner ?? owner),
     ];
     const shell = {
       id: parentThreadId,
@@ -259,6 +261,31 @@ it.effect(
         assert.deepStrictEqual(harness.records, [settledRunId]);
       }),
     ),
+);
+
+it.effect.each([
+  ["its last ended run", { latestStatus: "completed" }, settledRunId],
+  [
+    "its last ended run on another account",
+    { latestStatus: "completed", runsOwner: otherInstance },
+    settledRunId,
+  ],
+  [
+    "the ended run before one that was stopped, whose children cannot report",
+    { latestStatus: "interrupted" },
+    olderRunId,
+  ],
+] as const)("a slot filler start under an idle parent goes under %s", ([, parent, expected]) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(parent);
+      const result = yield* harness
+        .delegate()
+        .pipe(Effect.provideService(FillerParentRun.FillerStart, true));
+      assert.deepStrictEqual(result, { taskId });
+      assert.deepStrictEqual(harness.records, [expected]);
+    }),
+  ),
 );
 
 it.effect("a remote start during the parent's turn still goes under its active run", () =>

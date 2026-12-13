@@ -3849,10 +3849,8 @@ class Filler:
         for k in ('role', 'isolation'):
             if it.get(k):
                 task[k] = it[k]
-        body = {'parentThreadId': parent, 'requestId': request_id,
-                'wake': f'[slot filler] About to start "{it["title"][:80]}" ({it["id"]}) on {name} as your child; '
-                        'its result will follow. Nothing to do now.',
-                'task': task}
+        # No `wake` text: a start has nothing for the parent to read. filler.log says what started where.
+        body = {'parentThreadId': parent, 'requestId': request_id, 'task': task}
         # The issue or PR the item is for (its `issue`, else its `pr`): T3's pacing gate reads its labels
         # (usagePacingExempt.issueLabels, fork issue #1638). Never guessed from the brief.
         tie = it.get('issue') if pr_number_ok(it.get('issue')) else it.get('pr')
