@@ -99,6 +99,10 @@ export const MCP_T3_TOOL_OWN_GROUPS: Readonly<
   lane_board: { toolkit: "waits", group: "lanes" },
   lane_claim: { toolkit: "waits", group: "lanes" },
   lane_release: { toolkit: "waits", group: "lanes" },
+  // Fork (host tools, issue 885): they act on a linked computer, so they go with the environment tools.
+  host_read: { toolkit: "waits", group: "environment" },
+  host_stat: { toolkit: "waits", group: "environment" },
+  host_list: { toolkit: "waits", group: "environment" },
 };
 
 /**
