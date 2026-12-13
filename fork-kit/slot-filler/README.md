@@ -311,7 +311,7 @@ Both are off without their config keys: no `focus` means everything starts, no `
 ```json
 "areas": "/abs/path/to/the/project/checkout/.github/fork-areas.json",
 "focus": ["ci", "docs"],
-"writerBatch": { "maxIssues": 8, "skipLabels": ["status:needs-owner-decision"] },
+"writerBatch": { "maxIssues": 8, "maxPicks": 2, "skipLabels": ["status:needs-owner-decision"] },
 "lensBatch": { "maxPrs": 5 }
 ```
 
@@ -322,7 +322,8 @@ areas broad: one feature area is one unit of work. The map is for the config's `
 
 **An item's area** is its `area` field. Without one it is judged by its pull requests (`autostep`, `pr`, `prs`,
 `readyWhen`): first their labels, then the area that holds at least half of the changed paths. After that by the labels
-of its `issue`. When several areas fit, one in focus wins, then the one with the most paths, then the map's order. An
+of its `issue`. A pull request whose merge it only waits for (`readyWhen` `pr-merged`) counts only when the item names
+nothing else. When several areas fit, one in focus wins, then the one with the most paths, then the map's order. An
 item of another repository has only its `area` field. GitHub's answers are kept 15 minutes in `stateDir/areas.json`.
 
 **`focus`** is a list of area names. With one, the filler starts nothing outside it:
@@ -330,7 +331,9 @@ item of another repository has only its `area` field. GitHub's answers are kept 
 - A queue item of another area, or of an unknown one, moves to `<queueDir>/held/`, logged once by the move ("held x: area
   app is not in the focus (ci)"). When the focus changes or goes, or the item gets an `area` in focus, the next run moves
   it back with its age ("released x from held/"). `slot-filler status` lists the held items, and the idle alarm counts
-  them. An item whose start is under way is left alone.
+  them. An item whose start is under way is left alone, and so is one whose id another held item has (logged once).
+- Held work is still to be done: like a queued item, it keeps its pull request's ready label off. The filler still
+  cancels its own held steps and fix-red items when their head is old, and `catch-up-rebase` its older rebase items.
 - A backlog item outside it stays in the backlog, logged once.
 - No fix-red writer, lens-watch lens or autostep `lens`, `fix`, `fixRound` or `rebase` step is queued for a pull request
   outside it. The step is taken once the focus allows it. Autostep's labels start nothing and go on.
@@ -357,11 +360,19 @@ area whose globs cover `.github/workflows/` gives the run `needs: ["workflowPush
 }
 ```
 
+**Issues a run leaves out.** When a pick's run has ended and an issue it had is still open with no open pull request that
+names it, the run left it out. The filler writes that to `stateDir/left-out.json` with the reason and the run's thread
+(whose result says more), logs it once and shows it in `slot-filler status`. No pick takes the issue again for 24 hours,
+and after `writerBatch.maxPicks` (2) such runs not until its labels change. A run that failed, was cancelled or was
+interrupted is not counted, but the issue waits the same 24 hours. A pull request that names the issue forgets all this.
+
 Writer items queued by hand are not folded: each has a brief of its own, which the filler cannot merge.
 
 **One lens run per area.** When a lens item has a machine to go to, the other ready lens items of the same `lens` and area
 join its run, up to `lensBatch.maxPrs` pull requests (5; 1 turns it off), whatever their round. They must start alike
-(parent, repository, account, model, effort, the machines they can go to). The run's brief lists every pull request at its
+(parent, repository, account, model, effort, the machines they can go to). An item stands for the pull request it reads
+(`autostep`, `pr`, then `readyWhen`), never for one whose merge it only waits for; one that names several in `prs` runs
+alone, and so does what no longer fits the machine's brief limit. The run's brief lists every pull request at its
 head, gives each one's own part and the shared rules once, and asks for one lens comment per pull request, so the merge
 gate reads the same comments as before. Each item gets its own `started/` record with the run's task (`batchOf` names the
 first item), so rounds count as before.
@@ -641,7 +652,7 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
   "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } },
   "areas": { "ci": { "paths": [".github/**"], "labels": ["area:ci"] } },
   "focus": [],
-  "writerBatch": { "maxIssues": 8, "skipLabels": [] },
+  "writerBatch": { "maxIssues": 8, "maxPicks": 2, "skipLabels": [] },
   "lensBatch": { "maxPrs": 5 }
 }
 ```
@@ -1111,14 +1122,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   that run only; the others still fill.
 
 - **Focus, held items and batches.** _Runs again:_ a held item is not looked at on GitHub again before its answer is 15
-  minutes old, and nothing new is logged. A picker's brief is written again only when its issues changed. _Stops
+  minutes old, and nothing new is logged. A picker's brief is written again only when its issues changed, and each of its
+  ended runs is judged once (`left-out.json`). _Stops
   half-way:_ a hold is one rename. A release is a link and then a remove, so a stop between them leaves both names of one
   file and the next run removes the held one; it never replaces another queue item. A lens batch is one start with one
   marker, which names every item: while it is open none of them starts alone, and a stop after the first record is
   finished by the next run (each item's record, then its queue file). _Old or empty state:_ a missing or broken
-  `areas.json`, or one of another map or focus, starts empty and GitHub is asked again. A queue without `held/`, and items
-  without `area` or `lens`, work as before (such a lens runs alone). An older filler does not read `held/`: lift the focus
-  and let one run release the items before going back to one.
+  `areas.json`, or one of another map or focus, starts empty and GitHub is asked again. A missing or broken
+  `left-out.json` starts empty and is filled from the run records still kept, so an issue may be picked a few times
+  more. A queue without `held/`, and items without `area` or `lens`, work as before (such a lens runs alone). An older
+  filler does not read `held/`: lift the focus and let one run release the items before going back to one.
 
 ## Placement by memory
 

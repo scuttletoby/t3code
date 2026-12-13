@@ -568,6 +568,16 @@ class CatchUp(Base):
         self.run_tool()
         self.assertEqual(self.items(), [])
 
+    def test_an_older_item_held_outside_the_focus_is_replaced(self):
+        self.repo.catch_up()
+        os.makedirs(os.path.join(self.queue, 'held'))
+        old = os.path.join(self.queue, 'held', 'rebase-2-0000000-1111111.json')
+        with open(old, 'w') as f:
+            json.dump({'id': 'rebase-2-0000000-1111111', 'kind': 'writer'}, f)
+        self.run_tool()
+        self.assertFalse(os.path.exists(old))
+        self.assertEqual(len(self.items()), 1)
+
     def test_comment_failure_is_retried_once(self):
         self.repo.catch_up()
         open(os.path.join(self.gh_dir, 'comment-fails'), 'w').close()

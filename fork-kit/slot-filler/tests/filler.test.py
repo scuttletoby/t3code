@@ -5123,8 +5123,8 @@ MUTATIONS = {
         "                if self.dead(it):\n", "                if False:\n",
         'IdleAlarm.test_an_item_that_can_never_start_does_not_silence_the_alarm_in_600_runs'),
     'a waiting item is work of its kind': (
-        "it['kind']):\n                    wanted.setdefault(name, set()).add(it['kind'])\n",
-        "it['kind']):\n                    wanted.setdefault(name, set()).add('waiting')\n",
+        "it['kind']):\n                wanted.setdefault(name, set()).add(it['kind'])\n",
+        "it['kind']):\n                wanted.setdefault(name, set()).add('waiting')\n",
         'IdleAlarm.test_a_waiting_writer_is_no_work_for_a_machine_with_no_writer_slot'),
     'an alarm for other machines is another message': (
         "for n in sorted(ripe)])\n", "for n in sorted(ripe)][:1])\n",
@@ -6932,6 +6932,84 @@ class FocusAndAreas(Base):
             self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=io.StringIO(), err=err), rc)
             self.assertIn(says, err.getvalue())
 
+    def test_work_the_focus_holds_still_keeps_the_ready_label_off(self):
+        self.cfg.update(focus=['ci'], autostep={'enabled': True, 'writerRules': self.write('rules/w.md', 'Rules.\n')})
+        self.cfg['machines']['local']['maxAgents'] = self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.prs = {n: dict(green(), files=['src/a']) for n in (7, 8, 9)}
+        self.w.api.steps = [row(n, {'type': 'label', 'why': 'clean'}) for n in (7, 8, 9)]
+        self.item('w-fix-7', area='app', pr=7)
+        self.lens('extra', 8, area='app')
+        self.write('queue/held/w-fix-9.json', '{broken')          # one nobody can read counts by its id
+        labels = lambda: [c[3] for c in self.w.gh_calls if c[:3] == ['api', '-X', 'POST']]  # noqa: E731
+        for minute in (0, 6, 12):
+            self.w.now = lambda m=minute: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual((self.held_ids(), labels()), (['extra', 'w-fix-7', 'w-fix-9'], []))
+        self.assertTrue(self.lines(f'autostep #7: label {H7} waits: w-fix-7 still in flight for it'))
+        for iid in self.held_ids():
+            os.remove(os.path.join(self.q, 'held', iid + '.json'))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=18)
+        self.run_filler()
+        self.assertEqual(labels(), [f'repos/example/app/issues/{n}/labels' for n in (7, 8, 9)])
+
+    def test_a_held_step_of_an_old_head_is_cancelled_like_a_queued_one(self):
+        self.cfg['autostep'] = {'enabled': True, 'writerRules': self.write('rules/w.md', 'Rules.\n')}
+        self.cfg['machines']['local']['maxAgents'] = self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.prs = {7: dict(green(), files=['src/a'])}
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.cfg['focus'] = ['ci']
+        self.run_filler()
+        iid = f'auto-7-{H7}-lens-r1-code-opus'
+        self.assertEqual(self.held_ids(), [iid])
+        self.w.prs[7]['headRefOid'] = HEAD2
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'}, head=HEAD2)]
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertEqual(self.held_ids(), [])
+        self.assertTrue(self.lines(f'autostep: cancelled {iid}'))
+        self.assertTrue(self.lines(f'autostep #7: labelled fork:merge-ready on {HEAD2[:7]}'))
+
+    def test_a_held_fix_red_item_is_cancelled_once_its_pull_request_is_green(self):
+        self.cfg['fixRed'] = {'brief': self.write('rules/red.md', 'Fix {pr}.\n')}
+        self.w.prs = {9: dict(green(), files=['src/b'])}
+        iid = f'fix-red-9-{H7}'
+        self.write(f'queue/held/{iid}.json', json.dumps({'id': iid, 'kind': 'writer', 'title': 'Fix #9',
+                                                         'fixRed': {'pr': 9, 'head': HEAD}}))
+        self.cfg['focus'] = ['ci']
+        self.run_filler()
+        self.assertEqual(self.held_ids(), [])
+        self.assertTrue(self.lines(f'cancelled {iid}: PR #9'))
+
+    def test_a_hold_never_replaces_another_held_item_of_that_id(self):
+        self.cfg['focus'] = ['ci']
+        self.write('queue/held/x.json', '{"id": "x", "area": "app"}')
+        self.item('x', area='app')
+        for _ in range(2):
+            self.run_filler()
+        with open(os.path.join(self.q, 'held', 'x.json')) as f:
+            self.assertEqual(json.load(f), {'id': 'x', 'area': 'app'})
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'x.json')))
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.lines('held/x.json is another item with that id')), 1)
+
+    def test_an_item_that_waits_for_its_area_is_waiting_work_for_the_idle_alarm(self):
+        self.cfg.update(focus=['ci'], idleAlarm={'passes': 1})
+        self.item('w1', kind='lens', pr=1)
+        self.w.gh_down = True
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])
+
+    def test_without_the_new_keys_an_odd_area_or_lens_is_ignored_as_before(self):
+        del self.cfg['areas']
+        self.w.prs = {1: green(), 2: green()}
+        self.item('odd', kind='lens', area='my area', lens=['x'])
+        self.lens('l1', 1, area='ci')
+        self.lens('l2', 2, area='ci')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'l2', 'odd'])
+        self.assertEqual(len(self.w.api.starts), 3)          # and nothing is batched
+
     # --- one pull request per area ---
     def test_a_pick_folds_the_open_issues_of_one_area_into_one_writer_up_to_the_cap(self):
         self.cfg.update(focus=['ci'], writerBatch={'maxIssues': 3, 'skipLabels': ['status:owner']})
@@ -6971,7 +7049,88 @@ class FocusAndAreas(Base):
         self.assertEqual(self.started_ids(), [])
         self.assertTrue(self.lines('waiting next.r1: no open issue without work under way in ci'))
 
+    def pick_every_half_hour(self, hours, ends='completed'):
+        """Runs the filler each 31 minutes; a started writer ends before the next run. The issues of each start."""
+        path = os.path.join(self.tmp, 'backlog')
+        self.item('next', folder=path, pick='issues', repeat=30)
+        got, base = [], self.w.now()
+        for i in range(int(hours * 60 / 31) + 1):
+            self.w.now = lambda m=i * 31: base + datetime.timedelta(minutes=m)
+            for name in ('claudeAgent', 'claude-north'):      # a fresh usage reading
+                self.meter(name, 40, age_min=5 - (self.w.now() - NOW).total_seconds() / 60)
+            before = len(self.w.api.starts)
+            self.run_filler()
+            if len(self.w.api.starts) > before:
+                last = max((n for n in self.started_ids()), key=lambda n: int(n.rsplit('.r', 1)[1]))
+                got.append(self.record(last)['issues'])
+            for c in self.w.api.live:
+                c.update(live=False, status=ends)
+        return got
+
+    def test_an_issue_its_runs_leave_out_is_picked_again_once_a_day_later_and_then_not(self):
+        self.w.issues = {5: {'labels': ['area:ci']}}
+        self.cfg['focus'] = ['ci']
+        self.w.token_scopes = ['repo', 'workflow']
+        self.assertEqual(self.pick_every_half_hour(6), [[5]])
+        said = self.lines('left out #5: its run next.r1 ended and no open pull request names it')
+        self.assertEqual(len(said), 1)
+        self.assertIn('not picked again before 2026-11-22T12:31', said[0])
+        self.assertTrue(self.lines('(left out by earlier runs: #5)'))
+        self.assertEqual(self.pick_every_half_hour(72), [[5]])
+        self.assertIn('not picked again until its labels change', self.lines('left out #5: its run next.r2')[0])
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('left out #5: its run next.r2 ended', out.getvalue())
+        self.w.issues[6] = {'labels': ['area:ci']}                  # a new issue is picked, without the old one
+        self.assertEqual(self.pick_every_half_hour(1), [[6]])
+        self.w.issues[5]['labels'].append('decided')                # somebody answered: it counts from zero
+        self.assertIn([5], self.pick_every_half_hour(1))
+
+    def test_a_failed_run_does_not_use_up_an_issues_tries_but_waits_the_same_time(self):
+        self.w.issues = {5: {'labels': ['area:ci']}}
+        self.w.token_scopes = ['repo', 'workflow']
+        self.assertEqual(self.pick_every_half_hour(80, ends='failed'), [[5]] * 4)
+
+    def test_an_issue_an_open_pull_request_names_was_not_left_out_and_a_broken_record_starts_empty(self):
+        self.w.issues = {5: {'labels': ['area:ci']}}
+        self.w.token_scopes = ['repo', 'workflow']
+        self.write('state/left-out.json', '{broken')
+        self.assertEqual(self.pick_every_half_hour(0), [[5]])
+        self.w.prs[50] = dict(green(), body='Part of #5')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=31)
+        self.assertEqual(self.pick_every_half_hour(1), [])
+        self.w.prs[50]['state'] = 'MERGED'                          # a part landed: the rest is taken at once
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=124)
+        self.assertEqual(self.pick_every_half_hour(0), [[5]])
+        self.assertEqual(self.lines('left out #5'), [])
+
     # --- one lens run per area ---
+    def test_a_lens_that_waits_for_another_pull_requests_merge_is_batched_under_its_own(self):
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2, 5)}
+        self.w.prs[5].update(state='MERGED', files=['src/a'])
+        self.lens('l1', 1, priority=9)
+        self.lens('l2', 2, readyWhen={'type': 'pr-merged', 'pr': 5})
+        self.lens('several', 2, prs=[2, 5])                          # names two: it runs alone
+        path = self.item('nameless', kind='lens', lens='code', readyWhen={'type': 'pr-merged', 'pr': 5}, area='ci')
+        self.assertTrue(path)
+        self.run_filler()
+        self.assertEqual(self.record('l1')['batchPrs'], [1, 2])
+        self.assertEqual(self.record('l2')['batchOf'], 'l1')
+        self.assertEqual(len(self.w.api.starts), 3)
+        with open(os.path.join(self.q, 'briefs', 'l1.batch.md')) as f:
+            self.assertNotIn('#5', f.read())
+
+    def test_a_batch_too_long_for_its_machine_is_made_smaller(self):
+        self.cfg['machines'] = {'north': dict(self.cfg['machines']['north'], maxAgents=5, inlinePreamble={
+            'lens': self.write('rules/pre.md', 'p' * 30_000)})}
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2)}
+        for n in (1, 2):
+            self.lens(f'l{n}', n)
+            self.write(f'briefs/l{n}.md', f'{n}' * 39_000)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'l2'])
+        self.assertEqual(len(self.w.api.starts), 2)
+
     def test_ready_lens_items_of_one_lens_and_area_start_as_one_run(self):
         heads = {n: str(n) * 40 for n in range(1, 7)}
         self.w.prs = {n: dict(green(h), files=['src/a' if n == 5 else '.github/a']) for n, h in heads.items()}
@@ -6997,6 +7156,24 @@ class FocusAndAreas(Base):
             self.assertIn(part, text)
         self.assertEqual(text.count('Be strict.'), 1)          # the shared rules once
         self.assertNotIn('#5', text)
+
+    def test_lens_items_that_fall_back_from_an_account_without_usage_still_share_a_run(self):
+        # Q: do Neon lenses of one area start as one Opus run while Neon is held, and is a retried add of each fine?
+        self.write('state/holds/antigravity.json', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.cfg['usageFallback'] = {'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=['local'])}
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2)}
+        neon = {'account': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high', 'machines': ['north']}
+        paths = [self.lens('l1', 1, priority=9, **neon), self.lens('l2', 2, **neon)]
+        items = [sf.read_json(p) for p in paths]
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.assertEqual(self.w.api.starts[0]['task']['target']['model'], 'claude-opus-5-5')
+        one, two = self.record('l1'), self.record('l2')
+        self.assertEqual((one['batch'], two['batchOf'], two['taskId']), (['l2'], 'l1', one['taskId']))
+        for it in items:
+            out = io.StringIO()
+            self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=out, err=out), 0, out.getvalue())
+            self.assertIn('already started, the same item', out.getvalue())
 
     def test_a_lens_batch_stops_at_its_cap_and_one_that_is_off_runs_each_alone(self):
         self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2, 3)}
