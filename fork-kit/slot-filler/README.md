@@ -664,8 +664,13 @@ checkout:
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
 - `usageFallback` (optional): `{account: {"account", "model", "effort", "kinds", "machines"?}}`. An item of one of
   those `kinds` that names only that account (by `account` or `provider`) and finds no usage left for it on any
-  machine it may run on (meter full, hold file, no instance) starts as the fallback's account, model and effort, on
-  its `machines` (default: all), instead of waiting; the log says so once ("`<id>` runs as ..."). Default:
+  online machine that could run it starts as the fallback's account, model and effort instead of waiting, on the
+  fallback's `machines` when it lists some, else on the item's own; the log says so once ("`<id>` runs as ...").
+  No usage left is what stops a start by usage everywhere else: meter full, hold file, a missing or stale reading, the
+  wait after a usage refusal. No machine having the account counts too, but an offline machine does not: when only
+  offline machines have the account, and no hold file holds it, the item waits for them. The `started/` record keeps
+  what the item asked for (`itemAsked`, and `fellBackFrom` names its account), so adding the same item again is still
+  "already started". Default:
   `{"antigravity": {"account": "claudeAgent", "model": "claude-opus-5-5", "effort": "high", "kinds": ["lens"]}}`, so
   a Neon review never waits for Neon's week to end, while other Neon work still waits. `{}` turns it off. Tiered
   items (`jobKind`) never fall back here: their tier lists their models.
