@@ -1088,12 +1088,17 @@ function wakeLine(wait: WaitRecord): string {
 /**
  * Fork (review rules): what a wait's `action` does with this result, on the same line. The text is
  * fixed: the server starts the lenses after this message is in the thread, and a second message
- * says why when it could not.
+ * says why when it could not. Red, it starts them only when every red is a known flake, and a second
+ * message names them.
  */
 function actionText(wait: WaitRecord): string {
   if (wait.action !== "lens_start" || wait.result === undefined) return "";
-  return wait.result.outcome === "passed"
-    ? " The server starts the review lenses for this head now (lens_start); do not start them yourself. Their results wake this thread; if they cannot start, a second message says why."
+  const outcome = wait.result.outcome;
+  if (outcome === "passed") {
+    return " The server starts the review lenses for this head now (lens_start); do not start them yourself. Their results wake this thread; if they cannot start, a second message says why.";
+  }
+  return outcome === "failed"
+    ? " No review lens starts for this head, unless every red is a known flake: then a second message says the server started them. Else fix and push, then call lens_start {afterCi: true} for the new head."
     : " No review lens starts for this head. Fix and push, then call lens_start {afterCi: true} for the new head.";
 }
 
