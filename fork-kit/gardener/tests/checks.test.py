@@ -2480,7 +2480,7 @@ class Contract(unittest.TestCase):
 
     def test_parse_finding(self):
         f = contract.parse_finding('{"id": "a", "severity": "info", "text": "t"}')
-        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': ''})
+        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': '', 'key': ''})
         for bad in ('', 'x', '[]', '{"id": "", "severity": "info", "text": "t"}',
                     '{"id": "a b", "severity": "info", "text": "t"}', '{"id": "/home/x", "severity": "info", "text": "t"}',
                     '{"id": "a", "severity": "info", "text": "t", "where": 5}'):

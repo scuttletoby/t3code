@@ -142,7 +142,7 @@ class Temp(unittest.TestCase):
             return json.load(f)
 
 
-COMMON_FILES = ('machine_file.py', 'branch_work.py')       # the shared files the checks and config import
+COMMON_FILES = ('machine_file.py', 'branch_work.py', 't3_api.py')       # the shared files the checks and config import
 GATE_FILES = ('config.py', 'lens.py', 'review_config.py', 'review_glob.py', 'review_judge.py', 'review.vectors.json')
 
 

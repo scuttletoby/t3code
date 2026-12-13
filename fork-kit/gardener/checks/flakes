@@ -40,14 +40,11 @@ its failed step; `flakes.list-unreadable` (warn); `flakes.partial` (warn); `flak
 import datetime, json, os, re, shlex, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
+from gardener.failures import test_key, tests_of  # noqa: E402
 
 OPTIONS = ('days', 'workflows', 'ignoreJobs', 'knownFlakes', 'quarantine', 'maxCalls', 'minRemaining')
 LISTING_CAP = 1000      # GitHub lists at most this many runs for one filtered query
 FAILED = ('failure', 'timed_out')
-# The fork test runner's failure annotation: "<file>[ --run <run>] failed (exit N)[: names]", or "... timed out
-# after N s".
-RUNNER_MESSAGE = re.compile(r'\S+(?: --run .*?)? (?:failed \(exit [^)]*\)|timed out after \d+ s)(?:: (?P<names>.+))?')
-MORE_NAMES = re.compile(r' and \d+ more$')
 SHOWN = 3               # runs named in one finding
 
 
@@ -138,24 +135,6 @@ def read_lists(root, known_path, quarantine_dir, now):
             emit('flakes.list-unreadable', 'warn', f'a quarantine entry cannot be read ({type(err).__name__}): it '
                  'counts as no entry', f'{quarantine_dir}/{name}')
     return known, live
-
-
-def tests_of(annotation):
-    """[(test file, test name or None)] one failure annotation names; [] for a job-level line (no file)."""
-    if annotation.get('annotation_level') != 'failure':
-        return []
-    path = annotation.get('path') or ''
-    if path in ('', '.github'):
-        return []
-    title = (annotation.get('title') or '').strip()
-    if title:
-        first, sep, rest = title.partition(' > ')     # "[project] src/x.test.ts > describe > test"
-        return [(path, rest if sep and path.endswith(first.split(' ')[-1]) else title)]
-    m = RUNNER_MESSAGE.fullmatch((annotation.get('message') or '').split('\n')[0].strip())
-    if m and m.group('names'):
-        names = [n.strip() for n in MORE_NAMES.sub('', m.group('names')).split(', ') if n.strip()]
-        return [(path, n) for n in dict.fromkeys(names)]
-    return [(path, None)]
 
 
 def flaky_jobs(jobs, ignore):
@@ -283,24 +262,25 @@ def main():
     for (path, name), seen in order:
         rid, attempt = min(seen['runs'])
         what = f'{name} failed' if name else 'it failed'
+        key = test_key(path, name)
         text = (f'{what}, then passed on a re-run of the same commit, in {plural(run_count(seen["runs"]), "run")} '
                 f'({runs_text(seen["runs"])}; {", ".join(sorted(seen["jobs"]))}): {seen["line"]}')
         q = live.get((path, name)) if name else None
         if path in known:
-            emit('flakes.test', 'info', f'{text}; listed as a known flake (#{known[path]})', path)
+            emit('flakes.test', 'info', f'{text}; listed as a known flake (#{known[path]})', path, key=key)
         elif q:
-            emit('flakes.test', 'info', f'{text}; quarantined until {q[1]} (#{q[0]})', path)
+            emit('flakes.test', 'info', f'{text}; quarantined until {q[1]} (#{q[0]})', path, key=key)
         else:
             emit('flakes.test', 'warn', f'{text}; no list holds it', path,
                  f'open an issue to fix it and list the test in {paths["knownFlakes"]}; the failed attempt: '
-                 f'gh run view {rid} -R {shlex.quote(repo)} --attempt {attempt} --log-failed')
+                 f'gh run view {rid} -R {shlex.quote(repo)} --attempt {attempt} --log-failed', key=key)
     for (workflow, job, step), runs in sorted(bare.items(), key=lambda kv: (-run_count(kv[1]), kv[0])):
         rid, attempt = min(runs)
         emit('flakes.job', 'warn' if run_count(runs) >= 2 else 'info',
              f'job "{job}" of {workflow} failed at step "{step}" with no test named, then passed on a re-run, in '
              f'{plural(run_count(runs), "run")} ({runs_text(runs)})', '',
              f'a runner or network fault, or a setup step that flakes: gh run view {rid} -R {shlex.quote(repo)} '
-             f'--attempt {attempt} --log-failed')
+             f'--attempt {attempt} --log-failed', key=f'{workflow} / {job} / {step}')
     parts = [why] if why else []
     if capped:
         parts.append(f'GitHub lists at most {LISTING_CAP} runs for one day, and {", ".join(sorted(set(capped)))} '

@@ -142,6 +142,7 @@
     "fork-kit/gardener/tests/ci_cost.test.py",
     "fork-kit/gardener/tests/install.test.py",
     "fork-kit/gardener/tests/queue_wait.test.py",
+    "fork-kit/gardener/tests/repairs.test.py",
     "fork-kit/gardener/tests/report.test.py",
     "fork-kit/gardener/tests/run.test.py",
     "fork-kit/labels/tests/labels.test.py",
