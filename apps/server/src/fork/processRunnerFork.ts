@@ -41,11 +41,12 @@ export const collectTail = <E>(stream: Stream.Stream<Uint8Array, E>, maxBytes: n
   );
 
 /**
- * Node's codes for a write to a child's stdin that is already closed: EPIPE when the child closed
- * it first, the other two when Node saw the child exit and closed it itself.
+ * Node's codes for a write to a child's stdin that is already closed: EPIPE (EOF on Windows) when
+ * the child closed it first, the other two when Node saw the child exit and closed it itself.
  */
 const CLOSED_STDIN_CODES: ReadonlySet<unknown> = new Set([
   "EPIPE",
+  "EOF",
   "ERR_STREAM_DESTROYED",
   "ERR_STREAM_PREMATURE_CLOSE",
 ]);

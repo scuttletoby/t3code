@@ -85,6 +85,11 @@ const lensPost = (
   hidden: false,
   ...extra,
 });
+/** A lens report with a major: the read after it is a fix round (the cap counts fix rounds, not reads). */
+const fixPost = (lens: string, sha: string, when: string): RawPost => {
+  const clean = lensPost(lens, sha, when);
+  return { ...clean, body: clean.body.replace("major: none", "major: fixed in the next round") };
+};
 
 interface Scene {
   rules?: EffectiveReviewRules;
@@ -262,7 +267,7 @@ describe("lens_start: starts", () => {
     () =>
       Effect.gen(function* () {
         const { w, started } = world({
-          pull: { posts: [lensPost("code", OLD[0]!, "2026-11-20T00:00:00Z")] },
+          pull: { posts: [fixPost("code", OLD[0]!, "2026-11-20T00:00:00Z")] },
         });
         yield* runLensStart(w, { pr: 7 });
         assert.include(started[0]!.prompt, "review round 2");
@@ -406,7 +411,7 @@ describe("lens_start: refusals", () => {
 
   it.effect("a round above rounds.max", () =>
     Effect.gen(function* () {
-      const posts = OLD.map((sha, i) => lensPost("code", sha, `2026-11-2${i}T00:00:00Z`));
+      const posts = OLD.map((sha, i) => fixPost("code", sha, `2026-11-2${i}T00:00:00Z`));
       const why = yield* refused({ pull: { posts } });
       assert.include(why, "past the cap of 4");
     }),
@@ -668,7 +673,7 @@ describe("lens_start afterCi", () => {
 
   it.effect("a call that would be refused is refused at once, before any wait", () =>
     Effect.gen(function* () {
-      const posts = OLD.map((sha, i) => lensPost("code", sha, `2026-11-2${i}T00:00:00Z`));
+      const posts = OLD.map((sha, i) => fixPost("code", sha, `2026-11-2${i}T00:00:00Z`));
       const { w, waits } = world({ pull: { posts } });
       const result = yield* runLensStart(w, { pr: 7, afterCi: true });
       assert.strictEqual(result.state, "refused");
@@ -797,7 +802,7 @@ describe("lens_start: rounds.approach_at null is no approach lens", () => {
 
   it.effect("round 2 starts no approach lens under 2 / null; under 2 / 2 it does", () =>
     Effect.gen(function* () {
-      const posts = [lensPost("code", OLD[0]!, "2026-11-20T00:00:00Z")];
+      const posts = [fixPost("code", OLD[0]!, "2026-11-20T00:00:00Z")];
       const lenses = (rounds: unknown) =>
         Effect.gen(function* () {
           const { w, started } = world({ config: withRounds(rounds), pull: { posts } });

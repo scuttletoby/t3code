@@ -613,6 +613,20 @@ class InstallDrift(Check):
         found = self.run_check('install-drift', self.opts())
         self.assertEqual(self.ids(found), ['install-drift.unreadable'])
 
+    @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
+    def test_a_path_its_record_keeps_from_this_user_is_no_note(self):
+        """#1265: the gh-apps sudoers file (root 440) was a daily note, though its own row says no one else reads it."""
+        os.makedirs(self.prefix + '/etc/sudoers.d')
+        with open(self.prefix + '/etc/sudoers.d/kit-a', 'w') as f:
+            f.write('k')
+        os.chmod(self.prefix + '/etc/sudoers.d', 0)
+        self.addCleanup(os.chmod, self.prefix + '/etc/sudoers.d', 0o755)
+        self.record([('/etc/sudoers.d/kit-a', 'file', 'root', 'root', '440', '0' * 64)])
+        self.assertEqual(self.run_check('install-drift', self.opts()), [])
+        self.record([('/etc/sudoers.d/kit-a', 'file', 'root', 'root', '444', '0' * 64)])  # others may read it
+        found = self.run_check('install-drift', self.opts())
+        self.assertEqual(self.ids(found), ['install-drift.unreadable'])
+
 
 class MachineTools(Check):
     """A made-up machine under a prefix: a kit with its record, a git checkout, hand-made files and units."""
@@ -2466,7 +2480,7 @@ class Contract(unittest.TestCase):
 
     def test_parse_finding(self):
         f = contract.parse_finding('{"id": "a", "severity": "info", "text": "t"}')
-        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': ''})
+        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': '', 'key': ''})
         for bad in ('', 'x', '[]', '{"id": "", "severity": "info", "text": "t"}',
                     '{"id": "a b", "severity": "info", "text": "t"}', '{"id": "/home/x", "severity": "info", "text": "t"}',
                     '{"id": "a", "severity": "info", "text": "t", "where": 5}'):
@@ -2480,6 +2494,51 @@ class Contract(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('not a version 1 gardener context', r.stderr)
 
+
+
+class ToolTurns(Check):
+
+    def test_weeks_of_a_transcript_and_the_advice_when_single_read_runs_did_not_drop(self):
+        hook = os.path.join(os.path.dirname(gf.KIT), 'agent-guards', 'bin', 'batch-nudge')
+        self.write('kit/lib/agent_guards/__init__.py', '')
+        os.makedirs(os.path.join(self.root, 'kit', 'bin'))
+        shutil.copy(hook, os.path.join(self.root, 'kit', 'bin'))
+        ids = iter(range(100))
+
+        def turn(day, *tools):
+            """One assistant message, a transcript line per tool call, as Claude Code writes it."""
+            mid = f'msg_{next(ids)}'
+            return [{'type': 'assistant', 'timestamp': f'{day}T10:00:00.000Z', 'message': {'id': mid, 'content': [
+                {'type': 'tool_use', 'name': t, 'input': {}}]}} for t in tools]
+
+        prompt = [{'type': 'user', 'message': {'content': 'go on'}}]
+        # W45: a run of 2 in 4 tool turns. W46: a run of 3 in 4, with 5 calls. W47 (this week): one turn, no run.
+        lines = [*turn('2026-11-03', 'Read'), *turn('2026-11-03', 'Grep'), *turn('2026-11-04', 'Edit'),
+                 *turn('2026-11-04', 'Read'), *prompt,
+                 *turn('2026-11-10', 'Read'), *turn('2026-11-10', 'Read'), *turn('2026-11-15', 'Glob'),
+                 *turn('2026-11-15', 'Read', 'Read'), *prompt, *turn('2026-11-16', 'Read')]
+        text = ''.join(json.dumps(ln) + '\n' for ln in lines)
+        self.write('transcripts/project/a.jsonl', text)
+        self.write('transcripts/project/resumed.jsonl', text)      # the same turns again: counted once
+        options = {'transcripts': [os.path.join(self.root, 'transcripts')],
+                   'agentGuardsKit': os.path.join(self.root, 'kit')}
+
+        def run(after):
+            self.write('kit/lib/agent_guards/config.py', f"""
+def load(part):
+    return {{'afterTurns': {after}, 'readOnlyTools': ['Read', 'Grep', 'Glob'], 'readOnlyCommands': []}}, None
+""")
+            return self.run_check('tool-turns', options, today='2026-11-18')
+
+        found = run(3)
+        self.assertEqual([f['text'] for f in found], [
+            '2026-W45: 4 tool turns, 1.00 calls per tool turn, 1 runs of single-read turns (50.0 of 100 tool turns)',
+            '2026-W46: 4 tool turns, 1.25 calls per tool turn, 1 runs of single-read turns (75.0 of 100 tool turns)',
+            '2026-W47 so far: 1 tool turns, 1.00 calls per tool turn, 0 runs of single-read turns (0.0 of 100 tool '
+            'turns)',
+            'single-read runs did not drop week over week (50.0 to 75.0 of 100 tool turns)'])
+        self.assertEqual(found[-1]['fix'], 'lower batchNudge.afterTurns to 2')
+        self.assertEqual(self.ids(run(2)), ['tool-turns.week'] * 3)      # already 2: no advice
 
 
 MUTATIONS = {

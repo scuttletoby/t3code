@@ -161,6 +161,7 @@ class FakeWorld:
         self.prs = {}           # n -> {'state', 'headRefOid', 'checks': [..]} (the config's repo, and any other)
         self.repos = {}         # another repo (owner/name) -> its own {n -> PR}, read only when gh names it
         self.unreadable = set() # repos gh's token cannot read
+        self.issues = {}        # n -> {'title', 'labels'}: the open issues
         self.gh_calls = []
         self.gh_down = False
         self.files_down = False   # gh cannot list a pull request's files
@@ -177,12 +178,16 @@ class FakeWorld:
         self.token_scopes = ['repo']
         self.scope_reads = 0
         self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
+        self.system_name = 'linux'              # this machine's system (local_system's answer)
         self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
         self.probes = []                        # the machine of every push probe
         self.refs = []                          # GitHub's recovery/* branches (matching-refs rows)
 
     def fingerprint(self):
         return self.token_fp
+
+    def system(self):
+        return self.system_name
 
     def learned_costs(self):
         self.learned_reads += 1
@@ -217,6 +222,13 @@ class FakeWorld:
         if len(args) > 1 and '/git/matching-refs/heads/recovery/' in args[1]:
             return list(self.refs)
         prs = self.prs_of(args)
+        if args[0] == 'issue':
+            rows = {n: {'number': n, 'title': i.get('title', f'Issue {n}'),
+                        'labels': [{'name': x} for x in i.get('labels', [])]} for n, i in self.issues.items()}
+            return list(rows.values()) if args[1] == 'list' else rows[int(args[2])]
+        if args[:2] == ['pr', 'list']:
+            return [{'number': n, 'title': p.get('title', ''), 'body': p.get('body', '')} for n, p in prs.items()
+                    if p['state'] == 'OPEN']
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
                 raise RuntimeError('gh: HTTP 502')
@@ -1308,6 +1320,114 @@ class ReadyWhen(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1', 'l2', 'w1'])
         self.assertEqual(len(self.w.gh_calls), 2)   # one pr view, one check-runs read
+
+
+
+class WaitsFor(Base):
+    """An item's dependencies are data the filler checks (`waitsFor`: every listed PR merged), or the item never
+    starts. Seen 12-13: backlog items with a free-text "waitsFor" started before the PRs they waited for existed."""
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.backlog = os.path.join(self.tmp, 'backlog')
+
+    def dead_texts(self):
+        return [t for _, _, t in self.w.api.notified if 'can not start any more' in t]
+
+    def test_a_free_text_or_unread_dependency_is_refused_not_started(self):
+        """Old items with free-text waitsFor, in the queue or the backlog, are refused (kept, logged once) and
+        never start; so is a dependency under a name the filler does not read, or a waitsFor that is not data."""
+        self.item('q-text', waitsFor='After A and #1968')
+        self.item('b-text', folder=self.backlog, waitsFor='#1976 merged')
+        self.item('q-alias', dependsOn=[{'type': 'pr-merged', 'pr': 7}])
+        self.item('q-lower', readywhen={'type': 'pr-merged', 'pr': 7})
+        for name, wf in (('w-empty', []), ('w-ids', [1968]), ('w-item', [{'type': 'item-done', 'id': 'w-x'}]),
+                         ('w-extra', [{'type': 'pr-merged', 'pr': 7, 'note': 'after A'}]),
+                         ('w-bad-pr', [{'type': 'pr-merged', 'pr': '7'}])):
+            self.item(name, waitsFor=wf)
+        self.item('plain')
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), ['plain'])
+        lines = self.log_lines()
+        free = [l for l in lines if 'refused q-text.json' in l]
+        self.assertEqual(len(free), 1, lines)        # logged once, not every tick
+        self.assertIn('"waitsFor" is free text (\'After A and #1968\')', free[0])
+        self.assertIn('put the condition in readyWhen/waitsFor as data', free[0])
+        self.assertEqual(len([l for l in lines if 'refused backlog/b-text.json' in l and 'free text' in l]), 1)
+        self.assertTrue(any('refused q-alias.json: "dependsOn" is not a field the filler reads' in l for l in lines))
+        self.assertTrue(any('refused q-lower.json: "readywhen" is not a field the filler reads' in l for l in lines))
+        for name in ('w-empty', 'w-ids', 'w-item', 'w-extra', 'w-bad-pr'):
+            self.assertTrue(any(f'refused {name}.json: "waitsFor" must be' in l for l in lines), name)
+        self.assertTrue(os.path.isfile(os.path.join(self.q, 'q-text.json')))
+        self.assertTrue(os.path.isfile(os.path.join(self.backlog, 'b-text.json')))
+
+    def test_a_pr_merged_dependency_blocks_until_every_pr_merged(self):
+        """Half done (one of two PRs merged) waits and is work, logged once; all merged starts it."""
+        self.w.prs[7] = {'state': 'MERGED', 'headRefOid': HEAD}
+        self.w.prs[8] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}, {'type': 'pr-merged', 'pr': 8}])
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        waits = [l for l in self.log_lines() if 'waiting w1' in l]
+        self.assertEqual(waits, [waits[0]])
+        self.assertIn('waiting w1: waitsFor: PR #8 not merged yet', waits[0])
+        self.assertEqual(self.dead_texts(), [])
+        self.w.prs[8]['state'] = 'MERGED'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_waits_for_holds_before_ready_when(self):
+        self.w.prs[7] = green()
+        self.w.prs[8] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 8}], readyWhen={'type': 'pr-green', 'pr': 7})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.w.prs[8]['state'] = 'MERGED'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_dependency_closed_without_a_merge_never_starts_and_is_told_once(self):
+        self.w.prs[7] = {'state': 'MERGED', 'headRefOid': HEAD}
+        self.w.prs[8] = {'state': 'CLOSED', 'headRefOid': HEAD}
+        path = self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}, {'type': 'pr-merged', 'pr': 8}])
+        for _ in range(4):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        waits = [l for l in self.log_lines() if 'waiting w1' in l]
+        self.assertEqual(len(waits), 1, waits)
+        self.assertIn('waitsFor: PR #8 is closed without a merge', waits[0])
+        self.assertEqual(self.dead_texts(), [
+            '[slot filler] w1 can not start any more: waitsFor: PR #8 is closed without a merge. Delete '
+            f'{path}, or queue it again with another waitsFor.'])
+
+    def test_the_backlog_idle_start_respects_it(self):
+        """A free slot and an empty queue: the backlog item still waits for its dependency."""
+        self.cfg['machines']['local']['maxAgents'] = 1
+        self.w.prs[7] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.item('b1', folder=self.backlog, waitsFor=[{'type': 'pr-merged', 'pr': 7}])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len([l for l in self.log_lines() if 'waiting b1: waitsFor: PR #7 not merged yet' in l]), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.backlog, 'b1.json')))
+        self.w.prs[7]['state'] = 'MERGED'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b1'])
+        self.assertTrue(any('started b1 from the backlog on local' in l for l in self.log_lines()))
+
+    def test_add_takes_it_and_refuses_free_text(self):
+        f = sf.Filler(self.cfg, self.w)
+
+        def spec(iid, **extra):
+            return dict(id=iid, title=f'Task {iid}', kind='writer', brief=self.write(f'briefs/{iid}.md', 'Brief.\n'),
+                        **extra)
+        ok = spec('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}])
+        self.assertEqual(f.check_item(ok, 'w1')[1], None)
+        self.assertIsNone(sf.add_problem(f, ok, False))
+        _, why = f.check_item(spec('w2', waitsFor='#1976 merged'), 'w2')
+        self.assertIn('free text', why)
 
 
 class StopsHalfWay(Base):
@@ -2412,7 +2532,11 @@ class AddItem(Base):
         self.write('state/capabilities.json', json.dumps({'local': {         # a no for another token: not known
             'canPushWorkflows': False, 'how': 'push probe', 'token': 'sha256:0000ffff0000', 'at': self.w.now().timestamp()}}))
         self.assertEqual(self.add(self.spec('n4', needs=['workflowPush'], machines=['local']))[0], 0)
-        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'p2.json'])
+        rc, _, err = self.add(self.spec('o1', needs=['os:windows'], machines=['local']))
+        self.assertEqual(rc, 3)
+        self.assertIn('it needs os:windows, and no machine of local runs windows (this machine runs linux', err)
+        self.assertEqual(self.add(self.spec('o2', needs=['os:windows']))[0], 0)    # north's facts: not read here
+        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'o2.json', 'p2.json'])
 
     def test_check_writes_nothing(self):
         it = self.spec('w1')
@@ -3395,6 +3519,20 @@ class Autostep(Base):
 
     def label_calls(self):
         return [c for c in self.w.gh_calls if c[:3] == ['api', '-X', 'POST']]
+
+    def test_a_fix_step_waits_while_another_pr_fixes_the_same_failure(self):
+        self.cfg['repairs'] = {'project': 'app'}
+        ask = ('gardener', 'repair', 'ask', '--project', 'app', '--pr', '7', '--head', HEAD, '--follower',
+               'fork-ci-result')
+        self.w.capacity[ask] = (3, '{"verdict": "held", "why": "#5 fixes it", "advice": []}')
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': []})]
+        self.run_filler()
+        self.assertEqual(self.ids(), [])
+        self.w.capacity[ask] = (0, '{"verdict": "go", "why": "", "advice": ["fix the cause"]}')
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-fix'])
+        self.assertIn('- fix the cause', self.brief(f'auto-7-{H7}-fix'))
 
     # --- the rules ---
     def test_off_unless_enabled(self):
@@ -4668,6 +4806,30 @@ class FixRed(Base):
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertEqual(self.queued_ids(), ['l7'])
 
+    def repair_says(self, code, out):
+        self.cfg['repairs'] = {'gardener': '/usr/local/bin/gardener', 'project': 'app'}
+        self.w.capacity[('/usr/local/bin/gardener', 'repair', 'ask', '--project', 'app', '--pr', '7', '--head', HEAD,
+                         '--follower', 'fork-ci-result')] = (code, out)
+
+    def test_a_red_pr_whose_failure_another_pr_fixes_gets_no_writer_until_that_hold_ends(self):
+        self.w.prs[7] = red()
+        self.repair_says(3, '{"verdict": "held", "why": "#5 fixes app > starts", "advice": []}')
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertIn('held: #5 fixes app > starts', self.status_text())
+        self.assertEqual(sum('not queueing a fix-red writer' in x for x in self.log_lines()), 1)
+        self.repair_says(0, '{"verdict": "go", "why": "", "advice": ["fixed by #5: bring the base branch in"]}')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+        self.assertIn('- fixed by #5: bring the base branch in', self.text(self.started('fix-red-7-a1b2c3d')['brief']))
+
+    def test_no_answer_from_the_repair_record_holds_nothing(self):
+        self.w.prs[7] = red()
+        self.repair_says(3, 'Traceback')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+
     def test_boolean_prs_are_ignored_in_queue_and_lens_watch(self):
         self.item('bad-pr', kind='lens', readyWhen={'type': 'pr-green', 'pr': True})
         self.write('queue/lens-watch/bad-pr.json', json.dumps({'pr': True, 'lenses': [{'lens': 'code'}]}))
@@ -5077,6 +5239,12 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'waitsFor: every listed PR merged before a start': (
+        "                return f'waitsFor: {why}'\n", "                pass\n",
+        'WaitsFor.test_a_pr_merged_dependency_blocks_until_every_pr_merged'),
+    'waitsFor: free text is refused': (
+        "        why = waits_for_problem(it)\n        if why:\n            return None, why\n", "",
+        'WaitsFor.test_a_free_text_or_unread_dependency_is_refused_not_started'),
     'repos: one PR number in two repos is two PRs': (
         'key = (repo.lower(), n)', 'key = n', 'OtherRepos.test_one_pr_number_in_two_repos_is_two_prs'),
     'repos: a machine without the project of the repo is skipped': (
@@ -5207,8 +5375,9 @@ MUTATIONS = {
     'recovery: a refused machine takes no workflow item while its token is the same': (
         "and c.get('refusedToken') == tok):", "and False):",
         'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
-    'recovery: the parent is told once per branch tip': (
-        "            if seen.get(iid) != sha:\n", "            if True:\n",
+    'recovery: a branch tip marks its machine refused once': (
+        "            if seen.get(iid) != sha and machine in self.cfg['machines']:\n",
+        "            if machine in self.cfg['machines']:\n",
         'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
     'workflowPush: a brief that names .github/workflows/ needs it': (
         "        if WORKFLOWS_PATH.rstrip('/') in text:\n", "        if False:\n",
@@ -5504,8 +5673,8 @@ MUTATIONS = {
         "                if self.dead(it):\n", "                if False:\n",
         'IdleAlarm.test_an_item_that_can_never_start_does_not_silence_the_alarm_in_600_runs'),
     'a waiting item is work of its kind': (
-        "it['kind']):\n                    wanted.setdefault(name, set()).add(it['kind'])\n",
-        "it['kind']):\n                    wanted.setdefault(name, set()).add('waiting')\n",
+        "it['kind']):\n                wanted.setdefault(name, set()).add(it['kind'])\n",
+        "it['kind']):\n                wanted.setdefault(name, set()).add('waiting')\n",
         'IdleAlarm.test_a_waiting_writer_is_no_work_for_a_machine_with_no_writer_slot'),
     'an alarm for other machines is another message': (
         "for n in sorted(ripe)])\n", "for n in sorted(ripe)][:1])\n",
@@ -5929,16 +6098,37 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.machine_of('w4'), 'local')     # read again next pass, never taken as full after it
 
-    def test_a_linked_machine_whose_reading_fails_is_skipped_for_the_pass(self):
+    def test_a_linked_machine_whose_reading_fails_is_skipped_for_the_pass_and_its_read_times_are_kept(self):
         self.w.local_memory['availableMb'] = 2000           # nothing fits here
-        self.w.api.mem = {'env-north': {'error': 'no answer in 3 seconds'}}
+        self.w.api.mem = {'env-north': {'error': 'no answer in 3 seconds', 'readMs': 3000}}
         self.item('w1')
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
         self.assertTrue(any('north memory unreadable (no answer in 3 seconds)' in l for l in self.log_lines()))
-        self.w.api.mem = {'env-north': {'availableMb': 6000, 'pressure': 'none'}}
+        self.w.api.mem = {'env-north': {'availableMb': 6000, 'pressure': 'none', 'readMs': 400}}
         self.run_filler()
         self.assertEqual(self.machine_of('w1'), 'north')
+        # each pass's read time over the link is kept (an older T3 sends none: no line); status sums them, writes none
+        path = os.path.join(self.state, 'link-latency.jsonl')
+        with open(path) as f:
+            rows = [json.loads(l) for l in f]
+        self.assertEqual([(r['ms'], r.get('failed')) for r in rows],
+                         [({'north': 3000}, ['north']), ({'north': 400}, None)])
+        self.w.api.mem['env-north']['readMs'] = 450
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('link read 450 ms now, median 400 / p95 3000 / max 3000 ms over 2 passes (1 failed)',
+                      out.getvalue())
+        del self.w.api.mem['env-north']['readMs']
+        self.run_filler()
+        with open(path) as f:
+            self.assertEqual(len(f.read().splitlines()), 2)
+        # past its size the file keeps its newer half
+        for n in range(6):
+            sf.append_link_latency(path, {'at': str(n), 'ms': {'north': n}}, max_bytes=200)
+        with open(path) as f:
+            kept = [json.loads(l)['ms']['north'] for l in f]
+        self.assertEqual(kept, list(range(6 - len(kept), 6)))    # the older passes went, the newest stay in order
 
     def test_an_older_t3_without_the_memory_route_waits_unless_it_keeps_a_count(self):
         self.w.local_memory['availableMb'] = 2000
@@ -6100,6 +6290,28 @@ class Memory(Base):
         self.assertEqual(self.machine_of('w2'), 'local')
         self.assertEqual(self.w.scope_reads, 2)
 
+    def test_an_os_need_goes_only_where_the_measured_system_matches(self):
+        self.w.local_memory['availableMb'] = 60000          # local has the most room, but runs linux
+        self.item('m1', needs=['os:macos'])
+        self.item('l1', needs=['os:linux'], machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        lines = self.log_lines()
+        self.assertTrue(any('local runs linux; the item needs macos' in l for l in lines))
+        self.assertTrue(any('north does not say its system (no "os:" label in its facts); the item needs macos' in l
+                            for l in lines))
+        self.w.api.mem['env-north']['labels'] = ['os:macos']
+        self.run_filler()
+        self.assertEqual(self.machine_of('m1'), 'north')
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'started', 'l1.json')))   # north says macos
+        self.assertTrue(any('north runs macos; the item needs linux' in l for l in self.log_lines()))
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('; system linux', out.getvalue())
+        self.assertIn('; system macos', out.getvalue())
+        self.assertEqual([sf.local_system(p) for p in ('linux', 'darwin', 'win32', 'sunos5')],
+                         ['linux', 'macos', 'windows', None])
+
     def test_unknown_token_scopes_are_asked_again_in_minutes_not_hours(self):
         self.w.api.mem = {}
         self.w.token_scopes = None
@@ -6219,12 +6431,19 @@ class Memory(Base):
 
     def test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine(self):
         self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']
+        self.write('queue/started/odd.json', '[]')
+        self.run_filler()
+        self.assertTrue(any('started/odd.json is not a JSON object' in l for l in self.log_lines()))
         self.write('queue/started/w0.json', json.dumps({'id': 'w0', 'kind': 'writer', 'machine': 'north',
                                                         'taskId': 'task-0', 'parentThreadId': 'thread-sub',
                                                         'startedAt': '2026-11-21T11:00:00Z'}))
         self.w.refs = [{'ref': 'refs/heads/recovery/w0', 'object': {'sha': 'a' * 40}},
                        {'ref': 'refs/heads/recovery/not-ours', 'object': {'sha': 'b' * 40}}]
         self.item('w1', needs=['workflowPush'])
+        self.w.api.notify_refuse = 'slots_full'
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])        # T3 did not take it: told on the next run
+        self.w.api.notify_refuse = None
         self.run_filler()
         self.assertEqual([(p, r) for p, r, _ in self.w.api.notified], [('thread-sub', 'recovery:w0:' + 'a' * 12)])
         self.assertIn('run `slot-filler restore w0`', self.w.api.notified[0][2])
@@ -6316,10 +6535,12 @@ class Memory(Base):
         cfg['memory'] = {'floorMb': -5}
         with self.assertRaises(sf.ConfigError):
             sf.load_config(self.write('cfg.json', json.dumps(cfg)))
-        self.item('g1', needs=['gpu'])
+        for iid, needs in (('g1', ['gpu']), ('g2', ['os:amiga']), ('g3', ['os:linux', 'os:macos'])):
+            self.item(iid, needs=needs)
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
-        self.assertTrue(any('refused g1.json' in l and 'needs' in l for l in self.log_lines()))
+        for iid in ('g1', 'g2', 'g3'):
+            self.assertTrue(any(f'refused {iid}.json' in l and 'needs' in l for l in self.log_lines()), iid)
 
     def test_a_lens_watch_with_machines_renders_items_with_none(self):
         self.w.prs[7] = green()
@@ -7149,9 +7370,20 @@ class Recovery(unittest.TestCase):
         with open(os.path.join(root, rel), 'w') as f:
             f.write(text)
 
-    def save(self):
-        return subprocess.run(['sh', '-c', sf.recovery_script('w-fix-9')], cwd=self.writer, capture_output=True,
-                              text=True, env=GIT_ENV)
+    def save(self, script=None):
+        return subprocess.run(['sh', '-c', script or sf.recovery_script('w-fix-9')], cwd=self.writer,
+                              capture_output=True, text=True, env=GIT_ENV)
+
+    def restore(self):
+        """`restore` from another clone, on a machine whose token can push workflows: (exit, output)."""
+        if os.path.exists(self.hook):
+            os.remove(self.hook)
+        other = os.path.join(self.tmp, 'other')
+        if not os.path.isdir(other):
+            self.git(self.tmp, 'clone', '-q', self.origin, other)
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV):
+            return sf.restore(other, 'w-fix-9', out), out.getvalue()
 
     def test_a_refused_push_is_saved_as_a_recovery_branch_holding_only_a_valid_bundle(self):
         self.assertNotEqual(self.git(self.writer, 'push', '-q', 'origin', 'fix/ci', check=False).returncode, 0)
@@ -7168,15 +7400,11 @@ class Recovery(unittest.TestCase):
 
     def test_restore_pushes_the_work_from_a_machine_that_can_and_deletes_the_recovery_branch(self):
         self.assertEqual(self.save().returncode, 0)
-        os.remove(self.hook)                                  # the restoring machine's token can push workflows
-        other = os.path.join(self.tmp, 'other')
-        self.git(self.tmp, 'clone', '-q', self.origin, other)
-        out = io.StringIO()
-        with patch.dict(os.environ, GIT_ENV):
-            self.assertEqual(sf.restore(other, 'w-fix-9', out), 0, out.getvalue())
+        code, out = self.restore()
+        self.assertEqual(code, 0, out)
         self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
         self.assertEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
-        self.assertIn('pushed fix/ci', out.getvalue())
+        self.assertIn('pushed fix/ci', out)
 
     def test_restore_pushes_only_the_items_own_branch_never_another_one_in_the_bundle(self):
         self.git(self.writer, 'checkout', '-q', 'main')
@@ -7184,20 +7412,36 @@ class Recovery(unittest.TestCase):
         self.git(self.writer, 'commit', '-q', '-am', 'on main')
         self.git(self.writer, 'checkout', '-q', 'fix/ci')
         main = self.git(self.origin, 'rev-parse', 'refs/heads/main')
-        both = sf.recovery_script('w-fix-9').replace('"$f" "$b"', '"$f" "$b" main')   # a bundle with main too
-        r = subprocess.run(['sh', '-c', both], cwd=self.writer, capture_output=True, text=True, env=GIT_ENV)
+        r = self.save(sf.recovery_script('w-fix-9').replace('"$f" "$b"', '"$f" "$b" main'))   # main in it too
         self.assertEqual(r.returncode, 0, r.stderr)
-        os.remove(self.hook)
         other = os.path.join(self.tmp, 'other')
         self.git(self.tmp, 'clone', '-q', self.origin, other)
         self.git(other, 'update-ref', 'refs/recovered/fix/ci', main)   # left by an earlier restore
-        out = io.StringIO()
-        with patch.dict(os.environ, GIT_ENV):
-            self.assertEqual(sf.restore(other, 'w-fix-9', out), 1, out.getvalue())
+        code, out = self.restore()
+        self.assertEqual(code, 0, out)                       # the item's work is back
         self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
         self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/main'), main)
-        self.assertIn('refs/heads/main', out.getvalue())
+        self.assertIn('fix/ci pushed; not pushed, not the item\'s branch: refs/heads/main', out.splitlines()[-1])
         self.assertNotEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+
+    def test_restore_refuses_a_bad_bundle_a_branch_that_moved_on_and_the_default_branch(self):
+        def refused(why):
+            code, out = self.restore()
+            self.assertEqual(code, 1, out)
+            self.assertIn(why, out)
+            self.assertNotEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+        self.assertEqual(self.save(sf.recovery_script('w-fix-9').replace('recovery of $b', 'recovery of main'))
+                         .returncode, 0)
+        refused('the repo\'s default branch')
+        self.assertEqual(self.save(sf.recovery_script('w-fix-9').replace(
+            'git bundle create "$f"', 'echo not-a-bundle > "$f"; true')).returncode, 0)
+        refused('git bundle verify failed')
+        self.assertEqual(self.save().returncode, 0)
+        moved = self.git(self.origin, 'commit-tree', self.git(self.origin, 'rev-parse', 'main^{tree}'), '-p', 'main',
+                         '-m', 'pushed meanwhile')
+        self.git(self.origin, 'update-ref', 'refs/heads/fix/ci', moved)
+        refused('push of fix/ci refused')
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), moved)
 
     def test_saving_again_replaces_the_writers_own_stale_recovery_branch(self):
         self.assertEqual(self.save().returncode, 0)
@@ -7229,6 +7473,430 @@ class RedCheck(unittest.TestCase):
                     self.assertNotEqual(r.returncode, 0, f'{test} still passes with {rule!r} broken')
                 finally:
                     shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FocusAndAreas(Base):
+    """fork issue #1858: the filler starts nothing outside the config's focus, and one area's work is one unit: one
+    pull request for its issues, one lens run for its ready lens items."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['areas'] = {'ci': {'paths': ['.github/**', 'tools/ci-*/*.py'], 'labels': ['area:ci']},
+                             'app': {'paths': ['src/**'], 'labels': ['area:app']}}
+
+    def held_ids(self):
+        d = os.path.join(self.q, 'held')
+        return sorted(n[:-5] for n in os.listdir(d)) if os.path.isdir(d) else []
+
+    def record(self, iid):
+        with open(os.path.join(self.q, 'started', iid + '.json')) as f:
+            return json.load(f)
+
+    def lines(self, text):
+        return [l for l in self.log_lines() if text in l]
+
+    def lens(self, iid, pr, **extra):
+        path = self.item(iid, kind='lens', lens='code', pr=pr, **extra)
+        self.write(f'briefs/{iid}.md', f'Part of {iid}.\n\nLens rules.\nBe strict.\n')
+        return path
+
+    # --- focus ---
+    def test_the_focus_holds_other_areas_once_and_lifting_it_releases_them(self):
+        self.cfg['focus'] = ['ci']
+        self.item('c1', area='ci')
+        self.item('a1', area='app', mtime=1000)
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), (['c1'], ['a1']))
+        self.assertEqual(len(self.lines('a1')), 1)
+        self.assertIn('held a1: area app is not in the focus (ci)', self.lines('a1')[0])
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('focus: ci; held outside it: a1', out.getvalue())
+        self.cfg['focus'] = []
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), (['a1', 'c1'], []))
+
+    def test_a_release_stopped_between_its_two_steps_is_finished_and_never_replaces_a_queue_item(self):
+        os.makedirs(os.path.join(self.q, 'held'))
+        for iid in ('half', 'other'):
+            path = self.item(iid, area='app', readyWhen={'type': 'pr-merged', 'pr': 7})
+            held = os.path.join(self.q, 'held', iid + '.json')
+            os.link(path, held) if iid == 'half' else self.write(f'queue/held/{iid}.json', '{"id": "other"}')
+        self.w.prs[7] = green()
+        self.run_filler()
+        self.assertEqual(self.held_ids(), ['other'])
+        self.assertTrue(self.lines('held/other.json stays held: the queue has another item with that id'))
+        self.assertEqual(sorted(os.path.basename(x) for x in sf.Filler(self.cfg, self.w).queue_files()),
+                         ['half.json', 'other.json'])
+
+    def test_an_item_without_an_area_is_judged_by_paths_or_labels_and_an_unknown_one_is_held(self):
+        self.cfg['focus'] = ['ci']
+        self.cfg['machines']['local'].update(maxAgents=9, maxWriters=9)
+        self.w.prs = {1: dict(green(), files=['.github/workflows/a/b.yml', 'README.md']),
+                      2: dict(green(), files=['tools/ci-x/run.py']),
+                      3: dict(green(), files=['tools/ci-x/deep/run.py']),          # `*` stays in one folder
+                      4: dict(green(), files=['src/a', 'src/b', '.github/c']),     # mostly the app
+                      5: dict(green(), files=['docs/a', 'docs/b', '.github/c']),   # mostly no area
+                      6: dict(green(), files=['.github/a', 'src/a', 'src/x/a', '.github/b'])}   # half: the focus wins
+        self.w.issues = {20: {'labels': ['AREA:CI']}, 21: {'labels': ['area:app', 'area:ci']}, 22: {'labels': ['x']}}
+        self.cfg['machines'] = {'local': self.cfg['machines']['local']}
+        self.w.token_scopes = ['repo', 'workflow']
+        for n in self.w.prs:
+            self.item(f'p{n}', pr=n)
+        for n in self.w.issues:
+            self.item(f'i{n}', issue=n)
+        self.item('none')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['i20', 'i21', 'p1', 'p2', 'p6'])
+        self.assertEqual(self.held_ids(), ['i22', 'none', 'p3', 'p4', 'p5'])
+        self.assertIn('its area is unknown', self.lines('held none')[0])
+        asked = len(self.w.gh_calls)
+        self.run_filler()
+        self.assertEqual(len(self.w.gh_calls), asked)        # the answers are kept, not asked each tick
+
+    def test_an_item_waits_in_the_queue_while_github_does_not_say_its_area(self):
+        self.cfg['focus'] = ['ci']
+        self.w.prs = {1: dict(green(), files=['src/a'])}
+        self.item('w1', pr=1)
+        self.w.gh_down = True
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), ([], []))
+        self.assertTrue(self.lines('waiting w1: its area is unknown while pr #1 is unreadable'))
+        self.w.gh_down = False
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), ([], ['w1']))
+
+    def test_the_filler_queues_no_step_for_a_pull_request_outside_the_focus(self):
+        self.cfg['focus'] = ['ci']
+        self.cfg['autostep'] = {'enabled': True, 'writerRules': self.write('rules/w.md', 'Writer rules.\n')}
+        self.cfg['fixRed'] = {'brief': self.write('rules/red.md', 'Fix {pr}.\n')}
+        red = dict(green('b' * 40), checks=[{'id': 1, 'status': 'completed', 'conclusion': 'failure'}], files=['src/b'])
+        self.w.prs = {7: dict(green(), files=['src/a']), 8: dict(green(), files=['.github/a']), 9: red}
+        self.item('follow', area='ci', readyWhen={'type': 'pr-green', 'pr': 9})
+        self.write('queue/lens-watch/7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'state'}]}))
+        self.w.api.steps = [row(7, LENS1), row(8, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [f'auto-8-{H7}-lens-r1-code-opus'])
+        self.assertEqual(self.held_ids(), [])
+        for text in (f'autostep #7: lens {H7} waits: area app is not in the focus', 'waiting lens-watch/7.json: area app',
+                     'not queueing a fix-red writer for PR #9: area app is not in the focus'):
+            self.assertTrue(self.lines(text), text)
+        self.cfg['focus'] = []
+        os.remove(os.path.join(self.q, 'lens-watch', '7.json'))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)     # the next sweep
+        self.run_filler()
+        self.assertIn(f'auto-7-{H7}-lens-r1-code-opus', self.started_ids())
+
+    def test_bad_focus_and_area_config_is_refused_and_a_map_file_is_read(self):
+        path = self.write('config.json', '')
+        areas = self.write('repo/areas.json', json.dumps(self.cfg['areas']))
+        for extra, why in (({'focus': ['cii']}, '"focus" names cii, not in "areas" (ci, app)'),
+                           ({'focus': 'ci'}, '"focus" must list area names'),
+                           ({'areas': {'ci': {'path': ['x']}}}, 'must map each area name'),
+                           ({'areas': areas + '.gone'}, 'unreadable'),
+                           ({'writerBatch': {'maxIssues': 0}}, '"maxIssues" is a whole number, 1 or more')):
+            self.write('config.json', json.dumps(dict(self.cfg, **extra)))
+            with self.assertRaises(sf.ConfigError) as e:
+                sf.load_config(path)
+            self.assertIn(why, str(e.exception))
+        self.write('config.json', json.dumps(dict(self.cfg, areas=areas, focus=['ci'])))
+        self.assertEqual(sf.load_config(path)['areas'], self.cfg['areas'])
+
+    def test_add_takes_an_area_and_an_issue_and_refuses_an_area_the_map_lacks(self):
+        brief = self.write('briefs/n.md', 'Do it.\n')
+        for area, rc, says in (('ci', 0, ''), ('cii', 3, '"area" cii is not in the config\'s "areas" (ci, app)')):
+            err = io.StringIO()
+            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5}
+            self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=io.StringIO(), err=err), rc)
+            self.assertIn(says, err.getvalue())
+
+    def test_work_the_focus_holds_still_keeps_the_ready_label_off(self):
+        self.cfg.update(focus=['ci'], autostep={'enabled': True, 'writerRules': self.write('rules/w.md', 'Rules.\n')})
+        self.cfg['machines']['local']['maxAgents'] = self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.prs = {n: dict(green(), files=['src/a']) for n in (7, 8, 9)}
+        self.w.api.steps = [row(n, {'type': 'label', 'why': 'clean'}) for n in (7, 8, 9)]
+        self.item('w-fix-7', area='app', pr=7)
+        self.lens('extra', 8, area='app')
+        self.write('queue/held/w-fix-9.json', '{broken')          # one nobody can read counts by its id
+        labels = lambda: [c[3] for c in self.w.gh_calls if c[:3] == ['api', '-X', 'POST']]  # noqa: E731
+        for minute in (0, 6, 12):
+            self.w.now = lambda m=minute: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual((self.held_ids(), labels()), (['extra', 'w-fix-7', 'w-fix-9'], []))
+        self.assertTrue(self.lines(f'autostep #7: label {H7} waits: w-fix-7 still in flight for it'))
+        for iid in self.held_ids():
+            os.remove(os.path.join(self.q, 'held', iid + '.json'))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=18)
+        self.run_filler()
+        self.assertEqual(labels(), [f'repos/example/app/issues/{n}/labels' for n in (7, 8, 9)])
+
+    def test_a_held_step_of_an_old_head_is_cancelled_like_a_queued_one(self):
+        self.cfg['autostep'] = {'enabled': True, 'writerRules': self.write('rules/w.md', 'Rules.\n')}
+        self.cfg['machines']['local']['maxAgents'] = self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.prs = {7: dict(green(), files=['src/a'])}
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.cfg['focus'] = ['ci']
+        self.run_filler()
+        iid = f'auto-7-{H7}-lens-r1-code-opus'
+        self.assertEqual(self.held_ids(), [iid])
+        self.w.prs[7]['headRefOid'] = HEAD2
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'}, head=HEAD2)]
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertEqual(self.held_ids(), [])
+        self.assertTrue(self.lines(f'autostep: cancelled {iid}'))
+        self.assertTrue(self.lines(f'autostep #7: labelled fork:merge-ready on {HEAD2[:7]}'))
+
+    def test_a_held_step_left_in_the_queue_too_by_a_stopped_release_is_cancelled_from_both(self):
+        self.cfg['autostep'] = {'enabled': True, 'writerRules': self.write('rules/w.md', 'Rules.\n')}
+        self.cfg['machines']['local']['maxAgents'] = self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.prs = {7: dict(green(), files=['src/a'])}
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.cfg['focus'] = ['ci']
+        self.run_filler()
+        iid = f'auto-7-{H7}-lens-r1-code-opus'
+        os.link(os.path.join(self.q, 'held', iid + '.json'), os.path.join(self.q, iid + '.json'))   # link, no remove
+        self.w.prs[7]['headRefOid'] = HEAD2
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'}, head=HEAD2)]
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertEqual((self.held_ids(), os.path.exists(os.path.join(self.q, iid + '.json'))), ([], False))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, 'cancelled', iid + '.json')))
+
+    def test_a_held_fix_red_item_is_cancelled_once_its_pull_request_is_green(self):
+        self.cfg['fixRed'] = {'brief': self.write('rules/red.md', 'Fix {pr}.\n')}
+        self.w.prs = {9: dict(green(), files=['src/b'])}
+        iid = f'fix-red-9-{H7}'
+        self.write(f'queue/held/{iid}.json', json.dumps({'id': iid, 'kind': 'writer', 'title': 'Fix #9',
+                                                         'fixRed': {'pr': 9, 'head': HEAD}}))
+        self.cfg['focus'] = ['ci']
+        self.run_filler()
+        self.assertEqual(self.held_ids(), [])
+        self.assertTrue(self.lines(f'cancelled {iid}: PR #9'))
+
+    def test_a_hold_never_replaces_another_held_item_of_that_id(self):
+        self.cfg['focus'] = ['ci']
+        self.write('queue/held/x.json', '{"id": "x", "area": "app"}')
+        self.item('x', area='app')
+        for _ in range(2):
+            self.run_filler()
+        with open(os.path.join(self.q, 'held', 'x.json')) as f:
+            self.assertEqual(json.load(f), {'id': 'x', 'area': 'app'})
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'x.json')))
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.lines('held/x.json is another item with that id')), 1)
+
+    def test_an_item_that_waits_for_its_area_is_waiting_work_for_the_idle_alarm(self):
+        self.cfg.update(focus=['ci'], idleAlarm={'passes': 1})
+        self.item('w1', kind='lens', pr=1)
+        self.w.gh_down = True
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])
+
+    def test_without_the_new_keys_an_odd_area_or_lens_is_ignored_as_before(self):
+        del self.cfg['areas']
+        self.w.prs = {1: green(), 2: green()}
+        self.item('odd', kind='lens', area='my area', lens=['x'])
+        self.lens('l1', 1, area='ci')
+        self.lens('l2', 2, area='ci')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'l2', 'odd'])
+        self.assertEqual(len(self.w.api.starts), 3)          # and nothing is batched
+
+    # --- one pull request per area ---
+    def test_a_pick_folds_the_open_issues_of_one_area_into_one_writer_up_to_the_cap(self):
+        self.cfg.update(focus=['ci'], writerBatch={'maxIssues': 3, 'skipLabels': ['status:owner']})
+        self.w.token_scopes = ['repo', 'workflow']
+        self.w.issues = {n: {'labels': ['area:ci'], 'title': f'CI thing {n}'} for n in range(1, 9)}
+        self.w.issues[2]['labels'].append('status:owner')
+        self.w.issues[9] = {'labels': ['area:app']}
+        self.w.prs = {50: dict(green(), body='## Issues\nPart of #1: nothing finished')}
+        self.item('byhand', issue=3, area='ci', readyWhen={'type': 'pr-merged', 'pr': 50})
+        backlog = os.path.join(self.tmp, 'backlog')
+        self.item('next', folder=backlog, pick='issues', repeat=0, title='Next issues')
+        self.item('other', folder=backlog, repeat=0, area='app')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['next.r1'])
+        rec = self.record('next.r1')
+        self.assertEqual((rec['issues'], rec['area']), ([4, 5, 6], 'ci'))
+        self.assertEqual(rec['title'], 'Next issues, area ci: #4, #5, #6')
+        with open(rec['brief']) as f:
+            text = f.read()
+        for part in ('Brief for next.', '- #4: CI thing 4', '- #6: CI thing 6', 'Open ONE pull request for the whole area',
+                     'fold every item', 'never one pull request per issue', 'the cap; 2 more open'):
+            self.assertIn(part, text)
+        self.assertNotIn('#7', text)
+        self.assertTrue(self.lines('waiting backlog/other.json: area app is not in the focus (ci)'))
+        # its writer ended and opened a pull request: the next run takes only what is left
+        self.w.api.live[0].update(live=False, status='completed')
+        self.w.prs[51] = dict(green(), body='Closes #4, #5 and #6')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
+        self.run_filler()
+        self.assertEqual(self.record('next.r2')['issues'], [7, 8])
+
+    def test_a_pick_without_an_issue_to_take_starts_nothing_and_says_so(self):
+        self.cfg['focus'] = ['ci']
+        self.w.issues = {9: {'labels': ['area:app']}}
+        self.item('next', folder=os.path.join(self.tmp, 'backlog'), pick='issues', repeat=0)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(self.lines('waiting next.r1: no open issue without work under way in ci'))
+
+    def pick_every_half_hour(self, hours, ends='completed'):
+        """Runs the filler each 31 minutes; a started writer ends before the next run. The issues of each start."""
+        path = os.path.join(self.tmp, 'backlog')
+        self.item('next', folder=path, pick='issues', repeat=30)
+        got, base = [], self.w.now()
+        for i in range(int(hours * 60 / 31) + 1):
+            self.w.now = lambda m=i * 31: base + datetime.timedelta(minutes=m)
+            for name in ('claudeAgent', 'claude-north'):      # a fresh usage reading
+                self.meter(name, 40, age_min=5 - (self.w.now() - NOW).total_seconds() / 60)
+            before = len(self.w.api.starts)
+            self.run_filler()
+            if len(self.w.api.starts) > before:
+                last = max((n for n in self.started_ids()), key=lambda n: int(n.rsplit('.r', 1)[1]))
+                got.append(self.record(last)['issues'])
+            for c in self.w.api.live:
+                c.update(live=False, status=ends)
+        return got
+
+    def test_an_issue_its_runs_leave_out_is_picked_again_once_a_day_later_and_then_not(self):
+        self.w.issues = {5: {'labels': ['area:ci']}}
+        self.cfg['focus'] = ['ci']
+        self.w.token_scopes = ['repo', 'workflow']
+        self.assertEqual(self.pick_every_half_hour(6), [[5]])
+        said = self.lines('left out #5: its run next.r1 ended and no open pull request names it')
+        self.assertEqual(len(said), 1)
+        self.assertIn('not picked again before 2026-11-22T12:31', said[0])
+        self.assertTrue(self.lines('(left out by earlier runs: #5)'))
+        self.assertEqual(self.pick_every_half_hour(72), [[5]])
+        self.assertIn('not picked again until its labels change', self.lines('left out #5: its run next.r2')[0])
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('left out #5: its run next.r2 ended', out.getvalue())
+        self.w.issues[6] = {'labels': ['area:ci']}                  # a new issue is picked, without the old one
+        self.assertEqual(self.pick_every_half_hour(1), [[6]])
+        self.w.issues[5]['labels'].append('decided')                # somebody answered: it counts from zero
+        self.assertIn([5], self.pick_every_half_hour(1))
+
+    def test_a_failed_run_does_not_use_up_an_issues_tries_but_waits_the_same_time(self):
+        self.w.issues = {5: {'labels': ['area:ci']}}
+        self.w.token_scopes = ['repo', 'workflow']
+        self.assertEqual(self.pick_every_half_hour(80, ends='failed'), [[5]] * 4)
+
+    def test_an_issue_an_open_pull_request_names_was_not_left_out_and_a_broken_record_starts_empty(self):
+        self.w.issues = {5: {'labels': ['area:ci']}}
+        self.w.token_scopes = ['repo', 'workflow']
+        self.write('state/left-out.json', '{broken')
+        self.assertEqual(self.pick_every_half_hour(0), [[5]])
+        self.w.prs[50] = dict(green(), body='Part of #5')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=31)
+        self.assertEqual(self.pick_every_half_hour(1), [])
+        self.w.prs[50]['state'] = 'MERGED'                          # a part landed: the rest is taken at once
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=124)
+        self.assertEqual(self.pick_every_half_hour(0), [[5]])
+        self.assertEqual(self.lines('left out #5'), [])
+
+    # --- one lens run per area ---
+    def test_a_lens_that_waits_for_another_pull_requests_merge_is_batched_under_its_own(self):
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2, 5)}
+        self.w.prs[5].update(state='MERGED', files=['src/a'])
+        self.lens('l1', 1, priority=9)
+        self.lens('l2', 2, readyWhen={'type': 'pr-merged', 'pr': 5})
+        self.lens('several', 2, prs=[2, 5])                          # names two: it runs alone
+        path = self.item('nameless', kind='lens', lens='code', readyWhen={'type': 'pr-merged', 'pr': 5}, area='ci')
+        self.assertTrue(path)
+        self.run_filler()
+        self.assertEqual(self.record('l1')['batchPrs'], [1, 2])
+        self.assertEqual(self.record('l2')['batchOf'], 'l1')
+        self.assertEqual(len(self.w.api.starts), 3)
+        with open(os.path.join(self.q, 'briefs', 'l1.batch.md')) as f:
+            self.assertNotIn('#5', f.read())
+
+    def test_a_batch_too_long_for_its_machine_is_made_smaller(self):
+        self.cfg['machines'] = {'north': dict(self.cfg['machines']['north'], maxAgents=5, inlinePreamble={
+            'lens': self.write('rules/pre.md', 'p' * 30_000)})}
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2)}
+        for n in (1, 2):
+            self.lens(f'l{n}', n)
+            self.write(f'briefs/l{n}.md', f'{n}' * 39_000)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'l2'])
+        self.assertEqual(len(self.w.api.starts), 2)
+
+    def test_ready_lens_items_of_one_lens_and_area_start_as_one_run(self):
+        heads = {n: str(n) * 40 for n in range(1, 7)}
+        self.w.prs = {n: dict(green(h), files=['src/a' if n == 5 else '.github/a']) for n, h in heads.items()}
+        self.w.prs[6]['checks'] = []
+        pinned = lambda n: {'readyWhen': {'type': 'pr-green', 'pr': n, 'head': heads[n]}}  # noqa: E731
+        self.lens('l1', 1, priority=9, **pinned(1))
+        self.lens('l2-r2', 2, **pinned(2))                     # a round-2 re-check joins
+        self.lens('l3', 3, effort='low', **pinned(3))          # another reviewer setting
+        self.lens('l5', 5, **pinned(5))                        # another area
+        self.lens('l6', 6, **pinned(6))                        # not green yet
+        self.run_filler()
+        runs = self.w.api.starts
+        self.assertEqual(len(runs), 3)
+        self.assertEqual(runs[0]['task']['title'], 'lens code, area ci: #1, #2')
+        self.assertEqual(self.started_ids(), ['l1', 'l2-r2', 'l3', 'l5'])
+        one, two = self.record('l1'), self.record('l2-r2')
+        self.assertEqual((one['taskId'], one['batch'], one['title']), (two['taskId'], ['l2-r2'], 'Task l1'))
+        self.assertEqual((two['batchOf'], two['pr']), ('l1', 2))
+        with open(os.path.join(self.q, 'briefs', 'l1.batch.md')) as f:
+            text = f.read()
+        for part in (f'#1 at head {heads[1]}', f'#2 at head {heads[2]}', 'Part of l1.', 'Part of l2-r2.',
+                     'Post ONE lens comment per pull request'):
+            self.assertIn(part, text)
+        self.assertEqual(text.count('Be strict.'), 1)          # the shared rules once
+        self.assertNotIn('#5', text)
+
+    def test_lens_items_that_fall_back_from_an_account_without_usage_still_share_a_run(self):
+        # Q: do Neon lenses of one area start as one Opus run while Neon is held, and is a retried add of each fine?
+        self.write('state/holds/antigravity.json', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.cfg['usageFallback'] = {'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=['local'])}
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2)}
+        neon = {'account': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high', 'machines': ['north']}
+        paths = [self.lens('l1', 1, priority=9, **neon), self.lens('l2', 2, **neon)]
+        items = [sf.read_json(p) for p in paths]
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.assertEqual(self.w.api.starts[0]['task']['target']['model'], 'claude-opus-5-5')
+        one, two = self.record('l1'), self.record('l2')
+        self.assertEqual((one['batch'], two['batchOf'], two['taskId']), (['l2'], 'l1', one['taskId']))
+        for it in items:
+            out = io.StringIO()
+            self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=out, err=out), 0, out.getvalue())
+            self.assertIn('already started, the same item', out.getvalue())
+
+    def test_a_lens_batch_stops_at_its_cap_and_one_that_is_off_runs_each_alone(self):
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2, 3)}
+        for cap, starts in ((2, 2), (1, 5)):
+            self.cfg['lensBatch'] = {'maxPrs': cap}
+            for n in (1, 2, 3):
+                self.lens(f'c{cap}-{n}', n)
+            self.run_filler()
+            self.assertEqual(len(self.w.api.starts), starts)
+
+    def test_a_batch_stopped_after_its_start_is_recorded_for_every_item_and_started_once(self):
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2)}
+        self.lens('l1', 1, priority=9)
+        self.lens('l2', 2)
+        real = sf.Filler.finish_batch
+        sf.Filler.finish_batch = lambda *a: (_ for _ in ()).throw(Crash())
+        try:
+            with self.assertRaises(Crash):
+                self.run_filler()
+        finally:
+            sf.Filler.finish_batch = real
+        self.assertEqual(self.started_ids(), ['l1'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'l2'])
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.assertEqual(self.record('l2')['taskId'], self.record('l1')['taskId'])
+        self.assertEqual([n for n in os.listdir(self.q) if n.endswith('.json')], [])
 
 
 if __name__ == '__main__':

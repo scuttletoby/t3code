@@ -1,0 +1,72 @@
+"""checkout-cleanup-user-install: the daily job of each OS, in a temporary home. No job is started: every command goes
+to a stand-in that writes it down.
+
+  python3 -I -B fork-kit/checkout-cleanup/tests/install.test.py
+"""
+import contextlib, io, os, plistlib, shutil, subprocess, tempfile, unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+loader = SourceFileLoader('user_install', os.path.join(KIT, 'bin', 'checkout-cleanup-user-install'))
+tool = module_from_spec(spec_from_loader('user_install', loader))
+loader.exec_module(tool)
+
+
+class Install(unittest.TestCase):
+    def setUp(self):
+        self.home = os.path.join(os.path.realpath(tempfile.mkdtemp(prefix='fork-checkout-install-')), "my 100% home")
+        self.addCleanup(shutil.rmtree, os.path.dirname(self.home), True)
+        self.calls, self.dry = [], 0
+        self.copy = os.path.join(self.home, *tool.HOME_DIR)
+
+    def run_command(self, argv, **_):
+        self.calls.append(argv)
+        return subprocess.CompletedProcess(argv, self.dry if '--dry-run' in argv else 0, '', 'bad settings')
+
+    def install(self, platform):
+        with contextlib.redirect_stdout(io.StringIO()):
+            tool.install(os.path.join(self.home, 'm.json'), self.home, platform, self.run_command, '/opt/x:/bin')
+
+    def read(self, *parts):
+        with open(os.path.join(self.home, *parts), 'rb') as f:
+            return f.read()
+
+    def test_the_copy_runs_on_its_own(self):
+        self.install('linux')
+        done = subprocess.run([tool.sys.executable, '-I', '-B', os.path.join(self.copy, 'bin', 'checkout-cleanup'), '--help'],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_each_os_gets_its_daily_job_and_uninstall_takes_it_away(self):
+        for platform, name in (('linux', ('.config', 'systemd', 'user', 'fork-checkout-cleanup.timer')),
+                               ('darwin', ('Library', 'LaunchAgents', 'fork-kit.checkout-cleanup.plist')),
+                               ('win32', None)):
+            with self.subTest(platform):
+                self.install(platform)
+                self.install(platform)      # again: the same files, no error
+                if platform == 'linux':
+                    self.assertIn(b'Persistent=true', self.read(*name))
+                    self.assertIn(b'my 100%% home', self.read(*name[:-1], 'fork-checkout-cleanup.service'))
+                    self.assertEqual(self.calls[-1][-1], 'fork-checkout-cleanup.timer')
+                elif platform == 'darwin':
+                    argv = plistlib.loads(self.read(*name))['ProgramArguments']
+                    self.assertEqual(argv[-3:], ['run', '--config', os.path.join(self.home, 'm.json')])
+                    self.assertEqual(self.calls[-1][1], 'bootstrap')
+                else:
+                    self.assertIn('Register-ScheduledTask -Force', self.calls[-1][-1])
+                    self.assertIn('-StartWhenAvailable', self.calls[-1][-1])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    tool.uninstall(self.home, platform, self.run_command)
+                self.assertFalse(os.path.exists(self.copy))
+                self.assertFalse(name and os.path.exists(os.path.join(self.home, *name)))
+
+    def test_settings_the_tool_refuses_install_nothing(self):
+        self.dry = 2
+        with self.assertRaisesRegex(tool.Refused, 'bad settings'):
+            self.install('linux')
+        self.assertFalse(os.path.exists(self.home))
+
+
+if __name__ == '__main__':
+    unittest.main()
