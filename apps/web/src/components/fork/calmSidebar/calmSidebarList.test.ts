@@ -1,13 +1,14 @@
 // Fork (calm sidebar): the role rows in upstream's list data (order, sections, parked
-// keys), and the order and section each role row is drawn with. Each test names the question it
+// keys, draggable keys), and the order and section each role row is drawn with. Each test names the question it
 // answers.
+import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { SidebarSection } from "../../Sidebar.logic";
 import { calmListRows, calmSidebarView, calmThreadKey } from "./calmSidebar.logic";
-import { parkedKeys, setTopSections, type Top, topThreads } from "./calmSidebarList";
+import { dragKeys, parkedKeys, setTopSections, type Top, topThreads } from "./calmSidebarList";
 
 const local = EnvironmentId.make("local");
 const game = ProjectId.make("project-game");
@@ -148,5 +149,61 @@ describe("role rows in upstream's list data", () => {
       calmThreadKey(otherSnoozed),
       calmThreadKey(siteLead),
     ]);
+  });
+});
+
+describe("role rows a drag can pick up", () => {
+  const helper = shell("helper", site);
+  const lead = shell("game-lead", game, { settledOverride: "settled" });
+  const top: Top = calmRows([helper, lead]);
+  const away = EnvironmentId.make("away");
+  const awayLead = { ...shell("site-lead", site), environmentId: away } as EnvironmentThreadShell;
+  const config = { environment: { capabilities: {} } } as unknown as Pick<
+    EnvironmentServerConfig,
+    "environment"
+  >;
+  const upstream = { draggableThreadKeys: new Set(["worker-key"]) };
+
+  it("no role rows (calm off): nothing is added, and upstream's own set stands", () => {
+    const input = { serverConfigs: new Map([[local, config]]), connectedEnvironmentIds: [local] };
+    expect(dragKeys(upstream, input)).toEqual({});
+    expect(dragKeys(upstream, { ...input, forkTop: [] })).toEqual({});
+  });
+
+  it("role rows on a connected machine with its config join upstream's set, whatever their section", () => {
+    const keys = dragKeys(upstream, {
+      forkTop: top,
+      serverConfigs: new Map([[local, config]]),
+      connectedEnvironmentIds: [local],
+    });
+    expect([...(keys.draggableThreadKeys ?? [])]).toEqual([
+      "worker-key",
+      calmThreadKey(helper),
+      calmThreadKey(lead),
+    ]);
+    // Upstream's own set is not changed in place (its partition may be cached).
+    expect([...upstream.draggableThreadKeys]).toEqual(["worker-key"]);
+  });
+
+  it("a role row whose machine is not connected or has no config stays put, as upstream's rows do", () => {
+    const rows: Top = [...top, { thread: awayLead, role: "orchestrator", section: "active" }];
+    const connectedOnly = dragKeys(upstream, {
+      forkTop: rows,
+      serverConfigs: new Map([[local, config]]),
+      connectedEnvironmentIds: [local, away],
+    });
+    expect(connectedOnly.draggableThreadKeys?.has(calmThreadKey(awayLead))).toBe(false);
+    const noConfig = dragKeys(upstream, {
+      forkTop: rows,
+      serverConfigs: new Map([
+        [local, config],
+        [away, config],
+      ]),
+      connectedEnvironmentIds: [local],
+    });
+    expect(noConfig.draggableThreadKeys?.has(calmThreadKey(awayLead))).toBe(false);
+    expect(
+      dragKeys(upstream, { forkTop: rows, serverConfigs: new Map(), connectedEnvironmentIds: [] }),
+    ).toEqual({});
   });
 });
