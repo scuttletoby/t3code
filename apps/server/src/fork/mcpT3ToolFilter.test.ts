@@ -408,6 +408,26 @@ describe("the T3 tool filter on /mcp", () => {
     ),
   );
 
+  it.effect(
+    "tools/call: an import whose handoff id is unsafe for a folder or git ref is refused",
+    () =>
+      withServer(({ call }) =>
+        Effect.gen(function* () {
+          const importing = (handoffId: string) =>
+            call("all", "t3_thread_import", {
+              source: { environmentId: "there", threadId: "thread-there", handoffId },
+            });
+          const refused = yield* importing("../../outside");
+          expect(refused.result).toBeUndefined();
+          expect(refused.error?.code).toBe(-32602);
+          expect(refused.error?.message).toContain("source.handoffId may hold only letters");
+          // A safe id reaches the tool (which refuses this call's missing fields itself).
+          const reached = yield* importing("0f1e2d3c4b5a69788796a5b4c3d2e1f0");
+          expect(JSON.stringify(reached)).not.toContain("source.handoffId may hold only");
+        }),
+      ),
+  );
+
   it.effect("tools/call: no other name, and no batch, reaches a tool outside the groups", () =>
     withServer(({ call, rpc }) =>
       Effect.gen(function* () {
