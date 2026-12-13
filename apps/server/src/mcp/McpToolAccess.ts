@@ -19,6 +19,7 @@ import type * as Tool from "effect/ai/Tool";
 import type * as Toolkit from "effect/ai/Toolkit";
 
 import * as LaunchMcpProfile from "../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
+import * as QueuedRunCaller from "../fork/queuedRunCaller.ts"; // Fork: a wake turn waits for its run
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -162,9 +163,17 @@ const liveCaller = Effect.fn("McpToolAccess.liveCaller")(function* <E, R>(
   return current;
 });
 
-const writingCaller = refuseReadOnlyClient.pipe(Effect.andThen(liveCaller(loadCaller())));
+// Fork: a wake turn waits for its queued run first (queuedRunCaller.ts).
+const afterQueued = <E, R>(load: Effect.Effect<Caller, E, R>) =>
+  load.pipe(Effect.flatMap(QueuedRunCaller.afterQueuedRun(load)));
 
-const orchestratingCaller = refuseReadOnlyClient.pipe(Effect.andThen(liveCaller(readCaller())));
+const writingCaller = refuseReadOnlyClient.pipe(
+  Effect.andThen(liveCaller(afterQueued(loadCaller()))),
+);
+
+const orchestratingCaller = refuseReadOnlyClient.pipe(
+  Effect.andThen(liveCaller(afterQueued(readCaller()))),
+);
 
 const requireThreadCaller = McpInvocationContext.McpInvocationContext.pipe(
   Effect.flatMap((scope) => McpInvocationContext.requireThreadScope(scope, "This tool")),
