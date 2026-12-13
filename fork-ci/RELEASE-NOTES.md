@@ -13,6 +13,16 @@ nothing.
 
 ## After ci/v14
 
+### head-check and pr-queue: no hold for the round count or a rebased head (owner 12-13)
+
+`rounds.max` no longer fails a head: it only plans how many lens rounds start. A head passes when its latest reads
+leave no blocker or major open; a later lens report that reads the head with no blocker and no major (a confirm read
+too) clears older reports of earlier changes. A read now also covers a head that is the read change rebased onto the
+base, also after a stacked parent squash-merged (exact `git merge-tree` trees); any hunk the read change does not hold
+is still a new change. The TypeScript port (lens_arm) and `review.vectors.json` follow.
+
+**Upgrade**: nothing.
+
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
 A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
