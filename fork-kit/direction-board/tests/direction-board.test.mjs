@@ -13,6 +13,7 @@ import {
   addEntry,
   loadBoard,
   newBoard,
+  perceptualHash,
   receipt,
   render,
 } from "../direction-board.mjs";
@@ -101,26 +102,37 @@ NodeTest.test(
   },
 );
 
-NodeTest.test(
-  "options with the same layout are flagged not different; different layouts are not",
-  () => {
-    const w = workspace();
-    add(w, "a", leftDark, { role: "option", id: "a" });
-    add(w, "a2", leftDarkAgain, { role: "option", id: "a2" });
-    add(w, "b", topDark, { role: "option", id: "b" });
-    add(w, "c", ring, { role: "option", id: "c" });
-    add(w, "d", glow, { role: "option", id: "d" });
-    const { report } = render({ board: w.board, out: w.out });
-    NodeAssert.deepEqual(
-      report.notDifferent.map((p) => [p.a, p.b]),
-      [["a", "a2"]],
-    );
-    NodeAssert.deepEqual(entry(report, "b").flags, []);
-    NodeAssert.deepEqual(entry(report, "c").flags, []);
-    NodeAssert.deepEqual(entry(report, "d").flags, []);
-    NodeAssert.match(read(NodePath.join(w.out, "board.html")), /not different from a2/);
-  },
-);
+NodeTest.test("options with the same layout are flagged similar; different layouts are not", () => {
+  const w = workspace();
+  add(w, "a", leftDark, { role: "option", id: "a" });
+  add(w, "a2", leftDarkAgain, { role: "option", id: "a2" });
+  add(w, "b", topDark, { role: "option", id: "b" });
+  add(w, "c", ring, { role: "option", id: "c" });
+  add(w, "d", glow, { role: "option", id: "d" });
+  const { report } = render({ board: w.board, out: w.out });
+  NodeAssert.deepEqual(
+    report.notDifferent.map((p) => [p.a, p.b]),
+    [["a", "a2"]],
+  );
+  NodeAssert.deepEqual(entry(report, "b").flags, []);
+  NodeAssert.deepEqual(entry(report, "c").flags, []);
+  NodeAssert.deepEqual(entry(report, "d").flags, []);
+  const html = read(NodePath.join(w.out, "board.html"));
+  NodeAssert.match(html, /Similar layout to <a href="#e-a2">a2<\/a>/);
+  NodeAssert.match(html, /Similar layout to <a href="#e-a">a<\/a>/);
+  NodeAssert.match(
+    html,
+    /<div class="pair"><a class="pv" href="#e-a">.*<a class="pv" href="#e-a2">/,
+  );
+
+  // The colour under a fully transparent pixel does not count: the same sprite over transparent black or white.
+  const sprite = (hidden) =>
+    image(32, 32, (x, y) => (r(x, y) < 9 ? dark : r(x, y) < 12 ? [255, 255, 255, 128] : hidden));
+  NodeAssert.equal(
+    perceptualHash(sprite([0, 0, 0, 0])),
+    perceptualHash(sprite([255, 255, 255, 0])),
+  );
+});
 
 NodeTest.test(
   "a receipt whose results do not match the declared count is flagged; the count cannot change later",
@@ -128,6 +140,8 @@ NodeTest.test(
     const w = workspace();
     receipt({ board: w.board, id: "batch", provider: "image-service", count: 3 });
     receipt({ board: w.board, id: "single", provider: "image-service", count: 1 });
+    // Entries and receipts share one id space: a receipt named like an automatic entry id is skipped over.
+    receipt({ board: w.board, id: "option-1", provider: "image-service", count: 1 });
     add(w, "g1", leftDark, { role: "option", receipt: "batch" });
     add(w, "g2", topDark, { role: "option", receipt: "batch" });
     add(w, "g3", ring, { role: "option", receipt: "single" });
@@ -139,13 +153,20 @@ NodeTest.test(
     );
 
     const { report } = render({ board: w.board, out: w.out });
+    NodeAssert.deepEqual(
+      report.entries.map((e) => e.id),
+      ["option-2", "option-3", "option-4"],
+    );
     const [batch, single] = report.receipts;
     NodeAssert.equal(batch.countMismatch, true);
     NodeAssert.equal(single.countMismatch, false);
     NodeAssert.ok(report.attention.includes("receipt batch: declared 3, got 2"));
     NodeAssert.ok(!report.attention.some((l) => l.startsWith("receipt single")));
     NodeAssert.deepEqual(batch.cost, { amount: 0.12, currency: "USD" });
-    NodeAssert.match(read(NodePath.join(w.out, "board.html")), /<tr class="bad"><td>batch<\/td>/);
+    NodeAssert.match(
+      read(NodePath.join(w.out, "board.html")),
+      /<tr class="bad"><td data-label="receipt">batch<\/td><td data-label="received">2 of 3<\/td>/,
+    );
   },
 );
 
@@ -183,11 +204,12 @@ NodeTest.test(
       image(16, 16, () => light),
       { role: "neighbour", cleared: "yes" },
     );
+    receipt({ board: w.board, id: "gen", provider: "image-service", count: 1 });
     const hidden = add(
       w,
       "n2",
       image(16, 16, () => dark),
-      { role: "neighbour", cleared: "no" },
+      { role: "neighbour", cleared: "no", receipt: "gen" },
     );
     const { report, shared } = render({ board: w.board, out: w.out, share: w.share });
 
@@ -209,6 +231,7 @@ NodeTest.test(
     }
     const html = read(NodePath.join(w.share, "board.html"));
     NodeAssert.match(html, /beside 1 neighbour,/);
+    NodeAssert.match(html, /<td data-label="results">1 withheld<\/td>/);
     NodeAssert.match(html, /2 entries not cleared were left out/);
     NodeAssert.match(
       html,
@@ -265,6 +288,14 @@ NodeTest.test(
     const third = render({ board: w.board, out: w.out });
     NodeAssert.equal(third.stats.decoded, 1);
     NodeAssert.deepEqual(third.report, first.report);
+
+    // A record of the right version but without its image (written by hand or another tool) is redone too.
+    const recordFile = NodePath.join(w.out, ".cache", `image-${sha}.json`);
+    const { image: _dropped, ...bare } = JSON.parse(read(recordFile));
+    NodeFS.writeFileSync(recordFile, JSON.stringify(bare));
+    const fourth = render({ board: w.board, out: w.out });
+    NodeAssert.equal(fourth.stats.decoded, 1);
+    NodeAssert.deepEqual(fourth.report, first.report);
   },
 );
 
@@ -278,6 +309,10 @@ NodeTest.test(
     const page = read(NodePath.join(w.out, "board.html"));
     NodeAssert.match(page, /No options yet\./);
     NodeAssert.match(page, /No liked reference yet\./);
+    // A board in a folder that does not exist yet: the folder is made.
+    const deeper = NodePath.join(w.dir, "not", "yet", "board.json");
+    newBoard({ board: deeper, question: "Q", width: 8, height: 8 });
+    NodeAssert.equal(loadBoard(deeper).entries.length, 0);
 
     const gone = add(w, "gone", leftDark, { role: "liked", cleared: "yes" });
     add(w, "kept", topDark, { role: "option" });
@@ -290,6 +325,61 @@ NodeTest.test(
       read(NodePath.join(w.out, "board.html")),
       /missing: no image [0-9a-f]{10} in images\//,
     );
+
+    // A stored file that no longer matches its hash is shown as unreadable, and adding the right file again repairs it.
+    const kept = entry(report, "option-1");
+    NodeFS.writeFileSync(NodePath.join(w.dir, "images", `${kept.sha256}.png`), "not the image");
+    NodeAssert.equal(
+      entry(render({ board: w.board, out: w.out }).report, "option-1").image.status,
+      "unreadable",
+    );
+    add(w, "kept", topDark, { role: "option" });
+    NodeAssert.equal(
+      entry(render({ board: w.board, out: w.out }).report, "option-1").image.status,
+      "ok",
+    );
+  },
+);
+
+NodeTest.test(
+  "adding an image again updates the fields given; the private heading warns only while an entry is not cleared",
+  () => {
+    const w = workspace();
+    const first = add(w, "opt", leftDark, { role: "option", note: "first try" });
+    const heading = () =>
+      read(NodePath.join(w.out, "board.html")).match(/<p class="sum">.*?<\/p>/)[0];
+    render({ board: w.board, out: w.out });
+    NodeAssert.match(heading(), /Private board: 1 entry not cleared for sharing\./);
+
+    const before = read(w.board);
+    const again = addEntry({
+      board: w.board,
+      image: NodePath.join(w.dir, "opt.png"),
+      role: "option",
+    });
+    NodeAssert.deepEqual([again.added, again.updated], [false, false]);
+    NodeAssert.equal(read(w.board), before, "nothing new: the board is not rewritten");
+
+    const run = NodeChildProcess.spawnSync(
+      process.execPath,
+      [
+        TOOL,
+        "add",
+        w.board,
+        NodePath.join(w.dir, "opt.png"),
+        "--role",
+        "option",
+        "--cleared",
+        "yes",
+      ],
+      { encoding: "utf8" },
+    );
+    NodeAssert.equal(run.status, 0, run.stderr);
+    NodeAssert.match(run.stdout, new RegExp(`^updated ${first.id} `));
+    NodeAssert.deepEqual(loadBoard(w.board).entries, [{ ...first, cleared: "yes" }]);
+    render({ board: w.board, out: w.out });
+    NodeAssert.match(heading(), /Private board\.<\/p>/);
+    NodeAssert.doesNotMatch(heading(), /not cleared/);
   },
 );
 

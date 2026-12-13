@@ -26,7 +26,8 @@ export const GENERATED_LABEL = "generated: cannot prove layout or timing";
 
 const BOARD_VERSION = 1;
 // Bumped when a cached record or picture would come out different: older ones are then redone.
-const CACHE_VERSION = 1;
+// 2: the perceptual hash puts each pixel over grey before averaging (1 averaged straight colour and alpha).
+const CACHE_VERSION = 2;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
 const TEXT_FIELDS = ["label", "reason", "note", "source"];
@@ -148,13 +149,36 @@ export function newBoard({ board: file, question, width, height, distance, scale
     { board: BOARD_VERSION, question, target, entries: [], receipts: [] },
     file,
   );
+  NodeFS.mkdirSync(NodePath.dirname(NodePath.resolve(file)), { recursive: true });
   saveBoard(file, board);
   return board;
 }
 
-// Imports one PNG: copies it into images/<sha256>.png beside the board and adds an entry pointing to that hash. The
-// image is stored before the board names it, so a stopped run leaves at most an unused image, never a board entry
-// without its file. The same image added again in the same role changes nothing.
+// Stores the PNG as images/<sha256>.png beside the board, unless a file there already holds exactly these bytes (a
+// stored file that no longer matches its name is written again).
+function storeImage(file, hash, buf) {
+  const store = imagesDir(file);
+  NodeFS.mkdirSync(store, { recursive: true });
+  const stored = NodePath.join(store, `${hash}.png`);
+  try {
+    if (sha256(NodeFS.readFileSync(stored)) === hash) return;
+  } catch {
+    // not stored yet
+  }
+  writeAtomic(stored, buf);
+}
+
+// The first free "<prefix>-<n>" among every id on the board: entries and receipts share one id space.
+const freeId = (board, prefix) => {
+  const used = new Set([...board.entries, ...board.receipts].map((x) => x.id));
+  let n = 1;
+  while (used.has(`${prefix}-${n}`)) n++;
+  return `${prefix}-${n}`;
+};
+
+// Imports one PNG into images/<sha256>.png and adds an entry for that hash. The image is stored before the board names
+// it, so a stop leaves at most an unused image. The same image again in the same role updates the fields given on that
+// entry (--cleared yes clears it for sharing); with no new field it changes nothing.
 export function addEntry({ board: file, image, role, id, cleared, redrawOf, receipt, ...text }) {
   const board = loadBoard(file);
   let buf;
@@ -169,35 +193,39 @@ export function addEntry({ board: file, image, role, id, cleared, redrawOf, rece
     throw new InputError(`image ${image}: ${e.message}`);
   }
   const hash = sha256(buf);
-  const existing = board.entries.find((e) => e.sha256 === hash && e.role === role);
-  if (existing) return { entry: existing, added: false };
   const rec = receipt === undefined ? undefined : board.receipts.find((r) => r.id === receipt);
   if (receipt !== undefined && !rec) {
     throw new InputError(
       `no receipt ${receipt}: declare it before generating (receipt --provider P --count N)`,
     );
   }
-  let n = 1;
-  while (board.entries.some((e) => e.id === `${role}-${n}`)) n++;
-  const entry = { id: id ?? `${role}-${n}`, role, sha256: hash, cleared: cleared ?? "unknown" };
-  for (const k of TEXT_FIELDS) if (text[k] !== undefined) entry[k] = text[k];
-  if (redrawOf !== undefined) entry.redrawOf = redrawOf;
+  const existing = board.entries.find((e) => e.sha256 === hash && e.role === role);
+  if (existing && id !== undefined && id !== existing.id) {
+    throw new InputError(`image ${image}: already on the board as ${existing.id} (${role})`);
+  }
+  const fields = {};
+  if (cleared !== undefined) fields.cleared = cleared;
+  for (const k of TEXT_FIELDS) if (text[k] !== undefined) fields[k] = text[k];
+  if (redrawOf !== undefined) fields.redrawOf = redrawOf;
+  const entry = existing
+    ? { ...existing, ...fields }
+    : { id: id ?? freeId(board, role), role, sha256: hash, cleared: "unknown", ...fields };
   const next = validateBoard(
     {
       ...board,
-      entries: [...board.entries, entry],
+      entries: existing
+        ? board.entries.map((e) => (e === existing ? entry : e))
+        : [...board.entries, entry],
       receipts: board.receipts.map((r) =>
         r === rec && !r.results.includes(hash) ? { ...r, results: [...r.results, hash] } : r,
       ),
     },
     file,
   );
-  const store = imagesDir(file);
-  NodeFS.mkdirSync(store, { recursive: true });
-  const stored = NodePath.join(store, `${hash}.png`);
-  if (!NodeFS.existsSync(stored)) writeAtomic(stored, buf);
-  saveBoard(file, next);
-  return { entry, added: true };
+  storeImage(file, hash, buf);
+  const changed = JSON.stringify(next) !== JSON.stringify(board);
+  if (changed) saveBoard(file, next);
+  return { entry, added: !existing, updated: Boolean(existing) && changed };
 }
 
 // A paid generation request, declared before generating: provider and count. Later, the same id records the request
@@ -222,10 +250,8 @@ export function receipt({
         id === undefined ? "a new receipt needs --provider and --count" : `no receipt ${id}`,
       );
     }
-    let n = 1;
-    while (board.receipts.some((r) => r.id === `receipt-${n}`)) n++;
     rec = {
-      id: id ?? `receipt-${n}`,
+      id: id ?? freeId(board, "receipt"),
       provider,
       declaredCount: count,
       declaredAt: now.toISOString(),
@@ -277,15 +303,21 @@ export function nearest(img, width, height) {
 // cell: lighter than 1/4, 1/2 and 3/4 of the way from the darkest cell to the lightest. Not a DCT pHash (on flat art
 // its bits flip with a recolour) nor one bit against the mean (an outline and a glow of one size look alike).
 export const HASH_BITS = 768;
-// Options fewer bits apart than this are "not different": about a tenth of the bits.
+// Options fewer bits apart than this are flagged "similar layout": about a tenth of the bits.
 export const DEFAULT_THRESHOLD = 77;
 export function perceptualHash(img) {
-  const small = downscale(img, 16, 16);
-  const lum = [];
-  for (let i = 0; i < 256; i++) {
-    const [r, g, b, a] = small.data.subarray(i * 4, i * 4 + 4);
-    lum.push(((0.299 * r + 0.587 * g + 0.114 * b) * a + 128 * (255 - a)) / 255);
+  // Each pixel is put over mid grey before the cells are averaged, so the colour hidden under a fully transparent
+  // pixel (transparent black or transparent white) never reaches the hash.
+  const grey = new Uint8Array(img.width * img.height * 4);
+  for (let i = 0; i < img.width * img.height; i++) {
+    const [r, g, b, a] = img.data.subarray(i * 4, i * 4 + 4);
+    const l = ((0.299 * r + 0.587 * g + 0.114 * b) * a + 128 * (255 - a)) / 255;
+    grey.fill(Math.round(l), i * 4, i * 4 + 3);
+    grey[i * 4 + 3] = 255;
   }
+  const small = downscale({ width: img.width, height: img.height, data: grey }, 16, 16);
+  const lum = [];
+  for (let i = 0; i < 256; i++) lum.push(small.data[i * 4]);
   const lo = Math.min(...lum);
   const span = Math.max(...lum) - lo;
   let bits = 0n;
@@ -305,7 +337,17 @@ export function hashDistance(a, b) {
 function cacheRead(file) {
   try {
     const doc = JSON.parse(NodeFS.readFileSync(file, "utf8"));
-    return doc.cacheVersion === CACHE_VERSION ? doc : undefined;
+    // A record of another version, or one without a well-formed image (written by hand or by another tool), is redone.
+    const image = doc?.image;
+    const ok =
+      doc?.cacheVersion === CACHE_VERSION &&
+      typeof image?.perceptualHash === "string" &&
+      /^[0-9a-f]+$/.test(image.perceptualHash) &&
+      image.perceptualHash.length === HASH_BITS / 4 &&
+      positiveInt(image.width) &&
+      positiveInt(image.height) &&
+      typeof image.thumb?.file === "string";
+    return ok ? doc : undefined;
   } catch {
     return undefined;
   }
@@ -485,16 +527,21 @@ function shareable(model) {
   };
 }
 
+const uncleared = (model) => {
+  const n = model.entries.filter((e) => e.cleared !== "yes").length;
+  return `${n} entr${n === 1 ? "y" : "ies"}`;
+};
+
 function attention(model) {
   const lines = [];
   for (const p of model.pairs) {
     lines.push(
-      `not different: ${p.a} and ${p.b} (perceptual hash ${p.distance} of ${HASH_BITS} bits apart)`,
+      `similar layout: ${p.a} and ${p.b} (perceptual hash ${p.distance} of ${HASH_BITS} bits apart)`,
     );
   }
   for (const e of model.entries) {
     if (e.flags.some((f) => f.kind === "not-different" && f.other === undefined)) {
-      lines.push(`not different: ${e.id} and an option not cleared for sharing`);
+      lines.push(`similar layout: ${e.id} and an option not cleared for sharing`);
     }
   }
   for (const r of model.receipts)
@@ -505,10 +552,8 @@ function attention(model) {
       lines.push(`${e.id}: ${GENERATED_LABEL} (no redraw entry yet)`);
     if (e.picture.status !== "ok") lines.push(`${e.id}: image ${e.picture.status}`);
   }
-  if (!model.share) {
-    const n = model.entries.filter((e) => e.cleared !== "yes").length;
-    if (n)
-      lines.push(`${n} entr${n > 1 ? "ies" : "y"} not cleared: left out of the shareable copy`);
+  if (!model.share && model.entries.some((e) => e.cleared !== "yes")) {
+    lines.push(`${uncleared(model)} not cleared: left out of the shareable copy`);
   }
   return lines;
 }
@@ -533,10 +578,10 @@ function renderBoard(model, ctx) {
     const k = Math.max(1, Math.floor(96 / Math.max(p.thumb.width, p.thumb.height)));
     return pixelImg(p.thumb.file, p.thumb.width, p.thumb.height, k, e.label ?? e.id);
   };
-  const flagText = (f) =>
-    f.other === undefined
-      ? `not different from an option not cleared for sharing (perceptual hash ${f.distance} of ${HASH_BITS} bits apart)`
-      : `not different from ${f.other} (perceptual hash ${f.distance} of ${HASH_BITS} bits apart)`;
+  const link = (id) => `<a href="#e-${esc(id)}">${esc(id)}</a>`;
+  const apart = (d) => `<span class="dist">perceptual hash ${d} of ${HASH_BITS} bits apart</span>`;
+  const flagHtml = (f) =>
+    `<p class="flag">Similar layout to ${f.other === undefined ? "an option not cleared for sharing" : link(f.other)} ${apart(f.distance)}</p>`;
   const card = (e, { html: extra = "", width } = {}) => {
     const p = e.picture;
     const meta = [
@@ -554,7 +599,7 @@ function renderBoard(model, ctx) {
       (e.generated
         ? `<p class="gen${e.generated === GENERATED_LABEL ? " warn" : ""}">${esc(e.generated)}</p>`
         : "") +
-      e.flags.map((f) => `<p class="flag">${esc(flagText(f))}</p>`).join("") +
+      e.flags.map(flagHtml).join("") +
       `<p class="meta">${meta.join(" · ")}</p>${extra}</figcaption></figure>`
     );
   };
@@ -617,29 +662,55 @@ function renderBoard(model, ctx) {
           ? `<a href="#e-${esc(x.entry)}">${esc(x.entry)}</a>`
           : `${short(x.sha256)} (not on the board)`,
       );
-      if (r.withheldResults) res.push(`${r.withheldResults} not cleared`);
-      return (
-        `<tr class="${r.countMismatch ? "bad" : ""}"><td>${esc(r.id)}</td><td>${esc(r.provider)}</td><td>${r.requestId ? esc(r.requestId) : "not recorded"}</td>` +
-        `<td>${r.declaredCount}</td><td>${r.actualCount}</td><td>${money(r.cost)}</td><td>${res.join(", ") || "none"}</td>` +
-        `<td>${r.messages.map(esc).join("; ")}</td></tr>`
-      );
+      if (r.withheldResults) res.push(`${r.withheldResults} withheld`);
+      const cells = [
+        ["receipt", esc(r.id)],
+        ["received", `${r.actualCount} of ${r.declaredCount}`],
+        ["cost", money(r.cost)],
+        ["results", res.join(", ") || "none"],
+        ["provider", esc(r.provider)],
+        ["request id", r.requestId ? esc(r.requestId) : "not recorded"],
+        ["flags", r.messages.map(esc).join("; ") || "none"],
+      ];
+      return `<tr class="${r.countMismatch ? "bad" : ""}">${cells.map(([k, v]) => `<td data-label="${k}">${v}</td>`).join("")}</tr>`;
     })
     .join("");
   const receiptsHtml =
     `<section><h2>Paid generation <span class="count">${model.receipts.length}</span></h2>` +
     (model.receipts.length
-      ? `<div class="scroll"><table><thead><tr><th>receipt</th><th>provider</th><th>request id</th><th>declared</th><th>actual</th><th>cost</th><th>results</th><th></th></tr></thead><tbody>${receiptRows}</tbody></table></div>`
+      ? `<div class="scroll"><table><thead><tr><th>receipt</th><th>received</th><th>cost</th><th>results</th><th>provider</th><th>request id</th><th>flags</th></tr></thead><tbody>${receiptRows}</tbody></table></div>`
       : `<p class="empty">No paid generation recorded.</p>`) +
     `</section>`;
+  // Options flagged as similar, side by side at the top with small previews, so the pair can be compared without
+  // scrolling between cards (on a phone the cards are a screen apart). Only pairs where both are in this copy.
+  const byId = new Map(model.entries.map((e) => [e.id, e]));
+  const preview = (e) => {
+    const p = e.picture;
+    const k = Math.max(1, Math.floor(48 / Math.max(p.thumb.width, p.thumb.height)));
+    return `<a class="pv" href="#e-${esc(e.id)}">${pixelImg(p.thumb.file, p.thumb.width, p.thumb.height, k, e.label ?? e.id)}<span>${esc(e.label ?? e.id)}</span></a>`;
+  };
+  const similarHtml = model.pairs.length
+    ? `<div class="similar"><h2>Similar layout <span class="count">${model.pairs.length}</span></h2>` +
+      model.pairs
+        .map(
+          (p) =>
+            `<div class="pair">${preview(byId.get(p.a))}${preview(byId.get(p.b))}<p class="cap">${apart(p.distance)}</p></div>`,
+        )
+        .join("") +
+      `</div>`
+    : "";
   const t = model.board.target;
   const todo = attention(model);
   const scope = model.share
     ? `Shareable copy: ${model.withheld} entr${model.withheld === 1 ? "y" : "ies"} not cleared ${model.withheld === 1 ? "was" : "were"} left out.`
-    : "Private board: includes entries not cleared for sharing.";
+    : model.entries.some((e) => e.cleared !== "yes")
+      ? `Private board: ${uncleared(model)} not cleared for sharing.`
+      : "Private board.";
   const body =
     `<header><h1>${esc(model.board.question)}</h1>` +
     `<p class="sum">Target ${tw}×${th} px${t.viewingDistance ? ` · seen from ${esc(t.viewingDistance)}` : ""} · ${model.entries.length} entries · ${scope}</p>` +
     (todo.length ? `<ul class="todo">${todo.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : "") +
+    similarHtml +
     `</header>` +
     `<div class="refs">${section("Liked", "liked", "No liked reference yet.")}${section("Rejected", "rejected", "No rejected reference yet.")}</div>` +
     section("Options", "option", "No options yet.", atTarget) +
@@ -670,6 +741,10 @@ section{border-top:1px solid var(--line);padding:12px 0}
 .shot{margin:4px 0}.shot img{display:block}
 .slot{width:160px;height:96px;border:2px dashed var(--line);display:flex;align-items:center;justify-content:center;text-align:center;color:var(--bad);font-size:12px;padding:4px}
 .scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}
+.card,td,.sum{overflow-wrap:anywhere}.dist{color:var(--muted);font-weight:400;font-size:12px}
+.similar{margin:8px 0}.pair{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin:4px 0}.pair .cap{margin:0;flex-basis:100%}
+.pv{display:flex;align-items:center;gap:6px;text-decoration:none}.pv span{text-decoration:underline}
+@media (max-width:640px){table,tbody,tr,td{display:block}thead{display:none}tr{border-bottom:1px solid var(--line);padding:4px 0}td{border:0;padding:2px 0}td::before{content:attr(data-label) ": ";color:var(--muted)}}
 tr.bad td{color:var(--bad)}a{color:inherit}
 </style></head><body>
 ${body}
@@ -862,7 +937,7 @@ export function main(argv) {
       "receipt",
     ]);
     if (p.length !== 2 || v.role === undefined) throw new InputError(USAGE);
-    const { entry, added } = addEntry({
+    const { entry, added, updated } = addEntry({
       board: p[0],
       image: p[1],
       role: v.role,
@@ -875,9 +950,8 @@ export function main(argv) {
       redrawOf: v["redraw-of"],
       receipt: v.receipt,
     });
-    return [
-      `${added ? "added" : "already on the board:"} ${entry.id} (${entry.role}, ${short(entry.sha256)})`,
-    ];
+    const what = added ? "added" : updated ? "updated" : "already on the board, unchanged:";
+    return [`${what} ${entry.id} (${entry.role}, ${short(entry.sha256)})`];
   }
   if (command === "receipt") {
     const { values: v, positionals: p } = parse([

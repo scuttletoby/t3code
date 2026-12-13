@@ -28,7 +28,7 @@ node $B render board/board.json --out work/ --share share/
 | Command                                                | What it does                                                                                                                           |
 | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `new BOARD --question --width --height`                | starts a board file: the decision and the target (final pixel size; `--distance` the viewing distance; `--scale` the magnification)    |
-| `add BOARD IMAGE.png --role ROLE`                      | copies the PNG into `images/<sha256>.png` beside the board and adds an entry pointing to that hash                                     |
+| `add BOARD IMAGE.png --role ROLE`                      | copies the PNG into `images/<sha256>.png` beside the board and adds an entry pointing to that hash; again, updates the fields given    |
 | `receipt BOARD --provider --count`                     | declares a paid generation request before it runs: provider and image count; `--id ID --request-id --cost --currency` records the rest |
 | `render BOARD --out DIR [--share DIR] [--threshold N]` | writes `DIR/board.html` and `DIR/report.json`; with `--share`, a shareable `board.html` and `board.json` without entries not cleared   |
 
@@ -48,18 +48,25 @@ up to ×16 so the target is about 128 px). Each entry has an `id`, a `role`, the
 | `final`     | the chosen version                                                                   |
 
 `redrawOf` names the entry an image redraws. Images live in `images/` beside the board, named by their SHA-256, so an
-entry always means the same pixels; a file that no longer matches its name is shown as unreadable.
+entry always means the same pixels; a file that no longer matches its name is shown as unreadable, and adding the right
+file again repairs it. Entry and receipt ids share one space; automatic ids (`option-1`, `receipt-1`) skip any taken.
+
+Adding an image already on the board in the same role adds nothing: the fields given (`--cleared`, `--label`, `--note`,
+`--source`, `--reason`, `--redraw-of`, `--receipt`) are updated on that entry. Clearing an entry for sharing is
+`add BOARD IMAGE.png --role ROLE --cleared yes` with the same image.
 
 ## What the board shows
 
 - Liked and rejected references side by side, each rejected one with its reason.
 - Options side by side, each also at the target size (nearest neighbour: every target pixel is the source pixel at its
   centre, never a blend) at 1:1 and magnified, and between the neighbours at the same size.
-- Options too alike flagged "not different": a perceptual hash of light and dark layout (16×16 cells, three light
-  levels per cell, 768 bits) differs in fewer than `--threshold` bits (default 77, about a tenth). A tint, a few
-  stray pixels or another size barely move it, so options that differ only in colour are flagged; two distinct layouts
-  are hundreds of bits apart.
-- Paid generation: per receipt the provider, request id, declared and actual count, cost and results. A count that does
+- Options too alike flagged "similar layout", on both cards (each linking the other) and as pairs with small previews
+  at the top: a perceptual hash of light and dark layout (16×16 cells, three light levels per cell, 768 bits; each
+  pixel over mid grey first, so the colour under a transparent pixel does not count) differs in fewer than
+  `--threshold` bits (default 77, about a tenth). A tint, a few stray pixels or another size barely move it, so
+  options that differ only in colour are flagged; two distinct layouts are hundreds of bits apart.
+- Paid generation: per receipt how many were received of those declared, the cost, results, provider and request id
+  (one labelled line each on a phone). A count that does
   not match is flagged, as are a missing request id or cost and results not on the board. Every image among a
   receipt's results is labelled "generated: cannot prove layout or timing" until an entry with `redrawOf` naming it
   exists.
@@ -69,9 +76,14 @@ A missing image is an empty slot; an empty board is a page that says so.
 
 ## Sharing
 
-The board in `--out` is private: it shows every entry. `--share DIR` writes a copy holding only entries cleared `yes`:
-no hash, text or picture of the others, and in their place a count of what was left out. Receipts keep their counts;
-results not cleared are counted, not listed. The share folder must not be the work folder.
+The board in `--out` is private: it shows every entry, and its heading says how many are not cleared. `--share DIR`
+writes a copy holding only entries cleared `yes`: no hash, text or picture of the others, and in their place a count of
+what was left out. Receipts go into the copy whole (provider, request id, cost and note, so keep prompts out of a
+receipt's note) except their results: those not on the board as a cleared entry are counted as withheld, not listed.
+
+The share folder gets `board.html` and `board.json` written over, so it is refused when it is the work folder, the
+board's own folder (the copy would replace the board and delete every entry not cleared), or a folder whose
+`board.json` is another private board. An earlier shareable copy there is replaced.
 
 ## Reruns and the cost
 
@@ -79,7 +91,10 @@ Work files (`DIR/.cache`, `thumbs`, `target`, `strips`) are kept by content hash
 again, and outputs that would come out the same are not rewritten, so a rerun with unchanged inputs changes nothing.
 Every file is written under a temporary name and renamed, so a stopped run leaves no half-written file that a later
 run would trust; an unreadable cache record is redone. `add` stores the image before the board names it, and adding the
-same image in the same role again changes nothing. The summary line counts the work:
+same image in the same role again with no new field changes nothing. Two `add` or `receipt` commands on one board at
+the same time can lose one of the changes (each reads, changes and writes the whole board): run them one after another.
+Work files from earlier target sizes or neighbour sets are not pruned; the work folder can be deleted at any time and
+the next run rebuilds it. The summary line counts the work:
 `entries 8: images 8 decoded, 0 reused; read 10,205 B, wrote 70,662 B; board 20 images; 15 ms`.
 
 Exit codes: 0 done (flags are results, not errors), 2 bad arguments or a board the tool refuses.
