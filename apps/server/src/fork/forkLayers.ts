@@ -37,6 +37,7 @@ import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -91,6 +92,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
+  // Shadow of a notice digest (one wake per decision): counts, holds nothing.
+  NoticeDigestShadow.layer,
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
   // A thread stopped at its account's limit, its resume armed, resumes now on the next account
