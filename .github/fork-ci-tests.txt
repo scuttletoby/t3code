@@ -8,12 +8,11 @@
 #     docs/fork/ci-tests/<test>.txt holds its weight and a Python test's format (docs/fork/ci-tests/README.md).
 #     One file per test, so pull requests that add tests never edit the same lines; a line here without `run by`
 #     fails every part. A test listed here is added together with the workflow step that runs it.
-# This file stays where it was: the kit root job's sparse checkout (fork-tests.yml) holds this file and fork-kit/,
-# and its two tests are listed here. The formats, the `fork-ci:` lines and how each run is counted:
+# This file stays where it was: the tooling job (fork-tests.yml) runs two kit tests on its own, listed here. The formats, the `fork-ci:` lines and how each run is counted:
 # docs/fork/ci-tests/README.md.
 
 .github/scripts/fork-owned-reads.test.py run by .github/workflows/fork-tests.yml ok lines
-.github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
+.github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-tests.yml
 
 # Real users and sudo on the throw-away runner, as root (it refuses anywhere else).
 fork-kit/gh-apps/tests/root.test.py run by .github/workflows/fork-tests.yml unittest

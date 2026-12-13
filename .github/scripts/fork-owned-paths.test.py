@@ -397,9 +397,7 @@ check("workflow: the macOS lint rule passes the script's gates through, with no 
 # Jobs that run on a fork-only pull request: they test the fork's own files (Lint too: `vp check` formats and lints
 # every file, the fork's included, and knip reads .github/**/*.cjs; fork_ci_result also checks that fork-checks.yml ran).
 # Every other job is an app job.
-RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "action_tests", "kit_tests",
-        "kit_root_tests", "secrets",
-        "lint",
+RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "tooling_tests", "secrets", "lint",
         "fork_ci_result"}
 app_jobs = sorted(set(jobs) - RUNS)
 check("workflow: the app jobs are the ones this switch is for",
@@ -555,7 +553,7 @@ code, text = result_run({**fo, "test_server": "true"}, set(app_jobs))
 check("result: a skipped Test Server whose gate is not false still fails", code != 0, text[-300:])
 code, text = result_run(fo, set(app_jobs), {"lint": "skipped"})
 check("result: a skipped Lint on a fork-only run still fails", code != 0, text[-300:])
-code, text = result_run(fo, set(app_jobs), {"kit_tests": "failure"})
+code, text = result_run(fo, set(app_jobs), {"tooling_tests": "failure"})
 check("result: a failed fork job on a fork-only run fails", code != 0, text[-300:])
 code, text = result_run(mixed, set())
 check("result: a run with every job passed passes", code == 0 and "Fork-only" not in text, text[-300:])

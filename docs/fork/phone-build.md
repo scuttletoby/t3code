@@ -38,8 +38,11 @@ The signed APK and its SHA-256 are kept on the run for 30 days, as the artifact
 `t3code-fork-android-<version code>`. To install it, download it on the phone (or `adb install` it) and
 allow installs from that source once. Attaching it to a fork release is the next part of #879.
 
-A pull request that changes the workflow or its scripts builds the same APK and signs it with a key
-made for that run only, which is thrown away: it tests the signing path, and keeps nothing.
+A pull request that changes the workflow or its scripts builds the same APK when it gets the label
+`fork:merge-ready` (a build takes over 20 minutes, so pushes start none), and `main` builds once a day.
+Both sign with a key made for that run only, which is thrown away: they test the signing path, and keep
+nothing. A red daily build opens the issue **Fork phone build (Android) daily failed**; the next green one
+closes it.
 
 ## How the key is kept
 

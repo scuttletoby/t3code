@@ -23,20 +23,24 @@ Fail closed: any error here also runs every test.
 The tier (#1858: one full run per pull request). A pull request run is `cheap` unless the pull request has
 fork:merge-ready (the label run itself, or a push after the label) or its auto-merge is on when the run starts: the
 cheap tier runs Changes, Lint, the secret scan and the chosen tooling tests of the short jobs (workflows,
-action_tests), and fork-tests.yml skips the app jobs. Its tooling tests are the chosen ones (every test when the rules
-above say so) without the kit tests and the secret scan's tests (the jobs kit_tests, kit_root_tests and the scan's
-tests job, gates `false`). Every other run, and a run with the repository variable FORK_CI_CHEAP_TIER `off`, is `full`.
+tooling_tests), and fork-tests.yml skips the app jobs. Its tooling tests are the chosen ones (every test when the rules
+above say so) without the kit tests and the secret scan's tests (secret_tests `false`; tooling_tests `false` when
+nothing else is left). Every other run, and a run with the repository variable FORK_CI_CHEAP_TIER `off`, is `full`.
 Fail closed: a payload that cannot be read, or a list of tests that cannot be, is `full`.
 
 A tooling test the full run runs but the map does not name runs on every pull request, next to the chosen ones, until
 the map names it (tooling_tests(); a list that cannot be read: every test). So a test that lands on the default branch
 without a map entry costs its own run time, and never a red check or a missed test.
 
-Outputs (GITHUB_OUTPUT): `tier` (`cheap` or `full`), `tooling` (`all`, or a JSON list of the chosen test files:
-FORK_CI_TEST_SELECT of fork-ci-tests.cjs) and one gate per job that runs only tooling tests, `true` when it has a
-chosen test: action_tests, kit_tests, kit_root_tests, secret_tests. The jobs that also do other work (workflows, lint) always run
-and run only their chosen tests. A gate that wrongly says `false` leaves a chosen test without a record, which fails
-fork-ci-result (the records check), so a mistake here turns the run red, never green.
+Outputs (GITHUB_OUTPUT): `tier` (`cheap` or `full`), `tooling` (`all`, or a JSON list of the chosen test files: FORK_CI_TEST_SELECT of
+fork-ci-tests.cjs), and two gates: `tooling_tests`, `true` when the job of that name (every kit, action, fleet walls
+and root test, and the secret scan's own) has a test to run, so a pull request with none starts no runner for it; and
+`secret_tests`, `true` when a pull request changes one of the scanner's own files (the map's reads of its tests), also
+when every other test runs, and in every run that is no pull request (secret_gate). The jobs that also do other work
+(workflows, lint) always run and run only their chosen tests. A gate that wrongly says `false` leaves a chosen test
+without a record, which fails fork-ci-result (the records check), so a mistake here turns the run red, never green;
+the secret scan's tests leave no record, so anything unclear opens their gate.
+
 
 `--check` (the lint job, on the whole tree; its test also runs it in the sparse checkout of `workflows`), exit 1 when
 one fails:
@@ -84,15 +88,21 @@ CHEAP, FULL = 'cheap', 'full'
 ACTION_PART = ('fork-ci/', '.github/scripts/fork-fleet-walls')
 KIT_PART = ('fork-kit/',)
 OWN_RUNNER = '.github/workflows/fork-tests.yml'
-SECRET_RUNNER = '.github/workflows/fork-secret-scan.yml'
+# The secret scan's own tests: a plain step of the tooling job with a gate of its own (secret_gate).
+SECRET_TEST = '.github/scripts/fork-secret-scan.test.sh'
+# The seam list's test reads every upstream file the list names, one entry file each (SEAMS + <path>.json).
+SEAM_TEST, SEAMS = '.github/scripts/fork-seam-check.test.cjs', 'docs/fork/seams/'
 TEST_LIKE = re.compile(r'^(?:\.github/scripts/fork-[^/]*|fork-ci/.*|fork-kit/.*)\.test\.\w+$')
+# A test whose reads hold all of these lists the fork's tooling tree: it runs for any change there, and skips on a
+# change to the app alone.
+TOOLING_TREE = ('.github/**', 'fork-ci/**', 'fork-kit/**')
 # What the runner takes for a test file, and for the fork's own one (fork-ci-tests.cjs TEST_DIRS, TEST_FILE, FORK_OWN).
 TEST_FILE = re.compile(r'(?:\.github/scripts|fork-ci|fork-kit)/(?:.*/)?[^/]*\.test\.[^./]+')
 FORK_OWN = re.compile(r'(?:fork-kit/|fork-ci/|\.github/scripts/fork-)\S*\.test\.\w+')
-GATES = ('action_tests', 'kit_tests', 'kit_root_tests', 'secret_tests')
+GATES = ('tooling_tests', 'secret_tests')
 # The jobs of fork-tests.yml that run only tooling tests from a sparse checkout (their union bounds what such a test
 # can read in CI).
-NARROW_JOBS = ('workflows', 'action_tests', 'kit_tests', 'kit_root_tests')
+NARROW_JOBS = ('workflows', 'tooling_tests')
 # The other jobs that run tooling tests (call fork-ci-tests.cjs), each with why the bound above need not hold for it.
 # --check fails when the jobs that call the runner are not exactly these and NARROW_JOBS: a new or renamed job that
 # runs tooling tests must be put in one of the two.
@@ -102,10 +112,7 @@ WIDE_JOBS = {
 RUNNER_CALL = re.compile(r'\bnode\s+(?:\S*/)?fork-ci-tests\.cjs\b')
 # Tests run where the whole tree is checked out, whose reads are not `**` (fork-ci-tests.txt `run by` lines): why each
 # is safe without the checkout bound.
-WHOLE_TREE = {
-    '.github/scripts/fork-secret-scan.test.sh': 'it scans temporary repositories it makes; of this repository it reads '
-                                                 'only its script, its config and the folders its reads name',
-}
+WHOLE_TREE = {}
 # The trace check's exceptions: (test, traced path, why). A traced file is the path; a folder ends in `/`; a glob is
 # `glob:<glob>`. Each is a path the test only names, for a file it writes in a temporary folder (not a read of this
 # repository: no checkout of its job has it, or the test makes it itself).
@@ -190,6 +197,19 @@ TRACE_EXEMPT = {
         'fork-kit/ci-lane/tests/parts.test.py',
         'fork-kit/desk/tests/install.test.py',
         'fork-kit/desk/tests/windows.test.py',
+        # These list or exercise the tooling tree, or check repositories they make; none runs the suite through the runner.
+        '.github/scripts/fork-ci-release-cleanup.test.py',
+        '.github/scripts/fork-ci-release.test.py',
+        '.github/scripts/fork-ci-tests.test.cjs',
+        '.github/scripts/fork-contracts.test.py',
+        '.github/scripts/fork-fleet.test.py',
+        '.github/scripts/fork-git-retry.test.py',
+        '.github/scripts/fork-merge-skip.test.cjs',
+        '.github/scripts/fork-owned-paths.test.py',
+        '.github/scripts/fork-seam-check.test.cjs',
+        '.github/scripts/fork-server-shards.test.cjs',
+        '.github/scripts/fork-test-seconds.test.cjs',
+        'fork-ci/actions/pr-queue/review_judge.test.py',
     )
 }
 
@@ -223,21 +243,39 @@ def tooling_tests(root):
     odd = [f for f in entries if not f.endswith('.txt')]
     if odd or not entries:
         raise ValueError(f'{odd[0]} is not an entry' if odd else f'{ENTRIES} has no entry')
-    listed = [t for t, by in run_by(root).items() if by == SECRET_RUNNER or by == OWN_RUNNER and FORK_OWN.fullmatch(t)]
+    listed = [t for t, by in run_by(root).items() if by == OWN_RUNNER and FORK_OWN.fullmatch(t)]
     listed += [f[len(ENTRIES):-len('.txt')] for f in entries]
     return [t for t in listed if t in tracked and TEST_FILE.fullmatch(t)]
 
 
-def gates(chosen, runs):
-    """{gate: 'true'|'false'}: does each tooling-only job have a chosen test?"""
-    def has(pred):
-        return 'true' if any(pred(t) for t in chosen) else 'false'
-    return {
-        'action_tests': has(lambda t: t not in runs and t.startswith(ACTION_PART)),
-        'kit_tests': has(lambda t: t not in runs and t.startswith(KIT_PART)),
-        'kit_root_tests': has(lambda t: runs.get(t) == OWN_RUNNER and t.startswith(KIT_PART)),
-        'secret_tests': has(lambda t: runs.get(t) == SECRET_RUNNER),
-    }
+def in_tooling_job(t, runs):
+    """Does the tooling job run test t (else: the workflows or the lint job)?"""
+    return (t == SECRET_TEST or t.startswith(KIT_PART) and runs.get(t, OWN_RUNNER) == OWN_RUNNER
+            or t not in runs and t.startswith(ACTION_PART))
+
+
+def secret_gate(root, event, changed_path, switch):
+    """'true' unless this is a pull request that changes none of the scanner's own files (the map's reads of its
+    tests), whatever else it runs: the daily run always runs them. Anything unclear is 'true'."""
+    if event != 'pull_request' or (switch or '').strip().lower() == SWITCH_OFF:
+        return 'true'
+    try:
+        with open(changed_path, encoding='utf-8') as f:
+            changed = [x for x in f.read().split('\n') if x]
+        ts = load_ts(root)
+        loaded = ts.load_config(root, CONFIG)
+        every = ts.universe(loaded[0], ts.tracked_files(root))
+        rxs = [ts.docs_scope.glob_re(g) for g in ts.declared_of(loaded[4], every, CONFIG)[SECRET_TEST][0]]
+        return 'false' if changed and rxs and not any(r.match(c) for c in changed for r in rxs) else 'true'
+    except (Exception, SystemExit):
+        return 'true'
+
+
+def gates(chosen, runs, secret):
+    """{gate: 'true'|'false'}: does the tooling job have a test to run (chosen: None for every test), and are the
+    secret scan's among them?"""
+    some = chosen is None or secret == 'true' or any(in_tooling_job(t, runs) for t in chosen if t != SECRET_TEST)
+    return {'tooling_tests': 'true' if some else 'false', 'secret_tests': secret}
 
 
 def selector(root, args, env_extra=None):
@@ -357,7 +395,9 @@ def star_only(root, changed):
     loaded = ts.load_config(root, CONFIG)
     every = ts.universe(loaded[0], ts.tracked_files(root))
     declared = ts.declared_of(loaded[4], every, CONFIG)
-    named = {g for t in every for g in declared.get(t, ((), ''))[0] if g != '**'}
+    # A test that reads the whole tree, or the whole tooling tree, says nothing about who else reads a path in it.
+    reads = [declared.get(t, ((), ''))[0] for t in every]
+    named = {g for r in reads if not set(TOOLING_TREE) <= set(r) for g in r if g != '**'}
     named |= {g for g, _ in loaded[6]['no_test_reads']}   # the map's word that no test reads it: named too
     rxs = [ts.docs_scope.glob_re(g) for g in sorted(named)]
     narrow = checkouts(root)
@@ -418,6 +458,10 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
             unmapped = [t for t in tooling_tests(root) if t not in known]
         except (OSError, ValueError) as e:
             raise All(f'cannot read the list of tooling tests ({e})')
+        tracked = set(load_ts(root).tracked_files(root))
+        if SEAM_TEST in known and SEAM_TEST not in chosen and any(f'{SEAMS}{c}.json' in tracked for c in changed):
+            chosen.append(SEAM_TEST)
+            reason += f'; and {SEAM_TEST} (the seam list names a changed file)'
         if unmapped:
             reason += f'; and {len(unmapped)} the map does not name (they run on every pull request)'
         return chosen + unmapped, reason
@@ -452,17 +496,15 @@ def cheap_tests(root, chosen):
     OSError or ValueError when the list cannot be read."""
     runs = run_by(root)
     every = tooling_tests(root) if chosen is None else chosen
-    return [t for t in every if not t.startswith(KIT_PART) and runs.get(t) != SECRET_RUNNER]
+    return [t for t in every if not t.startswith(KIT_PART) and t != SECRET_TEST]
 
 
 def job_checkouts(t, runs, outs):
     """The sparse checkouts of the fork-tests.yml jobs that run test t, or None when one of them (or a job elsewhere,
     for a `run by` test) may have the whole tree."""
-    if t in runs and not (runs[t] == OWN_RUNNER and t.startswith(KIT_PART)):
-        return None   # (a kit test run by fork-tests.yml runs in kit_root_tests, as the whole-tree check below has it)
-    jobs = (('kit_tests', 'kit_root_tests') if t.startswith(KIT_PART) else ('action_tests',)
-            if t.startswith(ACTION_PART) else ('workflows',))
-    pats = [outs.get(j) for j in jobs]
+    if t in runs and not in_tooling_job(t, runs):
+        return None
+    pats = [outs.get('tooling_tests' if in_tooling_job(t, runs) else 'workflows')]
     return None if any(not p for p in pats) else pats
 
 
@@ -566,7 +608,7 @@ def trace_gaps(root):
     lines += [f'TRACE_EXEMPT {t}: {h} is not in TRACE_HUBS' for t, h in sorted(TRACE_EXEMPT.items())
               if h not in TRACE_HUBS]
     for t in every:
-        narrow = t not in runs or (runs[t] == OWN_RUNNER and t.startswith(KIT_PART))
+        narrow = t not in runs or in_tooling_job(t, runs)
         if not narrow and '**' not in declared.get(t, ((), ''))[0] and t not in WHOLE_TREE:
             lines.append(f'{t}: run where the whole tree is checked out, but its reads are not `**` and WHOLE_TREE '
                          f'does not name it')
@@ -633,20 +675,22 @@ def main(argv=None):
     if argv:
         raise SystemExit('usage: fork-tooling-select.py [--check]')
     e = os.environ.get
+    changed_path = e('CHANGED_PATHS') or os.path.join(e('RUNNER_TEMP') or '.', 'changed-paths')
     chosen, reason = choose(root, e('EVENT_NAME', ''), e('BASE_REF', ''), e('DEFAULT_BRANCH', ''),
-                            e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''),
-                            e('CHANGED_PATHS') or os.path.join(e('RUNNER_TEMP') or '.', 'changed-paths'))
+                            e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''), changed_path)
+    secret = secret_gate(root, e('EVENT_NAME', ''), changed_path, e('FORK_CI_TOOLING_SELECT', ''))
     level, why = tier(e('EVENT_NAME', ''), e('FORK_CI_CHEAP_TIER', ''), e('GITHUB_EVENT_PATH', ''))
     if level == CHEAP:
         try:
             chosen, reason = cheap_tests(root, chosen), f'cheap tier, no kit or secret scan test; {reason}'
+            secret = 'false'
         except (OSError, ValueError) as err:
             level, why = FULL, f'the cheap tier\'s tests cannot be read ({err})'
     if chosen is None:
-        out = {'tier': level, 'tooling': 'all', **{g: 'true' for g in GATES}}
+        out = {'tier': level, 'tooling': 'all', **gates(None, {}, secret)}
         print(f'every tooling test: {reason}')
     else:
-        out = {'tier': level, 'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, run_by(root))}
+        out = {'tier': level, 'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, run_by(root), secret)}
         print(f'affected tooling tests only: {reason}')
         for t in chosen:
             print(f'  {t}')
