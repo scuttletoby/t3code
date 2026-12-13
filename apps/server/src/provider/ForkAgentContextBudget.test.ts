@@ -16,6 +16,7 @@ import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInput
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { PeerForwarding } from "../peer/PeerForwarding.ts";
@@ -84,10 +85,19 @@ it.effect("fork tool context matches the fork's committed budget", () =>
 
 /** The upstream tools the fork adds input fields to (fork/forkToolInputFields.ts), as advertised. */
 const upstreamTools: ReadonlyMap<string, Tool.Any> = new Map(
-  [...Object.values(OrchestratorToolkit.tools), ...Object.values(ThreadToolkit.tools)].map(
-    (tool) => [tool.name, tool as Tool.Any],
-  ),
+  [
+    ...Object.values(OrchestratorToolkit.tools),
+    ...Object.values(ThreadToolkit.tools),
+    ...Object.values(ProjectToolkit.tools),
+  ].map((tool) => [tool.name, tool as Tool.Any]),
 );
+
+/** A schema's field names as FORK_INPUT_FIELDS writes them: `list[].field` for an array's items'. */
+const fieldNames = (schema: { readonly properties?: object }): ReadonlyArray<string> =>
+  Object.entries(schema.properties ?? {}).flatMap(([name, property]) => {
+    const items = (property as { readonly items?: { readonly properties?: object } }).items;
+    return [name, ...Object.keys(items?.properties ?? {}).map((inner) => `${name}[].${inner}`)];
+  });
 
 it("the fork's fields on upstream tools match the fork's committed budget", () => {
   const measured = Object.entries(FORK_INPUT_FIELDS).reduce((bytes, [name, fields]) => {
@@ -95,7 +105,7 @@ it("the fork's fields on upstream tools match the fork's committed budget", () =
     expect(tool, `${name} is an upstream tool this test reads`).toBeDefined();
     const inputSchema = advertisedJsonSchema(tool!) as { readonly properties?: object };
     // A listed field its tool does not have would hide nothing and drift silently.
-    for (const field of fields) expect(Object.keys(inputSchema.properties ?? {})).toContain(field);
+    for (const field of fields) expect(fieldNames(inputSchema)).toContain(field);
     const without = withoutForkInputFields({ name, inputSchema }).inputSchema;
     return bytes + utf8Bytes(JSON.stringify(inputSchema)) - utf8Bytes(JSON.stringify(without));
   }, 0);
@@ -118,6 +128,24 @@ it("measures a tool with no fork fields as upstream measures it", () => {
   };
   expect(withoutForkInputFields(delegate)).toEqual({
     inputSchema: { type: "object", properties: { task: {} }, required: ["task"] },
+  });
+  const create = {
+    name: "create_threads",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threads: {
+          type: "array",
+          items: { type: "object", properties: { a: {}, outsideInput: {} } },
+        },
+      },
+    },
+  };
+  expect(withoutForkInputFields(create)).toEqual({
+    inputSchema: {
+      type: "object",
+      properties: { threads: { type: "array", items: { type: "object", properties: { a: {} } } } },
+    },
   });
 });
 

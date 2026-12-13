@@ -244,6 +244,7 @@ const harness = (
     /** The parent there, as a linked machine's `delegate_task` child names it. */
     readonly delegatedFrom?: Record<string, unknown>;
     readonly runtimeMode?: string;
+    readonly outsideInput?: true;
   }) =>
     Effect.gen(function* () {
       const toolkit = yield* ProjectToolkit.pipe(
@@ -269,6 +270,7 @@ const harness = (
           ...(input.environmentId === undefined ? {} : { environmentId: input.environmentId }),
           ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
           ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
+          ...(input.outsideInput === undefined ? {} : { outsideInput: input.outsideInput }),
           ...(input.clientRequestId === undefined
             ? {}
             : { clientRequestId: input.clientRequestId }),
@@ -744,12 +746,19 @@ describe("a thread marked outside input keeps host tools to reading in what it l
     }),
   );
 
-  it.effect("an unmarked thread's launch marks nothing", () =>
+  it.effect("an unmarked thread's launch marks nothing, unless it asks (outsideInput)", () =>
     Effect.gen(function* () {
       const settingsService = yield* sharedSettings({ "thread:other": true });
       const { launched, launch } = harness({}, { settingsService });
       expect(refusal(yield* launch({}))).toBeUndefined();
       expect(launched).toHaveLength(1);
+      expect(yield* marksOf(settingsService)).toEqual({ "thread:other": true });
+      // Asked: the new thread is marked before it starts; a replay of it marks nothing new.
+      expect(refusal(yield* launch({ outsideInput: true, clientRequestId: "k2" }))).toBeUndefined();
+      const asked = launched[1]!.threadId!;
+      expect(yield* marksOf(settingsService)).toEqual({ "thread:other": true, [asked]: true });
+      yield* settingsService.updateSettings({ hostToolsOutsideInput: { [asked]: null } });
+      expect(refusal(yield* launch({ outsideInput: true, clientRequestId: "k2" }))).toBeUndefined();
       expect(yield* marksOf(settingsService)).toEqual({ "thread:other": true });
     }),
   );
@@ -765,6 +774,13 @@ describe("a thread marked outside input keeps host tools to reading in what it l
       expect(message).toContain("This thread is marked outside input");
       expect(message).toContain("so it was not started");
       expect(message).toContain(`more than the ${HOST_TOOLS_OUTSIDE_INPUT_MAX} allowed`);
+      expect(launched).toHaveLength(0);
+      // An unmarked thread's launch that asks for the mark is refused the same way.
+      yield* settingsService.updateSettings({ hostToolsOutsideInput: { [CALLER]: null } });
+      yield* settingsService.updateSettings({ hostToolsOutsideInput: { "thread:last": true } });
+      const asked = refusal(yield* launch({ outsideInput: true }));
+      expect(asked).toContain("outsideInput: true asks to mark the new thread outside input");
+      expect(asked).toContain(`more than the ${HOST_TOOLS_OUTSIDE_INPUT_MAX} allowed`);
       expect(launched).toHaveLength(0);
       expect(Object.keys(yield* marksOf(settingsService))).toHaveLength(
         HOST_TOOLS_OUTSIDE_INPUT_MAX,
@@ -783,6 +799,12 @@ describe("a thread marked outside input keeps host tools to reading in what it l
         "would not carry the mark",
       );
       expect(marked.forwarded).toHaveLength(0);
+      // An unmarked thread's launch there that asks for the mark: that machine would not keep it.
+      const plain = harness({}, { settingsService: yield* sharedSettings({}) });
+      expect(refusal(yield* plain.launch({ environmentId: THERE, outsideInput: true }))).toContain(
+        "capability_denied: outsideInput cannot be carried to a thread started on another machine",
+      );
+      expect(plain.forwarded).toHaveLength(0);
     }),
   );
 

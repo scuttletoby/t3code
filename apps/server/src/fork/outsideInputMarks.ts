@@ -1,8 +1,8 @@
 /**
  * Fork (issue 885, §4.3 rule 9): a marked thread and all it starts get the read host tools at most;
- * a start that cannot carry the mark is refused (`*` counts there). Not covered: asks to an existing
- * thread (`t3_thread_send`, `merge_back`, a task bound to another), and a later mark does not reach
- * back. Docs: docs/fork/README.md.
+ * a start that cannot carry the mark is refused (`*` counts there); a launch may ask for it
+ * (`markAsked`). Not covered: asks to an existing thread (`t3_thread_send`, `merge_back`, a bound
+ * task), and a later mark does not reach back. Docs: docs/fork/settings/server.hostToolsOutsideInput.md.
  */
 import {
   HOST_TOOLS_OUTSIDE_INPUT_ALL,
@@ -180,6 +180,29 @@ export const makeOutsideInputCarry = Effect.fnUntraced(function* (findThread?: F
     });
   });
   return { carry, refuse };
+});
+
+/**
+ * Marks `threadId` (`what`, a new thread) because its launch asked (`outsideInput: true`), before
+ * it is made, whatever its launcher's marks. Refused when the save is refused: it would start with
+ * the host tools that write. A retry of an accepted launch does not ask again (both routes skip it). Without the
+ * settings service (a part tested alone) nothing is saved, as `makeOutsideInputCarry` does.
+ */
+export const markAsked = Effect.fn("OutsideInputMarks.markAsked")(function* (
+  threadId: ThreadId,
+  what: string,
+) {
+  const settings = yield* Effect.serviceOption(ServerSettingsService);
+  if (Option.isNone(settings)) return;
+  yield* settings.value.updateSettings({ hostToolsOutsideInput: { [threadId]: true } }).pipe(
+    Effect.mapError(
+      (error) =>
+        new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: `outsideInput: true asks to mark ${what} outside input, and the mark could not be saved, so it was not started (it would get the host tools that write). Ask the owner to remove old marks in Settings. ${whyNotSaved(error)}`,
+        }),
+    ),
+  );
 });
 
 /** A thread's shell as the clearer reads it: `null` when the store has none. */

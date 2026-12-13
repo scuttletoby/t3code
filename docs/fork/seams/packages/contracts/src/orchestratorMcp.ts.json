@@ -13,12 +13,7 @@
     "...ForkOrchestratorMcp.ForkDelegateTaskResultFields,",
     "...ForkOrchestratorMcp.ForkDelegateTaskInputFields, // Fork: the sub-agent's MCP profile",
     "// Fork: a worktree child for a linked machine whose parent commit is not on its remote.",
-    "\"parent_not_pushed\","
-  ],
-  "announced": {
-    "since": "2026-12-12",
-    "added": [
-      "...ForkOrchestratorMcp.ForkCreateThreadRequestFields, // Fork: the fork's create_threads request fields"
-    ]
-  }
+    "\"parent_not_pushed\",",
+    "...ForkOrchestratorMcp.ForkCreateThreadRequestFields, // Fork: the fork's create_threads request fields"
+  ]
 }

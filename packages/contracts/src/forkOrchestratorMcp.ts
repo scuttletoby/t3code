@@ -1,6 +1,6 @@
 /**
- * Fork: the fork's fields on upstream's delegate_task input and on its delegate_task / task_status
- * result, each spread into upstream's struct (orchestratorMcp.ts) with one line. This file imports no
+ * Fork: the fork's fields on upstream's delegate_task input, on each create_threads request and on
+ * its delegate_task / task_status result, each spread into upstream's struct (orchestratorMcp.ts) with one line. This file imports no
  * value from orchestratorMcp.ts: that file imports this one, and a circular import would spread
  * `undefined`.
  */
@@ -40,4 +40,19 @@ export const ForkDelegateTaskInputFields = {
   narrowMcpProfile: Schema.optional(Schema.String).annotate({
     description: "MCP profile name giving the sub-agent fewer tools. Unknown or wider is rejected.",
   }),
+};
+
+/**
+ * A launch's ask to mark the new thread outside input (host tools, issue 885): it and what it starts
+ * get the read host tools at most. Only `true`: a launch may add a mark, never remove one.
+ * `t3_thread_launch` takes it too (apps/server/src/fork/launchInputFields.ts).
+ */
+const ForkOutsideInputField = Schema.optional(Schema.Literal(true)).annotate({
+  description:
+    "true for outside work (public issues, outside contributions, web research): it and what it starts get read-only host tools.",
+});
+
+export const ForkCreateThreadRequestFields = {
+  /** Saved before the thread is made (apps/server/src/fork/delegateChecks.ts). */
+  outsideInput: ForkOutsideInputField,
 };
