@@ -70,6 +70,7 @@ const SETTINGS_HEADING = /id="model-policy-section" title="([^"]+)"/.exec(
 
 const OPUS = "claude-opus-5-5";
 const FABLE = "claude-fable-5-2";
+const NEON = "gemini-4-neon";
 const ROWS = MODEL_POLICY_START_ROWS;
 /** An ACP model whose reasoning control has an id of its own (no fixed effort id). */
 const ACP_MODEL = "acp-model";
@@ -150,7 +151,7 @@ describe("the answer for a pick, per policy state", () => {
       assert.include(text, `Model policy refused this pick: ${why}.`);
       assert.include(
         text,
-        `Allowed: claudeAgent ${OPUS} (efforts medium, high, xhigh; default high); claudeAgent ${FABLE} (efforts medium, high, xhigh; default high).`,
+        `Allowed: claudeAgent ${OPUS} (efforts medium, high, xhigh; default high); claudeAgent ${FABLE} (efforts medium, high, xhigh; default high); antigravity ${NEON} (efforts high; default high).`,
       );
       assert.include(text, "Name one of these models in target.model");
     }

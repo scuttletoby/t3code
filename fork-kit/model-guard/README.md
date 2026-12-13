@@ -352,10 +352,11 @@ key holds an `opencode` row's `agent` or a `kiro` row's `mode` (see **Agent opti
 kind in another case or with spaces around it is refused (see **Driver kinds are exact**). The file must be owned by root, not writable by group or others, and not a link (the same rules as the
 machine file), so an agent cannot widen its own policy.
 
-## Paste-ready install: the fork's two start rows, in advise mode
+## Paste-ready install: the fork's start rows, in advise mode
 
 The short way through "Turn it on" below, with the fork's start rows (#126): Opus 5.5 and Fable 5.2, each at
-`medium`, `high` or `xhigh` (default `high`). Run it as root on the agent host. Fill in the two lines at the top first:
+`medium`, `high` or `xhigh` (default `high`), plus Gemini 4 Neon (`antigravity`, `high`, default `high`, effort
+option id `thought_level`). Run it as root on the agent host. Fill in the two lines at the top first:
 `FORK` is the fork's `owner/repo` on GitHub, `T3_HOME` is the folder T3 keeps its state in on this machine.
 
 ```sh
@@ -383,6 +384,14 @@ umask 022 && mkdir -p /etc/fork-kit
       "defaultEffort": "high",
       "aliases": ["fable"],
       "useFor": "creative solutions and direction checks: design options, stuck audits, root causes others missed; it costs more, so not routine work"
+    },
+    {
+      "driver": "antigravity",
+      "model": "gemini-4-neon",
+      "efforts": ["high"],
+      "defaultEffort": "high",
+      "effortOptionIds": ["thought_level"],
+      "useFor": "second reviewer from another model family; sole reviewer of normal code; new ideas next to Fable; work Claude refuses; writers and other work whenever it fits, to offset Claude usage (owner 12-13); small usage share, flaky login, never wait when out"
     }
   ]
 }
@@ -521,7 +530,7 @@ mode Advise in T3; both count from the next call.
    and check that it runs. Make the delegate instructions name the model and effort (the guard fills in
    `"ultracode": false`, see [Rules](#rules)), then set `"mode": "enforce"`. The change counts from the next call; nothing needs restarting.
 7. In each T3 on the machine, set its own model policy with the same rows: **Settings → Fork → Model policy**, mode
-   `advise`, then **Edit allowed models** (with no rows saved it starts from the fork's start rows, the two of step 1 in the short way above)
+   `advise`, then **Edit allowed models** (with no rows saved it starts from the fork's start rows, the ones of step 1 in the short way above)
    and save. T3 then checks each agent pick on the server (a person's own pick is never refused; Settings marks one
    outside the rows), and a child whose pick names its model keeps only the options the pick names (see
    [Rules](#rules)). Off again: mode `off`. It counts from the next call. A T3 whose settings cannot be read refuses
