@@ -17,7 +17,7 @@ import {
 
 const MIN = 60_000;
 const NOW = 1_000 * MIN;
-const settings = { stallMinutes: 30, rerunGraceMinutes: 12 };
+const settings = { stallMinutes: 30, rerunGraceMinutes: 12, aggregateChecks: ["fork-ci-result"] };
 
 const pull = (overrides: Partial<ArmedPull> = {}): ArmedPull => ({
   id: "PR_1",
@@ -55,6 +55,32 @@ const failed = (name: string, endedMinutesAgo: number): ArmedCheck => ({
   completedAt: NOW - endedMinutesAgo * MIN,
 });
 const pending = (name: string): ArmedCheck => ({ name, state: "pending", completedAt: null });
+
+/**
+ * Sweeps one pull request head after head with no re-run grace; each head is judged twice (a red
+ * head is judged again every sweep), so each is one push. Returns the verdict's detail or type.
+ */
+function sweeper() {
+  const noGrace = { ...settings, rerunGraceMinutes: 0 };
+  let previous: Tracked | undefined;
+  const sweep = (head: string, checks: ArmedCheck[]) => {
+    let judged = judgePull({
+      pull: pull({ head, checks }),
+      previous,
+      nowMs: NOW,
+      settings: noGrace,
+    });
+    judged = judgePull({
+      pull: pull({ head, checks }),
+      previous: judged.next!,
+      nowMs: NOW,
+      settings: noGrace,
+    });
+    previous = judged.next!;
+    return judged.verdict.type === "wake" ? judged.verdict.detail : judged.verdict.type;
+  };
+  return { sweep, pushes: () => previous?.pushes ?? [] };
+}
 
 interface Row {
   readonly name: string;
@@ -269,25 +295,7 @@ describe("judgePull", () => {
   });
 
   it("a check red on 3 pushes in a row goes round in circles; a green head starts again", () => {
-    // Each head is swept twice (a red head is judged again every sweep): one push each.
-    const noGrace = { ...settings, rerunGraceMinutes: 0 };
-    let previous: Tracked | undefined;
-    const sweep = (head: string, checks: ArmedCheck[]) => {
-      let judged = judgePull({
-        pull: pull({ head, checks }),
-        previous,
-        nowMs: NOW,
-        settings: noGrace,
-      });
-      judged = judgePull({
-        pull: pull({ head, checks }),
-        previous: judged.next!,
-        nowMs: NOW,
-        settings: noGrace,
-      });
-      previous = judged.next!;
-      return judged.verdict.type === "wake" ? judged.verdict.detail : judged.verdict.type;
-    };
+    const { sweep, pushes } = sweeper();
     expect(sweep("a".repeat(40), [failed("test", 0)])).toBe("failing: test");
     expect(sweep("b".repeat(40), [failed("lint", 0), failed("test", 0)])).toBe(
       "failing: lint, test",
@@ -295,12 +303,44 @@ describe("judgePull", () => {
     expect(sweep("c".repeat(40), [failed("test", 0)])).toBe(
       "failing: test; going round in circles: test is red on 3 pushes in a row (aaaaaaa, bbbbbbb, ccccccc). Find the cause by hand or change the approach, not another fix round like the last ones",
     );
-    expect(previous?.pushes.map((push) => push.head[0])).toEqual(["a", "b", "c"]);
+    expect(pushes().map((push) => push.head[0])).toEqual(["a", "b", "c"]);
     // Its re-run passes: the head's green replaces its red, and the count starts again.
     expect(sweep("c".repeat(40), [{ name: "test", state: "success", completedAt: NOW }])).toBe(
       "green",
     );
     expect(sweep("d".repeat(40), [failed("test", 0)])).toBe("failing: test");
+  });
+
+  it("an aggregate check red with a different check on each push is no loop", () => {
+    // This repository's real red heads: `fork-ci-result` needs every job, so it fails with each.
+    const { sweep } = sweeper();
+    sweep("a".repeat(40), [failed("fork-ci-result", 0), failed("Lint", 0)]);
+    sweep("b".repeat(40), [failed("fork-ci-result", 0), failed("Test Web 1", 0)]);
+    expect(sweep("c".repeat(40), [failed("fork-ci-result", 0), failed("Test Server 1", 0)])).toBe(
+      "failing: fork-ci-result, Test Server 1",
+    );
+    // The same real check red under it on 3 pushes is one, named without the aggregate.
+    const again = sweeper();
+    const both = [failed("fork-ci-result", 0), failed("Test Server 1", 0)];
+    for (const letter of "xy") again.sweep(letter.repeat(40), both);
+    expect(again.sweep("z".repeat(40), both)).toContain(
+      "going round in circles: Test Server 1 is red on 3 pushes in a row (xxxxxxx, yyyyyyy, zzzzzzz).",
+    );
+  });
+
+  it("keeps the newest 10 judged heads", () => {
+    const { sweep, pushes } = sweeper();
+    const heads = [..."abcdefghijkl"].map((letter) => letter.repeat(40));
+    for (const head of heads) sweep(head, [{ name: "test", state: "success", completedAt: NOW }]);
+    expect(pushes().map((push) => push.head)).toEqual(heads.slice(-10));
+  });
+
+  it("a head pushed again moves to the end", () => {
+    const { sweep, pushes } = sweeper();
+    sweep("a".repeat(40), [failed("test", 0)]);
+    sweep("b".repeat(40), [failed("lint", 0)]);
+    sweep("a".repeat(40), [failed("test", 0)]);
+    expect(pushes().map((push) => push.head[0])).toEqual(["b", "a"]);
   });
 
   it("a zero re-run grace wakes a red at once", () => {

@@ -87,7 +87,10 @@ export interface Judged {
   readonly final?: true;
 }
 
-type JudgeSettings = Pick<ArmedSweepSettings, "stallMinutes" | "rerunGraceMinutes">;
+type JudgeSettings = Pick<
+  ArmedSweepSettings,
+  "stallMinutes" | "rerunGraceMinutes" | "aggregateChecks"
+>;
 
 const minutes = (ms: number) => `${Math.max(0, Math.floor(ms / 60_000))} min`;
 
@@ -121,12 +124,35 @@ function recordPush(
 }
 
 /**
+ * What the loop check counts as a red head's failures: its failed checks, less the aggregate ones
+ * (a job that needs every other job fails with any of them, so on its own it would make any 3 red
+ * pushes look like one failure). An aggregate is kept when it is all that failed, so a red gate
+ * still counts.
+ */
+function loopFailures(
+  failures: ReadonlyArray<string>,
+  aggregates: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const own = failures.filter((name) => !aggregates.includes(name));
+  return own.length > 0 ? own : failures;
+}
+
+/**
  * Said with a red wake when the pull request goes round in circles (the same check red on 3
  * pushes in a row, or 3 pushes with no fewer failures): another fix round like the last ones is
- * unlikely to help, so the owning thread hears that, not only the failing checks.
+ * unlikely to help, so the owning thread hears that, not only the failing checks. The history keeps
+ * every failed check; the aggregates are left out here, so a changed setting applies to it too.
  */
-function loopNote(pull: ArmedPull, pushes: ReadonlyArray<JudgedPush>): string {
-  const loop = detectLoop({ task: `${pull.repository}#${pull.number}`, heads: pushes });
+function loopNote(
+  pull: ArmedPull,
+  pushes: ReadonlyArray<JudgedPush>,
+  aggregates: ReadonlyArray<string>,
+): string {
+  const heads = pushes.map((push) => ({
+    ...push,
+    failures: loopFailures(push.failures, aggregates),
+  }));
+  const loop = detectLoop({ task: `${pull.repository}#${pull.number}`, heads });
   if (loop.kind === "continue") return "";
   return `; going round in circles: ${loop.why} Find the cause by hand or change the approach, not another fix round like the last ones`;
 }
@@ -262,7 +288,7 @@ export function judgePull(input: {
       `${names}; waiting ${minutes(graceLeft)} more for its one re-run`,
     );
   }
-  return notGreen(`${names}${loopNote(pull, pushes)}`, "red", {
+  return notGreen(`${names}${loopNote(pull, pushes, settings.aggregateChecks)}`, "red", {
     failedAt: endedAt,
     rerunSince: null,
     pushes,

@@ -368,6 +368,10 @@ describe("ArmedSweep", () => {
       const capped = yield* sweepAt(w, T0 + 60 * MIN, settings);
       expect(w.sent).toHaveLength(1);
       expect(capped?.pullRequests).toMatchObject([{ state: "red", wake: "capped" }]);
+      // Still followed: the capped head stays in its push history (the loop check's count).
+      expect(stateOf(w).tracked.PR_1?.pushes).toEqual([
+        { head: HEAD, result: "red", failures: ["test"] },
+      ]);
       w.open = [red(1, { head: "b".repeat(40) })];
       yield* sweepAt(w, T0 + 90 * MIN, settings);
       expect(w.sent).toHaveLength(2);
@@ -738,6 +742,25 @@ describe("ArmedSweep", () => {
         expect(w.requests).toHaveLength(0);
         expect(w.writes).toBe(0);
       }),
+    );
+
+    it.effect(
+      "an entry written before push histories reads as none; the next head starts one",
+      () =>
+        Effect.gen(function* () {
+          const w = makeWorld();
+          w.open = [{ number: 1 }];
+          yield* sweepAt(w, T0);
+          // JSON leaves the field out, as a file from before it was.
+          const old = { ...stateOf(w).tracked.PR_1!, pushes: undefined };
+          w.state = JSON.stringify({ version: STATE_VERSION, tracked: { PR_1: old }, sent: {} });
+          expect(stateOf(w).tracked.PR_1!.pushes).toEqual([]);
+          w.open = [red(1, { head: "b".repeat(40) })];
+          yield* sweepAt(w, T0 + 5 * MIN);
+          expect(stateOf(w).tracked.PR_1!.pushes).toEqual([
+            { head: "b".repeat(40), result: "red", failures: ["test"] },
+          ]);
+        }),
     );
 
     it.effect("a bad entry is dropped alone", () =>
