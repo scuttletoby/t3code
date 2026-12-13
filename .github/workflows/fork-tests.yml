@@ -53,7 +53,7 @@ name: Fork tests
 #   full run posts `tested main`, which the conveyor reads. A `labeled` run for any other label runs nothing:
 #   its own concurrency group (it cancels no run), `changes` skips, so every job skips, and fork_ci_result skips
 #   under another check name (a skipped job counts as passed for a required check, and GitHub names a skipped job
-#   whose name is an expression by the raw expression). The repository variable FORK_CI_CHEAP_TIER `off` makes
+#   whose name has an expression by the raw text). The repository variable FORK_CI_CHEAP_TIER `off` makes
 #   every run full. Tests: fork-tooling-select.test.py (Tier), fork-contracts.test.py (tests-concurrency,
 #   label-run).
 # - workflow_call / workflow_dispatch with `ref`: release. Every Linux job runs
@@ -108,10 +108,11 @@ permissions:
 # A `labeled` run for another label than fork:merge-ready runs nothing, so it too has a group of its own: it must not
 # cancel the pull request's run. Adding fork:merge-ready cancels the pull request's older run (its cheap run, or a
 # full run when the label was taken off and put on again: a deliberate new full run).
+# (`!inputs.ref` last in cancel-in-progress: actionlint types the expression as a string otherwise.)
 # Test: fork-contracts.test.py (tests-concurrency).
 concurrency:
   group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.ref && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'labeled' && github.event.label.name != 'fork:merge-ready') && !inputs.ref }}
 
 # Every job but two starts with the same condition: on a pull request, only one whose branch is in
 # this repository. A pull request from another fork gets only `outside_pr`, which checks nothing
@@ -2020,9 +2021,10 @@ jobs:
   # branch protection, so a cancelled run must still produce a failing result.
   fork_ci_result:
     # The required check. On a `labeled` run for another label than fork:merge-ready (which runs nothing, see the
-    # header) the job skips, and a skipped job whose name is an expression is listed by the raw expression, not as
-    # fork-ci-result: a skipped fork-ci-result would count as passed, newer than a red one on the same head.
-    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'fork:merge-ready' && 'fork-ci-result (label run, nothing ran)' || 'fork-ci-result' }}
+    # header) the job skips, and a skipped job whose name has an expression is listed by the raw text, not as
+    # fork-ci-result: a skipped fork-ci-result would count as passed, newer than a red one on the same head. A literal
+    # prefix: readers of job names (fork-ci-rerun.py's shown()) take each ${{ }} for any text.
+    name: fork-ci-result${{ github.event.action == 'labeled' && github.event.label.name != 'fork:merge-ready' && ' (label run, nothing ran)' || '' }}
     # Runs on every pull request, outside ones too, so that it fails there (its first step; it checks out only for the
     # fork-checks steps, which never run on an outside pull request).
     if: ${{ always() && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') }}

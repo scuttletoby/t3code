@@ -5681,7 +5681,7 @@ for label, conc in {
 # and the newest check run of a name is the one that counts, so a skipped fork-ci-result would turn a red head green.
 # So `changes` skips, every job that needs it skips (one whose if: has a status function, which GitHub then does not
 # AND with success(), says so itself: needs.changes.result), and fork_ci_result skips under a name that is an expression
-# (GitHub lists a skipped job by the raw expression) and renders as another name too. A push and the merge-ready label
+# (GitHub lists a skipped job by the raw text) and renders as another name too. A push and the merge-ready label
 # start changes and fork_ci_result, under its own name.
 LABEL_TYPES = ["opened", "synchronize", "reopened", "labeled"]
 STATUS_FN = re.compile(r"\b(?:success|failure|cancelled|always)\(\s*\)")
