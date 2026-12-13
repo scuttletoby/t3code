@@ -698,7 +698,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   that memory above the margin and the reservations' holds (#1683): heavy admitted the job with that room and its
   command could use it without asking, so when other pieces overdraw the free budget (agents a floor let in, say),
   the job is never told to wait for its own room while its unused debt refuses everyone else (`freeMb` is then that
-  room). One past it needs only the difference from the room the rule
+  room). Only those debts: the job ceiling, a kind's `maxAtOnce` and the job cores still refuse it (#1694), so a
+  second `job-typecheck` from inside a build job waits for the running one. One past it needs only the difference from the room the rule
   gives a job. A `job-*` kind asks the rule, its
   job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
   free budget, as one from outside may while no job runs (by the two largest debts too, so not always above the severe
