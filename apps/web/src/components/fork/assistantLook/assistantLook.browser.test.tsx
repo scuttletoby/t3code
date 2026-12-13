@@ -378,6 +378,17 @@ async function requestCard(container: HTMLElement, text: string): Promise<HTMLEl
     return card;
   });
 }
+/** A settled line: the row's `data-v2-item-type` element (upstream nests the subagent's in its work log). */
+async function settledLine(container: HTMLElement, text: string): Promise<HTMLElement> {
+  return vi.waitFor(() => {
+    const row = [...container.querySelectorAll('[data-timeline-row-kind="event"]')].find((el) =>
+      el.textContent?.includes(text),
+    );
+    const line = row?.querySelector("[data-v2-item-type]");
+    if (!(line instanceof HTMLElement)) throw new Error(`Missing settled line "${text}"`);
+    return line;
+  });
+}
 const OPEN_CARDS = [
   "Paste the token for the booking site",
   "Link the laptop so I can read the menu",
@@ -527,7 +538,7 @@ describe("assistant texting look", () => {
       expectAligned(faceLeft(card), faceLeft(reply), text);
     }
     for (const text of SETTLED_LINES) {
-      const line = await requestCard(screen.container, text);
+      const line = await settledLine(screen.container, text);
       expect(getComputedStyle(line).marginInlineStart, text).toBe("0px");
       expect(getComputedStyle(line, "::before").content, text).toBe("none");
     }
