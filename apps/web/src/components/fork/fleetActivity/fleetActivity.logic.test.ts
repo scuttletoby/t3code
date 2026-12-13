@@ -1,5 +1,6 @@
 // Fork (fleet activity): what an orchestrator's side panel shows in place of the lineage panel.
 // Each test names the question it answers.
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
 import { EnvironmentId, ProjectId, ProviderDriverKind, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
@@ -12,6 +13,7 @@ import {
   fleetRemoteTasks,
   gardenerRunText,
 } from "./fleetActivity.logic";
+import { fleetMachineStatus } from "../workPanel/capacity.logic";
 
 const here = EnvironmentId.make("env-here");
 const off = EnvironmentId.make("env-off");
@@ -256,6 +258,32 @@ describe("a task on an offline machine (fork issue 1599)", () => {
       machine.environmentId === off ? { ...machine, online: true } : machine,
     );
     expect(shown(back)?.offline).toEqual([]);
+  });
+
+  it("is listed while its machine is switched off here (fork issue 1853), and not while that machine first connects", () => {
+    const tasks = fleetRemoteTasks([remote("stuck", "running")], () => claude);
+    // As the fleet view reads each machine: online unless its status is unreachable.
+    const offlineRows = (phase: EnvironmentConnectionPhase, enabled: boolean) =>
+      fleetActivityView({
+        open: { environmentId: here, threadId: ThreadId.make("lead") },
+        shells: SHELLS,
+        roles: ROLES,
+        machines: MACHINES.map((machine) =>
+          machine.environmentId === off
+            ? {
+                ...machine,
+                online:
+                  fleetMachineStatus({ entry: { enabled }, connection: { phase } }, () => ({
+                    kind: "pending",
+                  })).kind !== "unreachable",
+              }
+            : machine,
+        ),
+        remoteTasks: tasks,
+      })?.offline.map((row) => row.tasks.map((task) => task.threadId));
+    expect(offlineRows("available", false)).toEqual([[ThreadId.make("stuck")]]);
+    expect(offlineRows("available", true)).toEqual([]);
+    expect(offlineRows("connecting", true)).toEqual([]);
   });
 
   it("keeps only each thread's latest record, so a reopened then finished task leaves", () => {

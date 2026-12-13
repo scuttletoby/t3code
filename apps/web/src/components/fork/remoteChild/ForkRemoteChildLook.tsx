@@ -34,7 +34,7 @@ export function useRemoteChildLook(row: {
       providerInstanceId: agent.providerInstanceId,
       isDriver: isKnownDriver,
     }),
-    offline: machineUnreachable(machine?.connection.phase),
+    offline: machineUnreachable(machine),
   };
 }
 
