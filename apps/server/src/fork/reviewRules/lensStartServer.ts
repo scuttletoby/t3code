@@ -80,6 +80,9 @@ import {
   type StoredChild,
 } from "./lensStartRun.ts";
 
+/** Where the lens tools read and post: `gh` with no `--hostname`, so a repo named by `reviewRulesRepo` is on it. */
+const GITHUB_HOST = "github.com";
+
 /** What lens_start needs of the MCP server: its own `tools/call`. */
 export interface LensStartMcp {
   readonly callTool: (request: {
@@ -705,6 +708,14 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       return shell.activeRunId !== null;
     });
 
+    // A repo named by the setting has no remote to give the CI wait its host: the lens tools read it on GitHub.
+    type WaitForCi = NonNullable<LensStartWorld["waitForCi"]>;
+    const ciWaitOf =
+      (waitForCi: WaitForCi): WaitForCi =>
+      (ask) =>
+        waitForCi(
+          found.kind === "setting" ? { ...ask, repository: found.repo, host: GITHUB_HOST } : ask,
+        );
     const world = {
       rules,
       repo,
@@ -719,7 +730,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       childRunning,
       start: args.start,
       ownerLineGivenBefore,
-      ...(args.waitForCi === undefined ? {} : { waitForCi: args.waitForCi }),
+      ...(args.waitForCi === undefined ? {} : { waitForCi: ciWaitOf(args.waitForCi) }),
       parentThreadId: args.threadId,
       now: Clock.currentTimeMillis.pipe(
         Effect.map((ms) => DateTime.formatIso(DateTime.makeUnsafe(ms))),
