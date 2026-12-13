@@ -2067,8 +2067,8 @@ check "workflow: no job uses actions/checkout; four plain-git checkouts, none wi
   eval '! grep -q "actions/checkout@" "$workflow" && [[ $(grep -c "^          git init -q$" "$workflow") == 4 ]]'
 check "workflow: every action is pinned by commit" \
   eval '[[ -z "$(grep -E "^\s*-?\s*uses: [^.][^@]*@" "$workflow" | grep -vE "@[0-9a-f]{40}( |$)")" ]]'
-check "workflow: the report runs on every run (also action none)" \
-  eval 'grep -q "^    if: always()$" <<< "$(sed -n "/^  report:/,\$p" "$workflow")"'
+check "workflow: the report runs on every run (also action none), in this repository only" \
+  eval 'grep -q "^    if: github.repository_id == .1455037189. && always()$" <<< "$(sed -n "/^  report:/,\$p" "$workflow")"'
 check "workflow: upstream workflows are swept after each push" \
   eval '[[ $(grep -c "fork-workflows.sh" "$workflow") -ge 3 ]]'
 
