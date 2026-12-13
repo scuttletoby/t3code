@@ -12,7 +12,8 @@ unchanged (30 s, 60 s, ... maxBackoffSeconds) and every pass again after any cha
 missing `lists` record is a full call without an ETag), a target that is gone or in a state it does not know (error,
 alert at most once an hour), and API errors (error and alert; a rate limit pauses). `every` entries (class Every):
 each workflow but the ones `off` names (without case; a stale name is a warning), a first pass that only reports,
-`--accept`, at most maxPerPass a pass, the owner told of a first re-enable (a failed send or a stop half-way tells
+`--accept`, at most maxPerPass a pass (the rest wait 10 minutes, one cap alert an hour, a failed one goes last), the
+owner told of a first re-enable (a failed send or a stop half-way tells
 next pass; broken state is a first pass again), a full page refused, and the config's reasons.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows
 its test then fails.
@@ -513,22 +514,135 @@ class Every(unittest.TestCase):
         self.keep_on()
         code, out = self.accept()
         self.assertEqual(code, 0, out)
-        self.assertIn('that is 29, more than maxPerPass 20: the next pass turns none on and alerts', out)
+        self.assertIn('that is 29, more than maxPerPass 20: it turns on the first 20 in name order and alerts; the '
+                      'rest wait 10 minutes', out)
         self.assertNotIn('raise maxPerPass', out)
-        self.assertIn('gh workflow enable', out)
 
-    def test_more_than_max_per_pass_turns_none_on_and_alerts_once(self):
-        self.started(a='disabled_manually', b='disabled_manually', c='disabled_manually', d='disabled_inactivity')
+    def off_again(self, *names):
+        for row in self.api.workflow_rows[REPO]:
+            if not names or row['path'].rpartition('/')[2] in names:
+                row['state'] = 'disabled_manually'
+
+    def cap_alerts(self):
+        return [a for a in self.alerts if 'maxPerPass' in a]
+
+    def refuse(self, *ids):
+        """GitHub refuses to turn these on (422), for good."""
+        enable = self.api.enable
+
+        def refusing(repo, workflow_id):
+            if workflow_id in ids:
+                self.api.calls.append(('enable', repo, workflow_id))
+                raise github.ApiError('HTTP 422: the workflow file is broken', status=422)
+            enable(repo, workflow_id)
+        self.api.enable = refusing
+
+    def test_more_than_max_per_pass_turns_on_the_first_ones_and_alerts_the_rest(self):
+        # in name order, so a real mass switch-off recovers step by step without a person
+        self.started(e='disabled_manually', d='disabled_inactivity', c='disabled_manually', b='disabled_manually',
+                     a='disabled_manually')
         code, out = self.keep_on()
-        self.assertEqual((code, self.enables()), (1, []), out)
-        self.assertEqual(len(self.alerts), 1)
-        self.assertIn('4 workflows to turn back on in one pass, more than maxPerPass 3: none turned on', self.alerts[0])
-        self.assertEqual(self.status()[f'{REPO} b.yml']['result'], 'held')
-        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 1)
-        self.assertEqual((self.enables(), len(self.alerts)), ([], 1))
-        self.cfg.keep_on[0].per_pass = 4
-        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=30))[0], 0)
-        self.assertEqual(sorted(self.enables()), [1, 2, 3, 4])
+        self.assertEqual((code, sorted(self.enables())), (1, [3, 4, 5]), out)
+        self.assertEqual(len(self.cap_alerts()), 1, self.alerts)
+        self.assertIn('more workflows to turn back on than maxPerPass 3 allows in a pass: turned on a.yml, b.yml, '
+                      'c.yml; d.yml, e.yml wait', self.alerts[0])
+        self.assertEqual((self.status()[f'{REPO} a.yml']['result'], self.status()[f'{REPO} e.yml']['result']),
+                         ('re-enabled', 'held'))
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=10))[0], 0)
+        self.assertEqual(sorted(self.enables()), [1, 2, 3, 4, 5])
+
+    def test_the_rest_wait_ten_minutes_so_the_owner_can_put_one_in_off(self):
+        self.started(**{n: 'disabled_manually' for n in 'abcdefgh'})
+        self.keep_on()
+        self.assertIn('wait 10 minutes', self.cap_alerts()[0])
+        for seconds in (15, 300, 585):
+            code, out = self.keep_on(NOW + datetime.timedelta(seconds=seconds))
+            self.assertEqual((code, self.enables()), (1, [1, 2, 3]), out)
+            self.assertEqual(self.status()[f'{REPO} d.yml']['result'], 'held')
+        self.off_again('a.yml')                                 # not one of the waiting: on at once, as ever
+        self.keep_on(NOW + datetime.timedelta(seconds=590))
+        self.assertEqual(self.enables(), [1, 2, 3, 1])
+        self.cfg.keep_on[0].off['d.yml'] = 'meant to be off'
+        # the window is over: the rest go on, maxPerPass a pass, with no further wait
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=600))[0], 1)
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=615))[0], 0)
+        self.assertEqual(self.enables(), [1, 2, 3, 1, 5, 6, 7, 8])
+        self.assertEqual(self.status()[f'{REPO} d.yml']['result'], 'off')
+
+    def test_the_cap_alert_goes_out_at_most_once_an_hour(self):
+        self.started(**{f'w{n:02}': 'disabled_manually' for n in range(12)})
+        for sent in (True, False):                              # also when the alert channel fails
+            with self.subTest(sent=sent):
+                self.sent, before = sent, len(self.cap_alerts())
+                start = NOW + datetime.timedelta(hours=0 if sent else 3)
+                for minutes in (0, 20, 40):                     # everything switched off again every 20 minutes
+                    self.off_again()
+                    for seconds in (0, 15, 30, 600, 615, 630, 645):
+                        self.keep_on(start + datetime.timedelta(minutes=minutes, seconds=seconds))
+                    self.assertEqual({r['state'] for r in self.api.workflow_rows[REPO]}, {'active'})
+                    self.assertEqual(len(self.cap_alerts()) - before, 1, f'{minutes} min')
+                self.off_again()
+                self.keep_on(start + datetime.timedelta(minutes=61))
+                self.assertEqual(len(self.cap_alerts()) - before, 2)
+                for seconds in (600, 615, 630, 645):
+                    self.keep_on(start + datetime.timedelta(minutes=61, seconds=seconds))
+
+    def test_workflows_that_refuse_to_turn_on_never_keep_the_others_off(self):
+        self.started(**{n: 'disabled_manually' for n in 'abcdef'})
+        self.refuse(1, 2, 3, 4)
+        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual(self.enables(), [1, 2, 3])
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=10))[0], 1)
+        self.assertEqual(self.enables(), [1, 2, 3, 4, 5, 6])    # the ones not tried yet come first
+        code, out = self.keep_on(NOW + datetime.timedelta(minutes=10, seconds=15))
+        self.assertEqual((code, self.enables()[6:]), (1, [1, 2, 3]), out)
+        self.keep_on(NOW + datetime.timedelta(minutes=10, seconds=30))
+        self.assertEqual(self.enables()[9:], [1, 2, 4])         # 4 too: its last try is the oldest
+        st = self.status()
+        self.assertEqual({n: st[f'{REPO} {n}.yml']['result'] for n in 'abcdef'},
+                         {'a': 'error', 'b': 'error', 'c': 'error', 'd': 'error', 'e': 'on', 'f': 'on'})
+
+    def test_the_cap_alert_says_what_really_happened(self):
+        self.started(**{n: 'disabled_manually' for n in 'abcde'})
+        self.refuse(2)
+        self.keep_on()
+        self.assertIn('turned on a.yml, c.yml; could not turn on b.yml; d.yml, e.yml wait', self.cap_alerts()[0])
+
+    def test_the_cap_alert_names_no_workflow_as_turned_on_after_a_rate_limit(self):
+        self.started(**{n: 'disabled_manually' for n in 'abcde'})
+        self.api.fail['enable'] = github.ApiError('HTTP 429', retry_after=600, rate_limited=True)
+        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual(self.enables(), [1])
+        self.assertIn('allows in a pass: could not turn on a.yml; not tried yet b.yml, c.yml (GitHub API budget); '
+                      'd.yml, e.yml wait', self.cap_alerts()[0])
+
+    def test_a_mass_switch_off_goes_on_after_a_stop_or_from_older_or_broken_state(self):
+        path, enable = os.path.join(self.folder, 'keep-on.json'), self.api.enable
+        self.started(**{n: 'disabled_manually' for n in 'abcde'})
+        with open(path) as f:
+            state = json.load(f)
+        # what an earlier version left: its own alert just now, no waiting list; and a broken waiting list
+        for wait in (None, 'x', {'d.yml': 5, 'e.yml': None}):
+            with self.subTest(wait=wait):
+                self.off_again()
+                self.api.calls.clear()
+                self.alerts.clear()
+                state['targets'][f'{REPO} *'].update(capAlertedAt=github.iso(NOW), capWait=wait, capAlertedAtWhat=(
+                    '5 workflows to turn back on in one pass, more than maxPerPass 3'))
+                kick.write_json(path, state)
+
+                def enable_then_stop(repo, workflow_id):
+                    enable(repo, workflow_id)
+                    raise KeyboardInterrupt('stopped after the first enable')
+                self.api.enable = enable_then_stop
+                with self.assertRaises(KeyboardInterrupt):
+                    self.keep_on()
+                self.api.enable = enable
+                self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 1)
+                self.assertEqual(self.enables(), [1, 2, 3])     # the rest still wait
+                self.assertEqual(self.keep_on(NOW + datetime.timedelta(minutes=10))[0], 0)
+                self.assertEqual(self.enables(), [1, 2, 3, 4, 5])
+                self.assertEqual(self.cap_alerts(), [])         # the hour of the earlier alert still counts
 
     def test_the_owner_hears_of_every_re_enable_at_most_once_an_hour(self):
         self.started(**{'fork-tests': 'disabled_manually', 'ci': 'disabled_manually'})
@@ -1354,8 +1468,16 @@ class RedCheck(unittest.TestCase):
                                                   'pass  #', 'Every.test_a_hanging_alert_command_never_holds_up_the_enables'),
             'every: the held list told when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
                                                      'Every.test_a_failed_held_list_message_is_tried_again_once_an_hour'),
-            'every: maxPerPass': ('keepon', 'if len(turn) > entry.per_pass:', 'if False:',
-                                  'Every.test_more_than_max_per_pass_turns_none_on_and_alerts_once'),
+            'every: maxPerPass': ('keepon', 'failed_at.get(n, \'\'), n))[:entry.per_pass]', 'failed_at.get(n, \'\'), n))',
+                                  'Every.test_more_than_max_per_pass_turns_on_the_first_ones_and_alerts_the_rest'),
+            'every: the rest wait': ('keepon', "if not iso(now - CAP_WAIT) < waits.get(n, '') <= iso(now)]", ']',
+                                     'Every.test_the_rest_wait_ten_minutes_so_the_owner_can_put_one_in_off'),
+            'every: a failed one goes last': (
+                'keepon', "key=lambda n: (failed_at.get(n, ''), n)", 'key=lambda n: n',
+                'Every.test_workflows_that_refuse_to_turn_on_never_keep_the_others_off'),
+            'every: one cap alert an hour': (
+                'keepon', "what=None if field == 'capAlertedAt' else _kind(message)", 'what=_kind(message)',
+                'Every.test_a_mass_switch_off_goes_on_after_a_stop_or_from_older_or_broken_state'),
             'every: told only when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
                                            'Every.test_a_failed_send_is_tried_again_once_an_hour'),
             'every: pending before the enable': ('keepon', "'times': times + 1}, **note)\n        save()",
