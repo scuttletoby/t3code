@@ -5947,6 +5947,17 @@ class GateApp(unittest.TestCase):
             config.parse(json.dumps({**CFG_RAW, 'head_check_app': self.APP}))
 
 
+class LabelRunChecks(unittest.TestCase):
+    def test_the_key_is_checked(self):   # #2024: required checks only the ready label's run posts
+        self.assertEqual(CFG.label_run_checks, ())
+        self.assertEqual(config.parse(json.dumps({**CFG_RAW, 'label_run_checks': ['test']})).label_run_checks,
+                         ('test',))
+        for bad, says in ((['nope'], 'not one of required_checks'), (['review-check'], 'or head_check'),
+                          ('test', 'label_run_checks is'), (['test', 'test'], 'label_run_checks is')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, says):
+                config.parse(json.dumps({**CFG_RAW, 'label_run_checks': bad}))
+
+
 
 NOTIFY_SCRIPT = """#!{python} -I
 import json, os, subprocess, sys, time
