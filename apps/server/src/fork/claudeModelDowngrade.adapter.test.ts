@@ -50,8 +50,9 @@ const usage = {
 const frame = (value: object) =>
   ({ uuid: nextUuid(), session_id: NATIVE_THREAD, ...value }) as unknown as SDKMessage;
 
-const reply = (model: string, stopReason: string | null = "end_turn") =>
+const reply = (model: string, stopReason: string | null = "end_turn", wrapper: object = {}) =>
   frame({
+    ...wrapper,
     type: "assistant",
     message: {
       model,
@@ -286,11 +287,19 @@ describe("Claude model downgrade refusal", () => {
     }),
   );
 
-  it.effect("fails the run when a reply after a refusal comes from another model", () =>
+  it.effect.each([
+    {
+      name: "after a refusal",
+      frames: [reply("claude-sonnet-4-6", "refusal"), reply("claude-opus-4-8")],
+    },
+    // Claude Code's silent fallback: no refusal frame, only the reply that replaces the refused one.
+    {
+      name: "that supersedes the refused one",
+      frames: [reply("claude-opus-4-8", "end_turn", { supersedes: [nextUuid()] })],
+    },
+  ])("fails the run when a reply $name comes from another model", ({ frames }) =>
     Effect.gen(function* () {
-      const run = yield* runTurns([
-        { frames: [reply("claude-sonnet-4-6", "refusal"), reply("claude-opus-4-8")] },
-      ]);
+      const run = yield* runTurns([{ frames }]);
       const failure = failureOf(run.settled[0]);
       assert.equal(failure?.code, "model_downgrade_refused");
       assert.include(failure?.message, "claude-opus-4-8");
@@ -324,6 +333,10 @@ describe("Claude model downgrade refusal", () => {
   it.effect.each([
     { name: "a no-fallback refusal notice", refusal: noFallbackNotice, category: "cyber" },
     { name: "a reply that stopped on refusal", refusal: reply("<synthetic>", "refusal") },
+    {
+      name: "a reply that supersedes earlier ones",
+      refusal: reply("claude-sonnet-4-6", "end_turn", { supersedes: [nextUuid()] }),
+    },
   ])("blocks the run on $name", ({ refusal, category }) =>
     Effect.gen(function* () {
       const run = yield* runTurns([{ frames: [refusal] }]);
