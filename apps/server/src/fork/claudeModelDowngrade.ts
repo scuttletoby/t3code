@@ -225,12 +225,16 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     if (message.type !== "assistant" || message.parent_tool_use_id !== null) return Effect.void;
     const reported = message.message.model;
     const known = typeof reported === "string" && reported !== "<synthetic>";
+    // A superseding reply may be the silent refusal fallback's retry, which has no refusal frame, or
+    // a harmless same-model retry of a dropped reply. So only this reply's model is compared and the
+    // process stays unmarked: a later reply may come from a skill's own `model:`.
+    const superseding = (message.supersedes?.length ?? 0) > 0;
     if (message.message.stop_reason === "refusal") {
       refusedProcesses.add(live);
       if (!refused.has(context)) refused.set(context, { model: known ? reported : requested });
       return Effect.void;
     }
-    if (!known || !refusedProcesses.has(live)) return Effect.void;
+    if (!known || !(superseding || refusedProcesses.has(live))) return Effect.void;
     const asked = [requested, live.selection.apiModelId];
     const check = claudeModelDowngradeCheck(catalog, asked, reported);
     if ("skipped" in check) {
