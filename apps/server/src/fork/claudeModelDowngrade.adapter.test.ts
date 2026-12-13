@@ -373,13 +373,20 @@ describe("Claude model downgrade refusal", () => {
   );
 
   // Claude Code retries a reply whose tool call could not be parsed on the same model, and the
-  // retry supersedes the dropped reply: that is no refusal.
-  it.effect("completes a run whose same-model reply supersedes a dropped one", () =>
+  // retry supersedes the dropped reply: that is no refusal, so later turns on the process may still
+  // answer with another model, as a skill with its own `model:` does.
+  it.effect("completes a run whose same-model reply supersedes a dropped one, and later ones", () =>
     Effect.gen(function* () {
       const run = yield* runTurns([
         { frames: [reply("claude-sonnet-4-6", "end_turn", { supersedes: [nextUuid()] })] },
+        { frames: [reply("claude-haiku-4-5")] },
+        { frames: [reply("claude-haiku-4-5")] },
       ]);
-      assert.equal(run.settled[0]?.status, "completed");
+      assert.equal(run.processes, 1);
+      assert.deepEqual(
+        run.settled.map((terminal) => terminal.status),
+        ["completed", "completed", "completed"],
+      );
     }),
   );
 });
