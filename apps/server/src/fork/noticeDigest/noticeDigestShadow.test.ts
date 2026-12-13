@@ -9,7 +9,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { OrchestrationV2DomainEvent, ThreadId } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 
 import { DIGEST_WINDOW_MS } from "./noticeDigest.ts";
@@ -117,6 +119,31 @@ it.effect("a file that is unreadable or from another version starts the counts a
       assert.strictEqual(state.version, 1);
       assert.deepStrictEqual(state.totals.notices, { immediate: 0, routine: 1 });
     }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("a server that stops before the next write still leaves what it counted", () =>
+  Effect.gen(function* () {
+    const filePath = tempFile();
+    const reached = yield* Deferred.make<void>();
+    const resolve = (threadId: ThreadId) => {
+      // The second notice is read only after the first one was counted.
+      if (threadId === "second") Deferred.doneUnsafe(reached, Effect.void);
+      return resolveAt({ at: false })(threadId);
+    };
+    const events = Stream.concat(
+      Stream.fromIterable([
+        watchNotice("w1", T0, "a"), // written at once
+        watchNotice("w2", T0 + 1, "b"), // counted, not written yet: the clock has not moved
+        watchNotice("w3", T0 + 2, "c", "second"),
+      ]),
+      Stream.never,
+    );
+    const fiber = yield* Effect.forkChild(runShadow(events, { filePath, resolve }));
+    yield* Deferred.await(reached);
+    yield* Fiber.interrupt(fiber);
+    const seen = Object.keys(read(filePath).seen);
+    assert.includeMembers(seen, ["w1", "w2"]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

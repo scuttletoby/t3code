@@ -229,6 +229,18 @@ it("a recovery notice whose run resumes the thread's own turn counts as immediat
   assert.deepStrictEqual(state.totals.byReason, { recovery: 0, "own-work": 1 });
 });
 
+it("notices and runs seen long ago leave the state, so its file stays small", () => {
+  const state = feed([
+    notice(T0, watch("w1", 7, "a")),
+    run(T0 + 1, "run-w1", "w1"),
+    { type: "tick", at: T0 + 3 * 24 * 60 * MIN },
+  ]);
+  assert.deepStrictEqual([Object.keys(state.seen), Object.keys(state.runs)], [["w1"], []]);
+  const later = feed([{ type: "tick", at: T0 + 8 * 24 * 60 * MIN }], state);
+  assert.deepStrictEqual(later.seen, {});
+  assert.strictEqual(later.totals.notices.routine, 1, "the counts stay");
+});
+
 it("a restart between any two events and every event seen twice give the same counts", () => {
   const script: ReadonlyArray<DigestInput> = [
     child(T0, "t1", false),

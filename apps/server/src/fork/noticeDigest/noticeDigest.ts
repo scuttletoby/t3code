@@ -8,9 +8,9 @@ import * as Schema from "effect/Schema";
 
 /** A routine notice waits at most this long for a wake it can ride along with. */
 export const DIGEST_WINDOW_MS = 10 * 60_000;
-/** Seen notices and runs are kept this long (pending ones longer), at most `KEEP_MAX` of each. */
-const KEEP_MS = 7 * 24 * 3_600_000;
-const KEEP_MAX = 5_000;
+/** Seen notices are kept a week (pending ones longer), runs two days: at most so many of each. */
+const KEEP_NOTICES = { ms: 7 * 24 * 3_600_000, max: 2_000 };
+const KEEP_RUNS = { ms: 2 * 24 * 3_600_000, max: 1_000 };
 
 /**
  * Why a notice is immediate (`input`: it asks for an answer; `blocker`: failed, cancelled or
@@ -391,24 +391,25 @@ const onChild = (state: DigestState, input: Extract<DigestInput, { type: "child"
   return { ...state, openChildren };
 };
 
-/** Drops seen notices and runs past `KEEP_MS` or `KEEP_MAX`; a pending notice stays. */
+/** Drops seen notices and runs past their keep; a pending notice stays. */
 const prune = (state: DigestState, now: number): DigestState => {
   const pending = new Set(
     Object.values(state.receivers).flatMap((open) => open.entries.map((entry) => entry.messageId)),
   );
   const keep = <T extends { readonly at: number }>(
     records: Record<string, T>,
+    limit: { readonly ms: number; readonly max: number },
     stays: (id: string) => boolean,
   ) => {
     const entries = Object.entries(records);
-    const recent = entries.filter(([id, record]) => stays(id) || now - record.at <= KEEP_MS);
-    if (recent.length === entries.length && recent.length <= KEEP_MAX) return records;
-    const kept = recent.toSorted(([, a], [, b]) => b.at - a.at).slice(0, KEEP_MAX);
+    const recent = entries.filter(([id, record]) => stays(id) || now - record.at <= limit.ms);
+    if (recent.length === entries.length && recent.length <= limit.max) return records;
+    const kept = recent.toSorted(([, a], [, b]) => b.at - a.at).slice(0, limit.max);
     for (const entry of recent) if (stays(entry[0]) && !kept.includes(entry)) kept.push(entry);
     return Object.fromEntries(kept);
   };
-  const seen = keep(state.seen, (id) => pending.has(id));
-  const runs = keep(state.runs, () => false);
+  const seen = keep(state.seen, KEEP_NOTICES, (id) => pending.has(id));
+  const runs = keep(state.runs, KEEP_RUNS, () => false);
   return seen === state.seen && runs === state.runs ? state : { ...state, seen, runs };
 };
 

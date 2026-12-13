@@ -31,13 +31,14 @@ import {
 /** The file's name, in the server's state folder. */
 export const NOTICE_DIGEST_SHADOW_FILE = "notice-digest-shadow.json";
 
-/** How often open digests are closed when no event comes. */
+/** How often open digests are closed when no event comes, and changes written at most. */
 const TICK = "1 minute";
+const WRITE_EVERY_MS = 5_000;
 
 const decodeState = Schema.decodeUnknownOption(Schema.fromJsonString(DigestState));
 
 /** The stored state; a missing file starts empty, one that does not decode starts again. */
-export const loadState = Effect.fn("fork.noticeDigest.load")(function* (filePath: string) {
+const loadState = Effect.fn("fork.noticeDigest.load")(function* (filePath: string) {
   const fs = yield* FileSystem.FileSystem;
   const now = yield* Clock.currentTimeMillis;
   const text = yield* fs.readFileString(filePath).pipe(
@@ -64,7 +65,7 @@ export const loadState = Effect.fn("fork.noticeDigest.load")(function* (filePath
 });
 
 const encodeFile = (state: DigestState) =>
-  `${JSON.stringify({ ...state, compare: compare(state) }, null, 2)}\n`;
+  `${JSON.stringify({ ...state, compare: compare(state) })}\n`;
 
 /** How the shadow reads a thread: its project, and whether it is that project's orchestrator. */
 export type ResolvePlace = (threadId: ThreadId) => Effect.Effect<ThreadPlace | null>;
@@ -123,35 +124,40 @@ const inputsOf = Effect.fn("fork.noticeDigest.inputsOf")(function* (
 });
 
 /**
- * Runs the shadow over `events` until they end: loads the file, steps the digest once per event
- * and once a minute, and writes the file after each change. A failed write only logs; the next
- * change writes again.
+ * Runs the shadow over `events` until they end or it is stopped: loads the file, steps the digest
+ * once per event and once a minute, and writes a change at most every `WRITE_EVERY_MS` and at the
+ * end. A failed write only logs; the next change writes again.
  */
 export const runShadow = Effect.fn("fork.noticeDigest.runShadow")(function* <E>(
   events: Stream.Stream<OrchestrationV2DomainEvent, E>,
   options: { readonly filePath: string; readonly resolve: ResolvePlace },
 ) {
   let state = yield* loadState(options.filePath);
-  const write = () =>
-    writeFileStringAtomically({ filePath: options.filePath, contents: encodeFile(state) }).pipe(
+  let written = state;
+  let writtenAt = Number.NEGATIVE_INFINITY;
+  const write = Effect.gen(function* () {
+    if (written === state) return;
+    const contents = encodeFile(state);
+    written = state;
+    writtenAt = yield* Clock.currentTimeMillis;
+    yield* writeFileStringAtomically({ filePath: options.filePath, contents }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("notice digest: write failed", { filePath: options.filePath, cause }),
       ),
     );
+  });
   const ticks = Stream.tick(TICK).pipe(Stream.map(() => null));
   yield* Stream.runForEach(events.pipe(Stream.merge(ticks, { haltStrategy: "left" })), (event) =>
     Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
       const input =
         event === null
-          ? ({ type: "tick", at: yield* Clock.currentTimeMillis } as DigestInput)
+          ? ({ type: "tick", at: now } as DigestInput)
           : yield* inputsOf(event, state, options.resolve);
-      if (input === null) return;
-      const next = step(state, input);
-      if (next === state) return;
-      state = next;
-      yield* write();
+      if (input !== null) state = step(state, input);
+      if (event === null || now - writtenAt >= WRITE_EVERY_MS) yield* write;
     }),
-  );
+  ).pipe(Effect.ensuring(write));
 });
 
 /** A thread's project from its shell, and whether `threadRoles` names it its orchestrator now. */
