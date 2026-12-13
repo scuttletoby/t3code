@@ -90,6 +90,7 @@
     "fork-ci/lanes/lanes.test.py",
     "fork-ci/laws/laws.test.py",
     "fork-kit/agent-guards/tests/actions-disable.test.py",
+    "fork-kit/agent-guards/tests/actions-disable-slow.test.py",
     "fork-kit/adopt/tests/adopt.test.py",
     "fork-kit/agent-guards/tests/agent-slots.test.py",
     "fork-kit/agent-guards/tests/batch-nudge.test.py",
