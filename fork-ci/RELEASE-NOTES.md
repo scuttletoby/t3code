@@ -13,6 +13,18 @@ nothing.
 
 ## After ci/v14
 
+### check-record: a record of what a run tested, and a plan that reuses only the parts it proves (#1858)
+
+A new action. `write` records, per part, a digest of its inputs, its result, its coverage, the tools and the sha256 of
+its artifacts; `plan` checks a later run against such a record (the producer run, its workflow and record-writing
+files on the base, the head, the inputs, tools, coverage, age and artifacts) and names the parts that may skip.
+Anything unclear runs. `compare` finds failures a selected run missed against a full run of the same tree; `affected`
+lists the parts a local change reaches, for a pre-push hook.
+
+**Upgrade**: nothing. To use it, add the project's config and the two steps (README of the action). A workflow that
+records a dispatch (a merge train) must run `write` from a pinned release commit, in a job that runs nothing from the
+tested commit.
+
 ### head-check and pr-queue: no hold for the round count or a rebased head (owner 12-13)
 
 `rounds.max` no longer fails a head: it only plans how many lens rounds start. A head passes when its latest reads

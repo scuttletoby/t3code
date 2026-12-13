@@ -54,6 +54,7 @@
     ".github/scripts/fork-upstream-files-check.test.cjs",
     ".github/scripts/fork-vitest-gc-check.test.cjs",
     ".github/scripts/fork-workflow-triggers.test.cjs",
+    "fork-ci/actions/check-record/check_record.test.py",
     "fork-ci/actions/checkout-state/checkout_state.test.py",
     "fork-ci/actions/ci-demand/ci_demand.test.py",
     "fork-ci/actions/ci-demand/scorecard.test.py",
@@ -273,6 +274,11 @@
       "test": "fork-ci/actions/root-cause/**",
       "reads": ["fork-ci/actions/root-cause/**"],
       "why": "the action, root-cause checker and test fixtures"
+    },
+    {
+      "test": "fork-ci/actions/check-record/**",
+      "reads": ["fork-ci/actions/check-record/**", "fork-ci/actions/git-clean/**"],
+      "why": "its own folder, and git-clean's safe git settings, which check_record.py imports"
     },
     {
       "test": "fork-ci/actions/checkout-state/**",
