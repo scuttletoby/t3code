@@ -4,12 +4,17 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { findUpstreamFileChanges, parseList } = require("./fork-upstream-files-check.cjs");
+const {
+  findUpstreamFileChanges,
+  parseApprovals,
+  parseList,
+} = require("./fork-upstream-files-check.cjs");
 const { CHECK_FILES } = require("./fork-schema-check.cjs");
 
 const SCRIPT = path.join(__dirname, "fork-upstream-files-check.cjs");
 const REPO_ROOT = path.join(__dirname, "..", "..");
 const WORKFLOW = path.join(REPO_ROOT, ".github", "workflows", "fork-checks.yml");
+const APPROVALS = ".github/fork-upstream-files-approvals.json";
 
 // The list is one config line in the workflow; the tests read it there, so they follow it.
 const CONFIG_LINE = /^ +UPSTREAM_FILES: (.+)$/m;
@@ -40,6 +45,18 @@ test("an edit, a delete and a mode change of a listed file are refused, each nam
   assert.deepEqual(judge(["a.ts"], BASE, { ...BASE, "a.ts": "100644 blob 9" }), [
     "a.ts: this branch changes it",
   ]);
+  // An approval covers the content edit alone, not a mode or type change made with it.
+  const approved = new Set(["a.ts"]);
+  const judged = (entry) =>
+    findUpstreamFileChanges(["a.ts"], ["a.ts"], {
+      atBase: (file) => BASE[file],
+      atHead: () => entry,
+      approved,
+    });
+  assert.deepEqual(judged("100644 blob 9"), []);
+  for (const entry of ["100755 blob 9", "120000 blob 9", "040000 tree 9"]) {
+    assert.deepEqual(judged(entry), ["a.ts: this branch changes it and its file mode or type"]);
+  }
 });
 
 test("a branch that carries main's copy of a listed file is not refused", () => {
@@ -80,10 +97,14 @@ function workflowProblems(workflow) {
   expect(step, "no step runs the upstream files check");
   const body = step?.[1] ?? "";
   expect(
-    /^ {8}run: node \.github\/scripts\/fork-upstream-files-check\.cjs "\$BASE_SHA" "\$HEAD_SHA" "\$UPSTREAM_FILES"$/m.test(
+    /^ {8}run: node \.github\/scripts\/fork-upstream-files-check\.cjs --config-ref "\$DEFAULT_SHA" "\$BASE_SHA" "\$HEAD_SHA" "\$UPSTREAM_FILES"$/m.test(
       body,
     ),
-    "the step does not run the check on $BASE_SHA $HEAD_SHA with the list",
+    "the step does not run the check on $BASE_SHA $HEAD_SHA with the list and main's approvals",
+  );
+  expect(
+    /^ {10}DEFAULT_SHA: \$\{\{ github\.sha \}\}$/m.test(body),
+    "the approvals are not read from the default branch",
   );
   expect(CONFIG_LINE.test(body), "the list is not the step's UPSTREAM_FILES line");
   expect(
@@ -102,7 +123,7 @@ function workflowProblems(workflow) {
   );
   // The step must be in the guarded job, not a new job or workflow.
   const jobs = workflow.split(/^ {2}(?=\w+:\n)/m);
-  const job = jobs.find((part) => part.includes('fork-upstream-files-check.cjs "'));
+  const job = jobs.find((part) => part.includes('fork-upstream-files-check.cjs --config-ref "'));
   expect(job?.startsWith("no_schema_changes:"), "the step is not in the no_schema_changes job");
   return problems;
 }
@@ -123,6 +144,11 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
       /^( {6}- name: Refuse changes to upstream files[^\n]*\n {8}if: \$\{\{ )!cancelled\(\) && /m,
       "$1",
     ),
+    "approvals from the head": workflow.replace(
+      /(never from the PR\.\n {10}DEFAULT_SHA: )\$\{\{ github\.sha \}\}/,
+      "$1${{ github.event.pull_request.head.sha }}",
+    ),
+    "no approvals ref": workflow.replace('--config-ref "$DEFAULT_SHA" ', ""),
     "base for head": workflow.replace(
       /"\$BASE_SHA" "\$HEAD_SHA" "\$UPSTREAM_FILES"/,
       '"$HEAD_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"',
@@ -142,6 +168,18 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
 test("the check's own files are guarded by the schema check (a PR cannot weaken it)", () => {
   for (const file of [SCRIPT, `${SCRIPT.replace(/\.cjs$/, "")}.test.cjs`, WORKFLOW]) {
     assert.ok(CHECK_FILES.includes(path.relative(REPO_ROOT, file)), file);
+  }
+  assert.ok(CHECK_FILES.includes(APPROVALS));
+});
+
+// Read from git, not the disk, as above. A broken file would fail every pull request.
+test("this commit's approvals file parses and approves only listed files", () => {
+  const text = execFileSync("git", ["show", `HEAD:${APPROVALS}`], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  for (const entry of parseApprovals(text)) {
+    for (const file of entry.files) assert.ok(LISTED.includes(file), file);
   }
 });
 
@@ -172,10 +210,17 @@ function scratchRepo() {
     return git("rev-parse", "HEAD");
   };
   git("init", "-q", "-b", "main");
-  const check = (base, head, list = LISTED.join(" ")) => {
-    const result = spawnSync(process.execPath, [SCRIPT, base, head, list], {
+  const check = (base, head, list = LISTED.join(" "), { configRef, pr } = {}) => {
+    const runEnv = { ...env };
+    delete runEnv.GITHUB_EVENT_PATH;
+    if (pr !== undefined) {
+      runEnv.GITHUB_EVENT_PATH = path.join(dir, ".git", "event.json");
+      fs.writeFileSync(runEnv.GITHUB_EVENT_PATH, JSON.stringify({ pull_request: { number: pr } }));
+    }
+    const args = configRef ? ["--config-ref", configRef] : [];
+    const result = spawnSync(process.execPath, [SCRIPT, ...args, base, head, list], {
       cwd: dir,
-      env,
+      env: runEnv,
       encoding: "utf8",
     });
     return { code: result.status, output: result.stdout + result.stderr };
@@ -235,6 +280,93 @@ for (const file of LISTED) {
     }
   });
 }
+
+test("e2e: an approval on main lets only its pull request edit the file; others stay refused", () => {
+  const repo = scratchRepo();
+  try {
+    const file = LISTED[0];
+    const approval = (pr, files = [file]) =>
+      JSON.stringify({ approvals: [{ pr, files, decision: "https://example.invalid/decision" }] });
+    const base = repo.commit(UPSTREAM_TREE, "upstream");
+    repo.git("checkout", "-q", "-b", "pr", base);
+    const head = repo.commit({ [file]: `${UPSTREAM_TREE[file]}// fork\n` }, "pr");
+    // The pull request's own approval does not count: the file is read at the config ref only.
+    const selfApproved = repo.commit({ [APPROVALS]: approval(7) }, "self-approve");
+    assert.equal(repo.check(base, selfApproved, undefined, { configRef: base, pr: 7 }).code, 1);
+    repo.git("checkout", "-q", "main");
+    // No approvals file on main: nothing is approved.
+    assert.equal(repo.check(base, head, undefined, { configRef: base, pr: 7 }).code, 1);
+    const main = repo.commit({ [APPROVALS]: approval(7) }, "approve");
+    const approved = repo.check(base, head, undefined, { configRef: main, pr: 7 });
+    assert.equal(approved.code, 0, approved.output);
+    assert.ok(
+      approved.output.includes(`${file}: changed, approved for this pull request by https://`),
+      approved.output,
+    );
+    // Another pull request, a run without an event (a machine), and no config ref stay refused.
+    assert.equal(repo.check(base, head, undefined, { configRef: main, pr: 8 }).code, 1);
+    assert.equal(repo.check(base, head, undefined, { configRef: main }).code, 1);
+    assert.equal(repo.check(base, head, undefined, { pr: 7 }).code, 1);
+    // An approval covers a content edit only, never a delete.
+    repo.git("checkout", "-q", "pr");
+    const deleted = repo.commit({ [file]: null }, "delete");
+    const refused = repo.check(base, deleted, undefined, { configRef: main, pr: 7 });
+    assert.equal(refused.code, 1, refused.output);
+    assert.ok(refused.output.includes(`- ${file}: this branch deletes or renames it`));
+    // Nor an edit made executable at the same time.
+    repo.git("checkout", "-q", "pr");
+    fs.writeFileSync(path.join(repo.dir, file), `${UPSTREAM_TREE[file]}// fork 2\n`, {
+      mode: 0o755,
+    });
+    fs.chmodSync(path.join(repo.dir, file), 0o755);
+    const chmod = repo.check(base, repo.commit({}, "edit and chmod"), undefined, {
+      configRef: main,
+      pr: 7,
+    });
+    assert.equal(chmod.code, 1, chmod.output);
+    assert.ok(chmod.output.includes(`- ${file}: this branch changes it and its file mode or type`));
+    // A broken approvals file fails closed, naming it.
+    repo.git("checkout", "-q", "main");
+    const entry = (fields) =>
+      JSON.stringify({ approvals: [{ pr: 7, files: [file], decision: "https://e", ...fields }] });
+    for (const text of [
+      "{",
+      approval("7"),
+      approval(0),
+      approval(7, []),
+      entry({ files: [""] }),
+      entry({ decision: "see the issue" }),
+      '{"approvals": {}}',
+    ]) {
+      const broken = repo.commit({ [APPROVALS]: text }, "broken");
+      const result = repo.check(base, head, undefined, { configRef: broken, pr: 7 });
+      assert.equal(result.code, 1, text);
+      assert.match(
+        result.output,
+        /fork-upstream-files-approvals\.json at \w+ cannot be read/,
+        text,
+      );
+    }
+  } finally {
+    repo.done();
+  }
+});
+
+test("e2e: the test-name check still runs on the base and head after --config-ref", () => {
+  const repo = scratchRepo();
+  try {
+    const names = JSON.stringify({ roots: [".github/scripts/"], allow: {} });
+    const base = repo.commit({ ...UPSTREAM_TREE, ".github/fork-test-names.json": names }, "base");
+    // Built from parts, so this file does not carry the flagged name itself.
+    const test = `test("${["pr", "1234"].join(" ")} is fixed", () => {});\n`;
+    const head = repo.commit({ ".github/scripts/x.test.cjs": test }, "pr");
+    const result = repo.check(base, head, undefined, { configRef: base });
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /names a PR, issue or round/);
+  } finally {
+    repo.done();
+  }
+});
 
 test("e2e: a mode change of a listed file is refused", () => {
   const repo = scratchRepo();
