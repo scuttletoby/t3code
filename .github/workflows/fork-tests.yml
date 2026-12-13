@@ -2088,6 +2088,8 @@ jobs:
             head=$tested
             base=$tested
           fi
+          # The record's folder: check-record up to ci/v82 does not create it (the next release does). Remove with that pin move.
+          mkdir -p "$RUNNER_TEMP/check-record"
           # A failed fetch (a GitHub API blip) is no failure of this job: an empty run JSON, which write refuses.
           if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" > "$RUNNER_TEMP/check-record-run.json"; then
             echo "::warning title=check-record::this run's JSON could not be read: no record is written" | tee -a "$GITHUB_STEP_SUMMARY"
