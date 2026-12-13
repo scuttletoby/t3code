@@ -118,6 +118,7 @@ FIXTURES = (
     ('fork-kit/agent-guards/tests/actions-disable-slow.test.py', 'fork-ci/', 'a path in the pin URLs of the adopt kit'),
     ('fork-kit/review/tests/merge.test.py', '.github/', 'a folder of its temporary repositories'),
     ('fork-kit/review/tests/merge.test.py', 'glob:.github/**', 'a rule in the config of its temporary repositories'),
+    ('fork-kit/slot-filler/tests/filler.test.py', 'glob:.github/**', 'a glob of the area map it gives the filler'),
     ('fork-kit/adopt/tests/adopt.test.py', 'fork-ci/', 'a path in the pin URLs, branches and uses: lines it writes'),
     ('fork-kit/adopt/tests/adopt.test.py', 'glob:.github/**/*.*', 'a pinFiles glob in its temporary project'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', 'pnpm-lock.yaml', 'a hashFiles() expression of its fixture'),

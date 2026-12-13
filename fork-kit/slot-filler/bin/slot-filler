@@ -48,7 +48,11 @@ Each run (one at a time: a flock; a second run exits at once):
     runs in a row (3) it sends each parent of idleAlarm.to (default: the config's parentThreadId; a settled
     or gone one is skipped) ONE message (POST /api/fork/delegate/notify) per idle streak, two alarms at least idleAlarm.everyMinutes (15) apart;
  8. tells the parent once, in the run that sees it, about each new stopped marker, each red head of a PR past
-    fixRed.maxRuns and each item that can never start.
+    fixRed.maxRuns and each item that can never start;
+ 9. with a `focus` (area names) starts nothing outside it: a queue item of another area, or of none it can tell, moves
+    to held/ and back once the focus allows it. `areas` says which paths and issue labels are one area. A backlog item
+    with `pick: issues` takes all open issues of one area as one pull request, and ready lens items of one lens and
+    area start as one run. README.md, "Focus and areas".
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
 `slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
 the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
@@ -143,6 +147,17 @@ FLOOR_MB = 1024        # free memory (and swap, where the machine has swap) that
 SETTLE_S = 120         # a start's cost counts as pending this long: then its own memory shows in the reading
 FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
 PSI_SOME, PSI_FULL = 10.0, 2.0   # memory pressure avg10 (%) at which nothing starts there (as capacity_rule's elevated)
+AREA_TTL_S = 15 * 60    # how long the area GitHub's answer gives a PR or issue is kept
+ISSUES_TTL_S = 5 * 60   # how long the list of open issues (and the issues open PRs name) is kept for picks
+BATCH_FRESH_S = 10 * 60  # a pick's issues stay taken this long after its start, also while T3 does not show its task
+WRITER_BATCH_MAX = 8    # writerBatch.maxIssues: the most issues one area pull request takes
+PICKS_MAX = 2           # writerBatch.maxPicks: runs that may leave an issue out before no pick takes it again
+PICK_RETRY_S = 24 * 3600   # no pick takes an issue again sooner than this after a run left it out
+LENS_BATCH_MAX = 5      # lensBatch.maxPrs: the most pull requests one lens run reads
+BATCH_CHARS = 80_000    # the longest brief of a lens batch (MAX_INLINE less room for a preamble and the post format)
+# An issue a pull request works on: after a closing word, "Part of", "Refs" or "Issue(s)", also a list of them.
+ISSUE_REF_RE = re.compile(r'\b(?:clos(?:e|es|ed|ing)|fix(?:es|ed)?|resolv(?:e|es|ed)|part of|issues?|refs?)\b[:\s]*'
+                          r'((?:#\d+\b(?:\s*(?:,|and|&)\s*)?)+)', re.I)
 RERUNS = 3             # extra passes in one run when queue items arrive while it runs
 CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
@@ -833,6 +848,71 @@ def tier_entry_label(entry):
     return f'{entry["provider"]}/{model}{effort}'
 
 
+def load_areas(path, c):
+    """Checks `areas`, `focus`, `writerBatch` and `lensBatch` and puts the area map itself in c['areas'] (the config
+    may name a file that holds it, so a project keeps its map in its own repository)."""
+    areas, where = c.get('areas'), f'config {path}: "areas"'
+    if isinstance(areas, str):
+        f = expand(areas)
+        if not os.path.isabs(f):
+            raise ConfigError(f'{where} must be the map or an absolute path to its file')
+        where += f' ({f})'
+        try:
+            areas = read_json(f)
+        except (OSError, ValueError) as e:
+            raise ConfigError(f'{where} unreadable ({e})')
+    names = lambda v: isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)  # noqa: E731
+    if areas is not None and not (isinstance(areas, dict) and all(
+            ID_RE.fullmatch(k) and isinstance(v, dict) and v and set(v) <= {'paths', 'labels'}
+            and all(names(x) for x in v.values()) for k, v in areas.items())):
+        raise ConfigError(f'{where} must map each area name to {{"paths": ["<glob>"], "labels": ["<issue label>"]}}')
+    c['areas'] = areas or {}
+    focus = c.get('focus')
+    if focus is not None and not names(focus):
+        raise ConfigError(f'config {path}: "focus" must list area names (empty or left out: everything)')
+    odd = [x for x in focus or [] if c['areas'] and x not in c['areas']]
+    if odd:     # a misspelt area would hold every item without a word
+        raise ConfigError(f'config {path}: "focus" names {", ".join(odd)}, not in "areas" ({", ".join(c["areas"])})')
+    for key, sub in (('writerBatch', 'maxIssues'), ('writerBatch', 'maxPicks'), ('lensBatch', 'maxPrs')):
+        b = c.get(key)
+        if b is not None and not (isinstance(b, dict) and (sub not in b or (whole_mb(b[sub]) or 0) >= 1)):
+            raise ConfigError(f'config {path}: "{key}" must be an object whose "{sub}" is a whole number, 1 or more')
+    if not names((c.get('writerBatch') or {}).get('skipLabels', [])):
+        raise ConfigError(f'config {path}: "writerBatch.skipLabels" must list issue labels')
+
+
+def glob_re(glob):
+    """A path glob as a pattern for a whole repository path: `*` and `?` stay inside one folder, `**` crosses them."""
+    out = ''
+    for part in re.split(r'(\*\*/|\*\*|\*|\?)', glob):
+        out += {'**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]'}.get(part) or re.escape(part)
+    return re.compile(out)
+
+
+def number_title(text, numbers):
+    """`text: #1, #2, ...` within the 120 characters a task title keeps: a number cut in two would name another."""
+    out = f'{text[:70]}:'
+    for i, n in enumerate(numbers):
+        if len(out) > 105:
+            return f'{out} and {len(numbers) - i} more'
+        out += f'{"," if i else ""} #{n}'
+    return out
+
+
+def lens_pr(it):
+    """(the PR a lens item reads, its head or None), or (None, None) when it names none or several. Never the PR
+    whose merge it only waits for (readyWhen pr-merged): that is other work, and this item's own PR would get no lens."""
+    rw = it.get('readyWhen')
+    waits = isinstance(rw, dict) and rw.get('type') == 'pr-merged'
+    says = [d for d in (it.get('autostep'), it, None if waits else rw)
+            if isinstance(d, dict) and pr_number_ok(d.get('pr'))]
+    prs = it.get('prs') if isinstance(it.get('prs'), list) else []
+    if not says or any(n != says[0]['pr'] for n in prs):
+        return None, None
+    heads = [d['head'] for d in says if d['pr'] == says[0]['pr'] and isinstance(d.get('head'), str) and d['head']]
+    return says[0]['pr'], heads[0] if heads else None
+
+
 def load_config(path):
     try:
         c = read_json(path)
@@ -962,6 +1042,7 @@ def load_config(path):
         if cost is not None and not (isinstance(cost, dict) and all(
                 k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
             raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
+    load_areas(path, c)
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
         raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
@@ -1397,6 +1478,15 @@ class Filler:
         self.q = cfg['queueDir']
         self.state = cfg['stateDir']
         self.started_dir = os.path.join(self.q, 'started')
+        self.held_dir = os.path.join(self.q, 'held')    # queue items outside the focus (hold_unfocused)
+        self.areas_path = os.path.join(self.state, 'areas.json')
+        self.left_out_path = os.path.join(self.state, 'left-out.json')    # issues a pick's run left out (read_left_out)
+        self.areas_state = None      # areas.json: the area of each PR and issue GitHub was asked for, read once
+        self.areas_changed = False
+        self.area_unread = {}        # PR or issue -> why GitHub did not say its area, this run
+        self.focus_unread = {}       # queue item id -> why its area is unknown this run (it waits, it is not held)
+        self.unjudged = []           # items that wait for their area: waiting work for the idle alarm
+        self.batched = {}            # lens item id -> the item it starts with (or is starting with)
         self.backlog_dir = cfg.get('backlogDir') or os.path.join(os.path.dirname(self.q.rstrip('/')), 'backlog')
         self.idle_path = os.path.join(self.state, 'idle.json')
         self.live_tasks = set()
@@ -1587,6 +1677,11 @@ class Filler:
                 return None, (f'"isolation": "worktree" cannot run on {", ".join(no)} (a linked machine runs in its '
                               'project\'s checkout; worktreeIsolation is false there): drop "isolation" or name '
                               'other machines')
+        for key in ('area', 'lens') if self.cfg.get('areas') or self.cfg.get('focus') else ():   # unused without them
+            if key in it and not (isinstance(it[key], str) and ID_RE.fullmatch(it[key])):
+                return None, f'"{key}" must be a name (letters, digits, . _ -), or left out'
+        if 'pick' in it and (it['pick'] != 'issues' or not backlog or it['kind'] != 'writer' or it.get('repeat') is None):
+            return None, '"pick" must be "issues", on a backlog item of kind writer with a "repeat"'
         needs = it.get('needs')
         if needs is not None and not (isinstance(needs, list) and all(n in NEEDS + OS_NEEDS for n in needs)
                                       and len([n for n in needs if n in OS_NEEDS]) <= 1):
@@ -2031,7 +2126,8 @@ class Filler:
             if not rules or not os.path.isfile(rules):
                 self.note(key, f'waiting {key}: the lens rules file (config "lensRules") is missing')
                 continue
-            why = self.ready({'readyWhen': {'type': 'pr-green', 'pr': pr}})
+            why = self.off_focus({'area': lw.get('area'), 'pr': pr})[1] or self.ready(
+                {'readyWhen': {'type': 'pr-green', 'pr': pr}})
             if why:
                 self.note(key, f'waiting {key}: {why}')
                 continue
@@ -2062,13 +2158,397 @@ class Filler:
             f.write(DEFAULT_LENS_BRIEF.format(pr=pr, head=head, lens=lens['lens'], focus=focus, text=text))
         os.replace(brief + '.tmp', brief)
         item = {'id': iid, 'title': f'lens {lens["lens"]} #{pr} {head[:7]}', 'kind': 'lens', 'role': 'review',
-                'brief': brief, 'priority': lw.get('priority', 0),
+                'brief': brief, 'priority': lw.get('priority', 0), 'lens': lens['lens'],
                 'readyWhen': {'type': 'pr-green', 'pr': pr, 'head': head}}
-        for k in ('account', 'model', 'effort') + PARENT_KEYS:   # never its machines: memory places a lens (#882)
+        for k in ('account', 'model', 'effort', 'area') + PARENT_KEYS:   # never its machines: memory places a lens (#882)
             if k in lw:
                 item[k] = lw[k]
         write_json(target, item)
         self.log(f'queued {iid}: PR #{pr} green on {head[:7]}, lens {lens["lens"]} (from lens-watch)')
+
+    # --- areas and focus (fork issue #1858) ------------------------------------------------------------------
+    def area_state(self):
+        """areas.json: {map, of: {"pr/41": {area, at}}, issues}. Answers of another area map or focus are dropped, and
+        a missing or broken file starts empty: GitHub is asked again."""
+        if self.areas_state is None:
+            try:
+                st = read_json(self.areas_path)
+            except (OSError, ValueError):
+                st = None
+            st = st if isinstance(st, dict) else {}
+            now = json.dumps([self.cfg.get('repo'), self.cfg.get('areas'), self.cfg.get('focus')])
+            digest = hashlib.sha256(now.encode()).hexdigest()[:16]
+            of = st.get('of') if st.get('map') == digest and isinstance(st.get('of'), dict) else {}
+            self.areas_state = {'map': digest, 'of': {k: v for k, v in of.items() if isinstance(v, dict)},
+                                'issues': st.get('issues')}
+        return self.areas_state
+
+    def save_areas(self):
+        if self.areas_changed:
+            st = self.areas_state
+            st['of'] = {k: v for k, v in st['of'].items() if self.young(v.get('at'), 24 * 3600)}
+            write_json(self.areas_path, st)
+
+    def young(self, at, seconds):
+        t = parse_time(at)
+        return t is not None and 0 <= (self.w.now() - t).total_seconds() < seconds
+
+    def area_of_labels(self, labels):
+        """The area whose issue labels are among `labels`: one in focus first, else the map's order."""
+        have = {str(x).lower() for x in labels}
+        got = [a for a, r in self.cfg['areas'].items() if have & {x.lower() for x in r.get('labels') or []}]
+        return next((a for a in got if a in (self.cfg.get('focus') or [])), got[0] if got else None)
+
+    def area_of_paths(self, paths):
+        """The area that holds at least half of the changed paths (one CI file in a large app change does not make it
+        CI work). Of several such areas: one in focus first, then the one with the most paths, then the map's order."""
+        focus = self.cfg.get('focus') or []
+        best = None
+        for i, (a, r) in enumerate(self.cfg['areas'].items()):
+            globs = [glob_re(g) for g in r.get('paths') or []]
+            n = sum(any(g.fullmatch(p) for g in globs) for p in paths)
+            if n and n * 2 >= len(paths):
+                best = max(best or (False,), (a in focus, n, -i, a))
+        return best[3] if best else None
+
+    def judged_area(self, what, n, repo):
+        """(area or None, None) of a PR (its labels, else its changed paths) or an issue (its labels) by the area map,
+        or (None, why GitHub did not say). The map is the config's repository's: another repository's is unknown."""
+        if not self.cfg.get('areas') or not same_repo(repo, self.cfg.get('repo')):
+            return None, None
+        st, key = self.area_state(), f'{what}/{n}'
+        old = st['of'].get(key)
+        if old and self.young(old.get('at'), AREA_TTL_S):
+            return old.get('area'), None
+        if key not in self.area_unread:
+            try:
+                d = self.w.gh([what, 'view', str(n), '-R', repo, '--json', 'files,labels' if what == 'pr' else 'labels'])
+                area = self.area_of_labels([x['name'] for x in d['labels']])
+                if area is None and what == 'pr':
+                    area = self.area_of_paths([x['path'] for x in d['files']])
+                st['of'][key] = {'area': area, 'at': iso(self.w.now())}
+                self.areas_changed = True
+                return area, None
+            except Exception as e:  # noqa: BLE001 - GitHub down: an older answer stands, else nothing is known
+                self.area_unread[key] = f'its area is unknown while {what} #{n} is unreadable ({str(e)[:120]})'
+        return (old.get('area'), None) if old else (None, self.area_unread[key])
+
+    def item_area(self, it):
+        """(area or None, None) or (None, why GitHub did not say): the item's own `area`, else its pull requests'
+        (autostep, pr, prs, readyWhen), else its issue's. Of several, one in focus first. A pull request whose merge it
+        only waits for says something about it only when it names nothing of its own."""
+        if isinstance(it.get('area'), str) and it['area']:
+            return it['area'], None
+        repo = it.get('autostep') and self.mark_repo(it) or self.item_repo(it)
+        rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
+        mark = it.get('autostep') if isinstance(it.get('autostep'), dict) else {}
+        asks = [('pr', n) for n in [mark.get('pr'), it.get('pr')]
+                + (it['prs'] if isinstance(it.get('prs'), list) else [])]
+        dep, issue = [('pr', rw.get('pr'))], [('issue', it.get('issue'))]
+        asks += issue if rw.get('type') == 'pr-merged' else dep + issue
+        first = unread = None
+        for what, n in dict.fromkeys([x for x in asks if pr_number_ok(x[1])] or [x for x in dep if pr_number_ok(x[1])]):
+            area, why = self.judged_area(what, n, repo)
+            if area in (self.cfg.get('focus') or []):
+                return area, None
+            first, unread = first or area, unread or why
+        return (None, unread) if unread else (first, None)
+
+    def off_focus(self, it):
+        """(False, None) when the item may start under the focus (none set: always), (True, why) when it is outside
+        it, or (None, why) while GitHub does not say."""
+        focus = self.cfg.get('focus')
+        if not focus:
+            return False, None
+        area, unread = self.item_area(it)
+        if area in focus:
+            return False, None
+        if unread:
+            return None, unread
+        return True, (f'area {area} is not in the focus' if area else 'its area is unknown (no "area", and none from '
+                      'its PR\'s paths or its issue\'s labels), so it is not in the focus') + f' ({", ".join(focus)})'
+
+    def release_held(self):
+        """Moves the held items that the focus allows now back into the queue, their age kept. A link, then a remove:
+        never over a queue file, and a stop between the two is finished by the next run."""
+        for path in self.queue_files(self.held_dir):
+            name = os.path.basename(path)
+            target = os.path.join(self.q, name)
+            if self.cfg.get('focus'):
+                try:
+                    it = read_json(path)
+                except (OSError, ValueError):
+                    it = None
+                if not isinstance(it, dict):
+                    self.note(f'held/{name}', f'held/{name} is not a JSON object: it stays held')
+                    continue
+                if self.off_focus(it)[0] is not False:
+                    continue
+            try:
+                os.link(path, target)
+            except FileExistsError:
+                if not os.path.samefile(path, target):
+                    self.note(f'held/{name}', f'held/{name} stays held: the queue has another item with that id')
+                    continue
+            os.remove(path)
+            self.log(f'released {name[:-5]} from held/: {"in the focus now" if self.cfg.get("focus") else "no focus"}')
+
+    def hold_unfocused(self, pinned):
+        """With a focus, moves each queue item outside it to held/ (logged by the move, so once). Never one whose start
+        is under way. While GitHub does not say an item's area it waits in the queue (focus_unread)."""
+        if not self.cfg.get('focus'):
+            return
+        for path in self.queue_files():
+            name = os.path.basename(path)
+            iid = name[:-5]
+            if iid in pinned or iid in self.batched or os.path.exists(os.path.join(self.started_dir, name)):
+                continue
+            it, refused = self.read_item(path)
+            if refused:
+                continue           # collect_queue says why
+            off, why = self.off_focus(it)
+            held = os.path.join(self.held_dir, name)
+            if off and os.path.exists(held) and not same_file_item(held, path):
+                self.focus_unread[iid] = f'{why}, and held/{name} is another item with that id: rename one of them'
+            elif off:
+                os.makedirs(self.held_dir, exist_ok=True)
+                os.replace(path, held)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)      # a release stopped half-way: two names of one file, which a rename leaves both
+                self.log(f'held {iid}: {why}; moved to {self.held_dir}, back once the focus allows it')
+            elif why:
+                self.focus_unread[iid] = why
+                self.unjudged.append(it)
+
+    # --- one pull request per area: the issues a backlog pick takes ------------------------------------------
+    def open_work(self, started, fresh=False):
+        """(open issues [[number, title, labels]], the issue numbers open pull requests name), kept ISSUES_TTL_S. Read
+        again at once when a writer of a pick ended (`fresh`: one whose result is judged now): the pull request it
+        opened is not in the older list."""
+        st, repo = self.area_state(), self.cfg.get('repo')
+        live = sorted(str(r.get('id')) for r in started
+                      if r.get('issues') and r.get('taskId') in self.live_tasks)
+        old = st['issues'] if isinstance(st['issues'], dict) else {}
+        if fresh or not (old.get('repo') == repo and old.get('live') == live
+                         and self.young(old.get('at'), ISSUES_TTL_S)):
+            issues = self.w.gh(['issue', 'list', '-R', repo, '--state', 'open', '--limit', '1000',
+                                '--json', 'number,title,labels'])
+            prs = self.w.gh(['pr', 'list', '-R', repo, '--state', 'open', '--limit', '1000',
+                             '--json', 'number,title,body'])
+            named = {int(n) for p in prs for m in ISSUE_REF_RE.findall(p.get('body') or '')
+                     for n in re.findall(r'\d+', m)}
+            named |= {int(n) for p in prs for n in re.findall(r'#(\d+)', p.get('title') or '')}
+            old = st['issues'] = {'repo': repo, 'live': live, 'at': iso(self.w.now()), 'named': sorted(named), 'open': [
+                [i['number'], i['title'], [x['name'] for x in i['labels']]] for i in issues]}
+            self.areas_changed = True
+        return old['open'], set(old['named'])
+
+    def read_left_out(self):
+        """left-out.json: {repo, runs: [task ids judged already], issues: {"12": {times, at, run, why, thread,
+        labels}}}: the open issues a pick's run left out. A missing or broken file, or another repository's, is empty."""
+        try:
+            st = read_json(self.left_out_path)
+        except (OSError, ValueError):
+            st = None
+        if not isinstance(st, dict) or st.get('repo') != self.cfg.get('repo'):
+            st = {}
+        rows = st.get('issues') if isinstance(st.get('issues'), dict) else {}
+        return {'repo': self.cfg.get('repo'), 'runs': st['runs'] if isinstance(st.get('runs'), list) else [],
+                'issues': {k: v for k, v in rows.items() if k.isdigit() and isinstance(v, dict)
+                           and type(v.get('times')) is int and parse_time(v.get('at'))}}
+
+    def pick_again(self, row):
+        """When a pick may take a left-out issue again, in words; None when it may now."""
+        if row['times'] >= int((self.cfg.get('writerBatch') or {}).get('maxPicks') or PICKS_MAX):
+            return 'not picked again until its labels change'
+        if self.young(row['at'], PICK_RETRY_S):
+            return f'not picked again before {iso(parse_time(row["at"]) + datetime.timedelta(seconds=PICK_RETRY_S))}'
+        return None
+
+    def note_left_out(self, st, started, ended, issues, named):
+        """Judges each ended run of a pick once (`ended`): an issue of it that is still open and that no open pull
+        request names was left out. That is written down with the reason and counted (a run that failed is not counted,
+        but the issue waits the same time). Work on it, or its closing, forgets it; changed labels start the count
+        again. Returns the numbers no pick takes now."""
+        labels = {str(n): sorted(x) for n, _, x in issues}
+        rows = {k: v if v.get('labels') == labels[k] else dict(v, times=0, labels=labels[k])
+                for k, v in st['issues'].items() if k in labels and int(k) not in named}
+        status = {c.get('taskId'): c.get('status') for c in self.children_now}
+        lines = []
+        for rec in sorted(ended, key=lambda r: str(r.get('startedAt'))):
+            how = status.get(rec.get('taskId'))
+            failed = how in SETTLED and how != 'completed'
+            end = f'was {how}' if how in ('cancelled', 'interrupted') else 'failed' if failed else 'ended'
+            why = f'its run {rec.get("id")} {end} and no open pull request names it'
+            for k in sorted({str(n) for n in rec['issues']} & set(labels), key=int):
+                if int(k) in named:
+                    continue
+                rows[k] = {'times': (rows[k]['times'] if k in rows else 0) + (not failed), 'at': iso(self.w.now()),
+                           'run': rec.get('id'), 'why': why, 'thread': rec.get('childThreadId'), 'labels': labels[k]}
+                lines.append(f'left out #{k}: {why} (its result says why: thread {rec.get("childThreadId")}); '
+                             + self.pick_again(rows[k]))
+        kept = {r.get('taskId') for r in started}
+        new = dict(st, issues=rows, runs=[t for t in st['runs'] if t in kept] + [r.get('taskId') for r in ended])
+        if new != st:
+            write_json(self.left_out_path, new)
+        for line in lines:
+            self.log(line)
+        return {int(k) for k, v in rows.items() if self.pick_again(v)}
+
+    def take_issues(self, it):
+        """None once a pick's run `it` has its area (its own, else the first in focus, else the first of the map, that
+        has any), that area's open issues up to writerBatch.maxIssues and a brief that asks for ONE pull request for
+        all of them; else why it has none. An issue that an open pull request, another item or a run under way names
+        is left out, and so is one with a writerBatch.skipLabels label or that earlier runs left out (pick_again)."""
+        areas, conf = self.cfg.get('areas') or {}, self.cfg.get('writerBatch') or {}
+        names = [it['area']] if it.get('area') else self.cfg.get('focus') or list(areas)
+        if not areas:
+            return 'it picks issues by area, and the config has no "areas"'
+        started = list(self.started_records().values())
+        left = self.read_left_out()
+        ended = [r for r in started if isinstance(r.get('issues'), list) and r.get('taskId') not in left['runs']
+                 and r.get('taskId') not in self.live_tasks and not self.young(r.get('startedAt'), BATCH_FRESH_S)]
+        try:
+            issues, taken = self.open_work(started, fresh=bool(ended))
+        except Exception as e:  # noqa: BLE001 - GitHub down: the next run asks again
+            return f'the open issues are unreadable ({str(e)[:120]})'
+        parked = self.note_left_out(left, started, ended, issues, taken)
+        taken |= set(self.busy_prs(self.children_now, self.cfg.get('repo'), issues=True))
+        for rec in started:
+            if isinstance(rec.get('issues'), list) and (rec.get('taskId') in self.live_tasks
+                                                        or self.young(rec.get('startedAt'), BATCH_FRESH_S)):
+                taken.update(rec['issues'])
+        skip, cap = {x.lower() for x in conf.get('skipLabels') or []}, int(conf.get('maxIssues') or WRITER_BATCH_MAX)
+        waits = []
+        for area in names:
+            want = {x.lower() for x in areas.get(area, {}).get('labels') or []}
+            got = sorted((n, title) for n, title, labels in issues if n not in taken
+                         and want & {x.lower() for x in labels} and not skip & {x.lower() for x in labels})
+            waits += [n for n, _ in got if n in parked]
+            got = [x for x in got if x[0] not in parked]
+            if got:
+                break
+        else:
+            return f'no open issue without work under way in {", ".join(names)}' + (
+                f' (left out by earlier runs: {", ".join(f"#{n}" for n in sorted(set(waits)))})' if waits else '')
+        more, got = len(got) - cap, got[:cap]
+        with open(it['brief'], encoding='utf-8', errors='replace') as f:
+            rules = f.read()
+        text = (f'{rules.rstrip()}\n\n-----\nTASK: one pull request for the area `{area}` of {self.cfg.get("repo")}. It '
+                f'takes these {len(got)} open issues:\n\n'
+                + ''.join(f'- #{n}: {" ".join(str(title).split())[:160]}\n' for n, title in got)
+                + '\nRead each issue on GitHub first. Open ONE pull request for the whole area and fold every item above '
+                'into it, also the small ones: never one pull request per issue. Stop at this list'
+                + (f' (the cap; {more} more open in this area come in a later run)' if more > 0 else '')
+                + ': take no other issue. Name every issue in the pull request\'s description, with a closing word only '
+                'when it is finished. Leave out an issue that is closed by now, that needs an owner decision or that '
+                'does not fit one reviewable pull request, and say which and why.\n')
+        brief = os.path.join(self.q, 'briefs', it['id'] + '.md')
+        self.write_brief(brief, text)
+        it.update(area=area, issues=[n for n, _ in got], brief=brief,
+                  title=number_title(f'{it["title"][:40]}, area {area}', [n for n, _ in got]))
+        if any(glob_re(g).fullmatch(WORKFLOWS_PATH + 'x.yml') for g in areas[area].get('paths') or []):
+            it['needs'] = ['workflowPush']       # its writer may change a workflow: a push another machine is refused
+        return None
+
+    def write_brief(self, path, text):
+        with contextlib.suppress(OSError, UnicodeError):
+            with open(path, encoding='utf-8') as f:
+                if f.read() == text:
+                    return           # waiting for a slot: a quiet run writes nothing
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + '.tmp', 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(path + '.tmp', path)
+
+    # --- one lens run per area ---------------------------------------------------------------------------------
+    def read_batched(self):
+        """The lens items a left-over start already asked for as part of its run: they never start on their own."""
+        for path in self.markers():
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                it = read_json(path)['item']
+                self.batched.update({m['id']: it['id'] for m in it.get('batch') or []})
+
+    def fold_lenses(self, lead, rest, pinned, asked):
+        """Folds into a lens item that has a machine to go to the other ready ones (`rest`, in their order) of the same
+        lens and area, whatever round each is in, up to lensBatch.maxPrs pull requests (its `batch`). Only items that
+        would start the same way (parent, repository, account, model, the machines they can go to, ...) share a run; an
+        item without `lens` or a known area runs alone. `asked`: the lead as it was queued (`lead` itself, or what it is
+        the usage fallback of): the others are compared with that, and their run falls back with it."""
+        cap = int((self.cfg.get('lensBatch') or {}).get('maxPrs') or LENS_BATCH_MAX)
+        own = ('id', 'title', 'brief', 'priority', 'readyWhen', 'autostep', 'pr', 'prs', 'issue', 'area')
+        alike = lambda it: [self.item_repo(it), {k: v for k, v in it.items() if k not in own}]  # noqa: E731
+        goes = lambda it: [n for n in self.cfg['machines'] if self.fits(it, n)]  # noqa: E731
+        rest = [it for it in rest if it['kind'] == 'lens' and it['id'] not in pinned and it['id'] not in self.stopped
+                and it['id'] not in self.batched and alike(it) == alike(asked) and lens_pr(it)[0]]
+        if cap < 2 or not rest or not self.cfg.get('areas') or not lead.get('lens') or not lens_pr(lead)[0]:
+            return
+        area = self.item_area(lead)[0]
+        if not area:
+            return
+        run, to, asks = [lead], goes(lead), goes(asked)
+        for it in rest:
+            if len(run) == cap:
+                break
+            if lens_pr(it)[0] in [lens_pr(m)[0] for m in run] or self.item_area(it)[0] != area or self.ready(it) \
+                    or goes(it) != asks:
+                continue
+            longer = self.batch_brief(area, run + [it])
+            if longer is not None and len(longer) <= BATCH_CHARS:
+                run.append(it)
+        brief = os.path.join(self.q, 'briefs', lead['id'] + '.batch.md')
+        while len(run) > 1:      # a machine's preamble may leave less room than BATCH_CHARS: then fewer share the run
+            self.write_brief(brief, self.batch_brief(area, run))
+            if goes(dict(lead, brief=brief)) == to:
+                break
+            run.pop()
+        if len(run) == 1:
+            return
+        self.batched.update({m['id']: lead['id'] for m in run[1:]})
+        prs = [lens_pr(m)[0] for m in run]
+        # `own`: what the first item itself says, for its started record (`add` compares a retry with it)
+        lead.update(own={'title': lead['title'], 'brief': lead['brief']}, batch=[dict(m) for m in run[1:]], batchPrs=prs,
+                    brief=brief, title=number_title(f'lens {lead["lens"]}, area {area}', prs))
+
+    def batch_brief(self, area, run):
+        """One brief for the lens items of `run`: every pull request with its own part, then what all their briefs end
+        with (the rules) once. None when a brief cannot be read."""
+        try:
+            briefs = []
+            for it in run:
+                with open(it['brief'], encoding='utf-8') as f:
+                    briefs.append(f.read().rstrip('\n').split('\n'))
+        except (OSError, UnicodeError):
+            return None
+        same = 0
+        while all(len(b) > same and b[-1 - same] == briefs[0][-1 - same] for b in briefs):
+            same += 1
+        prs = [(n, f'#{n} at ' + (f'head {head}' if head else 'its head now')) for n, head in map(lens_pr, run)]
+        text = (f'One lens run, lens {run[0]["lens"]}, for {len(run)} pull requests of the area `{area}`: '
+                + ', '.join(f'#{n}' for n, _ in prs) + '.\n'
+                'Read each one at exactly its head:\n' + ''.join(f'- {at}\n' for _, at in prs)
+                + 'Post ONE lens comment per pull request, on that pull request and for its head, in the form asked for '
+                'below. Never one comment for several: the merge gate reads each pull request\'s own comments. Judge each '
+                'on its own. One that closed or whose head moved gets no comment: say so in your result and go on.\n')
+        for (_, at), b in zip(prs, briefs):
+            text += f'\n===== {at} =====\n' + '\n'.join(b[:len(b) - same]).strip('\n') + '\n'
+        return text + ('\n===== for every pull request above =====\n' + '\n'.join(briefs[0][-same:]) + '\n' if same else '')
+
+    def finish_batch(self, it, rec):
+        """After a batch's first item started: each other item gets its own started record with the same task
+        (`batchOf`: the first) and leaves the queue, so its round counts as run. Done again after a stop half-way."""
+        for m in it.get('batch') or []:
+            with_task = {k: rec[k] for k in ('taskId', 'childThreadId', 'machine', 'requestId', 'parentThreadId',
+                                             'startedAt', 'chosenModel') if k in rec}
+            write_json(os.path.join(self.started_dir, m['id'] + '.json'), dict(m, **with_task, batchOf=it['id']))
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(self.q, m['id'] + '.json'))
+
+    def note_batched(self):
+        """Why a lens item still queued is not asked for by itself: the item its run goes with is named."""
+        for iid, lead in sorted(self.batched.items()):
+            if os.path.exists(os.path.join(self.q, iid + '.json')):
+                self.note(f'item/{iid}.json', f'waiting {iid}: it starts in one lens run with {lead}')
 
     # --- fix-red writers -------------------------------------------------------------------------------------
     def fix_red_cfg(self):
@@ -2209,7 +2689,7 @@ class Filler:
         for iid, head in sorted(known.items()):
             if not FIX_RED_RE.match(str(iid)):
                 continue
-            if os.path.exists(os.path.join(self.q, iid + '.json')) or iid in pinned:
+            if any(os.path.exists(os.path.join(d, iid + '.json')) for d in (self.q, self.held_dir)) or iid in pinned:
                 out[iid] = head
                 continue
             if os.path.exists(os.path.join(self.started_dir, iid + '.json')) or \
@@ -2255,7 +2735,7 @@ class Filler:
         if fr is None:
             return
         pinned = self.pinned()
-        for iid, it, path in self.raw_items(self.q):
+        for iid, it, path in self.raw_items(self.q) + self.raw_items(self.held_dir):
             ref, fx = fix_red_pr(iid, self.cfg.get('repo')), it.get('fixRed')
             if not ref or not isinstance(fx, dict) or iid in pinned:
                 continue                  # not ours, or being started: left alone
@@ -2302,6 +2782,10 @@ class Filler:
                     stuck[sk] = old[sk]
                 continue
             if not conclusion:
+                continue
+            off = self.off_focus({'pr': n, 'repo': repo})[1]
+            if off:
+                self.note(key, f'not queueing a fix-red writer for {pr}: {off}')
                 continue
             head = p['head']
             iid = f'fix-red-{repo.replace("/", ".", 1) + "-" if other else ""}{n}-{head[:7]}'
@@ -2491,7 +2975,7 @@ class Filler:
                 continue
             rows.append((row['number'], row['head'], row['step'], row))
         self.cancel_stale(a, st, {n: (head, step) for n, head, step, _ in rows}, bool(ans.get('cut')))
-        busy = self.busy_prs(children, a['repository'])
+        busy = self.busy_prs(children, a['repository'])    # with held/: work the focus parked still comes first
         for n, head, step, row in rows:
             key = step_key(n, head, step)
             t = step['type']
@@ -2502,6 +2986,12 @@ class Filler:
                 self.take_label(a, n, head, step)   # asked again until it is off: taking a label off twice is harmless
                 continue
             if t != 'lens' and key in st['done']:
+                continue
+            # A step that starts work waits for the focus (not marked done: it is taken once the focus allows it);
+            # the ready label starts nothing.
+            off = None if t == 'label' else self.off_focus({'pr': n, 'repo': a['repository']})[1]
+            if off:
+                self.note(f'autostep/{n}', f'autostep #{n}: {t} {head[:7]} waits: {off}')
                 continue
             items, why = self.step_items(a, n, head, step, row, key, st, now)
             if why:
@@ -2617,15 +3107,16 @@ class Filler:
 
     def item_exists(self, iid):
         return any(os.path.exists(os.path.join(d, iid + '.json'))
-                   for d in (self.q, self.started_dir, self.inflight_dir))
+                   for d in (self.q, self.started_dir, self.inflight_dir, self.held_dir))
 
-    def busy_prs(self, children, repo):
-        """{pr: names of the work in flight for it}: queue and backlog items, starts without a clear answer, live
+    def busy_prs(self, children, repo, issues=False):
+        """{pr: names of the work in flight for it}: queue, held and backlog items, starts without a clear answer, live
         children (a live child the filler started is named by its item id) and lens-watch files. An item names a
         pull request by its `pr`/`prs`, readyWhen or autostep field, every `#n`/`PR n`/`pull/n` in its title, and
         every number segment of its id (`w-fix-1270`, `rebase-1270-<head7>`): one dedupe by number, whoever queued
         it (catch-up-rebase names its items the same way). An item whose own `repo` is not `repo` (autostep's)
-        names none of its pull requests."""
+        names none of its pull requests. A held item waits for the focus and is still to be done, so it counts as a
+        queued one does; one that cannot be read counts by its id. `issues`: an item's `issue` counts too (picks)."""
         out = {}
         known = self.known_repos()
 
@@ -2647,8 +3138,11 @@ class Filler:
                 got.add(mark['pr'])
             if pr_number_ok(it.get('pr')):
                 got.add(it['pr'])
-            if isinstance(it.get('prs'), list):
-                got.update(x for x in it['prs'] if pr_number_ok(x))
+            for k in ('prs', 'issues', 'batchPrs'):
+                if isinstance(it.get(k), list):
+                    got.update(x for x in it[k] if pr_number_ok(x))
+            if issues:
+                got.update(x for x in [it.get('issue')] if pr_number_ok(x))
             got.update(int(m) for m in PR_REF_RE.findall(without_other_repos(it.get('title'), repo, known)))
             got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))
             if rw.get('type') == 'pr-merged' and pr_number_ok(pr):
@@ -2658,13 +3152,17 @@ class Filler:
                     got.discard(c['pr'])
             return got
 
-        for d in (self.q, self.backlog_dir):
+        for d in (self.q, self.backlog_dir, self.held_dir):
             for path in self.queue_files(d):
+                iid = os.path.basename(path)[:-5]
                 try:
-                    iid = os.path.basename(path)[:-5]
-                    add(prs_of(read_json(path), iid), iid)
-                except (OSError, ValueError, AttributeError):
-                    pass
+                    it = read_json(path)
+                except (OSError, ValueError):
+                    it = None
+                if d == self.held_dir and not isinstance(it, dict):
+                    it = {}
+                with contextlib.suppress(AttributeError):
+                    add(prs_of(it, iid), iid)
         for path in self.queue_files(self.inflight_dir):
             try:
                 it = read_json(path)['item']
@@ -2688,11 +3186,11 @@ class Filler:
         return out
 
     def cancel_stale(self, a, st, now_steps, cut):
-        """Moves queued autostep items to the cancelled folder when their head is no longer the pull request's head,
-        or the pull request is closed, a draft or labelled hands-off (or gone from a whole sweep). Items of earlier
+        """Moves queued (or held) autostep items to the cancelled folder when their head is no longer the pull request's
+        head, or the pull request is closed, a draft or labelled hands-off (or gone from a whole sweep). Items of earlier
         steps of the same head stay: they are still that head's work (a second reviewer, say). Never an item whose
         start is under way."""
-        for path in self.queue_files():
+        for path in self.queue_files() + self.queue_files(self.held_dir):
             try:
                 it = read_json(path)
             except (OSError, ValueError):
@@ -2725,6 +3223,8 @@ class Filler:
                         raise
                     shutil.copy2(path, target)   # another mount: copy, then the queue file goes
                     os.remove(path)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)   # a release stopped half-way: two names of one file, which a rename leaves both
             except OSError as e:
                 self.note(f'autostep/cancel/{iid}', f'autostep: could not cancel {iid} ({e.strerror})')
                 continue
@@ -2761,7 +3261,7 @@ class Filler:
         settled = st.setdefault('settled', {})
 
         def state(iid):
-            if any(os.path.exists(os.path.join(d, iid + '.json')) for d in (self.q, self.inflight_dir)):
+            if any(os.path.exists(os.path.join(d, iid + '.json')) for d in (self.q, self.inflight_dir, self.held_dir)):
                 return 'queued'
             path = os.path.join(self.started_dir, iid + '.json')
             if not os.path.exists(path):
@@ -2823,7 +3323,8 @@ class Filler:
                         return None, f'an item id the filler cannot use ({iid[:60]})'
                     it = {'id': iid, 'kind': 'lens', 'role': 'review',
                           'title': f'#{n} auto lens {lens} r{step["round"]} {r["tag"]} {h7}',
-                          'priority': prio.get('lens', 0), 'readyWhen': {'type': 'none'}, 'autostep': mark}
+                          'priority': prio.get('lens', 0), 'readyWhen': {'type': 'none'}, 'autostep': mark,
+                          'lens': lens}
                     for k in ('account', 'model', 'effort'):     # no machine list: memory places it (#882)
                         if r.get(k) is not None:
                             it[k] = r[k]
@@ -3018,6 +3519,8 @@ class Filler:
                     except (OSError, ValueError):
                         continue
                     if isinstance(r, dict):     # one that is not an object: the recovery check says so
+                        if r.get('batchOf'):
+                            continue     # one task, one record: the batch's first item stands for all of them
                         out[r.get('taskId')] = r
         return out
 
@@ -4431,6 +4934,8 @@ class Filler:
             rec.pop('machines', None)
             if 'machines' in asked:
                 rec['machines'] = asked['machines']
+        if it.get('batch'):
+            rec.update(rec.pop('own'), batch=[m['id'] for m in it['batch']])
         if tc is not None or ans_inst is not None or ans_model is not None or ans_options is not None:
             rec['account'] = instance
             rec['provider'] = provider
@@ -4442,6 +4947,7 @@ class Filler:
                 rec.pop('effort', None)
         write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
         record_run_ledger(self.ledger_path, build_run_ledger_entry(rec))
+        self.finish_batch(it, rec)
         if intent.get('keep') and it.get('backlog'):
             self.prune_runs(it['backlog'])
         if not intent.get('keep'):
@@ -4455,7 +4961,8 @@ class Filler:
         frm = ' from the backlog' if it.get('backlog') else ''
         tier_info = f' [{jk}: {provider}/{model or "default"}{f"/{effort}" if effort else ""}]' if tc else ''
         self.log(f'started {it["id"]}{frm} on {intent["machine"]} as {instance}{tier_info}{skipped}: task '
-                 f'{ans["taskId"]} ({it["kind"]}, "{it["title"][:80]}")')
+                 f'{ans["taskId"]} ({it["kind"]}, "{it["title"][:80]}")'
+                 + (f'; one run for {", ".join(m["id"] for m in it["batch"])} too' if it.get('batch') else ''))
 
     def prune_runs(self, bid):
         """Keeps the newest KEEP_RUNS records of a repeating item's runs: the newest is its last run (the live and
@@ -4558,6 +5065,7 @@ class Filler:
                     done_rec = None
                 if isinstance(done_rec, dict) and done_rec.get('requestId') == intent.get('requestId'):
                     record_run_ledger(self.ledger_path, build_run_ledger_entry(done_rec))
+                    self.finish_batch(intent['item'], done_rec)
                     if intent.get('keep') and intent['item'].get('backlog'):
                         self.prune_runs(intent['item']['backlog'])
                     if not intent.get('keep'):
@@ -4629,6 +5137,11 @@ class Filler:
                 shutil.move(path, cancelled)
                 self.log(f'not starting {name[:-5]}: it was cancelled; moved to {cancelled}')
                 continue
+            if name[:-5] in self.focus_unread:
+                self.note(f'item/{name}', f'waiting {name[:-5]}: {self.focus_unread[name[:-5]]}')
+                continue
+            if name[:-5] in self.batched:
+                continue       # being started as part of another item's run
             try:
                 mtime = os.path.getmtime(path)
             except OSError:
@@ -4687,6 +5200,11 @@ class Filler:
             if exp is not None and self.w.now() >= exp:
                 self.note(key, f'not starting backlog/{name}: it expired at {it["expires"]}; delete it')
                 continue
+            out, off = (False, None) if it.get('pick') and not it.get('area') else self.off_focus(it)
+            if off:
+                self.unjudged += [it] if out is None else []
+                self.note(key, f'waiting backlog/{name}: {off}')
+                continue
             rep = it.get('repeat')
             clash = self.runs_named_like(bid, others) if rep is not None else []
             if clash:
@@ -4726,6 +5244,12 @@ class Filler:
             items.append((run, mtime, key, path, keep))
         return items, run_ids
 
+    def waiting_work(self, it, wanted):
+        """Queued but not ready: work for each machine it may run on, so no idle alarm there."""
+        for name in it.get('machines') or self.cfg['machines']:
+            if self.takes(name, it['kind']):
+                wanted.setdefault(name, set()).add(it['kind'])
+
     def fill(self, items, counts, pinned, full, wanted):
         """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
         per machine, the kinds of the items that could run there, ready or still waiting (the idle alarm reads
@@ -4735,13 +5259,12 @@ class Filler:
         backing = []
         machines = set(self.cfg['machines'])
 
-        def waits(it):      # queued but not ready: work for each machine it may run on, so no idle alarm there
-            for name in it.get('machines') or machines:
-                if self.takes(name, it['kind']):
-                    wanted.setdefault(name, set()).add(it['kind'])
-        for it, _, key, src, keep in items:
+        waits = lambda it: self.waiting_work(it, wanted)  # noqa: E731
+        for at, (it, _, key, src, keep) in enumerate(items):
             if machines <= full | set(self.offline):
                 break
+            if it['id'] in self.batched:
+                continue      # it goes with another item's run
             if it['id'] in self.stopped:
                 m, _, p = self.stopped[it['id']]
                 self.note(key, f'waiting {it["id"]}: its start on {m} is stopped until someone deletes {p}')
@@ -4758,6 +5281,11 @@ class Filler:
                 self.note(key, f'waiting {it["id"]}: {hold}; kept')
                 continue      # only this parent's items wait: the others start as before
             why = self.ready(it)
+            if not why and it.get('pick'):
+                why = self.take_issues(it)
+                if why:
+                    self.note(key, f'waiting {it["id"]}: {why}')
+                    continue      # nothing to pick: no work, so the idle alarm may say so
             if not why and it['kind'] == 'lens':
                 try:
                     self.lens_post_format(it)
@@ -4815,6 +5343,8 @@ class Filler:
             # alone (no reading there: an older T3), the item's (or the config's) order, as before.
             if all(left is not None for left, _, _ in ranked):
                 ranked.sort(key=lambda x: (-x[0], x[1]))
+            if ranked and it['kind'] == 'lens':
+                self.fold_lenses(it, [x[0] for x in items[at + 1:]], pinned, asked)
             if job_kind_of(it) is not None:
                 self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
                 continue
@@ -5124,10 +5654,13 @@ class Filler:
             # What a person acts on first, the stopped markers next (cut whole), the waiting repeats last (cut).
             # Room is kept for the first repeat, so "below" is said only when one is shown whole.
 
+            held = len(self.queue_files(self.held_dir))
+            outside = f'; {held} held outside the focus ({", ".join(self.cfg.get("focus") or [])})' if held else ''
+
             def alarm(empty, keep=0):
                 text = ('[slot filler] slots idle: '
                         + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}' for n in ripe)
-                        + empty + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
+                        + empty + outside + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
                 return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)
             first = f' Repeats waiting: {waits[0]}.' if waits else ''
             text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits
@@ -5184,11 +5717,12 @@ class Filler:
             self.note('modelTiers/config', f'modelTiers config invalid: {self.model_tiers_error}')
         for jk, err in sorted(self.tier_errors.items()):
             self.note(f'modelTiers/{jk}', f'modelTiers.{jk} invalid ({err}); items using it will be refused')
-        children = self.children()
+        self.children_now = children = self.children()
         self.read_offline(self.pinned())
         if self.recover():
             self.parents = {k: v for k, v in self.parents.items() if v['gone']}   # ask again, gone stays gone
-            children = self.children()
+            self.children_now = children = self.children()
+        self.release_held()        # first: what queues items below then sees the released ones
         self.render_lenses()
         # Slots are counted from T3's live children (never from started/ files, which only give a child's kind).
         self.live_tasks = {c.get('taskId') for c in children if c.get('live', c.get('status') not in SETTLED)}
@@ -5210,6 +5744,8 @@ class Filler:
         # has answered it, so a task its first try made is a live child in T3 and is counted there.
         for name in self.pinned(stopped=False).values():
             counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+        self.read_batched()
+        self.hold_unfocused(pinned)
         self.seen = self.queue_marks()
         queue = self.collect_queue()
         queued = {os.path.basename(p)[:-5] for p in self.queue_files()}
@@ -5225,7 +5761,11 @@ class Filler:
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
+        self.note_batched()
+        for it in self.unjudged:
+            self.waiting_work(it, wanted)
         self.idle_check(counts, wanted)
+        self.save_areas()
 
 
 def run_once(cfg, world=None):
@@ -5324,6 +5864,12 @@ def status(cfg, world=None, out=None):
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
+    held = [os.path.basename(p)[:-5] for p in f.queue_files(f.held_dir)]
+    if cfg.get('focus') or held:
+        print(f'focus: {", ".join(cfg.get("focus") or []) or "none (everything)"}; held outside it: '
+              f'{", ".join(held) or "none"}', file=out)
+    for k, row in sorted(f.read_left_out()['issues'].items(), key=lambda x: int(x[0])):
+        print(f'left out #{k}: {row.get("why")}; {f.pick_again(row) or "the next pick may take it"}', file=out)
     inflight = sorted(f.pinned(stopped=False).items())
     print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)
@@ -5664,14 +6210,14 @@ ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, a
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
-              'isolation', 'capacityMb', 'pr', 'prs', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
+              'isolation', 'capacityMb', 'pr', 'prs', 'issue', 'area', 'lens', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
               'otherReviewerFamily', 'soleReviewer') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
 # cannot tell these from the item's, so same_started does not compare them (account: only that it is one of the item's).
 START_PICKS = ('account', 'provider', 'model', 'effort')
 # ... but a start records what the item asked for of these in `itemAsked`, so a retry is compared with that.
 ITEM_ASKED, ITEM_ASKED_FIELDS = 'itemAsked', ('provider', 'model', 'effort')
-ADD_BACKLOG_FIELDS = ('repeat', 'expires')
+ADD_BACKLOG_FIELDS = ('repeat', 'expires', 'pick')
 ISOLATIONS = ('shared', 'worktree')
 
 
@@ -5713,6 +6259,12 @@ def add_problem(f, it, backlog):
                 f'token scopes, as last measured in {f.caps_path})')
     if os.path.exists(os.path.join(f.inflight_dir, name)):
         return f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}): use a new id'
+    if 'issue' in it and not pr_number_ok(it['issue']):
+        return '"issue" must be a whole number above 0'
+    if it.get('area') and f.cfg.get('areas') and it['area'] not in f.cfg['areas']:
+        return f'"area" {it["area"]} is not in the config\'s "areas" ({", ".join(f.cfg["areas"])})'
+    if os.path.exists(os.path.join(f.held_dir, name)):
+        return f'held/{name} exists (an item outside the focus): use a new id, or change that file'
     queue_ids = {os.path.basename(p)[:-5] for p in f.queue_files()}
     backlog_paths = f.queue_files(f.backlog_dir)
     backlog_ids = {os.path.basename(p)[:-5] for p in backlog_paths}
@@ -5768,6 +6320,13 @@ def lacks_workflow_known(f, name):
 def same_item(path, item):
     try:
         return read_json(path) == item
+    except (OSError, ValueError):
+        return False
+
+
+def same_file_item(a, b):
+    try:
+        return same_item(a, read_json(b))
     except (OSError, ValueError):
         return False
 
@@ -5858,6 +6417,9 @@ def add_locked(cfg, text, backlog, check, world, out, err):
     if not why and os.path.exists(marker) and same_item(path, raw):
         # a retry while its start is in flight (T3's answer was unclear): the same item, nothing to do
         print(f'{iid}: a start of it is in flight, the same item ({path})', file=out)
+        return 0
+    if not why and not backlog and same_item(os.path.join(f.held_dir, iid + '.json'), raw):
+        print(f'{iid}: already there, held outside the focus ({f.held_dir})', file=out)
         return 0
     why = why or add_problem(f, it, backlog)
     if why:
