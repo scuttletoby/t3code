@@ -22,6 +22,19 @@ import {
   type LensStartPost,
 } from "./lensStart.ts";
 import type { PacingTie } from "../pacingExemption.ts";
+import {
+  changedPaths,
+  covers,
+  failedTestText,
+  flakeIssues,
+  type IssueState,
+  judgeRedHead,
+  KNOWN_FLAKES_PATH,
+  parseKnownFlakes,
+  type RedCheck,
+  type RedHeadVerdict,
+  redPartOf,
+} from "./knownFlakes.ts";
 import type { ReviewBlock } from "./plan.ts";
 import { type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
 import { reviewBlockProblems } from "./reviewConfig.ts";
@@ -139,6 +152,10 @@ export interface LensStartWorld {
   readonly childRunning: (child: StoredChild) => Effect.Effect<boolean>;
   /** Starts one child through the delegate_task path (role `review`). */
   readonly start: (child: LensStartChild) => Effect.Effect<StartAnswer>;
+  /** The head's failed checks, each check's newest run (a red head's known-flake read); absent: never read. */
+  readonly readRedChecks?: (head: string) => Effect.Effect<ReadonlyArray<RedCheck>, LensReadError>;
+  /** An issue's state; null: GitHub does not know the number. */
+  readonly readIssue?: (number: number) => Effect.Effect<IssueState | null, LensReadError>;
   /** Registers the wait on the head's CI checks that starts the lenses (lens_start {afterCi}). */
   readonly waitForCi?: (args: {
     readonly number: number;
@@ -161,6 +178,11 @@ export interface LensStartRequest {
   /** The head the caller expects; another head is refused. */
   readonly head?: string | undefined;
   readonly afterCi?: boolean | undefined;
+  /**
+   * The head's CI ended red (the after-CI wait's wake): start only when every red part is a known flake
+   * (knownFlakes.ts). Merging still needs green.
+   */
+  readonly ciRed?: boolean | undefined;
 }
 
 export interface LensStartResult {
@@ -173,7 +195,11 @@ export interface LensStartResult {
     readonly taskId: string;
     readonly attempt: number;
   }>;
-  readonly running: ReadonlyArray<{ readonly requestId: string; readonly taskId: string | null }>;
+  readonly running: ReadonlyArray<{
+    readonly requestId: string;
+    readonly taskId: string | null;
+    readonly lens: string;
+  }>;
   readonly alreadyRead: ReadonlyArray<string>;
   readonly refused: ReadonlyArray<string>;
   /** Second reviewers whose provider is signed out, cannot run or is out of usage: not started, never swapped. */
@@ -181,6 +207,8 @@ export interface LensStartResult {
   /** What to tell the owner about `waiting`, on every answer with a wait; `next` says if an earlier one gave it. */
   readonly owner?: string;
   readonly notes: ReadonlyArray<string>;
+  /** With `ciRed`: whether the head is red only on known flakes; absent: refused before that was read. */
+  readonly red?: RedHeadVerdict;
   readonly waitId?: string;
   readonly next: string;
 }
@@ -442,12 +470,114 @@ export const ownerLineMemory = (max: number) => {
     });
 };
 
+/** What a start past known flakes read past; a long list is cut, since the wait's message is (WaitService). */
+const knownFlakesNote = (
+  head: string,
+  past: Extract<RedHeadVerdict, { readonly readable: true }>["past"],
+) =>
+  `CI at ${short(head)} is red only on known flakes, so the lenses read it (merging still needs green): ${past
+    .slice(0, 3)
+    .map((failed) => `${failedTestText(failed)} (#${failed.issue})`)
+    .join(", ")}${past.length > 3 ? ` and ${past.length - 3} more` : ""}`;
+
+/** A red nobody judged: told as such, never as a real red. */
+const unjudged = (reason: string): RedHeadVerdict => ({
+  readable: false,
+  reasons: [reason],
+  unjudged: true,
+});
+
 /**
- * What the after-CI start tells its thread (the wait's wake): null when every lens started; else what was refused and
- * what waits, and always the owner's line. The wait's action runs again after a restart, a timeout or a failed send,
- * and only the delivered run's text reaches the thread, so the line is never left to an earlier run.
+ * Whether a head whose CI ended red is red only on known flakes: the list at the base (a pull request cannot list
+ * its own red), the head's failed checks but the gate's own, and the listed issues those name. A read that fails
+ * leaves it red.
  */
-export const afterCiReport = (pr: number, head: string, result: LensStartResult): string | null => {
+const readRedHead = Effect.fn("lensStart.readRedHead")(
+  function* (
+    world: LensStartWorld,
+    base: string,
+    head: string,
+    headCheck: string,
+    changes: ReadonlyArray<ReadonlyArray<string>>,
+  ) {
+    if (world.readRedChecks === undefined || world.readIssue === undefined) {
+      return unjudged("this server cannot read a red head's failed tests");
+    }
+    const list = parseKnownFlakes(yield* world.readFile(base, KNOWN_FLAKES_PATH));
+    if (typeof list === "string") {
+      return unjudged(`${KNOWN_FLAKES_PATH} at ${base} is refused: ${list}`);
+    }
+    if (list.flakes.length === 0) {
+      const none: RedHeadVerdict = {
+        readable: false,
+        reasons: [`${KNOWN_FLAKES_PATH} at ${base} lists no test`],
+      };
+      return none;
+    }
+    const failures = (yield* world.readRedChecks(head))
+      .filter((check) => check.name !== headCheck)
+      .map((check) => redPartOf(check, list.oneProcess));
+    const named = failures.flatMap((part) => part.tests ?? []);
+    const issues = new Map<number, IssueState>();
+    for (const issue of flakeIssues(
+      list.flakes.filter((flake) => named.some((failed) => covers(flake, failed))),
+    )) {
+      const state = yield* world.readIssue(issue);
+      if (state !== null) issues.set(issue, state);
+    }
+    return judgeRedHead({
+      flakes: list.flakes,
+      rollups: list.rollups,
+      failures,
+      changed: changedPaths(changes),
+      issues,
+    });
+  },
+  Effect.catch((error: LensReadError) => Effect.succeed(unjudged(error.message))),
+);
+
+/**
+ * What the after-CI start tells its thread when the wait ended red: null only when the red was judged real and no
+ * lens runs, for the wake already says to fix and push. The action runs again after a restart, a timeout or a failed
+ * send, and only the delivered run's text reaches the thread, so lenses an earlier run started are told too.
+ */
+export const afterRedCiReport = (
+  pr: number,
+  head: string,
+  result: LensStartResult,
+): string | null => {
+  const { red } = result;
+  const did = [
+    ...(result.started.length > 0
+      ? [`started ${result.started.map(({ lens }) => lens).join(", ")}`]
+      : []),
+    ...(result.running.length > 0
+      ? [`has ${result.running.map(({ lens }) => lens).join(", ")} running already`]
+      : []),
+    ...(result.alreadyRead.length > 0
+      ? [`found this head already read by ${result.alreadyRead.join(", ")}`]
+      : []),
+  ];
+  const missed = missedText(pr, head, result);
+  const text = (why: string) =>
+    `lens_start for #${pr} at ${short(head)} ${did.join(" and ") || "started nothing"}. ${why}${missed === null ? "" : `. Not started: ${missed}`}`;
+  if (red?.readable === true) return text(knownFlakesNote(head, red.past));
+  if (red === undefined) {
+    return text("It did not check whether the red is only known flakes; a real red: fix and push");
+  }
+  const reasons = red.reasons.slice(0, 3).join("; ");
+  if (red.unjudged === true) {
+    return text(
+      `Whether the red is only known flakes could not be told: ${reasons}. Call lens_start {afterCi: true} again to check, or fix a real red and push`,
+    );
+  }
+  return result.running.length === 0
+    ? null
+    : text(`The red is not only on known flakes: ${reasons}. Fix and push`);
+};
+
+/** What did not start and why, with the owner's line for a wait; null: nothing was missed. */
+const missedText = (pr: number, head: string, result: LensStartResult): string | null => {
   if (result.refused.length === 0 && result.waiting.length === 0) return null;
   const missed = [
     ...result.refused,
@@ -455,12 +585,19 @@ export const afterCiReport = (pr: number, head: string, result: LensStartResult)
       (w) => `lens ${w.lens} waits on its runner (${runnerText(w.runner)}): ${waitText(w)}`,
     ),
   ];
-  return (
-    `lens_start for #${pr} at ${short(head)} ${result.started.length > 0 ? `started ${result.started.map((s) => s.lens).join(", ")}, but` : "started nothing:"} ${missed.join("; ")}` +
-    (result.waiting.length === 0
-      ? ""
-      : `. Tell the owner: ${ownerLineOf(pr, head, result.waiting)}`)
-  );
+  return `${missed.join("; ")}${result.waiting.length === 0 ? "" : `. Tell the owner: ${ownerLineOf(pr, head, result.waiting)}`}`;
+};
+
+/**
+ * What the after-CI start tells its thread (the wait's wake): null when every lens started; else what was refused and
+ * what waits, and always the owner's line. The wait's action runs again after a restart, a timeout or a failed send,
+ * and only the delivered run's text reaches the thread, so the line is never left to an earlier run.
+ */
+export const afterCiReport = (pr: number, head: string, result: LensStartResult): string | null => {
+  const missed = missedText(pr, head, result);
+  return missed === null
+    ? null
+    : `lens_start for #${pr} at ${short(head)} ${result.started.length > 0 ? `started ${result.started.map((s) => s.lens).join(", ")}, but` : "started nothing:"} ${missed}`;
 };
 
 /** One `lens_start` call. Every read problem is a refusal, never a partial start. */
@@ -532,12 +669,28 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
   const running = plan.running.map(({ requestId }) => ({
     requestId,
     taskId: byId.get(requestId)?.taskId ?? null,
+    lens: byId.get(requestId)?.key ?? "a lens",
   }));
   const alreadyRead = plan.alreadyRead.map(({ lens }) => lens);
   const refused = plan.refused.map(({ reason }) => reason);
   notes.push(...plan.notes);
   const waitingNone: ReadonlyArray<LensStartWaiting> = [];
-  const base = { pr: request.pr, head, running, alreadyRead, notes, waiting: waitingNone };
+  // Read before any answer below: the wait's report needs it also when nothing new starts. The head asked for only;
+  // the plan refuses a moved one.
+  const red =
+    request.ciRed === true && (request.head ?? head).toLowerCase() === head
+      ? yield* readRedHead(world, pull.base, head, config.headCheck, changes)
+      : undefined;
+  if (red?.readable === true) notes.push(knownFlakesNote(head, red.past));
+  const base = {
+    pr: request.pr,
+    head,
+    running,
+    alreadyRead,
+    notes,
+    waiting: waitingNone,
+    ...(red === undefined ? {} : { red }),
+  };
 
   if (refused.length > 0 && plan.starts.length === 0) {
     return { ...refusedResult(request.pr, head, refused), ...base, refused };
@@ -552,6 +705,16 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
         running.length > 0
           ? "Lens children for this head are still running; their results wake this thread. Nothing new started."
           : `Every lens the gate needs already read ${short(head)}. Nothing started.`,
+    } satisfies LensStartResult;
+  }
+
+  if (request.ciRed === true && red?.readable !== true) {
+    return {
+      ...base,
+      state: "nothing",
+      started: [],
+      refused,
+      next: `CI at ${short(head)} is red, not known to be only on known flakes: ${(red?.reasons ?? []).slice(0, 3).join("; ")}. No lens started.`,
     } satisfies LensStartResult;
   }
 
@@ -584,19 +747,25 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
         started: [],
         refused,
         waitId: waited.waitId,
-        next: `Wait ${waited.waitId} watches ${checks.join(", ")} at ${short(head)}. End your turn: when they pass, the server starts the lenses (${plan.starts.map((c) => c.lens).join(", ")}); red, a new head or the deadline start nothing, and the wake says why.`,
+        next: `Wait ${waited.waitId} watches ${checks.join(", ")} at ${short(head)}. End your turn: when they pass, the server starts the lenses (${plan.starts.map((c) => c.lens).join(", ")}), also when they end red only on known flakes (${KNOWN_FLAKES_PATH}); any other red, a new head or the deadline start nothing, and the wake says why.`,
       } satisfies LensStartResult;
     }
-    if (waited.outcome !== "passed") {
+    const ended =
+      waited.outcome === "failed"
+        ? yield* readRedHead(world, pull.base, head, config.headCheck, changes)
+        : null;
+    if (ended !== null && ended.readable) {
+      notes.push(knownFlakesNote(head, ended.past));
+    } else if (waited.outcome !== "passed") {
       return {
         ...base,
         state: "nothing",
         started: [],
         refused,
-        next: `CI at ${short(head)} ended ${waited.outcome}: ${waited.detail} No lens started. Fix and push, then call lens_start {afterCi: true} for the new head.`,
+        next: `CI at ${short(head)} ended ${waited.outcome}: ${waited.detail} No lens started${ended === null ? "" : ended.unjudged === true ? `; whether the red is only known flakes could not be told: ${ended.reasons.join("; ")}` : `; the red is not only on known flakes: ${ended.reasons.slice(0, 3).join("; ")}`}. Fix and push, then call lens_start {afterCi: true} for the new head.`,
       } satisfies LensStartResult;
     }
-    // Already green: start now, below.
+    // Already green, or red only on known flakes: start now, below.
   }
 
   // Just before the start: the head GitHub names now; a moved head starts nothing.
