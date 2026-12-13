@@ -253,6 +253,26 @@ class PostTest(Case):
                      f"gh api repos/o/private/generate -f name=copy -f description='{FAKE_PLACE}'", cwd=pub)
         self.passes(f"gh issue create -t t -b '{FAKE_PLACE}' -Ro/private", cwd=pub)
 
+    def test_a_gh_command_that_names_its_repo_goes_there_wherever_the_flag_stands(self):
+        """Bug (code): `gh run rerun ID --failed -R o/x` to a listed private repo was refused (a pattern matches the
+        repo's own name), while its `gh api` form passed. Does every spelling and place of `-R`/`--repo` name the
+        repo as the API path does, and is each still read for a repo that is not listed?"""
+        listed, other = f'o/{FAKE_PLACE}', f'pub-org/{FAKE_PLACE}'
+        self.private(listed)
+        flags = ('-R {0}', '-R{0}', '-R={0}', '--repo {0}', '--repo={0}')
+        forms = ['gh api -X POST repos/{0}/actions/runs/1/rerun-failed-jobs']
+        for f in flags:
+            forms += [f'gh run rerun 1 --failed {f}', f'gh run rerun 1 {f} --failed', f'gh run {f} rerun 1 --failed',
+                      f'gh {f} run rerun 1 --failed']
+        self.passes(*(f.format(listed) for f in forms))
+        self.refused(*(f.format(other) for f in forms))
+        # every repo named counts, an option that takes a value may take the flag, and gh api has no -R
+        self.refused(f'gh -R {listed} run rerun 1 --failed -R {other}', f'gh run rerun 1 --job -R {listed}',
+                     f'gh -R {listed} api -X POST repos/{other}/actions/runs/1/rerun',
+                     f'gh -R=repos/{listed} api -X POST repos/{other}/actions/runs/1/rerun',
+                     f'gh -R repos/{listed} api -X POST repos/{other}/actions/runs/1/rerun',
+                     f'gh -R {listed} gist create {FAKE_PLACE}.md')
+
     def test_a_post_is_judged_by_where_gh_sends_it(self):
         """Bug (code, state): a private repo's name posted to that private repo was refused, and agents routed around
         it with `gh api repos/{owner}/{repo}/...`. Does a post to a private repo pass and the same text into a
