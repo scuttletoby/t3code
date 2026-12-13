@@ -19,6 +19,7 @@ import * as Option from "effect/Option";
 
 import { loadCaller } from "../mcp/threadAccess.ts";
 import type { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import type { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import type { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 
@@ -457,6 +458,9 @@ const FORK_TOOL = "t3_thread_transfer" satisfies keyof (typeof ThreadToolkit)["t
 const SCHEDULE_TOOL = "schedule_task" satisfies keyof (typeof OrchestratorToolkit)["tools"];
 const RUN_NOW_TOOL = "run_scheduled_task_now" satisfies keyof (typeof ThreadToolkit)["tools"];
 const PENDING_TOOL = "t3_pending_request" satisfies keyof (typeof ThreadToolkit)["tools"];
+const LAUNCH_TOOL = "t3_thread_launch" satisfies keyof (typeof ProjectToolkit)["tools"];
+type LaunchParams = Tool.Parameters<(typeof ProjectToolkit)["tools"][typeof LAUNCH_TOOL]>;
+const OUTSIDE_INPUT = "outsideInput" satisfies keyof LaunchParams;
 type ForkParams = Tool.Parameters<(typeof ThreadToolkit)["tools"][typeof FORK_TOOL]>;
 type ScheduleParams = Tool.Parameters<(typeof OrchestratorToolkit)["tools"][typeof SCHEDULE_TOOL]>;
 const ACTION = "action" satisfies keyof ForkParams;
@@ -464,9 +468,10 @@ const FORK_ACTION = "fork" satisfies ForkParams[typeof ACTION];
 const TASK_ID = "scheduledTaskId" satisfies keyof ScheduleParams;
 
 /**
- * A call forwarded to another machine, checked before it is sent (the machine there sees no calling
- * thread): model policy, an approval's decision only for an own task there, then a narrowed caller's
- * call that may start a thread there (a fork, a scheduled task change or run). A refusal sends nothing.
+ * A call forwarded to another machine, checked before it is sent (it sees no calling thread): model
+ * policy, an approval's decision only for an own task there, a launch asking for the outside input
+ * mark (kept by this machine only), then a narrowed caller's call that may start a thread there (a
+ * fork, a scheduled task change or run). A refusal sends nothing.
  */
 export const checkForwarded = Effect.fn("LaunchMcpProfile.forwarded")(function* (
   tool: string,
@@ -475,7 +480,18 @@ export const checkForwarded = Effect.fn("LaunchMcpProfile.forwarded")(function* 
 ) {
   yield* ModelPolicyCheck.checkForwarded(tool, params);
   if (tool === PENDING_TOOL) yield* PendingRequestDecision.checkForwarded(params, environmentId);
-  const input = params as { readonly [ACTION]?: unknown; readonly [TASK_ID]?: unknown };
+  const input = params as {
+    readonly [ACTION]?: unknown;
+    readonly [TASK_ID]?: unknown;
+    readonly [OUTSIDE_INPUT]?: unknown;
+  };
+  if (tool === LAUNCH_TOOL && input[OUTSIDE_INPUT] !== undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "outsideInput cannot be carried to a thread started on another machine (that machine reads its own settings), so it was not started. Start the thread on this machine, or ask the owner to mark it outside input on that machine.",
+    });
+  }
   const done =
     tool === FORK_TOOL && input[ACTION] === FORK_ACTION
       ? "it was not forked"
