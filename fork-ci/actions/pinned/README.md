@@ -68,6 +68,8 @@ paste what `files` prints.
   names an absolute path: no fork-ci module does today, and only review would catch a new one that did.
 - A file the config does not name, a bad config, or no network and no good copy: `FetchError` (its subclass
   `Unreachable` for the network alone). Nothing is ever guessed.
+- An HTTP 429 or 5xx is asked again: 4 tries in all, waiting the answer's `Retry-After` or 2, 4, 8 s, never more than
+  30 s. Then, or at once for any other code (a 404), `Unreachable` names the code and the number of tries.
 
 ## Command
 
