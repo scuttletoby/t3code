@@ -1,0 +1,5 @@
+- Change: the gardener's new `flakes` check lists tests that failed and then passed on a re-run of the same commit (from the runs' failure annotations), each with its runs and first failure line, and says whether the known-flake list or the quarantine ledger already holds it; the fork test runner's failure annotation now names a unittest file's failed tests.
+- Why: flaky tests were 9 of the 10 red main runs and cost about 8 pull request re-runs a day (#1390 tier 3); nobody had to notice a flake by hand before it got a fix issue or a quarantine entry.
+- Setting: the gardener machine file's `checks` (`"name": "flakes"`, options `days`, `workflows`, `ignoreJobs`, `knownFlakes`, `quarantine`, `maxCalls`, `minRemaining`).
+- Default: off until a machine file names the check; report only (it writes no entry and files no issue).
+- PR: [#1390](https://github.com/scuttletoby/t3code/issues/1390)
