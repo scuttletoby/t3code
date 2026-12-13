@@ -154,8 +154,9 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
   const stopped = new WeakSet<C>();
 
   /**
-   * Interrupts the refused turn, and closes its process only while that turn is still the
-   * active one: once it settled, the process may already run the next turn.
+   * Interrupts the refused turn and closes its process, each only while that turn is still the
+   * active one: once it settled, the process may already run the next turn, and a user Stop that
+   * settled it keeps its outcome.
    */
   const stopTurn = Effect.fn("ClaudeModelDowngrade.stopTurn")(function* (
     context: C,
@@ -163,6 +164,8 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     failure: OrchestrationV2ProviderFailure,
   ) {
     const stillRunning = Effect.map(Ref.get(activeTurn), (active) => active === context);
+    // This runs on its own fiber, so the turn may have settled since the refusal was read.
+    if (!(yield* stillRunning)) return;
     stopped.add(context);
     yield* live.query.interrupt.pipe(Effect.timeoutOption(STOP_WAIT), Effect.ignore);
     if (!(yield* stillRunning)) return;

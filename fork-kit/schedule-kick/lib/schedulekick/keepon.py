@@ -23,9 +23,12 @@ on must not widen which actions may run.
 An entry with `"every": true` keeps every workflow of its repository on except the ones its `off` list names (without
 case), each with the reason it is meant to be off. Its first pass (no `OWNER/REPO *` record yet) turns nothing on: it
 holds the ones it would turn on and tells the owner once; `schedule-kick keep-on --accept OWNER/REPO` (accept())
-clears the held list. A pass turns on at most maxPerPass; more is an error and none is turned on. Messages go out after
-every entry's enables are done and written; each target tries one at most once an hour, and a pass stops sending at its
-first failed send, so a missing or hanging alert channel never holds up the enables. A workflow a named entry kept on
+clears the held list. A pass turns on at most maxPerPass, the first ones in name order; more is an error and an
+alert (at most once an hour, whatever goes off in between), and the rest wait CAP_WAIT (`capWait`: when each began to
+wait), so the owner can put one in `off`, then go on maxPerPass a pass. One whose last try failed (`failedAt`) goes
+after the others, so it never keeps them off. Messages go out after every entry's enables are done and written; each
+target tries one at most once an hour, and a pass stops sending at its first failed send, so a missing or hanging alert
+channel never holds up the enables. A workflow a named entry kept on
 (its re-enable counter) is not held at the first pass. It reads one page of the list; a full page is an error, since it
 cannot tell it saw every workflow.
 
@@ -83,6 +86,7 @@ SWITCH_EVENT = 'actions-off'
 BUDGET_EVENT = 'api-budget'     # a low-budget pause began
 BROKEN_EVENT = 'keep-on-broken'     # a pass that broke or cannot write its state
 STAMP = 'keep-on.alerted'       # its time: the last broken() message (its own file: a full disk can still date it)
+CAP_WAIT = datetime.timedelta(minutes=10)   # the owner's time to put a workflow over maxPerPass in `off`
 HOLD = datetime.timedelta(minutes=5)    # after a refused read or change of the Actions setting
 WHO = {   # what GitHub's workflow state says about who switched a workflow off
     'disabled_manually': 'GitHub says a person or a token switched it off (the repository API does not say who; '
@@ -300,6 +304,25 @@ def _switch_record(t):
     return t
 
 
+def _minutes(span):
+    return f'{int(span.total_seconds()) // 60} minutes'
+
+
+def _over_cap(entry, base, turn, failed_at, now):
+    """(the names of `turn` to turn on in this pass, the ones that wait). `turn` is in name order; `failed_at` has the
+    time of the last try of each that failed. Keeps base['capWait']: {name: when it began to wait}."""
+    old = base.pop('capWait', None)
+    waits = {n: at for n, at in (old.items() if isinstance(old, dict) else ()) if n in turn and isinstance(at, str)}
+    ready = [n for n in turn if not iso(now - CAP_WAIT) < waits.get(n, '') <= iso(now)]
+    now_on = sorted(ready, key=lambda n: (failed_at.get(n, ''), n))[:entry.per_pass]
+    later = [n for n in turn if n not in now_on]
+    # its wait begins once; one that was tried already (and failed) has none
+    waits = {n: waits.get(n, iso(now)) for n in later if n not in failed_at}
+    if waits:
+        base['capWait'] = waits
+    return now_on, later
+
+
 def _held(t):
     """The `every` entry's names held since its first pass, or None when there was no first pass yet (no state, or
     state this version cannot read: the next pass is a first pass again, which only reports)."""
@@ -331,9 +354,9 @@ def accept(cfg, folder, repo, now, out, err, write_json):
     print(f'schedule-kick keep-on: {entry.repo}: accepted; held until now: {names}. The next pass turns on the ones '
           'still off', file=out)
     if len(held) > entry.per_pass:
-        print(f'schedule-kick keep-on: {entry.repo}: that is {len(held)}, more than maxPerPass {entry.per_pass}: the '
-              'next pass turns none on and alerts. Put the ones meant to be off in "off"; turn the rest on by hand '
-              '(gh workflow enable), or put some in "off" for now and take them out a few at a time', file=out)
+        print(f'schedule-kick keep-on: {entry.repo}: that is {len(held)}, more than maxPerPass {entry.per_pass}: '
+              f'it turns on the first {entry.per_pass} in name order and alerts; the rest wait {_minutes(CAP_WAIT)}, '
+              f'then go on {entry.per_pass} a pass. Put the ones meant to be off in "off" before that', file=out)
     return 0
 
 
@@ -375,7 +398,9 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         t = state['targets'].setdefault(key, {})
         line = f'schedule-kick keep-on: {label}: error: {message}'
         print(line, file=err)
-        alert(t, field, label, f'{label}: keep-on cannot keep it on: {message}', what=_kind(message))
+        # the cap alert has its own field, so every one is the same problem: one an hour
+        alert(t, field, label, f'{label}: keep-on cannot keep it on: {message}',
+              what=None if field == 'capAlertedAt' else _kind(message))
         t['error'] = message
         status[key] = {'result': 'error', 'message': message}
 
@@ -419,6 +444,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 t['pending'] = before
             raise
         t.pop('error', None)
+        t.pop('failedAt', None)
         t['reenabled'] = _count(t.get('reenabled')) + 1
         t['lastReenabled'] = iso(now)
         t['lastState'] = was
@@ -535,6 +561,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
         for r in rows:
             if r['path'].startswith('.github/workflows/'):
                 by_file.setdefault(r['path'][len('.github/workflows/'):], r)
+        now_on, later = [], []      # an `every` entry's: turned on by this pass, and over maxPerPass
         if entry.every:
             if len(rows) >= LIST_LIMIT:
                 problem(whole[0], whole[1], f'{len(rows)} workflows listed, a full page: keep-on reads one page and '
@@ -585,22 +612,22 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 warnings.append(f'{entry.repo}: {len(held)} held since the first pass, not turned on: '
                                 f'{", ".join(held)}')
             turn = [name for name in would if name not in held]
-            if len(turn) > entry.per_pass:
-                problem(whole[0], whole[1], f'{len(turn)} workflows to turn back on in one pass, more than maxPerPass '
-                        f'{entry.per_pass}: none turned on ({", ".join(turn)}). Put the ones meant to be off in '
-                        '"off", or raise maxPerPass', field='capAlertedAt')
-                failed = True
-                for name in turn:
-                    status[f'{prefix}{name}'] = {'result': 'held', 'message': f'{by_file[name]["state"]}: over '
-                                                 f'maxPerPass {entry.per_pass} this pass, not turned on'}
-                held = held + turn
-            else:
-                base.pop('capAlertedAt', None)
+            tried = {name: state['targets'].get(f'{prefix}{name}', {}) for name in turn}
+            failed_at = {name: t['failedAt'] for name, t in tried.items() if isinstance(t.get('failedAt'), str)}
+            now_on, later = _over_cap(entry, base, turn, failed_at, now)
+            for name in later:
+                status[f'{prefix}{name}'] = {'result': 'held', 'message': f'{by_file[name]["state"]}: over maxPerPass '
+                                             f'{entry.per_pass}, turned on by a later pass'}
+                if name in failed_at:
+                    status[f'{prefix}{name}'] = {'result': 'error', 'message': 'turning it back on failed at '
+                                                 f'{failed_at[name]}; tried again by a later pass'}
+            held = held + later
             targets = [(f'{prefix}{name}', f'{entry.repo} {name}', name) for name in mine if name not in held]
             kept = {key for key, _, _ in targets + switch} | {whole[0]}
             for name in held:
                 kept.add(f'{prefix}{name}')
             state['targets'] = {k: v for k, v in state['targets'].items() if not k.startswith(prefix) or k in kept}
+        first = len(outbox)
         for key, label, workflow in targets:
             if hard:                        # a rate limit earlier in this pass: no more calls
                 status[key] = {'result': 'paused', 'message': f'GitHub API budget: paused until {iso(paused)}'}
@@ -613,6 +640,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             if r['state'] == 'active':
                 t = state['targets'].setdefault(key, {})
                 t.pop('error', None)
+                t.pop('failedAt', None)
                 if 'pending' in t:      # turned on by a pass that stopped, could not tell or told within the hour
                     tell(entry, label, t)
                 status[key] = {'result': 'on', 'message': 'active'}
@@ -626,6 +654,8 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             except ApiError as e:
                 problem(key, label, f'was {r["state"]}, and turning it back on failed: {e}')
                 failed = True
+                if not e.rate_limited:
+                    state['targets'][key]['failedAt'] = iso(now)
                 if e.rate_limited:
                     limited(e)
         remaining = getattr(api, 'remaining', None)
@@ -633,6 +663,19 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             pause(state, now, epoch(getattr(api, 'reset', None)))
             paused = waiting_until(state.get('pauseUntil'), now)
             low_left = remaining if low_left is None else min(low_left, remaining)
+        if later:       # told after the tries, so it says what they did; sent before the messages of each workflow
+            did = {}
+            for name in now_on:
+                did.setdefault(status[f'{prefix}{name}']['result'], []).append(name)
+            said = [f'{text} {", ".join(did[result])}{why}' for result, text, why in (
+                ('re-enabled', 'turned on', ''), ('error', 'could not turn on', ''),
+                ('paused', 'not tried yet', ' (GitHub API budget)')) if result in did]
+            problem(whole[0], whole[1], f'more workflows to turn back on than maxPerPass {entry.per_pass} allows in a '
+                    f'pass: {"; ".join(said + [", ".join(later)])} wait {_minutes(CAP_WAIT)} from when they were found '
+                    f'off, then go on {entry.per_pass} a pass. Put the ones meant to be off in "off" before then',
+                    field='capAlertedAt')
+            outbox.insert(first, outbox.pop())
+            failed = True
     # the passes with a passing list fault within SHAKY_WINDOW; a time ahead of now (a clock set back) is kept: an
     # error too early, never one lost
     before = state.pop('shakyAt', None)
