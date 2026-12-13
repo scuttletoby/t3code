@@ -1070,6 +1070,22 @@ describe("the slot filler routes in the server's router", () => {
         const before = yield* server.post(operate, { ...input, lookupOnly: true });
         expect(before.status).toBe(409);
         expect(JSON.parse(before.text).code).toBe("not_found");
+        // A failed read is no "not_found" (the filler drops its claim on that), unless the thread does not exist.
+        for (const [shell, code] of [
+          [{ archivedAt: null }, "orchestration_error"],
+          [null, "not_found"],
+        ] as const) {
+          const layerUnread = Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(shell as never),
+            getThreadRecords: () => Effect.fail("down" as never),
+          });
+          const unread = yield* serveWith(
+            Layer.merge(layerStore(store), layerUnread),
+            fakeMcp(store),
+          );
+          const answer = yield* unread.post(operate, { ...input, lookupOnly: true });
+          expect([answer.status, JSON.parse(answer.text).code]).toEqual([409, code]);
+        }
         expect(store.calls).toEqual([]);
         const first = yield* server.post(operate, input);
         store.shell = { activeRunId: null, settled: true };
