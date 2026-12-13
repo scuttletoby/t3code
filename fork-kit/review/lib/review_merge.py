@@ -201,7 +201,9 @@ def ci_problem(repo, sha, required_checks, gh):
     if not any(isinstance(n, dict) and n.get('annotation_level') == 'notice' and n.get('title') == TESTED_MAIN
                and pr_queue.SHA.fullmatch(str(n.get('message') or '').strip()) for n in notes):
         return (f'{CI_CHECK} on {sha[:12]} is green but no full run (no `{TESTED_MAIN}` notice): a push runs only the '
-                f'cheap tier, and fork:merge-ready starts the full run; wait for it')
+                f'cheap tier, and fork:merge-ready starts the full run; wait for it. Only if no Fork tests run is '
+                f'queued or running on this head (re-labelling cancels a full run that is going): take '
+                f'fork:merge-ready off and put it back')
     return None
 
 

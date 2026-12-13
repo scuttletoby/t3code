@@ -143,8 +143,10 @@ finding. Only that second plan arms: `gh pr merge <pr> --auto --<merge_method> -
 access), so lens_arm refuses (`gate`) unless the base's rules require the config's `head_check` in a
 way that binds T3's login (an admin): a ruleset whose `current_user_can_bypass` is `never`, or
 classic protection that includes administrators. That required check holds a later head until its
-lenses read it. lens_arm asks for no full CI run: GitHub's required checks hold the auto-merge
-until the pull request's own run is green (fork CI cleanup, #1858). Whenever a plan
+lenses read it. lens_arm asks for no full CI run itself: a push runs only the cheap tier, and the
+auto-merge is held until GitHub's required checks pass. Once the ruleset requires `fork-full-result`
+(only a full run posts it: the `fork:merge-ready` label's run, or a push while it or auto-merge is on;
+#1858), that means a full run; with `fork-ci-result` alone, a cheap-tier green would do. Whenever a plan
 refuses a head (also a later call's, after a restart), or T3 cannot
 confirm the override it just posted (the read back fails or does not list it yet), T3 hides its own
 override for that head (Outdated) and says so; a hide that fails answers `failed` with a "hide it"
