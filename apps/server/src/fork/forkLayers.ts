@@ -21,6 +21,7 @@ import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
 import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
+import * as PrSteps from "./armedSweep/prStepsRoute.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
@@ -37,6 +38,7 @@ import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -51,7 +53,9 @@ import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
+import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
 import * as SteerIn from "./steerIn.ts";
+import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
@@ -91,6 +95,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
+  // Shadow of a notice digest (one wake per decision): counts, holds nothing.
+  NoticeDigestShadow.layer,
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
   // A thread stopped at its account's limit, its resume armed, resumes now on the next account
@@ -107,6 +113,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   QueuedRunsAtReady.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
+  // An open owner question whose thread is deleted is withdrawn (fork issue 808).
+  OwnerQuestionThreadEnd.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
   AssistantSenderRole.layer,
   // With assistant.enabled on, T3 makes and keeps the assistant's thread; provided ThreadRoleTargets
@@ -197,6 +205,11 @@ export const layerRoutes = Layer.mergeAll(
   ChildPullRequestWatch.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
   ArmedSweep.layer,
+  // The supervisor in dry run (issue 1627): judges the wait graph every minute and writes what it
+  // would send for wait_list and the work panel; sends nothing. With server.waitFor.
+  Supervisor.layer,
+  // POST /api/fork/pr-steps: each open pull request's next step, for the slot filler; a session token only.
+  PrSteps.layer,
 );
 
 /**

@@ -47,8 +47,23 @@ A repository variable. If it is unset or empty, the mode is `auto`.
 The route calls no API and reads no secret. In `auto` it reads only the pools'
 heartbeat variables (`FLEET_BEACON_PC`, `FLEET_BEACON_VM`), which each
 dispatcher writes: `{"at": <unix time>, "free": <free slots>}`. `free` counts only
-slots with memory for them: how many of the config's biggest job (`memory_mb`) fit
-on the host together, so a pool is never sent more jobs of a run than it can start.
+slots with memory for them: how many of the biggest job the pool holds (`memory_mb`)
+fit on the host together, so a pool is never sent more jobs of a run than it can start.
+
+In every mode a job goes only to a pool that holds it: a pool with `job_memory_mb`
+(the most one job may use there, the launcher's MemoryHigh) never gets a job whose
+`memory_mb` is bigger, or unknown. Such a job takes the next pool with a free slot,
+and when none holds it (in `fleet` mode: the pool that waits does not either), it
+runs GitHub-hosted with a log line. A pool without `job_memory_mb` holds every job,
+and its heartbeat counts its free slots in the biggest job of all (7372): with less
+free than that it reports `free: 0` and gets no job, not even a 4096 MB test job.
+`vm` and `pc` both have 6656, below the 7372 of `lint` and `build`: they never run
+there and run GitHub-hosted. For `vm` it is its measured MemoryHigh. A desk's
+MemoryHigh is at most that too (`desk.jobMemoryHighMb` 6656, or the launcher's
+default: about 6 GB on a desk with about 13 GB, a 6144 MB reserve and one runner
+user, less with more runner users, as `job_limits` divides by them). A desk set up
+with less than a job's `memory_mb` must lower `pc`'s `job_memory_mb` to its own
+MemoryHigh, or that job runs slowed there.
 
 ## The trust rule
 
@@ -81,7 +96,11 @@ follows has the owner as actor and would pass every check above. So
 for the commit it moves `main` to, and moves `main` only when that push
 worked. The rule asks this repository, anonymously
 (`git ls-remote --exit-code`), whether the pushed commit has that tag: if it
-has, or if the answer cannot be read, the run is untrusted. An upstream commit
+has, or if the answer cannot be read, the run is untrusted. Only the
+dispatcher asks again: it reads each run's trust anew on every pass. When
+`route` cannot read the answer, the whole run goes GitHub-hosted, and when the
+gate cannot, it kills the job; neither is tried again.
+An upstream commit
 cannot fake its way past this: only a holder of push rights here (the owner,
 the sync's token) can make a tag in this repository, and nothing in a commit
 (its message, author, files) or upstream (its branches, tags, pull requests)
@@ -173,8 +192,10 @@ Two more things limit what a job can do:
 - **Walls (every pool):** the unit gets no `AF_VSOCK` socket (a VM's channel to
   its host, not namespaced; WSL2's way to Windows), and none through the two
   ways around that filter: `io_uring` (fails with ENOSYS, so tools use plain
-  calls) and 32-bit system calls (they end the process). Host step 6 proves the
-  network and the walls from inside a runner.
+  calls) and 32-bit system calls (they end the process). Nor any kernel keyring
+  (`add_key`, `request_key` and `keyctl` fail with EPERM): a user's keyring
+  outlives the unit, so the next job of that runner user would read what one
+  left there. Host step 6 proves the network and the walls from inside a runner.
 - **Files and devices (every pool), one rule:** a job's unit has a root
   folder of its own, empty but for symlinks and its own `passwd`, `group` and
   `hosts` (below). Of the host's files it sees only
@@ -275,7 +296,10 @@ Two more things limit what a job can do:
   drop-in, or as systemd's own default (`system.conf`: the first of `/etc`,
   `/run`, `/usr/local/lib` and `/usr/lib`, and every `system.conf.d`) while a
   job unit an older launcher started is still loaded (an endless one of a
-  unit's own fails too). The launcher checks the outcome as well (issues #365,
+  unit's own fails too); and a `DefaultOOMScoreAdjust=` below 0 in those
+  files (a job unit sets no score of its own, and one root sets is also the
+  lowest the job may set, so a job could go below the host's own processes).
+  The launcher checks the outcome as well (issues #365,
   #636): right after `systemd-run` it reads what systemd applies to the unit
   (`systemctl show`): `TimeoutStopUSec` and `TimeoutAbortUSec` at most 5
   minutes, `RuntimeMaxUSec` at most `MAX_SECONDS`, `RuntimeRandomizedExtraUSec`
@@ -616,7 +640,9 @@ printf 'RUNNER_USERS=fork-runner-1,fork-runner-2\n' > /etc/fork-fleet/launch.con
 chmod 600 /etc/fork-fleet/launch.conf
 ( umask 077; read -rsp 'token: ' t; printf '%s\n' "$t" > /etc/fork-fleet/token ); echo
 # RUNNER_USERS: one user per slot of the pool (step 1). WORK_ROOT (/var/lib/fork-fleet/runners): the launcher makes
-# it 0711. Every directory above it must let the runner users through (o+x), or no runner can reach its copy.
+# it 0711. Every directory above it must let the runner users through (o+x), or no runner can reach its copy. Never on
+# btrfs (refused): a job could make a subvolume in its copy there, which prune cannot remove, and that closes every
+# pool of the host.
 # WORK_ROOT, HOOK and RESOLV_CONF are bound into every job: never under /home, /root, /mnt, /media or /srv (refused,
 # also through a symlink). A bind mount is not seen (it has no link to resolve): never bind-mount a data folder at
 # one of them, or at a folder above one (prune also deletes runner copies in WORK_ROOT). The hook's folder must be
@@ -632,14 +658,18 @@ chmod 600 /etc/fork-fleet/launch.conf
 # reuses the last answer for that long (0: it looks up on every pass).
 # ALLOW_PATHS (empty): more paths jobs see read-only, comma-separated (a tool cache); never one that holds data
 # (/home, /root, /mnt, /media, /srv are refused, also through a symlink), never under a folder others (its group or all) may write.
+# Never one with a socket or a FIFO that others may write: read-only keeps a job from changing files and folders, not
+# from talking to whatever listens there.
 # Never an /etc entry that holds secrets, nor a folder of one (the walls' mounts fails: issue #370).
 # JOB_PATHS (fork-fleet-job-paths.txt beside the launcher): the system paths every job sees; leave it.
 # Each job unit's own limits, so a job that runs away is held or killed alone, never the host's own work (the
 # defaults fit this host; add a line only to change one):
 #   JOB_MEMORY_MAX_MB   MemoryMax: above it the kernel kills the job. Empty (default): MemTotal minus RESERVE_MB,
 #                       shared by the RUNNER_USERS (each slot's share: all jobs together never reach the reserve).
-#                       Under 1024 starts nothing. Keep it at least the biggest job's memory_mb in fork-fleet.json.
+#                       Under 1024 starts nothing. Keep it at least the biggest memory_mb the pool holds.
 #   JOB_MEMORY_HIGH_MB  MemoryHigh: above it the job is slowed and its memory taken back. Empty: 90% of MemoryMax.
+#                       The pool's job_memory_mb in fork-fleet.json is this number: change both together (route
+#                       keeps a job whose memory_mb is bigger off the pool).
 #   JOB_SWAP_MAX_MB     MemorySwapMax (0): a job never fills the host's swap.
 #   JOB_CPU_WEIGHT      CPUWeight, 1 to 10000 (50): half a normal unit's CPU share when the host is busy.
 #   JOB_CPU_QUOTA       CPUQuota in percent, 100 = one CPU (empty: no cap).
@@ -678,8 +708,8 @@ journalctl -u t3code-fleet-dispatcher -n 20      # each runner it starts or skip
 #    reach (its refusal inside would prove nothing): if a listener just closed, run it again. Expect "ok" on every
 #    line and exit 0. Run it again after any network change on the host, and whenever a new service listens.
 #    It also proves, inside, that this host's own public address is refused (by the nft table alone, in a probe
-#    without it in IPAddressDeny; a job's own unit drops it unanswered before the table), that AF_VSOCK, io_uring
-#    and 32-bit system calls are closed, that only the pseudo devices are there, only the allowed mounts, none that
+#    without it in IPAddressDeny; a job's own unit drops it unanswered before the table), that AF_VSOCK, io_uring,
+#    kernel keyrings and 32-bit system calls are closed, that only the pseudo devices are there, only the allowed mounts, none that
 #    receives the host's later mounts, nothing in /mnt and /media, and no socket of the host's ("host:" lines first
 #    say which of these this host has outside: where it has none, the refusal inside shows nothing there).
 mapfile -t addrs < <(ip -4 -o addr show | awk '{ sub("/.*", "", $4); print $4 }')
@@ -1213,6 +1243,10 @@ dispatcher keeps only pacing in memory, so a restart starts over cleanly.
 | Launcher    | `systemd-run` fails                                                                                                           | The environment file is removed on exit. The copy stays until `prune`.                                                                                                                                                                                                                                    |
 | Launcher    | A runner that never gets its job, or hangs                                                                                    | Its unit stops after 130 min (`MAX_SECONDS`, past every job's own 120 to 125 min limit, so only stuck work meets it), and its whole process group is killed.                                                                                                                                              |
 | Launcher    | A job left a process (double fork, `setsid`), or files in its home, `/tmp` or `/dev/shm`                                      | `/tmp`, `/var/tmp`, `/dev/shm` and `/run` were the unit's own and went with it. Before its runner user is used again, every process of that user is killed and its old copies (home inside) are deleted. If a process or copy stays, the launcher refuses to start.                                       |
+| Launcher    | A job left a tree thousands of folders deep in its copy (a path past `PATH_MAX`)                                              | `prune` removes it with the copy: `rm` walks a tree of any depth with no call and no open folder per level.                                                                                                                                                                                               |
+| Launcher    | A copy `rm` cannot remove: another file system mounted in it (no job can mount)                                               | `prune` removes every other leftover, then fails naming it on every pass, so every pool of this host is left alone (`free: 0` with the reason) until a person unmounts it.                                                                                                                                |
+| Launcher    | `WORK_ROOT` on btrfs (a job could make a subvolume in its copy, which `rm` does not enter)                                    | It refuses, with a message: no runner starts and `prune` removes nothing until `WORK_ROOT` is on another file system (host step 4).                                                                                                                                                                       |
+| Launcher    | `prune` killed half-way (a reboot, the dispatcher stopped)                                                                    | The unit is gone, so what is left of the copy is the next `prune`'s: it removes the rest.                                                                                                                                                                                                                 |
 | Launcher    | The runners' network cannot be made (no `nft`, IPv4 forwarding off, no nameserver in `RESOLV_CONF`, an `ip` or `nft` failure) | It refuses to start a runner and says why; the dispatcher marks the pool down (`free: 0` with the reason). Host step 1b, then step 6.                                                                                                                                                                     |
 | Launcher    | The `fork_fleet` table removed or changed while runners run                                                                   | The unit's `IPAddressDeny` still refuses the same ranges in the kernel. The next start makes the table again.                                                                                                                                                                                             |
 | Launcher    | `RUNNER_USERS` names one user twice, root, a user in another group, or a lingering one                                        | It refuses.                                                                                                                                                                                                                                                                                               |

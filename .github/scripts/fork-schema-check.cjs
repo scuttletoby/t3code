@@ -24,6 +24,7 @@ const CHECK_FILES = [
   ".github/workflows/fork-checks.yml",
   ".github/scripts/fork-upstream-files-check.cjs",
   ".github/scripts/fork-upstream-files-check.test.cjs",
+  ".github/fork-upstream-files-approvals.json",
 ];
 const GITATTRIBUTES = /(^|\/)\.gitattributes$/;
 
