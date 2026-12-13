@@ -69,6 +69,10 @@ on:
         required: false
       AZURE_TRUSTED_SIGNING_PUBLISHER_NAME:
         required: false
+      FORK_MAC_SIGNING_P12:
+        required: false
+      FORK_MAC_SIGNING_P12_PASSWORD:
+        required: false
     outputs:
       version:
         value: ${{ jobs.preflight.outputs.version }}
@@ -422,6 +426,8 @@ jobs:
       AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
       AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
       AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+      FORK_MAC_SIGNING_P12: ${{ secrets.FORK_MAC_SIGNING_P12 }}
+      FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}
     with:
       version: ${{ needs.preflight.outputs.version }}
       ref: ${{ needs.preflight.outputs.ref }}
@@ -459,6 +465,8 @@ jobs:
       AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
       AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
       AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+      FORK_MAC_SIGNING_P12: ${{ secrets.FORK_MAC_SIGNING_P12 }}
+      FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}
     with:
       version: ${{ needs.preflight.outputs.version }}
       ref: ${{ needs.preflight.outputs.ref }}
@@ -479,10 +487,12 @@ jobs:
       launch_check: false
 
   # The shipped macOS apps, as a person unpacks them: each zip and dmg holds an app whose signature
-  # (ad hoc without signing secrets, scripts/fork-codesign.cjs) seals the whole bundle. A bundle
-  # changed after signing, or never signed, fails `codesign --verify --deep --strict` (#822).
-  # Green means each bundle is unchanged since it was signed, not who made it: an ad hoc signature
-  # names nobody. Who built the files is the attested SHA256SUMS. The check reads the built files
+  # (scripts/fork-codesign.cjs: the fork's self-signed certificate, else ad hoc) seals the whole
+  # bundle. A bundle changed after signing, or never signed, fails `codesign --verify --deep
+  # --strict` (#822). Green means each bundle is unchanged since it was signed, not who made it: a
+  # self-signed or ad hoc signature names nobody Apple knows. With the variable
+  # FORK_MAC_DESIGNATED_REQUIREMENT set, each app must also carry exactly that designated requirement
+  # (the one the installed app's updater checks), so a build that fell back to ad hoc cannot ship. Who built the files is the attested SHA256SUMS. The check reads the built files
   # only, so "Re-run failed jobs" repeats a failure; it needs a new build. assemble compares the
   # hashes this job prints with SHA256SUMS, so the files that ship are the ones checked here.
   verify_mac_signature:
@@ -504,6 +514,8 @@ jobs:
       - name: Verify the app in each zip and dmg
         id: verify
         shell: bash
+        env:
+          DESIGNATED_REQUIREMENT: ${{ vars.FORK_MAC_DESIGNATED_REQUIREMENT }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -517,13 +529,24 @@ jobs:
             codesign --verify --deep --strict --verbose=2 "${apps[0]}"
             # Ad hoc shows "Signature=adhoc" and no Authority; a Developer ID shows its chain.
             info="$(codesign -dv --verbose=2 "${apps[0]}" 2>&1)"
+            # A signed app prints "designated => <requirement>"; ad hoc prints "# designated => cdhash ...".
+            requirements="$(codesign -d -r- "${apps[0]}" 2>&1)"
             {
               echo "**$2**"
               echo '```'
               grep -E '^(Identifier|Signature|Authority|TeamIdentifier)=' <<< "$info" || true
+              grep -E '^(# )?designated => ' <<< "$requirements" || true
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+            if [[ -n "$want" ]]; then
+              got="$(sed -n 's/^designated => //p' <<< "$requirements")"
+              if [[ "$got" != "$want" ]]; then
+                echo "::error::$2: the app's designated requirement is not FORK_MAC_DESIGNATED_REQUIREMENT: $(grep -E 'designated => ' <<< "$requirements" || echo none)" >&2
+                exit 1
+              fi
+            fi
           }
+          want="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<< "${DESIGNATED_REQUIREMENT:-}")"
           zips=(T3-Code-*.zip)
           dmgs=(*.dmg)
           if (( ${#zips[@]} != 2 || ${#dmgs[@]} != 2 )); then
