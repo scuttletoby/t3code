@@ -3115,6 +3115,20 @@ class Autostep(Base):
     def label_calls(self):
         return [c for c in self.w.gh_calls if c[:3] == ['api', '-X', 'POST']]
 
+    def test_a_fix_step_waits_while_another_pr_fixes_the_same_failure(self):
+        self.cfg['repairs'] = {'project': 'app'}
+        ask = ('gardener', 'repair', 'ask', '--project', 'app', '--pr', '7', '--head', HEAD, '--follower',
+               'fork-ci-result')
+        self.w.capacity[ask] = (3, '{"verdict": "held", "why": "#5 fixes it", "advice": []}')
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': []})]
+        self.run_filler()
+        self.assertEqual(self.ids(), [])
+        self.w.capacity[ask] = (0, '{"verdict": "go", "why": "", "advice": ["fix the cause"]}')
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(self.ids(), [f'auto-7-{H7}-fix'])
+        self.assertIn('- fix the cause', self.brief(f'auto-7-{H7}-fix'))
+
     # --- the rules ---
     def test_off_unless_enabled(self):
         del self.cfg['autostep']
@@ -4386,6 +4400,30 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertEqual(self.queued_ids(), ['l7'])
+
+    def repair_says(self, code, out):
+        self.cfg['repairs'] = {'gardener': '/usr/local/bin/gardener', 'project': 'app'}
+        self.w.capacity[('/usr/local/bin/gardener', 'repair', 'ask', '--project', 'app', '--pr', '7', '--head', HEAD,
+                         '--follower', 'fork-ci-result')] = (code, out)
+
+    def test_a_red_pr_whose_failure_another_pr_fixes_gets_no_writer_until_that_hold_ends(self):
+        self.w.prs[7] = red()
+        self.repair_says(3, '{"verdict": "held", "why": "#5 fixes app > starts", "advice": []}')
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertIn('held: #5 fixes app > starts', self.status_text())
+        self.assertEqual(sum('not queueing a fix-red writer' in x for x in self.log_lines()), 1)
+        self.repair_says(0, '{"verdict": "go", "why": "", "advice": ["fixed by #5: bring the base branch in"]}')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
+        self.assertIn('- fixed by #5: bring the base branch in', self.text(self.started('fix-red-7-a1b2c3d')['brief']))
+
+    def test_no_answer_from_the_repair_record_holds_nothing(self):
+        self.w.prs[7] = red()
+        self.repair_says(3, 'Traceback')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d'])
 
     def test_boolean_prs_are_ignored_in_queue_and_lens_watch(self):
         self.item('bad-pr', kind='lens', readyWhen={'type': 'pr-green', 'pr': True})
