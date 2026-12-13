@@ -4,7 +4,7 @@
  * runs in a sub-agent, and failing closed. The adapter test (claudeMcpProfile.adapter.test.ts) shows
  * every Claude query carries the hook once.
  */
-// @effect-diagnostics nodeBuiltinImport:off - file names as the policy writes them on each system.
+// oxlint-disable effecttsgo/node-builtin-import -- file names as the policy writes them on each system.
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
