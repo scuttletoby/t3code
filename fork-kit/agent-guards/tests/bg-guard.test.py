@@ -70,21 +70,34 @@ class Stop(Base):
         self.assert_blocked(self.stop())
         self.assert_passed(self.stop(busy=False))
 
-    def test_a_command_of_an_in_process_subagent_does_not_block(self):
-        tasks, session = os.path.join(self.tmp, 'tasks'), os.path.join(self.tmp, 'project', 's1')
+    def session(self, sid='s1'):
+        """A session with an in-process subagent: (its Stop event, its folder of task output files). Its transcript
+        names the background command bown1."""
+        tasks, session = os.path.join(self.tmp, 'tmp', sid, 'tasks'), os.path.join(self.tmp, 'project', sid)
         os.makedirs(tasks)
         os.makedirs(os.path.join(session, 'subagents'))
-        transcript = session + '.jsonl'
-        with open(transcript, 'w') as f:
+        open(os.path.join(session, 'subagents', 'agent-a1.jsonl'), 'w').close()
+        with open(session + '.jsonl', 'w') as f:
             f.write(json.dumps({'content': 'Command running in background with ID: bown1. Output: tasks/bown1.output'})
                     + '\n')
-        ev = {'hook_event_name': 'Stop', 'session_id': 's1', 'transcript_path': transcript}
-        child = os.path.join(tasks, 'bchild7.output')
+        return {'hook_event_name': 'Stop', 'session_id': sid, 'transcript_path': session + '.jsonl'}, tasks
+
+    def test_a_command_of_an_in_process_subagent_does_not_block(self):
+        ev, tasks = self.session()
+        child, agent = os.path.join(tasks, 'bchild7.output'), os.path.join(self.tmp, 'project', 's1', 'subagents',
+                                                                           'agent-a1.jsonl')
+        os.unlink(agent)
         self.assert_blocked(self.stop(event=ev, out=child))          # no subagent yet: an unknown id still counts
-        open(os.path.join(session, 'subagents', 'agent-a1.jsonl'), 'w').close()
+        open(agent, 'w').close()
         self.assert_passed(self.stop(event=ev, out=child))
         self.assert_blocked(self.stop(event=ev, out=os.path.join(tasks, 'bown1.output')))   # its own command
-        self.assert_blocked(self.stop(event=dict(ev, transcript_path=transcript + '.gone'), out=child))
+        self.assert_blocked(self.stop(event=dict(ev, transcript_path=ev['transcript_path'] + '.gone'), out=child))
+
+    def test_a_command_started_before_clear_blocks(self):
+        # /clear starts a new transcript, which does not name the commands that run on from the old session
+        _, before = self.session('s0')
+        ev, _ = self.session('s1')
+        self.assert_blocked(self.stop(event=ev, out=os.path.join(before, 'bold3.output')))
 
     def test_at_most_max_blocks_per_session(self):
         for _ in range(3):
