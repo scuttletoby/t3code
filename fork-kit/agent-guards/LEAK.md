@@ -109,10 +109,12 @@ names it as a problem, and a refusal says to move to `privateRepos`.
 Where a post goes, and when the guard is sure:
 
 - `gh` with `-R`/`--repo` (`OWNER/NAME`, `github.com/OWNER/NAME` or a GitHub URL; also `-ROWNER/NAME`,
-  `-R=OWNER/NAME`, before or after the subcommand; `.git` at the end is taken off), or naming its PR or issue by URL
+  `-R=OWNER/NAME`, before or after the subcommand; `.git` at the end is taken off), `--branch-repo` (where
+  `gh issue develop` makes its branch), or naming its PR or issue by URL
   (`gh pr comment https://github.com/OWNER/NAME/pull/1`): those repos, every one of them counting. A URL inside the
   posted text names none. Another host (`-R ghe.example.com/o/x`), an `-R` inside a group of short options
-  (`-wR o/x`), or one right after an option that may take it as its value: not known;
+  (`-wR o/x`), one right after an option that may take it as its value (`-d` in `gh label create`), or a brace bash
+  expands (`{-Ro/x,}`): not known;
 - `gh api repos/OWNER/NAME/...` (or `https://api.github.com/repos/...`): that repo; it wins over `GH_REPO`, as in gh;
 - the base repo, for a gh post with neither, and for `{owner}`/`{repo}` in a `gh api` endpoint: `GH_REPO=x` right
   before `gh` with no wrapper between (`env -i`, `env -u GH_REPO` and `sudo` drop it: not known); else the folder's
