@@ -115,6 +115,11 @@ class Check(unittest.TestCase):
 
     def test_a_clean_read_of_the_head_passes(self):
         self.assertEqual(self.m.check(CLEAN, 'tool ready --head', SHA), (0, 'lens code, read, clean, state'))
+        # the shape the slot filler adds to every lens task (lens-post-format.md), filled in, reads the same
+        shape = re.search(r'```\n(lens: .*?)```', kit_text('lens-post-format.md'), re.S).group(1)
+        filled = shape.replace('<the full 40-character head sha>', SHA).replace('<name>', 'code')
+        filled = re.sub(r'<[^>]*>', 'x', filled)
+        self.assertEqual(self.m.check(filled, 'tool ready --head', SHA), (0, 'lens code, read, clean, state'))
 
     def test_another_head_fails(self):
         code, text = self.m.check(CLEAN, 'tool ready --head', OTHER)
