@@ -26,6 +26,7 @@ permissions:
 jobs:
   tests:
     name: Tests
+    if: github.repository_id == '1455037189'
     # A called workflow's job may not ask for more than this grants, even a skipped one, or GitHub refuses the whole
     # run at start-up: fork-tests.yml's fleet_watch asks for actions: write, its changes job for actions: read and
     # pull-requests: read (a head run's pull request lookup). Test: fork-reusable-permissions.test.py.
@@ -55,7 +56,7 @@ jobs:
   alert:
     name: Daily alert
     needs: [tests, release]
-    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Two runs at once (a schedule and a dispatch) would both find no open issue and open two.
