@@ -233,6 +233,33 @@ export function answerOwnerQuestion(
   };
 }
 
+/** Stands in for an answer that reached the thread but whose text the engine no longer holds. */
+const SENT_TEXT_GONE = "(answered earlier; the text is not stored any more)";
+
+/**
+ * The answers in a message {@link answerOwnerQuestion} made and the thread already got, for a
+ * record that was never written: the record then says what the thread was told, not what was
+ * pressed later. A text of another shape (an older version's) is kept whole under the first question.
+ */
+export function sentAnswers(
+  record: OpenOwnerQuestion,
+  text: string | null,
+): ProviderUserInputAnswers {
+  const whole = { [record.questions[0]?.id ?? ""]: text?.trim() || SENT_TEXT_GONE };
+  if (text === null) return whole;
+  const leads = record.questions.map((question) => `\n- ${question.question} `);
+  const answers: Record<string, string> = {};
+  let from = text.indexOf(leads[0] ?? "\n");
+  for (const [index, question] of record.questions.entries()) {
+    if (from < 0) return whole;
+    const start = from + leads[index]!.length;
+    const next = leads[index + 1];
+    from = next === undefined ? text.length : text.indexOf(next, start);
+    answers[question.id] = text.slice(start, from < 0 ? undefined : from);
+  }
+  return answeredMessage(record, answers) === text ? answers : whole;
+}
+
 /** An open record that takes no answer any more; an answered or withdrawn one stays as it is. */
 export function withdrawOwnerQuestion(
   record: OwnerQuestionRecord,

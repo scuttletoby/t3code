@@ -16,6 +16,7 @@ import {
   type RoleQuestionInput,
   type RoleQuestionThread,
   roleHeldBy,
+  sentAnswers,
   withdrawOwnerQuestion,
 } from "./roleQuestion.ts";
 
@@ -210,6 +211,15 @@ describe("answerOwnerQuestion", () => {
       type: "refused",
       reason: "unknown_question",
     });
+  });
+
+  it("reads a sent message back into its answers; another text is kept whole", () => {
+    const record = kept({ questions: [which, why] });
+    const plan = answerOwnerQuestion(record, { which: ["main", "next"], why: "a\nb" }, at);
+    if (plan.type !== "answered") throw new Error("not answered");
+    assert.deepStrictEqual(sentAnswers(record, plan.message), { which: "main, next", why: "a\nb" });
+    assert.deepStrictEqual(sentAnswers(record, "Use main."), { which: "Use main." });
+    assert.include(String(sentAnswers(record, null)["which"]), "answered earlier");
   });
 
   it("refuses a withdrawn record; withdrawing leaves a closed record as it is", () => {
