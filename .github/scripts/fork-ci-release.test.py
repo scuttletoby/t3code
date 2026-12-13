@@ -569,6 +569,7 @@ NO_INSTALLER = {"adopt": "a tool run from a checkout of the fork (#850)",
                 "blindspot": "a findings checker and issue filer an agent run uses from a checkout",
                 "placement-facts": "example scripts a person copies",
                 "labels": "a label tool run from a checkout or by a fork-ci action",
+                "matched-views": "a view comparison tool an agent runs from a checkout (#2033)",
                 "slot-filler": "one script and a timer a person sets up from its README",
                 "toolfit": "a skill and a report checker an agent runs from a checkout",
                 "purpose-map": "a checker of a project adapter's output an agent runs from a checkout"}
