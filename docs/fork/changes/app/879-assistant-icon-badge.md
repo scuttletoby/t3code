@@ -1,0 +1,5 @@
+- Change: On the phone, the app icon shows 1 while the assistant has a new reply or waits for you.
+- Why: You had to open the app to see that the assistant had answered.
+- Setting: the device's Assistant chat view switch (`client.calmSidebarEnabled`)
+- Default: on where a thread holds the assistant role and notifications may show a badge
+- PR: [#1997](https://github.com/scuttletoby/t3code/pull/1997)
