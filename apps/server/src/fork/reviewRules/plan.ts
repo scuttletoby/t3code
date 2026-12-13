@@ -207,7 +207,8 @@ function smallProblem(max: number, plan: Omit<ReviewPlan, "small">, lines: numbe
   if (lines === null)
     return "the changed lines could not be counted (a binary file, a submodule, or no line count read)";
   if (lines > max) return `${lines} changed lines, over small_change.max_lines ${max}`;
-  if (plan.protected.length > 0) return `it changes a protected path (${somePaths(plan.protected)})`;
+  if (plan.protected.length > 0)
+    return `it changes a protected path (${somePaths(plan.protected)})`;
   const pins = paths.filter((p) => PIN_FILES.includes(p));
   if (pins.length > 0) return `it changes a fork CI pin file (${somePaths(pins)})`;
   const critical = plan.hits.filter((h) => h.weight === "critical").map((h) => h.rule);
