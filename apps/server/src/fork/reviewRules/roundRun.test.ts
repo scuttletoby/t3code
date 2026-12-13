@@ -10,6 +10,8 @@ import { LensReadError } from "./lensStartRun.ts";
 import {
   makeRoundRunner,
   ROUND_SEND_TRIES,
+  type RoundArmAnswer,
+  type RoundArmRequest,
   type RoundPullWorld,
   type RoundRunnerWorld,
 } from "./roundRun.ts";
@@ -376,23 +378,91 @@ describe("review rounds after a lens report (part 2)", () => {
     }),
   );
 
-  it.effect("arm: the parent is told to call lens_arm for this head; CI unknown says so", () =>
-    Effect.gen(function* () {
-      for (const ci of ["green", "unknown"] as const) {
-        const { scene, world } = sceneOf();
-        const runner = makeRoundRunner(world);
-        yield* runner.afterReport(
-          reportOf(7, pullOf({ kind: "arm", pr: 7, head: HEAD, round: 2, ci })),
-        );
-        assert.deepStrictEqual(
-          scene.messages.map((message) => [message.threadId, message.messageId]),
-          [[PARENT, `review-round-arm:7:${HEAD}:${PARENT}`]],
-        );
-        assert.include(scene.messages[0]?.text, `Call lens_arm for #7 with head ${HEAD}`);
-        if (ci === "unknown") assert.include(scene.messages[0]?.text, "T3 does not know CI");
-        else assert.include(scene.messages[0]?.text, "CI is green");
-      }
-    }),
+  it.effect(
+    "arm: T3 runs lens_arm for the parent, who hears only when it did not arm; without it, the parent calls it",
+    () =>
+      Effect.gen(function* () {
+        const ARM_ID = `review-round-arm:7:${HEAD}:${PARENT}`;
+        const cases: ReadonlyArray<{
+          ci: "green" | "unknown";
+          answer: RoundArmAnswer | "none" | "dies";
+          told: ReadonlyArray<string> | null;
+          state: RoundSendRecord["state"];
+        }> = [
+          {
+            ci: "green",
+            answer: "none",
+            told: ["CI is green", `Call lens_arm for #7 with head ${HEAD}`],
+            state: "sent",
+          },
+          {
+            ci: "unknown",
+            answer: "none",
+            told: ["T3 does not know CI", "Call lens_arm"],
+            state: "sent",
+          },
+          {
+            ci: "green",
+            answer: { armed: true, why: "armed: auto-merge is on" },
+            told: null,
+            state: "armed",
+          },
+          {
+            ci: "green",
+            answer: {
+              armed: false,
+              why: "lens_arm answered refused (lens_wait): a lens has not read it.",
+            },
+            told: [
+              `T3 did not arm #7 at head ${HEAD} for you: lens_arm answered refused (lens_wait)`,
+              "Decide the next step.",
+            ],
+            state: "sent",
+          },
+          {
+            ci: "unknown",
+            answer: "dies",
+            told: ["for you: lens_arm stopped:", "Decide"],
+            state: "sent",
+          },
+        ];
+        for (const { ci, answer, told, state } of cases) {
+          const { scene, records, world } = sceneOf();
+          const asked: Array<RoundArmRequest> = [];
+          const runner = makeRoundRunner(
+            answer === "none"
+              ? world
+              : {
+                  ...world,
+                  arm: (request) =>
+                    Effect.sync(() => asked.push(request)).pipe(
+                      Effect.andThen(
+                        answer === "dies" ? Effect.die("boom") : Effect.succeed(answer),
+                      ),
+                    ),
+                },
+          );
+          const step: RoundStep = { kind: "arm", pr: 7, head: HEAD, round: 2, ci };
+          yield* runner.afterReport(reportOf(7, pullOf(step)));
+          // A second report of the same head runs and sends nothing more.
+          const again = yield* runner.afterReport(reportOf(7, pullOf(step)));
+          assert.deepStrictEqual(again.sent, []);
+          assert.deepStrictEqual(
+            asked,
+            answer === "none" ? [] : [{ projectId: PROJECT, pr: 7, head: HEAD, parent: PARENT }],
+          );
+          assert.deepStrictEqual(
+            scene.messages.map((message) => [message.threadId, message.messageId]),
+            told === null ? [] : [[PARENT, ARM_ID]],
+          );
+          for (const words of told ?? []) assert.include(scene.messages[0]?.text, words);
+          if (answer !== "none") assert.notInclude(scene.messages[0]?.text ?? "", "Call lens_arm");
+          assert.deepStrictEqual(
+            records.map((r) => r.state),
+            [state],
+          );
+        }
+      }),
   );
 
   it.effect("a red head with clean lenses: the orchestrator is told, once per head", () =>
