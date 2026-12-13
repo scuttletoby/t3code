@@ -1071,8 +1071,7 @@ it.live("waits at a closed work gate to prepare a worktree, then prepares it", (
       yield* Effect.gen(function* () {
         const launches = yield* ThreadLaunch.ThreadLaunchService;
         const threads = yield* ThreadManagement.ThreadManagementService;
-        // The launch service says it prepares through this gate.
-        assert.notInclude(yield* gate.missingConsumers, "thread-launch");
+        assert.notInclude(yield* gate.missingConsumers, "thread-launch"); // it prepares through the gate
         yield* gate.hold;
         const launched = yield* launches.launch(
           launchInput({
@@ -1102,7 +1101,6 @@ it.live("keeps a preparation held when the server stops, and the next server pre
   withGitRepo("launch-held-at-stop-", ({ repo, git }) => {
     const fixture = makeLaunchFixture({ workspaceRoot: repo });
     return Effect.gen(function* () {
-      // One thread-launch service per server process, both on the fixture's database and services.
       const launchLayer = Layer.fresh(
         ThreadLaunch.layer.pipe(
           Layer.provide(
@@ -1132,7 +1130,7 @@ it.live("keeps a preparation held when the server stops, and the next server pre
         );
       }).pipe(Effect.provide(first));
       for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
-      // The server stops while the preparation waits at the gate: held, not failed.
+      // The first server process stops while the preparation waits at the gate: held, not failed.
       yield* Scope.close(firstProcess, Exit.void);
       for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
       const held = yield* threads.getThreadProjection(launched.threadId);
