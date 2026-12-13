@@ -400,6 +400,34 @@ class Ledger(Case):
         wide = -(-max(m['minMb'] * 100, 16384 * m['totalPercent']) * m['noSwapOrNoCapsPercent'] // 10000)
         self.assertEqual(d['memory']['marginMb'], wide, 'the caller\'s own work runs in no heavy scope: no piece caps')
 
+    def test_the_slice_a_job_names_is_its_room_and_its_cpu(self):
+        # #1711: a job in a slice of the user manager (full tier: the caps are the manager's and above it) was told OK
+        # for what fits the machine, not the slice it runs in. $T3_CAPACITY_BOX names that slice: its memory room and
+        # its CPU pressure count too, per call (the cache is the machine's)
+        box = MANAGER + '/ci.slice/ci-light.slice'
+        self.m.write('/proc/self/cgroup', f'0::{box[len("/sys/fs/cgroup"):]}/run-r1.scope\n')
+        self.m.write(box + '/memory.max', f'{4096 * MB}\n')
+        self.m.write(box + '/memory.current', f'{1536 * MB}\n')
+        self.m.write(box + '/memory.stat', f'anon 1\ninactive_file {512 * MB}\n')
+        self.m.write(box + '/cpu.pressure', 'some avg10=95.00 avg60=0.00 avg300=0.00 total=0\n')
+        self.assertEqual(self.facts('--kind', 'job-build')[0], 0, 'without the setting: the machine alone')
+        inside = {'T3_CAPACITY_BOX': 'ci-light.slice'}
+        code, d = self.facts('--kind', 'job-build', env=inside)
+        self.assertEqual((code, d['memory']['availableMb'], d['cpu']['pressureSome10']), (75, 3072, 95.0), d['notes'])
+        self.assertIn('job-build: cpu pressure 95%', d['reason'])
+        self.assertEqual(self.facts('--kind', WRITER, env=inside)[0], 0, 'an agent is not braked, its room is 3 GB')
+        self.m.write(box + '/cpu.pressure', 'some avg10=1.00 avg60=0.00 avg300=0.00 total=0\n')
+        self.assertEqual(self.facts('--mb', '2048', env=inside)[0], 0)
+        self.assertEqual(self.facts('--mb', '3500', env=inside)[0], 75, 'fits the machine, not the slice')
+        self.assertEqual(self.facts('--mb', '3500')[0], 0, 'a caller without it: never the slice\'s cached room')
+        for name, cgroup in (('ci-heavy.slice', box), ('../x.slice', box), ('ci-light', box), ('ci-light.slice', None)):
+            with self.subTest(name=name, cgroup=cgroup):           # not where it runs, not a slice, no /proc: busy
+                if cgroup is None:
+                    os.unlink(self.m.root + '/proc/self/cgroup')
+                code, d = self.facts('--mb', '64', env={'T3_CAPACITY_BOX': name})
+                self.assertEqual((code, d['memory']['availableMb']), (75, None), d['notes'])
+                self.assertTrue(any(n.startswith('memory cap of $T3_CAPACITY_BOX') for n in d['notes']), d['notes'])
+
     def test_a_cgroup_path_outside_the_namespace_root_is_busy_not_uncapped(self):
         # #996 item 5: /proc/self/cgroup names a path above the cgroup namespace's root (`0::/..`) for a process
         # outside it. That path cannot be read, so its caps are unknown: busy for every kind, never "no cap" as for
@@ -2953,6 +2981,8 @@ class T3Capacity(Case):
     def test_a_caller_working_in_its_own_reservation_is_not_held_by_a_not_ok_outside_it(self):
         self.assertEqual(hf.question(None, 3072), ':3072', 'the key of a caller outside every reservation is as before')
         self.assertEqual(hf.question('job-build', None, ['kotoba', 'kotoba']), 'job-build::own=kotoba')
+        # #1711: a full slice ($T3_CAPACITY_BOX) holds its own callers only, the same way
+        self.assertEqual(hf.question(None, 3072, box='ci-light.slice'), ':3072:box=ci-light.slice')
         folder = os.path.join(self.tmp, 'hold')
         os.makedirs(folder, mode=0o700)
 
@@ -3388,6 +3418,29 @@ print(hf.hold('a:1', 'busy', {t}, {folder!r}))
         time.sleep(4)
         self.assertFalse(os.path.exists(mark), 'a child of the slow heavy facts kept running')
 
+
+
+class OneFile(Case):
+    """#1711: sbin/t3-capacity-pack makes t3-capacity one file that runs with no kit next to it (a fork-ci sandbox
+    binds it at a fixed path; a runner has no kit installed) and answers as the kit's own t3-capacity does."""
+
+    def test_the_packed_file_answers_as_the_kit_wherever_it_unpacks(self):
+        alone = os.path.join(self.tmp, 'alone', 't3-capacity')
+        os.makedirs(os.path.dirname(alone))
+        p = subprocess.run([os.path.join(KIT, 'sbin', 't3-capacity-pack'), alone], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual((p.returncode, os.listdir(os.path.dirname(alone))), (0, ['t3-capacity']), p.stderr)
+        cache, locked, tmp = (os.path.join(self.tmp, n) for n in ('xdg', 'locked', 'tmpdir'))
+        for d, mode in ((locked, 0o500), (tmp, 0o700)):
+            os.makedirs(d, mode=mode)
+            os.chmod(d, mode)
+        for where in (cache, locked):                    # a cache folder of its own; a home it cannot write
+            for argv in (['64'], ['--long', '99999']):
+                with self.subTest(where=where, argv=argv):
+                    want = self.cli([T3CAP] + argv)
+                    self.assertEqual(self.cli([alone] + argv, XDG_CACHE_HOME=where, TMPDIR=tmp), want)
+        self.assertEqual(len(os.listdir(os.path.join(cache, 't3-capacity-kit'))), 1, 'unpacked once, then reused')
+        self.assertEqual(os.listdir(tmp), [], 'a run without a cache folder leaves nothing behind')
 
 
 class CpuBrake(Case):

@@ -920,6 +920,19 @@ broken CPU PSI or load brakes nothing (the memory rule still decides). The share
 `cpu`: it brakes the kit's callers (`heavy`, `t3-capacity`) only. A cache from an older
 kit is not read (cache version 5), so the first call after an update starts "elevated", as after any update.
 
+**A job's own slice (`T3_CAPACITY_BOX`, #1711).** With the user manager (full tier) the caps a caller works under
+are the manager's and the slices above it, so a job that runs in a slice of its own with a memory limit (a CI
+runner's `ci-light.slice`) was told OK for what fits the machine but not its slice. Such a job sets
+`T3_CAPACITY_BOX=<slice>` (the slice's unit name). `heavy facts` then finds that slice among the caller's own cgroups
+(`/proc/self/cgroup`, the deepest folder of that name, in a user manager or the machine's tree) and, per call like
+the caps (the cache is the machine's): holds the available memory to the room left under the slice's `memory.max` /
+`memory.high` (its use less clean cache, as for the caps), and brakes a job on the slice's `cpu.pressure` (`some
+avg10`) as well as the machine's (the higher counts; the brake and its limit are the CPU brake's above). A slice with
+no memory limit adds only its CPU pressure; one whose `cpu.pressure` cannot be read leaves the machine's to decide
+(a note says which). A name that is not a slice's (`ci-light`, `../x.slice`), a slice the caller does not run in, or
+no `/proc/self/cgroup`: the room is unknown, busy for every kind (never the machine's alone). A NOT OK holds 20 s
+for callers that name the same slice only (`:box=<slice>` in the hold's question).
+
 **Containers outside heavy.** Their memory is counted where it is used: the machine's available memory (and a
 container's own `memory.max`, read as the reader's container cap) already leaves out what every container holds
 now. What a container may still grow into is not: most have no limit, and their cgroups sit in places that differ
@@ -1131,6 +1144,21 @@ To retire it: keep a copy (`mv ~/.local/bin/t3-capacity ~/t3-capacity.wrapper.ba
 `command -v t3-capacity` is `/usr/local/bin/t3-capacity` and that `heavy --self-check` no longer warns, and point
 anything that names the wrapper's path (a slot filler's `command`, a script) at `/usr/local/bin/t3-capacity`. Its
 `reserve.d` stays where it is: lines without `until=` end 7 days after their file was written.
+
+## One file (`sbin/t3-capacity-pack`)
+
+`t3-capacity` needs the kit's other files next to it (`bin/heavy`, `lib/`, `common/`, the capacity rule). For a
+place without them, a fork-ci sandbox that binds one file at a fixed path or a runner machine where the kit is not
+installed, `fork-kit/heavy/sbin/t3-capacity-pack OUT` writes one Python file (0755) holding the files heavy-install
+copies (its `SOURCE_FILES` below `bin/`, `lib/`, `common/` and `capacity/`). It answers exactly as this source's
+installed `t3-capacity` (same arguments, output and exit codes; `--help` is t3-capacity's). Its first run unpacks the
+files into `$XDG_CACHE_HOME/t3-capacity-kit/<hash>` (else `~/.cache/...`; 0700, used only when it is this user's and
+nobody else can write it) and every run starts `bin/t3-capacity` there; where that folder cannot be made (a read-only
+home in a sandbox) it unpacks into a new folder in `$TMPDIR` for that run and removes it after; where neither works,
+one line `NOT OK: t3-capacity cannot unpack its kit (...)` and exit 1. The folder is unpacked under a temporary name
+and renamed, so a folder with the hash's name is always whole (a run stopped half-way can leave a `.unpack-*` folder
+beside it, which is never used); a pack of other files has another hash. Which slice to check
+(`T3_CAPACITY_BOX`) and where a project binds the file stay in that project's own config.
 
 ## Memory caps from the machine (`--memory-auto`)
 
