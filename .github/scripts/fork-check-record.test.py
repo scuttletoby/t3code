@@ -117,7 +117,8 @@ class Config(unittest.TestCase):
 
     def test_the_fork_owned_exceptions_and_never_list_rerun_the_app_parts(self):
         for p in ('fork-ci/actions/pr-queue/review.vectors.json', 'fork-ci/actions/pr-queue/testdata/lens-corpus.jsonl',
-                  'fork-ci/actions/owner-questions/rule-cases.json', 'fork-ci/actions/new/package.json',
+                  'fork-ci/actions/owner-questions/rule-cases.json', 'fork-kit/review/review-kit.vectors.json',
+                  'fork-ci/actions/new/package.json',
                   'fork-kit/new/tsconfig.json', 'fork-kit/new/vite.config.ts', 'docs/fork/ci-tests/x/.nvmrc',
                   '.github/scripts/fork-fleet.py', '.github/fork-test-seconds.json'):
             self.assertFalse(fork_owned([p])[p], p)

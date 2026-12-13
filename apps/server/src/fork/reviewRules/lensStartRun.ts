@@ -38,6 +38,7 @@ import {
 import type { PlanChanges, ReviewBlock } from "./plan.ts";
 import { type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
 import { reviewBlockProblems } from "./reviewConfig.ts";
+import { parseReviewKitConfig, REVIEW_KIT_PATH, type ReviewKitConfig } from "./reviewKitConfig.ts";
 
 /** One comment, review or inline review comment as GitHub gave it, in the gate's list order. */
 export interface RawPost {
@@ -362,7 +363,7 @@ export function delegateInputOf(child: LensStartChild): OrchestratorMcpDelegateT
     target: {
       driverKind: child.runner.driver,
       model: child.runner.model,
-      options: [{ id: "effort", value: child.runner.effort }],
+      options: [{ id: child.runner.effortOption ?? "effort", value: child.runner.effort }],
     },
   } as OrchestratorMcpDelegateTaskInput;
 }
@@ -385,7 +386,10 @@ export const lensStartNamespace = (threadId: string) => `lens_start:${threadId}`
 const short = (sha: string) => sha.slice(0, 7);
 
 const runnerText = (runner: ReviewRunner) =>
-  `${runner.driver} ${runner.model}, effort ${runner.effort}`;
+  `${runner.driver} ${runner.model}, ${runner.effortOption ?? "effort"} ${runner.effort}`;
+
+const runnerKeyOf = (runner: ReviewRunner) =>
+  `${runner.driver}\u0000${runner.model}\u0000${runner.effortOption ?? "effort"}\u0000${runner.effort}`;
 
 const waitText = (waiting: LensStartWaiting) =>
   waiting.why === "out_of_usage"
@@ -456,6 +460,17 @@ const readPlan = Effect.fn("lensStart.readPlan")(function* (
       refused: `${rules.configPath} at ${pull.base} cannot be read: ${config}; no lens is started rather than too few`,
     } as const;
   }
+  const kitText = yield* world.readFile(pull.base, REVIEW_KIT_PATH);
+  let reviewKit: ReviewKitConfig | null = null;
+  if (kitText !== null) {
+    const parsedKit = parseReviewKitConfig(kitText, REVIEW_KIT_PATH);
+    if (typeof parsedKit === "string") {
+      return {
+        refused: `${REVIEW_KIT_PATH} at ${pull.base} cannot be read: ${parsedKit}; no lens is started rather than using wrong runners`,
+      } as const;
+    }
+    reviewKit = parsedKit;
+  }
   const prompts: Record<string, string> = {};
   for (const { prompt } of Object.values(config.review?.lenses ?? {})) {
     if (Object.hasOwn(prompts, prompt)) continue;
@@ -463,7 +478,7 @@ const readPlan = Effect.fn("lensStart.readPlan")(function* (
     if (text !== null) prompts[prompt] = text;
   }
   const changes = yield* world.readChanges(pull.base, head);
-  return { pull, head, config, prompts, changes } as const;
+  return { pull, head, config, reviewKit, prompts, changes } as const;
 });
 
 /**
@@ -633,7 +648,7 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
     Effect.catch((error: LensReadError) => Effect.succeed({ refused: error.message } as const)),
   );
   if ("refused" in read) return refusedResult(request.pr, null, [read.refused]);
-  const { pull, head, config, prompts, changes } = read;
+  const { pull, head, config, reviewKit, prompts, changes } = read;
 
   // Earlier children of this pull request, read before the plan (lensStart.ts: a child that posts and ends between
   // the two reads is then seen running or its read is seen, never neither).
@@ -660,7 +675,10 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
     rules,
     repo,
     bases: new Map([
-      [pull.base, { review: config.review, prompts, requiredLenses: enforce ? [] : null }],
+      [
+        pull.base,
+        { review: config.review, prompts, requiredLenses: enforce ? [] : null, reviewKit },
+      ],
     ]),
     overridePrefix: config.overridePrefix,
     prs: [{ number: request.pr, ...(request.head === undefined ? {} : { head: request.head }) }],
@@ -808,46 +826,78 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
   /** Runners the model policy refused: their other children are not started either. */
   const forbidden = new Map<string, string>();
   for (const child of confirmed.starts) {
-    const runnerKey = `${child.runner.driver}\u0000${child.runner.model}\u0000${child.runner.effort}`;
+    const runnerKey = runnerKeyOf(child.runner);
     const said = forbidden.get(runnerKey);
     if (said !== undefined) {
       allRefused.push(
-        `lens ${child.lens} is not started: its runner (${child.runner.model}, effort ${child.runner.effort}) was refused: ${said}`,
+        `lens ${child.lens} is not started: its runner (${child.runner.model}, ${child.runner.effortOption ?? "effort"} ${child.runner.effort}) was refused: ${said}`,
       );
       continue;
     }
-    const answer = yield* world.start(child);
+    let activeChild = child;
+    let answer = yield* world.start(activeChild);
     if (answer.type === "refused") {
-      // A second reviewer whose provider cannot run it now waits: no other runner stands in for it.
-      const why = child.lens === REVIEW_SECOND_LENS ? lensWaitWhyOf(answer.code) : null;
-      if (why !== null) {
-        waiting.push({
-          lens: child.lens,
-          requestId: child.requestId,
-          runner: child.runner,
-          why,
-          message: answer.message,
-        });
+      const why = lensWaitWhyOf(answer.code);
+      if (why !== null && child.fallback !== undefined) {
+        const fallbackKey = runnerKeyOf(child.fallback);
+        const fallbackSaid = forbidden.get(fallbackKey);
+        if (fallbackSaid !== undefined) {
+          allRefused.push(
+            `lens ${child.lens} is not started: primary runner (${runnerText(child.runner)}) unavailable (${why}: ${answer.message}), and fallback (${runnerText(child.fallback)}) was refused: ${fallbackSaid}`,
+          );
+          continue;
+        }
+        const fallbackChild: LensStartChild = {
+          ...child,
+          runner: child.fallback,
+          fallback: undefined,
+        };
+        const fallbackAnswer = yield* world.start(fallbackChild);
+        if (fallbackAnswer.type === "refused") {
+          if (fallbackAnswer.code === "model_unavailable") {
+            forbidden.set(fallbackKey, fallbackAnswer.message);
+          }
+          allRefused.push(
+            `lens ${child.lens} is not started: primary runner (${runnerText(child.runner)}) unavailable (${why}: ${answer.message}), and fallback (${runnerText(child.fallback)}) also refused: ${fallbackAnswer.message}`,
+          );
+          continue;
+        }
+        notes.push(
+          `lens ${child.lens}: primary runner (${runnerText(child.runner)}) unavailable (${why}: ${answer.message}); started on fallback runner (${runnerText(child.fallback)})`,
+        );
+        activeChild = fallbackChild;
+        answer = fallbackAnswer;
+      } else {
+        // A second reviewer without a fallback whose provider cannot run it now waits: no other runner stands in for it.
+        if (child.lens === REVIEW_SECOND_LENS && why !== null) {
+          waiting.push({
+            lens: child.lens,
+            requestId: child.requestId,
+            runner: child.runner,
+            why,
+            message: answer.message,
+          });
+          continue;
+        }
+        if (answer.code === "model_unavailable") forbidden.set(runnerKey, answer.message);
+        allRefused.push(`lens ${child.lens} is not started: ${answer.message}`);
         continue;
       }
-      if (answer.code === "model_unavailable") forbidden.set(runnerKey, answer.message);
-      allRefused.push(`lens ${child.lens} is not started: ${answer.message}`);
-      continue;
     }
     yield* world.children.add({
-      requestId: child.requestId,
-      key: child.key,
-      prs: child.prs.map(({ number, head: at }) => ({ number, head: at })),
+      requestId: activeChild.requestId,
+      key: activeChild.key,
+      prs: activeChild.prs.map(({ number, head: at }) => ({ number, head: at })),
       taskId: answer.taskId,
       childThreadId: answer.childThreadId,
       parentThreadId: world.parentThreadId ?? "",
       startedAt: world.now === undefined ? "" : yield* world.now,
     });
     started.push({
-      lens: child.lens,
-      requestId: child.requestId,
+      lens: activeChild.lens,
+      requestId: activeChild.requestId,
       taskId: answer.taskId,
-      attempt: child.attempt,
+      attempt: activeChild.attempt,
     });
   }
   // The owner hears of a wait once per pull request head, lens, runner and why. Only the caller knows whether an

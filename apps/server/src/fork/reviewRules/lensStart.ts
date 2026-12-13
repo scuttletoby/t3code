@@ -9,12 +9,20 @@ import * as Schema from "effect/Schema";
 
 import {
   type EffectiveReviewRules,
+  type ProviderDriverKind,
   type ReviewRunner,
   REVIEW_SECOND_LENS,
   reviewLensRunner,
   reviewSecondRunner,
   reviewWeightRunner,
 } from "@t3tools/contracts";
+
+import {
+  REVIEW_KIT_PATH,
+  type ReviewKitBaseRunner,
+  type ReviewKitConfig,
+  type ReviewKitRunner,
+} from "./reviewKitConfig.ts";
 
 import {
   NO_HEADER,
@@ -154,6 +162,8 @@ export interface LensStartBase {
   readonly prompts: Readonly<Record<string, string>>;
   /** The gate caller's `required-lenses` input, one lens name per entry (blank ones skipped); null: not read. */
   readonly requiredLenses: ReadonlyArray<string> | null;
+  /** Parsed `.github/review-kit.json` at the base when present; absent or null: use T3's review rules. */
+  readonly reviewKit?: ReviewKitConfig | null;
 }
 
 /**
@@ -214,6 +224,8 @@ export interface LensStartChild {
   readonly lens: string;
   readonly key: string;
   readonly runner: ReviewRunner;
+  /** Fallback runner used when `runner` is out of usage (`usage_pacing_hold`) or unavailable (`provider_unavailable`). */
+  readonly fallback?: ReviewRunner | undefined;
   readonly title: string;
   readonly prompt: string;
   readonly prs: ReadonlyArray<LensStartRead>;
@@ -422,6 +434,95 @@ interface KnownLens {
 /** A required lens the config names but gives no `lenses` entry (the gate's parser refuses that config). */
 const NO_ENTRY: KnownLens = { name: "", prompt: "", builtIn: false, approach: false };
 
+interface RunnerPair {
+  readonly runner: ReviewRunner;
+  readonly fallback?: ReviewRunner;
+}
+
+const toReviewRunner = (
+  kitRunner: ReviewKitBaseRunner,
+  defaultDriver: ProviderDriverKind,
+): ReviewRunner => ({
+  driver: kitRunner.driver ?? defaultDriver,
+  model: kitRunner.model,
+  effort: kitRunner.effort,
+  ...(kitRunner.effortOption === undefined ? {} : { effortOption: kitRunner.effortOption }),
+});
+
+const toRunnerPair = (
+  kitRunner: ReviewKitRunner,
+  defaultDriver: ProviderDriverKind,
+): RunnerPair => ({
+  runner: toReviewRunner(kitRunner, defaultDriver),
+  ...(kitRunner.fallback === undefined
+    ? {}
+    : { fallback: toReviewRunner(kitRunner.fallback, defaultDriver) }),
+});
+
+/**
+ * A lens's runner and fallback: kit `lens_runners`, T3's lens runners, an explicit kit `weight_runners`
+ * (a list advances `nextSlot`), else T3's weight runner. The kit's top-level `runner` is only for lenses
+ * started by hand, so an old kit (`runner` at medium) cannot lower T3's runner here.
+ */
+function resolveLensRunner(
+  rules: OnRules,
+  kit: ReviewKitConfig | null,
+  name: string,
+  key: string,
+  approach: boolean,
+  weight: ReviewPlan["weight"],
+  nextSlot: () => number,
+): RunnerPair {
+  if (kit === null) {
+    return { runner: lensRunner(rules, key, approach, weight) };
+  }
+  const kitLens = Object.hasOwn(kit.lensRunners, name)
+    ? kit.lensRunners[name]
+    : Object.hasOwn(kit.lensRunners, key)
+      ? kit.lensRunners[key]
+      : undefined;
+  if (kitLens !== undefined) return toRunnerPair(kitLens, rules.runner.driver);
+  if (Object.hasOwn(rules.lensRunners, key)) return { runner: reviewLensRunner(rules, key) };
+  if (approach && Object.hasOwn(rules.lensRunners, APPROACH_RUNNER)) {
+    return { runner: reviewLensRunner(rules, APPROACH_RUNNER) };
+  }
+  if (kit.explicitWeights.has(weight)) {
+    const tier = kit.weightRunners[weight]!;
+    const picked = Array.isArray(tier) ? tier[nextSlot() % tier.length]! : tier;
+    return toRunnerPair(picked, rules.runner.driver);
+  }
+  return { runner: reviewWeightRunner(rules, weight) };
+}
+
+/** Effort names in rising order; an effort not listed is never compared. */
+const EFFORT_ORDER: ReadonlyArray<string> = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/**
+ * A note when the kit's runner (or its fallback) for a lens runs below the effort T3's own rules give
+ * that lens, so a kit never lowers a review's effort without saying so; null: not lower.
+ */
+function kitBelowT3Note(
+  pr: number,
+  name: string,
+  picked: RunnerPair,
+  t3: ReviewRunner,
+): string | null {
+  const t3Rank = EFFORT_ORDER.indexOf(t3.effort);
+  if (t3Rank < 0) return null;
+  const lower = [picked.runner, ...(picked.fallback === undefined ? [] : [picked.fallback])].filter(
+    (r) => {
+      const rank = EFFORT_ORDER.indexOf(r.effort);
+      return rank >= 0 && rank < t3Rank;
+    },
+  );
+  if (lower.length === 0) return null;
+  return (
+    `#${pr}: lens ${name} runs on ${lower.map((r) => `${r.model} ${r.effort}`).join(" / fallback ")} from ` +
+    `${REVIEW_KIT_PATH} at the base, below T3's ${t3.model} ${t3.effort} for it: the kit's ` +
+    "`lens_runners` / `weight_runners` win over T3's runners; raise the kit's effort to keep T3's"
+  );
+}
+
 /** What one pull request needs: the lenses still to read its head, by key, or why it is refused. */
 type PullNeed =
   | { readonly refused: string }
@@ -431,6 +532,8 @@ type PullNeed =
       readonly weight: ReviewPlan["weight"];
       /** The second reviewer's runner for this weight (`secondReviewers`), or null: none starts. */
       readonly second: ReviewRunner | null;
+      /** Deterministic runner assignments computed over the full required lens list before skipping reads. */
+      readonly runners: ReadonlyMap<string, RunnerPair>;
       readonly need: ReadonlyArray<KnownLens & { readonly key: string }>;
       readonly done: ReadonlyArray<string>;
       /** Each lens key's earlier reads, oldest first, each sha once. */
@@ -622,6 +725,7 @@ function readPull(
         read: { number: pull.number, head, round: rounds.round },
         weight: plan.weight,
         second: null,
+        runners: new Map(),
         need: [],
         done: [...named.values()],
         earlier: new Map(),
@@ -719,10 +823,58 @@ function readPull(
     }
     replaced.set(post.key, (replaced.get(post.key) ?? 0) + 1);
   }
+  // Assign runners across the full required lens list before filtering out alreadyRead, so partial
+  // completions or re-runs never shift a later lens onto a different slot of an ordered tier list.
+  const kit = base.reviewKit ?? null;
+  const runners = new Map<string, RunnerPair>();
+  let tierSlot = 0;
+  for (const [key, name] of required) {
+    if (second !== null && key === secondKey) {
+      runners.set(key, { runner: second });
+      continue;
+    }
+    const approach = known.get(key)?.approach === true;
+    const picked = resolveLensRunner(
+      rules,
+      kit,
+      name,
+      key,
+      approach,
+      plan.weight,
+      () => tierSlot++,
+    );
+    runners.set(key, picked);
+    if (kit !== null && need.some((lens) => lens.key === key)) {
+      const t3 = lensRunner(rules, key, approach, plan.weight);
+      const note = kitBelowT3Note(pull.number, name, picked, t3);
+      if (note !== null) notes.push(note);
+    }
+  }
+  // A lens no longer required that still names an old head is read again too: it takes its runner
+  // without advancing an ordered tier list, so the required lenses keep their slots.
+  for (const lens of need) {
+    if (runners.has(lens.key)) continue;
+    const picked = resolveLensRunner(
+      rules,
+      kit,
+      lens.name,
+      lens.key,
+      lens.approach,
+      plan.weight,
+      () => 0,
+    );
+    runners.set(lens.key, picked);
+    if (kit !== null) {
+      const t3 = lensRunner(rules, lens.key, lens.approach, plan.weight);
+      const note = kitBelowT3Note(pull.number, lens.name, picked, t3);
+      if (note !== null) notes.push(note);
+    }
+  }
   return {
     read: { number: pull.number, head, round: rounds.round },
     weight: plan.weight,
     second,
+    runners,
     need,
     done,
     earlier,
@@ -888,6 +1040,7 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
       lens: KnownLens;
       text: string;
       runner: ReviewRunner;
+      fallback?: ReviewRunner;
       reads: Array<LensStartRead & { earlier: ReadonlyArray<string>; replaced: number }>;
     }
   >();
@@ -946,6 +1099,16 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
       });
       continue;
     }
+    // readPull assigns a runner to every lens in `need`, so a lens without one is a T3 bug: refused,
+    // rather than silently putting it on the first slot of a tier list.
+    const unassigned = got.need.filter((lens) => !got.runners.has(lens.key));
+    if (unassigned.length > 0) {
+      refused.push({
+        pr: number,
+        reason: `no runner was assigned to lens ${unassigned.map((l) => l.name).join(", ")}: a T3 bug`,
+      });
+      continue;
+    }
     notes.push(...got.notes);
     for (const lens of got.need) {
       // A child still running that reads this lens on this head is returned, never started twice.
@@ -960,12 +1123,16 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
         continue;
       }
       const text = prompts(lens)[lens.prompt]!;
-      const runner =
-        got.second !== null && lens.key === lensKey(REVIEW_SECOND_LENS)
-          ? got.second
-          : lensRunner(rules, lens.key, lens.approach, got.weight);
-      const id = JSON.stringify([lens.key, lens.name, text, runner]);
-      const group = groups.get(id) ?? { key: lens.key, lens, text, runner, reads: [] };
+      const { runner, fallback } = got.runners.get(lens.key)!;
+      const id = JSON.stringify([lens.key, lens.name, text, runner, fallback ?? null]);
+      const group = groups.get(id) ?? {
+        key: lens.key,
+        lens,
+        text,
+        runner,
+        ...(fallback === undefined ? {} : { fallback }),
+        reads: [],
+      };
       group.reads.push({
         ...got.read,
         earlier: got.earlier.get(lens.key) ?? [],
@@ -989,7 +1156,7 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
     ),
   ];
   const starts: LensStartChild[] = [];
-  for (const { key, lens, text, runner, reads: all } of groups.values()) {
+  for (const { key, lens, text, runner, fallback, reads: all } of groups.values()) {
     // The cap is per lens, pull request and head, whatever batch each child ran in: a new batch is no new start.
     // A child whose read of this head a newer post of its lens replaced (the head came back after a force-push) did
     // read it: it is no failed attempt. Each such read is taken off once; a hard bound of twice the cap stops a child
@@ -1046,6 +1213,7 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
       lens: lens.name,
       key,
       runner,
+      ...(fallback === undefined ? {} : { fallback }),
       title: `lens ${lens.name} ${which}`,
       prompt: lensPrompt(rules, input.repo, lens.name, text, reads),
       prs,
