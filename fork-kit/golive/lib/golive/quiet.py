@@ -5,7 +5,8 @@ Busy means a thread with a running, queued or waiting turn, a pending approval o
 a running terminal command, as the live server's own activity probe counts them (`<live t3> __fork-report
 --base-dir <home> --activity`, fork setting server.activityProbe). Processes are not counted, so T3's own launcher
 and monitor never hold the window. The threads in golive.alwaysOnThreads (an orchestrator that is always on) do
-not hold it with their turns; their background tasks and every terminal command still do.
+not hold it with their turns; their open background work (even while their turn runs) and every terminal command
+still do.
 
 Read only: it never opens the database and never runs a `t3` from PATH, only the live server's own binary (found
 from its process, as check finds it). Fails closed: anything it cannot ask or read is "cannot tell".
@@ -15,7 +16,10 @@ import json, re, subprocess, tempfile
 
 from golive import live, osadapter
 
-TIMEOUT = 25  # under coldcopy.QUIET_TIMEOUT (30 s), so the kit's own wait never kills it first
+# The service lookup and the reading together stay under coldcopy.QUIET_TIMEOUT (30 s), the kit's own wait for this
+# command, so that wait does not kill it first (if it did, the answer would still be not quiet, only without a reason).
+SERVICE_TIMEOUT = 4
+TIMEOUT = 25
 
 
 def ask(binary, home, always_on):
@@ -23,13 +27,13 @@ def ask(binary, home, always_on):
     argv = [binary, '__fork-report', '--base-dir', home, '--activity']
     if always_on:
         argv += ['--always-on-threads', ','.join(always_on)]
-    with tempfile.TemporaryDirectory(prefix='golive-quiet-') as empty_home:
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix='golive-quiet-') as empty_home:
             p = subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL,
                                cwd=empty_home, errors='replace',
                                env={'HOME': empty_home, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return 2, f'cannot tell: the live build\'s activity reading failed: {e}'
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 2, f'cannot tell: the live build\'s activity reading failed: {e}'
     start = re.search(r'^\{', p.stdout, re.M)  # log lines before the JSON are tolerated
     try:
         reading, _ = json.JSONDecoder().raw_decode(p.stdout[start.start():]) if start else (None, 0)
@@ -48,7 +52,7 @@ def ask(binary, home, always_on):
 
 def main(cfg, adapter, out):
     try:
-        svc = adapter.service()
+        svc = adapter.service(timeout=SERVICE_TIMEOUT)
         server = live.live_server(cfg.home, svc['mainPid'] if svc['active'] else None)
     except (osadapter.AdapterError, live.NotLive) as e:
         code, line = 2, f'cannot tell: {e}'

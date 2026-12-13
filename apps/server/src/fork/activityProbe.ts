@@ -38,7 +38,10 @@ export type ActivityProbeServerState = "running" | "stopping";
  * Terminal commands are not split by thread: a reader counts them all.
  */
 export interface ActivityProbeActivity extends AutoUpdateActivity {
-  readonly busyThreads?: ReadonlyArray<BusyThread>;
+  /** `openBackgroundTasks` is missing from builds older than it. */
+  readonly busyThreads?: ReadonlyArray<
+    Omit<BusyThread, "openBackgroundTasks"> & Partial<Pick<BusyThread, "openBackgroundTasks">>
+  >;
 }
 
 export interface ActivityProbeAnswer {

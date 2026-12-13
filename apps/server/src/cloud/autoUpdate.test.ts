@@ -42,6 +42,7 @@ import {
   type LauncherRecord,
   makeActivityBreakdown,
   makeActivityCounter,
+  busyThread,
   makeAutoUpdater,
   nextAutoUpdateStep,
   noActivity,
@@ -231,6 +232,46 @@ describe("threadActivity", () => {
       threadActivity(projection({ runs: [run("completed")], providerThreads: [roster] }))
         .backgroundTasks,
     ).toBe(1);
+  });
+});
+
+describe("busyThread", () => {
+  const roster = [
+    { id: "pt-1", pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command" }] },
+  ] as never;
+  const build = {
+    id: "item-1",
+    type: "command_execution",
+    status: "running",
+    title: "npm run build",
+    nativeItemRef: { nativeId: "bg-1" },
+    input: "npm run build",
+  } as never;
+  const entry = (runs: ReadonlyArray<string>) =>
+    busyThread("thread-a", {
+      thread: { activeProviderThreadId: null } as never,
+      runs: runs.map((status, ordinal) => ({ id: `run-${ordinal}`, ordinal, status })) as never,
+      runtimeRequests: [],
+      providerThreads: roster,
+      turnItems: [build],
+    });
+
+  it("reports open background work while a turn runs or is queued, where the pending count waits", () => {
+    expect(entry(["running"])).toEqual({
+      threadId: "thread-a",
+      activeRuns: 1,
+      queuedRuns: 0,
+      pendingRequests: 0,
+      backgroundTasks: 0,
+      // The roster task and its turn item are one task.
+      openBackgroundTasks: 1,
+    });
+    expect(entry(["completed", "queued"])).toMatchObject({
+      queuedRuns: 1,
+      backgroundTasks: 0,
+      openBackgroundTasks: 1,
+    });
+    expect(entry(["completed"])).toMatchObject({ backgroundTasks: 1, openBackgroundTasks: 1 });
   });
 });
 
@@ -967,6 +1008,7 @@ describe("makeActivityCounter", () => {
                 queuedRuns: 1,
                 pendingRequests: 0,
                 backgroundTasks: 0,
+                openBackgroundTasks: 0,
               },
               {
                 threadId: "thread-b",
@@ -974,6 +1016,7 @@ describe("makeActivityCounter", () => {
                 queuedRuns: 0,
                 pendingRequests: 1,
                 backgroundTasks: 0,
+                openBackgroundTasks: 0,
               },
             ],
           });

@@ -6,7 +6,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
-from golive import check, config, journal, live, quiet  # noqa: E402
+from golive import check, coldcopy, config, journal, live, quiet  # noqa: E402
 
 
 class CheckBase(unittest.TestCase):
@@ -1029,6 +1029,14 @@ class Quiet(CheckBase):
                 {'quiet': True}, then=lambda: os.remove(self.m.path('home/userdata/server-runtime.json')))
             self.assertEqual((got, asked), (2, []), text)
             self.assertTrue(text.startswith('cannot tell: '), text)
+        with self.subTest('no temp folder to run it in: cannot tell, not a traceback'):
+            self.setUp()
+            with mock.patch.object(quiet.tempfile, 'TemporaryDirectory', side_effect=OSError('disk full')):
+                got, text, asked = self.run_quiet({'quiet': True})
+            self.assertEqual(got, 2, text)
+            self.assertTrue(text.startswith('cannot tell: '), text)
+        with self.subTest('the service lookup and the reading together fit in the quiet wait of the kit'):
+            self.assertLess(quiet.SERVICE_TIMEOUT + quiet.TIMEOUT, coldcopy.QUIET_TIMEOUT)
         with self.subTest('an always-on entry that is no thread id is refused'):
             self.setUp()
             got, text, asked = self.run_quiet({'quiet': True}, alwaysOnThreads=['a,b'])

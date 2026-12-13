@@ -980,11 +980,14 @@ as `check` does (its own runtime file and process, never a `t3` from PATH) and r
 running, queued or waiting turn, a pending approval or question, a background task, or a running terminal
 command. Processes are not counted, so T3's own launcher, its monitor and an idle agent session never hold the
 window. Threads named in `alwaysOnThreads` (an orchestrator that is always on and would otherwise keep T3 busy
-for ever) do not hold it with their turns; their background tasks (a build it started) and every terminal
-command still do. Exit 0 quiet, 1 busy (also: the probe off or unreachable, an answer it does not know, or a
-server too old to list its busy threads while `alwaysOnThreads` is set), 2 cannot tell (no live server, or a
-live build with no activity reading or too old for `--always-on-threads`): anything but 0 counts as not
-quiet. Its first line says which, and why.
+for ever) do not hold it with their turns; their open background work (a build it started, even while its
+turn is still running or queued) and every terminal command still do. Exit 0 quiet, 1 busy (also: the probe
+off or unreachable, an answer it does not know, a busy reason its counts do not explain, or a server too old
+to list its busy threads or their open background work while `alwaysOnThreads` is set), 2 cannot tell (no
+live server, or a live build with no activity reading or too old for `--always-on-threads`): anything but 0
+counts as not quiet. Its first line says which, and why. Install this kit before adding `alwaysOnThreads` to
+the machine file, and remove the key before going back to an older kit: an older kit refuses the unknown
+key for every command that reads the machine file, `back` included.
 
 ## Lock and journal
 

@@ -78,7 +78,9 @@ function busyThreadsAgree(activity: Record<string, unknown>): boolean {
     (thread) =>
       isRecord(thread) &&
       typeof thread.threadId === "string" &&
-      THREAD_COUNTS.every((key) => isCount(thread[key])),
+      THREAD_COUNTS.every((key) => isCount(thread[key])) &&
+      // Not one of the summed counts; older builds do not send it.
+      (thread.openBackgroundTasks === undefined || isCount(thread.openBackgroundTasks)),
   );
   if (!valid || new Set(threads.map((thread) => thread.threadId)).size !== threads.length) {
     return false;
@@ -195,8 +197,9 @@ export const formatActivityReading = (reading: ActivityProbeReading): string =>
 export interface ActivityProbeReadOptions {
   /**
    * Threads that are always on (an orchestrator that answers the owner): their running, queued and
-   * waiting turns and pending requests do not make T3 busy. Their background tasks and every
-   * terminal command still do: those are builds and tests that a stop would kill.
+   * waiting turns and pending requests do not make T3 busy. Their open background work (even while
+   * their turn runs) and every terminal command still do: those are builds and tests that a stop
+   * would kill. A thread whose open work the server does not report is not left out.
    */
   readonly alwaysOnThreads?: ReadonlyArray<string>;
 }
@@ -211,6 +214,15 @@ function withoutAlwaysOn(
   if (answer.state !== "running" || activity === null) {
     return notQuiet("busy", answer.reason ?? "busy", pid, answer);
   }
+  // A reason the counts do not explain: the counts cannot be trusted to leave anything out.
+  if (activityReason(activity) !== answer.reason) {
+    return notQuiet(
+      "busy",
+      `${answer.reason ?? "busy"} (its counts do not explain it)`,
+      pid,
+      answer,
+    );
+  }
   if (activity.busyThreads === undefined) {
     return notQuiet(
       "busy",
@@ -219,7 +231,11 @@ function withoutAlwaysOn(
       answer,
     );
   }
-  const left = activity.busyThreads.filter((thread) => alwaysOn.has(thread.threadId));
+  // An always-on thread is left out only when the server says it has no background work open: its
+  // pending-task count stays 0 while its turn runs or is queued, and an older build does not say.
+  const left = activity.busyThreads.filter(
+    (thread) => alwaysOn.has(thread.threadId) && thread.openBackgroundTasks === 0,
+  );
   const minus = (key: "activeRuns" | "queuedRuns" | "pendingRequests") =>
     activity[key] - left.reduce((sum, thread) => sum + thread[key], 0);
   const rest: AutoUpdateActivity = {

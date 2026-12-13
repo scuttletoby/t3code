@@ -8,7 +8,10 @@ import {
   type ServerSettingsError,
 } from "@t3tools/contracts";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
-import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  derivePendingBackgroundWork,
+  pendingBackgroundTurnItems,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestUnheldRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -192,6 +195,39 @@ export function threadActivity(
   };
 }
 
+type ThreadProjection = Parameters<typeof threadActivity>[0];
+
+/**
+ * Background work a thread has open now, whatever its turns are doing: the provider's task roster and
+ * the command, subagent and tool items still running. Unlike `backgroundTasks` it does not wait for
+ * the latest turn to settle, so a build started from a turn that is still running or queued counts;
+ * a command the running turn waits on counts too (a stop would kill it as well).
+ */
+function openBackgroundWork(projection: ThreadProjection): number {
+  const activeProviderThreadId = projection.thread.activeProviderThreadId;
+  const providerThreads =
+    activeProviderThreadId === undefined || activeProviderThreadId === null
+      ? projection.providerThreads
+      : projection.providerThreads.filter((thread) => thread.id === activeProviderThreadId);
+  const open = new Set<string>();
+  for (const providerThread of providerThreads) {
+    for (const task of providerThread.pendingBackgroundTasks ?? []) {
+      if (task.taskId.length > 0) open.add(task.taskId);
+    }
+  }
+  for (const item of pendingBackgroundTurnItems({
+    turnItems: projection.turnItems,
+    runs: projection.runs,
+  })) {
+    // The task id the roster would use for it, so one task is not counted twice.
+    const delegated = item.type === "subagent" && item.origin === "app_owned";
+    open.add(
+      (delegated ? item.subagentId : undefined) || item.nativeItemRef?.nativeId || String(item.id),
+    );
+  }
+  return open.size;
+}
+
 /** One thread's work as the activity probe lists it (fork/activityProbe.ts): only threads with some. */
 export interface BusyThread {
   readonly threadId: string;
@@ -199,6 +235,25 @@ export interface BusyThread {
   readonly queuedRuns: number;
   readonly pendingRequests: number;
   readonly backgroundTasks: number;
+  /**
+   * Background work open now even while a turn runs or is queued (openBackgroundWork). Not part of the
+   * counts: a reader that leaves an always-on thread's turns out still counts this thread when it is
+   * above 0. Older builds of this fork do not send it.
+   */
+  readonly openBackgroundTasks: number;
+}
+
+/** The thread's entry in the activity probe's `busyThreads`. */
+export function busyThread(threadId: string, projection: ThreadProjection): BusyThread {
+  const { activeRuns, queuedRuns, pendingRequests, backgroundTasks } = threadActivity(projection);
+  return {
+    threadId,
+    activeRuns,
+    queuedRuns,
+    pendingRequests,
+    backgroundTasks,
+    openBackgroundTasks: openBackgroundWork(projection),
+  };
 }
 
 /** The counts and, for a reader that leaves some threads out, which threads hold them. */
@@ -780,23 +835,20 @@ export const makeActivityBreakdown = Effect.fn("cloud.auto_update.makeActivityBr
             (threadId) =>
               input.projections
                 .getRuntimeRecoveryProjection(threadId)
-                .pipe(Effect.map((projection) => ({ threadId, ...threadActivity(projection) }))),
+                .pipe(Effect.map((projection) => busyThread(threadId, projection))),
             { concurrency: 2 },
           ),
         ),
       );
     return Effect.gen(function* () {
       const threads = yield* threadWork;
-      const total = threads.reduce<AutoUpdateActivity>(addActivity, noActivity);
-      const busyThreads = threads
-        .filter((thread) => activityReason(thread) !== null)
-        .map(({ threadId, activeRuns, queuedRuns, pendingRequests, backgroundTasks }) => ({
-          threadId,
-          activeRuns,
-          queuedRuns,
-          pendingRequests,
-          backgroundTasks,
-        }));
+      const total = threads.reduce<AutoUpdateActivity>(
+        (sum, thread) => addActivity(sum, { ...noActivity, ...thread }),
+        noActivity,
+      );
+      const busyThreads = threads.filter(
+        (thread) => activityReason({ ...noActivity, ...thread }) !== null,
+      );
       return { ...total, terminalCommands: yield* terminalCommands, busyThreads };
     });
   },
