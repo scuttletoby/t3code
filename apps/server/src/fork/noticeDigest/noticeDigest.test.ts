@@ -3,6 +3,8 @@
 import { assert, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
+import { LOST_MESSAGE } from "../remoteTaskMachineLost.ts";
+
 import {
   classify,
   compare,
@@ -92,6 +94,10 @@ it("sorts notices: answers, failures, ends and own work now; watch, child and re
     {
       person: sort({} as Message),
       question: sort(note("delegated_task", "updated", { taskIds: ["x"] })),
+      machineLost: sort({
+        ...note("delegated_task", "updated", { taskIds: ["x"] }),
+        id: `${LOST_MESSAGE}x:1`,
+      } as Message),
       failed: sort(note("monitor", "failed")),
       cancelled: sort(note("subagent", "cancelled")),
       unknown: sort(note("system", "unknown")),
@@ -105,6 +111,7 @@ it("sorts notices: answers, failures, ends and own work now; watch, child and re
     {
       person: null,
       question: "input",
+      machineLost: "blocker",
       failed: "blocker",
       cancelled: "blocker",
       unknown: "blocker",

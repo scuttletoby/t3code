@@ -10,15 +10,15 @@ only after these counts show it saves wakes without delaying decisions.
 
 ## Which notices wait
 
-| Lane      | Reason      | Notice                                                                                |
-| --------- | ----------- | ------------------------------------------------------------------------------------- |
-| immediate | `input`     | A delegated child asks a question or a prompt (`delegated_task` notice).              |
-| immediate | `blocker`   | Any notice whose outcome is `failed`, `cancelled` or `unknown`.                       |
-| immediate | `dependant` | The receiver's last open delegated child ended, or a pull request watch ended.        |
-| immediate | `own-work`  | The thread's own background work, or a run that resumes its own turn after a restart. |
-| routine   | `watch`     | A pull request watch update.                                                          |
-| routine   | `child`     | A delegated child ended while others of the same receiver still run.                  |
-| routine   | `recovery`  | A system note (T3 restarted, background work stopped).                                |
+| Lane      | Reason      | Notice                                                                                 |
+| --------- | ----------- | -------------------------------------------------------------------------------------- |
+| immediate | `input`     | A delegated child asks a question or a prompt (`delegated_task` notice).               |
+| immediate | `blocker`   | An outcome of `failed`, `cancelled` or `unknown`, or a remote child's machine is lost. |
+| immediate | `dependant` | The receiver's last open delegated child ended, or a pull request watch ended.         |
+| immediate | `own-work`  | The thread's own background work, or a run that resumes its own turn after a restart.  |
+| routine   | `watch`     | A pull request watch update.                                                           |
+| routine   | `child`     | A delegated child ended while others of the same receiver still run.                   |
+| routine   | `recovery`  | A system note (T3 restarted, background work stopped).                                 |
 
 A person's message is never a notice. A wait's own wake (`wait_for`) is not counted either: the
 thread asked for it.
@@ -46,6 +46,8 @@ thread goes to the new thread, and keeps its age.
 `--base-dir` moves it), written after each change. A missing file starts the counts; one that cannot
 be read, or from another version, starts them again from `since` and logs a warning. Notices and runs
 already seen are kept for seven days, so a replayed event after a restart counts once (`repeats`).
+Open delegated children are read again from the live tasks at start, since a child can end or start
+while the server is down; a completion also closes its own tasks. A failed write is tried again.
 
 `compare` is the summary: `today` is the turns T3 started for notices, `digest` the turns the digest
 would start (immediate ones plus `flushes`), `saved` the difference, and `oldestPendingAt` the opening

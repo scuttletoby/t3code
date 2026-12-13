@@ -53,6 +53,18 @@ const resolveAt = (passed: { at: boolean }) => (threadId: ThreadId) =>
     holdsRole: passed.at ? threadId === "orch-b" : threadId === "orch",
   });
 
+/** No stored parent has open children now (the restart tests set their own). */
+const noChildren = () => Effect.succeed([] as ReadonlyArray<string>);
+
+const childEvent = (taskId: string, at: number, status: string) =>
+  event("subagent.updated", at, {
+    id: taskId,
+    threadId: "orch",
+    origin: "app_owned",
+    childThreadId: `child-${taskId}`,
+    status,
+  });
+
 const tempFile = () =>
   NodePath.join(
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-notice-digest-")),
@@ -68,7 +80,11 @@ it.effect(
       const filePath = tempFile();
       const passed = { at: false };
       const shadow = (events: Array<OrchestrationV2DomainEvent>) =>
-        runShadow(Stream.fromIterable(events), { filePath, resolve: resolveAt(passed) });
+        runShadow(Stream.fromIterable(events), {
+          filePath,
+          resolve: resolveAt(passed),
+          readOpenChildren: noChildren,
+        });
       yield* shadow([
         watchNotice("w1", T0, "a"),
         runEvent("run.created", "run-w1", T0 + 1, "w1"),
@@ -114,7 +130,11 @@ it.effect("a file that is unreadable or from another version starts the counts a
     const resolve = resolveAt({ at: false });
     for (const contents of ['{"version": 1, "since"', '{"version": 0, "since": 1}\n']) {
       NodeFS.writeFileSync(filePath, contents);
-      yield* runShadow(Stream.fromIterable([watchNotice("w1", T0, "a")]), { filePath, resolve });
+      yield* runShadow(Stream.fromIterable([watchNotice("w1", T0, "a")]), {
+        filePath,
+        resolve,
+        readOpenChildren: noChildren,
+      });
       const state = read(filePath);
       assert.strictEqual(state.version, 1);
       assert.deepStrictEqual(state.totals.notices, { immediate: 0, routine: 1 });
@@ -139,12 +159,46 @@ it.effect("a server that stops before the next write still leaves what it counte
       ]),
       Stream.never,
     );
-    const fiber = yield* Effect.forkChild(runShadow(events, { filePath, resolve }));
+    const fiber = yield* Effect.forkChild(
+      runShadow(events, { filePath, resolve, readOpenChildren: noChildren }),
+    );
     yield* Deferred.await(reached);
     yield* Fiber.interrupt(fiber);
     const seen = Object.keys(read(filePath).seen);
     assert.includeMembers(seen, ["w1", "w2"]);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "a child that ended while the server was down no longer holds back its siblings' end",
+  () =>
+    Effect.gen(function* () {
+      const filePath = tempFile();
+      const resolve = resolveAt({ at: false });
+      yield* runShadow(
+        Stream.fromIterable([childEvent("t1", T0, "running"), childEvent("t2", T0, "running")]),
+        { filePath, resolve, readOpenChildren: noChildren },
+      );
+      assert.deepStrictEqual(read(filePath).openChildren, { orch: ["t1", "t2"] });
+
+      // t1 ends while the server is down; after the restart only t2 is still open.
+      const readOpenChildren = (parent: ThreadId) =>
+        Effect.succeed(parent === "orch" ? ["t2"] : ([] as ReadonlyArray<string>));
+      yield* runShadow(
+        Stream.fromIterable([
+          childEvent("t2", T0 + 5 * MIN, "completed"),
+          event("message.updated", T0 + 5 * MIN, {
+            id: "c2",
+            threadId: "orch",
+            delegatedCompletion: { parentRunId: "r0", generation: 1, taskIds: ["t2"] },
+          }),
+        ]),
+        { filePath, resolve, readOpenChildren },
+      );
+      const state = read(filePath);
+      assert.strictEqual(state.seen.c2.reason, "dependant");
+      assert.deepStrictEqual(state.openChildren, {});
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it("the server's fork runtime services run the shadow", () => {

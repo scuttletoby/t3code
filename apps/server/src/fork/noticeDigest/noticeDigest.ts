@@ -6,6 +6,8 @@
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
+import { LOST_MESSAGE } from "../remoteTaskMachineLost.ts";
+
 /** A routine notice waits at most this long for a wake it can ride along with. */
 export const DIGEST_WINDOW_MS = 10 * 60_000;
 /** Seen notices are kept a week (pending ones longer), runs two days: at most so many of each. */
@@ -170,7 +172,9 @@ const receiversOfRun = (place: ThreadPlace) =>
 
 /** A notice's reason, task and revision; null for a message that is no notice. */
 export const classify = (
-  message: Pick<OrchestrationV2ConversationMessage, "notification" | "delegatedCompletion">,
+  message: Pick<OrchestrationV2ConversationMessage, "notification" | "delegatedCompletion"> & {
+    readonly id?: string;
+  },
   threadId: string,
   otherOpenChildren: number,
 ): { readonly reason: Reason; readonly task: string; readonly revision: string } | null => {
@@ -191,7 +195,11 @@ export const classify = (
   const source = notification.source;
   switch (source.kind) {
     case "delegated_task":
-      return { reason: "input", ...own };
+      // A remote child's machine stopped answering: nothing to answer, the work is stuck.
+      return {
+        reason: message.id?.startsWith(LOST_MESSAGE) === true ? "blocker" : "input",
+        ...own,
+      };
     case "monitor": {
       const pr = source.pullRequest;
       if (pr === undefined) return { reason: "watch", task: `watch:${threadId}`, revision: "-" };
@@ -294,10 +302,18 @@ const onNotice = (state: DigestState, input: Extract<DigestInput, { type: "notic
   const own = new Set<string>(message.delegatedCompletion?.taskIds ?? []);
   const sorted = classify(message, place.threadId, open.filter((id) => !own.has(id)).length);
   if (sorted === null) return state;
+  // A completion means its tasks ended, even when their end event was missed (a restart between).
+  const base = open.some((id) => own.has(id))
+    ? withOpenChildren(
+        state,
+        place.threadId,
+        open.filter((id) => !own.has(id)),
+      )
+    : state;
   const routine = ROUTINE.has(sorted.reason);
   const receiver = receiverOf(place);
   const counted: DigestState = {
-    ...state,
+    ...base,
     seen: {
       ...state.seen,
       [message.id]: {
@@ -380,15 +396,24 @@ const onRun = (state: DigestState, input: Extract<DigestInput, { type: "run" }>)
   return next;
 };
 
+/** Sets a parent's open children; none removes the parent. */
+export const withOpenChildren = (
+  state: DigestState,
+  parentThreadId: string,
+  open: ReadonlyArray<string>,
+): DigestState => {
+  const openChildren = { ...state.openChildren };
+  if (open.length === 0) delete openChildren[parentThreadId];
+  else openChildren[parentThreadId] = [...open];
+  return { ...state, openChildren };
+};
+
 const onChild = (state: DigestState, input: Extract<DigestInput, { type: "child" }>) => {
   const open = state.openChildren[input.parentThreadId] ?? [];
   const has = open.includes(input.taskId);
   if (has !== input.ended) return state;
   const rest = input.ended ? open.filter((id) => id !== input.taskId) : [...open, input.taskId];
-  const openChildren = { ...state.openChildren };
-  if (rest.length === 0) delete openChildren[input.parentThreadId];
-  else openChildren[input.parentThreadId] = rest;
-  return { ...state, openChildren };
+  return withOpenChildren(state, input.parentThreadId, rest);
 };
 
 /** Drops seen notices and runs past their keep; a pending notice stays. */
