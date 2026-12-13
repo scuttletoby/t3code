@@ -133,8 +133,8 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
       "$1",
     ),
     "approvals from the head": workflow.replace(
-      /^( {10}DEFAULT_SHA: )\$\{\{ github\.sha \}\}(\n {10}BASE_SHA:)/m,
-      "$1${{ github.event.pull_request.head.sha }}$2",
+      /(never from the PR\.\n {10}DEFAULT_SHA: )\$\{\{ github\.sha \}\}/,
+      "$1${{ github.event.pull_request.head.sha }}",
     ),
     "no approvals ref": workflow.replace('--config-ref "$DEFAULT_SHA" ', ""),
     "base for head": workflow.replace(
