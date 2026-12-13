@@ -1065,6 +1065,16 @@ function failedTestNames(lines) {
   return names.every((n) => n === null || typeof n === "string") ? names : null;
 }
 
+// The failure annotation's end naming a unittest file's failed tests (": T.test_a, T.test_b and 3 more"), so a reader
+// of the run's annotations (the gardener's flakes check) knows which tests failed; "" when none is named.
+const NAMED_FAILURES = 10;
+function namedFailures(lines) {
+  const names = [...new Set((failedTestNames(lines) ?? []).filter(Boolean))];
+  if (names.length === 0) return "";
+  const more = names.length - NAMED_FAILURES;
+  return `: ${names.slice(0, NAMED_FAILURES).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
 // The last lines of a test's output a failure repeats outside its group (GitHub shows a group folded), each cut to
 // TAIL_WIDTH, between stop-commands markers so a test's own `::error` line there is not a second annotation.
 const TAIL_LINES = 20;
@@ -1157,13 +1167,13 @@ function runTest(file, run = null, { limit = null } = {}) {
       process.stdout.write(text);
       process.stdout.write("\n::endgroup::\n");
       if (timedOut) status = null;
+      const unittest = readCounts(counts);
       if (status !== 0) {
         const why = timedOut ? `timed out after ${limit} s` : `failed (exit ${status ?? signal})`;
-        console.log(`::error file=${file}::${file}${label} ${why}`);
+        console.log(`::error file=${file}::${file}${label} ${why}${namedFailures(unittest)}`);
         const tail = tailText(text.toString("utf8"));
         console.log(`Last ${tail.count} line(s) of ${file}${label}:\n${tail.text}`);
       }
-      const unittest = readCounts(counts);
       try {
         fs.rmSync(countsDir, { recursive: true, force: true });
       } catch (error) {
