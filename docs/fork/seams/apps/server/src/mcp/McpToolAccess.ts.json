@@ -1,17 +1,12 @@
 {
-  "why": "A thread whose MCP profile is narrower than \"all\" cannot start a thread on another machine, which would get that machine's profile (#681). Upstream's caller check stays as it is: startsThreads' own path marks its caller (startsHere), and working out the modes refuses a narrowed caller nothing marked (refuseUnlessHere), so its remote check refuses; a forwarded fork, scheduled task change or run now from a narrowed caller is refused too (checkForwarded, #693); the logic is in fork/launchMcpProfile.ts. checkForwarded also gets the machine the call goes to, so an approval's decision is sent only for a task the calling thread delegated to that machine (prompts row 4, fork issue 808; fork/pendingRequestDecision.ts). A thread caller whose latest run is still queued on its provider (a Claude wake turn starts before its run does) waits while the last run's checkpoint capture holds that run queued, then is loaded again for the live-caller check, instead of being refused with parent_not_active; the logic is in fork/queuedRunCaller.ts.",
+  "why": "A thread whose MCP profile is narrower than \"all\" cannot start a thread on another machine, which would get that machine's profile (#681). Upstream's caller check stays as it is: startsThreads' own path marks its caller (startsHere), and working out the modes refuses a narrowed caller nothing marked (refuseUnlessHere), so its remote check refuses; a forwarded fork, scheduled task change or run now from a narrowed caller is refused too (checkForwarded, #693); the logic is in fork/launchMcpProfile.ts. checkForwarded also gets the machine the call goes to, so an approval's decision is sent only for a task the calling thread delegated to that machine (prompts row 4, fork issue 808; fork/pendingRequestDecision.ts). A thread caller whose latest run is still queued on its provider (a Claude wake turn starts before its run does) waits until that run leaves the queue (the last run's checkpoint capture holds it there), then is loaded again for the live-caller check, instead of being refused with parent_not_active; the logic is in fork/queuedRunCaller.ts.",
   "added": [
     "import * as LaunchMcpProfile from \"../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
     "yield* LaunchMcpProfile.refuseUnlessHere(caller); // Fork: MCP profile launch",
     "LaunchMcpProfile.startsHere(caller); // Fork: MCP profile launch",
-    "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch"
-  ],
-  "announced": {
-    "since": "2026-12-13",
-    "added": [
-      "import * as QueuedRunCaller from \"../fork/queuedRunCaller.ts\"; // Fork: a wake turn waits for its run",
-      "Effect.flatMap(QueuedRunCaller.afterQueuedRun(loadCaller())), // Fork: a wake turn waits",
-      "Effect.flatMap(QueuedRunCaller.afterQueuedRun(readCaller())), // Fork: a wake turn waits"
-    ]
-  }
+    "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch",
+    "import * as QueuedRunCaller from \"../fork/queuedRunCaller.ts\"; // Fork: a wake turn waits for its run",
+    "Effect.flatMap(QueuedRunCaller.afterQueuedRun(loadCaller())), // Fork: a wake turn waits",
+    "Effect.flatMap(QueuedRunCaller.afterQueuedRun(readCaller())), // Fork: a wake turn waits"
+  ]
 }
