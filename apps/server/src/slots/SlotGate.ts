@@ -733,6 +733,15 @@ const make = Effect.gen(function* () {
     { readonly mb: number; readonly firstMs: number; readonly lastMs: number }
   >();
   /**
+   * When each running agent's demand was first read in its current run (ms, by thread; any agent,
+   * not only the gate's children): the run's age the rule's settled test reads. A new run of the
+   * thread, or the thread no longer shown running, starts it over.
+   */
+  const runFirstReads = new Map<
+    string,
+    { readonly runId: string | undefined; readonly firstMs: number }
+  >();
+  /**
    * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
    * D5). Kept in `agent-peaks.json` when the gate has the file (the server's `layer`; a test gate
    * over `layerOver` without it keeps them in memory only), so a restart goes on from them.
@@ -871,10 +880,26 @@ const make = Effect.gen(function* () {
    * `OBSERVE_READ_TIMEOUT`; unread: `null`), stepped into the rule state. Under the semaphore.
    */
   const readAndStep = Effect.fn("SlotGate.readAndStep")(function* (
-    threadIds: ReadonlyArray<string>,
+    running: ReadonlyArray<RunningAgent> | undefined,
     nowMs: number,
   ) {
-    const read = yield* observer.enforceRead(threadIds, Object.keys(ruleState.fallback.agentKills));
+    const read = yield* observer.enforceRead(
+      (running ?? []).map((agent) => agent.threadId),
+      Object.keys(ruleState.fallback.agentKills),
+    );
+    // A count read that failed (`running` undefined) shows no runs: no run is taken for ended on it.
+    if (running !== undefined) {
+      const runs = new Map(running.map((agent) => [agent.threadId, agent.runId]));
+      for (const [threadId, first] of runFirstReads) {
+        if (!runs.has(threadId) || runs.get(threadId) !== first.runId) {
+          runFirstReads.delete(threadId);
+        }
+      }
+      for (const [threadId, demandMb] of read?.demand ?? []) {
+        if (demandMb === null || !runs.has(threadId) || runFirstReads.has(threadId)) continue;
+        runFirstReads.set(threadId, { runId: runs.get(threadId), firstMs: nowMs });
+      }
+    }
     if (read !== null) {
       tier = read.tier;
       for (const [threadId, demandMb] of read.demand) {
@@ -930,10 +955,7 @@ const make = Effect.gen(function* () {
     read: { readonly running: ReadonlyArray<RunningAgent>; readonly visible: ReadonlySet<string> },
     nowMs: number,
   ) {
-    const { read: facts, step } = yield* readAndStep(
-      read.running.map((agent) => agent.threadId),
-      nowMs,
-    );
+    const { read: facts, step } = yield* readAndStep(read.running, nowMs);
     yield* endFinishedRuns(read.visible);
     const state = ruleState;
     const peaks = agentPeaks;
@@ -945,10 +967,14 @@ const make = Effect.gen(function* () {
         const running = ask.running.map((agent) => {
           const kind = kinds.get(agent.threadId) ?? WRITER_KIND;
           const demandMb = facts?.demand.get(agent.threadId) ?? null;
-          const run = runPeaks.get(agent.threadId);
-          return demandMb === null || run === undefined
+          const first = runFirstReads.get(agent.threadId);
+          return demandMb === null || first === undefined
             ? { kind, demandMb }
-            : { kind, demandMb, runSeconds: Math.max(0, Math.floor((nowMs - run.firstMs) / 1000)) };
+            : {
+                kind,
+                demandMb,
+                runSeconds: Math.max(0, Math.floor((nowMs - first.firstMs) / 1000)),
+              };
         });
         const starting = [
           ...ask.starting.map((entry) => entry.kind ?? WRITER_KIND),
@@ -1802,7 +1828,7 @@ const make = Effect.gen(function* () {
     if (Option.isNone(settings) || agentSlotsMode(settings.value.agentSlots) !== "enforce") return;
     const running = yield* readRunning;
     const nowMs = yield* Clock.currentTimeMillis;
-    yield* readAndStep(running?.running.map((agent) => agent.threadId) ?? [], nowMs);
+    yield* readAndStep(running?.running, nowMs);
     // A count read that failed shows no runs: none is taken for ended on it.
     if (running !== undefined) yield* endFinishedRuns(running.visible);
     // A write that failed is tried again (nothing is written when the peaks are on disk).
