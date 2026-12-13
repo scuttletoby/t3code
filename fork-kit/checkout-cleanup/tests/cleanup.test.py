@@ -38,8 +38,11 @@ class Case(unittest.TestCase):
         self.addCleanup(patch.stop)
         ssh = self.write(self.at('ssh'), '#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n')
         os.chmod(ssh, 0o755)
+        # No automatic maintenance: a newer git (2.48+) starts it detached after a commit, and that process, still
+        # working in the checkout, made the run keep it ("a process works in it") now and then.
         self.write(self.at('home', '.gitconfig'), '[user]\nname = t\nemail = t@example.invalid\n[init]\ndefaultBranch = '
-                   f'main\n[commit]\ngpgsign = false\n[core]\nsshCommand = {ssh}\n[ssh]\nvariant = ssh\n')
+                   f'main\n[commit]\ngpgsign = false\n[core]\nsshCommand = {ssh}\n[ssh]\nvariant = ssh\n'
+                   '[maintenance]\nauto = false\n[gc]\nauto = 0\n')
         self.hub = self.at('hub.git')
         self.git(self.top, 'init', '-q', '--bare', self.hub)
         seed = self.at('seed')
