@@ -566,9 +566,11 @@ NO_INSTALLER = {"adopt": "a tool run from a checkout of the fork (#850)",
                 "claude-settings": "one command a person runs from a checkout",
                 "checkout-cleanup": "a user's own daily job: its user installer needs no root, no bootstrap and no release",
                 "homelab": "used from a checkout until its installer is added (#857)",
+                "blind-review": "a blind review tool run from a checkout (#2043)",
                 "blindspot": "a findings checker and issue filer an agent run uses from a checkout",
                 "placement-facts": "example scripts a person copies",
                 "labels": "a label tool run from a checkout or by a fork-ci action",
+                "matched-views": "a view comparison tool an agent runs from a checkout (#2033)",
                 "slot-filler": "one script and a timer a person sets up from its README",
                 "toolfit": "a skill and a report checker an agent runs from a checkout"}
 # What each kind of failure asks for

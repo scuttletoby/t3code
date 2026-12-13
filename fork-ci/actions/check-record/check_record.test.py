@@ -169,6 +169,15 @@ class Write(Base):
             self.assertEqual(f.read(), old)
         self.assertEqual([n for n in os.listdir(self.out) if n.endswith('.tmp')], [])
 
+    def test_a_write_and_a_plan_into_a_folder_nothing_made_yet_create_it(self):
+        path = self.write(name=os.path.join('new', 'deeper', 'record.json'))
+        self.assertTrue(os.path.isfile(path))
+        shutil.rmtree(os.path.join(self.out, 'new'))
+        plan = os.path.join(self.out, 'new', 'plan.json')
+        self.assertEqual(self.main('plan', '--config', CONFIG, '--candidate', self.M, '--base', self.B0, '--event',
+                                   'pull_request', '--now', str(NOW), '--out', plan), 0)
+        self.assertTrue(os.path.isfile(plan))
+
     def test_a_refused_write_removes_the_older_record(self):
         path = self.write()
         self.write(tested=self.commit({**BASE_FILES, 'src/a.js': 'x\n'}, self.B0, self.B0))
@@ -267,9 +276,33 @@ class Plan(Base):
         p = self.plan(rec, candidate=landed, base=landed, event='push', run=run)
         self.assertRuns(p, list(PARTS))
         self.assertIn('the pull request changes', p['reasons']['lint'])
-        merge_base = lambda repo, base, head: git(repo, 'merge-base', base, head)  # noqa: E731
+        merge_base = lambda repo, base, head: (git(repo, 'merge-base', base, head), None)  # noqa: E731
         with unittest.mock.patch.object(C, 'fork_point', merge_base):
             self.assertRuns(self.plan(rec, candidate=landed, base=landed, event='push', run=run), ['secrets'])
+
+    def test_a_changed_writer_is_still_refused_after_main_fast_forwarded_onto_its_pull_request(self):
+        # main moved onto push 1 and push 2 themselves (no merge commit, no squash): push 1 is a first parent of main,
+        # so main's history cannot say where the pull request began. Whatever came after, nothing is reused.
+        rec, run, H2 = self.lying_record()
+        H1 = json.load(open(rec))['head']
+        later = self.commit({**BASE_FILES, 'src/a.js': 'a2\n', 'docs/x.md': 'd2\n'}, H2)
+        for main in (H2, later):
+            p = self.plan(rec, candidate=main, base=main, event='push', run=run)
+            self.assertRuns(p, list(PARTS))
+            self.assertIn('fast-forward', p['reasons']['lint'])
+        # main on push 1 itself: its own changed script differs from the clean commit the record names
+        self.assertRuns(self.plan(rec, candidate=H1, base=H1, event='push', run=run), list(PARTS))
+        def before(repo, base, head):   # the fork point as it was: the parent of the oldest newer first parent
+            newer = C.git(repo, 'rev-list', '--first-parent', base, '--not', head).decode().split()
+            return (C.parents(repo, newer[-1])[0] if newer else C.commit_of(repo, base)), None
+        with unittest.mock.patch.object(C, 'fork_point', before):   # what the check stops: four parts were reused
+            self.assertRuns(self.plan(rec, candidate=H2, base=H2, event='push', run=run), ['secrets'])
+
+    def test_an_open_pull_request_up_to_date_with_its_base_is_still_reused(self):
+        # its head contains the base's tip: the fork point is that tip, not the head
+        H = self.commit({**BASE_FILES, 'src/a.js': 'a2\n'}, self.B0)
+        self.assertEqual(C.fork_point(self.repo, self.B0, H), (self.B0, None))
+        self.assertRuns(self.plan(self.write()), ['secrets'])
 
     def test_a_pull_request_that_is_behind_a_script_change_of_its_base_is_reused(self):
         # The base changed the script, the pull request did not: its head still has the old one, its merge the new.
@@ -597,6 +630,16 @@ class Compare(Base):
         full = self.write(results=['lint=failure'], name='full.json')
         sel = self.edit(self.write(results=['lint=failure'], name='sel.json'), lambda r: r['parts'].update(lint='x'))
         self.assertEqual(self.compare(sel, full)[0], 1)
+
+    def test_a_part_name_with_a_line_break_stays_on_one_stderr_line(self):
+        sel = self.write(results=['lint=success'], name='sel.json')
+        full = self.edit(self.write(results=['lint=success'], name='full.json'), lambda r: r['parts'].update(
+            {'x\n::error::forged': {'result': 'success', 'coverage': 'selected'}}))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.compare(sel, full)[0], 2)
+        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+        self.assertIn('x ::error::forged', err.getvalue())
 
     def test_records_of_different_trees_are_not_compared(self):
         sel = self.write(name='sel.json')

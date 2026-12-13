@@ -164,7 +164,7 @@ jobs:
       # Release runs: the commit every job checks out. Empty on pull_request and
       # push, where each checkout already takes the run's own commit.
       sha: ${{ steps.resolve.outputs.sha }}
-      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.detect.outputs.typecheck }}
+      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.typecheck_gate.outputs.typecheck }}
       build: ${{ steps.release.outputs.build || steps.cheap.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
       desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.cheap.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
       test: ${{ steps.release.outputs.test || steps.cheap.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
@@ -240,6 +240,19 @@ jobs:
         if: inputs.ref == ''
         uses: ./.github/actions/ci-changes
 
+      # The typecheck gate (Build's Typecheck step): the detector's, else its build gate. Upstream's detector has none
+      # since its lint pass type checks (upstream #53461); on such a tree Build's Typecheck has no task to run.
+      # `gates`: the detector's gates with that typecheck gate (fork-owned-paths.cjs `gates()`), for the cheap tier
+      # and the routing: without it the routing reads a missing typecheck gate as "runs" and gives Build a runner.
+      - name: Typecheck gate
+        id: typecheck_gate
+        if: inputs.ref == ''
+        env:
+          DETECTED: ${{ toJSON(steps.detect.outputs) }}
+        run: |
+          jq -r '"typecheck=\(.typecheck // .build // "")",
+            "gates=\((if .build then {typecheck: .build} else {} end) + . | tojson)"' <<< "$DETECTED" >> "$GITHUB_OUTPUT"
+
       # A pull request that changes only fork-owned paths (.github/fork-owned-paths.txt: fork-ci/, fork-kit/, the
       # fork's own .github scripts) skips the app jobs: its gates are upstream's detector's answer for a change with
       # no path left, all false. One that changes some fork-owned paths gets the detector's answer for the other
@@ -301,7 +314,7 @@ jobs:
         id: cheap
         if: inputs.ref == '' && steps.tooling.outputs.tier == 'cheap'
         env:
-          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
+          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}
         run: |
           jq -r '. + {typecheck: "false", build: "false", desktop_launch: "false", test: "false", test_web: "false",
             test_server: "false", mobile_native: "false"} | to_entries[] | "\(.key)=\(.value)"' <<< "$GATES" >> "$GITHUB_OUTPUT"
@@ -477,7 +490,7 @@ jobs:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           FLEET_BEACON_PC: ${{ vars.FLEET_BEACON_PC }}
           FLEET_BEACON_VM: ${{ vars.FLEET_BEACON_VM }}
-          GATES: ${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
+          GATES: ${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}
         run: python3 -I .github/scripts/fork-fleet.py route
 
   # A fleet job that waits too long for its runner cancels the run with an
@@ -997,8 +1010,16 @@ jobs:
         if: needs.changes.outputs.fork_only != 'true'
         run: vp run i18n:check
 
+      # A tree with no `typecheck` script type checks here (upstream #53461: `vpr check`); an older one in Build.
+      # Only jq's "null" (exit 1) means no script: a package.json it cannot read fails.
       - name: Check
-        run: vp check
+        run: |
+          jq -e .scripts.typecheck package.json > /dev/null && found=0 || found=$?
+          case "$found" in
+            0) vp check ;;
+            1) vpr check ;;
+            *) echo "::error::cannot read package.json's typecheck script (jq exit $found)"; exit 1 ;;
+          esac
 
       # Rust and Release Smoke, once jobs of their own (#1090): each took about 40-60 s, most of it runner start and
       # setup, so a full run started two runners for about a minute of checks. Each keeps its gate (`changes`' rust and
@@ -1187,7 +1208,14 @@ jobs:
         run: |
           (
             set +e
-            vpr typecheck
+            # Only jq's "null" (exit 1) means no script: a package.json it cannot read fails.
+            jq -e .scripts.typecheck package.json > /dev/null
+            found=$?
+            case "$found" in
+              0) vpr typecheck ;;
+              1) echo "No typecheck task: Lint's check type checks this tree (upstream #53461)." ;;
+              *) echo "::error::cannot read package.json's typecheck script (jq exit $found)"; false ;;
+            esac
             status=$?
             # vp can drop the failed task's errors when it stops the others (#1149):
             # name the failed tasks and rerun each one that failed on its own.
@@ -1926,6 +1954,289 @@ jobs:
       - name: Lint mobile native sources
         run: vp run lint:mobile
 
+  # What this run tested, part by part (#1858, fork-ci check-record; the parts and what each reads:
+  # .github/fork-check-record.json), and what a check record would have let it skip. In shadow mode: no job reads the
+  # plan, so nothing skips on it yet.
+  # - Plan: the newest record of an earlier run of this head (a cheap run before the label's full run, a re-run) is
+  #   checked against the base as the action's README says, and the summary names each part it would reuse. A reused
+  #   part that failed in this run is a miss (`check-record miss` annotation): the inputs map was wrong, so reuse must
+  #   stay off until it is fixed. This is the comparison of the plan with full runs that comes before any skip.
+  # - Write: this run's record (each part's result from needs.<job>.result, its coverage from the `changes` gates: a
+  #   narrowed job is `selected`, and a `changes` output this job does not know makes every part `selected`), uploaded
+  #   as check-record-<attempt> with its sha256 in the name of the step after it, where the next run's plan finds it.
+  # The writer's own job on every event: it checks out only git objects (no files but the config) and runs nothing from
+  # the tested commit, no script, no local action, no install, so no change in a pull request (package.json, a script)
+  # can write its record. The action is pinned to a ci/* release commit, never the checkout's copy. A failed lookup, an
+  # unreadable record or anything unclear means "run every part" and never fails this job; a refused write leaves no
+  # record. Not on a cancelled run (a newer push replaces it). Test: fork-check-record.test.py.
+  check_record:
+    name: Check record
+    needs:
+      [
+        changes,
+        workflows,
+        tooling_tests,
+        secrets,
+        lint,
+        build,
+        test,
+        test_web,
+        test_server,
+        mobile_native_static_analysis,
+      ]
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # actions: read for the earlier runs, their jobs and artifacts and this run's own run JSON.
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # Every commit's trees (no blobs: the action reads blob ids from trees and fetches the config's blob), so the
+      # base, the candidate and where a pull request left the base are all here. The work tree holds only the config.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            /.github/fork-check-record.json
+          sparse-checkout-cone-mode: false
+
+      # The newest completed run of this workflow for this head (a pull request's head, else the run's commit) whose
+      # record step names a sha256, with its run JSON and its record. None found: empty outputs, every part runs.
+      # Record text is data: only commit ids that are 40 hex digits are fetched.
+      - name: Find the newest record of this head
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # git_retry: a copy of .github/scripts/fork-git-retry.sh (this job runs no script of the checkout);
+          # fork-git-retry.test.py holds it to that file.
+          git_retry() {
+            local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+            net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
+            net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
+            net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
+            real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
+            read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
+            while :; do
+              limit=$((end - SECONDS))
+              ((limit < ${GIT_RETRY_TRY:-90})) || limit=${GIT_RETRY_TRY:-90}
+              ((limit > 0)) || limit=1
+              code=0
+              if [[ -n "${GIT_RETRY_STDIN:-}" ]]; then
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&- < "$GIT_RETRY_STDIN")" || code=$?; } 3>&1
+              else
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&-)" || code=$?; } 3>&1
+              fi
+              [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+              ((code)) || return 0
+              if ((code != 124 && code != 137)) && { ! grep -qE "$net" <<< "$err" || grep -qE "$real" <<< "$err"; }; then
+                return "$code"
+              fi
+              if ((try > ${#waits[@]})) || ((SECONDS + ${waits[try - 1]} + 5 > end)); then
+                echo "::error::git $1: a connection error on try $try, the last one (git_retry: no tries or time left)" >&2
+                return "$code"
+              fi
+              echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          dir="$RUNNER_TEMP/check-record-earlier"
+          mkdir -p "$dir"
+          api() { local path=$1; shift; gh api -X GET "repos/$GITHUB_REPOSITORY/$path" "$@"; }
+          if ! runs=$(api actions/workflows/fork-tests.yml/runs -f head_sha="$HEAD_SHA" -f status=completed -f per_page=20 \
+            --jq '.workflow_runs[] | select(.id != (env.RUN_ID | tonumber)) | "\(.id) \(.run_attempt)"'); then
+            echo "::warning title=check-record::the run list failed: every part runs"
+            exit 0
+          fi
+          while read -r id attempt; do
+            [[ "$id" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || continue
+            sha=$(api "actions/runs/$id/attempts/$attempt/jobs" -f per_page=100 --jq '[.jobs[] | select(.name == "Check record")
+              | .steps[].name | capture("^Record sha256 (?<s>[0-9a-f]{64})$").s] | first // empty') || continue
+            [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || continue
+            art=$(api "actions/runs/$id/artifacts" -f name="check-record-$attempt" --jq '.artifacts[0].id // empty') || continue
+            [[ "$art" =~ ^[0-9]+$ ]] || continue
+            api "actions/runs/$id/attempts/$attempt" > "$dir/run.json" || continue
+            api "actions/artifacts/$art/zip" > "$dir/record.zip" || continue
+            unzip -p "$dir/record.zip" record.json > "$dir/record.json" || continue
+            mapfile -t commits < <(jq -r '.tested, .head' "$dir/record.json" 2>/dev/null; jq -r .head_sha "$dir/run.json" 2>/dev/null)
+            for c in "${commits[@]}"; do
+              if [[ "$c" =~ ^[0-9a-f]{40}$ ]] && ! git cat-file -e "$c^{commit}" 2>/dev/null; then
+                # Tried again after a connection error only. Still missing: no record (empty outputs), every part runs.
+                if ! git_retry fetch -q --no-tags --filter=blob:none origin "$c"; then
+                  echo "::warning title=check-record::cannot fetch $c of run $id's record: every part runs" | tee -a "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                fi
+              fi
+            done
+            echo "Earlier record: run $id attempt $attempt, sha256 $sha." | tee -a "$GITHUB_STEP_SUMMARY"
+            { echo "record=$dir/record.json"; echo "sha256=$sha"; echo "run_json=$dir/run.json"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          done <<< "$runs"
+          echo "No earlier record of $HEAD_SHA: every part runs." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Shadow: what reuse would skip. Its `reuse` output is read by no job yet.
+      - name: Plan with the earlier record
+        id: plan
+        uses: scuttletoby/t3code/fork-ci/actions/check-record@b65b25a27987254d4f0a3382e26c36c94be5a440 # ci/v82
+        with:
+          command: plan
+          config: .github/fork-check-record.json
+          base: origin/${{ github.event.repository.default_branch }}
+          record: ${{ steps.find.outputs.record }}
+          record-sha256: ${{ steps.find.outputs.sha256 }}
+          run-json: ${{ steps.find.outputs.run_json }}
+          out: ${{ runner.temp }}/check-record-plan.json
+
+      # The commits the record names: a pull request's merge commit (or a head run's), its base and head; any other run
+      # tested one commit, which is its own head and base.
+      - name: What this run tested
+        id: tested
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          tested=$(git rev-parse HEAD)
+          head=$HEAD_SHA
+          if [[ "$(git rev-parse -q --verify "$tested^2" || true)" == "$head" ]]; then
+            base=$(git rev-parse "$tested^1")
+          else
+            head=$tested
+            base=$tested
+          fi
+          # The record's folder: check-record up to ci/v82 does not create it (the next release does). Remove with that pin move.
+          mkdir -p "$RUNNER_TEMP/check-record"
+          # A failed fetch (a GitHub API blip) is no failure of this job: an empty run JSON, which write refuses.
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" > "$RUNNER_TEMP/check-record-run.json"; then
+            echo "::warning title=check-record::this run's JSON could not be read: no record is written" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo '{}' > "$RUNNER_TEMP/check-record-run.json"
+          fi
+          echo "Tested $tested (head $head, base $base)."
+          { echo "tested=$tested"; echo "head=$head"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
+
+      # One part=<result> line per part (its job's result) and part=selected for each part this run narrowed: the
+      # `changes` outputs a run of all of the part has. Fail closed: an output not named here, or a `changes` job that
+      # did not pass, makes every part selected (never reused) until this list says what it means.
+      - name: Parts, results and coverage
+        id: parts
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -I - <<'COVER'
+          import json, os
+
+          # part: (its job, the `changes` outputs a run of all of the part has)
+          PARTS = {
+              'lint': ('lint', {'fork_only': 'false', 'rust': 'true', 'release_smoke': 'true', 'tooling': 'all'}),
+              'tooling_map': ('lint', {}),
+              'build': ('build', {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test_web': 'true'}),
+              'test': ('test', {'test': 'true', 'test_packages': '', 'vitest_changed': ''}),
+              'test_web': ('test_web', {'test_web': 'true', 'vitest_changed': ''}),
+              'test_server': ('test_server', {'test_server': 'true', 'vitest_changed': ''}),
+              'mobile_native': ('mobile_native_static_analysis', {'mobile_native': 'true'}),
+              'workflows': ('workflows', {'tooling': 'all'}),
+              'tooling_tests': ('tooling_tests', {'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}),
+              'secrets': ('secrets', {}),
+          }
+          # Every `changes` output: the ones above, and those that do not narrow what a job tests.
+          KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
+              'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
+              'tested_by', 'tested_by_url', 'probe_seconds'}
+
+          try:
+              needs = json.loads(os.environ.get('RESULTS') or 'null')
+              changes = needs['changes']
+              gates = changes['outputs'] if changes['result'] == 'success' else None
+              unknown = sorted(set(gates) - KNOWN) if isinstance(gates, dict) else ['(the changes job did not pass)']
+          except (ValueError, TypeError, KeyError) as e:
+              needs, gates, unknown = {}, None, [f'(no job results: {type(e).__name__})']
+          if unknown:
+              print(f'::warning title=check-record::changes output {", ".join(unknown)} is not known here: every part '
+                    'is recorded as selected')
+          results, coverage = [], []
+          for part, (job, full) in PARTS.items():
+              result = (needs.get(job) or {}).get('result')
+              results.append(f'{part}={result if result in ("success", "failure", "cancelled", "skipped") else "skipped"}')
+              if unknown or any(gates.get(k) != v for k, v in full.items()):
+                  coverage.append(f'{part}=selected')
+          print('\n'.join(results + coverage))
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write('results<<END_OF_PARTS\n' + '\n'.join(results) + '\nEND_OF_PARTS\n')
+              f.write('coverage<<END_OF_PARTS\n' + '\n'.join(coverage) + '\nEND_OF_PARTS\n')
+          COVER
+
+      - name: Write this run's record
+        id: write
+        uses: scuttletoby/t3code/fork-ci/actions/check-record@b65b25a27987254d4f0a3382e26c36c94be5a440 # ci/v82
+        with:
+          command: write
+          config: .github/fork-check-record.json
+          head: ${{ steps.tested.outputs.head }}
+          base: ${{ steps.tested.outputs.base }}
+          tested: ${{ steps.tested.outputs.tested }}
+          run-json: ${{ runner.temp }}/check-record-run.json
+          results: ${{ steps.parts.outputs.results }}
+          coverage: ${{ steps.parts.outputs.coverage }}
+          out: ${{ runner.temp }}/check-record/record.json
+
+      # No continue-on-error (the quiet law in fork-contracts.test.py): upload-artifact retries a blip by itself.
+      - name: Upload the record
+        if: steps.write.outputs.sha256 != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: check-record-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/check-record/record.json
+          if-no-files-found: error
+          retention-days: 3
+
+      # The published sha256, read from the jobs API by the next run's `find` (`none`: no record to trust).
+      - name: Record sha256 ${{ steps.write.outputs.sha256 || 'none' }}
+        env:
+          SHA256: ${{ steps.write.outputs.sha256 }}
+        run: echo "Record sha256 ${SHA256:-none}"
+
+      # Shadow comparison: each part the plan would reuse, beside this run's own result for it. Never fails the job (a
+      # failed part already fails fork-ci-result); a miss is an error annotation for the reuse review.
+      - name: Compare the plan with this run
+        env:
+          PLAN: ${{ runner.temp }}/check-record-plan.json
+          REASON: ${{ steps.plan.outputs.reason }}
+          RESULTS: ${{ steps.parts.outputs.results }}
+        run: |
+          python3 -I - <<'SHADOW'
+          import json, os
+
+          try:
+              with open(os.environ['PLAN'], encoding='utf-8') as f:
+                  reuse = json.load(f).get('reuse') or {}
+          except (OSError, ValueError, AttributeError):
+              reuse = {}
+          results = dict(line.split('=', 1) for line in os.environ['RESULTS'].splitlines() if '=' in line)
+          rows = [f'| {p} | {"reuse" if p in reuse else "run"} | {r} |' for p, r in sorted(results.items())]
+          missed = sorted(p for p in reuse if results.get(p) == 'failure')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write('### Check record (shadow: nothing skipped)\n\n'
+                      f'Plan: {" ".join(os.environ.get("REASON", "").split())}\n\n'
+                      '| Part | Plan | This run |\n| --- | --- | --- |\n' + '\n'.join(rows) + '\n')
+              if missed:
+                  f.write(f'\nMissed: {", ".join(missed)} failed here, and the plan would have reused them.\n')
+          for p in missed:
+              print(f'::error title=check-record miss::{p} failed in this run, but the plan would have reused it')
+          print(f'{len(reuse)} of {len(results)} parts reusable, {len(missed)} missed')
+          SHADOW
+
   # The one check a ruleset requires. Fails when any job fails or is cancelled,
   # or is skipped without a reason: `changes` said its gates were not needed,
   # or (secret scan) it is a release run. The summary lists every job, the
@@ -1955,6 +2266,7 @@ jobs:
         test_web,
         test_server,
         mobile_native_static_analysis,
+        check_record,
       ]
     runs-on: ubuntu-24.04
     # 87: the fork-checks steps' worst case and 5 min for the rest (fork-contracts.test.py, policies).
@@ -2428,9 +2740,9 @@ jobs:
                        'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
                        'secret_tests'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
-          # secret scan, which a release run skips and a skipping push still runs), or
+          # secret scan, which a release run skips and a skipping push still runs, the check record), or
           # judged apart (the macOS lint, which runs only for some changes).
-          NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis'}
+          NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis', 'check_record'}
 
           def judge(results):
               if not isinstance(results, dict) or not isinstance(results.get('changes'), dict):

@@ -1022,15 +1022,17 @@ class _MergeCommit:
     fetch = has
 
 
-AGAIN_RE = re.compile(r'lens (.+?): its newest report (?:reads nothing|has no findings section)')
+AGAIN_RE = re.compile(r'lens (.+?)(?:: its newest report (?:reads nothing|has no findings section)| reported a '
+                      r'(?:blocker|major) at an older commit)')
 
 
 def replay_reads(v):
     """What the gate reads of the lens posts at `head`, under the `basic` rules in enforce with findings judged:
-    lens.Review.lens_reads (each key's sha), the keys review_rounds fails until that lens posts again (UNREAD, or a
-    report with no findings section), and whether head_check.verdict and the rounds pass. `same`: the reads that are
-    the head's change merged with the base (head_check.same_change). `override_prefix`: the config's, if not the
-    vectors' own (an override whose prefix reads as a lens header is a lens post too: lens.Review.scan_posts)."""
+    lens.Review.lens_reads (each key's sha), the keys review_rounds fails until that lens posts again (UNREAD, a
+    report with no findings section, or a STALE report with a blocker or major), and whether head_check.verdict and
+    the rounds pass. `same`: the reads that are the head's change merged with the base (head_check.same_change).
+    `override_prefix`: the config's, if not the vectors' own (an override whose prefix reads as a lens header is a
+    lens post too: lens.Review.scan_posts)."""
     head = v['head']
     pr = {**vector_pr(v['posts']), 'isDraft': False, 'headRefOid': head}
     rules = dataclasses.replace(CONFIGS['basic'], mode='enforce', findings=True,
@@ -1046,7 +1048,7 @@ def replay_reads(v):
         ok, _, _ = head_check.verdict(pr, scan, checkout, {lens.lens_key(n): n for n in v['required']})
     if rounds is None:
         raise AssertionError(why)
-    again = sorted(m.group(1) for p in rounds.problems for m in [AGAIN_RE.match(p)] if m)
+    again = sorted({m.group(1) for p in rounds.problems for m in [AGAIN_RE.match(p)] if m})
     return {'reads': reads, 'again': again, 'passes': ok and not rounds.problems}
 
 
@@ -1269,12 +1271,15 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # systemd units; checkout-cleanup: deletes agent checkouts that are over, once a day), and the merge gate reads none of
 # them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blindspot', 'checkout-cleanup', 'ci-lane',
-              'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab',
-              'labels', 'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'schedule-kick', 'slot-filler',
-              'toolfit', 'turn-end-guard', 'unit-watch', 'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'checkout-cleanup',
+              'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive',
+              'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views', 'model-guard', 'pc-agents',
+              'placement-facts', 'playtest-web', 'schedule-kick', 'slot-filler', 'toolfit', 'turn-end-guard',
+              'unit-watch', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
-# nor holds its keys, so it stays normal with the code lens.
+# nor holds its keys, so it stays normal with the code lens. matched-views (#2033): compares two folders of captured
+# views by name for an agent that judges visual work; it neither decides what the gate checks nor holds its keys.
+# blind-review (#2043): blind case packs, an answer form and scoring against a sealed key, likewise.
 
 
 class ForkConfig(unittest.TestCase):

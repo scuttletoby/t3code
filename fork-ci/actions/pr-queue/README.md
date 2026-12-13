@@ -401,9 +401,11 @@ Owner decisions: issue #99 (findings), issue #100 (rounds).
   the lens `rounds.approach_lens` is required as well. Round `rounds.max` is the
   last one tools start, but the gate never fails a head for its round count
   (owner 12-13): a head past it passes when its latest reads leave no blocker
-  or major. A lens report that reads the head (or the same change) with no
-  blocker or major clears every older report of another change, of any lens
-  (a confirm read counts). A person's override comment for the head, newer
+  or major. Only a later report of the same lens with no blocker or major
+  clears that lens's older one: another lens's clean read clears nothing, and
+  neither does an override that is no person's (owner 12-04): `lens_start`
+  starts the lens that reported it on the head (known gap: a later report of
+  that lens clears it whatever commit it names, issue #2028). A person's override comment for the head, newer
   than every lens comment, lets it through on its own (it also waives the
   approach lens). With `override_authors` empty no override does: the reason
   says so.
