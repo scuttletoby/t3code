@@ -1,12 +1,8 @@
 {
-  "why": "A chat file link with a line number (app.log:42) naming another environment (/t3-environment/<id>/<path>) opens in the fork's files viewer (components/chat/forkEnvironmentFilePanel.tsx), which shows the file through upstream's AttachmentFilePreview, whose source view takes no line to reveal. Announced: the read-only source view also calls a post-render function the fork's panel provides through a React context (components/files/forkSourceReveal.tsx), so that panel reveals the link's line with upstream's own line reveal. With no provider (every upstream use) the hook returns null and nothing changes. One import, one hook line and one line in the post-render handler before upstream's own call, so no upstream line changes.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-13",
-    "added": [
-      "import { useForkSourcePostRender } from \"./forkSourceReveal\"; // Fork",
-      "const forkPostRender = useForkSourcePostRender(); // Fork",
-      "if (forkPostRender && \"file\" in instance) forkPostRender(node, instance, phase); // Fork"
-    ]
-  }
+  "why": "A chat file link with a line number (app.log:42) naming another environment (/t3-environment/<id>/<path>) opens in the fork's files viewer (components/chat/forkEnvironmentFilePanel.tsx), which shows the file through upstream's AttachmentFilePreview, whose source view takes no line to reveal. The read-only source view also calls a post-render function the fork's panel provides through a React context (components/files/forkSourceReveal.tsx), so that panel reveals the link's line with upstream's own line reveal. With no provider (every upstream use) the hook returns null and nothing changes. One import, one hook line and one line in the post-render handler before upstream's own call, so no upstream line changes.",
+  "added": [
+    "import { useForkSourcePostRender } from \"./forkSourceReveal\"; // Fork",
+    "const forkPostRender = useForkSourcePostRender(); // Fork",
+    "if (forkPostRender && \"file\" in instance) forkPostRender(node, instance, phase); // Fork"
+  ]
 }
