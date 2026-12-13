@@ -25,6 +25,8 @@ The setting, repository variable CONFIG["variable"] (route and sweep read it fro
                      expired) with an error annotation, so it is never silent. auto never makes a run red.
   fleet              every job that runs goes to the fleet, pools with a free slot first, the rest queue on the pool
                      marked `waits`. A job that only prints a skip stays GitHub-hosted. Untrusted runs go hosted.
+In every mode a job never goes to a pool whose job_memory_mb (the most one job may use there) is below its memory_mb;
+one that no pool with a free slot holds, and in fleet mode not the pool marked `waits` either, is GitHub-hosted.
 With "hosted": false (no GitHub-hosted runners) every job that would go GitHub-hosted goes to the always-on (static)
 pool for its kind of run instead, and a run that may hold code from another repository fails red. A static pool
 (runners registered by hand) has no dispatcher and no job-started hook, so it is only for a private repository: the
@@ -174,6 +176,9 @@ def check_config(cfg):
             out.append(f'{who}: takes must list some of {list(KINDS)}')
         if 'per_run' in p and (p.get('waits') is not False or not positive(p['per_run'])):
             out.append(f'{who}: per_run must be a positive whole number, on a pool that does not wait')
+        if 'job_memory_mb' in p and (p.get('static') or not positive(p['job_memory_mb'])):
+            out.append(f'{who}: job_memory_mb must be a positive whole number of megabytes, on a pool with a '
+                       'dispatcher (a static pool is where a job goes when nothing else takes it)')
         if p.get('static'):
             got = p.get('runs_on')
             if not (isinstance(got, list) and got and all(isinstance(x, str) and LABEL.fullmatch(x) for x in got)
@@ -274,6 +279,17 @@ def check_retired(cfg, launched):
 def avoids(job, pool, kind):
     """Is this job never sent to this pool for this kind of run (its config `avoid`)?"""
     return kind in ((job.get('avoid') or {}).get(pool['name']) or ())
+
+
+def holds(pool, job):
+    """Does one job of this kind fit in this pool's per-job memory (`job_memory_mb`: the most a job there may use
+    before it is slowed, its unit's MemoryHigh)? A pool without job_memory_mb holds every job, as before the setting.
+    Fails closed: a job whose memory_mb is missing or not a number fits no pool that has one, and a job_memory_mb that
+    is not a number holds no job (route may be handed a config that did not pass `load`)."""
+    if 'job_memory_mb' not in pool:
+        return True
+    need, cap = job.get('memory_mb'), pool['job_memory_mb']
+    return positive(need) and positive(cap) and need <= cap
 
 
 def dispatcher_or_retired(cfg, label):
@@ -379,7 +395,8 @@ def made_by_the_sync(cfg, sha, run=subprocess.run):
     author, files, a branch or pull request upstream) makes or removes one. And a tag only ever sends a run to
     GitHub-hosted runners, so the worst a stray tag does is that. Read anonymously (the job hook has no token), from
     / so git never reads a checkout's .git/config (actions/checkout keeps the job's token there); any doubt (no full
-    sha, git failing, a timeout) refuses."""
+    sha, git failing, a timeout) refuses. Such a refusal is final where it is made: `route` sends the whole run
+    GitHub-hosted and the gate kills the job; only the dispatcher asks again, on its next pass."""
     if 'upstream_sync' not in cfg:
         return None   # this repository has no upstream sync
     if not (isinstance(sha, str) and SHA.fullmatch(sha)):
@@ -400,19 +417,24 @@ def made_by_the_sync(cfg, sha, run=subprocess.run):
     if got.returncode == 0:
         return (f'commit {sha[:12]} was pushed by the upstream sync (tag {ref}): upstream code runs on '
                 'GitHub-hosted runners only')
-    said = first_line(got.stderr)
+    said = first_line(got.stderr, prefer=('fatal:', 'error:'))
     return (f'whether the upstream sync made {sha[:12]} cannot be told (git ls-remote exit {got.returncode}'
             f'{": " + said if said else ""})')
 
 
-def first_line(text, limit=200):
+def first_line(text, limit=200, prefer=()):
     """The first non-empty line of a tool's output, printable characters only and at most `limit` long, for a log
-    line: never more than one line, so it cannot add a line (a workflow command) of its own."""
-    for line in (text or '').splitlines():
-        line = ''.join(c for c in line if c.isprintable()).strip()
-        if line:
-            return line[:limit]
-    return ''
+    line: never more than one line, so it cannot add a line (a workflow command) of its own. With `prefer`, the first
+    line that starts with one of those words comes first (git's `fatal:` after a `warning:` line), else the first."""
+    lines = [x for x in (''.join(c for c in line if c.isprintable()).strip() for line in (text or '').splitlines())
+             if x]
+    return next((x for x in lines if x.startswith(prefer)), lines[0] if lines else '')[:limit]
+
+
+def command_text(text):
+    """text for the message of a workflow command (::error::, ::notice::): the runner reads %25, %0D and %0A in it as
+    %, a carriage return and a line break, so a % written as it is (one from git's stderr, say) is escaped first."""
+    return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
 
 
 def facts_of_run(run):
@@ -489,7 +511,7 @@ def worker_above(pid=None, proc='/proc'):
 
 def stop_job(why, kill=os.kill, find=worker_above, pause=time.sleep):
     """Refuse the job for good: an exit code alone would let the job's `if: always()` steps run."""
-    say(f'::error::fork-fleet: this job may not run on a fleet runner: {why} (.github/fork-fleet.md)')
+    say(f'::error::fork-fleet: this job may not run on a fleet runner: {command_text(why)} (.github/fork-fleet.md)')
     pid = find()
     if pid is None:
         say(f'::error::fork-fleet: no {WORKER} above this hook, so the job cannot be stopped: failing the hook')
@@ -683,7 +705,7 @@ def route_all(cfg, env, event, mode_value, gates, now=time.time, nonce=None, att
         return mode, out, spare
     why = refused(cfg, env, event)
     if why:
-        say(f'::notice::fork-fleet: {there} for every job: {why} (only trusted runs may use the fleet; '
+        say(f'::notice::fork-fleet: {there} for every job: {command_text(why)} (only trusted runs may use the fleet; '
             + (f'never a self-hosted runner for them, in any mode: {hosted})' if hosted else
                'a run of this repository, and the config has no GitHub-hosted runner)'))
         return mode, out, spare
@@ -720,6 +742,10 @@ def route_all(cfg, env, event, mode_value, gates, now=time.time, nonce=None, att
         kept = [key for key in todo if avoids(entry[key], pool, kind)]
         if kept and free:
             say(f'pool {pool["name"]}: not for {", ".join(kept)} in {kind} runs (the job\'s avoid)')
+        big = [key for key in todo if key not in kept and not holds(pool, entry[key])]
+        if big and free:
+            say(f'pool {pool["name"]}: not for {", ".join(big)}: {too_big(pool, entry, big)}')
+        kept += big
         for _ in range(min(free, pool.get('per_run', free))):
             key = next((k for k in todo if k not in kept), None)
             if key is None:
@@ -730,22 +756,34 @@ def route_all(cfg, env, event, mode_value, gates, now=time.time, nonce=None, att
                                                   '(its dispatcher reports a free slot)'))
     waiting = next(p for p in cfg['pools'] if p['waits'] and kind in takes_of(p))
     if mode == 'fleet' and todo and not (waiting.get('static') and static_why):
+        big = [key for key in todo if not holds(waiting, entry[key])]
         for key in todo:
+            if key in big:
+                continue
             out[key] = labels(waiting, key)
             say(f'{key}: queues on pool {waiting["name"]} (fleet mode waits for a fleet runner)')
+        if big:
+            say(f'{there}, the pool fleet mode waits on does not hold it: {", ".join(big)} ('
+                f'{too_big(waiting, entry, big)}, on pool {waiting["name"]})')
     elif todo:
         say(f'{there}, no free fleet slot left: {", ".join(todo)}')
     return mode, out, fallback
 
 
+def too_big(pool, entry, keys):
+    """Why `holds` refused these jobs on this pool, for the log."""
+    need = ', '.join(f'{k} {entry[k].get("memory_mb")!r}' for k in keys)
+    return f'memory_mb ({need}) above its job_memory_mb {pool.get("job_memory_mb")!r} MB, or unknown'
+
+
 def rerun_labels(cfg, env, kind, keys, nonce, t):
     """The `rerun` output, {"actors": [...], "pool": <label>, "labels": {key: <run label without -a<attempt>>}}, or {}.
     A re-run of failed jobs does not re-run route, so its jobs take `fallback` (never a dispatcher pool). With the
-    config's `reruns` pool, a job that pool takes (its `takes`, the job's `avoid`) may instead ask for the pool's
-    label and its run label plus -a<the re-run's attempt> (the job's runs-on adds it), when a trusted actor started
-    the re-run: the dispatcher makes a runner only for a trusted attempt, and the gate checks the attempt. A re-run
-    that fleet-watch started is the bot's: `fallback`. Only when the pool's heartbeat was fresh now: a full pool is
-    waited for (the sweep bounds the wait), a dispatcher that is down, closed or never ran is not."""
+    config's `reruns` pool, a job that pool takes (its `takes`, the job's `avoid`, `holds`) may instead ask for the
+    pool's label and its run label plus -a<the re-run's attempt> (the job's runs-on adds it), when a trusted actor
+    started the re-run: the dispatcher makes a runner only for a trusted attempt, and the gate checks the attempt. A
+    re-run that fleet-watch started is the bot's: `fallback`. Only when the pool's heartbeat was fresh now: a full pool
+    is waited for (the sweep bounds the wait), a dispatcher that is down, closed or never ran is not."""
     pool = next((p for p in dispatched(cfg) if p['name'] == cfg.get('reruns')), None)
     if pool is None or kind not in takes_of(pool):
         return {}
@@ -754,7 +792,8 @@ def rerun_labels(cfg, env, kind, keys, nonce, t):
         say(f're-runs of failed jobs take the fallback, not pool {pool["name"]}: {why}')
         return {}
     entry = dict(job_keys(cfg))
-    labels = {key: f'{pool["label"]}-{key}-{nonce}' for key in keys if not avoids(entry[key], pool, kind)}
+    labels = {key: f'{pool["label"]}-{key}-{nonce}' for key in keys
+              if not avoids(entry[key], pool, kind) and holds(pool, entry[key])}
     return {'actors': list(cfg['trusted']['actors']), 'pool': pool['label'], 'labels': labels} if labels else {}
 
 
@@ -1264,9 +1303,10 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
     # `free` is how many of the biggest job fit on top of the runners started this pass, not only whether one does:
     # route hands a pool up to `free` jobs of one run, and a job that is routed but never starts costs the run the
     # watch's cancel (stuck_seconds) and a hosted re-run of all of it. At most `slots` fits calls per pool and pass.
+    # The biggest job this pool holds (`holds`): route never sends it a bigger one.
     t = now()
-    biggest = max(memory.values())
     for p in pools:
+        biggest = max([j['memory_mb'] for _, j in job_keys(cfg) if holds(p, j)] or memory.values())
         why = down.get(p['name']) or closed.get(p['name'])
         slots = 0 if why else max(p['slots'] - active[p['name']] - pending[p['name']], 0)
         free = 0

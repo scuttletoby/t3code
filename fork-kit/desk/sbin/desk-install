@@ -30,7 +30,8 @@ SETTINGS = ('launch.conf', 'desk.conf', 'desk-known_hosts', 'resolv.conf', 'desk
 SYSCTL = '/etc/sysctl.d/60-fork-fleet.conf'
 MEMINFO = '/proc/meminfo'   # read like the launcher's job_limits: MemTotal kB / 1024
 LAUNCHER_RESERVE_MB = 2048  # the launcher's RESERVE_MB when launch.conf sets none (no reserveMb)
-BIGGEST_JOB_MB = 4096       # the biggest memory_mb in .github/fork-fleet.json: a job starts only at that much above the reserve
+BIGGEST_JOB_MB = 4096       # the biggest memory_mb a desk pool holds in .github/fork-fleet.json (its job_memory_mb
+                            # keeps bigger jobs off): a job starts only at that much above the reserve
 HEADER = '# desk kit: written by desk-install. Do not edit: change the machine file and install again.\n'
 FILES = {'fork-fleet-launch.sh': '.github/scripts/fork-fleet-launch.sh',
          'fork-fleet-job-paths.txt': '.github/scripts/fork-fleet-job-paths.txt',

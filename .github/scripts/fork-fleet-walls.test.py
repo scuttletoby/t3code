@@ -909,6 +909,32 @@ class EveryWallsFile(WallsRunner):
                 p = run([os.path.join(self.folder, 'linux'), 'describe'], self.root(overlay(LINUX, change)))
                 self.assertIn('PASS  job-units', p.stdout, name + ': ' + p.stdout + p.stderr)
 
+    def test_linux_job_units_refuses_a_negative_default_oom_score(self):
+        """Issue #1665 item 4: a job unit sets no OOM score of its own (the job raises its own: OOM_RAISE), so it starts
+        at systemd's DefaultOOMScoreAdjust=. A negative one is set by root, so it is also the lowest the job may set: a
+        job could put itself below the host's own processes. FAILS in system.conf (the one systemd reads) or any
+        system.conf.d, as a value that is no whole number does; 0, a positive one and an empty reset pass."""
+        fails = {'system.conf': {'etc/systemd/system.conf': '[Manager]\nDefaultOOMScoreAdjust=-100\n'},
+                 'a drop-in': {'run/systemd/system.conf.d/x.conf': '[Manager]\nDefaultOOMScoreAdjust=-1\n'},
+                 '/usr/lib, the one systemd reads': {'usr/lib/systemd/system.conf':
+                                                     '[Manager]\nDefaultOOMScoreAdjust=-1000\n'},
+                 'a later reset does not hide it': {'etc/systemd/system.conf.d/x.conf':
+                                                    '[Manager]\nDefaultOOMScoreAdjust=-5\nDefaultOOMScoreAdjust=\n'},
+                 'no number': {'etc/systemd/system.conf.d/x.conf': '[Manager]\nDefaultOOMScoreAdjust=low\n'}}
+        passes = {'zero': {'etc/systemd/system.conf': '[Manager]\nDefaultOOMScoreAdjust=0\n'},
+                  'positive': {'etc/systemd/system.conf.d/x.conf': '[Manager]\nDefaultOOMScoreAdjust=200\n'},
+                  'a reset': {'etc/systemd/system.conf.d/x.conf': '[Manager]\nDefaultOOMScoreAdjust=\n'},
+                  'commented out': {'etc/systemd/system.conf': '[Manager]\n#DefaultOOMScoreAdjust=-100\n'}}
+        for name, change in fails.items():
+            with self.subTest(name):
+                p = run([os.path.join(self.folder, 'linux'), 'describe'], self.root(overlay(LINUX, change)))
+                self.assertIn('FAIL  job-units', p.stdout, name + ': ' + p.stdout + p.stderr)
+                self.assertIn('DefaultOOMScoreAdjust=', p.stdout)
+        for name, change in passes.items():
+            with self.subTest(name):
+                p = run([os.path.join(self.folder, 'linux'), 'describe'], self.root(overlay(LINUX, change)))
+                self.assertIn('PASS  job-units', p.stdout, name + ': ' + p.stdout + p.stderr)
+
     def test_linux_job_units_reads_a_job_units_own_stop_timeouts_as_systemd(self):
         """Issue #297 item 4 (and the nit of item 5): a job unit's own stop timeout counts only as systemd reads its
         transient file: in [Service], and not reset by an empty one after it; an endless one of its own FAILS (as in a

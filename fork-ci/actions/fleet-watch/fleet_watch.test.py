@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of fleet_watch.py (watch, sweep, pending) against a fake of GitHub's API, and of action.yml's step run as a
 runner runs it, with no token. Run: python3 <this>."""
-import calendar, contextlib, importlib.util, io, json, os, re, subprocess, sys, tempfile, time, unittest
+import calendar, contextlib, importlib.util, io, json, os, re, subprocess, sys, sysconfig, tempfile, time, unittest
 import urllib.error, urllib.parse, urllib.request
 from unittest import mock
 
@@ -762,6 +762,39 @@ class Action(unittest.TestCase):
         code, _ = quiet(fw.main, ['--config', self.config, 'sweep'], env, gh, gh.now)
         with open(self.output) as f:
             self.assertEqual(f.read(), 'rerun=true\npending=true\nreds=[{"run_id":5,"attempt":2}]\n')
+
+    def test_no_file_but_its_config_is_read(self):
+        """Issue #929 item 4 (a state folder pull request jobs could write, read by the job that re-runs cut-off
+        jobs): fleet-watch has none. GitHub's record of each run is its only state; of files, it opens and looks at only its config
+        (the caller's checkout of a trusted ref) and GITHUB_OUTPUT, so a note a job left anywhere on a runner reaches
+        none of its verbs."""
+        touched, on, stat = [], [False], os.stat
+
+        def hook(event, args):
+            if on[0] and event in ('open', 'os.listdir', 'os.scandir') and not isinstance(args[0], int):
+                touched.append(os.path.realpath(os.fsdecode(args[0] or '.')))
+
+        def looked(path, *args, **kw):   # os.path.exists and the like ask os.stat, which no audit event tells
+            hook('open', (path,))
+            return stat(path, *args, **kw)
+        sys.addaudithook(hook)   # stays for the process: it records only while on
+        stdlib = tuple(os.path.realpath(sysconfig.get_path(p)) + os.sep for p in ('stdlib', 'platstdlib'))
+        env = {'GITHUB_OUTPUT': self.output, 'FLEET_VARS': '{}'}
+        for argv in (['watch', '--run-id', '5'], ['pending', '--run-id', '5', '--attempt', '1'], ['sweep']):
+            with self.subTest(argv[0]):
+                gh = FakeGitHub()
+                cut_run(gh)
+                touched.clear()
+                on[0] = True
+                try:
+                    # LANGUAGE=C: argparse looks for no translation of its own words.
+                    with mock.patch('os.stat', looked), mock.patch.dict(os.environ, LANGUAGE='C'):
+                        quiet(fw.main, ['--config', self.config, *argv], env, gh, gh.now)
+                finally:
+                    on[0] = False
+                self.assertEqual({p for p in touched if not p.startswith(stdlib)} -
+                                 {os.path.realpath(self.config), os.path.realpath(self.output)}, set(), touched)
+                self.assertIn(os.path.realpath(self.config), touched)
 
     def test_watch_and_sweep_refuse_missing_or_garbled_vars(self):
         cases = {'missing': '', 'not json': '{x', 'not an object': '[]', 'not a mode': '{"PROJ_RUNNERS": "flet"}',
