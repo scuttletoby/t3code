@@ -145,6 +145,7 @@ import { installAppUpdateChecks } from "./features/updates/app-updates";
 import { installStoreUpdateChecks } from "./features/app-store/storeUpdate";
 import { markLaunchSettled } from "./lib/launchSettled";
 import { perfProbe } from "./features/development/perf-probe-hooks";
+import { installForkAssistantIconBadge } from "./fork/assistantIconBadge/installForkAssistantIconBadge"; // Fork (assistant icon badge)
 
 import "../global.css";
 
@@ -305,6 +306,7 @@ const appServiceDisposers = [
   installAppUpdateChecks(),
   installStoreUpdateChecks(),
   installShowcaseCapture(rootPathnameFromState),
+  installForkAssistantIconBadge(appAtomRegistry), // Fork (assistant icon badge): fork/assistantIconBadge
 ];
 disposeOnFoundationReplace(typeof module === "undefined" ? undefined : module.hot, () => {
   for (const dispose of appServiceDisposers) dispose();
