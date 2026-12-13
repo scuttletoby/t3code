@@ -1,0 +1,142 @@
+name: check-record
+description: >-
+  Records what a run tested, part by part (inputs digest, result, coverage, tools, artifact sha256), and plans a later
+  run with such a record: a part is reused only when the producer, workflow, head, inputs, tools, coverage and
+  artifacts all check out against the trusted base. Anything unclear runs. Usage: README.md next to this file.
+inputs:
+  command:
+    description: "plan (before the jobs: which parts may skip) or write (after them: the record)."
+    required: true
+  config:
+    description: The project's config, a path in the repository; read from the base commit, never the working tree.
+    required: false
+    default: .github/check-record.json
+  base:
+    description: >-
+      plan: the trusted branch (origin/main), never the candidate itself (github.sha on merge_group or a dispatch).
+      write: what the tested commit was built on (HEAD^1 of a merge commit, else an ancestor of the head).
+    required: true
+  head:
+    description: "write: the head the run tested (a pull request's head sha)."
+    required: false
+    default: ""
+  tested:
+    description: "write: the commit checked out (default HEAD). plan: the candidate commit (default HEAD)."
+    required: false
+    default: HEAD
+  run-json:
+    description: >-
+      A file with the producer run as GitHub's API returns it (GET /repos/{repo}/actions/runs/{id}/attempts/{n}): for write this
+      run, for plan the run that wrote the record.
+    required: false
+    default: ""
+  record:
+    description: "plan: the downloaded record file; empty means no record (every part runs)."
+    required: false
+    default: ""
+  record-sha256:
+    description: "plan: the sha256 the producer run published for its record (write's sha256 output)."
+    required: false
+    default: ""
+  event:
+    description: "plan: this run's event; the config's fresh_events (default schedule) never reuse."
+    required: false
+    default: ${{ github.event_name }}
+  tools:
+    description: One name=version per line (# comments allowed), the same names in write and plan.
+    required: false
+    default: ""
+  artifacts:
+    description: "plan: the folder the reused parts' artifacts were downloaded to (checked by sha256)."
+    required: false
+    default: ""
+  results:
+    description: "write: one part=success|failure|cancelled|skipped per line (e.g. from needs.<job>.result)."
+    required: false
+    default: ""
+  coverage:
+    description: "write: one part=full|selected per line; a part not named is full."
+    required: false
+    default: ""
+  artifact:
+    description: "write: one part=path per line, relative to artifact-root; each file's sha256 is recorded."
+    required: false
+    default: ""
+  artifact-root:
+    description: "write: the folder artifact paths are relative to."
+    required: false
+    default: .
+  plan:
+    description: "write: this run's plan file (plan's out); the parts it reused are carried into the record. A missing or broken one carries nothing."
+    required: false
+    default: ""
+  out:
+    description: >-
+      The file to write: the record (write) or the plan (plan, optional). A write that refuses removes an older record
+      here, and its sha256 output is empty.
+    required: false
+    default: ""
+outputs:
+  reuse:
+    description: >-
+      plan: a JSON list of the parts that may skip. Test with
+      contains(fromJSON(steps.<id>.outputs.reuse || '[]'), '<part>'): empty means run.
+    value: ${{ steps.record.outputs.reuse }}
+  run:
+    description: 'plan: a JSON list of the parts that run, or "all".'
+    value: ${{ steps.record.outputs.run }}
+  reason:
+    description: "plan: one line saying why."
+    value: ${{ steps.record.outputs.reason }}
+  sha256:
+    description: "write: the record's sha256, to publish where the planning run can read it (a step name)."
+    value: ${{ steps.record.outputs.sha256 }}
+runs:
+  using: composite
+  steps:
+    - name: Refuse a git config actions/checkout does not write (fork-ci git-clean)
+      shell: bash
+      run: exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require
+    # Only code from this action's folder (the caller's pinned SHA) runs; every list input is split into one flag per
+    # line here, so no input text is ever read as a command.
+    - id: record
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        CONFIG: ${{ inputs.config }}
+        BASE: ${{ inputs.base }}
+        HEAD_SHA: ${{ inputs.head }}
+        TESTED: ${{ inputs.tested }}
+        RUN_JSON: ${{ inputs.run-json }}
+        RECORD: ${{ inputs.record }}
+        RECORD_SHA256: ${{ inputs.record-sha256 }}
+        EVENT: ${{ inputs.event }}
+        TOOLS: ${{ inputs.tools }}
+        ARTIFACTS: ${{ inputs.artifacts }}
+        RESULTS: ${{ inputs.results }}
+        COVERAGE: ${{ inputs.coverage }}
+        ARTIFACT: ${{ inputs.artifact }}
+        ARTIFACT_ROOT: ${{ inputs.artifact-root }}
+        PLAN: ${{ inputs.plan }}
+        OUT: ${{ inputs.out }}
+      run: |
+        lines() { # flag, text: one "flag line" pair per non-empty line, # comments and spaces dropped
+          local line
+          while IFS= read -r line; do
+            line="${line%%#*}"; line="${line//[[:space:]]/}"
+            if [ -n "$line" ]; then args+=("$1" "$line"); fi
+          done <<< "$2"
+        }
+        args=(--config "$CONFIG" --base "$BASE")
+        lines --tool "$TOOLS"
+        case "$COMMAND" in
+          plan)
+            args=(plan "${args[@]}" --candidate "$TESTED" --event "$EVENT" --record "$RECORD"
+              --record-sha256 "$RECORD_SHA256" --run-json "$RUN_JSON" --artifacts "$ARTIFACTS" --out "$OUT") ;;
+          write)
+            lines --result "$RESULTS"; lines --coverage "$COVERAGE"; lines --artifact "$ARTIFACT"
+            args=(write "${args[@]}" --head "$HEAD_SHA" --tested "$TESTED" --run-json "$RUN_JSON"
+              --artifact-root "$ARTIFACT_ROOT" --plan "$PLAN" --out "$OUT") ;;
+          *) echo "::error title=check-record::command must be plan or write, not '$COMMAND'"; exit 2 ;;
+        esac
+        exec python3 -I "$GITHUB_ACTION_PATH/check_record.py" --repo . "${args[@]}"
