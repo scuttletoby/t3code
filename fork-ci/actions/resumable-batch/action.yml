@@ -1,0 +1,68 @@
+name: resumable-batch
+description: >-
+  Runs a long list of checks part by part (a mutation run, a content review), keeps every finished part
+  under a key of its source, tests, inputs, runtime, tool and rubric versions, and after a stop runs only
+  what is missing. Reports stale, unknown and surviving cases separately. Usage: README.md next to this file.
+inputs:
+  config:
+    description: The JSON config (command, versions, parts and their cases), a path in the checkout.
+    required: true
+  state:
+    description: The folder that holds the finished parts. Restore it before this step and keep it after.
+    required: true
+  mode:
+    description: "'run' (default): run what is missing. 'status': run no case, only report what the state holds."
+    required: false
+    default: run
+  scratch:
+    description: Where the parts' scratch folders are made. Empty, the runner's temporary folder.
+    required: false
+    default: ""
+  stop-after:
+    description: Optional. Start no new part after this many minutes, so the job ends before its own time limit.
+    required: false
+    default: ""
+  report:
+    description: Optional. Write the report here as JSON.
+    required: false
+    default: ""
+outputs:
+  complete:
+    description: "'true' only when every case has a current result. Empty when the step could not judge."
+    value: ${{ steps.batch.outputs.complete }}
+  settled:
+    description: How many cases are settled.
+    value: ${{ steps.batch.outputs.settled }}
+  surviving:
+    description: How many cases survived (a planted bug no test caught, a sentence the review flagged).
+    value: ${{ steps.batch.outputs.surviving }}
+  stale:
+    description: How many cases have a result for other versions only. They are in no other number.
+    value: ${{ steps.batch.outputs.stale }}
+  unknown:
+    description: How many cases have no usable result.
+    value: ${{ steps.batch.outputs.unknown }}
+runs:
+  using: composite
+  steps:
+    # Before any git call: a .git config that actions/checkout does not write (one an earlier job left) is refused.
+    - name: Refuse a git config actions/checkout does not write (fork-ci git-clean)
+      shell: bash
+      run: exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require
+    # exec: a cancelled job's signal reaches the tool itself, which then ends the part and removes its scratch.
+    - id: batch
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        STATE: ${{ inputs.state }}
+        MODE: ${{ inputs.mode }}
+        SCRATCH: ${{ inputs.scratch }}
+        STOP_AFTER: ${{ inputs.stop-after }}
+        REPORT: ${{ inputs.report }}
+      run: |
+        args=("$MODE" "--config=$CONFIG" "--state=$STATE" "--github-output=$GITHUB_OUTPUT")
+        [ -n "$SCRATCH" ] && args+=("--scratch=$SCRATCH")
+        [ -n "$STOP_AFTER" ] && args+=("--stop-after=$STOP_AFTER")
+        [ -n "$REPORT" ] && args+=("--report=$REPORT")
+        [ -n "${GITHUB_STEP_SUMMARY:-}" ] && args+=("--summary=$GITHUB_STEP_SUMMARY")
+        exec python3 -I "$GITHUB_ACTION_PATH/resumable_batch.py" "${args[@]}"
