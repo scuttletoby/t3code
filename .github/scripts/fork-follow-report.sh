@@ -163,7 +163,7 @@ case "$ACTION" in
   none) what="Nothing to do: the series is released${RELEASED_TAG:+ as $RELEASED_TAG}." ;;
   release) what="Release the series on ${BASE_TAG:-?} as it is." ;;
   rebase) if [[ -n "${SERIES_REF:-}" ]]; then
-            what="Bring the prepared series \`$SERIES_REF\` (approved head ${series_sha:0:12}) up to date, release it on ${BASE_TAG:-?}, then move \`$SERIES_BRANCH\` (on ${PREVIOUS_TAG:-?}) to it."
+            what="Bring the prepared series \`$SERIES_REF\` up to date (approved head ${series_sha:0:12}), release it on ${BASE_TAG:-?}, then move \`$SERIES_BRANCH\` (on ${PREVIOUS_TAG:-?}) to it."
           else
             what="Rebase the series from ${PREVIOUS_TAG:-?} onto ${BASE_TAG:-?}, release it, then move \`$SERIES_BRANCH\`."
           fi ;;

@@ -1836,9 +1836,10 @@ check "report: a published <nightly>.fork.1 at the candidate is named as publish
   has "v0.1.10-nightly.20261113.1004.fork.1 \*\*published\*\*" "$root/summary.md"
 work git reset -q --hard "$cand"
 rm -rf "$root/reports" && mkdir -p "$root/reports"
-report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure ADVANCE_RESULT=skipped SERIES_REF=prepared
-check "report: a run that lands a prepared series names the branch" \
-  has 'Plan: Bring the prepared series `prepared` up to date' "$root/summary.md"
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure ADVANCE_RESULT=skipped SERIES_REF=prepared \
+  SERIES_SHA=0123456789abcdef0123456789abcdef01234567
+check "report: a run that lands a prepared series names the branch and its approved head" \
+  has 'Plan: Bring the prepared series `prepared` up to date (approved head 0123456789ab)' "$root/summary.md"
 report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure ADVANCE_RESULT=skipped \
   BASE_TAG=v0.1.11 PREVIOUS_HEAD="$prev" CANDIDATE="$(git -C "$root/work" rev-parse HEAD~1)"
 check "report: a failed release with no tag -> 'none published', read from the repository" \
