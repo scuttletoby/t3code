@@ -89,7 +89,7 @@ permissions:
 jobs:
   preflight:
     name: Preflight
-    if: github.repository == 'scuttletoby/t3code'
+    if: github.repository_id == '1455037189'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:

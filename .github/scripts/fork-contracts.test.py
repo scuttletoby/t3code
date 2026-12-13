@@ -11,6 +11,8 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                when the jobs it needs did not (no needs, or always()/cancelled()/failure() in its
                if:) runs only in this repository (HOME), so a copy of the fork that turns Actions
                on runs nothing (#1858 item 5). The pull request guard and outside_pr's if: hold it.
+               It is told by the repository's id, not its name: a rename or transfer keeps the id, so
+               a required check is never skipped by one (a skipped required check counts as passed).
                One exception, HOME_EXEMPT: fork-checks.yml (owner-only edits, pull_request_target).
   checkout     no actions/checkout with persist-credentials: false (its cleanup fails on upstream's
                gitlinks); every plain-git checkout is the one shared step, run here end to end
@@ -179,7 +181,10 @@ def expression(value):
 
 # --- pr-guard ----------------------------------------------------------------------------------
 HOME_REPO = "scuttletoby/t3code"
-HOME = f"github.repository == '{HOME_REPO}'"
+# This repository's id (`gh api repos/scuttletoby/t3code --jq .id`). A rename or transfer keeps it and a copy of the
+# fork gets another one, so HOME holds here under any name and never in a copy. github.repository_id is a string.
+HOME_ID = "1455037189"
+HOME = f"github.repository_id == '{HOME_ID}'"
 OWN_BRANCH = "(!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)"
 PR_GUARD = f"({HOME} && {OWN_BRANCH})"
 PR_EVENTS = {"pull_request", "pull_request_target"}
@@ -473,6 +478,39 @@ check("home: the one exception is fork-checks.yml (owner-only edits, pull_reques
 check("home: only jobs that can start without their needs are checked, and not in a workflow only ever called",
       flagged == ["after_anyway", "first", "late"] and not home_problems("x.yml", {True: ["workflow_call"], "jobs": jobs}),
       str(flagged))
+
+
+# A required check whose job is skipped counts as passed, so its if: must give the same answer under any name this
+# repository may take (a rename or a transfer keeps the id). That it skips in a copy (another id) is the rule above.
+def required_jobs(wfs):
+    names = set(json.loads((root / ".github/fork-pr-queue.json").read_text())["required_checks"])
+    return {f"{n}/{j}": job for n, wf in wfs.items() if triggers(wf) & {"pull_request", "pull_request_target"}
+            for j, job in (wf.get("jobs") or {}).items() if job.get("name", j) in names}
+
+
+def rename_problems(wfs):
+    problems = []
+    for where, job in required_jobs(wfs).items():
+        for head in ("own", "other/repo"):
+            for status in ("success", "failure", "cancelled"):
+                def runs(repo, repo_id):
+                    pr = {"head": {"repo": {"full_name": repo if head == "own" else head}}}
+                    return gh_eval(expression(job.get("if") or "true"), {"status": status, "github": {
+                        "event_name": "pull_request", "repository": repo, "repository_id": repo_id,
+                        "event": {"pull_request": pr}}})
+                here = runs(HOME_REPO, HOME_ID)
+                if any(runs(repo, HOME_ID) != here for repo in ("scuttletoby/renamed", "new-owner/t3code")):
+                    problems.append(f"{where}: a rename or transfer changes whether it runs ({head} pull request, "
+                                    f"needs {status})")
+    return problems
+
+
+problems = rename_problems(real)
+check("home: no required check's job is skipped (= passed) or run differently after a rename or transfer",
+      len(required_jobs(real)) >= 2 and not problems, "; ".join(problems))
+by_name = copy.deepcopy(real)
+by_name["fork-tests.yml"]["jobs"]["fork_ci_result"]["if"] = f"github.repository == '{HOME_REPO}' && always()"
+check("home: a required job told by the repository's name fails", bool(rename_problems(by_name)))
 
 # --- checkout ----------------------------------------------------------------------------------
 # fork-checks.yml has its own step: it fetches the default branch, base and head by SHA.
@@ -1723,7 +1761,8 @@ def run_context(event_name, ref="refs/heads/main", test=None, deleted=False, pr_
     event = {"repository": {"default_branch": "main"}, "deleted": deleted}
     if pr_repo:
         event["pull_request"] = {"head": {"repo": {"full_name": pr_repo}}}
-    return {"github": {"event_name": event_name, "ref": ref, "repository": HOME_REPO, "event": event},
+    return {"github": {"event_name": event_name, "ref": ref, "repository": HOME_REPO, "repository_id": HOME_ID,
+                       "event": event},
             "inputs": {"test": test} if test is not None else {}}
 
 
@@ -5863,7 +5902,8 @@ COPY_ENV = {"DEFAULT_SHA": "${{ github.sha }}", "HEAD_SHA": "${{ github.event.pu
 def checks_run(action, outside=False, changes=None):
     pr = {"head": {"repo": {"full_name": "other/repo" if outside else HOME_REPO}}}
     event = {"action": action, "pull_request": pr, **({"changes": changes} if changes is not None else {})}
-    return {"github": {"event_name": "pull_request_target", "repository": HOME_REPO, "event": event}}
+    return {"github": {"event_name": "pull_request_target", "repository": HOME_REPO, "repository_id": HOME_ID,
+                       "event": event}}
 
 
 BASE_CHANGE = {"base": {"ref": {"from": "side"}, "sha": {"from": "c" * 40}}}
