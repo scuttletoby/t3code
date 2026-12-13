@@ -24,8 +24,8 @@ JOB = WF['jobs']['check_record']
 REPO = 'scuttletoby/t3code'
 # The parts no app job reads the fork-owned paths of (.github/fork-owned-paths.txt); every other part reads every path.
 APP_PARTS = {'build', 'test', 'test_web', 'test_server', 'mobile_native'}
-# Jobs that are no part: the outside refusal, the gates, the fleet's watcher, the result and this job itself.
-NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'check_record'}
+# Jobs that are no part: the outside refusal, the gates, the fleet's watcher, the result jobs and this job itself.
+NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'fork_full_result', 'check_record'}
 GIT_ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
            'GIT_COMMITTER_EMAIL': 't@t', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
 CREATED = '2026-12-13T10:00:00Z'

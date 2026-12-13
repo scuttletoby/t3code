@@ -396,10 +396,9 @@ check("workflow: the macOS lint rule passes the script's gates through, with no 
 
 # Jobs that run on a fork-only pull request: they test the fork's own files (Lint too: `vp check` formats and lints
 # every file, the fork's included, and knip reads .github/**/*.cjs; fork_ci_result also checks that fork-checks.yml ran;
-# check_record records every run).
-# Every other job is an app job.
+# check_record records every run; fork_full_result follows fork_ci_result in a full run, #1858). Every other job is an app job.
 RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "tooling_tests", "secrets", "lint",
-        "check_record", "fork_ci_result"}
+        "check_record", "fork_ci_result", "fork_full_result"}
 app_jobs = sorted(set(jobs) - RUNS)
 check("workflow: the app jobs are the ones this switch is for",
       {"build", "test", "test_web", "test_server", "mobile_native_static_analysis"} <= set(app_jobs),
@@ -436,7 +435,8 @@ check("workflow: Test Server's steps no longer re-run the detector (its job gate
 main_push = {**DETECT_ALL, "fork_only": "false"}
 skipped_push = [j for j in app_jobs if not job_if(j, main_push, event="push")]
 check("workflow: on a push to main every app job runs", not skipped_push, ", ".join(skipped_push))
-kept = [j for j in sorted(RUNS - {"outside_pr", "fleet_watch", "fork_ci_result"}) if not job_if(j, fo)]
+kept = [j for j in sorted(RUNS - {"outside_pr", "fleet_watch", "fork_ci_result", "fork_full_result"})
+        if not job_if(j, fo)]
 check("workflow: on a fork-only pull request the fork's own jobs and Lint still run", not kept, ", ".join(kept))
 
 # Rust and Release Smoke are steps of Lint, not jobs of their own (#1090): each was about 40-60 s, most of it runner
