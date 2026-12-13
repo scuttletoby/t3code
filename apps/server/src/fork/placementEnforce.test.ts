@@ -178,7 +178,9 @@ const layerFor = (world: World) => {
       resolve: () => Effect.succeed({ canonicalKey: KEY } as never),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
-      enabled: Effect.sync(() => world.linksEnabled),
+      get disabled() {
+        return world.linksEnabled ? undefined : "Linked environments are off here.";
+      },
       names: Effect.sync(() =>
         [...world.cpu.keys()].map((environmentId) => ({
           environmentId: EnvironmentId.make(environmentId),

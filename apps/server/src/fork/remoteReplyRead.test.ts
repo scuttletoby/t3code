@@ -159,6 +159,7 @@ const decodeAnswer = (success: Schema.Top, answer: unknown) =>
   Schema.decodeUnknownEffect(success as Schema.Decoder<unknown>)(answer).pipe(
     Effect.mapError(
       () =>
+        // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
         new OrchestratorMcpFailure({
           code: "orchestration_error",
           message:

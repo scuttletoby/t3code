@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads the Fork settings rows' source to find hand-written defaults.
+// oxlint-disable effecttsgo/node-builtin-import -- reads the Fork settings rows' source to find hand-written defaults.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 

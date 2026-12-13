@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: pins the ORDER of the delegation-check seats in the upstream file (delegateChecks.test.ts
 // counts them). A seat moved after its dispatch, or the early release dropped, turns this red.
 import * as NodeFS from "node:fs";

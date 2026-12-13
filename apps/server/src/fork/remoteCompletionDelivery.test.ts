@@ -282,7 +282,7 @@ const makeParentServer = (database: Context.Context<SqlClient.SqlClient>, there:
         { name: "remote-completion-delivery" },
         ProviderAdapterRegistry.layerFromAdapters([adapter]),
         // Upstream's continuation worker takes each wake offered and writes its message.
-        { databaseLayer: layerDatabase, runEffectWorker: false, runContinuationWorker: true },
+        { databaseLayer: layerDatabase, runEffectWorker: false },
       ),
     );
     const layerThreads = ThreadManagement.layer.pipe(

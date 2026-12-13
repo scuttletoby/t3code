@@ -2,6 +2,7 @@
 // Held work starts once, when the update commits. Upstream's own restart paths (the visible held
 // queue, the resend of unattended prompts) never reach a held run, and a run recovery rewound is
 // never held.
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
   MessageId,
@@ -243,7 +244,7 @@ describe("work held for an automatic update", () => {
                 return Effect.succeed({} as never);
               },
             }),
-            IdAllocator.layer,
+            IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
             Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
               runRecoveryOnce: Effect.succeed(false),
             }),

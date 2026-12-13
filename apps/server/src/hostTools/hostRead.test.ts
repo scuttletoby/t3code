@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the adapter test makes real links, hard links and a pipe in a temporary folder.
+// oxlint-disable effecttsgo/node-builtin-import -- the adapter test makes real links, hard links and a pipe in a temporary folder.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";

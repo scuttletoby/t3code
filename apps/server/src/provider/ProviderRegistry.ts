@@ -1870,5 +1870,6 @@ export const layerEmpty: Layer.Layer<ProviderRegistry> = Layer.succeed(
       "ProviderRegistry.setProviderMaintenanceActionState",
     )(() => Effect.succeed([])),
     streamChanges: Stream.empty,
+    subscribeChanges: Effect.succeed(Stream.empty),
   }),
 );

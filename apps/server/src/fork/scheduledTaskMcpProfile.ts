@@ -4,7 +4,7 @@
  * fork changes no schema). A run that starts a new thread is refused when that thread would get
  * more than the recorded profile, and when no profile is known for a task an agent made.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The digest must be deterministic, not random bytes.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- The digest must be deterministic, not random bytes.
 import * as NodeCrypto from "node:crypto";
 
 import {

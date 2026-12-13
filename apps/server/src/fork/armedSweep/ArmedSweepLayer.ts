@@ -152,6 +152,7 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
       return yield* decodeJson(out.stdout).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
             new ArmedWorldError({
               message: `gh api graphql failed: ${out.stderr.trim().slice(0, 300)}`,
             }),

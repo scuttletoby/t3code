@@ -7,7 +7,7 @@ import { EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import {
   projectThreadAwarenessV2,
   type SubagentRequestAwareness,
-  subagentAwaitsUser,
+  subagentUserWait,
 } from "@t3tools/shared/agentAwareness";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -51,17 +51,18 @@ const childRequestOn = Effect.fnUntraced(function* (
   const byId = new Map(index.map((entry) => [entry.id, entry]));
   let pending: SubagentRequestAwareness | null = null;
   for (const entry of index) {
-    if (entry.lineage.relationshipToParent !== "subagent" || !entry.mayBeLive) continue;
+    if (entry.lineage.relationshipToParent !== "subagent" && entry.lineage.sideChat !== true)
+      continue;
+    if (!entry.mayBeLive) continue;
     if (!reachesThread(entry, threadId, byId)) continue;
     const child = (yield* orchestrator.getAgentAwarenessSnapshot(entry.id)).threads[0];
-    const request = child?.pendingRuntimeRequest;
-    if (child === undefined || child.archivedAt !== null || !subagentAwaitsUser(child)) continue;
-    if (request == null) continue;
+    const wait = child === undefined || child.archivedAt !== null ? null : subagentUserWait(child);
+    if (child === undefined || wait === null) continue;
     if (pending === null || DateTime.isGreaterThan(child.updatedAt, pending.updatedAt)) {
       pending = {
-        requestId: request.id,
+        requestId: wait.id,
         updatedAt: child.updatedAt,
-        waitsForInput: request.kind === "user_input",
+        waitsForInput: wait.waitsForInput,
       };
     }
   }

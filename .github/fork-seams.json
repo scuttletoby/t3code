@@ -14,15 +14,15 @@
     "apps/server/src/config.ts": 2,
     "apps/server/src/mcp/McpHttpServer.ts": 14,
     "apps/server/src/mcp/toolkits/project/handlers.test.ts": 48,
-    "apps/server/src/orchestration-v2/EffectWorker.ts": 28,
+    "apps/server/src/orchestration-v2/EffectWorker.ts": 24,
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": 127,
     "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": 93,
-    "apps/server/src/orchestration-v2/ThreadLaunchService.ts": 13,
-    "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 259,
+    "apps/server/src/orchestration-v2/ThreadLaunchService.ts": 12,
+    "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 261,
     "apps/server/src/orchestration-v2/runtimeLayer.ts": 28,
     "apps/server/src/processRunner.ts": 8,
     "apps/server/src/provider/ProviderRegistry.test.ts": 14,
-    "apps/server/src/provider/ProviderRegistry.ts": 10,
+    "apps/server/src/provider/ProviderRegistry.ts": 11,
     "apps/server/src/provider/providerMaintenanceRunner.test.ts": 1,
     "apps/server/src/provider/testUtils/providerRegistryMock.ts": 1,
     "apps/server/src/scheduling/DueHint.ts": 5,
@@ -39,7 +39,7 @@
     "apps/web/src/components/chat/MarkdownFileLink.tsx": 23,
     "apps/web/src/components/media/mediaContent.ts": 8,
     "apps/web/src/components/settings/scopedSettings.test.ts": 151,
-    "apps/web/src/components/settings/scopedSettings.ts": 9,
+    "apps/web/src/components/settings/scopedSettings.ts": 8,
     "apps/web/src/components/settings/useScopedSettings.ts": 20,
     "apps/web/src/index.css": 2,
     "apps/web/src/markdown-links.test.ts": 1,
@@ -55,7 +55,7 @@
     "packages/shared/package.json": 32,
     "packages/shared/src/cliRelease.test.ts": 38,
     "packages/shared/src/cliRelease.ts": 11,
-    "vite.config.ts": 2
+    "vite.config.ts": 4
   },
   "//forkFiles": "Files upstream does not have that are not named as fork files (a fork, fork-*, forkName or FORK_* folder or file). A pull request's run, which has no upstream commit, takes them for the fork's own. dir/ is everything under it, ** any folders, * any characters but /, !path never. A pattern that matches an upstream file fails the check from upstream.",
   "forkFiles": [
@@ -160,16 +160,12 @@
       "gone": 5
     },
     "apps/server/src/orchestration-v2/EffectWorker.ts": {
-      "lines": 2,
-      "gone": 1
+      "lines": 1,
+      "gone": 0
     },
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": {
       "lines": 1,
       "gone": 1
-    },
-    "apps/server/src/orchestration-v2/ThreadLaunchService.ts": {
-      "lines": 7,
-      "gone": 3
     },
     "apps/server/src/processRunner.ts": {
       "lines": 2,
@@ -208,8 +204,8 @@
       "gone": 1
     },
     "apps/web/src/components/settings/scopedSettings.ts": {
-      "lines": 3,
-      "gone": 3
+      "lines": 2,
+      "gone": 2
     },
     "apps/web/src/components/settings/useScopedSettings.ts": {
       "lines": 5,

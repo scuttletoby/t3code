@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - a plain node script, outside the Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import -- a plain node script, outside the Effect runtime.
 /**
  * Fork: `node apps/server/src/fork/delegatePrepare/prepareCli.ts [--dir <checkout>] [--clone <url>]
  * [--branch <name>] [--base <ref>] [--json] [--paths <file>...]`. Summary on stdout, progress on

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off - a plain node script, outside the Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- a plain node script, outside the Effect runtime.
 /**
  * Fork: prints the run records summary (issue 315); reads files only, so it is safe beside a live
  * server. `node apps/server/src/fork/runRecords/summaryCli.ts [--days 7] [--to 2026-11-20] [--json]

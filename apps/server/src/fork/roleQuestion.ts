@@ -3,7 +3,7 @@
  * returns "not answered yet" at once; the answer comes later as a message. A role thread has no
  * parent to answer it (`t3_pending_request`), so its question held the whole turn. Pure.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the record id must be a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the record id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
 import {

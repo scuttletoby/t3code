@@ -114,7 +114,7 @@ function main(env = process.env, log = console.error) {
     log(`Fork-only: all ${files.length} changed paths are fork-owned (${LIST}).`);
     return forkOnlyOutputs();
   } catch (error) {
-    return no(`${String(error.message || error).split("\n")[0]}`);
+    return no(String(error.message || error).split("\n")[0]);
   }
 }
 

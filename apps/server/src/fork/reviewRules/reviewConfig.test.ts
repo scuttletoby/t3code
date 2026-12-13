@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the port of review_config.parse_review's refusals (reviewConfig.ts). It replays the gate's own shared
 // `review_configs` vectors, which review_judge.test.py runs through the gate's parser, and every valid `configs` block.
 import * as NodeFS from "node:fs";

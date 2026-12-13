@@ -443,7 +443,7 @@ export function judgePrChecks(input: {
   const headSha = detail.headSha ?? null;
   const head = headText(headSha);
   if (only?.head !== undefined) {
-    if (headSha === null) return { type: "notYet", detail: `${head}`, seen: null };
+    if (headSha === null) return { type: "notYet", detail: head, seen: null };
     if (headSha.toLowerCase() !== only.head) {
       return {
         type: "met",

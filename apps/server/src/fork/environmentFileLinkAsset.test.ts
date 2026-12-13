@@ -1,6 +1,8 @@
 // Pins what a chat link to a file on another environment relies on: upstream's `assets.createUrl`
 // serves an absolute file without looking up the thread, so the fork's fixed placeholder thread id
 // works on any environment. The real RPC layer runs with every other service stubbed, as ws.test.ts.
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -244,8 +246,9 @@ const layerStubbedServices = Layer.mergeAll(
   Layer.mock(WorkflowRuntime.WorkflowDefinitions)({}),
   Workflows.layerDisabled,
   FeatureFlags.layerTest(),
-  Layer.succeed(BuiltInDrivers.SourceControlDrivers, []),
+  Layer.mock(BuiltInDrivers.SourceControlDrivers)({ kinds: [], loaded: () => [] }),
   HandoffTestkit.layerUnused,
+  McpProviderSessions.layer,
 );
 
 const layerRealAssetServices = Layer.mergeAll(
@@ -260,7 +263,7 @@ const layerRealAssetServices = Layer.mergeAll(
   Layer.provideMerge(
     ServerConfigModule.layerTest(process.cwd(), { prefix: "t3-environment-file-link-test-" }),
   ),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
 );
 
 it.effect(

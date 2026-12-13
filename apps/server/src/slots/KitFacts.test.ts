@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - real scratch folders, modes and links for the real-program tests.
+// oxlint-disable effecttsgo/node-builtin-import -- real scratch folders, modes and links for the real-program tests.
 /**
  * Fork (dynamic slots D8): how does the slot gate ask the host kit? Questions: is a missing kit "absent"
  * (the gate's own rule, as before)? Is `heavy facts` asked for the start's kind and size, from `/`?

@@ -3,7 +3,7 @@
  * a bad file (also an empty or blank one) is copied aside first, then replaced by what still
  * decodes, with a notice (kept until sent, same id on a rerun) per thread that lost an open wait.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The notice ids must be a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- The notice ids must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
 import { ThreadId } from "@t3tools/contracts";

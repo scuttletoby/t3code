@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - real scratch files for the real-program tests.
+// oxlint-disable effecttsgo/node-builtin-import -- real scratch files for the real-program tests.
 /**
  * Fork (placement row P4's runner): `factsCommand` is checked again on the host that
  * runs it and run as one path, with no shell. Real programs on Linux and macOS; the Windows rules

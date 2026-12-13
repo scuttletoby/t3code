@@ -15,7 +15,6 @@
     "* one when it lands (upstream defaults it on). A file saying `autoUpdateServer` is renamed on load.",
     "*/",
     "automaticUpdates: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),",
-    "automaticUpdates: Schema.optionalKey(Schema.Boolean),",
-    "...ForkSettings.ForkClientSettingsPatchFields,"
+    "automaticUpdates: Schema.optionalKey(Schema.Boolean),"
   ]
 }

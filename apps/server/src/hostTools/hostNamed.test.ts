@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the runner under test wraps node:child_process; its fakes are built from node parts.
+// oxlint-disable effecttsgo/node-builtin-import -- the runner under test wraps node:child_process; its fakes are built from node parts.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeEvents from "node:events";
 import * as NodeOS from "node:os";

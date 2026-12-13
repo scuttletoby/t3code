@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - the thin real process runner at the end starts commands with node:child_process.
-// @effect-diagnostics globalTimers:off - that runner sits outside any Effect runtime: its kill timer is cleared on exit, its pipe grace is unref-ed.
+// oxlint-disable effecttsgo/node-builtin-import -- the thin real process runner at the end starts commands with node:child_process.
+// oxlint-disable effecttsgo/global-timers -- that runner sits outside any Effect runtime: its kill timer is cleared on exit, its pipe grace is unref-ed.
 // Fork only (host tools, issue 885, design docs/fork/host-tools.md §9 and §9.1): named commands, stage 1. The core of
 // `host_named` (no tool wiring yet). A person at the computer writes its named commands in its own file; an agent
 // asks for one by name and gets its exit and the tail of its output. It never passes a program, an argument, a folder

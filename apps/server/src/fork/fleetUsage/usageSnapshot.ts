@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- a synchronous hash inside a pure mapping; the readers of this file may run without the Digest service.
+// oxlint-disable effecttsgo/node-builtin-import -- a synchronous hash inside a pure mapping; the readers of this file may run without the Digest service.
 /**
  * Fork (fleet usage, fork issue 1146): this machine's own accounts, ids hashed, for its
  * `t3_environment_read` answer. A new kind of usage (the Antigravity usage command,

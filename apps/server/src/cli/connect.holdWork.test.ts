@@ -152,37 +152,36 @@ const runOnHome = (run: Run, options: { readonly marked: boolean }) =>
     ),
   );
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))(
-  "t3 connect and t3 up on a held copy's home",
-  (it) => {
-    it.effect("unlink on an unmarked home sends the relay delete (what the refusals stop)", () =>
-      Effect.gen(function* () {
-        const result = yield* runOnHome("unlink", { marked: false });
-        expect(result.error).toBeNull();
-        expect(result.requests).toHaveLength(1);
-        expect(result.requests[0]).toMatch(
-          new RegExp(`^DELETE ${RELAY}/v1/client/environment-links/[^/]+$`),
-        );
-      }),
-    );
+it.layer(
+  Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, FetchHttpClient.layer),
+)("t3 connect and t3 up on a held copy's home", (it) => {
+  it.effect("unlink on an unmarked home sends the relay delete (what the refusals stop)", () =>
+    Effect.gen(function* () {
+      const result = yield* runOnHome("unlink", { marked: false });
+      expect(result.error).toBeNull();
+      expect(result.requests).toHaveLength(1);
+      expect(result.requests[0]).toMatch(
+        new RegExp(`^DELETE ${RELAY}/v1/client/environment-links/[^/]+$`),
+      );
+    }),
+  );
 
-    it.effect.each([
-      { run: "unlink" as const },
-      { run: "logout" as const },
-      { run: "link" as const },
-      { run: "login" as const },
-      { run: "publish" as const },
-      { run: "up" as const },
-      // `t3 up` turning Connect off: its unlink ends in the relay delete.
-      { run: "up-off" as const },
-    ])("$run on a marked home is refused before any request or change", ({ run }) =>
-      Effect.gen(function* () {
-        const result = yield* runOnHome(run, { marked: true });
-        expect(result.error).toBeInstanceOf(HoldWorkConnect.HeldCopyRefusedError);
-        expect(result.requests).toEqual([]);
-        expect(result.restarts).toEqual([]);
-        expect(result.secretsAfter).toEqual(result.secretsBefore);
-      }),
-    );
-  },
-);
+  it.effect.each([
+    { run: "unlink" as const },
+    { run: "logout" as const },
+    { run: "link" as const },
+    { run: "login" as const },
+    { run: "publish" as const },
+    { run: "up" as const },
+    // `t3 up` turning Connect off: its unlink ends in the relay delete.
+    { run: "up-off" as const },
+  ])("$run on a marked home is refused before any request or change", ({ run }) =>
+    Effect.gen(function* () {
+      const result = yield* runOnHome(run, { marked: true });
+      expect(result.error).toBeInstanceOf(HoldWorkConnect.HeldCopyRefusedError);
+      expect(result.requests).toEqual([]);
+      expect(result.restarts).toEqual([]);
+      expect(result.secretsAfter).toEqual(result.secretsBefore);
+    }),
+  );
+});

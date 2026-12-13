@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimersInEffect:off globalJsonInEffect:off -- an owner's pattern runs in a worker thread, stopped by a timer; answers are kept by a JSON key.
+// oxlint-disable effecttsgo/global-timers-in-effect, effecttsgo/global-json-in-effect -- an owner's pattern runs in a worker thread, stopped by a timer; answers are kept by a JSON key.
 /**
  * Fork (waits): an owner's `argPattern` against an agent's arguments, in a worker thread stopped at
  * `ARG_PATTERN_LIMIT_MS`, so a pattern that backtracks without end (`(a+)+$`) cannot hold the

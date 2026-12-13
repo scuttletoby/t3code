@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - CLI integration uses temporary Node paths.
+// oxlint-disable effecttsgo/node-builtin-import -- CLI integration uses temporary Node paths.
 // Fork (go-live kit): `serve --hold-work` is refused for the background service and on the default
 // home (it would mark the live home as a copy).
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -93,7 +94,7 @@ it.effect("parses serve --hold-work and refuses it under the launcher before cre
     ]).pipe(
       Effect.provideService(ServiceLauncherHostProcess, host),
       Effect.provideService(HostProcess.Environment, env),
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NetService.layer)),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NetService.layer, FetchHttpClient.layer)),
       Effect.exit,
     );
     assert.isTrue(Exit.isFailure(exit));
@@ -243,7 +244,9 @@ describe("serve --hold-work needs a home named with --base-dir, never the defaul
         ]).pipe(
           Effect.provideService(ServiceLauncherHostProcess, host),
           Effect.provideService(HostProcess.Environment, env),
-          Effect.provide(Layer.mergeAll(NodeServices.layer, NetService.layer)),
+          Effect.provide(
+            Layer.mergeAll(NodeServices.layer, NetService.layer, FetchHttpClient.layer),
+          ),
           Effect.exit,
         );
         assert.isTrue(Exit.isFailure(exit));

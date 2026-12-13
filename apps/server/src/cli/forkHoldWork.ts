@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - the account's home comes from the passwd entry.
 /**
  * Fork (go-live kit): the refusals `t3 serve --hold-work` runs before config resolution, which
  * claims a port and creates directories. cli/server.ts calls `refuseHoldWork` once.

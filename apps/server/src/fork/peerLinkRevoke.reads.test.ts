@@ -4,6 +4,9 @@
  * request to them, and can answer one in the box's place first, as an older box does for a storage
  * error of its own.
  */
+// oxlint-disable effecttsgo/node-builtin-import -- the box answers on a real socket.
+import * as NodeHttp from "node:http";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -73,8 +76,8 @@ const box = descriptorOf("environment-box", "Box", {
   linkClientPairing: true,
   linkPairingForLink: true,
 });
-/** Never dialed: the laptop's fetch hands every request to the box's routes in this process. */
-const BOX_URL = "http://127.0.0.1:4999";
+/** The box's address: a socket of this process that hands every request to the box's routes. */
+let BOX_URL = "http://127.0.0.1:4999";
 const PAIRING_ROUTE = "/api/peer-link/client-pairing";
 const boxThread = ThreadId.make("thread:box");
 const read = { environmentId: box.environmentId, threadId: boxThread };
@@ -96,6 +99,8 @@ class BoxApi extends HttpApi.make("environment")
 interface Hold {
   readonly reached: () => void;
   readonly release: Promise<void>;
+  /** The laptop gave the request up, which the box learns from the closed socket. */
+  readonly aborted: () => void;
 }
 
 /**
@@ -115,10 +120,16 @@ type Answer = {
 const held = () => {
   const reached = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
   return {
-    hold: { reached: () => reached.resolve(), release: release.promise },
+    hold: {
+      reached: () => reached.resolve(),
+      release: release.promise,
+      aborted: () => aborted.resolve(),
+    },
     reached: Effect.promise(() => reached.promise),
     release: Effect.sync(() => release.resolve()),
+    aborted: Effect.promise(() => aborted.promise),
   };
 };
 
@@ -127,7 +138,7 @@ const serveBox = Effect.gen(function* () {
   const authContext = yield* Layer.build(
     EnvironmentAuth.layer.pipe(
       Layer.provide(ManagedPolicy.layerTest()),
-      Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
+      Layer.provideMerge(ServerSettings.layerTest()),
       Layer.provideMerge(Sqlite.layerMemory),
       Layer.provideMerge(ServerSecretStore.layer),
       Layer.provideMerge(ServerEnvironment.layerIdentity),
@@ -218,6 +229,7 @@ const serveBox = Effect.gen(function* () {
       const aborted = new Promise<"aborted">((resolve) =>
         request.signal.addEventListener("abort", () => {
           seen.push(`${label} aborted`);
+          answer.hold.aborted();
           resolve("aborted");
         }),
       );
@@ -230,7 +242,10 @@ const serveBox = Effect.gen(function* () {
       const body =
         path === PAIRING_ROUTE
           ? {
-              _tag: "EnvironmentHttpUnauthorizedError",
+              _tag:
+                answer.status === 403
+                  ? "EnvironmentHttpForbiddenError"
+                  : "EnvironmentHttpUnauthorizedError",
               message: "Only a linked environment's session is accepted here.",
             }
           : { error: answer.error ?? "invalid_token" };
@@ -298,18 +313,56 @@ const makeLaptop = (b: Box) =>
     };
   });
 
-/** Runs `test` with a box and a laptop linked to it, the laptop's fetch reaching the box. */
+/** Puts the box on a socket: the laptop's link dials its peers itself, past any provided fetch. */
+const listen = (b: Box) =>
+  Effect.acquireRelease(
+    Effect.callback<NodeHttp.Server>((resume) => {
+      const server = NodeHttp.createServer((incoming, outgoing) => {
+        const left = new AbortController();
+        outgoing.on("close", () => {
+          if (!outgoing.writableFinished) left.abort();
+        });
+        const answer = async () => {
+          const chunks: Array<Uint8Array> = [];
+          for await (const chunk of incoming) chunks.push(chunk as Uint8Array);
+          const response = await b.fetch(`${BOX_URL}${incoming.url}`, {
+            method: incoming.method ?? "GET",
+            headers: incoming.headers as Record<string, string>,
+            signal: left.signal,
+            ...(chunks.length === 0 ? {} : { body: Buffer.concat(chunks) }),
+          });
+          outgoing.writeHead(response.status, Object.fromEntries(response.headers));
+          if (response.body !== null) {
+            for await (const chunk of response.body) outgoing.write(chunk);
+          }
+          outgoing.end();
+        };
+        answer().catch(() => outgoing.destroy());
+      });
+      server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+    }),
+    (server) =>
+      Effect.callback<void>((resume) => {
+        server.close(() => resume(Effect.void));
+        server.closeAllConnections();
+      }),
+  ).pipe(
+    Effect.map((server) => {
+      BOX_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    }),
+  );
+
+/** Runs `test` with a box and a laptop linked to it. */
 const withLink = <A, E>(
   test: (b: Box, a: Effect.Success<ReturnType<typeof makeLaptop>>) => Effect.Effect<A, E>,
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* serveBox;
-      return yield* Effect.gen(function* () {
-        const a = yield* makeLaptop(b);
-        b.seen.length = 0;
-        return yield* test(b, a);
-      }).pipe(Effect.provideService(FetchHttpClient.Fetch, b.fetch));
+      yield* listen(b);
+      const a = yield* makeLaptop(b);
+      b.seen.length = 0;
+      return yield* test(b, a);
     }),
   );
 
@@ -354,7 +407,12 @@ it.effect("a client pairing the box turns away ends the link here", () =>
 it.effect("a 403 on a read or a pairing leaves the link, and asks for no fresh session", () =>
   withLink((b, a) =>
     Effect.gen(function* () {
-      yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+      b.answers.push({
+        path: PEER_LINK_THREAD_STREAM_ROUTE,
+        status: 403,
+        error: "linked_environments_off",
+      });
+      b.answers.push({ path: PAIRING_ROUTE, status: 403 });
       expect(yield* a.readFails).toBe("rejected");
       expect(yield* a.pair).toMatchObject({ type: "unsupported", reason: "refused" });
       b.answers.push({
@@ -364,7 +422,6 @@ it.effect("a 403 on a read or a pairing leaves the link, and asks for no fresh s
       });
       expect(yield* a.readFails).toBe("rejected");
       expect(b.seen.filter((line) => line.includes("/mcp"))).toEqual([]);
-      yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: true });
       expect(yield* a.statuses).toEqual(["reachable"]);
     }),
   ),
@@ -423,6 +480,7 @@ it.effect("a 401 whose fresh session never answers stops the check at its bound"
       yield* silent.reached;
       yield* TestClock.adjust(PeerLinks.probeTimeout(BOX_URL));
       expect(yield* Fiber.join(reading)).toBe("rejected");
+      yield* silent.aborted;
       expect(b.seen.slice(1)).toEqual([`${STREAM} 401`, "POST /mcp initialize aborted"]);
       expect(yield* a.statuses).toEqual(["reachable"]);
     }),

@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - the tests build real SQLite homes and child processes.
+// oxlint-disable effecttsgo/node-builtin-import -- the tests build real SQLite homes and child processes.
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -37,7 +38,7 @@ import { cli } from "../binCli.ts";
 import { ACTIVITY_PROBE_PATH, ACTIVITY_PROBE_VERSION } from "../fork/activityProbe.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
-import { BUILD_MIGRATION_HEAD } from "../persistence/databaseMigrationHead.ts";
+import { BUILD_MIGRATION_HEAD } from "../persistence/Migrations.ts";
 import { migrationManifest } from "../persistence/Migrations.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -250,6 +251,7 @@ const runCli = (args: ReadonlyArray<string>, policyPath: string = NO_POLICY) =>
       Layer.mergeAll(
         NodeServices.layer,
         NodeCryptoLayer.layer,
+        FetchHttpClient.layer,
         NetService.layer,
         // Fresh: only this command's lines, not those an earlier step of the test logged.
         Layer.fresh(TestConsole.layer),

@@ -142,6 +142,7 @@ const encodeComment = Schema.encodeEffect(
 const encodeCommentBody = (value: { readonly body: string }) =>
   encodeComment(value).pipe(
     Effect.mapError(
+      // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
       () => new LensReadError({ message: "the report could not be written as JSON" }),
     ),
   );
@@ -344,6 +345,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       });
     }
     return yield* decodeJson(out.stdout).pipe(
+      // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
       Effect.mapError(() => new LensReadError({ message: `gh ${args[0] ?? ""} gave no JSON` })),
     );
   });
@@ -394,6 +396,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       const data: unknown = yield* decodeJson(out.stdout).pipe(
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
             new LensReadError({ message: `page ${page + 1} of #${number}'s ${key} gave no JSON` }),
         ),
       );

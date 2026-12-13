@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the thin real file-system adapter at the end reads links with node:fs.
+// oxlint-disable effecttsgo/node-builtin-import -- the thin real file-system adapter at the end reads links with node:fs.
 // Fork only (host tools, design docs/fork/host-tools.md): the per-OS path layer. Pure and OS-neutral: the platform and
 // every file-system call are injected, so the Windows, macOS and Linux cases all run on any CI machine.
 //

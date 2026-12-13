@@ -40,6 +40,12 @@ vi.mock("../../../state/server", () => ({
   serverEnvironment: { configValueAtom: vi.fn() },
   primaryServerConfigAtom: "primary-config",
 }));
+vi.mock("../../ThreadGroupDialog", () => ({
+  joinableGroups: () => [],
+  openThreadGroupDialog: vi.fn(),
+  ungrouped: vi.fn(),
+  useSetThreadGroups: () => vi.fn(),
+}));
 vi.mock("../../CustomSnoozeDialog", () => ({ requestCustomSnooze: vi.fn() }));
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),

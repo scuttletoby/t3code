@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the Rosetta limit for warming the server compile cache, alone and through upstream's
 // afterPack hook (scripts/prepare-server-compile-cache.cjs, its seam lines).
 import * as NodeChildProcess from "node:child_process";

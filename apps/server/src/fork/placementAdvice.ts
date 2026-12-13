@@ -317,13 +317,12 @@ export const make = Effect.fnUntraced(function* () {
     const [answer, workspace] = yield* Effect.all(
       [
         window(
-          forward
-            .call(scope, FactsReadTool, environmentId, {})
-            .pipe(
-              Effect.flatMap((value) =>
-                Effect.map(Clock.currentTimeMillis, (receivedAt) => ({ value, receivedAt })),
-              ),
-            ),
+          forward.call(scope, FactsReadTool, environmentId, {}).pipe(
+            Effect.zipWith(Clock.currentTimeMillis, (value, receivedAt) => ({
+              value,
+              receivedAt,
+            })),
+          ),
           () => {
             slow = true;
           },
@@ -385,7 +384,7 @@ export const make = Effect.fnUntraced(function* () {
     > = Effect.succeed([]);
     if (Option.isNone(scope)) asked = NOTE_NO_CALLER;
     else if (Option.isNone(links) || Option.isNone(forwarding)) asked = NOTE_LINKS_MISSING;
-    else if (scope.value.linkedEnvironments === false || !(yield* links.value.enabled)) {
+    else if (scope.value.linkedEnvironments === false || links.value.disabled !== undefined) {
       asked = NOTE_LINKS_OFF;
     } else {
       const linkService = links.value;

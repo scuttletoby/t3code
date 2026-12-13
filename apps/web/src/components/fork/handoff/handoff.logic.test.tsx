@@ -19,7 +19,6 @@ import { handoffWaitingItem } from "./useForkHandoffWaitingItems";
 const menuState: ThreadActionMenuState = {
   canOperate: true,
   branch: null,
-  projectFilter: null,
   isPinned: false,
   isSettled: false,
   autoSettleEnabled: true,

@@ -3,7 +3,7 @@
  * input, same answer. It reads what the gate reads (head_check.decide, verdict, lens.Review.lens_reads), so when
  * anything starts, every lens entry that does not name the head starts again there (the gate needs one head).
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the batch request id must be a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the batch request id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
 

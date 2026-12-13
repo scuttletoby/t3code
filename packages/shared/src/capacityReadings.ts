@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - a plain async reader with an injected host; DS3 wraps it in Effect.
+// oxlint-disable effecttsgo/node-builtin-import -- a plain async reader with an injected host; DS3 wraps it in Effect.
 /**
  * Fork: dynamic slots' readings: the machine's live state as the capacity rule's input, read through
  * an injectable host (fixtures: `capacity/capacity-readings.json`). No timer, cache or write. A failed

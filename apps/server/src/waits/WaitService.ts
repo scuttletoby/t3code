@@ -847,7 +847,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
       if (tested.type === "bad") {
         return yield* failure(
           "invalid",
-          // @effect-diagnostics-next-line globalJsonInEffect:off - quotes the argument for the message.
+          // oxlint-disable-next-line effecttsgo/global-json-in-effect -- quotes the argument for the message.
           `Argument ${JSON.stringify(messageText(tested.arg, 100))} is not allowed for check "${name}".`,
         );
       }
