@@ -2,6 +2,8 @@
  * Fork (issue 862, fix 2): the pull request steps, one row per rule. Each row asks: given this
  * pull request's state now, what does the slot filler start (once per head), if anything?
  */
+import * as NodeFS from "node:fs";
+
 import { describe, expect, it } from "@effect/vitest";
 
 import { parseQueueConfig, type QueueConfig, type RawPost } from "../reviewRules/lensStartRun.ts";
@@ -209,6 +211,41 @@ describe("pull request steps: CI", () => {
     const only = parseQueueConfig(JSON.stringify({ ...CONFIG, required_checks: ["head_check"] }));
     if (typeof only === "string") throw new Error(only);
     expect(step({ pull: pull({ checks: [] }) }, { config: only }).type).toBe("lens");
+  });
+
+  it("never waits for a check only the ready label's run posts (label_run_checks)", () => {
+    const labelRun = parseQueueConfig(
+      JSON.stringify({
+        ...CONFIG,
+        required_checks: ["ci-result", "full-result", "head_check"],
+        label_run_checks: ["full-result"],
+      }),
+    );
+    if (typeof labelRun === "string") throw new Error(labelRun);
+    // A cheap head never gets full-result, and the label that starts the full run follows the lenses.
+    expect(step({}, { config: labelRun }).type).toBe("lens");
+    // Red stays red: the missing full-result is no pending check that hides it behind a wait.
+    const checks = [{ name: "ci-result", state: "failure" as const, completedAt: NOW - 30 * MIN }];
+    expect(step({ pull: pull({ checks }) }, { config: labelRun }).type).toBe("fix");
+    expect(parseQueueConfig(JSON.stringify({ ...CONFIG, label_run_checks: "full-result" }))).toBe(
+      "`label_run_checks` is not a list of check names",
+    );
+  });
+
+  it("gives a cheap-tier head lenses under this repository's own queue config", () => {
+    const own = parseQueueConfig(
+      NodeFS.readFileSync(
+        new URL("../../../../../.github/fork-pr-queue.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    if (typeof own === "string") throw new Error(own);
+    // A pull request push posts these; fork-full-result comes only from the fork:merge-ready label's full run.
+    const checks = own.requiredChecks
+      .filter((name) => name !== own.headCheck && name !== "fork-full-result")
+      .map((name) => ({ name, state: "success" as const, completedAt: NOW - 5 * MIN }));
+    expect(own.requiredChecks).toContain("fork-full-result");
+    expect(step({ pull: pull({ checks }) }, { config: own }).type).toBe("lens");
   });
 
   it("names every required check the judge calls red, even one with no failed run listed", () => {
