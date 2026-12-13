@@ -894,7 +894,7 @@ def capacity_check(slice_name=None):
     within 5 s or a broken answer is not free. Raises CheckCannotRun when this kit's facts can never answer free (the
     capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would only end
     at --wait. slice_name: heavy's slice (its folder must be listable)."""
-    hf = kit_module('heavy_facts')
+    hf = facts_module()
     heavy = hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__)     # tests: a fake `heavy facts`
     if heavy == os.path.realpath(__file__):
         why = hf.ready(queue_module(), slice_name)
@@ -1005,7 +1005,9 @@ def run(argv, cfg, job=None):
             hq.check_kind(job['kind'])
             # the job's step (its own learned peak; a new step gets the kind's value): --step, else its command line
             step = hq.check_step(job['step']) if job.get('step') is not None else hq.step_key(argv)
-            mb, _how = queue.reservation(job['kind'], start_mb(job, hq), step=step)
+            mb, how = queue.reservation(job['kind'], start_mb(job, hq), step=step)
+            if ', capped at ' in how:       # a learned cost the queue clipped: say so, a job may need --mb
+                say(f'--kind {job["kind"]} reserves {mb} MB: {how}')
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
@@ -1329,9 +1331,19 @@ def start_mb(job, hq):
     if job.get('mb') is not None:
         return job['mb']
     try:
-        return kit_module('heavy_facts').job_start_mb(job['kind'], hq.DEFAULT_MB)[0]
-    except (OSError, ImportError, ValueError):     # this kit's facts cannot load: today's flat start value
+        return facts_module().job_start_mb(job['kind'], hq.DEFAULT_MB)[0]
+    except Exception:       # this kit's facts cannot load (a partial kit, a broken file): today's flat start value
         return hq.DEFAULT_MB
+
+
+_FACTS = []
+
+
+def facts_module():
+    """lib/heavy_facts.py, loaded once per heavy process: the capacity check and the start value share it."""
+    if not _FACTS:
+        _FACTS.append(kit_module('heavy_facts'))
+    return _FACTS[0]
 
 
 def queue_module():
