@@ -4,6 +4,22 @@
 # default, or stable; fork-channel.sh). Run in a full clone with the series checked out.
 # It pushes and publishes nothing itself. Tests: fork-follow.test.sh.
 #
+# A prepared series (SERIES_REF, the workflow's input series_ref): a branch of this fork that holds
+# the series rebased by hand, after a conflict this plan could not resolve. The plan takes it as the
+# candidate instead of rebasing the series itself. It stays on the upstream tag it was prepared on
+# (a newer one is the next run's work), and first gets every commit the series has and it lacks,
+# matched by author, author date and subject, which a rebase keeps and a resolved conflict does not
+# change (a patch id it does change). Any conflict there stops the plan. A branch the series already
+# contains has landed: the run goes on as one without SERIES_REF. Nothing on the branch is run here
+# (the checks are the series' own copies, and the series is checked out again at the end), because
+# the workflow's next steps hold the push token.
+# It lands only what a review approved: SERIES_SHA (the input series_sha) must be the branch head,
+# and the approval list (a file of the series branch, changed by merged pull requests) must name that
+# commit, with the series commit the branch was brought up to date with, both at this run's own
+# commit (RUN_SHA) and at the series head it read, so a withdrawn approval also stops a re-run
+# (approved_series). The series' commits after that one are always added,
+# never matched: a commit amended after the branch took it then stops the plan or is brought in.
+#
 # Nightly: the series may sit on a commit of upstream's default branch that no nightly tag marks
 # (it was made from that branch). Its base is then that commit, and the plan rebases it onto the
 # newest nightly, which must contain it; while no nightly does, the plan refuses and waits.
@@ -12,7 +28,7 @@
 # at the series head instead, fork-follow-config.sh), UPSTREAM_URL (git URL of upstream,
 # default GitHub), ORIGIN (git remote or URL of this fork, default origin), RUN_SHA (the commit
 # this run's workflow files come from, default HEAD), REPOSITORY (owner/name of this fork, for the
-# advice in reports), REPORT (file that receives the reason when the run cannot go on).
+# advice in reports), SERIES_REF and SERIES_SHA (above; empty for none), REPORT (file that receives the reason when the run cannot go on).
 #
 # Output, key=value lines to $GITHUB_OUTPUT (stdout without it):
 #   action         none     the series head is the newest fork release of its base already
@@ -35,6 +51,7 @@
 #                  written before the rebase, so a plan that stops after it still names them: the
 #                  workflow then keeps that commit as refs/fork-follow/upstream/<tag> for a hand
 #                  rebase (fork-follow-push.sh upstream)
+#   series_ref, series_sha  the prepared branch the candidate was made from, and its approved head (only then)
 #   new_workflows  upstream workflow files added or changed between the series' old base and the
 #                  new one (','-separated; empty without a new base). The branch move refuses while
 #                  one of them is not listed by GitHub yet, so it cannot be disabled before main has
@@ -100,14 +117,23 @@ trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 # The logs of the steps below. In a run they go to RUNNER_TEMP, which is the runner's. Anywhere
 # else the plan makes a folder of its own and removes it however it ends (also on TERM, INT and
 # HUP; a subshell does not inherit the trap). Only KILL leaves it, and its name says whose it was.
+return_to="" # the series, while a prepared one is checked out in its place
+finish() {
+  [[ -n "${RUNNER_TEMP:-}" ]] || rm -rf "$logs" || true
+  # The workflow's later steps run the scripts of this checkout with the push token, so a prepared
+  # branch never stays checked out: without the series back, the step fails and they do not run.
+  [[ -z "$return_to" ]] || git checkout -q --force --detach "$return_to" \
+    || { echo "::error::Could not check out the series ($return_to) again after planning the prepared one." >&2; exit 1; }
+}
 if [[ -n "${RUNNER_TEMP:-}" ]]; then
   logs="$RUNNER_TEMP"
 else
   logs="$(mktemp -d "${TMPDIR:-/tmp}/fork-follow.XXXXXX")"
-  trap 'rm -rf "$logs" || true' EXIT
 fi
+trap finish EXIT
 
 head="$(git rev-parse HEAD)"
+main_head="$head" # the series branch's own head: a prepared series changes head, never this
 run_sha="${RUN_SHA:-$head}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/fork-channel.sh"
@@ -139,6 +165,259 @@ target_tag="$(sed -n 1p <<< "$upstream_tags")"
 [[ -n "$target_tag" ]] || fail "$UPSTREAM has no $channel release tag ($channel_form)."
 up() { git rev-parse "refs/upstream-tags/$1^{commit}"; }
 
+# find_base COMMIT: where COMMIT sits on upstream. Sets base_tag and base, the newest upstream tag of
+# the channel it contains and that tag's commit. Nightly: or a later commit of upstream's default
+# branch that no nightly tag marks; base is then that commit, base_tag its short hash and untagged 1,
+# and only a rebase can move the series onto a tag.
+find_base() {
+  local tag fork_point
+  base_tag="" base="" untagged=""
+  for tag in $upstream_tags; do
+    if git merge-base --is-ancestor "$(up "$tag")" "$1"; then
+      base_tag="$tag"
+      base="$(up "$tag")"
+      break
+    fi
+  done
+  if [[ "$channel" == nightly ]] && fork_point="$(git merge-base "$1" refs/upstream-head)" \
+    && [[ "$fork_point" != "$base" ]] \
+    && { [[ -z "$base_tag" ]] || git merge-base --is-ancestor "$base" "$fork_point"; }; then
+    untagged=1
+    base="$fork_point"
+    base_tag="${base:0:12}"
+  fi
+  [[ -n "$base_tag" ]] || fail "The series ($(git rev-parse "$1")) contains no $channel $UPSTREAM tag."
+}
+
+as_fork() { git -c user.name=t3code-fork -c user.email=noreply@users.noreply.github.com "$@"; }
+
+# The workflow checks out with --filter=blob:none, so git fetches a missing blob from the promisor
+# remote when it first reads it. While applying a pick, git 2.56 (the ubuntu-26.04 runners) asked
+# that remote in one batch for the blob the pick itself had just merged; no server has it, so the
+# fetch failed ("not our ref") and the pick stopped with a git error, not a conflict (#475). Before
+# a rebase or a pick, fetch in one batch every blob it reads: each patch's two sides, the series'
+# own, and both sides of every file upstream changed. It then has nothing to fetch. A blob already
+# here is not asked for. The upstream fetch above sends every blob of the target except those the
+# base's history already has (a file upstream brought back to an earlier content), so whatever is
+# asked for is in the series or the base's history, which the remote has; a gitlink never is. The
+# promisor is extensions.partialclone or, as `git clone --filter` and `git fetch --filter` leave it,
+# the remote marked `promisor = true` (in any spelling git takes for true: yes, on, 1).
+promisor_remote() { # sets promisor; fails in a full clone, which has every blob
+  promisor="$(git config --get extensions.partialclone || true)"
+  [[ -n "$promisor" ]] || promisor="$(git config --type=bool --get-regexp '^remote\..*\.promisor$' \
+    | awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }' || true)"
+  [[ -n "$promisor" ]]
+}
+# The blob ids (not gitlinks) on both sides of `--raw` lines.
+raw_blobs() { awk '/^:/ { if ($1 ~ /^:(100|120)/) print $3; if ($2 ~ /^(100|120)/) print $4 }'; }
+fetch_blobs() { # fetch_blobs WHO_READS OUTCOME: fetches the blobs $logs/prefetch.read names that are not here yet
+  awk '$0 !~ /^0+$/' "$logs/prefetch.read" | sort -u > "$logs/prefetch.wanted"
+  # Objects already here (listing them never fetches); only the rest is asked for.
+  git cat-file --batch-all-objects --batch-check='%(objectname)' | sort -u > "$logs/prefetch.here"
+  comm -23 "$logs/prefetch.wanted" "$logs/prefetch.here" > "$logs/prefetch.ids"
+  [[ -s "$logs/prefetch.ids" ]] || return 0
+  GIT_RETRY_STDIN="$logs/prefetch.ids" git_retry -c fetch.negotiationAlgorithm=noop fetch --quiet "$promisor" --no-tags \
+    --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin > "$logs/prefetch.log" 2>&1 \
+    || fail "Could not fetch the $(wc -l < "$logs/prefetch.ids") files $1 from $promisor (this checkout has no file contents of its own):" \
+      "$(quoted "$(tail -n 20 "$logs/prefetch.log")")" "" "$2"
+}
+
+# net_merge BASE OURS THEIRS: merges THEIRS' change since BASE into OURS in one merge, outside the
+# checkout. Sets net_tree, the result (empty when git failed), and net_conflicts, the files it leaves
+# conflicted.
+net_merge() {
+  local status=0 out
+  net_tree=""
+  net_conflicts=()
+  git merge-tree --write-tree -z --name-only --no-messages --merge-base="$1" "$2" "$3" \
+    > "$logs/net-merge.out" 2> "$logs/net-merge.log" || status=$?
+  ((status <= 1)) || return 0
+  mapfile -d '' -t out < "$logs/net-merge.out"
+  if [[ "${out[0]:-}" =~ ^[0-9a-f]{40,64}$ ]]; then
+    net_tree="${out[0]}"
+    net_conflicts=("${out[@]:1}")
+  fi
+}
+# files_to_resolve INTRO FILES: sets resolve_lines, the part of a conflict report that names every
+# file to resolve (FILES, one per line). Its last line is the key fork-follow-report.sh tells one set
+# of conflicts from another by.
+files_to_resolve() {
+  local all
+  all="$(LC_ALL=C sort -u <<< "$2")"
+  resolve_lines=("$1 $(wc -l <<< "$all" | tr -d ' ')):" \
+    "$(quoted "$all")" "" "<!-- fork-follow-conflicts: $(git hash-object --stdin <<< "$all") -->")
+}
+
+# --- a prepared series (SERIES_REF) ---------------------------------------------------------------
+# own_log COMMIT OTHER...: the fork's own commits COMMIT has and no OTHER has, oldest first, as
+# "<commit><tab><author date, author, subject>".
+own_log() {
+  git log --reverse --topo-order --format='%H%x09%at%x09%an%x09%ae%x09%s' "$1" --not "${@:2}" refs/upstream-head --glob='refs/upstream-tags/*'
+}
+# unmatched HAVE WANT: the commits of the own_log file WANT that no line of HAVE matches by author,
+# author date and subject. Counted, not only looked up: a change reverted and then picked again
+# keeps its author, date and subject, and the later copy is still missing when HAVE has only the first.
+unmatched() {
+  awk '{ key = substr($0, index($0, "\t") + 1) }
+    FILENAME == ARGV[1] { have[key]++; next }
+    have[key] > 0 { have[key]--; next }
+    { print substr($0, 1, index($0, "\t") - 1) }' "$1" "$2"
+}
+# missing_commits: the series' commits the prepared branch lacks, oldest first: those up to $synced
+# (the series commit the approval says the branch was brought up to date with) that it has no match
+# for, then every one after $synced. A commit after it may match one of the branch by its key and
+# still differ: amended before a rebase merge, after the branch picked the first version. Added, it
+# conflicts or brings the difference in; matched, it would be lost without a word.
+# Also writes $logs/extra: the branch's own commits that match none of the series, what the landing
+# brings beyond the series (for the run's summary).
+missing_commits() {
+  own_log "$prepared" "$main_head" > "$logs/prepared.own"
+  own_log "$synced" "$prepared" > "$logs/series.own"
+  own_log "$main_head" "$synced" "$prepared" > "$logs/series.after"
+  { unmatched "$logs/prepared.own" "$logs/series.own"; cut -f1 "$logs/series.after"; } > "$logs/missing"
+  own_log "$main_head" "$prepared" > "$logs/series.all"
+  unmatched "$logs/series.all" "$logs/prepared.own" > "$logs/extra"
+}
+# take_prepared: checks out the prepared series with the commits it lacks on top. All of them are
+# merged outside the checkout first, so a conflict is reported with every file and changes nothing.
+take_prepared() {
+  local commit merges tip="$prepared" picks=() conflicts="" first=""
+  merges="$(git rev-list --merges "$main_head" --not "$prepared" refs/upstream-head --glob='refs/upstream-tags/*')"
+  [[ -z "$merges" ]] || fail "The series has merge commits that the prepared series $SERIES_REF lacks:" \
+    "$(quoted "$(git log --no-walk --format='%h %s' $merges)")" "" \
+    "A change made in a merge itself cannot be brought over, so nothing was moved. Merge fork pull requests only with squash or rebase."
+  missing_commits
+  if [[ -s "$logs/missing" ]] && promisor_remote; then
+    {
+      git log --raw --no-renames --no-abbrev --format= "$(sed -n 1p "$logs/missing")^..$main_head" | raw_blobs
+      git diff-tree -r --no-renames "$main_head" "$prepared" | raw_blobs
+    } > "$logs/prefetch.read"
+    fetch_blobs "bringing $SERIES_REF up to date reads" "Nothing was moved."
+  fi
+  while IFS= read -r commit; do
+    net_merge "$commit^" "$tip" "$commit"
+    [[ -n "$net_tree" ]] || fail "Git could not merge $(git log -1 --format='%h %s' "$commit") onto the prepared series $SERIES_REF:" \
+      "$(quoted "$(tail -n 20 "$logs/net-merge.log")")" "" "Nothing was moved."
+    if ((${#net_conflicts[@]})); then
+      conflicts+="$(printf '%s\n' "${net_conflicts[@]}")"$'\n'
+      [[ -n "$first" ]] || first="$(git log -1 --format='%h %s' "$commit")"
+    elif [[ "$net_tree" == "$(git rev-parse "$tip^{tree}")" ]]; then
+      landed_summary+=("- already has the change of $(git log -1 --format='%h %s' "$commit")")
+      continue
+    fi
+    picks+=("$commit")
+    landed_summary+=("- added $(git log -1 --format='%h %s' "$commit")")
+    # After a conflict too: the later ones are judged with this change in place.
+    tip="$(as_fork commit-tree -p "$tip" -m "fork-follow: merged outside the checkout" "$net_tree")"
+  done < "$logs/missing"
+  if [[ -n "$conflicts" ]]; then
+    files_to_resolve "Conflicting files (all files to resolve;" "${conflicts%$'\n'}"
+    fail "Bringing the prepared series $SERIES_REF up to date with the series stopped at: $first" "" \
+      "${resolve_lines[@]}" "" \
+      "Nothing was moved. The branch lacks these commits of the series, oldest first:" \
+      "$(quoted "$(git log --no-walk=unsorted --format='%h %s' "${picks[@]}")")" "" \
+      "On the branch, \`git cherry-pick\` each one, resolve, run the tests and push the branch. Keep each commit's author, date and subject (a cherry-pick does): they are how this plan sees that the branch has it." \
+      "For a commit the branch leaves out on purpose, add \`git commit --allow-empty -C <commit>\`. Then approve the new head with the series commit it is now up to date with ($approval_file, by a pull request), and start the follow workflow with it again:" \
+      "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=<the new head>\`"
+  fi
+  # The checks of the series, not the branch's copies of them (fork-follow.sh's header).
+  rm -rf "$logs/series-scripts"
+  mkdir "$logs/series-scripts"
+  cp -R "$here/." .github/scripts/. "$logs/series-scripts/"
+  here="$logs/series-scripts" tools="$logs/series-scripts"
+  return_to="$main_head"
+  git checkout -q --detach "$prepared" > "$logs/prepared.log" 2>&1 \
+    || fail "Could not check out the prepared series $SERIES_REF:" "$(quoted "$(tail -n 20 "$logs/prepared.log")")" "" "Nothing was moved."
+  if ((${#picks[@]})); then
+    as_fork cherry-pick --allow-empty "${picks[@]}" > "$logs/prepared.log" 2>&1 \
+      && [[ "$(git rev-parse 'HEAD^{tree}')" == "$(git rev-parse "$tip^{tree}")" ]] \
+      || fail "The commits of the series merge onto the prepared series $SERIES_REF, but picking them gave another result. Git said:" \
+        "$(quoted "$(tail -n 20 "$logs/prepared.log")")" "" "Nothing was moved."
+  fi
+  head="$(git rev-parse HEAD)"
+}
+# have_run_sha: this run's commit is here (fetched if the checkout lacks it: a re-run, or main moved).
+have_run_sha() {
+  git cat-file -e "$run_sha^{commit}" 2> /dev/null && return 0
+  git_retry fetch --quiet --no-tags "$ORIGIN" "$run_sha" > "$logs/fetch.log" 2>&1 \
+    || fail "This run's commit $run_sha is not in the fork, so the plan cannot read its release workflows or its approvals." \
+      "Start a new run (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`) instead of re-running this one."
+}
+# approved_series: fails unless the approval list names the prepared head, with the same series commit,
+# both at this run's commit and at the series head this plan read (main_head, the commit it would
+# move); sets synced, that series commit. A re-run, or a run queued before a change, keeps its old
+# commit: the series head is read fresh, so an approval withdrawn or changed there since stops it.
+# The list is reviewed: it reaches the series branch by a merged pull request (the fork's rule, kept
+# by the merge queue; the branch's ruleset does not require one), and the run's commit is the series
+# branch's (the Environment that holds the push token deploys to that branch only). Lines:
+# "<prepared head> <series commit it is up to date with> <note>"; '#' starts a comment. A line that
+# is not of that form, or two lines that name the head with different series commits, stop the plan.
+approval_file=.github/fork-follow-approved.txt
+# approval_at COMMIT WHERE: sets approved to the series commit that $approval_file at COMMIT names
+# with the prepared head ("" when it names none). WHERE says which commit it is, for the reports.
+approved=""
+approval_at() {
+  local list bad
+  list="$(git show "$1:$approval_file" 2> /dev/null)" || list=""
+  bad="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' <<< "$list" | grep -vE '^[0-9a-f]{40}[[:space:]]+[0-9a-f]{40}([[:space:]]|$)' || true)"
+  [[ -z "$bad" ]] || fail "$approval_file (at $2 ${1:0:12}) has lines that are not \"<prepared head> <series commit> <note>\" (two full commit ids):" \
+    "$(quoted "$bad")" "" "It cannot be read, so the prepared series $SERIES_REF was not approved. Nothing was moved."
+  approved="$(sed 's/#.*//' <<< "$list" | awk -v s="$prepared" '$1 == s { print $2 }' | sort -u)"
+  [[ "$approved" != *$'\n'* ]] || fail "$approval_file (at $2 ${1:0:12}) names the prepared series $SERIES_REF (${prepared:0:12}) on more than one line, with different series commits:" \
+    "$(quoted "$approved")" "" "Which one the review approved cannot be told, so nothing was moved. Keep one line for it (by a pull request), then start the follow workflow again."
+}
+approved_series() {
+  local at_run
+  have_run_sha
+  approval_at "$run_sha" "this run's commit"
+  at_run="$approved"
+  [[ -n "$at_run" ]] || fail "No review approved the prepared series $SERIES_REF at ${prepared:0:12}: $approval_file at this run's commit (${run_sha:0:12}) does not name it." \
+    "A prepared series lands only once a review has read it. Add the line \`$prepared <series commit the branch is up to date with> <note>\` to $approval_file by a pull request;" \
+    "once it has merged, start the follow workflow again with the same series_ref and series_sha. Nothing was moved."
+  approval_at "$main_head" "the series head"
+  [[ -n "$approved" ]] || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) was withdrawn: $approval_file names it at this run's commit (${run_sha:0:12}), but not at the series head (${main_head:0:12}), which this run would move." \
+    "A re-run, or a run queued before that change, keeps its own older commit; the series head decides. Nothing was moved." \
+    "If the branch should still land, approve it again by a pull request; once that has merged, start a new run (not a re-run):" \
+    "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=$prepared\`"
+  [[ "$approved" == "$at_run" ]] || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) changed: at this run's commit (${run_sha:0:12}) it is up to date with the series at ${at_run:0:12}, at the series head (${main_head:0:12}) with ${approved:0:12}." \
+    "A re-run, or a run queued before that change, keeps its own older commit; the series head decides. Nothing was moved. Start a new run (not a re-run), which reads both at the series head:" \
+    "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=$prepared\`"
+  synced="$at_run"
+  git cat-file -e "$synced^{commit}" 2> /dev/null && git merge-base --is-ancestor "$synced" "$main_head" \
+    || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) says it is up to date with the series at ${synced:0:12}, which the series (at ${main_head:0:12}) does not contain." \
+      "The series was rewritten since, or the line names a wrong commit. Bring the branch up to date with the series again and approve its new head. Nothing was moved."
+}
+tools=.github/scripts
+landing="" # whether the candidate is a prepared series
+landed_summary=()
+# series_sha alone names no branch: an ordinary run in its place could release, so refuse it.
+[[ -n "${SERIES_REF:-}" || -z "${SERIES_SHA:-}" ]] \
+  || fail "series_sha is given without series_ref, so there is no prepared series to land: '$SERIES_SHA'. Nothing was planned." \
+    "Start the follow workflow with both: \`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<branch> -f series_sha=$SERIES_SHA\`."
+if [[ -n "${SERIES_REF:-}" ]]; then
+  git check-ref-format "refs/heads/$SERIES_REF" \
+    || fail "series_ref is not a branch name, so there is no prepared series to land: '$SERIES_REF'. Nothing was planned."
+  [[ "${SERIES_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
+    || fail "series_sha must be the approved head of $SERIES_REF, a full commit id (40 hex digits), not '${SERIES_SHA:-}'. Nothing was planned."
+  # refs/heads only: a tag, a commit id or a pull request's head is never landed.
+  git_retry fetch --quiet --no-tags "$ORIGIN" "+refs/heads/$SERIES_REF:refs/fork-follow-prepared" > "$logs/fetch.log" 2>&1 \
+    || fail "Could not fetch the prepared series, the branch $SERIES_REF of this fork:" "$(quoted "$(tail -n 20 "$logs/fetch.log")")" "" \
+      "Nothing was moved. If it landed earlier and the branch was deleted, start the follow workflow without series_ref."
+  prepared="$(git rev-parse "refs/fork-follow-prepared^{commit}")"
+  [[ "$prepared" == "$SERIES_SHA" ]] \
+    || fail "The prepared series $SERIES_REF is at ${prepared:0:12}, not at series_sha ${SERIES_SHA:0:12}: it moved after it was approved, or series_sha names another commit." \
+      "Nothing was moved. Approve the head the branch has now, then start the follow workflow with it as series_sha."
+  if git merge-base --is-ancestor "$prepared" "$main_head"; then
+    echo "The series already contains the prepared series $SERIES_REF (${prepared:0:12}): nothing to land, so this run follows upstream as usual." >&2
+  else
+    approved_series
+    find_base "$main_head"
+    main_base="$base" main_base_tag="$base_tag"
+    landing=1
+    take_prepared
+  fi
+fi
+
 # The newest fork release in the series' history names the upstream tag the series was built on.
 # If upstream deleted or moved that tag, the base found below would be an older tag (or upstream's
 # rewritten commits would count as the fork's own), so stop and name the tag instead.
@@ -161,26 +440,16 @@ if [[ -n "$last_release" ]]; then
   fi
 fi
 
-# The series sits on the newest upstream tag of the channel it contains.
-base_tag=""
-for tag in $upstream_tags; do
-  if git merge-base --is-ancestor "$(up "$tag")" HEAD; then
-    base_tag="$tag"
-    base="$(up "$tag")"
-    break
+find_base HEAD
+if [[ -n "$landing" ]]; then
+  [[ -z "$untagged" ]] || fail "The prepared series $SERIES_REF sits on $UPSTREAM commit $base_tag, which no nightly tag marks, so no release could name it." \
+    "Rebase the branch onto a nightly tag and start the follow workflow with it again. Nothing was moved."
+  if [[ "$base" != "$main_base" ]] && git merge-base --is-ancestor "$base" "$main_base"; then
+    fail "The prepared series $SERIES_REF sits on $base_tag, older than $main_base_tag, which the series is on already." \
+      "Landing it would take the fork back to older upstream code, so nothing was moved. Rebase the branch onto $main_base_tag or newer, or start the follow workflow without series_ref."
   fi
-done
-# Nightly: or on a later commit of upstream's default branch that no nightly tag marks. Its base is
-# then that commit (base_tag names it by its short hash), and only a rebase can move it onto a tag.
-untagged=""
-if [[ "$channel" == nightly ]] && fork_point="$(git merge-base HEAD refs/upstream-head)" \
-  && [[ "$fork_point" != "${base:-}" ]] \
-  && { [[ -z "$base_tag" ]] || git merge-base --is-ancestor "$base" "$fork_point"; }; then
-  untagged=1
-  base="$fork_point"
-  base_tag="${base:0:12}"
+  target_tag="$base_tag" # it lands where it was prepared
 fi
-[[ -n "$base_tag" ]] || fail "The series ($head) contains no $channel $UPSTREAM tag."
 
 # Every commit between that tag and the series head must be the fork's own. Upstream commits there
 # mean the branch is not a patch series (for example it still equals upstream's default branch).
@@ -206,7 +475,7 @@ fi
 schema_refusal="Fork changes must not change the database schema"
 schema_check() { # schema_check BASE WHAT: fails with the check's output, a refusal or a crash
   local status=0
-  node .github/scripts/fork-schema-check.cjs "$1" HEAD > "$logs/schema-check.log" 2>&1 || status=$?
+  node "$tools/fork-schema-check.cjs" "$1" HEAD > "$logs/schema-check.log" 2>&1 || status=$?
   ((status != 0)) || return 0
   if ((status == 1)) && grep -qF "$schema_refusal" "$logs/schema-check.log"; then
     fail "$2 changes the database schema:" "$(quoted "$(cat "$logs/schema-check.log")")"
@@ -233,7 +502,7 @@ seam_run() { # seam_run BASE [--after-rebase]: the check's exit status; its outp
   local status=0 lower=()
   rm -f "$logs/seam-lowered.json"
   [[ -z "${2:-}" ]] || lower=("$2" --lowered-list "$logs/seam-lowered.json")
-  node .github/scripts/fork-seam-check.cjs --from-upstream ${lower[@]+"${lower[@]}"} "$1" HEAD > "$logs/seam-check.log" 2>&1 || status=$?
+  node "$tools/fork-seam-check.cjs" --from-upstream ${lower[@]+"${lower[@]}"} "$1" HEAD > "$logs/seam-check.log" 2>&1 || status=$?
   return "$status"
 }
 seam_check() { # seam_check BASE WHAT [--after-rebase]
@@ -245,7 +514,7 @@ seam_check() { # seam_check BASE WHAT [--after-rebase]
     # Into the series' own list files: .github/fork-seams.json and one entry file per upstream file
     # (docs/fork/seams/), only those that change.
     local written status_write=0
-    written="$(node .github/scripts/fork-seam-check.cjs --write-list "$logs/seam-lowered.json")" || status_write=$?
+    written="$(node "$tools/fork-seam-check.cjs" --write-list "$logs/seam-lowered.json")" || status_write=$?
     if ((status_write != 0)) || [[ -z "$written" ]]; then
       local why="exit $status_write"
       ((status_write != 0)) || why="it wrote no file"
@@ -307,7 +576,13 @@ refuse_upstream_fork_named() { # refuse_upstream_fork_named UPSTREAM_COMMIT TAG 
 # Before the seam check, which also refuses an upstream file named like the fork's, so the report
 # says what to do about a workflow (as after a rebase, below).
 refuse_upstream_fork_named "$base" "$base_tag" "$head"
-seam_check "$base" "The series"
+if [[ -n "$landing" ]]; then
+  # Rebased, only not by this run: it gets the same lowering commit a rebase here would.
+  seam_check "$base" "The prepared series $SERIES_REF" --after-rebase
+  head="$(git rev-parse HEAD)"
+else
+  seam_check "$base" "The series"
+fi
 
 # The upstream workflow files the fork deletes, from the series head. Fail closed: without a
 # readable list the plan cannot keep them deleted, so it stops instead of shipping them.
@@ -368,7 +643,7 @@ refuse_outside_workflows() { # refuse_outside_workflows UPSTREAM_BASE UPSTREAM_T
     "$(quoted "${found[@]}")" "" \
     "The workflow sweep cannot stop the first run of such a file, so the series was left as it is." \
     "Add each one to $removed_file with a fork patch (the next follow then deletes it) and start the follow workflow again;" \
-    "or, to keep one, rebase onto $3 by hand (see the conflict advice in fork-follow.yml)."
+    "or, to keep one, rebase onto $3 on a branch of its own, change the file's triggers there and land that branch (series_ref, see fork-follow.yml)."
 }
 
 # The newest fork release of a tag (<tag>-fork.N or <tag>.fork.N): "<tag> <commit>", or nothing.
@@ -413,11 +688,7 @@ new_workflows() { # new_workflows FROM TO: sets new_list, the upstream workflow 
 # The release job runs the reusable workflows of this run's commit (RUN_SHA), not the candidate's.
 # They differ after upstream changed them, and on a re-run (or a queued run) of a run whose commit
 # is older than the series. Building then would mix two versions of the release steps.
-if ! git cat-file -e "$run_sha^{commit}" 2> /dev/null; then
-  git_retry fetch --quiet --no-tags "$ORIGIN" "$run_sha" > "$logs/fetch.log" 2>&1 \
-    || fail "This run's commit $run_sha is not in the fork, so the plan cannot compare its release workflows with the candidate's." \
-      "Start a new run (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`) instead of re-running this one."
-fi
+have_run_sha
 called() { # the release workflow and every local workflow it calls, at commit $1, one per line
   local queue=(.github/workflows/fork-release.yml) seen="" file used
   while ((${#queue[@]})); do
@@ -453,18 +724,90 @@ stage_report() { # stage_report CANDIDATE TAG CHANGED
       "${3%$'\n'}" "" \
       "A run uses the reusable workflows of its own commit, so this run would build the candidate with other release steps than its own; it built nothing." \
       "A release publishes only commits on main, so the candidate is not released from another branch."
-    if [[ "$1" == "$head" ]]; then
+    if [[ "$1" == "$main_head" ]]; then
       printf '%s\n' "The series is at the candidate already: start a new run (not a re-run of this one), which has its release workflows:" \
         "\`gh workflow run fork-follow.yml --repo $REPOSITORY\`"
     else
       printf '%s\n' "The candidate is on the branch fork-follow/candidate. Move main to it as this workflow's advance does (the old series kept as a tag), then start a new run: it has the candidate's release workflows, releases it from main and disables the upstream workflows that the push started." \
         "\`git fetch origin fork-follow/candidate main\`" \
-        "\`git push origin $head:refs/tags/fork-follow/pre-$2-${head:0:12}\`" \
+        "\`git push origin $main_head:refs/tags/fork-follow/pre-$2-${main_head:0:12}\`" \
         "\`git push origin $1:refs/tags/fork-follow/synced/$1\`" \
-        "\`git push --force-with-lease=main:$head origin $1:refs/heads/main\`" \
+        "\`git push --force-with-lease=main:$main_head origin $1:refs/heads/main\`" \
         "\`gh workflow run fork-follow.yml --repo $REPOSITORY\`"
     fi
   } > "$REPORT"
+}
+
+# hand_over: decides between rebase, advance and stage for $candidate, which sits on $target_tag
+# ($target) while the series sits on $base_tag ($base), and writes the plan.
+hand_over() {
+  # A published fork release of the target with exactly these files exists (an earlier run published
+  # it, then could not move the series): move the series to it rather than build it again. Never for a
+  # prepared series: whoever can push the branch can push such a tag too, and the series must not
+  # move to their commit untested. It is tested and released again, as the next fork release.
+  read -r released_tag released_commit <<< "$(latest_release "$target_tag")" || true
+  action=rebase
+  if [[ -z "$landing" && -n "${released_commit:-}" ]] \
+    && [[ "$(git rev-parse "$released_commit^{tree}")" == "$(git rev-parse "$candidate^{tree}")" ]]; then
+    action=advance
+    candidate="$released_commit"
+  else
+    released_tag=""
+    changed="$(changed_release_workflows "$candidate")"
+    if [[ -n "$changed" ]]; then
+      action=stage
+      stage_report "$candidate" "$target_tag" "$changed"
+    fi
+  fi
+  own_workflows "$target" "$candidate"
+  new_workflows "$base" "$target"
+  {
+    echo "action=$action"
+    echo "base_tag=$target_tag"
+    echo "base_commit=$target"
+    echo "previous_tag=$base_tag"
+    echo "previous_head=$main_head"
+    echo "candidate=$candidate"
+    echo "released_tag=${released_tag:-}"
+    echo "dropped=$dropped"
+    [[ -z "$landing" ]] || printf '%s\n' "series_ref=$SERIES_REF" "series_sha=$prepared"
+    echo "own_workflows=$own_list"
+    echo "new_workflows=$new_list"
+  } >> "$OUTPUT"
+  # The plan has finished: the lowering commit is in the candidate it hands on.
+  if ((${#lowered_summary[@]})) && [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '%s\n' "${lowered_summary[@]}" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  if [[ -n "$landing" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    landing_summary >> "$GITHUB_STEP_SUMMARY"
+  fi
+}
+# landing_summary: what the landing brings, for the run's summary: the approval, the series' commits
+# added on top, the branch's commits the series does not have (the review's subject), and the
+# branch's changes to the seam list, which the branch's own list judged (a raised count is the
+# owner's review).
+seam_lists=(.github/fork-seams.json docs/fork/seams)
+landing_summary() {
+  local seam_diff
+  ((${#landed_summary[@]})) || landed_summary=("- it has every commit of the series already")
+  printf '%s\n' "### Prepared series $SERIES_REF (${prepared:0:12}), brought up to date" "" \
+    "Approved in $approval_file at this run's commit ${run_sha:0:12} and at the series head ${main_head:0:12}, up to date with the series at ${synced:0:12}; every series commit after that one was added, not matched." "" \
+    "${landed_summary[@]}" "" "#### Commits of the branch that the series does not have"
+  if [[ -s "$logs/extra" ]]; then
+    quoted "$(git log --no-walk=unsorted --format='%h %an: %s' $(cat "$logs/extra"))"
+  else
+    printf '%s\n' "" "None: each of its commits matches one of the series."
+  fi
+  printf '%s\n' "" "Commits are matched by author, author date and subject only; their contents were not compared here, so a matched commit may still differ from the series' one. The review reads the branch itself, at the approved head."
+  seam_diff="$(git diff --no-color --unified=0 "$main_head" "$prepared" -- "${seam_lists[@]}" | grep -E '^[-+][^-+]' | head -n 200 || true)"
+  printf '%s\n' "" "#### Seam list changes of the branch against the series"
+  if [[ -n "$seam_diff" ]]; then
+    printf '%s\n' "" "A raised count here was judged by the branch's own list; raising one is the owner's review."
+    quoted "$seam_diff"
+  else
+    printf '%s\n' "" "None."
+  fi
+  printf '\n'
 }
 
 # Nightly: the newest nightly must contain the series' base. A nightly tag moved or added to an older
@@ -492,6 +835,12 @@ if [[ -z "$untagged" && "$target_tag" == "$base_tag" ]]; then
   [[ -z "$kept" ]] || fail "The series still has workflow files that $removed_file lists as deleted:" \
     "$(quoted "$kept")" "" \
     "The plan does not release them. Delete them with a fork patch (or take them off the list), then start the follow workflow again."
+  if [[ -n "$landing" ]]; then
+    refuse_outside_workflows "$main_base" "$base" "$base_tag" "$head"
+    candidate="$head" dropped="" base="$main_base" base_tag="$main_base_tag"
+    hand_over
+    exit 0
+  fi
   read -r released_tag released_commit <<< "$(latest_release "$base_tag")" || true
   if [[ "${released_commit:-}" == "$head" ]]; then
     action=none
@@ -522,40 +871,15 @@ fi
 # deleting them: upstream edited or brought back a file the fork deletes.
 before="$(git log --format=%s "$base..HEAD")"
 
-# The workflow checks out with --filter=blob:none, so git fetches a missing blob from the promisor
-# remote when it first reads it. While applying a pick, git 2.56 (the ubuntu-26.04 runners) asked
-# that remote in one batch for the blob the pick itself had just merged; no server has it, so the
-# fetch failed ("not our ref") and the pick stopped with a git error, not a conflict (#475). Before
-# the rebase, fetch in one batch every blob it reads: each patch's two sides, the series' own, and
-# both sides of every file upstream changed. The rebase then has nothing to fetch. A blob already
-# here is not asked for. The upstream fetch above sends every blob of the target except those the
-# base's history already has (a file upstream brought back to an earlier content), so whatever is
-# asked for is in the series or the base's history, which the remote has; a gitlink never is. The promisor is extensions.partialclone or, as
-# `git clone --filter` and `git fetch --filter` leave it, the remote marked `promisor = true` (in
-# any spelling git takes for true: yes, on, 1).
-prefetch_rebase_blobs() { # prefetch_rebase_blobs BASE TARGET
-  local promisor
-  promisor="$(git config --get extensions.partialclone || true)"
-  [[ -n "$promisor" ]] || promisor="$(git config --type=bool --get-regexp '^remote\..*\.promisor$' \
-    | awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }' || true)"
-  [[ -n "$promisor" ]] || return 0
-  # raw_blobs SIDES: the blob ids (not gitlinks) of `--raw` lines, on the old side or both.
-  raw_blobs() { awk -v both="$1" '/^:/ { if ($1 ~ /^:(100|120)/) print $3; if (both && $2 ~ /^(100|120)/) print $4 }'; }
+# Every blob the rebase reads, fetched before it starts (fetch_blobs, above).
+if promisor_remote; then
   {
-    git rev-list --objects --missing=print "$1..HEAD" | sed -n 's/^?//p'
-    git log --raw --no-renames --no-abbrev --format= "$1..HEAD" | raw_blobs 1
-    git diff-tree -r --no-renames "$1" "$2" | raw_blobs 1
-  } | awk '$0 !~ /^0+$/' | sort -u > "$logs/prefetch.wanted"
-  # Objects already here (listing them never fetches); only the rest is asked for.
-  git cat-file --batch-all-objects --batch-check='%(objectname)' | sort -u > "$logs/prefetch.here"
-  comm -23 "$logs/prefetch.wanted" "$logs/prefetch.here" > "$logs/prefetch.ids"
-  [[ -s "$logs/prefetch.ids" ]] || return 0
-  GIT_RETRY_STDIN="$logs/prefetch.ids" git_retry -c fetch.negotiationAlgorithm=noop fetch --quiet "$promisor" --no-tags \
-    --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin > "$logs/prefetch.log" 2>&1 \
-    || fail "Could not fetch the $(wc -l < "$logs/prefetch.ids") files the rebase from $base_tag onto $target_tag reads from $promisor (this checkout has no file contents of its own):" \
-      "$(quoted "$(tail -n 20 "$logs/prefetch.log")")" "" "Nothing was rebased; the series was left as it is."
-}
-prefetch_rebase_blobs "$base" "$target"
+    git rev-list --objects --missing=print "$base..HEAD" | sed -n 's/^?//p'
+    git log --raw --no-renames --no-abbrev --format= "$base..HEAD" | raw_blobs
+    git diff-tree -r --no-renames "$base" "$target" | raw_blobs
+  } > "$logs/prefetch.read"
+  fetch_blobs "the rebase from $base_tag onto $target_tag reads" "Nothing was rebased; the series was left as it is."
+fi
 # From here a stop leaves the series to a person, whose push of the hand-rebased series would also
 # send every upstream commit since the old base; the workflow puts them on the fork first.
 {
@@ -569,24 +893,12 @@ git_said() {
   tr '\r' '\n' < "$last_log" \
     | awk '!/^(Rebasing \([0-9]+\/[0-9]+\)|Auto packing the repository|See "git help gc")/ && NF' | tail -n 20
 }
-as_fork() { git -c user.name=t3code-fork -c user.email=noreply@users.noreply.github.com "$@"; }
 rebasing() { [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]; }
 # The series' net change merged onto the target in one merge, before the rebase moves HEAD: its
 # tree, and the files that merge leaves conflicted (never resolved from it). With no tree (git
 # failed), nothing is resolved from it.
 series_head="$(git rev-parse HEAD)"
-net_tree=""
-net_conflicts=()
-net_status=0
-git merge-tree --write-tree -z --name-only --no-messages --merge-base="$base" "$target" "$series_head" \
-  > "$logs/net-merge.out" 2> "$logs/net-merge.log" || net_status=$?
-if ((net_status <= 1)); then
-  mapfile -d '' -t net_out < "$logs/net-merge.out"
-  if [[ "${net_out[0]:-}" =~ ^[0-9a-f]{40,64}$ ]]; then
-    net_tree="${net_out[0]}"
-    net_conflicts=("${net_out[@]:1}")
-  fi
-fi
+net_merge "$base" "$target" "$series_head"
 # regular_at TREE PATH: whether TREE has a regular file at exactly PATH; sets entry to its
 # "<mode> <blob>". A folder, a link, a submodule, no such name or a git error is a no.
 regular_at() {
@@ -739,17 +1051,17 @@ if ((!rebase_ok)); then
     for path in ${net_conflicts[@]+"${net_conflicts[@]}"}; do
       is_removed "$path" || all+=$'\n'"$path" # a listed file is deleted, not resolved
     done
-    all="$(LC_ALL=C sort -u <<< "$all")"
-    why+=("" "All files to resolve (that stop's, and every file where the series' net change conflicts with $target_tag; $(wc -l <<< "$all" | tr -d ' ')):" \
-      "$(quoted "$all")" "" "<!-- fork-follow-conflicts: $(git hash-object --stdin <<< "$all") -->")
+    files_to_resolve "All files to resolve (that stop's, and every file where the series' net change conflicts with $target_tag;" "$all"
+    why+=("" "${resolve_lines[@]}")
   fi
   fail "Rebasing the series from $base_tag onto $target_tag stopped at: $stopped" "" \
     "${why[@]}" "" "What git said:" "$(quoted "${said:-(git printed nothing)}")" "" ${aborted[@]+"${aborted[@]}"} \
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`" \
     "and, if the report below says this run kept $target_tag's commit on the fork, the fetch it names (your push then sends only the series' own commits)," \
-    "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
-    "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`):" \
-    "it releases the series and disables the upstream workflows that push started."
+    "\`git rebase --onto $target_tag $base_tag <a new branch at the series>\`, resolve, run the tests, push that branch (not the series branch)," \
+    "get its head approved (a pull request adds \`<head> <series commit it is up to date with> <note>\` to $approval_file)," \
+    "and once that merged start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`):" \
+    "it adds what the series gained meanwhile, tests and releases the result, then moves the series to it and keeps the old one as a tag."
 fi
 # Each file resolved from the net merge must end as that merge has it, mode and content: a later
 # patch that applied cleanly on top of it could have changed it again. The plan never ships such a
@@ -762,8 +1074,8 @@ if ((${#differs[@]})); then
   fail "Rebasing the series from $base_tag onto $target_tag resolved conflicts from the series' net change, but the rebased series ends with these files different from that change:" \
     "$(quoted "$(printf '%s\0' "${differs[@]}" | LC_ALL=C sort -zu | tr '\0' '\n')")" "" \
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`," \
-    "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
-    "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`)."
+    "\`git rebase --onto $target_tag $base_tag <a new branch at the series>\`, resolve, run the tests, push that branch (not the series branch)," \
+    "get its head approved in $approval_file by a pull request, and start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`)."
 fi
 # Upstream brought back a listed file where no fork patch deletes it any more (the deleting patch
 # became empty and was dropped once upstream had deleted the file itself): delete it again.
@@ -784,37 +1096,4 @@ candidate="$(git rev-parse HEAD)" # The seam check may have committed a lowered 
 refuse_outside_workflows "$base" "$target" "$target_tag" "$candidate"
 dropped="$(comm -23 <(sort <<< "$before") <(git log --format=%s "$target..HEAD" | sort) | paste -sd ';' -)"
 
-# A published fork release of the target with exactly these files exists (an earlier run published
-# it, then could not move the series): move the series to it rather than build it again.
-read -r released_tag released_commit <<< "$(latest_release "$target_tag")" || true
-action=rebase
-if [[ -n "${released_commit:-}" ]] \
-  && [[ "$(git rev-parse "$released_commit^{tree}")" == "$(git rev-parse "$candidate^{tree}")" ]]; then
-  action=advance
-  candidate="$released_commit"
-else
-  released_tag=""
-  changed="$(changed_release_workflows "$candidate")"
-  if [[ -n "$changed" ]]; then
-    action=stage
-    stage_report "$candidate" "$target_tag" "$changed"
-  fi
-fi
-own_workflows "$target" "$candidate"
-new_workflows "$base" "$target"
-{
-  echo "action=$action"
-  echo "base_tag=$target_tag"
-  echo "base_commit=$target"
-  echo "previous_tag=$base_tag"
-  echo "previous_head=$head"
-  echo "candidate=$candidate"
-  echo "released_tag=${released_tag:-}"
-  echo "dropped=$dropped"
-  echo "own_workflows=$own_list"
-  echo "new_workflows=$new_list"
-} >> "$OUTPUT"
-# The plan has finished: the lowering commit is in the candidate it hands on.
-if ((${#lowered_summary[@]})) && [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-  printf '%s\n' "${lowered_summary[@]}" >> "$GITHUB_STEP_SUMMARY"
-fi
+hand_over
