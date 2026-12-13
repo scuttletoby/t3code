@@ -34,6 +34,16 @@ const started = (): OrchestrationV2ThreadShell => ({
   latestRunId: runId,
   status: "starting",
 });
+// The thread started moving to another machine while its run waited: the run starts nothing here.
+const queuedMoving = (): OrchestrationV2ThreadShell => ({
+  ...queued(),
+  handoff: {
+    state: "pending",
+    handoffId: "handoff:1",
+    environmentId: EnvironmentId.make("environment:other"),
+    label: "other",
+  },
+});
 // The owner lowered the thread's mode while its run waited.
 const startedLowered = (): OrchestrationV2ThreadShell => ({
   ...liveThreadShell(threadId, { activeRunId: runId, runtimeMode: "approval-required" }),
@@ -151,6 +161,14 @@ it.effect.each([
     "ran",
   ],
   ["a write waits for its queued run", "writes", [true, false], [queued, started], "ran"],
+  // The start comes a while after the capture (a busy server): still no clock ends the wait.
+  [
+    "a run that starts late is waited for",
+    "acts_as_caller",
+    [false],
+    [queued, queued, queued, queued, queued, queued, queued, queued, started],
+    "ran",
+  ],
   // The caller is loaded again after the wait: its limits are the thread's mode now.
   [
     "the limits are read after the wait",
@@ -159,8 +177,14 @@ it.effect.each([
     [queued, startedLowered],
     "runtime_mode_escalation_denied",
   ],
-  // No capture runs and the run stays queued (a mode ceiling, say): refused as before, not held.
-  ["a stuck queue is refused", "acts_as_caller", [false], [queued], "parent_not_active"],
+  // A queue that will not start here (the thread is moving away): refused as before, not held.
+  [
+    "a moving thread is refused",
+    "acts_as_caller",
+    [false],
+    [queued, queuedMoving],
+    "parent_not_active",
+  ],
 ] as const)("%s (%s)", ([, tool, captures, shells, expected]) =>
   call(tool, scope("codex")).pipe(
     Effect.map((outcome) => expect(outcome).toBe(expected)),
