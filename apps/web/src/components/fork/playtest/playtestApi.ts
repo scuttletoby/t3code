@@ -33,7 +33,8 @@ function sameOriginBrowserPrimary(): boolean {
   return new URL(resolvePrimaryEnvironmentHttpUrl("/")).origin === window.location.origin;
 }
 
-async function primaryFetch(
+/** A call to the primary environment's server, authed as above (also the role question card's). */
+export async function primaryFetch(
   path: string,
   init: RequestInit & { readonly searchParams?: Record<string, string> },
 ): Promise<Response> {
