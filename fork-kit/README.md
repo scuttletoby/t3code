@@ -37,6 +37,7 @@ Every kit follows the same pattern:
 | [pc-agents](pc-agents/README.md)               | Run T3's agents on a Windows PC in a walled WSL2 distro, checked before every start (WSL2)                                                                                                                                                                                                                                        |
 | [playtest-web](playtest-web/README.md)         | `playtest-web`: a general playtest adapter for web projects: claim starts the project's hot-reload dev server on the session's worktree on a free port (its own session), push checks it, release stops it; project facts in a root-owned file on the host (Linux)                                                                |
 | [placement-facts](placement-facts/README.md)   | Example `factsCommand` programs for placement (Linux, macOS, Windows): busy file, busy programs, battery, `gpu`, `ci-runner`; no installer, copied by hand                                                                                                                                                                        |
+| [purpose-map](purpose-map/README.md)           | The purpose and outcome map: checks a project adapter's purpose entries per moment (drift, coverage, later checks, empty vs `unknown`) and writes one static HTML or Markdown table; no installer, used from a checkout                                                                                                           |
 | [review](review/README.md)                     | A review skill for the merge gate: lenses picked by changed paths, the state question, a comment format checked against the gate's parser, a model eval; no installer, used from a checkout                                                                                                                                       |
 | [schedule-kick](schedule-kick/README.md)       | `schedule-kick`: start scheduled GitHub workflows on time by `workflow_dispatch` when no run exists for the slot; timer every 5 minutes (Linux, systemd)                                                                                                                                                                          |
 | [slot-filler](slot-filler/README.md)           | `slot-filler`: start queued agent tasks (writers, lenses rendered when CI goes green) into free slots per machine, within caps, capacity (per kind or per item) and usage meters; timer every minute (Linux, systemd)                                                                                                             |
@@ -51,9 +52,9 @@ bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive,
 update-policy kits.
 
 [review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
-[placement-facts](placement-facts/README.md), [claude-settings](claude-settings/README.md),
+[placement-facts](placement-facts/README.md), [purpose-map](purpose-map/README.md), [claude-settings](claude-settings/README.md),
 [matched-views](matched-views/README.md) and [blind-review](blind-review/README.md) have no installer: review
 is a skill, docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports;
 adopt is one command run from a checkout; toolfit is a skill and the checker of the report it writes, also used from a
-checkout; placement-facts holds example scripts a person copies and edits; claude-settings, matched-views and blind-review are commands run from a
+checkout; purpose-map is one checker run from a checkout on a project adapter's output; placement-facts holds example scripts a person copies and edits; claude-settings, matched-views and blind-review are commands run from a
 checkout. [checkout-cleanup](checkout-cleanup/README.md) has its own installer for one user, without root.
