@@ -42,6 +42,60 @@ const PROJECT_PAGE = 200;
 /** While off, the settings are read again this often. */
 const OFF_POLL = Duration.seconds(60);
 
+/**
+ * A wake's place in the agent-slot gate's line: one per thread (a sweep sends each thread one
+ * wake), so a thread whose due pull requests change keeps its place. The sweep asks for its slot
+ * once per sweep (`intervalSeconds`, 300 s by default), so it stays in line, and a slot kept for it
+ * is held, across the gap to the next sweep (the default 30 s would lose its place between asks).
+ */
+export function armedSendPlace(threadId: string, intervalSeconds: number): SlotGate.SlotPlace {
+  const { staleMs, holdMs } = SlotGate.askedEvery(intervalSeconds * 1000);
+  return {
+    key: `armed-sweep:${threadId}`,
+    staleAfter: Duration.millis(staleMs),
+    holdFor: Duration.millis(holdMs),
+  };
+}
+
+/**
+ * The sweep's places in the gate's line. A place lives only while every sweep asks for it: after
+ * each sweep (done, failed or stopped half-way), a place it did not ask leaves the line at once
+ * (its pull requests merged or green, the thread archived, the mode turned dry or off), and every
+ * place leaves when the loop ends. So a slot is kept idle only for a wake the next sweep sends.
+ */
+export const makeArmedPlaces = (gate: Option.Option<SlotGate.SlotGate["Service"]>) => {
+  /** Places the last ended sweep asked; `asked`: this sweep's. */
+  let kept = new Set<string>();
+  let asked = new Set<string>();
+  /** The interval of the sweep running now: its places last until the next one. */
+  let intervalSeconds = 0;
+  const leave = (keys: ReadonlyArray<string>) =>
+    Option.isNone(gate) || keys.length === 0 ? Effect.void : gate.value.leave(keys);
+  return {
+    begin: (sweepIntervalSeconds: number) =>
+      Effect.sync(() => {
+        intervalSeconds = sweepIntervalSeconds;
+      }),
+    place: (threadId: string): SlotGate.SlotPlace => {
+      const place = armedSendPlace(threadId, intervalSeconds);
+      asked.add(place.key);
+      return place;
+    },
+    settle: Effect.suspend(() => {
+      const gone = [...kept].filter((key) => !asked.has(key));
+      kept = asked;
+      asked = new Set();
+      return leave(gone);
+    }),
+    leaveAll: Effect.suspend(() => {
+      const all = [...new Set([...kept, ...asked])];
+      kept = new Set();
+      asked = new Set();
+      return leave(all);
+    }),
+  };
+};
+
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 const worldError = (message: string) => (cause: unknown) =>
@@ -59,6 +113,7 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const config = yield* ServerConfig;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  const places = makeArmedPlaces(gate);
   const path = yield* Path.Path;
   const statePath = path.join(config.stateDir, STATE_FILE);
 
@@ -193,7 +248,7 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
           threadId: wake.threadId,
           instanceId: shell.modelSelection.instanceId,
           keepsHeld: true,
-          place: { key: `armed-sweep:${wake.commandId}` },
+          place: places.place(wake.threadId),
         });
         if (slot.type === "refuse") return "retry" as const;
         yield* threads.dispatch({
@@ -239,18 +294,21 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
       ),
     log: (message, fields) => Effect.logInfo(message, fields ?? {}),
   };
-  return { world, settings: settingsService };
+  return { world, settings: settingsService, places };
 });
 
 /** Sweeps forever: once per interval while dry or on, the settings read again each time. */
 const run = Effect.fn("ArmedSweep.run")(function* () {
-  const { world, settings } = yield* makeLiveWorld();
+  const { world, settings, places } = yield* makeLiveWorld();
   const { sweep } = makeSweep(world);
   let last: SweepReport | null = null;
   const once = Effect.gen(function* () {
     const current = (yield* settings.getSettings).armedSweep;
     const now = yield* Clock.currentTimeMillis;
+    yield* places.begin(current.intervalSeconds);
     const report = yield* sweep(current, now).pipe(
+      // Every ending, a failure or a stop half-way too: a place this sweep did not ask leaves.
+      Effect.ensuring(places.settle),
       Effect.catchCause((cause) =>
         Effect.logWarning("armed sweep: the sweep failed; nothing was sent", { cause }).pipe(
           Effect.as<SweepReport | null>(
@@ -273,7 +331,7 @@ const run = Effect.fn("ArmedSweep.run")(function* () {
   }).pipe(Effect.catchCause(() => Effect.succeed(OFF_POLL)));
   return yield* Effect.forever(once.pipe(Effect.flatMap((wait) => Effect.sleep(wait))), {
     disableYield: false,
-  } as never);
+  } as never).pipe(Effect.ensuring(places.leaveAll));
 });
 
 /** In the routes (fork/forkLayers.ts), beside the other fork wakers. */
