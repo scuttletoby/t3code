@@ -10,7 +10,8 @@ call; a stop after the call, before the state is written, sends nothing again), 
 at all, an empty repository, a broken heads part), a head force-pushed mid-pass (skipped this pass, the old head
 dropped from the state), and API errors (wait and retry; a rate limit or a low budget pauses; a refusal of the
 inputs is recorded and not sent again). The run cap: an empty run list gives full room, a failed count sends nothing,
-an old config gets the default caps, and no head is held without end. Trust: a pull request from another fork is never dispatched.
+an old config gets the default caps, no head is held without end, and with authByOwner the pass and its count go
+through the owner's login. Trust: a pull request from another fork is never dispatched.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then fails.
 """
 import datetime, io, json, os, shutil, sys, tempfile, unittest, urllib.parse
@@ -62,9 +63,10 @@ class Heads(unittest.TestCase):
         self.alerts.append(text)
         return True, ''
 
-    def tick(self, now, cfg=None):
+    def tick(self, now, cfg=None, api=None):
         out, err = io.StringIO(), io.StringIO()
-        code = kick.tick(cfg or self.cfg, self.state_dir, self.api, now=now, out=out, err=err, alert=self.alert)
+        code = kick.tick(cfg or self.cfg, self.state_dir, api or self.api, now=now, out=out, err=err,
+                         alert=self.alert)
         return code, out.getvalue() + err.getvalue()
 
     def sent(self):
@@ -230,6 +232,24 @@ class Heads(unittest.TestCase):
         self.busy(NOW + datetime.timedelta(minutes=12), 4)                  # room for one in the passes below
         self.tick(NOW + datetime.timedelta(minutes=16))
         self.assertEqual(self.sent(), [('feature-1', A)])
+
+    def test_the_pass_and_its_run_cap_go_through_the_owners_login_with_auth_by_owner(self):
+        # with authByOwner kick.py's api is a ByOwner, which has only the calls it routes: every call of the pass
+        # (the run count too) must be one of them, and reach the login of the repository's owner
+        self.capped()
+        self.cfg.auth_by_owner = {'example-owner': ('example-owner', 'ghAs', '/y')}
+        default = FakeApi(NOW)
+        logins = {('tokenFile', '/x'): default, ('ghAs', '/y'): self.api}
+        api = kick.ByOwner(self.cfg, lambda kind, path: logins[(kind, path)])
+        self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 6)])
+        self.tick(NOW, api=api)
+        t = NOW + datetime.timedelta(minutes=10)
+        self.busy(t, 4)
+        code, out = self.tick(t, api=api)
+        self.assertEqual((code, [s[0] for s in self.sent()]), (0, ['feature-1']), out)
+        self.assertIn('4 without a run held by the run cap', out)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 2)
+        self.assertEqual(default.calls, [])
 
     def test_two_entries_of_one_repository_share_one_count_a_tick(self):
         # GitHub's list may lag: the second entry counts the first one's dispatches itself, with no call of its own
@@ -639,6 +659,10 @@ class RedCheck(unittest.TestCase):
                                                  'Heads.test_a_low_rest_budget_stops_the_dispatches_of_a_pass'),
             'GraphQL headers kept apart': ('github', "dict(variables)}, GRAPHQL_BUDGET)", "dict(variables)})",
                                            'Heads.test_token_api_keeps_the_graphql_budget_out_of_the_rest_one'),
+            'authByOwner routes the run count': (
+                'kick', "    graphql, runs_created = _routed('graphql'), _routed('runs_created')",
+                "    graphql = _routed('graphql')",
+                'Heads.test_the_pass_and_its_run_cap_go_through_the_owners_login_with_auth_by_owner'),
             'graphql errors': ('github', '    if errors:\n        text', '    if False:\n        text',
                                'Heads.test_a_graphql_error_answer_is_an_error_not_an_empty_list'),
         })
