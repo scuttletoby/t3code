@@ -70,7 +70,7 @@ class TestedStep(unittest.TestCase):
         out = self.dir / 'output'
         out.write_text('')
         full = {'EVENT': '', 'BASE_REF': '', 'PR_HEAD': '', 'RUN_REF': '', 'DEFAULT_BRANCH': 'main', 'REF': '',
-                'HEAD_RUN': 'false', 'RESOLVED': '', 'PR_BASE': '', 'RUN_SHA': '', 'TOOLING': 'all', **env}
+                'HEAD_RUN': 'false', 'RESOLVED': '', 'PR_BASE': '', 'RUN_SHA': '', 'TIER': 'full', **env}
         r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step('changes', 'Tested main')['run']],
                            cwd=cwd or self.repo.path, env={**BASE_ENV, **GIT_ENV, **full, 'GITHUB_OUTPUT': str(out)},
                            capture_output=True, text=True)
@@ -90,14 +90,14 @@ class TestedStep(unittest.TestCase):
         o = self.run_step(checkout=self.repo.head, EVENT='pull_request', BASE_REF='main', PR_HEAD=self.repo.head)
         self.assertEqual(o, {'tested_main': ''})
 
-    def test_pull_request_that_ran_only_some_tooling_tests_records_none(self):
-        # #1390 tier 1: a selected run is no full run of that main commit, so the conveyor must not count it as one.
+    def test_a_cheap_pull_request_run_records_none(self):
+        # #1858: a push runs the cheap tier, no full run of that main commit, so the conveyor must not count it as one.
+        # The full run (fork:merge-ready) records it, though it ran only the affected tooling tests.
         args = dict(EVENT='pull_request', BASE_REF='main', PR_HEAD=self.repo.head, RUN_REF='refs/pull/7/merge',
                     RUN_SHA=self.repo.merge)
-        self.assertEqual(self.run_step(TOOLING='["fork-kit/x/tests/x.test.py"]', **args), {'tested_main': ''})
-        self.assertEqual(self.run_step(TOOLING='[]', **args), {'tested_main': ''})
-        self.assertEqual(self.run_step(TOOLING='all', **args), {'tested_main': self.repo.main})
-        self.assertEqual(self.run_step(TOOLING='', **args), {'tested_main': self.repo.main})
+        self.assertEqual(self.run_step(TIER='cheap', **args), {'tested_main': ''})
+        self.assertEqual(self.run_step(TIER='full', **args), {'tested_main': self.repo.main})
+        self.assertEqual(self.run_step(TIER='', **args), {'tested_main': self.repo.main})
 
     def test_stacked_pull_request_records_none(self):
         o = self.run_step(EVENT='pull_request', BASE_REF='other', PR_HEAD=self.repo.head)
@@ -191,7 +191,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(changes['outputs']['tested_main'], '${{ steps.tested.outputs.tested_main }}')
         self.assertEqual(tested['env']['RESOLVED'], '${{ steps.resolve.outputs.sha }}')
         self.assertEqual(tested['env']['PR_BASE'], '${{ steps.resolve.outputs.pr_base }}')
-        self.assertEqual(tested['env']['TOOLING'], "${{ steps.tooling.outputs.tooling || 'all' }}")
+        self.assertEqual(tested['env']['TIER'], "${{ steps.tooling.outputs.tier || 'full' }}")
         self.assertLess(names.index('Tooling tests to run'), names.index('Tested main'))
         self.assertIn('pr_base=', step('changes', 'Resolve the commit to test')['run'])
         post = step('fork_ci_result', 'Tested main')
