@@ -2,4 +2,4 @@
 - Why: carry a trusted result from a push to the train, main and release instead of testing the same inputs again (#1858, #1390).
 - Setting: none (a project config, `.github/check-record.json`, turns it on; `enabled: false` turns it off)
 - Default: off (no config, no caller in this repository yet)
-- PR: [#0](https://github.com/scuttletoby/t3code/pull/0)
+- PR: [#1977](https://github.com/scuttletoby/t3code/pull/1977)
