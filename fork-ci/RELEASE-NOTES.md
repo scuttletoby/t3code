@@ -13,6 +13,22 @@ nothing.
 
 ## After ci/v14
 
+### check-record: `write` and `plan` create the folder of `--out`
+
+Before, an `--out` in a folder nothing had made yet (such as `$RUNNER_TEMP/check-record/record.json`) failed the step
+with `FileNotFoundError`. Both commands now create the folder first.
+
+**Upgrade**: nothing. A caller that made the folder itself for an older pin may drop that step.
+
+### check-record: no reuse after a fast-forward landing; `compare` keeps a record's part names on one line
+
+`plan` no longer trusts a pull request record whose head reached the base branch by a fast-forward: that head is one of
+the base's first parents, so where its commits began is unknown, and a changed record writer in an earlier push of the
+pull request could otherwise pass. `compare` puts a record's part names on one log line, as `plan` already did. The
+README now asks for the record writer's own job on every event, not only on a dispatch.
+
+**Upgrade**: nothing. A caller that writes records outside a job of their own should move `write` into one.
+
 ### pr-queue and head-check: `small_change`, no lens for a small change off the critical paths (#1966)
 
 The optional `review.small_change` (`{"max_lines": N}`) makes a change of at most N changed lines (added plus deleted,
