@@ -2207,6 +2207,25 @@ class Filler:
                      f'no fix-red writer for {str(head)[:7]} (a new head gets one)')
         return out
 
+    def repair_answer(self, repo, n, head):
+        """(why no writer may start on red PR n, '') while another PR fixes the same failure, else (None, what its
+        writer should know), from `gardener repair ask` (config `repairs`; fork-kit/gardener/README.md, Repair record).
+        No answer, or one that cannot be read, holds nothing."""
+        c = self.cfg.get('repairs')
+        if not isinstance(c, dict) or not c.get('project') or not same_repo(repo, self.cfg.get('repo')):
+            return None, ''
+        code, out = self.w.run([expand(c.get('gardener') or 'gardener'), 'repair', 'ask', '--project',
+                                str(c['project']), '--pr', str(n), '--head', head, '--follower', self.ci_check(repo)])
+        try:
+            got = json.loads(out)
+            why, advice = str(got['why'])[:400], [str(x)[:400] for x in got['advice']][:10]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            self.note('repairs', f'gardener repair ask gave no answer (exit {code}): no red PR is held')
+            return None, ''
+        if code == 3 and got.get('verdict') == 'held':
+            return f'held: {why}', ''
+        return None, ''.join(f'- {x}\n' for x in advice)
+
     def queue_fix_red(self, children):
         """A red PR never waits silently: when an item waits for PR n to go green, the newest run of the CI check
         on n's head failed, and nobody works on n, one writer item fix-red-<n>-<head7> is queued for that head
@@ -2301,6 +2320,11 @@ class Filler:
                 self.note('fix-red/brief', f'not queueing fix-red writers: the brief template fixRed.brief '
                           f'({template}) is missing (an absolute path is needed)')
                 continue
+            held, advice = self.repair_answer(repo, n, head)
+            if held:
+                stuck[sk] = {'head': head, 'why': held}
+                self.note(key, f'not queueing a fix-red writer for {pr}: {held}')
+                continue
             prios = [x for x in [num(w[2] if w[2] is not None else 0) for w in ws] + lens_prios if x is not None]
             priority = max(num(fr.get('priority')) or 0, max(prios) + 1 if prios else 0)
             labels = ', '.join(w[0] for w in ws)
@@ -2311,7 +2335,8 @@ class Filler:
             brief = os.path.join(self.q, 'briefs', iid + '.md')
             os.makedirs(os.path.dirname(brief), exist_ok=True)
             with open(brief + '.tmp', 'w') as f:
-                f.write(FIX_RED_KEYS.sub(lambda mt: vals[mt.group(1)], text))
+                f.write(FIX_RED_KEYS.sub(lambda mt: vals[mt.group(1)], text) +
+                        (f'\nKnown about these failures (gardener repair record):\n{advice}' if advice else ''))
             os.replace(brief + '.tmp', brief)
             item = {'id': iid, 'title': f'Fix the red CI of {self.pr_label(n, repo)} ({head[:7]})', 'kind': 'writer',
                     'pr': n, 'brief': brief, 'priority': priority,
@@ -2476,6 +2501,12 @@ class Filler:
                 self.note(f'autostep/{n}', f'autostep #{n}: {t} {head[:7]} waits: {", ".join(others[:3])} '
                           'still in flight for it')
                 continue
+            advice = ''
+            if t == 'fix':
+                held, advice = self.repair_answer(a['repository'], n, head)
+                if held:
+                    self.note(f'autostep/{n}', f'autostep #{n}: fix {head[:7]} waits: {held}')
+                    continue
             if t == 'label':
                 label = a['labels']['ready']
                 why = self.label_problem(a, n, head)
@@ -2502,7 +2533,8 @@ class Filler:
                     path = os.path.join(self.q, 'briefs', it['id'] + '.md')
                     os.makedirs(os.path.dirname(path), exist_ok=True)
                     with open(path + '.tmp', 'w') as f:
-                        f.write(text)
+                        f.write(text + (f'\nKnown about these failures (gardener repair record):\n{advice}'
+                                        if advice else ''))
                     os.replace(path + '.tmp', path)
                     it['brief'] = path
                     with contextlib.suppress(FileNotFoundError):   # wanted again: no longer cancelled

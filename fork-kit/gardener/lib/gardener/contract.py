@@ -18,7 +18,9 @@ It prints its findings to stdout, one JSON object per line, and exits 0 (with or
    "fix": "how to fix it (a hint)"}
 
 `id` (a dotted name: letters, digits, `.`, `_`, `-`, at most 100) and `text` are required, `severity` is one of
-error, warn, info, `where` and `fix` are optional strings; no other keys. A check changes nothing unless "fix" is true, and then only what its README says. Empty lines are
+error, warn, info, `where`, `fix` and `key` are optional strings; no other keys. `key` (added later in version 1) is
+the finding's stable name in the repair record (gardener.repairs), for a check that has several findings of one id in
+one place. A check changes nothing unless "fix" is true, and then only what its README says. Empty lines are
 ignored; anything else on stdout (a line that is not such an object), an exit code other than 0, more than
 MAX_OUTPUT bytes or a run past its timeout makes the whole check one failed-check finding: the runner never trusts
 part of a broken check's output. stderr (its last 4 KiB) is kept only for the local report and log, never the issue.
@@ -29,7 +31,7 @@ import json, re, sys
 
 VERSION = 1
 SEVERITIES = ('error', 'warn', 'info')
-KEYS = ('id', 'severity', 'where', 'text', 'fix')
+KEYS = ('id', 'severity', 'where', 'text', 'fix', 'key')
 MAX_OUTPUT = 256 << 10      # bytes of stdout; the runner stops reading (and the check) after this
 MAX_FINDINGS = 200          # per check; more are folded into one finding
 MAX_TEXT = 2000             # per field, in characters
@@ -51,7 +53,7 @@ def parse_finding(line):
         raise ValueError('"id" must be a dotted name (letters, digits, ".", "_", "-")')
     if obj.get('severity') not in SEVERITIES:
         raise ValueError(f'"severity" must be one of {", ".join(SEVERITIES)}')
-    for key in ('where', 'fix'):
+    for key in ('where', 'fix', 'key'):
         if not isinstance(obj.get(key, ''), str):
             raise ValueError(f'"{key}" must be a string')
     return {k: (obj.get(k) or '')[:MAX_TEXT] for k in KEYS}
@@ -68,8 +70,8 @@ def read_context(stream=None):
     return ctx
 
 
-def emit(id, severity, text, where='', fix='', out=None):
+def emit(id, severity, text, where='', fix='', out=None, key=''):
     """Print one finding line."""
     assert severity in SEVERITIES
-    print(json.dumps({'id': id, 'severity': severity, 'where': where, 'text': text, 'fix': fix},
-                     ensure_ascii=False), file=out or sys.stdout, flush=True)
+    print(json.dumps({'id': id, 'severity': severity, 'where': where, 'text': text, 'fix': fix,
+                      **({'key': key} if key else {})}, ensure_ascii=False), file=out or sys.stdout, flush=True)
