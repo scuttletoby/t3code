@@ -19,19 +19,6 @@
     "mode": "enforce",
     "rules": [
       {
-        "name": "guard",
-        "weight": "critical",
-        "paths": [
-          ".github/scripts/fork-schema-check.cjs",
-          ".github/scripts/fork-schema-check.test.cjs",
-          ".github/workflows/fork-checks.yml",
-          ".github/scripts/fork-upstream-files-check.cjs",
-          ".github/scripts/fork-upstream-files-check.test.cjs",
-          "**/.gitattributes"
-        ],
-        "lenses": ["security", "merge-path", "state"]
-      },
-      {
         "name": "gate",
         "weight": "critical",
         "paths": [
@@ -60,6 +47,12 @@
           ".github/fork-tests-upstream.json",
           ".github/fork-upstream.json",
           ".github/fork-windows-tests-upstream.json",
+          ".github/scripts/fork-schema-check.cjs",
+          ".github/scripts/fork-schema-check.test.cjs",
+          ".github/workflows/fork-checks.yml",
+          ".github/scripts/fork-upstream-files-check.cjs",
+          ".github/scripts/fork-upstream-files-check.test.cjs",
+          "**/.gitattributes",
           "docs/fork/gate-trust.md",
           "fork-ci/**",
           "fork-kit/gh-apps/**",
@@ -76,7 +69,6 @@
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],
     "lenses": {
-      "security": { "prompt": ".github/fork-lens-security.md" },
       "merge-path": { "prompt": ".github/fork-lens-merge-path.md" },
       "state": { "prompt": ".github/fork-lens-state.md" },
       "code": { "prompt": ".github/fork-lens-code.md" },

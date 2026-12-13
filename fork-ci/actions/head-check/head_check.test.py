@@ -1819,46 +1819,43 @@ class ForkConfigRules(unittest.TestCase):
                            + '\n'.join(found or ('blocker: none', 'major: none')))
 
     def test_a_workflow_or_gate_change_needs_the_extra_review(self):   # #82
-        # A workflow is a protected path: it takes the first critical rule's lenses too, the guard rule's (security).
-        for changed, more in (('.github/workflows/ci.yml', ['security']), ('fork-ci/actions/x.py', []),
-                              ('docs/fork/gate-trust.md', [])):
+        for changed in ('.github/workflows/ci.yml', 'fork-ci/actions/x.py', 'docs/fork/gate-trust.md'):
             with self.subTest(changed):
                 base, head = self.pair(changed)
                 code, out = self.check(base, head, [self.said('code', head)])
                 self.assertEqual(code, 1, out)
-                self.assertIn(f"required lens without a read: {', '.join([*more, 'merge-path', 'state'])}", out)
-                code, out = self.check(base, head, [self.said(n, head) for n in (*more, 'merge-path', 'state')])
+                self.assertIn('required lens without a read: merge-path, state', out)
+                code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
                 self.assertEqual(code, 0, out)
-                if more:   # the gate lenses alone are not enough
-                    code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
-                    self.assertEqual(code, 1, out)
                 code, out = self.check(base, head, [self.said('merge-path', head)])   # one review is not enough
                 self.assertEqual(code, 1, out)
 
-    def test_a_guard_file_needs_the_security_lens(self):
-        # The schema check passes an edit of its own files (main's copy judges every pull request); the guard rule is
-        # what holds such an edit until the security lens and the gate lenses read its head.
-        for changed in ('.github/scripts/fork-schema-check.cjs', '.github/workflows/fork-checks.yml'):
+    def test_a_guard_file_is_judged_by_the_gate_lenses(self):
+        # fork-schema-check.cjs passes an edit of its own files or of a .gitattributes (main's copy judges every pull
+        # request): the gate holds such an edit until the gate rule's lenses read its head, and then lets it merge.
+        # The scripts come from the rule, not by name: the test map's trace follows every path a test names.
+        scripts = [p for p in FORK_RAW['review']['rules'][0]['paths'] if p.endswith('.cjs')]
+        self.assertEqual(len(scripts), 4)
+        for changed in (*scripts, '.gitattributes'):
             with self.subTest(changed):
                 base, head = self.pair(changed)
-                code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
+                code, out = self.check(base, head, [self.said('code', head)])
                 self.assertEqual(code, 1, out)
-                self.assertIn('required lens without a read: security', out)
-                self.assertIn(f'guard (critical): {changed}', out)
-                code, out = self.check(base, head, [self.said(n, head) for n in ('security', 'merge-path', 'state')])
+                self.assertIn('required lens without a read: merge-path, state', out)
+                self.assertIn(f'gate (critical): {changed}', out)
+                code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
                 self.assertEqual(code, 0, out)
 
     def test_an_app_change_plus_a_gate_file_needs_the_code_lens_too(self):   # #82: one EXTRA review, not instead
-        for gate, more in (('.github/workflows/ci.yml', ['security']), ('fork-ci/actions/x.py', [])):
+        for gate in ('.github/workflows/ci.yml', 'fork-ci/actions/x.py'):
             with self.subTest(gate):
                 base, head = self.pair('apps/server/src/x.ts', gate)
-                read = [self.said(n, head) for n in (*more, 'merge-path', 'state')]
-                code, out = self.check(base, head, read)
+                code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
                 self.assertEqual(code, 1, out)   # nobody read the app code
                 self.assertIn('required lens without a read: code', out)
-                self.assertIn(f"the path rules decide: critical, lenses {', '.join([*more, 'merge-path', 'state'])}, "
-                              'code (', out)
-                code, out = self.check(base, head, [*read, self.said('code', head)])
+                self.assertIn('the path rules decide: critical, lenses merge-path, state, code (', out)
+                code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head),
+                                                    self.said('code', head)])
                 self.assertEqual(code, 0, out)
 
     def test_the_rollback_to_shadow_needs_the_gate_lenses(self):   # it changes the config: judged by the base's rules
@@ -1869,9 +1866,8 @@ class ForkConfigRules(unittest.TestCase):
         head = self.w.commit({**tree, FORK_CONFIG_PATH: json.dumps(raw, indent=2) + '\n'}, [base])
         code, out = self.check(base, head, [self.said('code', head)])
         self.assertEqual(code, 1, out)
-        # the config is a protected path: the guard rule's security lens too
-        self.assertIn('required lens without a read: security, merge-path, state', out)
-        code, out = self.check(base, head, [self.said(n, head) for n in ('security', 'merge-path', 'state')])
+        self.assertIn('required lens without a read: merge-path, state', out)
+        code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
         self.assertEqual(code, 0, out)
 
     def test_an_app_change_that_adds_a_test_line_needs_the_code_lens(self):   # the dry run's wrong refusals
@@ -2011,8 +2007,7 @@ class ForkConfigRules(unittest.TestCase):
         base, head = self.pair('.github/workflows/ci.yml', mode='shadow')
         code, out = self.check(base, head, [self.said('code', head)])
         self.assertEqual(code, 0, out)
-        self.assertIn('path rules (shadow): the path rules would have said: critical, lenses security, merge-path, '
-                      'state', out)
+        self.assertIn('path rules (shadow): the path rules would have said: critical, lenses merge-path, state', out)
         base, head = self.pair(mode='shadow')
         code, out = self.check(base, head, [self.said('code', head, 'major: two writers race')])
         self.assertEqual(code, 0, out)

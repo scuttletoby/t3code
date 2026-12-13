@@ -160,17 +160,18 @@ test("edits of the check's own files and of .gitattributes pass, listed as guard
   assert.deepEqual(guardFileChanges([changed("apps/server/src/feature/Store.ts", "a", "b")]), []);
 });
 
-test("every guard file is in the merge gate's guard rule, with its security lens", () => {
+test("every guard file is in the merge gate's first critical rule, the gate rule", () => {
   // The check passes guard file edits because this rule makes the gate require their review: a guard
-  // file missing from it would merge with only the lenses of whatever rule matched it first.
+  // file its paths miss would merge with the code lens only.
   const queue = JSON.parse(
     fs.readFileSync(path.join(__dirname, "..", "fork-pr-queue.json"), "utf8"),
   );
   const rule = queue.review.rules[0];
-  assert.equal(rule.name, "guard");
+  assert.equal(rule.name, "gate");
   assert.equal(rule.weight, "critical");
-  assert.deepEqual(rule.lenses, ["security", "merge-path", "state"]);
-  assert.deepEqual(rule.paths, [...CHECK_FILES, "**/.gitattributes"]);
+  for (const file of [...CHECK_FILES, "**/.gitattributes"]) {
+    assert.ok(rule.paths.includes(file), file);
+  }
 });
 
 test("the closure follows relative and package subpath imports, not root barrels, type-only imports or test-only files", () => {

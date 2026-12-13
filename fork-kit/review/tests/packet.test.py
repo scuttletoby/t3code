@@ -103,8 +103,7 @@ class Packet(unittest.TestCase):
         self.git('config', 'maintenance.auto', 'false')   # newer git flakes on its auto clean-up in a temp repo
         self.git('config', 'gc.auto', '0')
         for rel in ('.github/fork-pr-queue.json', '.github/fork-review-kit.json', '.github/fork-lens-code.md',
-                    '.github/fork-lens-state.md', '.github/fork-lens-merge-path.md', '.github/fork-lens-approach.md',
-                    '.github/fork-lens-security.md'):
+                    '.github/fork-lens-state.md', '.github/fork-lens-merge-path.md', '.github/fork-lens-approach.md'):
             os.makedirs(os.path.dirname(os.path.join(self.repo, rel)), exist_ok=True)
             shutil.copyfile(os.path.join(REPO, rel), os.path.join(self.repo, rel))
         self.put('src/a.py', lines(200))
@@ -269,7 +268,7 @@ class Packet(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIsNone(text)
         self.assertIn("no lens 'nope'", r.stderr)
-        self.assertIn('approach, code, merge-path, security, state', r.stderr)
+        self.assertIn('approach, code, merge-path, state', r.stderr)
 
     def test_a_base_the_clone_lacks_writes_no_packet(self):
         self.answers[PR_KEY] = self.pr(self.head, base='c' * 40)

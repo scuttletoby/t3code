@@ -16,8 +16,8 @@ const SCHEMA_ROOTS = [
 
 // The check's own files. A PR's copy of them never judges that PR (fork-checks.yml runs main's copy,
 // on pull_request_target), so an edit of them passes here, listed as a guard file. The merge gate's
-// "guard" rule (.github/fork-pr-queue.json) then requires its security, merge-path and state lenses,
-// so no edit weakens the check unread. Keep the two lists the same (the test pins them).
+// "gate" rule (.github/fork-pr-queue.json) then requires its lenses, so no edit weakens the check
+// unread. That rule's paths must list every file here (the test pins it).
 const CHECK_FILES = [
   ".github/scripts/fork-schema-check.cjs",
   ".github/scripts/fork-schema-check.test.cjs",
@@ -1003,9 +1003,8 @@ function main(argv) {
   }
   if (guardFiles.length > 0) {
     console.log(
-      "Guard files changed: the merge gate requires their critical review (the guard rule of " +
-        ".github/fork-pr-queue.json, with its security lens). This check ran main's copy, " +
-        "never this branch's:",
+      "Guard files changed: the merge gate requires their critical review (the gate rule of " +
+        ".github/fork-pr-queue.json). This check ran main's copy, never this branch's:",
     );
     for (const file of guardFiles) console.log(`- ${file}`);
   }
