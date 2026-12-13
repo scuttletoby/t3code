@@ -9,6 +9,7 @@ import {
   CommandId,
   type EnvironmentId,
   MessageId,
+  type OrchestrationV2ServerCommand,
   OrchestratorMcpClientRequestId,
   OrchestratorMcpDelegateTaskInput,
   ProviderInstanceId,
@@ -22,12 +23,14 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { McpSchema } from "effect/ai";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { ServerConfig } from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -39,6 +42,7 @@ import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
 import * as PacingExemption from "./pacingExemption.ts";
+import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
 export const FILLER_DELEGATE_PATH = "/api/fork/delegate";
 /** One short message to the parent (the filler's idle alarm), sent as the wake is. */
@@ -54,6 +58,11 @@ const MEMORY_READ_TIMEOUT = Duration.seconds(3);
 const MEMORY_ENVIRONMENTS_MAX = 32;
 /** The longest notify text; a longer one is cut. */
 export const NOTIFY_TEXT_MAX = 1500;
+/** In the server's state folder: notify messages that wait for an agent slot (sent once one frees, kept over a
+ * restart). An alert is never dropped because the slots are full. */
+export const HELD_NOTIFIES_FILE = "fork-held-notifies.json";
+/** The most notify messages held at once, for all parents; one more is refused (503), never an accepted one dropped. */
+const HELD_NOTIFIES_MAX = 200;
 
 /** One namespace per parent thread: the same request id gives the same task after a restart. */
 const fillerNamespace = (threadId: string) => `slot_filler:${threadId}`;
@@ -216,12 +225,15 @@ export interface FillerWorld {
     parent: FillerParent,
     task: OrchestratorMcpDelegateTaskInput,
   ) => Effect.Effect<StartAnswer>;
-  /** Sends the wake once per request id and window ("sent" also when sent before); "no_slot": not sent. */
+  /**
+   * Sends the wake once per request id and window ("sent" also when sent before). "held": no agent slot now; kept
+   * on disk and sent once one frees. "failed": not sent, and not on disk either, so the caller must ask again.
+   */
   readonly wake: (
     parent: FillerParent,
     requestId: string,
     text: string,
-  ) => Effect.Effect<"sent" | "no_slot">;
+  ) => Effect.Effect<"sent" | "held" | "failed">;
   /** The start's wake that still has a run to come or going, else a new one, up to START_WAKES_MAX in a window. */
   readonly wakeForStart: (
     parent: FillerParent,
@@ -336,9 +348,11 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
   return yield* settle(answer);
 });
 
-/** One message to the parent, through the wake (queued after its run, once per request id, the slot gate's admission). */
+/** One message to the parent, through the wake (queued after its run, once per request id, the slot gate's admission).
+ * "held": no slot now, kept and sent when one frees. */
 export type NotifyAnswer =
   | { readonly type: "sent" }
+  | { readonly type: "held" }
   | Extract<StartAnswer, { readonly type: "refused" }>;
 
 const notifyRefused = (code: string, message: string): NotifyAnswer => ({
@@ -361,9 +375,9 @@ export const runFillerNotify = Effect.fn("FillerDelegate.notify")(function* (
     );
   }
   const sent = yield* world.wake(parent, input.requestId, text);
-  return sent === "sent"
-    ? ({ type: "sent" } as const)
-    : notifyRefused("slots_full", "no agent slot is free to give the parent a run; nothing sent");
+  return sent === "failed"
+    ? notifyRefused("orchestration_error", "the message could not be sent or kept; nothing sent")
+    : ({ type: sent } as const);
 });
 
 const FailureJson = Schema.fromJsonString(
@@ -588,12 +602,23 @@ const handleNotify = Effect.fn("FillerDelegate.handleNotify")(function* (
     });
   }
   const answer = yield* runFillerNotify(world, input.value);
+  // "sent" means T3 has it: a held one is sent when a slot frees (older clients read only `state`).
   if (answer.type === "sent") return json(200, { state: "sent" });
-  return json(answer.code === "parent_missing" ? 404 : answer.code === "bad_request" ? 400 : 409, {
-    state: "refused",
-    code: answer.code,
-    message: answer.message,
-  });
+  if (answer.type === "held") return json(200, { state: "sent", held: true });
+  return json(
+    answer.code === "parent_missing"
+      ? 404
+      : answer.code === "bad_request"
+        ? 400
+        : answer.code === "orchestration_error"
+          ? 503
+          : 409,
+    {
+      state: "refused",
+      code: answer.code,
+      message: answer.message,
+    },
+  );
 });
 
 /** Each link's id, name and status only: never its addresses or access. A failed listing is a 503, so the caller
@@ -807,6 +832,14 @@ const wakeIds = (parent: FillerParent, requestId: string, window: number, nth: n
   };
 };
 
+type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
+
+/** The ids a held message goes under when T3 rejected the ones before: its own, with which resend it is. */
+const resendIds = (ids: Pick<MessageDispatch, "commandId" | "messageId">, nth: number) => ({
+  commandId: CommandId.make(`${ids.commandId}:resend-${nth}`),
+  messageId: MessageId.make(`${ids.messageId}:resend-${nth}`),
+});
+
 /** One message to the parent through the slot gate; null: no slot, not sent. */
 const sendWake = Effect.fn("FillerDelegate.sendWake")(function* (
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "dispatch">,
@@ -921,12 +954,19 @@ const letGoLeftHeld = (threads: Threads, inUse: InUse, threadId: ThreadId) =>
     (effect) => keepTrying(effect, threadId),
   );
 
+/** Notify messages: sent through the slot gate, or held (`WorkerWakeSlots`) until a slot frees. */
+interface Notifies {
+  readonly send: (command: MessageDispatch) => Effect.Effect<WorkerWakeSlots.SendOutcome>;
+  readonly held: () => ReadonlyArray<MessageDispatch>;
+}
+
 /** The route's world: this server's delegate_task, its thread store, the slot gate for the wake. */
 const makeWorld = (
   threads: Threads,
   receipts: Pick<CommandReceiptStore.CommandReceiptStoreV2["Service"], "getByCommandId">,
   gate: Option.Option<SlotGate.SlotGate["Service"]>,
   inUse: InUse,
+  notifies: Notifies,
 ): FillerWorld => ({
   // A failed read is "none": the start then goes through delegate_task, whose own replay still holds.
   existing: Effect.fn("FillerDelegate.existing")(
@@ -1016,11 +1056,39 @@ const makeWorld = (
       const window = Math.floor((yield* Clock.currentTimeMillis) / WAKE_WINDOW_MS);
       const ids = wakeIds(parent, requestId, window, 0);
       const sent = yield* receipts.getByCommandId(ids.commandId);
-      if (Option.isSome(sent) && sent.value.status !== "rejected") return "sent" as const;
-      const given = yield* sendWake(threads, gate, parent, ids, text, "queue_after_active");
-      return given === null ? ("no_slot" as const) : ("sent" as const);
+      if (Option.isSome(sent)) {
+        if (sent.value.status !== "rejected") return "sent";
+        // Rejected while held: it still waits, or went under a fresh id. Held first: it leaves only once sent.
+        if (notifies.held().some((one) => one.commandId === ids.commandId)) return "held";
+        for (let nth = 1; nth <= WorkerWakeSlots.RESENDS_MAX; nth++) {
+          const resent = yield* receipts.getByCommandId(resendIds(ids, nth).commandId);
+          if (Option.isNone(resent)) break;
+          if (resent.value.status !== "rejected") return "sent";
+        }
+        // Else that id never sent, and is not held now: its sender is told.
+        return "failed";
+      }
+      // The holder asks the slot gate (keeping the run's slot), else keeps it in its file. Asked again: held once.
+      const outcome = yield* notifies.send({
+        type: "message.dispatch",
+        ...ids,
+        threadId: parent.threadId,
+        text,
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      if (outcome.type === "sent" || outcome.type === "held") return outcome.type;
+      if (outcome.type === "send_failed")
+        yield* Effect.logWarning("sending a notify message failed; its sender was told", {
+          threadId: parent.threadId,
+          commandId: ids.commandId,
+          cause: outcome.cause,
+        });
+      return "failed";
     },
-    Effect.orElseSucceed(() => "no_slot" as const),
+    Effect.orElseSucceed(() => "failed" as const),
   ),
   wakeForStart: Effect.fn("FillerDelegate.wakeForStart")(
     function* (parent: FillerParent, requestId: string, text: string) {
@@ -1149,11 +1217,44 @@ export const layerRoutes = Layer.unwrap(
     const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
     const links = yield* PeerLinks.PeerLinks;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const config = yield* ServerConfig;
+    const path = yield* Path.Path;
     const inUse: InUse = new Set();
-    const world = makeWorld(threads, receipts, gate, inUse);
+    const notifies = yield* WorkerWakeSlots.makeWorkerWakeSlots({
+      orchestrator: { dispatch: threads.dispatch },
+      gate,
+      threadOf: (threadId) =>
+        threads
+          .getThreadShell(threadId)
+          .pipe(
+            Effect.map((shell) =>
+              shell === null || shell.deletedAt !== null || shell.archivedAt !== null
+                ? null
+                : { instanceId: ProviderInstanceId.make(shell.providerInstanceId) },
+            ),
+          ),
+      questionOpen: () => Effect.succeed(true),
+      compactionDue: () => Effect.succeed(false),
+      holds: (command) => command.commandId.startsWith("slot-filler:wake:"),
+      kind: "notify message",
+      refusesUnsaved: { max: HELD_NOTIFIES_MAX },
+      resendAs: (command, nth) => ({ ...command, ...resendIds(command, nth) }),
+      store: yield* WorkerWakeSlots.fileStore(
+        path.join(config.stateDir, HELD_NOTIFIES_FILE),
+        "held notify messages",
+      ),
+    });
+    const world = makeWorld(threads, receipts, gate, inUse, notifies);
     // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
     // trial that can still roll back. `serve --hold-work` starts nothing.
     if (!(yield* WorkAdmission).heldFromBoot) {
+      // The held notify messages, every 5 s as the held question wakes (a stop waits for a send's file write).
+      yield* forkParked(
+        Effect.uninterruptible(notifies.retry).pipe(
+          Effect.andThen(Effect.sleep(WorkerWakeSlots.HELD_WAKE_RETRY)),
+          Effect.forever,
+        ),
+      );
       yield* forkParked(
         projections.getRecoveryThreadIds("runtime").pipe(
           Effect.tapError((cause) =>
