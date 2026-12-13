@@ -8,7 +8,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-loader = SourceFileLoader('user_install', os.path.join(KIT, 'sbin', 'checkout-cleanup-user-install'))
+loader = SourceFileLoader('user_install', os.path.join(KIT, 'bin', 'checkout-cleanup-user-install'))
 tool = module_from_spec(spec_from_loader('user_install', loader))
 loader.exec_module(tool)
 

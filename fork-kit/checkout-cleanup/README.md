@@ -18,15 +18,15 @@ checkout-cleanup run [--config FILE]             # delete, log, warn on low disk
 A checkout is a folder with a `.git`, at most `depth` levels below a root. It goes only when **all** of this holds;
 every other one is printed with the reason it stays.
 
-| Must hold          | How it is read                                                                                                                                                                                                       |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| its thread is over | every T3 thread that works in it was settled, archived or deleted `days` or more ago, has no run under way and no enabled scheduled task; no T3 project lives in it                                                    |
-| it is not in use   | no file in it changed and no git command worked in it for `days` (also when the thread is known); no process has its working folder in it (on Windows: it can be renamed)                                             |
-| no changes         | `git status` is empty, no file is hidden from it, no merge or rebase is unfinished, and every ignored file is one a build makes again (`regenerable`): an ignored `.env` keeps it                                     |
+| Must hold          | How it is read                                                                                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| its thread is over | every T3 thread that works in it was settled, archived or deleted `days` or more ago, has no run under way and no enabled scheduled task; no T3 project lives in it                                                       |
+| it is not in use   | no file in it changed and no git command worked in it for `days` (also when the thread is known); no process has its working folder in it (on Windows: it can be renamed)                                                 |
+| no changes         | `git status` is empty, no file is hidden from it, no merge or rebase is unfinished, and every ignored file is one a build makes again (`regenerable`): an ignored `.env` keeps it                                         |
 | all pushed         | a remote on another machine has every commit of every branch and tag **right now** (`git ls-remote`, not the stale `origin/x`). GitHub's answer holds pull request heads, so a branch deleted after a squash merge counts |
-| no stash           | clone: no stash entry. Worktree: none made on its branch                                                                                                                                                             |
-| nobody needs it    | no worktree hangs off it, no clone in the roots borrows its objects, it is not locked, has no submodule and no other git folder inside                                                                                |
-| it may be deleted  | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                    |
+| no stash           | clone: no stash entry. Worktree: none made on its branch                                                                                                                                                                  |
+| nobody needs it    | no worktree hangs off it, no clone in the roots borrows its objects, it is not locked, has no submodule and no other git folder inside                                                                                    |
+| it may be deleted  | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                        |
 
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
 must be pushed. **No answer means keep**: a T3 database, a remote or a folder that cannot be read keeps what it was
@@ -37,15 +37,15 @@ asked about.
 The `checkout-cleanup` section of the [machine file](../common/README.md), or the same shape in a file given with
 `--config` (Windows needs this: the machine file is not read there). [The example](checkout-cleanup.example.json):
 
-| Key           | Default                                  | Meaning                                                                                                                                                    |
-| ------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `roots`       | required                                 | `[{ "path", "depth" }]`: the only folders anything is deleted in; `depth` 1 to 5 (2). One that is, or holds, the home folder is refused                     |
-| `days`        | `2`                                      | 2 or more                                                                                                                                                  |
-| `t3Databases` | `["~/.t3/userdata/state*.sqlite"]`       | where T3 keeps its threads (read only). Each pattern must find a file, or everything is kept; a machine without T3 says `[]`                                |
-| `regenerable` | `node_modules`, `dist`, `.venv`, ...     | names of ignored files and folders that may go; setting it replaces the list (`REGENERABLE` in the tool)                                                   |
-| `minFreeGB`   | `50`                                     | warn under this much free space                                                                                                                            |
-| `diskPaths`   | the home folder's disk; in WSL also `C:` | the disks to look at. A WSL distro's disk is a file on `C:`, so that is the one that fills up                                                              |
-| `stateDir`    | `~/.local/state/fork-kit/checkout-cleanup` | the lock and `cleanup.log`                                                                                                                                 |
+| Key           | Default                                    | Meaning                                                                                                                                 |
+| ------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `roots`       | required                                   | `[{ "path", "depth" }]`: the only folders anything is deleted in; `depth` 1 to 5 (2). One that is, or holds, the home folder is refused |
+| `days`        | `2`                                        | 2 or more                                                                                                                               |
+| `t3Databases` | `["~/.t3/userdata/state*.sqlite"]`         | where T3 keeps its threads (read only). Each pattern must find a file, or everything is kept; a machine without T3 says `[]`            |
+| `regenerable` | `node_modules`, `dist`, `.venv`, ...       | names of ignored files and folders that may go; setting it replaces the list (`REGENERABLE` in the tool)                                |
+| `minFreeGB`   | `50`                                       | warn under this much free space                                                                                                         |
+| `diskPaths`   | the home folder's disk; in WSL also `C:`   | the disks to look at. A WSL distro's disk is a file on `C:`, so that is the one that fills up                                           |
+| `stateDir`    | `~/.local/state/fork-kit/checkout-cleanup` | the lock and `cleanup.log`                                                                                                              |
 
 The low-disk warning (`low-disk`) and what needs a person (`needs-a-person`) go to the log, and through the machine
 file's [alert channel](../common/README.md#the-alert-channel) when there is one (with `--config`: that file's own
@@ -54,8 +54,8 @@ file's [alert channel](../common/README.md#the-alert-channel) when there is one 
 ## Every day
 
 ```sh
-python3 fork-kit/checkout-cleanup/sbin/checkout-cleanup-user-install [--config FILE]     # Linux, WSL, macOS
-py -3 fork-kit\checkout-cleanup\sbin\checkout-cleanup-user-install --config FILE         # Windows
+python3 fork-kit/checkout-cleanup/bin/checkout-cleanup-user-install [--config FILE]     # Linux, WSL, macOS
+py -3 fork-kit\checkout-cleanup\bin\checkout-cleanup-user-install --config FILE         # Windows
 ```
 
 As the user whose checkouts these are, never root. It does a dry run first and installs nothing when the settings are

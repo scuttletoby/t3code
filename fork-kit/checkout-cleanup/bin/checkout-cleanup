@@ -242,7 +242,8 @@ def git_use(git_dir):
     log = os.path.join(git_dir, 'logs', 'HEAD')
     if os.path.exists(log):
         with open(log, encoding='utf-8', errors='surrogateescape') as f:
-            newest = max(newest, *(float(found) for found in re.findall(r'> (\d+) [+-]\d{4}(?:\t|$)', f.read(), re.M)), 0.0)
+            for found in re.findall(r'> (\d+) [+-]\d{4}(?:\t|$)', f.read(), re.M):
+                newest = max(newest, float(found))
     return newest
 
 
@@ -372,7 +373,8 @@ def all_pushed(path, kind, remotes):
     if alone.strip():
         raise Keep(f'unpushed commits ({alone[:10]}{"; " + "; ".join(silent) if silent else ""})')
     if kind == 'clone':
-        for line in git(path, 'for-each-ref', '--format=%(objectname) %(objecttype) %(refname)', 'refs/tags').splitlines():
+        tags = git(path, 'for-each-ref', '--format=%(objectname) %(objecttype) %(refname)', 'refs/tags')
+        for line in tags.splitlines():
             oid, what, ref = line.split(' ', 2)
             if what == 'tag' and oid not in pushed:
                 raise Keep(f'a tag that is not pushed ({ref[len("refs/tags/"):]})')
@@ -616,8 +618,9 @@ class Run:
         gone = os.path.join(os.path.dirname(path), DELETING + os.path.basename(path))
         if os.path.lexists(gone):
             raise Keep(f'{gone} is in the way')
-        common = os.path.normpath(os.path.join(checkout.git_dir, first_line(os.path.join(checkout.git_dir, 'commondir')))) \
-            if checkout.kind == 'worktree' else ''
+        common = ''
+        if checkout.kind == 'worktree':
+            common = os.path.join(checkout.git_dir, first_line(os.path.join(checkout.git_dir, 'commondir')))
         self.guard(path)
         try:
             os.rename(path, gone)
@@ -690,8 +693,8 @@ class Run:
         if WINDOWS:
             env.update({k: os.environ[k] for k in ('PATH', 'SystemRoot') if k in os.environ})
         try:
-            done = subprocess.run(self.cfg.alert['command'], input=alert.redact('\n'.join(lines[:20])), text=True, env=env,
-                                  capture_output=True, timeout=self.cfg.alert['timeoutSeconds'])
+            done = subprocess.run(self.cfg.alert['command'], input=alert.redact('\n'.join(lines[:20])), text=True,
+                                  env=env, capture_output=True, timeout=self.cfg.alert['timeoutSeconds'])
             if done.returncode:
                 self.say(f'alert {event} not sent: the command exited {done.returncode}')
         except (OSError, subprocess.TimeoutExpired) as ex:
