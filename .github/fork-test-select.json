@@ -31,6 +31,7 @@
     ".github/scripts/fork-owned-paths.test.py",
     ".github/scripts/fork-owned-reads.test.py",
     ".github/scripts/fork-pr-queue-workflow.test.py",
+    ".github/scripts/fork-check-record.test.py",
     ".github/scripts/fork-ci-release.test.py",
     ".github/scripts/fork-ci-release-cleanup.test.py",
     ".github/scripts/fork-changes-list.test.cjs",
@@ -1529,6 +1530,11 @@
       "test": ".github/scripts/fork-test-names-check.test.cjs",
       "reads": [".github/**", "docs/fork/tooling-tests.md"],
       "why": "the test-name checker, its allowlist and tooling test rules"
+    },
+    {
+      "test": ".github/scripts/fork-check-record.test.py",
+      "reads": [".github/**", "fork-ci/actions/check-record/**", "fork-ci/actions/git-clean/**"],
+      "why": "the check record config and job, fork-owned-paths.cjs and its list, and the action it wires (its checks of every tracked path read only their names)"
     },
     {
       "test": ".github/scripts/fork-tested-tree.test.py",
