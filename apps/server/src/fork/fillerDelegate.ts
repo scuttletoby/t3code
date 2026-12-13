@@ -830,6 +830,14 @@ const wakeIds = (parent: FillerParent, requestId: string, window: number, nth: n
   };
 };
 
+type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
+
+/** The ids a held message goes under when T3 rejected the ones before: its own, with which resend it is. */
+const resendIds = (ids: Pick<MessageDispatch, "commandId" | "messageId">, nth: number) => ({
+  commandId: CommandId.make(`${ids.commandId}:resend-${nth}`),
+  messageId: MessageId.make(`${ids.messageId}:resend-${nth}`),
+});
+
 /** One message to the parent through the slot gate; null: no slot, not sent. */
 const sendWake = Effect.fn("FillerDelegate.sendWake")(function* (
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "dispatch">,
@@ -944,9 +952,10 @@ const letGoLeftHeld = (threads: Threads, inUse: InUse, threadId: ThreadId) =>
   );
 
 /** Notify messages: sent through the slot gate, or held (`WorkerWakeSlots`) until a slot frees. */
-type SendNotify = (
-  command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
-) => Effect.Effect<WorkerWakeSlots.SendOutcome>;
+interface Notifies {
+  readonly send: (command: MessageDispatch) => Effect.Effect<WorkerWakeSlots.SendOutcome>;
+  readonly held: () => ReadonlyArray<MessageDispatch>;
+}
 
 /** The route's world: this server's delegate_task, its thread store, the slot gate for the wake. */
 const makeWorld = (
@@ -954,7 +963,7 @@ const makeWorld = (
   receipts: Pick<CommandReceiptStore.CommandReceiptStoreV2["Service"], "getByCommandId">,
   gate: Option.Option<SlotGate.SlotGate["Service"]>,
   inUse: InUse,
-  sendNotify: SendNotify,
+  notifies: Notifies,
 ): FillerWorld => ({
   // A failed read is "none": the start then goes through delegate_task, whose own replay still holds.
   existing: Effect.fn("FillerDelegate.existing")(
@@ -1044,10 +1053,20 @@ const makeWorld = (
       const window = Math.floor((yield* Clock.currentTimeMillis) / WAKE_WINDOW_MS);
       const ids = wakeIds(parent, requestId, window, 0);
       const sent = yield* receipts.getByCommandId(ids.commandId);
-      // Rejected: that id can never send, so it is not held either (it would be dropped later, after a "sent").
-      if (Option.isSome(sent)) return sent.value.status === "rejected" ? "failed" : "sent";
+      if (Option.isSome(sent)) {
+        if (sent.value.status !== "rejected") return "sent";
+        // Rejected while held: it still waits, or went under a fresh id. Held first: it leaves only once sent.
+        if (notifies.held().some((one) => one.commandId === ids.commandId)) return "held";
+        for (let nth = 1; nth <= WorkerWakeSlots.RESENDS_MAX; nth++) {
+          const resent = yield* receipts.getByCommandId(resendIds(ids, nth).commandId);
+          if (Option.isNone(resent)) break;
+          if (resent.value.status !== "rejected") return "sent";
+        }
+        // Else that id never sent, and is not held now: its sender is told.
+        return "failed";
+      }
       // The holder asks the slot gate (keeping the run's slot), else keeps it in its file. Asked again: held once.
-      const outcome = yield* sendNotify({
+      const outcome = yield* notifies.send({
         type: "message.dispatch",
         ...ids,
         threadId: parent.threadId,
@@ -1204,12 +1223,13 @@ export const layerRoutes = Layer.unwrap(
       holds: (command) => command.commandId.startsWith("slot-filler:wake:"),
       kind: "notify message",
       refusesUnsaved: { max: HELD_NOTIFIES_MAX },
+      resendAs: (command, nth) => ({ ...command, ...resendIds(command, nth) }),
       store: yield* WorkerWakeSlots.fileStore(
         path.join(config.stateDir, HELD_NOTIFIES_FILE),
         "held notify messages",
       ),
     });
-    const world = makeWorld(threads, receipts, gate, inUse, notifies.send);
+    const world = makeWorld(threads, receipts, gate, inUse, notifies);
     // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
     // trial that can still roll back. `serve --hold-work` starts nothing.
     if (!(yield* WorkAdmission).heldFromBoot) {

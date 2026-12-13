@@ -78,8 +78,10 @@ browser request (one with `Origin`) gets a plain `404`.
   parent, request id and half hour (asking again with the same id never sends a second). `text` is trimmed and cut
   to 1,500 characters. The slot filler's idle alarm and the host kits' alerts use it. With no agent slot free to give
   the parent a run it is held (in `fork-held-notifies.json` in the state folder, kept over a restart) and sent once
-  a slot frees, oldest first per parent; a send that fails then is kept and tried again. A held one is given up only
-  when its parent is archived or deleted or T3 rejects it for good, each with a log line. It answers `200`
+  a slot frees, oldest first per parent; a send that fails then is kept and tried again, under fresh ids
+  when T3 recorded the command as rejected (it does so for one failed read too), at most 8 times over about 20
+  minutes. A held one is given up only when its parent is archived or deleted or all those are rejected, each with
+  a log line. It answers `200`
   `{state: "sent"}` (`held: true` when it is on disk and waits), or `{state: "refused", code, message}` with `404`
   (`parent_missing`), `503` (`orchestration_error`: not sent and not saved, or too many are held; ask again) or
   `400` (a bad body or no text).

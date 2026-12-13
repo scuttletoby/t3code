@@ -1435,17 +1435,24 @@ describe("a slot filler start on the real orchestrator", () => {
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("no provider process needed"),
   } as ProviderAdapter.ProviderAdapterV2["Service"];
-  const layerReal = Layer.mergeAll(
-    CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-    ProjectionStore.layer.pipe(
-      Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
-    ),
-    ProviderReplayHarness.layerWithRegistry(
-      { name: "filler-held-wake" },
-      ProviderAdapterRegistry.layerFromAdapters([adapter]),
-      { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
-    ),
-  );
+  type Projections = ProjectionStore.ProjectionStoreV2["Service"];
+  const layerRealWith = (wrapProjectionStore?: (store: Projections) => Projections) =>
+    Layer.mergeAll(
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      ProjectionStore.layer.pipe(
+        Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
+      ),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "filler-held-wake" },
+        ProviderAdapterRegistry.layerFromAdapters([adapter]),
+        {
+          databaseLayer: SqlitePersistence.layerMemory,
+          runEffectWorker: false,
+          ...(wrapProjectionStore === undefined ? {} : { wrapProjectionStore }),
+        },
+      ),
+    );
+  const layerReal = layerRealWith();
 
   const creation = { createdBy: "user", creationSource: "web" } as const;
   const runsOf = (threadId: ThreadId) =>
@@ -1501,10 +1508,12 @@ describe("a slot filler start on the real orchestrator", () => {
   const serveReal = Effect.fn("test.serveReal")(function* (
     sent: Array<OrchestrationV2ServerCommand>,
     mcp: FillerDelegate.FillerMcp,
+    gate: Layer.Layer<never> = Layer.empty,
   ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     return yield* serveWith(
       Layer.mergeAll(
+        gate,
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: orchestrator.getThreadShell,
           getThreadRecords: orchestrator.getThreadRecords,
@@ -1677,4 +1686,62 @@ describe("a slot filler start on the real orchestrator", () => {
         }).pipe(Effect.provide(layerReal)),
       ),
   );
+
+  it.effect("a held alert whose send meets one failed read is delivered exactly once", () => {
+    // Read only while T3 plans a message: T3 then stores a "rejected" receipt for the command.
+    const reads = { failNext: 0 };
+    const layerFailing = layerRealWith((store) => ({
+      ...store,
+      getNextTurnItemOrdinal: (threadId) =>
+        Effect.suspend(() => {
+          if (reads.failNext === 0) return store.getNextTurnItemOrdinal(threadId);
+          reads.failNext -= 1;
+          return Effect.fail(
+            new ProjectionStore.ProjectionStoreReadError({ threadId, cause: "database is locked" }),
+          );
+        }),
+    }));
+    return provided(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        yield* idleThread(parentId);
+        const slots: Store = { shell: {}, dispatched: [], calls: [], slotsFull: true };
+        const sent: Array<OrchestrationV2ServerCommand> = [];
+        const server = yield* serveReal(
+          sent,
+          { callTool: () => Effect.die("nothing is asked") },
+          layerGate(slots),
+        );
+        const note = { parentThreadId: parentId, requestId: "alert-1", text: "[kit] m: drift" };
+        const ask = server
+          .notify(operate, note)
+          .pipe(Effect.map((answer) => JSON.parse(answer.text)));
+        const delivered = orchestrator
+          .getThreadRecords(parentId, ["messages"])
+          .pipe(
+            Effect.map(({ messages }) => messages.filter((message) => message.text === note.text)),
+          );
+        expect(yield* ask).toEqual({ state: "sent", held: true });
+
+        slots.slotsFull = false;
+        reads.failNext = 1;
+        yield* TestClock.adjust("5 seconds");
+        expect(reads.failNext).toBe(0);
+        expect(sent).toHaveLength(1);
+        const receipt = yield* receipts.getByCommandId(sent[0]!.commandId);
+        expect(Option.getOrThrow(receipt).status).toBe("rejected");
+        expect(yield* delivered).toEqual([]);
+        const askedMeanwhile = yield* ask;
+
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* delivered).toHaveLength(1);
+        expect(askedMeanwhile).toEqual({ state: "sent", held: true });
+        // Later passes, and the same request again, send no second one.
+        yield* TestClock.adjust("1 minute");
+        expect(yield* ask).toEqual({ state: "sent" });
+        expect(yield* delivered).toHaveLength(1);
+      }).pipe(Effect.provide(layerFailing)),
+    );
+  });
 });

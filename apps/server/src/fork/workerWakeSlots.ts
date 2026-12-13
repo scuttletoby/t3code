@@ -49,6 +49,11 @@ export const HELD_WAKES_FILE = "fork-held-wakes.json";
 export const HELD_WAKE_RETRY = Duration.seconds(5);
 /** A held message whose send failed is tried again after `HELD_WAKE_RETRY`, doubled each time up to this. */
 const FAILED_SEND_RETRY_MAX = Duration.minutes(5);
+/**
+ * A held message T3 rejected is sent again under fresh ids (`resendAs`) at most this many times, over
+ * about 20 minutes: T3 rejects a command for good on a passing fault too, such as one failed read.
+ */
+export const RESENDS_MAX = 8;
 /** A refused idle compaction asks again after this, while its window is open. */
 const COMPACTION_SLOT_RETRY = Duration.seconds(5);
 const COMPACTION_COMMAND = "server:idle-compact:";
@@ -190,6 +195,12 @@ export interface WorkerWakeInput<
    * written at a later pass.
    */
   readonly refusesUnsaved?: { readonly max: number };
+  /**
+   * The held message under its `nth` fresh ids (1 to `RESENDS_MAX`), always the same for the same
+   * `nth`: T3's receipts then tell which were rejected or sent, over a restart too. Default: none, a
+   * rejected message is dropped (T3 finds a question's wake by its message id).
+   */
+  readonly resendAs?: (command: MessageDispatch, nth: number) => MessageDispatch;
   readonly gate: Option.Option<SlotGate.SlotGate["Service"]>;
   readonly threadOf: (threadId: ThreadId) => Effect.Effect<WakeThread, E>;
   /** Whether the question is still open: pending, and its task not settled. */
@@ -383,11 +394,34 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     (effect, command) => Effect.ensuring(effect, leaveLine(gate, [compactionPlace(command).key])),
   );
 
+  /**
+   * Sends a held message under its first ids that T3 has not rejected. A "rejected" receipt means
+   * nothing was stored, so no second copy goes; one already sent is answered from its receipt. Any
+   * other failure (a receipt that could not be read) may have stored it: never a reason for new ids.
+   */
+  const dispatchHeld = (
+    command: MessageDispatch,
+    nth = 0,
+  ): ReturnType<WakeDispatcher["dispatch"]> => {
+    const { resendAs } = input;
+    if (resendAs === undefined) return orchestrator.dispatch(command);
+    return orchestrator.dispatch(nth === 0 ? command : resendAs(command, nth)).pipe(
+      Effect.catchTags({
+        OrchestratorCommandPreviouslyRejectedError: (error) =>
+          nth < RESENDS_MAX ? dispatchHeld(command, nth + 1) : Effect.fail(error),
+      }),
+    );
+  };
+
   /** Asks for a slot and sends, with the slot ended by how the dispatch went. */
-  const attempt = Effect.fn("WorkerWakeSlots.attempt")(function* (command: MessageDispatch) {
+  const attempt = Effect.fn("WorkerWakeSlots.attempt")(function* (
+    command: MessageDispatch,
+    dispatch: (command: MessageDispatch) => ReturnType<WakeDispatcher["dispatch"]> = (one) =>
+      orchestrator.dispatch(one),
+  ) {
     const slot = yield* slotFor(command, questionPlace(command), true);
     if (typeof slot === "string") return { type: "no_slot", detail: slot } as const;
-    const exit = yield* Effect.exit(orchestrator.dispatch(command));
+    const exit = yield* Effect.exit(dispatch(command));
     if (Exit.isSuccess(exit)) {
       yield* slot.end(command.threadId);
       return { type: "sent", result: exit.value } as const;
@@ -509,13 +543,14 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     const before = failed.get(command.commandId);
     const nowMs = yield* Clock.currentTimeMillis;
     if (before !== undefined && nowMs < before.nextMs) return "waits" as const;
-    const tried = yield* attempt(command);
+    const tried = yield* attempt(command, dispatchHeld);
     if (tried.type === "sent") return "done" as const;
     if (tried.type === "no_slot") return "waits" as const;
     if (tried.final) {
-      // Its receipt is "rejected": this command id can never be sent, so trying on is no use.
+      // Its receipt is "rejected", and so are those of its fresh ids if it has any: given up.
       yield* Effect.logError(`held ${kind} dropped: its send was rejected for good`, {
         ...about,
+        resends: input.resendAs === undefined ? 0 : RESENDS_MAX,
         cause: tried.cause,
       });
       return yield* owedNoMore;
