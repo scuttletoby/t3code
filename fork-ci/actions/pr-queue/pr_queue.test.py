@@ -2387,6 +2387,16 @@ class StuckUpToDate(unittest.TestCase):
                 self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
                 self.assertIn(f'required check build has an older failed run on {self.H1[:12]}', self.posted[0])
                 self.assertIn('re-run it by hand', self.posted[0])
+        # A commit status (a job of the project posts it on the head) has no run at all: is the notice still telling
+        # to re-run one in Actions? It says what posts it and links the failed status's page.
+        page = 'https://ci.example.invalid/build/9'
+        status = lambda state: {'__typename': 'StatusContext', 'context': 'build', 'state': state, 'targetUrl': page}
+        code, out = self.sweep(self.checks(build=None) + [status('FAILURE'), status('SUCCESS')])
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        self.assertIn(f'build is a commit status that a job of the project posts on the head, not an Actions run, so '
+                      f'there is nothing to re-run: run the job that posts it again on this head (the failed status '
+                      f'links {page}), or push', self.posted[0])
+        self.assertNotIn('Actions, "Re-run', self.posted[0])
 
     def test_a_head_that_moves_before_the_re_run_asks_nothing(self):
         # The head moved after the notice was posted: is the old head's run still re-run?

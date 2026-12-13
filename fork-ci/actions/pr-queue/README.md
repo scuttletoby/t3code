@@ -924,7 +924,10 @@ why on the pull request, once per head, check and reason, and passed over (with
   cannot be read or written asks for nothing. A re-run GitHub refuses (the
   token needs `actions: write` for it), or an old failure with no such run, is
   only said: the notice tells to re-run it by hand or push, and to check the
-  pull request's other merge requirements. An old failure whose run the queue
+  pull request's other merge requirements. A required check that is a commit
+  status (a job of the project posts it on the head) has no run to re-run: its
+  notice says to run that job again on the head or push, and links the failed
+  status's `https://` page. An old failure whose run the queue
   already re-ran is not told again. The re-run's own run then holds the queue
   like any running check.
 

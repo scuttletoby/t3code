@@ -1610,13 +1610,23 @@ class Queue:
         may = ('GitHub may keep it blocked on that run. The queue cannot tell this from another merge requirement '
                '(such as an approving review a ruleset wants)')
         for check in sorted(alone):
-            how = ('The head gate refuses a re-run of its own run, so the queue re-runs nothing: push (the gate then '
-                   'judges the new head)' if check == self.cfg.head_check else
-                   'The queue finds no Actions run of it on this head to re-run: re-run it by hand (Actions, "Re-run '
-                   'failed jobs") or push')
+            # A commit status (a job of the project posts it, as a head check may be) has no run to re-run at all.
+            status = all(c.get('__typename') == 'StatusContext' for c in reds[check])
+            page = next((c['targetUrl'] for c in reds[check] if status
+                         and re.match(r'https://[^\s]+$', c.get('targetUrl') or '')), None)
+            if status:
+                how = (f'{check} is a commit status that a job of the project posts on the head, not an Actions run, '
+                       'so there is nothing to re-run: run the job that posts it again on this head'
+                       + (f' (the failed status links {page})' if page else '') + ', or push')
+            elif check == self.cfg.head_check:
+                how = ('The head gate refuses a re-run of its own run, so the queue re-runs nothing: push (the gate '
+                       'then judges the new head)')
+            else:
+                how = ('The queue finds no Actions run of it on this head to re-run: re-run it by hand (Actions, '
+                       '"Re-run failed jobs") or push')
             self.tell_red(n, head, check, 'has an older failed run',
                           f'Its newest run passed, but GitHub still says BLOCKED and an older run of {check} on this '
-                          f'head failed: {may}. {how}, and check its other merge requirements', kind='stuck')
+                          f'head failed: {may}. {how}, and check its other merge requirements', kind='stuck', link=page)
         for rid in sorted(runs, key=int):
             checks = ', '.join(runs[rid])
             link = f'https://github.com/{self.repo}/actions/runs/{rid}'

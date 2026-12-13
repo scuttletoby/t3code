@@ -13,6 +13,14 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue: an older failed commit status is not told to re-run a workflow (#1709)
+
+When GitHub kept an up-to-date pull request blocked on an older failed run of a required check that is a commit
+status (one a job of the project posts on the head), the queue's notice said to re-run it in Actions ("Re-run failed
+jobs"), which has no run for a status. The notice now says the status comes from the project's own job, to run that job
+again on the head or push, and links the failed status's page (an `https://` target URL only), which `notify_command`
+gets as its link too.
+
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
 A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
