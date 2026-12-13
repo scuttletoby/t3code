@@ -35,8 +35,11 @@ const RoundSendRecordSchema = Schema.Struct({
   fix: Schema.NullOr(
     Schema.Struct({ round: Schema.Number, cap: Schema.Number, message: Schema.String }),
   ),
-  /** pending: still to send; sent; dropped: the head moved first; failed: no receiver could be reached. */
-  state: Schema.Literals(["pending", "sent", "dropped", "failed"]),
+  /**
+   * pending: still to send (an arm step: lens_arm may still run, and a restart only tells the parent); sent; dropped:
+   * the head moved first; failed: no receiver could be reached; armed: T3 ran lens_arm for the parent, nothing sent.
+   */
+  state: Schema.Literals(["pending", "sent", "dropped", "failed", "armed"]),
 });
 export type RoundSendRecord = typeof RoundSendRecordSchema.Type;
 
