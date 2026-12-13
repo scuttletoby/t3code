@@ -76,7 +76,7 @@ export const DEFAULT_LABELS: StepLabels = {
  * The reviewers (lens report `reviewer:` field, matched by tag) a weight needs. A critical change
  * needs a clean report of every lens from each of its reviewers on the head; a normal or light one
  * needs one report of each lens, from any reviewer. Every tag here is a known reviewer: an earlier
- * finding of one is asked again of that reviewer.
+ * finding of one is asked again of that reviewer. Tags are compared in lower case (lowerTags).
  */
 export interface StepReviewers {
   readonly critical: ReadonlyArray<string>;
@@ -89,6 +89,16 @@ export const DEFAULT_REVIEWERS: StepReviewers = {
   normal: ["opus"],
   light: ["opus"],
 };
+
+/** The reviewers with every tag in lower case: the one form reports are matched, asked and keyed by. */
+export function lowerTags(reviewers: StepReviewers): StepReviewers {
+  const lower = (tags: ReadonlyArray<string>) => tags.map((tag) => tag.toLowerCase());
+  return {
+    critical: lower(reviewers.critical),
+    normal: lower(reviewers.normal),
+    light: lower(reviewers.light),
+  };
+}
 
 export interface Finding {
   readonly lens: string;
@@ -342,7 +352,7 @@ const wordsOf = (text: string) =>
     .filter(Boolean);
 
 /**
- * The reviewer a lens report names: a known tag (one only), else `?` and its words (no tag). A tag
+ * The reviewer a lens report names: a known tag (lower case, one only), else `?` and its words (no tag). A tag
  * is matched whole, as its words in a row (`opus-2` is `opus` then `2`), and a longer tag's match
  * hides a shorter one inside it (`opus-2` is never also `opus`).
  */
@@ -350,7 +360,7 @@ function reviewerOf(body: string, tags: ReadonlyArray<string>): string {
   const first = body.split(/\r\n|\r|\n/u).find((line) => line.trim() !== "") ?? "";
   const words = wordsOf(REVIEWER_RE.exec(first)?.[1] ?? "");
   const matches: Array<{ readonly tag: string; readonly from: number; readonly to: number }> = [];
-  for (const tag of new Set(tags.map((one) => one.toLowerCase()))) {
+  for (const tag of tags) {
     const run = wordsOf(tag);
     if (run.length === 0) continue;
     for (let from = 0; from + run.length <= words.length; from += 1) {
@@ -386,7 +396,7 @@ function judgeLenses(
 ): Step {
   const config = rules.config!;
   const review = config.review!;
-  const reviewers = rules.reviewers ?? DEFAULT_REVIEWERS;
+  const reviewers = lowerTags(rules.reviewers ?? DEFAULT_REVIEWERS);
   const known = [...new Set([...reviewers.critical, ...reviewers.normal, ...reviewers.light])];
   const head = input.pull.head.toLowerCase();
   const onHead = (sha: string | null) => sha !== null && accept.has(sha.toLowerCase());

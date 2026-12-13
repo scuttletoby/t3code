@@ -464,6 +464,18 @@ describe("pull request steps: the request's reviewers and labels", () => {
     });
   });
 
+  it("reads every reviewer tag in lower case", () => {
+    expect(
+      readStepsRequest({
+        repository: "acme/app",
+        configPath: "q.json",
+        reviewers: { critical: ["Opus", "NEON"], normal: ["Opus"], light: ["Opus-2"] },
+      }),
+    ).toMatchObject({
+      reviewers: { critical: ["opus", "neon"], normal: ["opus"], light: ["opus-2"] },
+    });
+  });
+
   it("never lets a request drop the do-not-touch label", () => {
     const got = readStepsRequest({
       repository: "acme/app",
@@ -507,10 +519,26 @@ describe("pull request steps: a labelled head that only merged main", () => {
     author: { login: `someone${index}`, __typename: "User" },
   });
   /** The head and R1 have the same own change (a merge of main); `head` answers the head's compare. */
-  const sweep = (posts: ReadonlyArray<object>, head: Effect.Effect<string | null, StepsError>) =>
+  const same = Effect.succeed("change:same");
+  const sweep = (
+    posts: ReadonlyArray<object>,
+    head: Effect.Effect<string | null, StepsError>,
+    {
+      read = same,
+      labels = ready,
+      reviews = [],
+    }: {
+      readonly read?: Effect.Effect<string | null, StepsError>;
+      readonly labels?: object;
+      readonly reviews?: ReadonlyArray<object>;
+    } = {},
+  ) =>
     Effect.gen(function* () {
-      const { world } = fakeGitHub([node(1, [run("ci-result", "SUCCESS")], ready)], {
-        PR_1: detail("PR_1", { comments: { ...whole, nodes: posts } }),
+      const { world } = fakeGitHub([node(1, [run("ci-result", "SUCCESS")], labels)], {
+        PR_1: detail("PR_1", {
+          comments: { ...whole, nodes: posts },
+          reviews: { ...whole, nodes: reviews },
+        }),
       });
       const asked: string[] = [];
       const answer = yield* sweepSteps(
@@ -518,7 +546,7 @@ describe("pull request steps: a labelled head that only merged main", () => {
           ...world,
           ownChange: (_repository, _base, sha) => {
             asked.push(sha);
-            return sha === HEAD ? head : Effect.succeed(sha === R1 ? "change:same" : null);
+            return sha === HEAD ? head : sha === R1 ? read : Effect.succeed(null);
           },
         },
         request,
@@ -553,20 +581,65 @@ describe("pull request steps: a labelled head that only merged main", () => {
     }),
   );
 
-  it("reads only a 404 or 422 compare as an answer; a timeout, rate limit or 5xx is none", () => {
+  const refused = (status: 404 | 422) =>
+    Effect.fail(new StepsError({ message: `HTTP ${status}`, refused: status }));
+
+  it.effect("waits, never unlabels, when GitHub refuses a compare that may pass later", () =>
+    Effect.gen(function* () {
+      const wait = { type: "wait", why: expect.stringContaining("asked again") };
+      expect((yield* sweep([clean], refused(404))).step).toMatchObject(wait);
+      expect((yield* sweep([clean], refused(422))).step).toMatchObject(wait);
+      expect((yield* sweep([clean], same, { read: refused(422) })).step).toMatchObject(wait);
+    }),
+  );
+
+  it.effect(
+    "judges without a commit that is gone, and an unlabelled head without its compare",
+    () =>
+      Effect.gen(function* () {
+        const gone = yield* sweep([clean], same, { read: refused(404) });
+        expect(gone.step).toMatchObject({ type: "unlabel" });
+        for (const status of [404, 422] as const) {
+          const { step } = yield* sweep([clean], refused(status), { labels: {} });
+          expect(step).toMatchObject({ type: "lens" });
+        }
+      }),
+  );
+
+  it.effect("asks the newest reports' commits first, a comment's before an older review's", () =>
+    Effect.gen(function* () {
+      const reviews = Array.from({ length: 7 }, (_, index) => ({
+        ...outsider(index),
+        state: "COMMENTED",
+        submittedAt: `2026-11-28T11:4${index}:00Z`,
+        authorAssociation: clean.authorAssociation,
+        author: clean.author,
+      }));
+      const { asked } = yield* sweep([clean], same, { reviews });
+      expect(asked).toHaveLength(8);
+      expect(asked).toContain(R1);
+    }),
+  );
+
+  it("keeps only an answered compare; a 404 or 422 is a refusal, anything else no answer", () => {
     const out = (code: number, stderr: string, stdout = "") => ({
       timedOut: false,
       code,
       stdout,
       stderr,
     });
-    expect(readCompare(out(1, "gh: Not Found (HTTP 404)"))).toEqual({ key: null });
-    expect(readCompare(out(1, "gh: No common ancestor (HTTP 422)"))).toEqual({ key: null });
+    const refusedOf = (read: ReturnType<typeof readCompare>) =>
+      "key" in read ? "answered" : (read.refused ?? "no answer");
+    expect(readCompare(out(1, "gh: No common ancestor between a and b. (HTTP 404)"))).toEqual({
+      key: null,
+    });
+    expect(refusedOf(readCompare(out(1, "gh: Not Found (HTTP 404)")))).toBe(404);
+    expect(refusedOf(readCompare(out(1, "gh: this diff is taking too long (HTTP 422)")))).toBe(422);
     for (const stderr of ["gh: API rate limit exceeded (HTTP 403)", "gh: (HTTP 502)", "dns"]) {
-      expect(typeof readCompare(out(1, stderr))).toBe("string");
+      expect(refusedOf(readCompare(out(1, stderr)))).toBe("no answer");
     }
-    expect(typeof readCompare({ ...out(0, ""), timedOut: true })).toBe("string");
-    expect(typeof readCompare(out(0, "", "not json"))).toBe("string");
+    expect(refusedOf(readCompare({ ...out(0, ""), timedOut: true }))).toBe("no answer");
+    expect(refusedOf(readCompare(out(0, "", "not json")))).toBe("no answer");
     expect(readCompare(out(0, "", JSON.stringify({ files: [] })))).toMatchObject({
       key: expect.stringMatching(/^change:/u),
     });
@@ -628,6 +701,16 @@ describe("pull request steps: the route", () => {
         expect((yield* post(body, read)).status).toBe(200);
         expect(documents).toHaveLength(1);
         expect((yield* post({ ...body, rerunGraceMinutes: 5 }, read)).status).toBe(502);
+        // A label holding the old key's separator never names another request's answer.
+        const labels = (skip: ReadonlyArray<string>) => ({
+          ...body,
+          labels: { ready: "r", blocked: "b", skip },
+        });
+        failing = false;
+        expect((yield* post(labels(["x", "y"]), read)).status).toBe(200);
+        failing = true;
+        expect((yield* post(labels(["x", "y"]), read)).status).toBe(200);
+        expect((yield* post(labels(["x\u0000y"]), read)).status).toBe(502);
       }).pipe(Effect.scoped),
   );
 });

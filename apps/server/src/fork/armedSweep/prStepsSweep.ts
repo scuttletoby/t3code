@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { lensPosts, parseQueueConfig, type QueueConfig } from "../reviewRules/lensStartRun.ts";
+import { olderThan } from "../reviewRules/lensComment.ts";
 import type { SearchCursor } from "./armedGitHub.ts";
 import {
   judgeState,
@@ -38,15 +39,16 @@ const FULL_SHA = /\bread[\s-]*at\b\s*:?\s*([0-9a-f]{40})\b/iu;
 
 export class StepsError extends Schema.TaggedError<StepsError>()("StepsError", {
   message: Schema.String,
+  /** GitHub refused a compare with this status (no such commit, or a diff it cannot give now). */
+  refused: Schema.optionalKey(Schema.Literals([404, 422])),
 }) {}
 
 export interface StepsWorld {
   readonly graphql: (document: string) => Effect.Effect<unknown, StepsError>;
   /**
-   * What the pull request itself changes at a commit (its diff from its merge base with `base`):
-   * a key equal for two commits with the same own change; null: GitHub answered, but not whole (a
-   * change of its own). A failure: GitHub did not answer (timeout, rate limit, 5xx): that pull
-   * request waits and is asked again next sweep. Absent: every commit is a change of its own.
+   * A key equal for two commits with the same own change (the diff from the merge base with `base`);
+   * null: not known whole, a change of its own (as is every commit without this port). A failure
+   * makes the pull request wait for the next sweep, unless `ownWhen` takes its `refused` status.
    */
   readonly ownChange?: (
     repository: string,
@@ -130,22 +132,42 @@ export const sweepSteps = Effect.fn("PrSteps.sweep")(function* (
   // The commits whose own change is asked: the head and the newest reports' read commits, from
   // the posts the gate counts only (a lens author, no bot): on a public repository anyone can
   // comment, and an outsider's made-up `read at` must never push the real report's commit out.
-  const asks: Array<{ readonly id: string; readonly base: string; readonly sha: string }> = [];
+  const asks: Array<{
+    readonly id: string;
+    readonly base: string;
+    readonly sha: string;
+    /** A 404 or 422 for this commit is a change of its own, by its status (else: not known). */
+    readonly ownWhen: (status: number) => boolean;
+  }> = [];
   for (const item of green) {
     const detail = details.get(item.pull.id);
     if (world.ownChange === undefined || detail === undefined || item.base === null) continue;
-    const shas = new Set([item.pull.head.toLowerCase()]);
+    const head = item.pull.head.toLowerCase();
+    const ready = item.labels.includes(request.labels.ready);
+    const shas = new Set([head]);
     const posts =
       typeof detail.posts === "string" || detail.posts === null || rules.config === null
         ? []
         : lensPosts(detail.posts, rules.config).filter((post) => post.overrideOnly !== true);
-    for (const post of posts.toReversed()) {
+    // By age (the gate's list is comments, then reviews, then inline comments), the newest first.
+    const newest = posts
+      .map((post, index) => ({ body: post.body, at: [post.when, index] as const }))
+      .toSorted((a, b) => (olderThan(a.at, b.at) ? 1 : -1));
+    for (const post of newest) {
       if (shas.size >= CHANGES_MAX) break;
       const first = post.body.split(/\r\n|\r|\n/u).find((line) => line.trim() !== "") ?? "";
       const sha = FULL_SHA.exec(first)?.[1];
       if (sha !== undefined) shas.add(sha.toLowerCase());
     }
-    for (const sha of shas) asks.push({ id: item.pull.id, base: item.base, sha });
+    for (const sha of shas) {
+      asks.push({
+        id: item.pull.id,
+        base: item.base,
+        sha,
+        // GitHub has just listed the head, so a 404 for it is lag or access, never "no such commit".
+        ownWhen: (status) => !ready || (status === 404 && sha !== head),
+      });
+    }
   }
   const changes = new Map<string, Map<string, string>>();
   /** Pull requests whose own change GitHub did not answer: they wait (never judged on part of it). */
@@ -161,8 +183,10 @@ export const sweepSteps = Effect.fn("PrSteps.sweep")(function* (
       const answer = answers[index]!;
       const keys = changes.get(ask.id) ?? new Map<string, string>();
       changes.set(ask.id, keys);
-      if (answer._tag === "Failure") unanswered.set(ask.id, answer.failure.message);
-      else if (answer.success !== null) keys.set(ask.sha, answer.success);
+      if (answer._tag === "Failure") {
+        const { refused, message } = answer.failure;
+        if (refused === undefined || !ask.ownWhen(refused)) unanswered.set(ask.id, message);
+      } else if (answer.success !== null) keys.set(ask.sha, answer.success);
     });
   }
   const steps = listed.map((item): StepRow => {

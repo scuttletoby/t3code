@@ -29,6 +29,7 @@ import * as NodeCrypto from "node:crypto";
 import {
   DEFAULT_LABELS,
   DEFAULT_REVIEWERS,
+  lowerTags,
   type StepLabels,
   type StepReviewers,
 } from "./prSteps.ts";
@@ -128,11 +129,11 @@ export function readStepsRequest(raw: unknown): StepsRequest | string {
         "(a tag: letters, digits and -)"
       );
     }
-    asked = {
+    asked = lowerTags({
       critical: reviewers.critical as string[],
       normal: reviewers.normal as string[],
       light: reviewers.light as string[],
-    };
+    });
   }
   return {
     repository,
@@ -144,6 +145,8 @@ export function readStepsRequest(raw: unknown): StepsRequest | string {
 }
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+const requestKey = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const json = (status: number, body: unknown) =>
   HttpServerResponse.jsonUnsafe(body, { status, headers: { "cache-control": "no-store" } });
@@ -191,19 +194,9 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
         message: `${input.repository} is no repository of this T3's projects`,
       });
     }
-    // The request is plain JSON data (readStepsRequest built it): one key per request.
-    const key = [
-      input.repository,
-      input.configPath,
-      input.rerunGraceMinutes,
-      input.labels.ready,
-      input.labels.blocked,
-      ...input.labels.skip,
-      "|",
-      input.reviewers.critical.join(","),
-      input.reviewers.normal.join(","),
-      input.reviewers.light.join(","),
-    ].join("\u0000");
+    // Plain JSON data readStepsRequest built in one field order: its JSON is one key per request
+    // (joined by a separator, a label holding that separator could name another request's key).
+    const key = requestKey(input);
     const answer = yield* one
       .withPermits(1)(
         Effect.gen(function* () {
@@ -264,20 +257,23 @@ export interface CompareRun {
 }
 
 /**
- * A compare's own-change key (null: GitHub answered, not whole), or why GitHub did not answer. Only
- * a 404 (no such commit) or 422 (no common history) is an answer without a key; a timeout, a rate
- * limit (403/429), a 5xx or an unreadable body is no answer, so the pull request waits and is asked
- * again, never judged as if its head changed.
+ * A compare's own-change key (null: GitHub answered, not whole), or why there is none. Only an
+ * answer is kept: "no common ancestor" is one (no key). Any other 404 or 422 is a refusal, which may
+ * pass (GitHub lags on a new head, or a diff took it too long): the sweep judges it by its status. A
+ * timeout, a rate limit (403/429), a 5xx or an unreadable body is no answer at all.
  */
-export function readCompare(out: CompareRun): { readonly key: string | null } | string {
-  if (out.timedOut) return "gh timed out";
+export function readCompare(out: CompareRun): { readonly key: string | null } | StepsError {
+  if (out.timedOut) return new StepsError({ message: "gh timed out" });
   if (out.code !== 0) {
-    const status = /\(HTTP (\d{3})\)/u.exec(out.stderr)?.[1];
-    if (status === "404" || status === "422") return { key: null };
-    return `gh api compare exited ${String(out.code)}: ${out.stderr.trim().slice(0, 200)}`;
+    if (/no common ancestor/iu.test(out.stderr)) return { key: null };
+    const status = /\(HTTP (404|422)\)/u.exec(out.stderr)?.[1];
+    return new StepsError({
+      message: `gh api compare exited ${String(out.code)}: ${out.stderr.trim().slice(0, 200)}`,
+      ...(status === undefined ? {} : { refused: status === "404" ? 404 : 422 }),
+    });
   }
   const parsed = decodeJson(out.stdout);
-  if (Option.isNone(parsed)) return "gh api compare printed no JSON";
+  if (Option.isNone(parsed)) return new StepsError({ message: "gh api compare printed no JSON" });
   return { key: ownChangeKey(parsed.value) };
 }
 
@@ -345,8 +341,8 @@ const liveWorld = Effect.gen(function* () {
           ),
         );
       const read = readCompare(out);
-      // No answer is kept nowhere: it is asked again next sweep; an answer (a key or none) is kept.
-      if (typeof read === "string") return yield* new StepsError({ message: read });
+      // Only an answer (a key or none) is kept; a refusal or no answer is asked again next sweep.
+      if (!("key" in read)) return yield* read;
       changes.set(id, { at: now, key: read.key });
       while (changes.size > CHANGE_CACHE_MAX) changes.delete(changes.keys().next().value!);
       return read.key;
@@ -367,7 +363,10 @@ const projectRepositories = Effect.gen(function* () {
     SELECT DISTINCT json_extract(link.value, '$.repository') AS repository
     FROM orchestration_v2_projection_threads AS t
     JOIN json_each(t.payload_json, '$.pullRequests') AS link
-    WHERE t.deleted_at IS NULL AND json_extract(link.value, '$.host') = 'github.com'
+    WHERE t.deleted_at IS NULL
+      AND json_extract(link.value, '$.host') = 'github.com'
+      AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+      AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
   `.pipe(NodeSqliteClient.readOnly);
   return Effect.gen(function* () {
     const found: string[] = [];

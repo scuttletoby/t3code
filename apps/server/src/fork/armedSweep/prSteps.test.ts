@@ -437,6 +437,29 @@ describe("pull request steps: every reviewer of a critical change", () => {
     });
   });
 
+  describe("with reviewer tags in capitals", () => {
+    const tags = { critical: ["Opus", "Neon"], normal: ["Opus"], light: ["Opus"] };
+    const clean = ["merge-path", "state"].flatMap((lens, i) => [
+      report(lens, HEAD, undefined, "Opus", i),
+      report(lens, HEAD, undefined, "Neon", 10 + i),
+    ]);
+
+    it("labels a clean critical head", () => {
+      expect(step({ changes: CRITICAL, posts: clean }, { reviewers: tags })).toMatchObject({
+        type: "label",
+      });
+    });
+
+    it("leaves a clean critical head with the ready label to the conveyor", () => {
+      expect(
+        step(
+          { changes: CRITICAL, posts: clean, labels: ["fork:merge-ready"] },
+          { reviewers: tags },
+        ),
+      ).toMatchObject({ type: "wait", why: expect.stringContaining("conveyor") });
+    });
+  });
+
   it("asks the missing reviewer of a critical head instead of labelling on one reviewer", () => {
     const opusOnly = ["merge-path", "state"].map((lens) => report(lens, HEAD));
     expect(step({ changes: CRITICAL, posts: opusOnly })).toMatchObject({

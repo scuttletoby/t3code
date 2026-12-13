@@ -104,8 +104,8 @@ once-per-head record.
   (`configPath`: the queue config, repo-relative, read at the default branch; `rerunGraceMinutes`
   defaults to the armed sweep's 12; `labels` to `{ready: "fork:merge-ready", blocked:
   "fork:merge-blocked", skip: ["do-not-touch"]}`, and `do-not-touch` always stays in `skip`;
-  `reviewers` to `{critical: ["opus", "neon"], normal: ["opus"], light: ["opus"]}`, reviewer tags,
-  two or more for `critical`) answers `200` `{state: "ok", contract: 2, sweptAt, cut, steps: [{number, url,
+  `reviewers` to `{critical: ["opus", "neon"], normal: ["opus"], light: ["opus"]}`, reviewer tags
+  in any case, compared and answered in lower case, two or more for `critical`) answers `200` `{state: "ok", contract: 2, sweptAt, cut, steps: [{number, url,
   title, head, step}]}`, or `{state: "refused", code, message}` with `400` (a bad body), `403` (a
   repository that is no project's of this T3 and no thread links a pull request of, as the armed
   sweep reads them: the server's `gh` login never reads another) or `502` (a GraphQL read failed or
@@ -118,8 +118,9 @@ once-per-head record.
   compare of its base with its head and with each read commit (at most 8, taken only from the posts
   the gate counts: an outsider's comment never names one), for its own change, 6 at a time; an
   answer is kept an hour. A compare GitHub does not answer (a timeout, a rate limit, a 5xx) makes
-  that pull request `wait` (asked again next sweep), never `unlabel`; a 404 or 422, or a change of
-  300 files or more, is known as a change of its own. The same request within two minutes gets the
+  that pull request `wait` (asked again next sweep), never `unlabel`. A 404 or 422 is never kept: on a
+  `ready`-labelled pull request it is a `wait` too (but a read commit's 404: that commit is gone),
+  else a change of its own, as is a change of 300 files or more or one with no common ancestor. The same request within two minutes gets the
   kept answer, and one sweep runs at a time.
 - The rule throughout: anything unknown, missing, cut at a page or unreadable is a `skip` or a
   `wait` that says why, never `label`. A page with more after it (labels, checks, comments, reviews,
