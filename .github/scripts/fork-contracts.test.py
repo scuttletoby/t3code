@@ -1497,18 +1497,7 @@ done
 mv -f -- "$record.new" "$record"
 echo "record=written" >> "${GITHUB_OUTPUT:?}"
 }
-# Which deleted tips a scan read: on the record as read, no lookup (a scan read it for
-# good); on the reviewed list, none either (no evidence needed); any other, the runs that
-# had it as their head commit, one whose secret-scan job succeeded (fork-secret-scan.yml's
-# "Secret scan", or fork-tests.yml's, called or, in older runs, its own).
-for tip in "${deleted[@]}"; do
-DELETED_TIPS+="$tip "
-if [[ -n "${recorded[$tip]:-}" ]]; then
-read_by_scan[$tip]=1
-SCANNED_GONE+="$tip "
-fi
-done
-# lookup ARG...: one GitHub API call of the loop below, tried again after a server or connection error: a
+# lookup ARG...: one GitHub API call of the lookups below, tried again after a server or connection error: a
 # sweep makes hundreds, and one HTTP 502 failed the whole sweep. Any other failure (a rate limit) is final.
 lookup() {
 local answer wait
@@ -1524,6 +1513,17 @@ fi
 sleep "$wait"
 done
 }
+# Which deleted tips a scan read: on the record as read, no lookup (a scan read it for
+# good); on the reviewed list, none either (no evidence needed); any other, the runs that
+# had it as their head commit, one whose secret-scan job succeeded (fork-secret-scan.yml's
+# "Secret scan", or fork-tests.yml's, called or, in older runs, its own).
+for tip in "${deleted[@]}"; do
+DELETED_TIPS+="$tip "
+if [[ -n "${recorded[$tip]:-}" ]]; then
+read_by_scan[$tip]=1
+SCANNED_GONE+="$tip "
+fi
+done
 for tip in "${deleted[@]}"; do
 [[ -z "${read_by_scan[$tip]:-}" && -z "${reviewed[$tip]:-}" ]] || continue
 # A time limit well inside the job's 120 minutes (#703): 100 minutes of this step (the

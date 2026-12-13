@@ -33,6 +33,7 @@
           ".github/fork-ci-rerun.json",
           ".github/fork-fleet.json",
           ".github/fork-follow.json",
+          ".github/fork-follow-quarantine.json",
           ".github/fork-issue-state.json",
           ".github/fork-known-flakes.json",
           ".github/fork-merge-skip.json",

@@ -479,6 +479,8 @@ jobs:
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
       # docs/fork/: the fork's pages, which some tests read.
       # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
+      # .gitleaks.toml, .gitleaksignore: the secret scan's settings, which the tooling job's scan tests read; here so
+      # fork-tooling-select.test.py's trace of those tests finds them on disk (it traces them in this checkout).
       # apps/, packages/: only the T3 source files the kits' contract tests pin
       # (fork-kit/golive/tests/contract.test.py; UsagePacingGate.ts: the effort option ids and
       # model.ts: the ultracode mapping, ModelManifest.ts and model-manifest.json: T3's model list and its
@@ -501,6 +503,8 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /.github/
+            /.gitleaks.toml
+            /.gitleaksignore
             /.t3code/issues.json
             /docs/fork/
             /fork-ci/
@@ -683,7 +687,7 @@ jobs:
     # fork-ci-tests.test.cjs wants twice the weights' estimate under it.
     timeout-minutes: 120
     steps:
-      # The same files as in `workflows` (its comment says why each), and the secret scan's settings.
+      # The same files as in `workflows` (its comment says why each).
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
