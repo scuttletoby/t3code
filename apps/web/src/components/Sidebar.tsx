@@ -155,6 +155,7 @@ import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import * as ForkRoles from "./fork/calmSidebar/threadRoleMenu"; // Fork (calm sidebar)
+import * as ForkAccountRule from "./fork/accountRule/threadAccountRuleMenu"; // Fork (account order)
 import { useForkCalmSidebar } from "./fork/calmSidebar/useForkCalmSidebar"; // Fork (calm sidebar)
 import * as ForkCalmList from "./fork/calmSidebar/calmSidebarList"; // Fork (calm sidebar)
 import { useNowMinute } from "../hooks/useNowMinute";
@@ -2920,6 +2921,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               canTurnIntoProject: canTurnThreadIntoProject(threadRef),
               canRename: !fromSearch,
               forkThreadRole: ForkRoles.readThreadRoleMenuState(threadRef), // Fork (calm sidebar)
+              forkAccountRule: ForkAccountRule.readAccountRuleMenuState(threadRef), // Fork (account order)
               supports: {
                 settlement: configLoaded,
                 autoSettleOptOut: supportsAutoSettleOptOut,
@@ -2942,6 +2944,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         )
           return;
         if (ForkRoles.runIfThreadRoleMenuAction(threadRef, clicked.value)) return; // Fork (calm sidebar)
+        if (ForkAccountRule.runIfAccountRuleMenuAction(threadRef, clicked.value)) return; // Fork (account order)
         if (ForkMcp.runIfMcpProfileMenuAction(threadRef, clicked.value)) return; // Fork (MCP profile)
         if (clicked.value?.startsWith("snooze:")) {
           const preset =

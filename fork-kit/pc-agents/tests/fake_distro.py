@@ -188,13 +188,14 @@ k = cli.k
 
 
 class Case(unittest.TestCase):
-    # How long setup watches T3 after a start here (15 s on a machine). 0: one look, for a test about the writes
-    # and not the watch (no_watch()).
-    settle = 0.3
+    # How long setup watches T3 after a start here (15 s on a machine; every SETTLE_STEP, 1 s there). Any watch
+    # looks at least twice, so the fake T3 that dies after the first look (/log/t3-dies) is seen without wall time
+    # to spare. 0: one look, for a test about the writes and not the watch (no_watch()).
+    settle = 0.01
     platform = 'wsl2'   # the kind of machine: 'wsl2' (a fresh WSL2 distro) or 'linux' (a plain Linux box)
 
     def setUp(self):
-        k.SETTLE, k.SETTLE_STEP = self.settle, 0.05
+        k.SETTLE, k.SETTLE_STEP = self.settle, 0.01
         k.LOCK_WAIT, k.LOCK_STEP = 0.3, 0.01   # 300 s and 5 s on a machine
         # No power cut in a fake root, so when a write reaches the disk is not tested here: fsync only costs time.
         fsync = mock.patch.object(os, 'fsync', lambda fd: None)
