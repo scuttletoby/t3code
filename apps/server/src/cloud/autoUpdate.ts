@@ -8,7 +8,10 @@ import {
   type ServerSettingsError,
 } from "@t3tools/contracts";
 import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
-import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  derivePendingBackgroundWork,
+  pendingBackgroundTurnItems,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestUnheldRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -190,6 +193,69 @@ export function threadActivity(
       activeProviderThreadId: projection.thread.activeProviderThreadId,
     }).length,
   };
+}
+
+type ThreadProjection = Parameters<typeof threadActivity>[0];
+
+/**
+ * Background work a thread has open now, whatever its turns are doing: the provider's task roster and
+ * the command, subagent and tool items still running. Unlike `backgroundTasks` it does not wait for
+ * the latest turn to settle, so a build started from a turn that is still running or queued counts;
+ * a command the running turn waits on counts too (a stop would kill it as well).
+ */
+function openBackgroundWork(projection: ThreadProjection): number {
+  const open = new Set<string>();
+  // Every provider thread's roster, not only the active one: after a provider hand-off or a scheduled
+  // fresh run the old session stays up with its build still running, and a stop would kill it.
+  for (const providerThread of projection.providerThreads) {
+    for (const task of providerThread.pendingBackgroundTasks ?? []) {
+      if (task.taskId.length > 0) open.add(task.taskId);
+    }
+  }
+  for (const item of pendingBackgroundTurnItems({
+    turnItems: projection.turnItems,
+    runs: projection.runs,
+  })) {
+    // The task id the roster would use for it, so one task is not counted twice.
+    const delegated = item.type === "subagent" && item.origin === "app_owned";
+    open.add(
+      (delegated ? item.subagentId : undefined) || item.nativeItemRef?.nativeId || String(item.id),
+    );
+  }
+  return open.size;
+}
+
+/** One thread's work as the activity probe lists it (fork/activityProbe.ts): only threads with some. */
+export interface BusyThread {
+  readonly threadId: string;
+  readonly activeRuns: number;
+  readonly queuedRuns: number;
+  readonly pendingRequests: number;
+  readonly backgroundTasks: number;
+  /**
+   * Background work open now even while a turn runs or is queued (openBackgroundWork). Not part of the
+   * counts: a reader that leaves an always-on thread's turns out still counts this thread when it is
+   * above 0. Older builds of this fork do not send it.
+   */
+  readonly openBackgroundTasks: number;
+}
+
+/** The thread's entry in the activity probe's `busyThreads`. */
+export function busyThread(threadId: string, projection: ThreadProjection): BusyThread {
+  const { activeRuns, queuedRuns, pendingRequests, backgroundTasks } = threadActivity(projection);
+  return {
+    threadId,
+    activeRuns,
+    queuedRuns,
+    pendingRequests,
+    backgroundTasks,
+    openBackgroundTasks: openBackgroundWork(projection),
+  };
+}
+
+/** The counts and, for a reader that leaves some threads out, which threads hold them. */
+export interface ActivityBreakdown extends AutoUpdateActivity {
+  readonly busyThreads: ReadonlyArray<BusyThread>;
 }
 
 const addActivity = (left: AutoUpdateActivity, right: AutoUpdateActivity): AutoUpdateActivity => ({
@@ -744,12 +810,11 @@ export const runningTerminalCommands = Effect.fn("cloud.auto_update.runningTermi
 );
 
 /**
- * Counts what is working on this server now: every thread's runs, requests and background work (the
- * threads startup recovery would look at) and the running terminal commands. One count for the
- * automatic updater and the activity probe (fork/activityProbe.ts), so both mean the same "busy".
- * It fails, rather than counting zero, when thread state cannot be read.
+ * What works now: every recovery thread's runs, requests and background work plus running terminal
+ * commands, with the busy threads listed. One count for the automatic updater and the activity probe,
+ * so both mean the same "busy". Fails, rather than counting zero, when thread state cannot be read.
  */
-export const makeActivityCounter = Effect.fn("cloud.auto_update.makeActivityCounter")(
+export const makeActivityBreakdown = Effect.fn("cloud.auto_update.makeActivityBreakdown")(
   function* (input: {
     readonly projections: Pick<
       ProjectionStore.ProjectionStoreV2["Service"],
@@ -758,25 +823,43 @@ export const makeActivityCounter = Effect.fn("cloud.auto_update.makeActivityCoun
     readonly terminals: Pick<TerminalManager.TerminalManager["Service"], "subscribeMetadata">;
   }) {
     const terminalCommands = yield* runningTerminalCommands(input.terminals);
-    const threadWork = input.projections.getRecoveryThreadIds("runtime").pipe(
-      Effect.flatMap((threadIds) =>
-        Effect.forEach(
-          threadIds,
-          (threadId) =>
-            input.projections
-              .getRuntimeRecoveryProjection(threadId)
-              .pipe(Effect.map(threadActivity)),
-          { concurrency: 2 },
+    const threadWork = input.projections
+      .getRecoveryThreadIds("runtime")
+      .pipe(
+        Effect.flatMap((threadIds) =>
+          Effect.forEach(
+            threadIds,
+            (threadId) =>
+              input.projections
+                .getRuntimeRecoveryProjection(threadId)
+                .pipe(Effect.map((projection) => busyThread(threadId, projection))),
+            { concurrency: 2 },
+          ),
         ),
-      ),
-      Effect.map((each) => each.reduce(addActivity, noActivity)),
-    );
+      );
     return Effect.gen(function* () {
       const threads = yield* threadWork;
-      return { ...threads, terminalCommands: yield* terminalCommands };
+      const total = threads.reduce<AutoUpdateActivity>(
+        (sum, thread) => addActivity(sum, { ...noActivity, ...thread }),
+        noActivity,
+      );
+      const busyThreads = threads.filter(
+        (thread) => activityReason({ ...noActivity, ...thread }) !== null,
+      );
+      return { ...total, terminalCommands: yield* terminalCommands, busyThreads };
     });
   },
 );
+
+/** makeActivityBreakdown's counts alone: what the automatic updater decides on. */
+export const makeActivityCounter = (input: Parameters<typeof makeActivityBreakdown>[0]) =>
+  makeActivityBreakdown(input).pipe(
+    Effect.map((count) =>
+      count.pipe(
+        Effect.map(({ busyThreads: _busyThreads, ...activity }): AutoUpdateActivity => activity),
+      ),
+    ),
+  );
 
 const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
