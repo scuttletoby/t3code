@@ -1,7 +1,8 @@
 /**
  * Fork: a delegated task that stops on a usage limit is reported to its parent once per account
- * and reset window; later stops there before that reset stay quiet. Any other outcome is
- * delivered as today. Pure: the caller keeps the records and wires the plan into delivery.
+ * and reset window; later stops there before that reset refer to that report in one line. Every
+ * stop still wakes the parent as today: only the text changes. Pure: the caller keeps the records
+ * and puts the text into the task's result.
  */
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the record id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
@@ -15,7 +16,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 
-/** How long a stop with no usable reset time keeps later stops on its account quiet. */
+/** How long a stop with no usable reset time keeps later stops on its account referring to it. */
 export const UNKNOWN_RESET_QUIET_MS = 60 * 60 * 1000;
 
 /**
@@ -51,13 +52,16 @@ export interface LimitReportRecord {
   readonly accountKey: string;
   /** The instance of the reported task, for the line. */
   readonly instanceId: ProviderInstanceId;
-  /** Until when later stops on the account stay quiet (ISO). */
+  /** Until when later stops on the account refer to this report (ISO). The name is the file's. */
   readonly quietUntil: string;
   /** True when `quietUntil` is the account's reset time, false when it is the fallback hold. */
   readonly resetKnown: boolean;
   readonly reportedAt: string;
   readonly reportedTaskId: NodeId;
-  /** Tasks that stopped on the account after the report, in order; the parent was not woken. */
+  /**
+   * Tasks an older version kept from waking the parent; read so its files stay valid, never
+   * written now (a later stop only refers to the report, so it needs no entry here).
+   */
   readonly quietTaskIds: ReadonlyArray<NodeId>;
 }
 
@@ -76,13 +80,13 @@ export type LimitReportPlan =
       readonly ended: ReadonlyArray<LimitReportRecord>;
     }
   /**
-   * Told already in this window: no wake for the parent. `record` lists the task; it is the
-   * unchanged record when the stop was seen before (a replay), so nothing new needs writing.
+   * Told already in this window: the stop wakes the parent with `text`, a line that refers to
+   * `record`'s report instead of repeating it. Nothing needs writing.
    */
   | {
-      readonly kind: "quiet";
+      readonly kind: "told";
       readonly record: LimitReportRecord;
-      readonly changed: boolean;
+      readonly text: string;
     };
 
 const millis = (iso: string | null | undefined): number | null => {
@@ -107,10 +111,7 @@ const usableReset = (stop: LimitStop, nowMs: number): number | null => {
   return reset !== null && reset > stopped ? reset : null;
 };
 
-const seenIn = (record: LimitReportRecord, taskId: NodeId) =>
-  record.reportedTaskId === taskId || record.quietTaskIds.includes(taskId);
-
-/** The records that still keep stops quiet at `nowMs`; the rest can be dropped. */
+/** The records whose window is still open at `nowMs`; the rest can be dropped. */
 export function openLimitReports(
   records: ReadonlyArray<LimitReportRecord>,
   nowMs: number,
@@ -118,19 +119,28 @@ export function openLimitReports(
   return records.filter((record) => (millis(record.quietUntil) ?? -Infinity) > nowMs);
 }
 
-const taskLabel = (task: LimitStopTask) =>
-  task.title !== null && task.title.trim() !== "" ? `"${task.title.trim()}" (${task.id})` : task.id;
+/** Every line this adds to a result starts so; a result that has one is not changed again. */
+export const LIMIT_NOTE_PREFIX = "Limit report: ";
 
-/** The one line the parent reads for a new record. */
-export function limitReportText(record: LimitReportRecord, task: LimitStopTask): string {
-  const until = record.resetKnown ? `until ${record.quietUntil}` : "with no reset time given";
+const window = (record: LimitReportRecord) =>
+  record.resetKnown ? `until ${record.quietUntil}` : "with no reset time given";
+
+/** The line the first stop on an account in a window adds to its result. */
+export function limitReportText(record: LimitReportRecord): string {
   const later = record.resetKnown
     ? "before then"
     : `in the next ${Math.round(UNKNOWN_RESET_QUIET_MS / 60_000)} minutes`;
   return (
-    `Account ${record.instanceId} is out of usage ${until}: task ${taskLabel(task)} stopped there. ` +
-    `Other tasks of this thread that stop on this account ${later} are not reported again; ` +
-    `task_status lists them.`
+    `${LIMIT_NOTE_PREFIX}account ${record.instanceId} is out of usage ${window(record)}. ` +
+    `Other tasks of this thread that stop on this account ${later} say so in one line.`
+  );
+}
+
+/** The line a later stop on that account in that window gives instead of the account's message. */
+export function limitReferenceText(record: LimitReportRecord): string {
+  return (
+    `${LIMIT_NOTE_PREFIX}stopped on account ${record.instanceId}, out of usage ${window(record)} ` +
+    `(reported with task ${record.reportedTaskId}).`
   );
 }
 
@@ -157,25 +167,19 @@ export function planLimitReport(input: {
       Number(right.resetKnown) - Number(left.resetKnown) ||
       (millis(right.quietUntil) ?? 0) - (millis(left.quietUntil) ?? 0),
   )[0];
-  if (told !== undefined) {
-    // A replay of a stop already in another open record (say the no-reset hold) is quiet too.
-    const seenElsewhere = open.find((record) => seenIn(record, stop.task.id));
-    const seen = seenIn(told, stop.task.id);
-    // A known reset later than the told window is news (a longer window ran out, say weekly).
-    const later =
-      reset !== null &&
-      (!told.resetKnown || reset > (millis(told.quietUntil) ?? 0) + SAME_RESET_SLACK_MS);
-    if (seen && !later) return { kind: "quiet", record: told, changed: false };
-    if (seenElsewhere !== undefined && !later) {
-      return { kind: "quiet", record: seenElsewhere, changed: false };
-    }
-    if (!later) {
-      return {
-        kind: "quiet",
-        record: { ...told, quietTaskIds: [...told.quietTaskIds, stop.task.id] },
-        changed: true,
-      };
-    }
+  // The reported stop planned again (the server stopped before its result was stored, say) gets
+  // its report again; its record is unchanged.
+  const own = open.find((record) => record.reportedTaskId === stop.task.id);
+  if (own !== undefined) {
+    return { kind: "report", record: own, text: limitReportText(own), ended: [] };
+  }
+  // A known reset later than the told window is news (a longer window ran out, say weekly).
+  const later =
+    told !== undefined &&
+    reset !== null &&
+    (!told.resetKnown || reset > (millis(told.quietUntil) ?? 0) + SAME_RESET_SLACK_MS);
+  if (told !== undefined && !later) {
+    return { kind: "told", record: told, text: limitReferenceText(told) };
   }
   const stoppedMs = millis(stop.stoppedAt) ?? input.nowMs;
   const quietUntil = DateTime.formatIso(
@@ -199,5 +203,5 @@ export function planLimitReport(input: {
       : open
           .filter((hold) => !hold.resetKnown && (millis(hold.quietUntil) ?? 0) > reset)
           .map((hold) => ({ ...hold, quietUntil }));
-  return { kind: "report", record, text: limitReportText(record, stop.task), ended };
+  return { kind: "report", record, text: limitReportText(record), ended };
 }
