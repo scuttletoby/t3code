@@ -112,9 +112,10 @@ WGET_WRITES = ('--post-data', '--post-file', '--body-data', '--body-file')
 FILE_FLAGS = {'gh': {'--body-file', '--notes-file', '--input', '-F'},   # -F: a body file, except in `gh api`
               'git': {'-F', '--file'},
               'net': {'-T', '--upload-file', '--post-file', '--body-file'}}
-# options of a gh post whose value is a repo it writes to (`issue develop --branch-repo`: where it makes the branch)
-GH_REPO_FLAGS = {'-R', '--repo', '--branch-repo'}
-GH_REPO_EQ = ('--repo=', '--branch-repo=')
+# options of a gh post whose value is a repo it writes to. `issue develop` has two more: --branch-repo (where it makes
+# the branch; the issue's own repo is written to as well) and the old, hidden --issue-repo (the issue's repo)
+GH_REPO_FLAGS = {'-R', '--repo', '--branch-repo', '--issue-repo'}
+GH_REPO_EQ = ('--repo=', '--branch-repo=', '--issue-repo=')
 # git push options that take a value
 PUSH_VALUE = {'-o', '--push-option', '--repo', '--receive-pack', '--exec'}
 REDIRECT_OUT = {'>', '>>', '>|', '&>', '&>>', '>&'}
@@ -926,8 +927,10 @@ def braces(cmd):
 
 def gh_targets(segs, k, h, here, cwd, cmd):
     """The repos a gh post may go to; None in the list: not known (the post is read).
-      - every repo it names counts: `-R`/`--repo` (also `-Rx`, `-R=x`, before or after the command), `--branch-repo`,
+      - every repo it names counts: `-R`/`--repo` (also `-Rx`, `-R=x`, before or after the command), `--issue-repo`
         and an item URL (`gh pr comment URL`);
+      - `--branch-repo` counts on top of the others, never instead of them: the issue's own repo is still the one
+        `-R`, the URL or the base repo names, and gh records the branch there too;
       - `gh api repos/OWNER/NAME/...`: that repo (it wins over GH_REPO, as in gh); `{owner}`/`{repo}` are filled
         from the base repo below; `:owner`/`:repo`, another endpoint (graphql, user/...) or `--hostname`: not known;
       - the base repo, for a post with no -R or item URL, and for the placeholders: `GH_REPO=x` right before gh
@@ -964,18 +967,22 @@ def gh_targets(segs, k, h, here, cwd, cmd):
             out.append(b and norm(owner.replace('{owner}', bo).replace('{repo}', bn),
                                   name.replace('{owner}', bo).replace('{repo}', bn)))
         return out
-    if args[0] in ('gist', 'repo', 'org', 'ssh-key', 'gpg-key', 'secret', 'variable', 'codespace'):
-        return [None]
-    named, urls, unsure = [], [], False
+    if args[0] in ('gist', 'repo', 'org', 'ssh-key', 'gpg-key', 'secret', 'variable', 'codespace', 'copilot',
+                   'extension'):
+        return [None]   # copilot runs an agent, `extension exec` a program: either may post anywhere
+    named, urls, extra, unsure = [], [], [], False
+    develop = args[0] == 'issue' and 'develop' in args
     boolean = GH_BOOL - GH_BOOL_NOT.get(' '.join(args[:2]), set())
     for i, a in enumerate(args):
         if a in GH_REPO_FLAGS:
-            named.append(repo_arg(args[i + 1]) if i + 1 < len(args) else None)
+            (extra if a == '--branch-repo' else named).append(repo_arg(args[i + 1]) if i + 1 < len(args) else None)
         elif a.startswith(GH_REPO_EQ):
-            named.append(repo_arg(a.split('=', 1)[1]))
+            (extra if a.startswith('--branch-repo=') else named).append(repo_arg(a.split('=', 1)[1]))
         elif a.startswith('-R'):   # -Ro/x, -R=o/x
             named.append(repo_arg(a[2:].removeprefix('=')))
         elif re.match(r'^-[A-Za-z]+R', a):   # -wR o/x, -wRo/x: an -R inside a group of short options
+            named.append(None)
+        elif develop and re.match(r'^-[A-Za-z]*i', a):   # `issue develop -i o/x`: the short --issue-repo
             named.append(None)
         elif GH_ITEM.match(a):
             urls.append(item_repo(a))
@@ -989,10 +996,10 @@ def gh_targets(segs, k, h, here, cwd, cmd):
     if unsure:
         return [None]
     if named:
-        return named + urls
+        return named + urls + extra
     if urls and args[0] in ('pr', 'issue'):   # the item's repo is where it posts
-        return urls
-    return urls + base()
+        return urls + extra
+    return urls + extra + base()
 
 
 def net_targets(seg, h):

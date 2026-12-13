@@ -285,6 +285,25 @@ class PostTest(Case):
                      f'gh pr close 1 --comment -R{listed}')
         self.passes(f'gh -R {listed} issue develop 1 --branch-repo={listed} --name {FAKE_PLACE} --checkout',
                     f"gh pr comment 1 -R {listed} -b '{{a,-R{other}}} {FAKE_PLACE}'", f'gh pr review 1 -c -R {listed}')
+        # security r2: --branch-repo does not replace the issue's own repo, here the folder's one remote or the URL's;
+        # the old --issue-repo/-i names that repo, and makes -R the branch repo
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        priv = self.checkout('priv', remotes=(('origin', f'https://github.com/{listed}.git'),))
+        url = 'https://github.com/{}/issues/1'
+        develop = [f'gh issue develop 1 --name {FAKE_PLACE} --branch-repo {listed}',
+                   f'gh issue develop 1 --name {FAKE_PLACE} --branch-repo={listed} --checkout',
+                   f'gh --branch-repo {listed} issue develop 1 --name {FAKE_PLACE}']
+        self.refused(*develop, f'gh issue develop {url.format("o/public")} --name x --branch-repo {listed}', cwd=pub)
+        self.refused(*develop)   # no checkout: the issue's repo is not known
+        self.refused(f'gh issue develop 1 --name {FAKE_PLACE} --branch-repo {other}', cwd=priv)
+        for i in ('--issue-repo o/public', '--issue-repo=o/public', '-i o/public', '-io/public', '-ci o/public'):
+            self.refused(f'gh issue develop 1 --name {FAKE_PLACE} {i}',
+                         f'gh issue develop 1 --name {FAKE_PLACE} {i} -R {listed}', cwd=priv)
+        self.passes(*develop, f'gh issue develop 1 --issue-repo {listed} --name {FAKE_PLACE}', cwd=priv)
+        self.passes(f'gh issue develop {url.format(listed)} --branch-repo {listed} --name {FAKE_PLACE}', cwd=pub)
+        # gh copilot and an extension may post anywhere, whatever repo they are given
+        self.refused(f'gh copilot -R {listed} -p {FAKE_PLACE}', f'gh -R {listed} copilot -p {FAKE_PLACE}',
+                     f'gh extension exec x -R {listed} {FAKE_PLACE}', cwd=priv)
 
     def test_a_post_is_judged_by_where_gh_sends_it(self):
         """Bug (code, state): a private repo's name posted to that private repo was refused, and agents routed around
