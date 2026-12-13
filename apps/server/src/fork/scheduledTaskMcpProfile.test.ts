@@ -23,6 +23,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -398,13 +399,50 @@ const row = (id: string) =>
     return found;
   });
 
+/** Every stored task row, to tell which ones a pass's runs wrote. */
+const storedRows = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<{
+    task_id: string;
+    enabled: number;
+    next_run_at: string | null;
+  }>`SELECT * FROM scheduled_tasks`;
+}).pipe(Effect.orDie);
+
+/**
+ * Runs the scheduler's pass once and waits for the runs it started. A pass starts its due runs and
+ * does not wait for them; on a loaded runner a run takes more than one settle, so this waits until
+ * every task that was due wrote its row (a run, a refusal or a slot note all write it).
+ */
+const passRecorded = (world: World) =>
+  Effect.gen(function* () {
+    const before = yield* storedRows;
+    const now = yield* Clock.currentTimeMillis;
+    const due = before.filter(
+      (task) =>
+        task.enabled === 1 && task.next_run_at !== null && Date.parse(task.next_run_at) <= now,
+    );
+    yield* world.job!;
+    yield* settleUntil(
+      storedRows.pipe(
+        Effect.map((rows) =>
+          due.every(
+            (task) =>
+              JSON.stringify(rows.find((stored) => stored.task_id === task.task_id)) !==
+              JSON.stringify(task),
+          ),
+        ),
+      ),
+      `the due runs (${due.map((task) => task.task_id).join(", ")}) recorded`,
+    );
+    yield* settle;
+  });
+
 /** Moves the clock past every task's next run and runs the scheduler's pass once. */
 const scheduledPass = (world: World) =>
   Effect.gen(function* () {
     yield* TestClock.adjust("2 minutes");
-    // A pass starts its due runs and does not wait for them, so this lets them finish.
-    yield* world.job!;
-    yield* settle;
+    yield* passRecorded(world);
   });
 
 const messageOf = (error: unknown) => (error as { readonly message: string }).message;
@@ -725,31 +763,11 @@ const SCHEDULES = [
 ] as const;
 
 /** Moves the clock to a second after the task's next run time and runs the scheduler's pass. */
-/** The task's whole stored row, to tell when a run wrote it. */
-const storedRow = (id: string) =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    return JSON.stringify(yield* sql`SELECT * FROM scheduled_tasks WHERE task_id = ${id}`);
-  }).pipe(Effect.orDie);
-
-/**
- * A pass starts its due runs and does not wait for them; on a loaded runner a run takes more than
- * one settle, so this waits until the run recorded itself in the task's row.
- */
-const runRecorded = (id: string, before: string) =>
-  settleUntil(
-    storedRow(id).pipe(Effect.map((now) => now !== before)),
-    `a run of ${id} recorded`,
-  ).pipe(Effect.andThen(settle));
-
 const passAtNextRun = (world: World, id: string) =>
   Effect.gen(function* () {
-    const before = yield* storedRow(id);
     const next = (yield* row(id))?.next_run_at ?? null;
     if (next !== null) yield* TestClock.setTime(Date.parse(next) + 1_000);
-    yield* world.job!;
-    // With no next time nothing is due: there is no run to wait for.
-    yield* next === null ? settle : runRecorded(id, before);
+    yield* passRecorded(world);
   });
 
 it.effect.each(SCHEDULES)(
@@ -910,10 +928,8 @@ it.effect("a run refused by the slot gate, then by its MCP profile: one note, th
           yield* serverSettings.updateSettings({
             projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "wider" } },
           } as never);
-          const beforeRefusal = yield* storedRow("task:gated");
           yield* TestClock.adjust("5 seconds");
-          yield* world.job!;
-          yield* runRecorded("task:gated", beforeRefusal);
+          yield* passRecorded(world);
           const refused = yield* row("task:gated");
           expect(refused).toMatchObject({ last_run_status: "failed", run_count: 0 });
           expect(refused?.last_run_error).toContain(
