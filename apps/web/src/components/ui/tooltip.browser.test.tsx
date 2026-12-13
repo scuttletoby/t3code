@@ -177,6 +177,16 @@ it("keeps a held side popup in place when its trigger moves as the pointer enter
   );
 
   const trigger = screen.getByRole("button", { name: "Badge" });
+  // Fork: reach the row before the badge, so the badge has moved aside when the pointer lands on it.
+  // Fork CI's Chromium at times never applies the row's :hover, so its pointer events move it too.
+  const row = trigger.element().parentElement!;
+  const badgeStyle = trigger.element().style;
+  row.addEventListener("pointerenter", () => badgeStyle.setProperty("margin-right", "6rem"));
+  row.addEventListener("pointerleave", () => badgeStyle.removeProperty("margin-right"));
+  const restingLeft = trigger.element().getBoundingClientRect().left;
+  await userEvent.hover(row, { position: { x: 4, y: 4 } });
+  const movedAside = () => trigger.element().getBoundingClientRect().left < restingLeft;
+  await vi.waitFor(() => expect(movedAside()).toBe(true));
   await userEvent.hover(trigger);
   const label = page.getByText("Linked pull request");
   await expect.element(label).toBeVisible();
