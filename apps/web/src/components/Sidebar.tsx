@@ -698,6 +698,7 @@ function useSidebarThreads(input: {
   ForkCalmList.setTopSections(sectionByThreadKey, input.forkTop); // Fork (calm sidebar)
   return {
     ...partition,
+    ...ForkCalmList.dragKeys(partition, input), // Fork (calm sidebar): role rows drag out
     workingShelfEnabled,
     threads,
     searchableThreads:
@@ -2066,6 +2067,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // order, so nothing sorts in the list.
   const isContextDrag =
     projectFolders !== null ||
+    forkCalm.dragsOut(dragState?.activeKey) || // Fork (calm sidebar): role rows only drag out
     dragState?.contextDrag === true ||
     dragState?.activeSection === "working";
   const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
@@ -2085,6 +2087,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     dragSensorRef.current = sensor;
   };
   const cancelThreadDrag = () => {
+    if (forkCalm.dragsOut(dragState?.activeKey)) return; // Fork (calm sidebar): a role row is drawn above the list, never leaves it
     dragSensorRef.current?.cancel();
   };
   // A dragged heading carries the listed threads of its group. The callbacks below read refs
