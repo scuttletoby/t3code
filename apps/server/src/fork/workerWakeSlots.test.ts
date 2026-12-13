@@ -16,6 +16,7 @@ import {
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -211,7 +212,8 @@ interface Disk {
   readonly layer: Layer.Layer<FileSystem.FileSystem>;
 }
 
-const baseName = (file: string) => file.slice(file.search(/[^/\\]*$/));
+const baseName = (file: string) =>
+  file.slice(Math.max(...["/", "\\"].map((sep) => file.lastIndexOf(sep))) + 1);
 const diskError = (tag: "NotFound" | "PermissionDenied", method: string, file: string) =>
   PlatformError.systemError({ _tag: tag, module: "FileSystem", method, pathOrDescriptor: file });
 
@@ -718,7 +720,10 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
       assert.include(ops.slice(0, rename), `sync ${file}.tmp`);
       const path = yield* Path.Path.pipe(Effect.provide(NodeServices.layer));
       const folder = baseName(path.dirname(yield* heldFile(dir)));
-      assert.include(ops.slice(rename + 1), `sync ${folder}`);
+      // Windows cannot open a folder to sync it.
+      if (HostProcess.Platform.defaultValue() !== "win32") {
+        assert.include(ops.slice(rename + 1), `sync ${folder}`);
+      }
       assert.deepStrictEqual(yield* heldIds(dir), [WAKE_COMMAND]);
     }).pipe(Effect.scoped),
   );
