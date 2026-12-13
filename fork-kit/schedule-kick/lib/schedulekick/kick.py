@@ -49,8 +49,9 @@ OWNER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z')
 WORKFLOW_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml\Z')
 REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
+HOLD_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
-ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes'}
+ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes', 'holds'}
 HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass', 'maxRunsPer10Minutes', 'maxRunsPerHour',
               'maxHoldMinutes', 'quietMinutes'}
 KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass', 'maxBackoffSeconds', 'actionsSwitch'}
@@ -97,8 +98,9 @@ class ConfigError(Exception):
 
 
 class Entry:
-    def __init__(self, repo, workflow, cron, ref, inputs, grace=GRACE_MINUTES):
+    def __init__(self, repo, workflow, cron, ref, inputs, grace=GRACE_MINUTES, holds=()):
         self.repo, self.workflow, self.cron, self.ref, self.inputs = repo, workflow, cron, ref, inputs
+        self.holds = holds
         self.grace = datetime.timedelta(minutes=grace)
         self.key = f'{repo.lower()} {workflow}'
 
@@ -316,7 +318,10 @@ def _entry(raw, n, default_grace=GRACE_MINUTES):
                           f'for it, so only every other slot would run. Lower graceMinutes to '
                           f'{max(gap - TICK_MINUTES, 0)} (0 is safe with late-check); a line with slots under '
                           f'{TICK_MINUTES} minutes apart cannot be kicked at all')
-    return Entry(raw['repo'], raw['workflow'], line, raw['ref'], dict(inputs), wait)
+    holds = raw.get('holds', [])
+    if not isinstance(holds, list) or not all(isinstance(h, str) and HOLD_RE.match(h) for h in holds):
+        raise ConfigError(f'{where}.holds must list hold names (letters, digits, . _ and -)')
+    return Entry(raw['repo'], raw['workflow'], line, raw['ref'], dict(inputs), wait, tuple(holds))
 
 
 def _repo(raw, where):
@@ -655,12 +660,38 @@ def fail(state, key, now, message):
     state['entries'][key] = dict(old, failures=failures, retryAfter=iso(now + delay), error=message)
 
 
-def kick_one(entry, api, state, now):
+def held(entry, folder, now):
+    """Why a declared hold (<state dir>/holds/<name>.json) keeps this entry from starting, or None. A file without
+    `until` holds until it is removed; one that cannot be read holds too."""
+    for name in entry.holds:
+        try:
+            with open(os.path.join(folder, 'holds', name + '.json'), encoding='utf-8') as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            return f'{name}: unreadable hold file'
+        if not isinstance(raw, dict):
+            return f'{name}: unreadable hold file'
+        until = parse_time(raw.get('until'))
+        if raw.get('until') is not None and until is None:
+            return f'{name}: unreadable hold file ("until")'
+        if until is None or now < until:
+            why = raw.get('why')
+            return (f'{name}{f" until {iso(until)}" if until else ""}: '
+                    f'{why if isinstance(why, str) and plain(why) else "no reason given"}')
+    return None
+
+
+def kick_one(entry, api, state, now, folder):
     """(result, message) for one entry; state['entries'][key] updated in place."""
     slot = entry.slot(now)
     old = state['entries'].get(entry.key, {})
     if old.get('slot') == iso(slot) and old.get('cron') == entry.cron.line:
         return 'done', f'slot {iso(slot)} already {old.get("result", "handled")}'
+    hold = held(entry, folder, now)
+    if hold:        # nothing recorded: the first tick after it handles the latest slot, so one run, not one per slot
+        return 'held', hold
     wait = waiting_until(old.get('retryAfter'), now)
     if wait is not None:
         return 'waiting', f'after {old.get("failures", 1)} error(s), next try after {iso(wait)}'
@@ -733,7 +764,7 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
     def limited(e):
         pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after else epoch(e.reset))
 
-    jobs = [(e.key, f'{e.repo} {e.workflow}', lambda e=e: kick_one(e, api, state, now),
+    jobs = [(e.key, f'{e.repo} {e.workflow}', lambda e=e: kick_one(e, api, state, now, folder),
              lambda e, m: fail(state, e.key, now, m), e) for e in cfg.entries]
     jobs += [(h.key, f'{h.repo} {h.workflow} heads',
               lambda h=h: headsmod.reconcile(h, api, state, now, parse_time, waiting_until, BACKOFF, MAX_WAIT,
