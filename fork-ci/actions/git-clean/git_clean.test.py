@@ -2045,8 +2045,8 @@ class Actions(unittest.TestCase):
             self.assertIn('git-clean/git_clean.py" check --path', first, f'{path}: the first step must be the check')
             self.assertIn('--require', first, path)
         self.assertEqual(sorted(seen), ['check-record', 'doc-check', 'docs-scope', 'handoff-get', 'handoff-put',
-                                        'head-check', 'job-changed', 'pr-queue/tested-base', 'test-select',
-                                        'weakened-tests'])
+                                        'head-check', 'job-changed', 'pr-queue/tested-base', 'resumable-batch',
+                                        'test-select', 'weakened-tests'])
 
     def test_git_clean_action_runs_prepare(self):
         with open(os.path.join(HERE, 'action.yml'), encoding='utf-8') as fh:
