@@ -13,6 +13,16 @@ nothing.
 
 ## After ci/v14
 
+### head-check and pr-queue: no hold for the round count or a rebased head (owner 12-13)
+
+`rounds.max` no longer fails a head: it only plans how many lens rounds start. A head passes when its latest reads
+leave no blocker or major open; a later lens report that reads the head with no blocker and no major (a confirm read
+too) clears older reports of earlier changes. A read now also covers a head that is the read change rebased onto the
+base, also after a stacked parent squash-merged (exact `git merge-tree` trees); any hunk the read change does not hold
+is still a new change. The TypeScript port (lens_arm) and `review.vectors.json` follow.
+
+**Upgrade**: nothing.
+
 ### lens comments: a hard-wrapped `not safe to merge` holds the head (#888)
 
 A comment without the lens marker that looks like a report already held the head when `not safe to merge` stood on one

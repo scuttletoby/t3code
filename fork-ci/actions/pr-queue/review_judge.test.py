@@ -909,20 +909,11 @@ class Rounds(unittest.TestCase):
         self.assertIn('approach lens approach required from round 3', r.text(BASIC))
         self.assertFalse(rounds([('code', H1), ('code', H2), ('code', H3)], {}, decided=True).approach)
 
-    def test_a_round_past_the_cap_stops_and_says_what_a_person_does(self):   # #100
+    def test_a_round_past_the_cap_holds_nothing_by_itself(self):   # owner 12-13: the cap only plans rounds
         four = [('code', h) for h in (H1, H2, H3, H4)]
-        self.assertEqual(rounds(four, {'code': NONE}).problems, ())   # round 4 of 4 may pass
         r = rounds(four + [('code', H5)], {'code': NONE})
         self.assertTrue(r.over_cap)
-        self.assertEqual(r.problems, (
-            'review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull '
-            'request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, '
-            'agents post as the owner\'s login, so an override from it proves no person; the list stays empty until '
-            'agents post under their own GitHub App identity, issue #916)',))
-        self.assertNotIn('override comment', r.problems[0])   # names no override as the way out (#1287)
-        r = rounds(four + [('code', H5)], {'code': NONE}, review=PEOPLE)
-        self.assertIn('an override comment `override for head <head sha>: <why>` for this head by a-person, newer '
-                      'than every lens comment', r.problems[0])
+        self.assertEqual(r.problems, ())
         self.assertEqual(rounds([('code r5', H1)], {'code': NONE}).round, 5)
 
     def test_a_persons_decision_passes_the_cap_and_waives_the_approach_lens(self):
@@ -930,9 +921,10 @@ class Rounds(unittest.TestCase):
         r = rounds(five, {'code': (rj.CLEARED, '')}, decided=True, review=PEOPLE)
         self.assertEqual((r.over_cap, r.approach, r.problems), (False, False, ()))
 
-    def test_a_finding_at_the_last_round_says_no_more_rounds(self):
-        r = rounds([('code', h) for h in (H1, H2, H3, H4)], {'code': 'major: still racy'})
-        self.assertIn('this is round 4 of 4: no more rounds; a person decides', r.problems[0])
+    def test_a_finding_past_the_cap_asks_for_a_fixed_head_as_in_any_round(self):   # owner 12-13
+        r = rounds([('code', h) for h in (H1, H2, H3, H4, H5)], {'code': 'major: still racy'})
+        self.assertIn('fix it, and lens code posts a new report on the fixed head', r.problems[0])
+        self.assertNotIn('no more rounds', r.problems[0])
 
     def test_the_same_comments_give_the_same_verdict(self):   # runs again: pure
         args = ([('code', H1), ('code r2', H2)], {'code': 'major: x'})
