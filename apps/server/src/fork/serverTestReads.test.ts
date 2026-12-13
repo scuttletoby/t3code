@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
 // Fork: Test Server on a pull request runs the test files its change reaches (.github/scripts/fork-server-shards.cjs).
 // Imports alone miss a test that opens a repository file by path, so the script also counts a file as changed when a
 // file it reads by path changed. These cases pin that scan on this tree and on small sources.
