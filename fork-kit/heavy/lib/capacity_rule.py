@@ -147,7 +147,9 @@ def parse_rule(value, fmt=None):
         errors.append('rule.learnedBounds: minPercent is above maxPercent')
     if rule['readingBounds']['minTotalMb'] > rule['readingBounds']['maxTotalMb']:
         errors.append('rule.readingBounds: minTotalMb is above maxTotalMb')
-    if rule['growthRoom']['agentsPerKeptGrowth'] < 1:
+    if 'growthRoom' not in rule:    # a format file older than this code checks no growthRoom (#1816 item 4)
+        errors.append('rule.growthRoom: missing (the capacity format file is older than the rule needs)')
+    elif rule['growthRoom']['agentsPerKeptGrowth'] < 1:
         errors.append('rule.growthRoom.agentsPerKeptGrowth: must be at least 1')
     return (None, errors) if errors else (rule, [])
 
