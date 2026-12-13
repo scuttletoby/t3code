@@ -149,8 +149,29 @@ default), a handoff runs as before.
   too: it lasts until the thread's next sent handoff or a server restart, so a thread that never
   hands off again (handoff switched off, the order removed) runs its calls unchecked for the life
   of the process. A check that fails or takes over 10 seconds lets the call run, and keeps
-  nothing. The hold is kept in memory: a restart drops only the message's line. Every thread follows the order here
-  (`accountThreadRules`'s pin and pause, and Codex threads, come later).
+  nothing. The hold is kept in memory: a restart drops only the message's line. Codex threads come
+  later.
+- **The thread's rule** (`accountThreadRules`). `pin`: no call is held for the account. `pause`:
+  while the thread's account is at its limit, its next call is held the same way (with or without a
+  handoff due: nothing moves), the refusal says the thread waits until that account has room (and
+  when it resets), and the turn's end hands nothing off for the account. The thread then waits: T3 reads the account
+  every 5 minutes and, once it reads open (or, with no current reading, once the reset it waited for
+  has passed), starts the thread's next turn on the same account with the `Paused before tool X; it
+  did not run.` line as its message. A turn that failed after its call was held (a full account refuses
+  the request after it too) waits the same way, unless upstream's `autoResumeLimitedThreads` is armed
+  for it: that resume goes instead. A thread switched to another account meanwhile resumes there once
+  that one is not at its limit. A rule changed away from `pause` meanwhile resumes it at the
+  next look. A snoozed thread resumes only once its snooze is over. The wait ends with no resume when
+  the person stops the held turn or sends a message
+  first (that turn's calls are read afresh, so it is held again while the account is spent), when
+  any other newer turn starts (a background task's wake too), when a
+  handoff of the held turn goes anyway (a person's press, or a size handoff, whose message carries
+  the line), when the thread is archived, deleted or settled (auto-settled too), or after a week. A
+  message that lands in the moment before the resume is sent runs first, and the resume after it. The wait is kept in `clean-pause-waits.json` in the server's state
+  folder: a restart resumes it as before, a resume already sent is not sent again (the thread has a
+  newer turn). A file that cannot be written keeps the wait in memory only, and one that cannot be
+  read keeps none (both logged): after a restart that thread stays stopped until the person's next
+  message.
 
 Apart from the kept move, nothing is stored for it: each read of the thread (the turn end, the
 settle, the send) reads the paces again, so a restart or a second trigger decides from the usage of

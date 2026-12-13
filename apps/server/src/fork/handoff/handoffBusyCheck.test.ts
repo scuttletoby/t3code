@@ -186,11 +186,17 @@ it.effect(
       const sends = service.match(/type: "message\.dispatch"/g)?.length ?? 0;
       // The first send, its one retry and the `agent` source's write turn, each the first
       // argument of `dispatchHandoff` (a size handoff passes its `holds` after it).
-      assert.equal(sends, 3);
-      assert.equal(
-        service.match(/dispatchHandoff\(\s*\{\s*type: "message\.dispatch"/g)?.length,
-        sends,
-      );
+      const handoffSends =
+        service.match(/dispatchHandoff\(\s*\{\s*type: "message\.dispatch"/g)?.length ?? 0;
+      assert.equal(handoffSends, 3);
+      // The one other send is no handoff: the clean pause's resume goes on in the same session, so
+      // it must not end that session's background work or write "Handoff not sent".
+      const pauseResumes =
+        service.match(
+          /\.dispatch\(\{\s*type: "message\.dispatch",\s*commandId: CommandId\.make\(`server:clean-pause-resume:/g,
+        )?.length ?? 0;
+      assert.equal(pauseResumes, 1);
+      assert.equal(sends, handoffSends + pauseResumes);
       const orchestrator = yield* read("../../orchestration-v2/Orchestrator.ts");
       assert.notInclude(orchestrator, "fork/handoff");
     }).pipe(Effect.provide(NodeServices.layer)),
