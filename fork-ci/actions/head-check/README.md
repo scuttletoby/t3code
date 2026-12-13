@@ -36,12 +36,14 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   in `bot_logins`. Bots usually have no lens author association either.
 - **The same change** (`same_change`): the head is the commit read, or the
   base merged into it cleanly, byte for byte (`pr_queue.holds`: a queue
-  update, up to three in a row), or the read change rebased (`rebased`, owner
-  12-13): the head lands on the base exactly the tree that the read's own
-  commits land there, after the commits the base already holds (a stacked
-  parent that squash-merged). Exact trees from `git merge-tree`, no patch-id.
-  A push after the review, a conflict resolved another way or any hunk the
-  read change does not hold is not the same change.
+  update, up to three in a row), or the read change rebased
+  (`pr_queue.rebased`, owner 12-13): the head lands on the base exactly the
+  tree that the read's own commits land there, after the commits the base
+  already holds (a stacked parent that squash-merged). Exact trees from `git
+  merge-tree`, no patch-id. A push after the review, a conflict resolved
+  another way or any hunk the read change does not hold is not the same
+  change. The check asks `pr_queue.carries`, the queue's own answer, so the
+  queue re-arms exactly the heads this check passes.
 - **The config** is the queue's own JSON file (`config.py`). It is read from
   the base commit that the run's merge commit tests, never from the pull
   request's copy, so a pull request cannot change whose comments count for its
@@ -203,6 +205,13 @@ default branch and posted by an App that only the default branch can use.
 | `pr`              | `github.event.pull_request.number` | the pull request                                                                                    |
 | `repo`            | `github.repository`                | owner/name                                                                                          |
 | `token`           | `github.token`                     | reads the pull request's comments and reviews (`pull-requests: read`)                               |
+| `time-limit`      | `0`                                | seconds the job gives the check (its `timeout-minutes` less a margin); `0` is no limit, see below   |
+
+`time-limit` bounds the slow parts, the fetch of a read commit that is not
+in the checkout and the search for a rebased change: past it the check fails
+with a reason that says so (run it again), instead of the job being killed
+with no reason. Without it a fetch may take up to 15 minutes. Set it when the
+job has a `timeout-minutes` cap, for example `540` for an 11-minute job.
 
 `required-lenses` takes one lens name per line; blanks around a name and
 empty lines are skipped. Never separate names with commas: a lens name may

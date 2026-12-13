@@ -19,6 +19,13 @@ inputs:
     description: Where the merge commit is checked out (actions/checkout's path).
     required: false
     default: "."
+  time-limit:
+    description: >-
+      Seconds this job gives the check (its timeout-minutes less a margin, e.g. 540 for 11 minutes); default none.
+      Past it the fetch of a read commit and the search for a rebased read change stop, and the head fails saying so
+      (a re-run checks again) instead of the job being killed without a reason.
+    required: false
+    default: "0"
   pr:
     description: The pull request number.
     required: false
@@ -55,9 +62,10 @@ runs:
         CHECKOUT_PATH: ${{ inputs.path }}
         REQUIRED_LENSES: ${{ inputs.required-lenses }}
         PASS_DRAFTS: ${{ inputs.pass-drafts }}
+        TIME_LIMIT: ${{ inputs.time-limit }}
       run: |
         args=(--repo "$REPO" --pr "$PR" --config "$CONFIG" --path "$CHECKOUT_PATH"
-              --required-lenses "$REQUIRED_LENSES")
+              --required-lenses "$REQUIRED_LENSES" --time-limit "${TIME_LIMIT:-0}")
         case "$PASS_DRAFTS" in
           true) args+=(--pass-drafts) ;;
           false) ;;

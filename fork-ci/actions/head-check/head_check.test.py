@@ -45,7 +45,7 @@ def _gh_never_ran():
 
 atexit.register(_gh_never_ran)
 
-import json, subprocess, types, unittest, unittest.mock  # noqa: E402
+import json, subprocess, time, types, unittest, unittest.mock  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -104,6 +104,10 @@ class FakeCheckout:
     """A checkout whose HEAD merges `head` into `base` and that knows no history: every git call fails, so only a head
     that is the read commit itself can pass (pr_queue.holds finds no tree and no parents)."""
     holder = 'the checkout merges'
+    until = limit = None
+
+    def late(self):
+        return False
 
     def __init__(self, head=A, base=C, parents=None):
         self.parents = parents if parents is not None else (base, head)
@@ -2153,6 +2157,23 @@ class FetchTimeout(unittest.TestCase):   # #740 round 2, B minor 4: a hung fetch
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(H.subprocess, 'run', run):
             self.assertFalse(H.Checkout(d, bare=(A, A)).fetch(A))
         self.assertEqual(timeouts, [H.FETCH_SECONDS])
+
+    def test_the_callers_time_limit_ends_the_check_with_its_reason(self):   # ci/v85 review minor: an 11-min job cap
+        timeouts = []
+
+        def run(cmd, **kw):
+            timeouts.append(kw.get('timeout'))
+            raise subprocess.TimeoutExpired(cmd, kw.get('timeout'))
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(H.subprocess, 'run', run):
+            checkout = H.Checkout(d, bare=(C, A), limit=60)
+            self.assertFalse(checkout.fetch(B))
+            self.assertLessEqual(timeouts[0], 60, 'the fetch ends within the caller\'s limit, not FETCH_SECONDS')
+            checkout.until = time.monotonic() - 1   # spent: no fetch is started, and the reason says why
+            checkout.has = lambda sha: False
+            ok, why = H.same_change(checkout, A, B)
+        self.assertEqual(len(timeouts), 1)
+        self.assertFalse(ok)
+        self.assertIn('--time-limit 60 s', why)
 
 
 class GitEnvironment(unittest.TestCase):   # #442 item 2: pr_queue.GIT_RUN
