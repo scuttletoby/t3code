@@ -357,7 +357,8 @@ test("e2e: the test-name check still runs on the base and head after --config-re
   try {
     const names = JSON.stringify({ roots: [".github/scripts/"], allow: {} });
     const base = repo.commit({ ...UPSTREAM_TREE, ".github/fork-test-names.json": names }, "base");
-    const test = 'test("pr 1234 is fixed", () => {});\n';
+    // Built from parts, so this file does not carry the flagged name itself.
+    const test = `test("${["pr", "1234"].join(" ")} is fixed", () => {});\n`;
     const head = repo.commit({ ".github/scripts/x.test.cjs": test }, "pr");
     const result = repo.check(base, head, undefined, { configRef: base });
     assert.equal(result.code, 1, result.output);
