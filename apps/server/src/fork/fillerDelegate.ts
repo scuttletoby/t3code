@@ -200,11 +200,12 @@ export interface FillerParent {
 }
 
 /** What a start reads and does; the route's is below, tests give their own. */
-/** What a request id already has: its task, a refusal that holds for good, or nothing yet. */
+/** What a request id already has: its task, a refusal that holds for good, or nothing yet; "unread": the read failed. */
 export type Existing =
   | Extract<StartAnswer, { readonly type: "started" }>
   | { readonly type: "rejected" }
-  | { readonly type: "none" };
+  | { readonly type: "none" }
+  | { readonly type: "unread" };
 
 /**
  * A start's wake. "awake": its run is there or will be; `heldRunId` is that run when this call made it and it is held
@@ -276,6 +277,13 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
     );
   }
   if (input.lookupOnly === true) {
+    // Never not_found for a failed read: the caller drops its claim on that, and the item could start twice.
+    if (before.type === "unread") {
+      return refused(
+        "orchestration_error",
+        `the look-up of request ${input.requestId} failed; it may have a task`,
+      );
+    }
     return refused(
       "not_found",
       `request ${input.requestId} has no task under this parent yet (a remote start may still record)`,
@@ -962,7 +970,7 @@ const makeWorld = (
   inUse: InUse,
   notifies: Notifies,
 ): FillerWorld => ({
-  // A failed read is "none": the start then goes through delegate_task, whose own replay still holds.
+  // A start goes on after a failed read ("unread"): it goes through delegate_task, whose own replay still holds.
   existing: Effect.fn("FillerDelegate.existing")(
     function* (parentThreadId: ThreadId, requestId: string) {
       const commands = fillerCommands(parentThreadId, requestId);
@@ -986,7 +994,16 @@ const makeWorld = (
       }
       return { type: "none" } as const;
     },
-    Effect.orElseSucceed((): Existing => ({ type: "none" })),
+    // The records read fails for a thread that does not exist too, and that one has no task: its shell tells.
+    (effect, parentThreadId) =>
+      effect.pipe(
+        Effect.catch(() =>
+          threads.getThreadShell(parentThreadId).pipe(
+            Effect.map((shell): Existing => ({ type: shell === null ? "none" : "unread" })),
+            Effect.orElseSucceed((): Existing => ({ type: "unread" })),
+          ),
+        ),
+      ),
   ),
   parent: (threadId) =>
     threads.getThreadShell(threadId).pipe(

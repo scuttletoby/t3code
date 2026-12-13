@@ -326,6 +326,33 @@ class Tick(Temp):
         self.assertEqual(len(self.api.dispatches()), 2)
         self.assertEqual(self.api.lists()[-1][3], '2026-11-22T04:17:00Z')
 
+    def test_a_declared_hold_starts_nothing_then_one_run_for_the_latest_slot(self):
+        both = [{'repo': R1, 'workflow': 'playtest.yml', 'cron': '17 4 * * *', 'ref': 'main', 'holds': ['target']},
+                {'repo': R2, 'workflow': 'nightly.yml', 'cron': '17 4 * * *', 'ref': 'main'}]
+        cfg = self.config(both)
+        hold = os.path.join(self.state_dir, 'holds', 'target.json')
+        os.makedirs(os.path.dirname(hold), mode=0o700)
+        os.chmod(self.state_dir, 0o700)
+        days = [NOW + datetime.timedelta(days=d) for d in range(5)]
+        for now, text in zip(days, ('{"why": "the target is gone"}', '{"until": "2026-11-23T00:00:00Z"}', '{', '[]')):
+            with open(hold, 'w') as f:
+                f.write(text)
+            self.api.github_now = now
+            self.assertEqual(self.tick(cfg, self.api, now=now), 0)       # a hold is no error
+            row = self.status()['entries'][f'{R1} playtest.yml']
+            self.assertEqual(row['result'], 'held', text)
+        self.assertNotIn(R1, [c[1] for c in self.api.calls])             # not even a runs-list call
+        self.assertEqual(len(self.api.dispatches()), 4)                  # the entry without a hold runs on
+        with open(hold, 'w') as f:
+            f.write('{"until": "2026-11-25T00:00:00Z"}')                 # over by the next tick
+        for minutes in (0, 5, 10):
+            now = days[4] + datetime.timedelta(minutes=minutes)
+            self.api.github_now = now
+            self.tick(cfg, self.api, now=now)
+        self.assertEqual(sum(c[1] == R1 for c in self.api.dispatches()), 1)
+        with self.assertRaises(kick.ConfigError):
+            self.config([dict(both[0], holds=['../x'])])
+
     def test_a_schedule_or_dispatch_run_on_the_ref_since_the_slot_means_no_dispatch(self):
         for event in ('schedule', 'workflow_dispatch'):
             with self.subTest(event=event):

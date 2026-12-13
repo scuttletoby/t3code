@@ -59,7 +59,7 @@ browser request (one with `Origin`) gets a plain `404`.
   providers. The `requestId` is looked up first (and again after a refusal): one that
   already started answers with its task whatever the parent's state, so a caller that lost the answer
   asks again safely; one refused for good at its dispatch answers `request_rejected`. With `lookupOnly: true` it
-  stops there (`not_found` when nothing started yet). A start
+  stops there (`not_found` when nothing started yet, `orchestration_error` when the look-up failed). A start
   in a linked environment needs no active run: under an idle parent the task goes under the parent's last ended run
   whose children can still report (not a stopped one), with no message and no turn. For any other start, a parent
   with no active run gets one short message (`wake`) so it has one. That run is held before its turn while the task is
