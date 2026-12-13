@@ -1,0 +1,17 @@
+{
+  "about": [
+    "Approved edits of the upstream files fork-checks.yml guards (UPSTREAM_FILES), one entry per pull request.",
+    "fork-upstream-files-check.cjs reads this file from the default branch, so an entry counts only once it is",
+    "merged, in a pull request of its own (a gate file: its critical lenses check the entry). An entry lets only",
+    "that pull request edit the named files (a content edit; a delete, rename or mode change stays refused). The",
+    "seam check still holds each changed line to the announced seam list. decision: the link to the repository",
+    "owner's decision comment. Remove an entry once its pull request is merged or closed."
+  ],
+  "approvals": [
+    {
+      "pr": 1993,
+      "files": ["apps/server/src/orchestration-v2/Orchestrator.ts"],
+      "decision": "https://github.com/scuttletoby/t3code/issues/2004#issuecomment-7669741678"
+    }
+  ]
+}

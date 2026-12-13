@@ -1,10 +1,15 @@
 // Refuses fork changes to listed upstream files, so every upstream sync applies to them cleanly.
-// Usage: fork-upstream-files-check.cjs <base> <head> <files>; as a script it also runs
-// fork-test-names-check.cjs. Judged from the merge-base of <base> and <head> (upstream changes reaching
-// <base> through fork-follow's rebase are not the branch's), as git tree entries; nothing runs.
+// Usage: fork-upstream-files-check.cjs [--config-ref <rev>] <base> <head> <files>; as a script it also
+// runs fork-test-names-check.cjs. Judged from the merge-base of <base> and <head> (upstream changes
+// reaching <base> through fork-follow's rebase are not the branch's), as git tree entries; nothing runs.
 
 const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
 const { parseRawDiff } = require("./fork-schema-check.cjs");
+
+// An edit passes for the one pull request (number from the Actions event) an entry names. Read at
+// <rev> only (CI: the default branch), so a pull request cannot approve itself.
+const APPROVALS = ".github/fork-upstream-files-approvals.json";
 
 function git(args) {
   return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
@@ -26,8 +31,14 @@ const parseList = (args) => [...new Set(args.join(" ").split(/\s+/).filter(Boole
 /**
  * One reason per refused file. `listed`: the guarded paths. `changed`: paths the branch changes
  * (merge-base to head). `atBase`/`atHead`: a path's tree entry there (undefined when absent).
+ * `approved`: paths this pull request may edit (a content edit only; a delete, rename or mode change
+ * stays refused). `onApproved(file)` is called for each approved edit.
  */
-function findUpstreamFileChanges(listed, changed, { atBase, atHead }) {
+function findUpstreamFileChanges(
+  listed,
+  changed,
+  { atBase, atHead, approved = new Set(), onApproved = () => {} },
+) {
   const reasons = [];
   const touched = new Set(changed);
   for (const file of listed) {
@@ -56,25 +67,103 @@ function findUpstreamFileChanges(listed, changed, { atBase, atHead }) {
     // The branch carries main's copy (e.g. it sits on the same upstream as main, reached another
     // way): it changes nothing main does not already have.
     if (head === base) continue;
+    const [mode, type, blob] = base.split(" ");
+    const now = head?.split(" ") ?? [];
+    // An approval covers a content edit only: never a mode or type change (symlink, folder) with it.
     const what =
       head === undefined
         ? "deletes or renames it"
-        : head.split(" ")[2] === base.split(" ")[2]
+        : now[2] === blob
           ? "changes its file mode"
-          : "changes it";
+          : now[0] === mode && now[1] === type
+            ? "changes it"
+            : "changes it and its file mode or type";
+    if (what === "changes it" && approved.has(file)) {
+      onApproved(file);
+      continue;
+    }
     reasons.push(`${file}: this branch ${what}`);
   }
   return reasons;
 }
 
+/**
+ * The approvals file's entries, checked: `{ approvals: [{ pr, files, decision }] }`. `text` undefined
+ * (no file) is no approvals. Throws on anything else malformed, so a broken file fails closed.
+ */
+function parseApprovals(text) {
+  if (text === undefined) return [];
+  const data = JSON.parse(text);
+  if (!data || !Array.isArray(data.approvals)) throw new Error("no approvals list");
+  for (const [index, entry] of data.approvals.entries()) {
+    const ok =
+      entry &&
+      Number.isSafeInteger(entry.pr) &&
+      entry.pr > 0 &&
+      Array.isArray(entry.files) &&
+      entry.files.length > 0 &&
+      entry.files.every((file) => typeof file === "string" && file !== "") &&
+      typeof entry.decision === "string" &&
+      /^https:\/\/\S+$/.test(entry.decision);
+    if (!ok) {
+      throw new Error(
+        `entry ${index} needs pr (a number), files (paths) and decision (the decision's https link)`,
+      );
+    }
+  }
+  return data.approvals;
+}
+
+/** path -> decision link, for the files the approvals let pull request `pr` edit. */
+function approvedFor(approvals, pr) {
+  const approved = new Map();
+  if (!Number.isSafeInteger(pr)) return approved;
+  for (const entry of approvals) {
+    if (entry.pr !== pr) continue;
+    for (const file of entry.files) approved.set(file, entry.decision);
+  }
+  return approved;
+}
+
+/** The pull request number of the Actions event, or undefined (no event, or not a pull request). */
+function eventPullRequest(eventPath = process.env.GITHUB_EVENT_PATH) {
+  if (!eventPath) return undefined;
+  const number = JSON.parse(fs.readFileSync(eventPath, "utf8"))?.pull_request?.number;
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
+/** The text of `file` at `rev`, or undefined when `rev` does not have it. */
+function textAt(rev, file) {
+  if (entryAt(rev, file) === undefined) return undefined;
+  return git(["show", `${rev}:${file}`]);
+}
+
+/** `[--config-ref <rev>] <base> <head> <files...>` as { configRef, positional }. */
+function parseArgs(argv) {
+  if (argv[0] !== "--config-ref") return { configRef: undefined, positional: argv };
+  return { configRef: argv[1], positional: argv.slice(2) };
+}
+
 function main(argv) {
-  const [base, head, ...rest] = argv;
+  const { configRef, positional } = parseArgs(argv);
+  const [base, head, ...rest] = positional;
   const listed = parseList(rest);
-  if (!base || !head || listed.length === 0) {
+  if (!base || !head || listed.length === 0 || (argv[0] === "--config-ref" && !configRef)) {
     console.error(
-      "Usage: fork-upstream-files-check.cjs <base> <head> <files (whitespace-separated)>",
+      "Usage: fork-upstream-files-check.cjs [--config-ref <rev>] <base> <head> <files (whitespace-separated)>",
     );
     return 2;
+  }
+  let approved = new Map();
+  if (configRef) {
+    try {
+      approved = approvedFor(parseApprovals(textAt(configRef, APPROVALS)), eventPullRequest());
+    } catch (error) {
+      console.error(
+        `${APPROVALS} at ${configRef} cannot be read: ${error instanceof Error ? error.message : error}`,
+      );
+      return 1;
+    }
   }
   const mergeBase = git(["merge-base", base, head]).trim();
   const changed = parseRawDiff(
@@ -83,6 +172,9 @@ function main(argv) {
   const reasons = findUpstreamFileChanges(listed, changed, {
     atBase: (file) => entryAt(base, file),
     atHead: (file) => entryAt(head, file),
+    approved: new Set(approved.keys()),
+    onApproved: (file) =>
+      console.log(`${file}: changed, approved for this pull request by ${approved.get(file)}`),
   });
   if (reasons.length === 0) {
     console.log(
@@ -97,12 +189,13 @@ function main(argv) {
       "branch sits on an older main, rebase it onto main first. These files change only through " +
       "fork-follow's rebase onto upstream; to let the fork edit one, first take it off the list in " +
       ".github/workflows/fork-checks.yml, in a pull request of its own (a guard file: the merge " +
-      "gate requires its critical review).",
+      "gate requires its critical review). To let one pull request edit one, an approved entry in " +
+      `${APPROVALS} must reach main first, in a pull request of its own (also a guard file).`,
   );
   return 1;
 }
 
-module.exports = { findUpstreamFileChanges, parseList };
+module.exports = { approvedFor, findUpstreamFileChanges, parseApprovals, parseArgs, parseList };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
@@ -111,7 +204,7 @@ if (require.main === module) {
   const files = main(argv);
   let names;
   try {
-    names = require("./fork-test-names-check.cjs").main(argv.slice(0, 2));
+    names = require("./fork-test-names-check.cjs").main(parseArgs(argv).positional.slice(0, 2));
   } catch (error) {
     console.error(
       `fork-test-names-check crashed: ${error instanceof Error ? error.message : error}`,
