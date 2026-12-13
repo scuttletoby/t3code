@@ -608,13 +608,40 @@ kept in `stateDir/offline.json`. An offline machine counts no free slots: it is 
 `slot-filler status` prints it as offline. A T3 without the links route is logged once ("link status unknown"),
 and every machine is then asked as before.
 
+## Run cap
+
+A writer's pushes start CI runs, and GitHub blocks a repository's Actions when it starts too many (#1858). So a
+ready writer item starts only while the item's repository (its `repo`, else the config's) started fewer than
+`runCap.maxRunsPer10Minutes` (default 20) Actions runs in the last 10 minutes and fewer than `runCap.maxRunsPerHour`
+(default 100) in the last hour. Every workflow and every event counts, also runs the filler did not cause. Each writer
+of that repository started in the last 10 minutes takes one more from that room, as it pushes only later. One
+runs-list call per repository a pass, made only once a writer is ready and a machine has room for it. A held item
+waits, logged as "the run cap holds writer starts: ...", and starts on a later pass. Lenses and other kinds push
+nothing and never wait for it. `slot-filler status` prints the config repository's counts and whether writers start.
+
+A hold is never endless. A writer held for `runCap.maxHoldMinutes` (default 30) starts although the cap is reached, at
+most one every 5 minutes, the one held longest first (also before a higher priority; queue items still go before the
+backlog).
+The log says "start of ... sent although the run cap is reached", with the counts and how long it was held, and
+`slot-filler status` prints how many writers are held, for how long the oldest is, and the last one sent this way.
+
+`schedule-kick`'s `heads` entries have the same three keys and defaults (its README says how they were chosen), and
+`catch-up-rebase` reads this same `runCap` object for its pushes (#1914): one setting for both. GitHub does not publish
+its limit, so the caps are a margin, not a guarantee: lower the hour cap when a run starts more jobs again.
+
+A count that fails (GitHub down, or a repository gh cannot read) holds the writers too, also one held for
+`maxHoldMinutes` (its clock runs on, so it goes once a count works). It is logged once for each held item, `status`
+prints the error, and the [idle alarm](#idle-alarm) tells the parent when the machines stand idle for it.
+
 ## Idle alarm
 
 A machine is idle on a run when it has a free agent slot, its capacity check passes, at least one account
 (`defaults.account`, or `claudeAgent`) passes the usage rules there, and no ready queue or backlog item fits it (a
 ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or other
 slots are free). An item that is queued but not ready (its `readyWhen` is not met yet, or its start is stopped) is work
-too, as a ready one of its kind is: no alarm for the machines it may run on. An item that can never start is no work:
+too, as a ready one of its kind is: no alarm for the machines it may run on. A writer held because its repository's
+runs could not be counted ([Run cap](#run-cap)) is no work: the machines it had room on count as idle, in a new streak,
+and the message says "the run cap holds writer starts: ..." with the error. An item that can never start is no work:
 its PR closed without a merge, or merged while it waits for CI, or its pinned head moved. Its parent is told ([Told
 once](#told-once)). After `idleAlarm.passes` (3) idle runs in a row, the filler sends the parent one message through
 `POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>` `<free>/<max>` agents (`<free>/<max>` writers)
@@ -726,6 +753,7 @@ comes after about three minutes instead of 45 seconds.
     }
   },
   "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } },
+  "runCap": { "maxRunsPer10Minutes": 20, "maxRunsPerHour": 100, "maxHoldMinutes": 30 },
   "wake": {
     "files": ["<T3 home>/userdata/agent-ended.json"],
     "waitSeconds": 60,
@@ -854,6 +882,8 @@ checkout:
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
+- `runCap` (optional; whole numbers, `maxRunsPer10Minutes` and `maxRunsPerHour` from 1 to 100, `maxHoldMinutes` from 1
+  to 1440): the [run cap](#run-cap), also read by `catch-up-rebase`; each left out keeps its default.
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
@@ -1175,6 +1205,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   retry that names the same ones is the same message, and one that names another machine is a new one. An `idle.json`
   without `told` (from before) sends one more alarm for a streak that still lasts. `idle.json` is written only when it
   changes (the count stops at `passes`), so long idle runs write nothing.
+- **Run cap, runs again, stops half-way, or meets an old config or a GitHub error:** each pass counts again from
+  GitHub and `started/`, and a held item stays in its file. `run-cap.json` keeps only when the cap first held each
+  queued writer, and the last one sent past it; it is written at the end of a pass, only on a change. A hold ends when
+  a pass finds room for the item, it starts, or its file is gone. A stop before the write loses that pass's new holds:
+  they start a pass later. An unknown hold start (no or a broken file, an unreadable time, one ahead of the clock) is
+  now, so it waits at most `maxHoldMinutes` more and nothing goes early. A start cut short is asked again from its
+  marker without asking the cap (at most that one item). A config without `runCap`, or without `maxHoldMinutes` in it,
+  gets the defaults. An empty runs list is full room. A count that fails holds the writers until a pass can count,
+  however long they were held; their clocks run on, and then one every 5 minutes goes. `uncounted` in `idle.json` marks an idle
+  streak of such a hold; a file without it (from before) starts a new streak, so it sends at most one more alarm.
 - **Told once, runs again or stops half-way:** `told.json` is written after T3 took the message. A stop in between
   sends it again with the same request id, which T3 takes as one message within the same half hour of the clock (a
   retry after :00 or :30 is sent twice). A missing or broken `told.json` (also the first run of this version) tells
@@ -1363,7 +1403,13 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   merge-base check, a git or gh error or a timeout is an error, not "none": that PR is tried again (the others
   still run), and one that keeps failing for `pendingHours` on the same head gets one note to the parent thread
   (with the error) and one "## Rebase" comment in fixed words (git text can hold local paths); never on a PR
-  closed, merged, left alone or on another head since (its `errors.<n>` entry is dropped).
+  closed, merged, left alone or on another head since (its `errors.<n>` entry is dropped). No network (a name not
+  resolved, a connection refused or timed out, an HTTP 5xx; a 4xx, an auth failure or a full disk is an error): one
+  log line and exit 0; in one PR's handling that PR is skipped this run, the others still run and the catch-up stays
+  pending, also past `pendingHours`. Timer runs in a row with such a blip are counted (`network` in the state; the
+  first run without one drops it); from the `networkRuns`-th on (default 6) one note goes to the parent thread, a run
+  stopped by it exits 1 with the reason on stderr, and a PR skipped for it gets its error entry reported at once (a
+  real error on record stays the one reported). Every run still tries.
 - **Push:** with `--force-with-lease=refs/heads/<branch>:<head>` (a compare-and-swap: a
   branch moved on or back since it was read is refused, never overwritten). The head is read again first from
   `refs/pull/<n>/head`; GitHub can leave that ref stale for hours on a conflicting PR, so when it differs from the
@@ -1426,6 +1472,7 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   "protectedBranches": ["main"],
   "maxAgeHours": 24,
   "pendingHours": 6,
+  "networkRuns": 6,
   "skipLabels": ["do-not-touch"],
   "comment": true,
   "briefHeader": "/abs/path/writer-rules.md",

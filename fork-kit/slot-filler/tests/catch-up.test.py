@@ -790,6 +790,171 @@ class CatchUp(Base):
             self.assertEqual(cu.main(['--config', self.cfg_path]), 1)
         self.assertIn('catch-up-rebase: stopped: gh pr list: not a list', err.getvalue())
 
+    def test_fetch_without_network_exits_0_and_writes_only_its_count(self):
+        """A short DNS outage on the host: the fetch cannot resolve github.com. The next timer run works, so the
+        unit does not fail (no alert): one log line, a state with only the blip count (a `--pr` run is not
+        counted), nothing pushed or queued. A refusal (HTTP 403) that git words the same way ("unable to access")
+        is still an error."""
+        self.repo.catch_up()
+        real = cu.run_limited
+
+        def fetch_says(text):
+            def run_limited(cmd, timeout, what=None, **kw):
+                if 'fetch' in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, '', text)
+                return real(cmd, timeout, what, **kw)
+            return mock.patch.object(cu, 'run_limited', run_limited)
+        blip = "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com\n"
+        err = io.StringIO()
+        with fetch_says(blip), contextlib.redirect_stderr(err):
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 0)
+            self.assertEqual(cu.main(['--config', self.cfg_path, '--pr', '1']), cu.SKIPPED)
+        self.assertEqual([x[:43] for x in err.getvalue().splitlines()],   # --pr only: a person reads it
+                         ['catch-up-rebase: no network (git fetch -q -'])
+        self.assertEqual(list(self.read_state()), ['network'])
+        self.assertEqual(self.read_state()['network']['runs'], 1)
+        self.assertEqual([x for x in os.listdir(self.queue) if x != 'started'], [])
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        with open(os.path.join(self.tmp, 'filler.log')) as f:
+            log = f.read().splitlines()
+        self.assertEqual(len(log), 2, log)
+        self.assertTrue(all('no network' in x and 'next run tries again' in x for x in log), log)
+        with fetch_says("fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned "
+                        "error: 403\n"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 1)
+        # A full disk also ends in "early EOF": an error, not a blip.
+        with fetch_says('fatal: write error: No space left on device\nfatal: early EOF\n'), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 1)
+        # The network back: the run acts as if the blip never happened (a state of only the count is a first run).
+        self.run_tool()
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
+        self.assertNotIn('network', self.read_state())
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_network_that_never_clears_is_counted_then_reported(self):
+        """A dead proxy: every run's fetch fails with a network error. Runs in a row are counted (an old state
+        without the count starts at 1); from the networkRuns-th on, one note to the parent thread and exit 1 with
+        the reason on stderr each run, and every run still tries. The first run with the network back drops the
+        count."""
+        self.set_cu(networkRuns=3)
+        self.repo.catch_up()
+        self.run_tool()   # an old state, without the count
+        self.assertNotIn('network', self.read_state())
+        real = cu.run_limited
+        tries = []
+
+        def run_limited(cmd, timeout, what=None, **kw):
+            if 'fetch' in cmd:
+                tries.append(cmd)
+                return subprocess.CompletedProcess(cmd, 128, '', "fatal: unable to access 'https://github.com/o/r"
+                                                   ".git/': Failed to connect to proxy port 3128: Connection refused")
+            return real(cmd, timeout, what, **kw)
+        notes = []
+        codes, errs = [], []
+        with mock.patch.object(cu, 'run_limited', run_limited), \
+                mock.patch.object(cu.Tool, 'notify', lambda tool, text, rid: notes.append((text, rid)) or True):
+            for _ in range(4):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    codes.append(cu.main(['--config', self.cfg_path]))
+                errs.append(err.getvalue())
+        self.assertEqual(codes, [0, 0, 1, 1])
+        self.assertEqual(len(tries), 4)   # still tried every run
+        self.assertEqual(errs[:2], ['', ''])
+        self.assertTrue(all('no network for' in e and 'Connection refused' in e for e in errs[2:]), errs)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn('3 runs in a row', notes[0][0])
+        net = self.read_state()['network']
+        self.assertEqual((net['runs'], net['reported']), (4, True))
+        self.run_tool()
+        self.assertNotIn('network', self.read_state())
+
+    def test_one_prs_network_error_skips_it_and_the_others_still_run(self):
+        """One PR's fetch always ends in "early EOF": that PR is skipped (the catch-up stays pending), the next PR
+        is still handled. After networkRuns such runs in a row the PR gets its error entry, reported at once."""
+        self.set_cu(networkRuns=2)
+        self.repo.catch_up()
+        real = cu.run_limited
+
+        def run_limited(cmd, timeout, what=None, **kw):
+            if 'fetch' in cmd and any('refs/pull/1/' in str(x) for x in cmd):
+                return subprocess.CompletedProcess(cmd, 128, '', 'error: RPC failed; curl 18\nfatal: early EOF\n')
+            return real(cmd, timeout, what, **kw)
+        with mock.patch.object(cu, 'run_limited', run_limited):
+            out = self.run_tool()
+            st = self.read_state()
+            self.assertEqual((len(self.ours(1)), len(self.ours(2))), (0, 1), out)   # PR 2 still handled
+            self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+            self.assertEqual((st['tags'][TAG]['state'], st['network']['runs'], st.get('errors', {})),
+                             ('pending', 1, {}))
+            self.assertTrue(any('#1: no network' in x and 'skipped this run' in x for x in out), out)
+            self.run_tool()
+        st = self.read_state()
+        self.assertEqual((st['network']['runs'], st['errors']['1']['reported']), (2, True))
+        self.assertEqual(len(self.notes), 2, self.notes)   # the network note and PR 1's error note
+        posted = [c['body'] for c in self.comments() if 'catch-up-rebase error' in c['body']]
+        self.assertEqual(len(posted), 1)
+        self.assertIn('catch-up-rebase: 2 runs since ', posted[0])
+        self.assertIn('no answer from GitHub', posted[0])
+
+    def test_a_push_cut_off_by_the_network_is_a_blip_and_is_tried_again(self):
+        self.repo.catch_up()
+        real = cu.run_limited
+
+        def run_limited(cmd, timeout, what=None, **kw):
+            if 'push' in cmd:
+                return subprocess.CompletedProcess(cmd, 128, '', 'fatal: the remote end hung up: early EOF\n')
+            return real(cmd, timeout, what, **kw)
+        with mock.patch.object(cu, 'run_limited', run_limited):
+            out = self.run_tool()
+        self.assertTrue(any('#1: no network' in x for x in out), out)
+        self.assertFalse(any('push refused' in x for x in out), out)
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')
+        self.run_tool()
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
+
+    def test_a_blip_past_pending_hours_keeps_the_catch_up_pending_and_the_earlier_error(self):
+        """PR 1 has a real error on record (an entry as main wrote it: no `runs`), then blips in merge-base past
+        pendingHours: the catch-up stays pending and the error is kept. The networkRuns-th blip in a row reports
+        that error, with no made-up count, and the PR is replayed once the network is back."""
+        self.set_cu(networkRuns=2)
+        r = self.repo
+        r.catch_up()
+        self.mergeable = {1: 'CONFLICTING'}
+        says = ['fatal: bad object']
+
+        class Broken(cu.Tool):
+            def git(self, *args, **kw):
+                if args[:1] == ('merge-base',) and '--is-ancestor' not in args:
+                    return subprocess.CompletedProcess(args, 128, '', says[0])
+                return super().git(*args, **kw)
+        t0 = datetime.datetime.now(UTC)
+        self.run_tool(now=t0, tool_cls=Broken)
+        st = self.read_state()
+        self.assertEqual(st['errors']['1'].pop('runs'), 1)
+        with open(os.path.join(self.state, 'catch-up.json'), 'w') as f:
+            json.dump(st, f)
+        before = st['errors']['1']
+        says[0] = 'fatal: unable to access origin: Could not resolve host: github.com'
+        out = self.run_tool(now=t0 + datetime.timedelta(hours=7), tool_cls=Broken)
+        st = self.read_state()
+        self.assertEqual((st['tags'][TAG]['state'], st['errors']['1'], st['network']['runs']),
+                         ('pending', before, 1), out)
+        self.assertEqual((self.comments(), self.notes), ([], []))
+        self.run_tool(now=t0 + datetime.timedelta(hours=8), tool_cls=Broken)
+        st = self.read_state()
+        self.assertEqual((st['tags'][TAG]['state'], st['errors']['1']['error'], st['errors']['1']['reported']),
+                         ('pending', before['error'], True))
+        posted = [c['body'] for c in self.comments() if 'catch-up-rebase error' in c['body']]
+        self.assertEqual(len(posted), 1)
+        self.assertIn(f'catch-up-rebase: runs since {before["since"]} stopped with a git or GitHub error', posted[0])
+        out = self.run_tool(now=t0 + datetime.timedelta(hours=9))
+        st = self.read_state()
+        self.assertEqual((st['tags'][TAG]['state'], st['errors']), ('done', {}), out)
+        self.assertNotEqual(r.branch('pr1'), r.pr_heads[1], out)
+
     def test_unreadable_clone_is_moved_aside(self):
         self.repo.catch_up()
         clone = os.path.join(self.state, 'catch-up.git')
