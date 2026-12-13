@@ -32,7 +32,7 @@ interface RunEvent {
 }
 
 /**
- * The sequence of the newest hold, when recovery alone holds these runs and cut no work on their
+ * The sequence of the newest hold, when recovery alone holds these held runs and cut no work on their
  * thread; undefined otherwise. A Stop, a provider failure or an edit since is a newer event, and a
  * message recovery took back from a start was not queued before it.
  */
@@ -45,8 +45,7 @@ const restartHold = (
   for (const run of queued) {
     const [hold, before] = events.filter((event) => event.runId === run.id).toReversed();
     if (
-      hold?.held !== 1 ||
-      !hold.commandId?.startsWith(RECOVERY_COMMAND_PREFIX) ||
+      !hold?.commandId?.startsWith(RECOVERY_COMMAND_PREFIX) ||
       before?.status !== "queued" ||
       before.held === 1
     )

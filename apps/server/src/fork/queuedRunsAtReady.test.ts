@@ -130,7 +130,7 @@ const server = (awaitReady: Effect.Effect<void>, heldFromBoot = false) =>
     Layer.succeed(WorkAdmission.WorkAdmission, { heldFromBoot } as never),
   );
 
-/** A thread with a first message starting and a second one queued behind it. */
+/** A thread with a first message starting and a person's message queued behind it. */
 const queuedThread = Effect.fn(function* (name: string) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const threadId = ThreadId.make(`queued-at-ready:${name}`);
@@ -151,8 +151,9 @@ const queuedThread = Effect.fn(function* (name: string) {
   for (const type of ["start_immediately", "queue_after_active"] as const) {
     yield* orchestrator.dispatch({
       type: "message.dispatch",
-      createdBy: "user",
-      creationSource: "web",
+      ...(name === SERVER_START_CUT && type === "start_immediately"
+        ? { createdBy: "agent", creationSource: "server" }
+        : { createdBy: "user", creationSource: "web" }),
       commandId: CommandId.make(`${threadId}:${type}`),
       threadId,
       messageId: MessageId.make(`${threadId}:${type}`),
@@ -172,28 +173,34 @@ const queuedThread = Effect.fn(function* (name: string) {
 
 type Saved = { readonly first: OrchestrationV2Run; readonly queued: OrchestrationV2Run };
 
+/** An earlier run that completed, so the thread looks idle by its last executed run. */
+const completedRun = (first: OrchestrationV2Run, at: DateTime.Utc, instance = INSTANCE) => ({
+  ...first,
+  id: RunId.make(`${first.id}:other`),
+  ordinal: 3,
+  providerInstanceId: instance,
+  status: "completed" as const,
+  startedAt: at,
+  completedAt: at,
+});
+
+const SERVER_START_CUT = "a server message still starting, which recovery cancels";
+
 /** What each thread's last events said when the server stopped, before anything reacted to them. */
 const savedAtStop: Record<
   string,
   (thread: Saved, now: DateTime.Utc) => ReadonlyArray<OrchestrationV2Run>
 > = {
-  "first still starting": () => [],
-  "first failed": ({ first }, now) => [{ ...first, status: "failed", completedAt: now }],
+  "a person's message still starting": ({ first }, now) => [completedRun(first, now)],
+  [SERVER_START_CUT]: ({ first }, now) => [completedRun(first, now)],
+  "its provider failed": ({ first }, now) => [{ ...first, status: "failed", completedAt: now }],
   "held by something else": ({ first, queued }, now) => [
     { ...queued, queueHeld: true },
     { ...first, status: "completed", startedAt: now, completedAt: now },
   ],
   "its provider failed before another ran": ({ first }, now) => [
     { ...first, status: "failed", completedAt: DateTime.subtract(now, { minutes: 1 }) },
-    {
-      ...first,
-      id: RunId.make(`${first.id}:other`),
-      ordinal: 3,
-      providerInstanceId: ProviderInstanceId.make("other"),
-      status: "completed",
-      startedAt: now,
-      completedAt: now,
-    },
+    completedRun(first, now, ProviderInstanceId.make("other")),
   ],
   "queued two days ago": ({ first }, now) => [
     { ...first, status: "completed", startedAt: now, completedAt: now },
@@ -225,7 +232,6 @@ describe("QueuedRunsAtReady", () => {
           const now = yield* DateTime.now;
           for (const [name, thread] of threads) {
             const runs = savedAtStop[name]!(thread, now);
-            if (runs.length === 0) continue;
             yield* eventSink.write({
               events: runs.map((run, index) => ({
                 id: EventId.make(`${thread.threadId}:saved:${index}`),
