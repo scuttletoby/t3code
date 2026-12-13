@@ -20,12 +20,15 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../provider/ClaudeModelCatalog.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import * as Downgrade from "./claudeModelDowngrade.ts";
 
 const INSTANCE = ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER);
 const MODEL = { instanceId: INSTANCE, model: "claude-sonnet-4-6" } satisfies ModelSelection;
@@ -50,8 +53,9 @@ const usage = {
 const frame = (value: object) =>
   ({ uuid: nextUuid(), session_id: NATIVE_THREAD, ...value }) as unknown as SDKMessage;
 
-const reply = (model: string, stopReason: string | null = "end_turn") =>
+const reply = (model: string, stopReason: string | null = "end_turn", wrapper: object = {}) =>
   frame({
+    ...wrapper,
     type: "assistant",
     message: {
       model,
@@ -286,11 +290,45 @@ describe("Claude model downgrade refusal", () => {
     }),
   );
 
-  it.effect("fails the run when a reply after a refusal comes from another model", () =>
+  it.effect("a guard stop that runs after its turn settled sends nothing to the process", () =>
     Effect.gen(function* () {
-      const run = yield* runTurns([
-        { frames: [reply("claude-sonnet-4-6", "refusal"), reply("claude-opus-4-8")] },
-      ]);
+      const turn = { input: { modelSelection: { model: MODEL.model } } };
+      const activeTurn = yield* Ref.make<typeof turn | null>(turn);
+      const sent: Array<string> = [];
+      const live = {
+        selection: { queryIdentity: "query", apiModelId: MODEL.model },
+        query: {
+          interrupt: Effect.sync(() => void sent.push("interrupt")),
+          close: Effect.sync(() => void sent.push("close")),
+        },
+      };
+      const guard = yield* Downgrade.make(
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+        () => Effect.sync(() => void sent.push("stop")),
+        activeTurn,
+      );
+      yield* guard.observe(turn, live, fallbackNotice, false);
+      // A user Stop settles the turn before the guard's stop fiber runs.
+      yield* Ref.set(activeTurn, null);
+      yield* Effect.yieldNow;
+      assert.deepEqual(sent, []);
+      assert.equal(guard.settle({ context: turn, status: "interrupted" }).status, "interrupted");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    {
+      name: "after a refusal",
+      frames: [reply("claude-sonnet-4-6", "refusal"), reply("claude-opus-4-8")],
+    },
+    // Claude Code's silent fallback: no refusal frame, only the reply that replaces the refused one.
+    {
+      name: "that supersedes the refused one",
+      frames: [reply("claude-opus-4-8", "end_turn", { supersedes: [nextUuid()] })],
+    },
+  ])("fails the run when a reply $name comes from another model", ({ frames }) =>
+    Effect.gen(function* () {
+      const run = yield* runTurns([{ frames }]);
       const failure = failureOf(run.settled[0]);
       assert.equal(failure?.code, "model_downgrade_refused");
       assert.include(failure?.message, "claude-opus-4-8");
@@ -331,6 +369,24 @@ describe("Claude model downgrade refusal", () => {
       assert.equal(failure?.code, "model_refused");
       assert.include(failure?.message, "claude-sonnet-4-6");
       if (category !== undefined) assert.include(failure?.message, category);
+    }),
+  );
+
+  // Claude Code retries a reply whose tool call could not be parsed on the same model, and the
+  // retry supersedes the dropped reply: that is no refusal, so later turns on the process may still
+  // answer with another model, as a skill with its own `model:` does.
+  it.effect("completes a run whose same-model reply supersedes a dropped one, and later ones", () =>
+    Effect.gen(function* () {
+      const run = yield* runTurns([
+        { frames: [reply("claude-sonnet-4-6", "end_turn", { supersedes: [nextUuid()] })] },
+        { frames: [reply("claude-haiku-4-5")] },
+        { frames: [reply("claude-haiku-4-5")] },
+      ]);
+      assert.equal(run.processes, 1);
+      assert.deepEqual(
+        run.settled.map((terminal) => terminal.status),
+        ["completed", "completed", "completed"],
+      );
     }),
   );
 });

@@ -1,6 +1,7 @@
 """Ready-made commands agents would otherwise rebuild as long pipelines, each costing several turns (COMMANDS.md):
 fork-ci-why (why a pull request's required checks fail), fork-clone (a blob-less clone with its dependencies),
-fork-precheck (format, lint and test what a change touches). Python 3 standard library only; each command's
+fork-precheck (format, lint and test what a change touches), fork-quickfix (format a pull request's changed files and
+push them). Python 3 standard library only; each command's
 `main(argv)` returns its exit code. Tests: fork-kit/agent-guards/tests/kitcmds.test.py."""
 import fcntl, filecmp, hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 
@@ -8,12 +9,16 @@ from agent_guards import facts
 
 GH = 'gh'        # tests point these at stand-ins
 GIT = 'git'
+# A git command that still moves data is never ended by the clock (#1891): over http git gives up by itself after
+# STALL_SECONDS with under 1 kB/s (a person's own GIT_HTTP_LOW_SPEED_* wins).
+STALL_SECONDS = 300
 
 
 def _run(cmd, cwd=None, timeout=None, capture=True):
     """(exit code, stdout, stderr); a command that is missing or does not finish in time is exit 127 or 124."""
     try:
-        r = subprocess.run(cmd, cwd=cwd, timeout=timeout, text=True, errors='replace',
+        env = {'GIT_HTTP_LOW_SPEED_LIMIT': '1000', 'GIT_HTTP_LOW_SPEED_TIME': str(STALL_SECONDS), **os.environ}
+        r = subprocess.run(cmd, cwd=cwd, timeout=timeout, text=True, errors='replace', env=env,
                            stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None)
         return r.returncode, r.stdout or '', r.stderr or ''
     except FileNotFoundError:
@@ -24,6 +29,41 @@ def _run(cmd, cwd=None, timeout=None, capture=True):
 
 def _say(prog, text, err=False):
     print(f'{prog}: {text}', file=sys.stderr if err else sys.stdout, flush=True)
+
+
+# A fork check has no time limit (#1891), but is never silent (#1892): it is named when it starts, said to be still
+# running once a minute, and past CHECK_STUCK (the old limit; seconds in CI) a warning says it may be stuck. It goes on.
+CHECK_EVERY, CHECK_STUCK = 60, 900
+
+
+def _run_check(prog, name, cmd, cwd, every=None, stuck=None):
+    """_run for one fork check, with its output captured as _run's: (exit code, stdout, stderr)."""
+    every, stuck = every or CHECK_EVERY, stuck or CHECK_STUCK
+    _say(prog, f'running the {name} check')
+    env = {'GIT_HTTP_LOW_SPEED_LIMIT': '1000', 'GIT_HTTP_LOW_SPEED_TIME': str(STALL_SECONDS), **os.environ}
+    try:
+        p = subprocess.Popen(cmd, cwd=cwd, text=True, errors='replace', env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        return 127, '', f'{cmd[0]}: not found'
+    start, warned = time.monotonic(), False
+    try:
+        while True:
+            try:
+                out, err = p.communicate(timeout=every)     # retried: no output is lost
+                return p.returncode, out or '', err or ''
+            except subprocess.TimeoutExpired:
+                ran = time.monotonic() - start
+                if ran >= stuck and not warned:
+                    warned = True
+                    _say(prog, f'WARNING: the {name} check has run {ran / 60:.0f} min (pid {p.pid}) and takes seconds '
+                               'in CI: it may be stuck. It goes on; Ctrl-C stops fork-precheck', err=True)
+                else:
+                    _say(prog, f'the {name} check is still running ({ran / 60:.0f} min)')
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
 
 
 # fork-ci-why ----------------------------------------------------------------------------------------------------
@@ -284,7 +324,7 @@ def _install(prog, work, dest):
     return f'installed ({time.monotonic() - started:.0f} s)'
 
 
-def _git(dest, *args, timeout=600):
+def _git(dest, *args, timeout=None):
     return _run([GIT, '-C', dest, *args], timeout=timeout)
 
 
@@ -342,7 +382,8 @@ def _checkout(prog, dest, branch, reused):
     return True
 
 
-def clone(argv):
+def clone(argv, install=True):
+    """install=False: no install here (fork-quickfix installs once its clone is at the pull request's head)."""
     prog = 'fork-clone'
     args, repo, into, pos = list(argv), None, None, []
     if not args or args[0] in ('-h', '--help'):
@@ -402,7 +443,7 @@ def clone(argv):
         if os.path.lexists(partial):   # a clone stopped half-way (the lock says none is running): made again
             _say(prog, f'note: removing {partial}, left by a clone stopped half-way')
             shutil.rmtree(partial, ignore_errors=True)
-        code, _, err = _run([GIT, 'clone', '-q', '--filter=blob:none', repo, partial], timeout=1800)
+        code, _, err = _run([GIT, 'clone', '-q', '--filter=blob:none', repo, partial])
         if code != 0:
             shutil.rmtree(partial, ignore_errors=True)
             _say(prog, f'git clone failed: {err.strip()[:400]}', err=True)
@@ -418,8 +459,10 @@ def clone(argv):
             installed = f.read().strip()
     except OSError:
         installed = None
-    if reused and not os.path.exists(pending) and (lock_hash is None or os.path.isdir(mods) and
-                                                   installed == lock_hash):
+    if not install:
+        how = 'left to the caller'
+    elif reused and not os.path.exists(pending) and (lock_hash is None or os.path.isdir(mods) and
+                                                     installed == lock_hash):
         how = 'kept (already installed)' if lock_hash else 'skipped (no pnpm-lock.yaml)'
     else:
         if reused and not os.path.exists(pending) and os.path.isdir(mods):
@@ -560,7 +603,7 @@ def fork_checks(prog, top, base):
             return ['fork checks (not runnable)']
         failed = []
         for name, cmd in cmds:
-            code, out, err = _run(cmd, cwd=top, timeout=900)
+            code, out, err = _run_check(prog, name, cmd, top)
             if code == 0:
                 continue
             lines = [ln for ln in (err or out).splitlines() if ln.strip()] or [f'exit {code}, no output']
@@ -577,7 +620,7 @@ def fork_checks(prog, top, base):
 
 def changed_files(top, base, committed=False):
     """The files changed against base's merge-base: commits, staged, unstaged and new files; committed: the commits'
-    only (what a push sends). Deleted files are left out."""
+    only (what a push sends). Deleted files and links (a formatter would rewrite their target) are left out."""
     code, mb, err = _run([GIT, '-C', top, 'merge-base', base, 'HEAD'], timeout=30)
     if code != 0:
         return None, f'no merge-base with {base}: {err.strip()[:200]}'
@@ -589,9 +632,12 @@ def changed_files(top, base, committed=False):
         if code != 0:
             return None, err.strip()[:200]
         files += [f for f in out.split('\0') if f]
-    seen, out = set(), []
+    seen, out, real_top = set(), [], os.path.realpath(top)
     for f in files:
-        if f not in seen and os.path.isfile(os.path.join(top, f)):
+        p = os.path.join(top, f)
+        # never a link, nor a file under a linked folder: a formatter would rewrite what it points at (outside top)
+        if (f not in seen and os.path.isfile(p) and not os.path.islink(p)
+                and os.path.realpath(p) == os.path.join(real_top, os.path.normpath(f))):
             seen.add(f)
             out.append(f)
     return out, None
@@ -658,7 +704,7 @@ def fetch_base(prog, top, base, push=False):
     if code != 0 or not branch or remote not in remotes.split():
         return True
     code, _, err = _run([GIT, '-C', top, 'fetch', '-q', '--no-tags', remote,
-                         f'+refs/heads/{branch}:refs/remotes/{remote}/{branch}'], timeout=120)
+                         f'+refs/heads/{branch}:refs/remotes/{remote}/{branch}'])
     if code != 0:
         why = (err.strip().splitlines() or [f'exit {code}'])[-1][:200]
         if push:
@@ -788,4 +834,294 @@ def precheck(argv):
         return 1
     done = ('fmt check' if push else 'fmt') + ', lint' + (', fork checks' if fork_on else '')
     _say(prog, f'OK: {done}' + (f' and {len(tests)} test file(s)' if tests else ''))
+    return 0
+
+
+# fork-quickfix --------------------------------------------------------------------------------------------------
+
+QUICKFIX_SUBJECT = 'Format the changed files (fork-quickfix fmt)'
+QUICKFIX_PENDING = 'fork-quickfix-pending'   # in the clone's .git, only while fmt runs: JSON {head, files} it got
+QUICKFIX_HEADS = 'fork-quickfix-heads'       # in the clone's .git: each PR head it fetched (commits once on origin)
+QUICKFIX_KINDS = ('fmt',)
+QUICKFIX_USAGE = """usage: fork-quickfix PR fmt [-R OWNER/REPO] [--repo URL] [--into DIR] [--trailer LINE]... [--no-push]
+
+For a mechanical CI red: formats the files the pull request changes against its base (`vp fmt`), commits them as one
+commit (""" + QUICKFIX_SUBJECT + """, each --trailer LINE at its end) and pushes it to the pull request's branch as a
+plain fast-forward (never forced). The pull request is read from OWNER/REPO, by default the fork (""" + FORK_REPO + """);
+only an open one whose branch is in that repository. It works in its own clone, DIR/quickfix-OWNER-REPO-PR
+(fork-clone's DIR; URL by default https://github.com/OWNER/REPO, and a URL that names another repository than
+OWNER/REPO is refused; a local path or file:// URL is taken as is), never in the checkout you are in. gh and git push use your usual
+credentials. Exit 0: pushed, or nothing to format (said so); 1: fmt failed, the branch moved since gh read it, or the
+push was refused (run again); 2: a wrong call, gh failed, or a pull request or clone it will not touch (one whose
+branch is the repository's default branch, too). A failed fmt or commit undoes fmt's changes in that same run. Run
+again: a pushed fix leaves nothing to format; a run killed while fmt ran (its files left formatted, uncommitted) or
+before its commit was pushed is done again from the pull request's head, and so is a pull request rebased or
+force-pushed since (commits that were on its branch before are dropped); changes or commits in the clone it did not
+make are left alone (exit 2), except edits made to the files fmt was formatting when its run was killed. The push
+goes only onto the head it read: a branch moved or deleted since is not pushed (exit 1)."""
+
+
+def _quickfix_args(argv):
+    args, opts, pos = list(argv), {'repo': None, 'url': None, 'into': None, 'trailers': [], 'push': True}, []
+    while args:
+        a = args.pop(0)
+        if a == '-R' and args:
+            opts['repo'] = args.pop(0)
+        elif a == '--repo' and args:
+            opts['url'] = args.pop(0)
+        elif a == '--into' and args:
+            opts['into'] = args.pop(0)
+        elif a == '--trailer' and args and args[0].strip() and '\n' not in args[0]:
+            opts['trailers'].append(args.pop(0).strip())
+        elif a == '--no-push':
+            opts['push'] = False
+        elif not a.startswith('-'):
+            pos.append(a)
+        else:
+            return None
+    if len(pos) != 2 or not pos[0].isdigit() or pos[1] not in QUICKFIX_KINDS:
+        return None
+    opts['pr'], opts['kind'] = pos
+    return opts
+
+
+def _quickfix_ready(prog, dest, head):
+    """The clone at the pull request's head with a clean tree: a killed run's fmt changes are undone (the marker names
+    the files fmt got; a change to any other file is not fmt's) and its own unpushed commits dropped; anyone else's
+    changes or commits refuse (False)."""
+    pending = os.path.join(dest, '.git', QUICKFIX_PENDING)
+    if os.path.exists(pending):
+        try:
+            with open(pending) as f:
+                fmt_files = set(json.load(f)['files'])
+        except (OSError, ValueError, KeyError, TypeError):
+            fmt_files = set()     # unreadable or older: no change is known to be fmt's
+        code, out, err = _git(dest, 'diff', '--name-only', '-z', 'HEAD')
+        if code != 0:
+            _say(prog, f'cannot list the changes a killed run left: {err.strip()[:200]}', err=True)
+            return False
+        others = [f for f in out.split('\0') if f and f not in fmt_files]
+        if others:
+            _say(prog, f'{dest} has uncommitted changes fork-quickfix did not make: left alone ({others[0][:120]})',
+                 err=True)
+            return False
+        if out.strip('\0'):
+            _say(prog, 'note: a run killed while fmt ran left formatted files uncommitted: undone, formatting again')
+        code, _, err = _git(dest, 'reset', '-q', '--hard', 'HEAD')
+        if code != 0:
+            _say(prog, f'cannot undo them: {err.strip()[:200]}', err=True)
+            return False
+        os.unlink(pending)
+    code, status, err = _git(dest, 'status', '--porcelain', '--untracked-files=no')
+    if code != 0 or status.strip():
+        first = ((status or err).strip().splitlines() or [f'exit {code}'])[0][:120]
+        _say(prog, f'{dest} has uncommitted changes fork-quickfix did not make: left alone ({first})', err=True)
+        return False
+    code, cur, _ = _git(dest, 'rev-parse', '--abbrev-ref', 'HEAD')
+    if code != 0 or cur.strip() != head:
+        _say(prog, f'{dest} is on {cur.strip() or "nothing"}, not {head}: left alone', err=True)
+        return False
+    # Commits on the branch but not at the fetched head: those that once were on origin (a head this command fetched
+    # before, or any earlier value of origin/<head> in its reflog: the PR was rebased or force-pushed since) are safe
+    # to drop; of the others, only this command's own unpushed commits may be.
+    _, seen, _ = _git(dest, 'reflog', 'show', '--format=%H', f'refs/remotes/origin/{head}')
+    try:
+        with open(os.path.join(dest, '.git', QUICKFIX_HEADS)) as f:
+            seen += '\n' + f.read()
+    except OSError:
+        pass
+    once = sorted({o for o in seen.split() if re.fullmatch(r'[0-9a-f]{40,64}', o)})
+    code, subjects, err = _git(dest, 'log', '--ignore-missing', '--format=%s', f'refs/remotes/origin/{head}..HEAD',
+                               '--not', *once)
+    if code != 0:
+        _say(prog, f'cannot compare {head} with origin/{head}: {err.strip()[:200]}', err=True)
+        return False
+    own = [s for s in subjects.splitlines() if s]
+    if any(s != QUICKFIX_SUBJECT for s in own):
+        _say(prog, f'{dest}: {head} has commits of its own that never were on origin/{head}: left alone', err=True)
+        return False
+    if own:
+        _say(prog, f'note: dropping {len(own)} unpushed fork-quickfix commit(s) of an earlier run')
+    # at origin's head: a reused clone's branch may be behind it (fork-clone fast-forwards only a clean one) or, after
+    # a rebase or force-push, beside it; only commits once on origin or of its own were found above, so nothing
+    # anyone made is lost
+    code, _, err = _git(dest, 'reset', '-q', '--hard', f'refs/remotes/origin/{head}')
+    if code != 0:
+        _say(prog, f'cannot move {head} to origin/{head}: {err.strip()[:200]}', err=True)
+        return False
+    return True
+
+
+def _quickfix_install(prog, work, dest):
+    """The install again when the pull request's pnpm-lock.yaml is not the one installed (fmt as the branch pins it);
+    fork-clone's markers, so a stopped install is done again by either command. False: it failed."""
+    lock_hash, record = _lock_hash(dest), os.path.join(dest, '.git', INSTALLED)
+    try:
+        with open(record) as f:
+            installed = f.read().strip()
+    except OSError:
+        installed = None
+    pending = os.path.join(dest, '.git', PENDING)
+    if not lock_hash or lock_hash == installed and not os.path.exists(pending):
+        return True
+    open(pending, 'w').close()
+    if _install(prog, work, dest) is None:
+        return False
+    with open(record, 'w') as f:
+        f.write(lock_hash + '\n')
+    os.unlink(pending)
+    return True
+
+
+def _quickfix_commit(prog, dest, vp, files, paths, trailers):
+    """fmt on the files, then one commit of the pull request's files it changed: (None, how many) when committed,
+    else (exit code, 0); the caller undoes fmt's changes either way."""
+    _say(prog, f'vp fmt on {len(files)} changed file(s)')
+    code, _, _ = _run(vp + ['fmt', '--no-error-on-unmatched-pattern', *paths], cwd=dest, capture=False)
+    if code != 0:
+        _say(prog, f'vp fmt failed (exit {code}): its changes undone, nothing committed or pushed', err=True)
+        return 1, 0
+    code, out, err = _git(dest, 'diff', '--name-only', '-z')
+    if code != 0:
+        _say(prog, f'cannot list the formatted files: {err.strip()[:200]}', err=True)
+        return 1, 0
+    # only the pull request's files that fmt changed: anything else is not this commit's to push
+    changed = [f for f in out.split('\0') if f]
+    formatted = [f for f in changed if f in files]
+    if len(formatted) < len(changed):
+        _say(prog, f'note: {len(changed) - len(formatted)} changed file(s) outside the pull request left out and '
+                   'undone')
+    if not formatted:
+        _say(prog, f'nothing to format: the {len(files)} changed file(s) are formatted already')
+        return 0, 0
+    message = QUICKFIX_SUBJECT + (('\n\n' + '\n'.join(trailers)) if trailers else '')
+    # --no-verify: the repository's pre-commit hook would run this same fmt again, and its lint is not what this
+    # commit fixes (a lint red would block a formatting-only fix)
+    code, _, err = _git(dest, 'commit', '-q', '--no-verify', '-m', message, '--', *formatted)
+    if code != 0:
+        _say(prog, f'git commit failed: {err.strip()[:300]}', err=True)
+        return 1, 0
+    return None, len(formatted)
+
+
+def quickfix(argv):
+    prog = 'fork-quickfix'
+    if argv[:1] in (['-h'], ['--help']):
+        print(QUICKFIX_USAGE)
+        return 0
+    o = _quickfix_args(argv)
+    if o is None:
+        print(QUICKFIX_USAGE, file=sys.stderr)
+        return 2
+    repo = o['repo'] or FORK_REPO
+    local = o['url'] and (o['url'].startswith('file://') or o['url'].startswith('/'))
+    if o['url'] and not local and facts.remote_key(o['url']) != facts.remote_key(f'https://github.com/{repo}'):
+        _say(prog, f'--repo {o["url"]} is not {repo}: the pull request is read from one and pushed to the other; '
+                   'left alone', err=True)
+        return 2
+    code, out, err = _run([GH, 'pr', 'view', o['pr'], '-R', repo, '--json',
+                           'url,number,state,headRefName,headRefOid,baseRefName,isCrossRepository'], timeout=60)
+    try:
+        view = json.loads(out)
+        url, head, oid, base = view['url'], view['headRefName'], view['headRefOid'], view['baseRefName']
+    except (ValueError, KeyError, TypeError):
+        _say(prog, f'cannot read pull request {o["pr"]} in {repo}: '
+                   f'{(err or out).strip()[:300] or f"gh exit {code}"}', err=True)
+        return 2
+    if view.get('state') != 'OPEN':
+        _say(prog, f'{url} is {view.get("state")}, not open: nothing to fix', err=True)
+        return 2
+    if view.get('isCrossRepository'):
+        _say(prog, f'{url}: its branch is in another repository: fork-quickfix pushes only to {repo}', err=True)
+        return 2
+    if head == base:
+        _say(prog, f'{url}: its branch is its base ({base}): left alone', err=True)
+        return 2
+    remote = o['url'] or f'https://github.com/{repo}'
+    code, out, err = _run([GIT, 'ls-remote', '--symref', remote, 'HEAD'])
+    default = re.search(r'^ref: refs/heads/(\S+)\s+HEAD$', out, re.M) if code == 0 else None
+    if not default:
+        _say(prog, f'cannot read the default branch of {repo}: {(err or out).strip()[:200] or f"git exit {code}"}',
+             err=True)
+        return 1
+    if head == default[1]:
+        _say(prog, f'{url}: its branch is {repo}\'s default branch ({head}): never pushed to; left alone', err=True)
+        return 2
+    _say(prog, f'{url}: {head} at {oid[:9]}, base {base}')
+    name = f'quickfix-{repo.replace("/", "-")}-{o["pr"]}'
+    work = os.path.abspath(os.path.expanduser(o['into'] or os.environ.get('FORK_WORK_DIR') or '~/work'))
+    os.makedirs(work, exist_ok=True)
+    lock = open(os.path.join(work, f'.{name}.quickfix.lock'), 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        _say(prog, f'another fork-quickfix of {o["pr"]} is running: wait for it', err=True)
+        return 2
+    # no install there: a reused clone's branch can still be the PR's old head (before a force-push), and installing
+    # its lockfile could fail every run; the install comes once the clone is at the head just read
+    if clone([name, head, '--repo', remote, '--into', work], install=False) != 0:
+        return 2
+    dest = os.path.join(work, name)
+    code, _, err = _git(dest, 'fetch', '-q', '--no-tags', 'origin', f'+refs/heads/{head}:refs/remotes/origin/{head}',
+                        f'+refs/heads/{base}:refs/remotes/origin/{base}')
+    if code != 0:
+        _say(prog, f'cannot fetch {head} and {base}: {err.strip()[:300]}', err=True)
+        return 1
+    _, now, _ = _git(dest, 'rev-parse', f'refs/remotes/origin/{head}')
+    if now.strip() != oid:
+        _say(prog, f'{head} moved since gh read it ({oid[:9]} -> {now.strip()[:9]}): nothing done; run again',
+             err=True)
+        return 1
+    with open(os.path.join(dest, '.git', QUICKFIX_HEADS), 'a') as f:
+        f.write(oid + '\n')
+    if not _quickfix_ready(prog, dest, head):
+        return 2
+    if not _quickfix_install(prog, work, dest):
+        return 1
+    # the tree was clean before the install: a tracked file it changed is the install's, never this commit's; undone
+    # so that while fmt runs every change is fmt's
+    code, out, err = _git(dest, 'status', '--porcelain', '--untracked-files=no')
+    if code != 0 or out.strip() and _git(dest, 'reset', '-q', '--hard', 'HEAD')[0] != 0:
+        _say(prog, f'cannot undo what the install changed: {err.strip()[:200]}', err=True)
+        return 1
+    if out.strip():
+        _say(prog, 'note: the install changed tracked files: undone')
+    files, problem = changed_files(dest, f'refs/remotes/origin/{base}', committed=True)
+    if files is None:
+        _say(prog, problem, err=True)
+        return 2
+    if not files:
+        _say(prog, f'no changed files against {base}: nothing to format')
+        return 0
+    vp, why = vp_cmd(dest)
+    if vp is None:
+        _say(prog, why, err=True)
+        return 1
+    paths = [f if not f.startswith('-') else f'./{f}' for f in files]
+    marker = os.path.join(dest, '.git', QUICKFIX_PENDING)
+    with open(marker, 'w') as f:
+        json.dump({'head': oid, 'files': files}, f)
+    try:
+        code, formatted = _quickfix_commit(prog, dest, vp, files, paths, o['trailers'])
+    finally:
+        # whatever happened (a commit made, fmt failed, an exception or ^C): the tree goes back to clean and the
+        # marker goes, so only a killed run leaves one, and the next run never undoes edits made after a failure
+        _git(dest, 'reset', '-q', '--hard', 'HEAD')
+        os.unlink(marker)
+    if code is not None:
+        return code
+    _, sha, _ = _git(dest, 'rev-parse', 'HEAD')
+    sha = sha.strip()
+    if not o['push']:
+        _say(prog, f'committed {sha[:9]} ({formatted} file(s) formatted) in {dest}: not pushed (--no-push)')
+        return 0
+    # a fast-forward onto the head that was read and nothing else: the lease refuses a branch deleted (or moved) since,
+    # which a plain push would create again
+    code, _, err = _git(dest, 'push', '-q', f'--force-with-lease=refs/heads/{head}:{oid}', 'origin',
+                        f'HEAD:refs/heads/{head}')
+    if code != 0:
+        _say(prog, f'push refused, nothing forced ({(err.strip().splitlines() or [f"exit {code}"])[-1][:200]}): '
+                   'run fork-quickfix again (a moved branch is formatted again)', err=True)
+        return 1
+    _say(prog, f'pushed {sha[:9]} to {head} ({formatted} file(s) formatted): {url}')
     return 0

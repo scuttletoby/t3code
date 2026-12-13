@@ -92,6 +92,12 @@ class Files(unittest.TestCase):
         self.assertEqual(errors, [f'rule.unknownKinds.job: "{wrong["writers"]["kind"]}" is not a job kind'])
         self.assertEqual(cr.parse_rule(RULE_JSON, {'format': 'capacity-format/2'})[1],
                          ['format file: not capacity-format/1'])
+        # a format file older than growthRoom passes a rule without it: the usual error, never a KeyError
+        old_format = copy.deepcopy(FORMAT)
+        del old_format['types']['rule']['object']['growthRoom']
+        no_room = {k: v for k, v in RULE_JSON.items() if k != 'growthRoom'}
+        self.assertEqual(cr.parse_rule(no_room, old_format)[1],
+                         ['rule.growthRoom: missing (the capacity format file is older than the rule needs)'])
         self.assertRaises(ValueError, cr.loads, '{"a": NaN}')
 
 

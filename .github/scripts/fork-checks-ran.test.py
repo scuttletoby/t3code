@@ -508,6 +508,17 @@ class Check(unittest.TestCase):
         self.assertLessEqual(sum(clock.slept), CFG['wait_seconds'])
         self.assertGreaterEqual(sum(clock.slept), CFG['wait_seconds'] - CFG['poll_seconds'])
 
+    def test_a_slow_check_is_waited_for_past_the_time_a_missing_one_gets(self):
+        # #1891: a check that runs is only slow; one that never started still fails after MISSING_SECONDS
+        cfg = {**CFG, 'wait_seconds': 4200}
+        slow = [[wr(1, [job(CFG['check'], 'in_progress', None)], status='in_progress')]] * 100
+        code, out, clock = check(Fake(slow + [[wr(1, [job(CFG['check'])])]]), cfg=cfg)
+        self.assertEqual(code, 0, out)
+        self.assertGreater(sum(clock.slept), fcr.MISSING_SECONDS)
+        code, out, clock = check(Fake([[]]), cfg=cfg)
+        self.assertEqual(code, 1, out)
+        self.assertLessEqual(sum(clock.slept), fcr.MISSING_SECONDS)
+
     def test_blocked_run_without_jobs_fails_at_once(self):
         # What a blocked event leaves: a finished run of fork-checks.yml with no job in it.
         code, out, clock = check(Fake([[wr(5, [], status='completed')]]))
@@ -517,7 +528,7 @@ class Check(unittest.TestCase):
         self.assertEqual(clock.slept, [])
 
     def test_outside_pull_request_is_refused_at_once(self):
-        # fork_checks_ran is skipped for them (its if:); its only fork-checks job, Outside pull request, always fails.
+        # fork_ci_result's fork-checks step is skipped for them (its if:); its only fork-checks job, Outside pull request, always fails.
         fake = Fake([[wr(1, [job(CFG['outside_check'])])]])
         code, out, _ = check(fake, OUTSIDE_PR='true')
         self.assertEqual(code, 1, out)

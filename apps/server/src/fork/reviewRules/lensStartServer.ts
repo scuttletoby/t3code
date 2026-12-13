@@ -7,6 +7,8 @@ import {
   effectiveReviewRules,
   OrchestratorMcpDelegateTaskInput,
   type EnvironmentId,
+  linkOriginIsFenced,
+  type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -34,6 +36,7 @@ import type { WaitDelivery } from "../../waits/WaitDelivery.ts";
 import type { WaitAction } from "../../waits/WaitService.ts";
 import * as PacingExemption from "../pacingExemption.ts";
 import * as LensArmOverrides from "./lensArmOverrides.ts";
+import type { RedCheck } from "./knownFlakes.ts";
 import {
   drivenByAnotherAgent,
   requiredCheckNames,
@@ -43,8 +46,8 @@ import {
   type LensArmRequest,
   type LensArmWorld,
 } from "./lensArmRun.ts";
-import { parseCheckRunNotes } from "./fullRun.ts";
 import {
+  JOB_URL,
   parseHeadCheckRuns,
   parseLatestJobs,
   parseWorkflowRuns,
@@ -58,7 +61,12 @@ import {
   noLensRepoMessage,
   noLensRepoOf,
 } from "./lensRepo.ts";
-import { makeRoundRunner, type RoundPullWorld } from "./roundRun.ts";
+import {
+  makeRoundRunner,
+  type RoundArmAnswer,
+  type RoundArmRequest,
+  type RoundPullWorld,
+} from "./roundRun.ts";
 import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -66,6 +74,7 @@ import {
   delegateInputOf,
   LensReadError,
   afterCiReport,
+  afterRedCiReport,
   lensStartNamespace,
   pacingTieOf,
   ownerLineMemory,
@@ -77,6 +86,9 @@ import {
   type StartAnswer,
   type StoredChild,
 } from "./lensStartRun.ts";
+
+/** Where the lens tools read and post: `gh` with no `--hostname`, so a repo named by `reviewRulesRepo` is on it. */
+const GITHUB_HOST = "github.com";
 
 /** What lens_start needs of the MCP server: its own `tools/call`. */
 export interface LensStartMcp {
@@ -243,6 +255,28 @@ export interface LensStartRounds {
 const ROUND_SEND_PAUSE = Duration.seconds(5);
 /** How often a waiting round message reads its pull request's head from GitHub (the shared 5000-an-hour budget). */
 const ROUND_HEAD_READ_GAP = Duration.minutes(1);
+
+/**
+ * Why T3 may not run lens_arm for this orchestrator thread by itself (the tool's own rules: full access and default
+ * mode, not fenced by a link); null: it may.
+ */
+function parentArmProblem(
+  shell: Pick<
+    OrchestrationV2ThreadShell,
+    "runtimeMode" | "interactionMode" | "linkOrigin" | "deletedAt" | "archivedAt"
+  > | null,
+): string | null {
+  if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) {
+    return "the orchestrator's thread cannot be read, or is archived or deleted";
+  }
+  if (shell.linkOrigin !== undefined && linkOriginIsFenced(shell.linkOrigin)) {
+    return `the orchestrator's thread was started through ${shell.linkOrigin.label}, a link below full access`;
+  }
+  if (shell.runtimeMode !== "full-access" || shell.interactionMode !== "default") {
+    return `the orchestrator's thread runs in ${shell.runtimeMode}/${shell.interactionMode}, and lens_arm needs full-access/default`;
+  }
+  return null;
+}
 
 /** `rounds` absent: a lens report takes no round step (lens_arm and lens_start as before). */
 export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
@@ -546,6 +580,118 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       });
     });
 
+    /**
+     * The head's failed checks, with a GitHub Actions job's steps and annotations. Each check counts by its newest
+     * ended run: `filter=latest` is per check suite and every workflow run has its own, so a red run stays listed
+     * beside a newer green one. Grouped by workflow too, since two workflows may name a check alike.
+     */
+    const readRedChecks = Effect.fn("LensStartServer.readRedChecks")(function* (head: string) {
+      if (repo === null) return [];
+      const data = yield* ghJson(cwd, [
+        "api",
+        `repos/${repo}/commits/${head}/check-runs?filter=latest&per_page=100`,
+      ]);
+      if (
+        !isRecord(data) ||
+        !Array.isArray(data.check_runs) ||
+        typeof data.total_count !== "number"
+      ) {
+        return yield* new LensReadError({ message: `GitHub lists no check runs at ${head}` });
+      }
+      const runs: ReadonlyArray<unknown> = data.check_runs;
+      if (data.total_count > runs.length) {
+        return yield* new LensReadError({
+          message: `${head} has ${data.total_count} check runs, more than one page: not all read`,
+        });
+      }
+      const ended = runs.flatMap((run) => {
+        if (!isRecord(run) || run.status !== "completed") return [];
+        const conclusion = typeof run.conclusion === "string" ? run.conclusion : "unknown";
+        const actions = isRecord(run.app) && run.app.slug === "github-actions";
+        const job =
+          actions && typeof run.details_url === "string" ? JOB_URL.exec(run.details_url) : null;
+        return [
+          {
+            run,
+            conclusion,
+            actions,
+            name: typeof run.name === "string" ? run.name : "a check with no name",
+            workflowRun: job === null ? null : Number(job[1]),
+            failed: !["success", "neutral", "skipped"].includes(conclusion),
+          },
+        ];
+      });
+      const workflows = new Map<number, number>();
+      if (ended.some((check) => check.failed && check.workflowRun !== null)) {
+        const listed = parseWorkflowRuns(
+          yield* ghJson(cwd, ["api", `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`]),
+        );
+        if (listed === null) {
+          return yield* new LensReadError({
+            message: `GitHub's list of the workflow runs at ${head} was not one whole page`,
+          });
+        }
+        for (const run of listed) workflows.set(run.id, run.workflow);
+      }
+      const red: RedCheck[] = [];
+      for (const { run, conclusion, actions, name, workflowRun, failed } of ended) {
+        if (!failed) continue;
+        const workflow = workflowRun === null ? undefined : workflows.get(workflowRun);
+        const superseded =
+          workflow !== undefined &&
+          ended.some(
+            (other) =>
+              other.name === name &&
+              other.workflowRun !== null &&
+              other.workflowRun > workflowRun! &&
+              workflows.get(other.workflowRun) === workflow,
+          );
+        if (superseded) continue;
+        if (!actions || conclusion !== "failure" || typeof run.id !== "number") {
+          red.push({ name, conclusion, steps: null, annotations: [] });
+          continue;
+        }
+        // An Actions check run's id is its job's.
+        const job = yield* ghJson(cwd, ["api", `repos/${repo}/actions/jobs/${run.id}`]);
+        const steps =
+          isRecord(job) && Array.isArray(job.steps)
+            ? (job.steps as ReadonlyArray<unknown>).map((step) =>
+                isRecord(step) && typeof step.conclusion === "string" ? step.conclusion : null,
+              )
+            : null;
+        const listed = yield* ghJson(cwd, [
+          "api",
+          `repos/${repo}/check-runs/${run.id}/annotations?per_page=100`,
+        ]);
+        const annotations = (Array.isArray(listed) ? (listed as ReadonlyArray<unknown>) : [])
+          .filter(isRecord)
+          .map((note) => ({
+            level: String(note.annotation_level ?? ""),
+            path: String(note.path ?? ""),
+            title: typeof note.title === "string" ? note.title : null,
+            message: String(note.message ?? ""),
+          }));
+        red.push({ name, conclusion, steps, annotations });
+      }
+      return red;
+    });
+
+    /** An issue's state; "pull" for a pull request's number, null for a number GitHub does not know. */
+    const readIssue = Effect.fn("LensStartServer.readIssue")(function* (number: number) {
+      if (repo === null) return null;
+      const out = yield* gh(cwd, ["api", `repos/${repo}/issues/${number}`]);
+      if (out.code !== 0) {
+        if (/HTTP 404|Not Found/u.test(out.stderr)) return null;
+        return yield* new LensReadError({
+          message: `#${number} could not be read: ${out.stderr.trim().slice(0, 300)}`,
+        });
+      }
+      const issue = yield* decodeJson(out.stdout).pipe(Effect.orElseSucceed(() => null));
+      if (!isRecord(issue)) return null;
+      if (issue.pull_request !== undefined && issue.pull_request !== null) return "pull" as const;
+      return issue.state === "open" || issue.state === "closed" ? issue.state : null;
+    });
+
     const git = (dir: string, gitArgs: ReadonlyArray<string>) =>
       runner
         .run({
@@ -591,6 +737,14 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       return shell.activeRunId !== null;
     });
 
+    // A repo named by the setting has no remote to give the CI wait its host: the lens tools read it on GitHub.
+    type WaitForCi = NonNullable<LensStartWorld["waitForCi"]>;
+    const ciWaitOf =
+      (waitForCi: WaitForCi): WaitForCi =>
+      (ask) =>
+        waitForCi(
+          found.kind === "setting" ? { ...ask, repository: found.repo, host: GITHUB_HOST } : ask,
+        );
     const world = {
       rules,
       repo,
@@ -598,12 +752,14 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       readPull,
       readFile,
       readChanges,
+      readRedChecks,
+      readIssue,
       checkout,
       children,
       childRunning,
       start: args.start,
       ownerLineGivenBefore,
-      ...(args.waitForCi === undefined ? {} : { waitForCi: args.waitForCi }),
+      ...(args.waitForCi === undefined ? {} : { waitForCi: ciWaitOf(args.waitForCi) }),
       parentThreadId: args.threadId,
       now: Clock.currentTimeMillis.pipe(
         Effect.map((ms) => DateTime.formatIso(DateTime.makeUnsafe(ms))),
@@ -696,8 +852,14 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           projectId: wait.projectId,
           start: startForWait(wait),
         });
-        const result = yield* runLensStart(world, { pr: wait.spec.number, head: wait.spec.head });
-        return afterCiReport(wait.spec.number, wait.spec.head, result);
+        // A red end starts the lenses only when every red is a known flake (knownFlakes.ts).
+        const red = wait.result?.outcome === "failed";
+        const result = yield* runLensStart(world, {
+          pr: wait.spec.number,
+          head: wait.spec.head,
+          ...(red ? { ciRed: true } : {}),
+        });
+        return (red ? afterRedCiReport : afterCiReport)(wait.spec.number, wait.spec.head, result);
       },
       Effect.catchCause((cause) =>
         Effect.succeed(
@@ -1029,22 +1191,6 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
         }
         return runs;
       }),
-      checkRunNotes: Effect.fn("LensStartServer.checkRunNotes")(function* (id: number) {
-        const notes = parseCheckRunNotes(
-          yield* ghJson(
-            world.cwd,
-            ["api", `repos/${repo}/check-runs/${id}/annotations?per_page=100`],
-            undefined,
-            RERUN_GH_TIMEOUT,
-          ),
-        );
-        if (notes === null) {
-          return yield* new LensReadError({
-            message: `GitHub's notices of check run ${id} were no list`,
-          });
-        }
-        return notes;
-      }),
       workflowRunsOn: Effect.fn("LensStartServer.workflowRunsOn")(function* (sha: string) {
         const answer = yield* ghJson(
           world.cwd,
@@ -1125,6 +1271,37 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
     });
   });
 
+  /**
+   * An `arm` step's lens_arm, run by T3 for the parent as if it called it, under the same rules as the tool
+   * (lensArmTool.ts): the parent's thread is in full access and default mode, and no link below full access started it.
+   * Otherwise nothing runs, and the parent is told why (and to call lens_arm itself).
+   */
+  const armForParent = Effect.fn("LensStartServer.armForParent")(function* (
+    request: RoundArmRequest,
+  ) {
+    const shell = yield* threads
+      .getThreadShell(request.parent)
+      .pipe(Effect.orElseSucceed((): OrchestrationV2ThreadShell | null => null));
+    const problem = parentArmProblem(shell);
+    if (problem !== null) {
+      return {
+        armed: false,
+        why: `${problem}, so T3 did not run lens_arm; call it yourself to arm.`,
+      } satisfies RoundArmAnswer;
+    }
+    const result = yield* arm({
+      threadId: request.parent,
+      projectId: ProjectId.make(request.projectId),
+      pr: request.pr,
+      head: request.head,
+    });
+    const said = `${result.state}${result.code === null ? "" : ` (${result.code})`}: ${result.next}`;
+    return {
+      armed: result.state === "armed",
+      why: `lens_arm answered ${said}`,
+    } satisfies RoundArmAnswer;
+  });
+
   /** The round runner (roundRun.ts) with its sends kept in the state folder; none without `rounds`. */
   const roundRunner =
     rounds === undefined
@@ -1132,6 +1309,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       : makeRoundRunner({
           store: yield* RoundSends.make(config.stateDir),
           deliver: rounds.deliver,
+          arm: armForParent,
           pause: Effect.sleep(ROUND_SEND_PAUSE),
           headEvery: Math.round(
             Duration.toMillis(ROUND_HEAD_READ_GAP) / Duration.toMillis(ROUND_SEND_PAUSE),

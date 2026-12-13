@@ -1,9 +1,11 @@
 /**
- * Fork (assistant texting look): the phone side of the web's `client.assistantChatView`. In the
- * thread holding the assistant role now, the assistant's replies and the text it sent with `send_to_user` are bubbles on the left with a small face; the user's own messages keep
- * upstream's bubbles. Pure rules here (tested without React Native); the hook, the face and the
- * device store are beside it.
+ * Fork (assistant texting look), the phone side of the web's `client.assistantChatView`: in the
+ * assistant's thread its replies, `send_to_user` text and the cards it shows sit on the left beside
+ * a small face; the user's messages keep upstream's bubbles. Pure rules (no React Native) here.
  */
+import { feedbackRequestDisplay } from "@t3tools/client-runtime/feedback-request";
+import { linkRequestDisplay } from "@t3tools/client-runtime/link-request";
+import { secretRequestDisplay } from "@t3tools/client-runtime/secret-request";
 import type { MessageId, ThreadId } from "@t3tools/contracts";
 import type { ViewStyle } from "react-native";
 
@@ -153,5 +155,50 @@ export function sentAsReply<P extends ReplyProps>(
       },
     },
     replyProps as unknown as P,
+  ];
+}
+
+/** The column the cards the assistant shows sit in: right of the face and its gap. */
+export const CARD_INDENT = FACE_SIZE + FACE_GAP;
+
+export function cardColumnWidth(contentWidth: number): number {
+  return Math.max(0, contentWidth - CARD_INDENT);
+}
+
+/**
+ * A card the assistant shows, as on the web: an `html_render` visual, an MCP app, or an open
+ * secret, link or feedback card (one that shows its form here: upstream's own `pending` display).
+ * A settled card, or one waiting for an answer in another thread, is a one-line note and stays
+ * upstream's.
+ */
+export function isCardBesideFace(row: ThreadFeedRow): boolean {
+  if (row.type === "html-render" || row.type === "mcp-app") return true;
+  if (row.type !== "activity-group" || row.activities.length !== 1) return false;
+  const { item, visibility } = row.activities[0]!.projectedItem;
+  switch (item.type) {
+    case "secret_request":
+      return secretRequestDisplay(item, visibility).kind === "pending";
+    case "link_request":
+      return linkRequestDisplay(item, visibility, String).kind === "pending";
+    case "feedback_request":
+      return feedbackRequestDisplay(item, visibility).kind === "pending";
+    default:
+      return false;
+  }
+}
+
+/**
+ * While the look is on, a card row's arguments again, to draw upstream's own card in the column
+ * beside the face: the off look (so it is not handled twice) and the column's narrower width (read
+ * by a visual's frame and an MCP app). Off, or any other row: `undefined`, and the row is
+ * upstream's.
+ */
+export function cardBesideFace<
+  P extends { readonly forkAssistantLook: Look; readonly contentWidth: number },
+>(info: FeedInfo, props: P): readonly [FeedInfo, P] | undefined {
+  if (!props.forkAssistantLook.on || !isCardBesideFace(info.item)) return undefined;
+  return [
+    info,
+    { ...props, forkAssistantLook: OFF_LOOK, contentWidth: cardColumnWidth(props.contentWidth) },
   ];
 }

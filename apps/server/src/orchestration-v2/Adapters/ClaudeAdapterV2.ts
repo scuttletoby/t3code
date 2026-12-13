@@ -274,6 +274,7 @@ import {
 import * as BackgroundWait from "../../fork/backgroundWait.ts"; // Fork: background wait (F7)
 import * as Downgrade from "../../fork/claudeModelDowngrade.ts"; // Fork: no model downgrade
 import * as Overload from "../../fork/claudeOverloadRetry.ts"; // Fork: continue after a 529
+import * as DelegatedCacheTtl from "../../fork/delegatedCacheTtl.ts"; // Fork: remote delegates' cache TTL
 
 export const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
 /** The query exited before the turn attached, so the prompt was never offered. */
@@ -14974,6 +14975,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
           });
+          yield* DelegatedCacheTtl.follow(queryOptions, turnInput, resolveSubagentPromptCacheTtl); // Fork: remote delegates' cache TTL
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
               environment: adapterOptions.environment,

@@ -13,7 +13,8 @@ Two reports are written from the same findings:
   words; the judgment is masked like the text. Nothing a check printed on stderr goes there.
 - The local report (render_local, report.md in the state folder) holds everything, as it is.
 
-The issue is found by a hidden marker line, `<!-- gardener-report:NAME -->`. Everything from the marker down is the
+The issue is found by a hidden marker line, `<!-- gardener-report:NAME -->` (a line of its own; the marker quoted
+in a person's text is not it). Everything from the marker down is the
 gardener's and is written whole on each run; text a person wrote above the marker is kept (cut, with a note, only
 when the whole body would pass MAX_BODY). An issue without the marker (edited away by hand) is no longer the
 report: the next run looks again and, finding none, opens a new one. A closed report issue is left closed, and a
@@ -213,12 +214,25 @@ def render_local(name, today, findings, notes, judgment=None):
                      None, '')
 
 
+def head_of(body, name):
+    """The text a person wrote above the gardener's part of an issue body, or None when the body has no part. The
+    part starts at the marker as a line of its own: the marker quoted in a person's text (mid-line, in backticks) is
+    not it. A body an older gardener cut at such a quote (its part then starts mid-line, the marker followed by the
+    report heading) is found too, and repaired: the person's text up to the cut, then a line break."""
+    m, body = marker(name), body or ''
+    own = re.search(r'(?m)^[ \t]*' + re.escape(m) + r'[ \t]*\r?$', body)
+    if own:
+        return body[:own.start()]
+    cut = re.search(re.escape(m) + r'\r?\n## Gardener report: ' + re.escape(name) + ',', body)
+    return body[:cut.start()] + '\n' if cut else None
+
+
 def body_with(old_body, name, new_part):
     """The new issue body: what a person wrote above the marker, then the new report part; at most MAX_BODY (the
     person's text is cut, with a note, when it does not fit)."""
-    head = ''
-    if old_body and marker(name) in old_body:
-        head = old_body[:old_body.index(marker(name))]
+    head = head_of(old_body, name)
+    if head is None:
+        head = ''
     room = MAX_BODY - len(new_part)
     if len(head) > room:
         head = head[:max(0, room - len(CUT_NOTE))] + CUT_NOTE
@@ -284,7 +298,7 @@ class GitHub:
 
 def _ours(issue, name):
     return (isinstance(issue, dict) and issue.get('state') == 'open' and 'pull_request' not in issue
-            and marker(name) in (issue.get('body') or ''))
+            and head_of(issue.get('body'), name) is not None)
 
 
 def missing_labels(issue, labels):
