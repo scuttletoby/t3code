@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the file is set up and read back as a reader would.
+// oxlint-disable effecttsgo/node-builtin-import -- the file is set up and read back as a reader would.
 // Fork (notice digest, shadow): the server's events through the shadow into its file, across a
 // restart, and what an unreadable or older file does. The digest's rules are in noticeDigest.test.ts.
 import * as NodeFS from "node:fs";
