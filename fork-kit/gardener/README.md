@@ -234,6 +234,23 @@ All report only, and none needs root. Options as in each script's header.
   next run goes on. A GitHub error fails the check and writes nothing; an old, broken or other-repository cache (one
   holding a time that is not a valid time, too) is read as empty and rewritten, a newer one is not used and not
   overwritten. Never fixes.
+- **flakes**: tests that failed and then passed on a re-run of the same commit, in the project's own repository's
+  GitHub Actions runs of the last `days` (2, today included, from today's UTC date; `workflows`: only these workflow
+  files, e.g. `["fork-tests.yml"]`). A run whose last attempt passed after an earlier one failed was red on its commit
+  by chance: each job that failed and then passed under the same name has its failure annotations read. One on a file
+  names a failed test file, and its test when the annotation says it (a Vitest annotation's title; the fork test
+  runner's "`<file>` failed (exit N): `Class.test_a`, ..."). `flakes.test` (warn, where: the test file) gives each such
+  test with its runs, jobs and first failure line, and the `gh run view ... --log-failed` of the failed attempt; a
+  test the known-flake list (`knownFlakes`, default `.github/fork-known-flakes.json`, whole files) or a live entry
+  of the quarantine folder (`quarantine`, default `.github/fork-quarantine`, one test each) holds is info instead.
+  A failed job with no test named (a setup step, a runner fault) is `flakes.job` by its failed step: a warning when
+  seen in 2 runs or more, else info. `ignoreJobs` names jobs that fail only because others did (a result job).
+  `flakes.summary` (info) counts what was found; `flakes.list-unreadable` (warn) names a list that cannot be read
+  (it counts as empty). GitHub REST: `gh api rate_limit` (free), per day (and workflow) the passed runs, per run with
+  more than one attempt its jobs, per flaky job its annotations; at most `maxCalls` (300), none below `minRemaining`
+  (1000) left this hour; give the check about a second a call in its `timeoutSeconds`. No cache. GitHub lists at
+  most 1000 runs per day and filter, and a call budget can run out: either is `flakes.partial` (warn), with what
+  was read. A GitHub error fails the check. Never fixes: it writes no list entry and files no issue.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
   kits on another release.
