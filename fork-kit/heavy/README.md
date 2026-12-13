@@ -37,7 +37,13 @@ The command gets the same folder, environment, stdin, stdout, stderr and open fi
 exit code, or dies of the same signal (a shell sees `128+N`), so scripts and `make` see what they saw before. The
 environment is exactly the caller's (Python's own locale change is not passed on), plus `HEAVY_SCOPE`, the name of
 the scope (a test can label what it starts with it), and `HEAVY_MARKS`, which folders heavy reads the notes of
-`heavy docker-label` from (as device:inode). Signal settings are the caller's too: SIGPIPE and SIGXFSZ are
+`heavy docker-label` from (as device:inode). **pnpm's store off tmpfs:** for a command started in a folder on tmpfs
+(a worktree in `/dev/shm`), heavy also sets `pnpm_config_store_dir` to pnpm's usual store on disk
+(`$PNPM_HOME/store`, else `$XDG_DATA_HOME/pnpm/store`, else `~/.local/share/pnpm/store`), unless the caller chose a
+store. Without it pnpm puts its store at the root of that filesystem (`/dev/shm/.pnpm-store`, gigabytes of memory
+that removing the worktree leaves behind, later swapped out); with it pnpm copies into the worktree's
+`node_modules`, which go with the worktree. A stray store that is already there is the leftover sweep's (below).
+Signal settings are the caller's too: SIGPIPE and SIGXFSZ are
 back to the default, so a writer into a closed pipe ends as before. Only `HEAVY_KEEP=1` makes a `heavy-keep-*`
 scope (a command named `keep` gets `heavy-keep_-<random>.scope`), so the leftover sweep can tell kept ones apart.
 
@@ -182,7 +188,9 @@ its scope as a job).
   highest of the last 20 runs covers them once one run's look sees the spike, and the slice's
   `memory.high`/`memory.max` still stop a real overrun.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
-  not under memory pressure, and swap free is at least `swapFreeMinMb` (skipped on a machine without swap). budget
+  not under memory pressure, and swap free is at least `swapFreeMinMb` or, short of that, MemAvailable -
+  `vmReserveMb` - owed still holds the reservation plus `swapFreeMinMb` (low swap beside plenty of free memory is
+  cold pages of idle processes, not a reason to wait; skipped on a machine without swap). budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
   that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
   the part of its reservation its scope has not used yet (so a job that has not grown yet still holds its room, and
@@ -518,6 +526,13 @@ It finds:
    A container labelled under a kept scope (`HEAVY_KEEP=1 heavy ./db-up.sh`, which exits and leaves the scope
    empty) is **only reported**: remove it by hand when done. Running containers without the label are **only
    reported**, never touched, unless their name matches `knownContainers`.
+5. **A pnpm store left in memory:** `.pnpm-store` at the root of a tmpfs (`/dev/shm/.pnpm-store`, which an install
+   in a worktree there leaves behind when the worktree is removed; heavy now points pnpm at its store on disk, above)
+   that is this user's is **removed** when none of the user's processes has a file or folder in it (open files,
+   working folder, mapped files: what `lsof` shows) and none runs pnpm on that tmpfs (pnpm opens store files one at
+   a time); just before the delete it looks again. One in use is **only reported**; another user's, or a link, is
+   left alone. A delete stopped half-way leaves part of the store, which the next sweep removes; pnpm refetches what
+   a store lacks.
 
 Before every signal it checks that the pid still belongs to the same process (start time and user, through a
 pidfd), so a reused pid is never hit. It never touches itself or the processes that started it.

@@ -1585,6 +1585,24 @@ class Parts(unittest.TestCase):
         st = os.stat(self.dir)
         self.assertEqual(env[b'HEAVY_MARKS'], f'{st.st_dev}:{st.st_ino}'.encode())
 
+    def test_a_command_in_a_tmpfs_folder_gets_pnpm_s_store_on_disk(self):
+        # 12-13: pnpm put its store at the tmpfs root (/dev/shm/.pnpm-store, 4.1 GB) for a worktree there and swap
+        # filled; a caller's own store and a command on disk are left as they are
+        shm, home = os.path.join(self.dir, 'shm'), os.path.join(self.dir, 'home')
+        mountinfo = os.path.join(self.dir, 'mountinfo')
+        with open(mountinfo, 'w') as f:
+            f.write(f'21 1 0:20 / / rw - ext4 /dev/sda1 rw\n30 21 0:30 / {shm} rw - tmpfs tmpfs rw\n')
+        os.makedirs(os.path.join(shm, 'wt'))
+        env = {b'HOME': home.encode()}
+        self.mod.pin_pnpm_store(env, os.path.join(shm, 'wt'), mountinfo)
+        self.assertEqual(env[b'pnpm_config_store_dir'], f'{home}/.local/share/pnpm/store'.encode())
+        env = {b'HOME': home.encode()}
+        self.mod.pin_pnpm_store(env, self.dir, mountinfo)
+        self.assertNotIn(b'pnpm_config_store_dir', env)
+        env = {b'HOME': home.encode(), b'npm_config_store_dir': b'/x'}
+        self.mod.pin_pnpm_store(env, os.path.join(shm, 'wt'), mountinfo)
+        self.assertNotIn(b'pnpm_config_store_dir', env)
+
 
 UNTIMED_CALLS = ('run', 'check_output', 'check_call', 'call')
 NEVER_TIMED = ('getoutput', 'getstatusoutput')          # subprocess calls that take no timeout at all
