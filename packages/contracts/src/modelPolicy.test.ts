@@ -153,12 +153,13 @@ describe("model policy saves", () => {
 });
 
 describe("the fork's start rows (#126)", () => {
-  it("are Opus 5.5 and Fable 5.2 at medium, high or xhigh (default high), and save as they are", () => {
+  it("are Opus 5.5, Fable 5.2 and Gemini 4 Neon, and save as they are", () => {
     expect(
       MODEL_POLICY_START_ROWS.map((row) => [row.driver, row.model, row.efforts, row.defaultEffort]),
     ).toEqual([
       ["claudeAgent", "claude-opus-5-5", ["medium", "high", "xhigh"], "high"],
       ["claudeAgent", "claude-fable-5-2", ["medium", "high", "xhigh"], "high"],
+      ["antigravity", "gemini-4-neon", ["high"], "high"],
     ]);
     const saved = { mode: "advise", allow: MODEL_POLICY_START_ROWS };
     expect(decodePatch({ modelPolicy: saved }).modelPolicy).toEqual(saved);
