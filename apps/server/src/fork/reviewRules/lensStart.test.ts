@@ -1087,6 +1087,8 @@ describe("lens_start's plan, prompt and refusals", () => {
     assert.include(prompt, ON.stateQuestion);
     assert.include(prompt, "line starting `state:`");
     assert.include(prompt, "`blocker:`, `major:` or `minor:`");
+    // A recap written with the label reads as an open finding (the gate's read_findings): the prompt says so.
+    assert.include(prompt, "Recap an earlier round without the words blocker or major");
     assert.include(prompt, `under ${ON.reportMaxChars} characters`);
     assert.include(prompt, `#4 at head ${B}: review round 2.`);
     assert.include(
