@@ -173,6 +173,12 @@ def expression(value):
 
 # --- pr-guard ----------------------------------------------------------------------------------
 PR_GUARD = "(!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)"
+HOME_REPO = "scuttletoby/t3code"
+HOME = f"github.repository == '{HOME_REPO}'"
+# #1858 item 5, first part: fork-checks.yml's jobs run only in this repository, ahead of the other fork workflows
+# (#1942, which makes this the rule for all and drops this allowance). Owner-merged: the schema check fails on it.
+HOME_FIRST = {"no_schema_changes": f"({HOME} && {PR_GUARD})",
+              "outside_pr": f"{HOME} && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository"}
 PR_EVENTS = {"pull_request", "pull_request_target"}
 # Events whose payload has no pull_request for the guard to read, although a pull request from
 # another fork can cause them (issue_comment, workflow_run, pull_request_review ...), are refused.
@@ -198,6 +204,8 @@ def guarded(condition):
     if condition is None:
         return False
     expr = expression(condition)
+    if expr == HOME_FIRST["no_schema_changes"]:
+        return True
     return expr == PR_GUARD or (expr.startswith(PR_GUARD + " && ") and one_group(expr[len(PR_GUARD) + 4 :]))
 
 
@@ -222,7 +230,7 @@ def outside_job_problems(name, job):
         return [f"{where} is missing (an outside pull request would skip every job and show green)"]
     problems = []
     job_steps = job.get("steps") or []
-    if expression(job.get("if")) != OUTSIDE_IF:
+    if expression(job.get("if")) not in (OUTSIDE_IF, HOME_FIRST[OUTSIDE_JOB]):
         problems.append(f"{where}: if is not exactly `{OUTSIDE_IF}`")
     if not set(job) <= {"name", "if", "runs-on", "timeout-minutes", "permissions", "steps"} \
             or job.get("permissions") != {}:
@@ -5769,9 +5777,9 @@ COPY_ENV = {"DEFAULT_SHA": "${{ github.sha }}", "HEAD_SHA": "${{ github.event.pu
 
 
 def checks_run(action, outside=False, changes=None):
-    pr = {"head": {"repo": {"full_name": "other/repo" if outside else "owner/repo"}}}
+    pr = {"head": {"repo": {"full_name": "other/repo" if outside else HOME_REPO}}}
     event = {"action": action, "pull_request": pr, **({"changes": changes} if changes is not None else {})}
-    return {"github": {"event_name": "pull_request_target", "repository": "owner/repo", "event": event}}
+    return {"github": {"event_name": "pull_request_target", "repository": HOME_REPO, "event": event}}
 
 
 BASE_CHANGE = {"base": {"ref": {"from": "side"}, "sha": {"from": "c" * 40}}}
