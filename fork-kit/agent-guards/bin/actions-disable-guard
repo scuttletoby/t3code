@@ -406,11 +406,20 @@ getting round it (other agent programs, an MCP tool that starts one, words built
 that is the GitHub permissions of the token the agent holds (README, "What the guards are and are not").
 
 Facts from the machine file (fork-kit/agent-guards/README.md): actionsDisable.stateDir (cache and log of
-refusals, default ~/.local/state/actions-disable-guard) and actionsDisable.refuseScripts (default none). A missing
-machine file or section gives those defaults; a broken one too, with one line on stderr: the guard never weakens.
+refusals, default ~/.local/state/actions-disable-guard), actionsDisable.refuseScripts (default none) and
+actionsDisable.strict (default false, clear-only: a command with words or text made at run time, such as `gh $X`, a
+`"$@"` wrapper, `eval "$(..)"` or more than 400 $(..), passes with a one-line note; true: also refuse those, as every
+"fail closed" above says). A missing machine file or section gives those defaults; a broken one (or a part of it this
+guard cannot use, or a section name that is nearly this one) gives them too, but strict, with one line on stderr: a
+broken file never makes the guard weaker. Clear-only mode reads the whole command again strictly, and gives that
+answer, for everything else it cannot read or judge (a file too big, with a NUL byte or that does not open, a body it
+has not read, a limit, a script copied to a new name, a group or loop whose output a shell runs), and when the command
+or a file it runs or feeds a program names a guarded token. Words made at run time pass only when made_hides() reads
+the command and every file it can reach and finds no guarded word or token there. Out of time or crashed: as strict.
+The default is never weaker than strict for a command it cannot read in full.
 Tests: fork-kit/agent-guards/tests/actions-disable.test.py
 """
-import fnmatch, glob, hashlib, itertools, json, os, re, shlex, signal, sys, time
+import fnmatch, glob, hashlib, itertools, json, os, re, shlex, signal, stat, sys, time
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from urllib.parse import unquote
 
@@ -421,9 +430,24 @@ def _settings():
     try:
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
         from agent_guards import config
-        return config.load('actionsDisable')
+        settings, problem = config.load('actionsDisable')
+        section = config._section()[0]
+        unknown = [k for k in section or () if k not in config.SPEC and k != 'harnessEnv']
+        if section is None and not problem:   # a misspelt "agent-guards": its actionsDisable would be lost
+            import machine_file
+            top = machine_file.read_file(config.MACHINE_PATH, config.OWNER_UID, optional=True).data or {}
+            unknown, want = [k for k in top if isinstance(k, str)], 'agentguards'
+        else:
+            want = 'actionsdisable'
+        if unknown and not problem:   # actionsDisabel, actionsDisableGuard: its `strict` would be lost without a word
+            import difflib
+            flat = {re.sub(r'[^a-z]', '', k.lower()): k for k in unknown}
+            near = [flat[f] for f in flat if want in f or difflib.get_close_matches(want, [f], 1, 0.8)
+                    or want == 'actionsdisable' and 'action' in f and 'disabl' in f]
+            problem = f'the unknown part {near[0]!r} looks like a misspelt {want}' if near else None
+        return settings, problem
     except BaseException as e:   # noqa: BLE001 - the guard works without its config
-        return ({'stateDir': '~/.local/state/actions-disable-guard', 'refuseScripts': []},
+        return ({'stateDir': '~/.local/state/actions-disable-guard', 'refuseScripts': [], 'strict': True},   # no kit
                 f'cannot load the kit\'s config code ({type(e).__name__}: {e})')
 
 
@@ -639,9 +663,76 @@ UNREADABLE = ('If this call is harmless, write it so the guard can read it: the 
 PREFIX = 'Refused by actions-disable-guard: '
 
 
-def reason(what, hint=''):
-    """The refusal: what was refused and why, what to do instead, then the owner rule."""
+def refusal(what, hint=''):
+    """The refusal text: what was refused and why, what to do instead, then the owner rule."""
     return f'{PREFIX}{what}. {"What to do instead: " + hint + " " if hint else ""}{RULE}'
+
+
+class Firm(str):
+    """The refusal of a clear disable the guard read in full (firm()): refused in both modes."""
+
+
+class Noted(str):
+    """Clear-only mode: the refusal text of words made at run time (run_time()). It is false, so every `if r:` and
+    `a or b` reads on as for a pass (a clear disable later in the same text is still found); the command passes with
+    a note in the log, unless made_hides() finds what the words may stand for."""
+
+    def __bool__(self):
+        return False
+
+
+# actionsDisable.strict (owner 2026-12-13): false (the default) lets a command with words made at run time (run_time())
+# pass with a note. Anything else the guard cannot read or judge (reason()), and a command whose own text or whose
+# files name a guarded token, is read strictly either way: only run_time() may end in a pass, so a new exit is strict
+# until someone decides otherwise.
+# ACTIONS_DISABLE_GUARD_STRICT=1 makes it strict too (tests of the fail-closed reading); it can only make it stricter
+# A machine file that is there but cannot be used as written (bad JSON, `"strict": "true"`, a bad row) reads strictly
+# too: the guard never weakens because of a broken file (SETTINGS_PROBLEM; a missing file is no problem).
+STRICT = SETTINGS.get('strict') is True or bool(SETTINGS_PROBLEM) or \
+    os.environ.get('ACTIONS_DISABLE_GUARD_STRICT') == '1'
+MODE = [True]   # this command's reading: strict (True) or clear-only; decide() sets it
+NOTED = []      # why this command passes with a note (the first one is logged)
+MADE = [False]  # clear-only mode: one of those notes is of words made at run time (run_time())
+
+
+class Escalate(BaseException):
+    """Clear-only mode met something only the strict reading may judge: a script or file this command runs or feeds to
+    a program whose text names a guarded token (`python3 x.py` with `gh workflow disable` in x.py, `bash x.sh` with a
+    curl DELETE of branch protection, a sourced `run(){ gh "$@"; }` called as `run workflow disable 1`), or text it
+    cannot read or judge for another reason than words made at run time (reason()). decide() reads the whole command
+    again strictly, the same rule as for a command whose own text names a token (strict_reading), so the answer is
+    the strict one. Not an Exception: no `except Exception` on the way swallows it."""
+
+
+def escalate():
+    """In clear-only mode: read this command again strictly (Escalate). In strict mode: nothing."""
+    if not MODE[0]:
+        raise Escalate()
+
+
+def reason(what, hint=''):
+    """The refusal of something the guard cannot read or judge (a file too big or that does not open, a body it has
+    not read, a limit it ran into, a guarded path it sees in part): the refusal text. In clear-only mode it raises
+    Escalate, so the strict reading answers; only run_time() may become a note."""
+    escalate()
+    return refusal(what, hint)
+
+
+def run_time(what, hint=''):
+    """The refusal of words or text made at run time (`gh $X`, a `"$@"` wrapper, `eval "$(..)"`, more than 400 $(..)):
+    in strict mode the refusal text, in clear-only mode a Noted (false) one, kept in NOTED."""
+    text = refusal(what, hint)
+    if MODE[0]:
+        return text
+    NOTED.append(what)
+    MADE[0] = True
+    return Noted(text)
+
+
+def firm(what, hint=''):
+    """The refusal of a clear disable written out in full (`gh workflow disable`, a PUT to .../disable, a hookless
+    agent session by name, a refuseScripts run, deleting or emptying a workflow file): refused in both modes."""
+    return Firm(refusal(what, hint))
 
 
 class Slow(BaseException):
@@ -665,7 +756,7 @@ MAX_SUB_NEST, SUB_NEST = 100, 0
 
 SLOW_HINT = ('If it does not switch anything off, run it as smaller Bash calls (the part that calls gh or an HTTP '
              'client on its own); tell the owner if this repeats.')
-SLOW = reason(f'the guard could not finish reading this command and the scripts it runs within {BUDGET:g} s of '
+SLOW = refusal(f'the guard could not finish reading this command and the scripts it runs within {BUDGET:g} s of '
               'its start, so it refuses (a hook that runs out of time would let the command through unread)', SLOW_HINT)
 
 
@@ -2737,8 +2828,8 @@ def gh_reason(args, ctx, sure=True):
                       'that names `disable` or `actions/permissions`: the folder may hold an alias that disables '
                       'Actions', 'Write the folder out in the command.')
     if top and cands and hidden(args[cands[0]]) and says:
-        return reason('`gh` with a subcommand the guard cannot read (an array, a variable, "$@"), in a command '
-                      'that also names `disable` or `actions/permissions`', UNREADABLE)
+        return run_time('`gh` with a subcommand the guard cannot read (an array, a variable, "$@"), in a command '
+                        'that also names `disable` or `actions/permissions`', UNREADABLE)   # strict: made_hides()
     for i in cands:
         sub, after = args[i], args[i + 1:]
         guess = hidden(sub)   # `gh "$X" ..`: X may be workflow or api
@@ -2774,8 +2865,10 @@ def gh_reason(args, ctx, sure=True):
             else:
                 continue
         rest = ' '.join(quote(a) for a in args[j + 1:])
+        if names_token(exp):   # off: '!gh api -X PUT repos/$1/actions/permissions ..': $1 hides the path in part
+            escalate()
         if any(decide_text(x[1:] if x.startswith('!') else f'gh {x} {rest}', sub_ctx) for x in alias_forms(exp)):
-            return reason(f'the gh alias `{" ".join(words or ["?"])}` expands to a command that disables Actions')
+            return firm(f'the gh alias `{" ".join(words or ["?"])}` expands to a command that disables Actions')
     if risky and sure and first and first not in GH_COMMANDS:   # also when it is an alias this reader did find
         return reason(f'`gh {redact(first)}` is no gh command, and the gh config holds text about disabling Actions '
                       'that the guard cannot read as an alias', 'Tell the owner: the gh config needs a look.')
@@ -2790,7 +2883,7 @@ def gh_sub_reason(sub, rest, after, ctx, guess, top):
     if sub == 'workflow':
         for j in sub_candidates(after):
             if after[j] == 'disable':
-                return reason('`gh workflow disable` disables a GitHub Actions workflow')
+                return firm('`gh workflow disable` disables a GitHub Actions workflow')
             if hidden(after[j]) and spells(after[j], 'disable') and not guess:
                 return reason('`gh workflow` with a subcommand the guard cannot read (it may be `disable`)',
                               UNREADABLE)
@@ -2818,7 +2911,7 @@ def gh_sub_reason(sub, rest, after, ctx, guess, top):
                     return reason('`gh alias set .. -` with alias text the guard cannot read (a pipe, a file that '
                                   'is not there yet, a variable)', 'Write the alias text out in the command.')
                 if (known is not None and alias_text_reason(known, ctx)) or looks_risky(stdin_texts(ctx)[0]):
-                    return reason('`gh alias set` from stdin with an alias that disables Actions')
+                    return firm('`gh alias set` from stdin with an alias that disables Actions')
                 return None
             if hidden(exp) and blind:
                 return None
@@ -2828,7 +2921,7 @@ def gh_sub_reason(sub, rest, after, ctx, guess, top):
             if any(a == '--shell' or re.fullmatch(r'-[a-z]*s[a-z]*', a) for a in tail) and not exp.startswith('!'):
                 exp = '!' + exp
             if alias_text_reason(exp, ctx):
-                return reason('a gh alias that disables Actions')
+                return firm('a gh alias that disables Actions')
         if verb and (verb[0] == 'import' or hidden(verb[0]) and not guess):
             src = pos[0] if pos else '-'
             text = ctx.get('stdin') if src == '-' else read_named(src, ctx)
@@ -2837,9 +2930,9 @@ def gh_sub_reason(sub, rest, after, ctx, guess, top):
                               'Import a file that is there before the command runs.')
             for _, exp in yaml_aliases(text or ''):
                 if alias_text_reason(exp, ctx):
-                    return reason('`gh alias import` of an alias that disables Actions')
+                    return firm('`gh alias import` of an alias that disables Actions')
             if looks_risky(text if text is not None else ctx.get('raw')):   # also what the lines above cannot read
-                return reason('`gh alias import` of text about disabling Actions')
+                return firm('`gh alias import` of text about disabling Actions')
     return None
 
 
@@ -2972,14 +3065,16 @@ def api_reason(args, ctx, top=False):
         f'({bad or "the method is hidden"}), so it counts as a write, with'
     best = best_hits(cands)
     if best['disable'] == 2 or (best['disable'] and write):
-        return reason('a call to the GitHub `.../actions/workflows/<id>/disable` endpoint' if best['disable'] == 2
+        return (firm if best['disable'] == 2 else reason)(
+            'a call to the GitHub `.../actions/workflows/<id>/disable` endpoint' if best['disable'] == 2
                       else f'{how} `gh api` to a path that hidden text can turn into `.../actions/workflows/<id>/'
                       'disable`', '' if best['disable'] == 2 else UNREADABLE)
     if best['perm'] and write:
         if exact and eff == 'PUT' and not inputs and not override and len(pos) == 1 and REPO_PERM_RE.match(pos[0]) \
                 and not hidden(pos[0]) and reenables(fields):
             return None   # re-enabling Actions for a repo
-        return reason(f'{how} `gh api` to GitHub `.../actions/permissions` (turns Actions off or limits it)',
+        return (firm if exact and best['perm'] == 2 and eff != '?' else reason)(
+            f'{how} `gh api` to GitHub `.../actions/permissions` (turns Actions off or limits it)',
                       '' if exact and best['perm'] == 2 and eff != '?' else UNREADABLE)
     if write:
         srcs = [('', s) for s in inputs] + [(k + '=', v[1:]) for k, _, v in (f.partition('=') for f in fields)
@@ -2989,14 +3084,19 @@ def api_reason(args, ctx, top=False):
         # a file that is not there yet is often written by the same command, so its text is in the command
         bodies = [ctx.get('raw') or '' if b is None else pre + b.strip() for pre, b in known]
         seen = [canon(x) for x in list(args) + bodies]   # as the far end reads them: \u0064isabled is disabled
+        if exact and eff == 'DELETE' and any(remote_workflow(a) for a in pos):
+            return firm('a DELETE with `gh api` of a GitHub Actions workflow file (`.../contents/.github/workflows/..`):'
+                        ' a workflow that is gone no longer runs', WORKFLOW_HINT)
         if best['protect'] and (not exact or eff in ('DELETE', '?')):
-            return reason(f'{how} `gh api` to branch protection or a ruleset: a DELETE there removes the rules '
+            return (firm if exact and eff == 'DELETE' else reason)(
+                f'{how} `gh api` to branch protection or a ruleset: a DELETE there removes the rules '
                           'that keep `main` behind CI and review (changing them with PUT/PATCH/POST is not '
                           'refused)', '' if exact and eff == 'DELETE' else UNREADABLE)
         if best['ruleset'] and (any(re.fullmatch(r'enforcement=(disabled|evaluate|.*[%s%s].*)' % (HID, WILD), f,
                                                  re.S | re.I) for f in fields)
                                 or any(RULESET_OFF.search(canon(x, cue=False)) for x in list(args) + bodies)):
-            return reason(f'{how} `gh api` that switches a ruleset off (enforcement=disabled or evaluate)')
+            return (firm if exact and eff != '?' else reason)(
+                f'{how} `gh api` that switches a ruleset off (enforcement=disabled or evaluate)')
         if best['ruleset'] and unread:
             return reason(f'{how} `gh api` to a ruleset with a body the guard cannot read (a pipe, a file that is '
                           'not there yet, a file named by a variable): it may switch the ruleset off',
@@ -3015,14 +3115,15 @@ def api_reason(args, ctx, top=False):
         path = certain_path(args)
         gql = any(may_be_graphql(a) for a in pos) if exact else path is None or may_be_graphql(path)
         if gql and any(GQL_RE.search(x) for x in seen):
-            return reason('a GraphQL mutation that deletes branch protection or a ruleset')
+            return firm('a GraphQL mutation that deletes branch protection or a ruleset')
         # the off word may stand alone in a variable (-F e=EVALUATE, `"variables": {"e": "EVALUATE"}`): read without
         # the cue words, as for a ruleset body (canon() blanks text that names no guarded word)
-        if gql and any(GQL_UPDATE.search(x) for x in seen) and (unread or any(
-                OFF_WORD.search(canon(x, cue=False)) for x in list(args) + bodies)):
-            return reason('a GraphQL updateRepositoryRuleset that switches the ruleset off (enforcement: DISABLED '
-                          'or EVALUATE), '
-                          'or one with a body the guard cannot read')
+        if gql and any(GQL_UPDATE.search(x) for x in seen):
+            off = any(OFF_WORD.search(canon(x, cue=False)) for x in list(args) + bodies)
+            if off or unread:
+                return (firm if off else reason)(
+                    'a GraphQL updateRepositoryRuleset that switches the ruleset off (enforcement: DISABLED or '
+                    'EVALUATE), or one with a body the guard cannot read')
         if gql:   # gh sends every -f/-F field but `query` as a GraphQL variable (input[rules][][type]=.. nests)
             hid_q = next((f for _, f in typed if spells(f.partition('=')[0], 'query') and (
                 hidden(f.partition('=')[0]) or gql_hidden(f.partition('=')[2]))), None)
@@ -3038,7 +3139,7 @@ def api_reason(args, ctx, top=False):
                             if isinstance(j, dict) and j.get('variables') is not None]
             why = gql_empties([canon(gql_code(x), cue=False) for x in list(args) + bodies], gvars)
             if why:
-                return reason(f'a GraphQL update of branch protection or a ruleset that {why}: that takes `main` '
+                return firm(f'a GraphQL update of branch protection or a ruleset that {why}: that takes `main` '
                               'out from behind CI as surely as a delete',
                               'An update that keeps (or adds) the required checks passes.')
         if gql and unread:
@@ -3048,7 +3149,7 @@ def api_reason(args, ctx, top=False):
     # a call the guard cannot read fully: its path must be certain (`gh api $(cat f) 1`: the 1 is no path shown)
     if top and HIDDEN_PATH_RULE and write and (eff not in READS or any(WILD in a for a in args)) \
             and (not any(visible_path(a) for a in pos) if exact else certain_path(args) is None):
-        return reason(f'{how} `gh api` to a path that is hidden altogether (a variable or command output), so the '
+        return run_time(f'{how} `gh api` to a path that is hidden altogether (a variable or command output), so the '
                       'guard cannot tell it from the Actions settings', UNREADABLE)
     return None
 
@@ -3198,7 +3299,7 @@ def emptying_reason(kinds, bodies, eff, how):
         for b in bodies:
             why = empties(kind, b, eff)
             if why:
-                return reason(f'{how} {why}: that takes `main` out from behind CI as surely as a DELETE',
+                return firm(f'{how} {why}: that takes `main` out from behind CI as surely as a DELETE',
                               'A write that keeps (or adds) the required checks passes.')
     return None
 
@@ -3339,13 +3440,22 @@ def gql_empties(texts, variables=()):
 
 # ---------- curl, wget, httpie
 
+def remote_workflow(a):
+    """Whether a word is the contents API path of a workflow file, its folder or .github, as the far end reads it
+    (`contents/.github%2Fworkflows/ci.yml`, `contents//.github/..`)."""
+    return re.search(r'/contents/\.github(?:/workflows(?:[/?#]|$)|/?(?:[?#]|$))', canon(a, cue=False)) is not None
+
+
 def net_reason(word, args, ctx):
     """curl, wget, httpie and the like next to a guarded path. Only a call that is plainly a read passes: the
     tool's known read-only flags and nothing the guard cannot read. (Each tool reads flags its own way, so there
     is one table per tool, and a tool without a table may carry no flags at all.)"""
     best = best_hits(args)
     if best['disable'] == 2:
-        return reason('a call to the GitHub `.../actions/workflows/<id>/disable` endpoint')
+        return firm('a call to the GitHub `.../actions/workflows/<id>/disable` endpoint')
+    if any(remote_workflow(a) for a in args) and any(re.search(r'(?:^|[=X])DELETE$', a, re.I) for a in args):
+        return firm('a DELETE of a GitHub Actions workflow file (`.../contents/.github/workflows/..`): a workflow that '
+                    'is gone no longer runs', WORKFLOW_HINT)
     if not (best['disable'] or best['perm'] or best['protect']):
         return None
     paths = [a for a in args if any(far_hits(a, k) for k in GUARDED)]
@@ -3665,13 +3775,18 @@ def home_path_dirs(path, home):
 
 
 SCRIPTS = ('scripts read',)   # in ctx 'memo': the files file_reason() read, one entry per reading
+FOLDERS = ('folders',)   # in ctx 'memo': every folder a text of this command moves to (made_hides)
 
 
 def file_reason(path, ctx, force_shell=False, source_at_limit=False):
     if not path or os.path.realpath(path) == SELF:
         return None   # the guard's own text is full of what it refuses
-    # One answer per file and setting: a script that calls its helpers fifty times is read once, not fifty times.
     memo = ctx.setdefault('memo', {})
+    if not MODE[0] and ('names', path) not in memo:   # once per file and reading (the text comes from facts' memo)
+        memo['names', path] = True
+        if file_names_token(path, ctx):
+            escalate()   # a script that names a disable is read as strictly as a command that does
+    # One answer per file and setting: a script that calls its helpers fifty times is read once, not fifty times.
     key = (path, force_shell, ctx['depth'], tuple(folders(ctx)), tuple(ctx.get('cfg', ())),
            bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')),
            ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')),
@@ -3870,6 +3985,21 @@ def runner_loop_dir(source, cwd):
     return None
 
 
+def file_names_token(path, ctx):
+    """Whether a file the command runs names a guarded token or disabling words (named, LOOSE_RE: what
+    strict_reading() asks of the command itself). The guard's own copies do not count; a file the guard cannot read
+    whole names one when file_token() finds one in it, when it does not open, or when it is too big to read at all."""
+    f = facts(path, ctx)
+    if not f['text']:
+        return bool(file_token(path))
+    if f['own']:
+        return False
+    if facts(path, ctx, ('named',)).get('named'):
+        return True
+    text = body(path, ctx)
+    return text is not None and names_token(text)
+
+
 def deep_reason(path, ctx):
     """A script too deep to read as shell: it and the scripts it names are read for tokens only; anything further
     counts as a program the guard does not know. A file it names that cannot be opened is no script here."""
@@ -3878,6 +4008,8 @@ def deep_reason(path, ctx):
     hit = next((q for q in sorted(near) if os.path.isfile(q) and os.path.realpath(q) != SELF and
                 script_like(q, unopened=False) and file_token(q)), None)
     what = 'a script that scripts run, too deep for the guard to read'
+    if hit:
+        escalate()
     return unread(path) or (hit and reason(f'{what} ({redact(os.path.basename(path))}) names the script '
                                            f'{redact(os.path.basename(hit))}, which names a guarded token',
                                            'Run the inner script as a command of its own.')) or \
@@ -4612,8 +4744,11 @@ MENTION_HINT = ('If the file only mentions the script (a message, notes), give i
 
 
 def unproven(label, what, hint=SEPARATE):
-    hint = f'{MENTION_HINT} {hint}' if REFUSE_TAG in label else hint
-    return reason(f'a command that names {label} {what}, so the guard cannot prove it is harmless', hint)
+    """A guarded token (label) found in text the command runs or feeds to a program: clear-only mode reads the whole
+    command strictly from here (escalate())."""
+    escalate()
+    hint =f'{MENTION_HINT} {hint}' if REFUSE_TAG in label else hint
+    return (firm if label == AGENT_LABEL else reason)(f'a command that names {label} {what}, so the guard cannot prove it is harmless', hint)
 
 
 def is_gh(tok, ctx):
@@ -4747,7 +4882,7 @@ def net_gate(word, toks, h, ctx, own):
     files = [m.group(1) for a in args for m in [re.search(r'@([^@=\s]+)$', a)] if m]
     bodies = [ctx.get('stdin') or ''] + [read_named(f, ctx) or '' for f in files]
     if any(GQL_RE.search(c) or GQL_UPDATE.search(c) for c in (canon(x) for x in list(args) + bodies)):
-        return reason('a GraphQL mutation that deletes branch protection or a ruleset, or changes a ruleset, sent '
+        return firm('a GraphQL mutation that deletes branch protection or a ruleset, or changes a ruleset, sent '
                       f'with `{word}`: the guard reads GraphQL only through `gh api graphql`')
     no_rc = (word == 'curl' and bool(args) and not hidden(args[0]) and (args[0] == '--disable'
                                                                          or re.match(r'-q', args[0]) is not None)) \
@@ -6962,12 +7097,64 @@ def read_once(text, ctx):
     return r
 
 
+# a workflow file, the workflows folder or .github itself, written out (a glob there counts: `rm .github/workflows/*`)
+WORKFLOW_PATH = re.compile(r'(?:^|/)\.github(?:/workflows(?:/[^/]*)?)?/*$')
+WORKFLOW_HINT = ('Change workflow files in a pull request that edits them; to stop a workflow from running, ask the '
+                 'owner.')
+
+
+def workflow_path(a):
+    return not hidden(a) and not a.startswith('-') and bool(WORKFLOW_PATH.search(os.path.normpath(a)))
+
+
+def workflow_file_reason(toks, h):
+    """Deleting, emptying or moving away a workflow file named in full: logged as a note in both modes, not refused
+    (review round 2: easy to spell another way, and `git rm` of an old workflow is normal PR work; a local delete
+    reaches main only through a reviewed PR; a remote contents DELETE is firm in api_reason): rm, unlink, shred, truncate, `git rm`, and mv or `git mv` of one to a name that is no workflow file
+    (`mv ci.yml ci.yml.off`), `cp /dev/null` onto one. Removing a whole clone or worktree folder passes."""
+    if h is None:
+        return None
+    word, args = os.path.basename(toks[h]), toks[h + 1:]
+    if word == 'git':
+        i = 0
+        while i < len(args) and args[i].startswith('-'):   # git -C dir rm ..: skip git's own flags and their values
+            i += 2 if args[i] in ('-C', '-c', '--git-dir', '--work-tree', '--namespace') else 1
+        if i >= len(args) or args[i] not in ('rm', 'mv'):
+            return None
+        word, args = args[i], args[i + 1:]
+    paths = [a for a in args if not a.startswith('-')]
+    if word in ('rm', 'unlink', 'shred', 'truncate') and any(workflow_path(a) for a in paths):
+        return f'`{word}` of a GitHub Actions workflow file (or its folder): a workflow that is gone no longer runs'
+    if word == 'mv' and len(paths) >= 2 and any(workflow_path(a) for a in paths[:-1]):
+        dest = os.path.normpath(paths[-1])
+        if not (workflow_path(dest) and re.search(r'\.ya?ml$|/workflows/*$', dest)):
+            return f'`{word}` of a GitHub Actions workflow file to {redact(paths[-1])}: a workflow moved away, or ' \
+                   'renamed to a name GitHub does not read, no longer runs'
+    if word == 'cp' and len(paths) >= 2 and '/dev/null' in paths[:-1] and workflow_path(paths[-1]):
+        return '`cp /dev/null` onto a GitHub Actions workflow file empties it'
+    return None
+
+
+def emptied_workflow(cmd, toks, env):
+    """`> .github/workflows/ci.yml`, `: > ..`, `true > ..`: a redirect that leaves a workflow file empty."""
+    h = head(toks)[0] if toks else None
+    if h is not None and os.path.basename(toks[h]) not in (':', 'true'):
+        return None
+    for op, w in cmd.get('redirs', ()):
+        if op in ('>', '>|', '&>') and any(workflow_path(t) for t in redir_texts(op, w, env)):
+            return 'a redirect that empties a GitHub Actions workflow file'
+    return None
+
+
 def segment_reason(toks, ctx, loose):
     h, via = head(toks)
     why = nested_agent(toks, h, ctx)
     if why:
-        return reason(why, 'Run the work in this session (or a nested `claude -p` without --bare), or ask the '
+        return firm(why, 'Run the work in this session (or a nested `claude -p` without --bare), or ask the '
                            'owner.')
+    why = not ctx.get('depth') and workflow_file_reason(toks, h)   # the agent's own command only: a script's
+    if why:   # rm of .github/workflows is mostly a test clone or the fork's own sync (fork-workflows.sh)
+        NOTED.append(why)   # a note, not a refusal (r2): main is protected, so a local delete lands only via review
     split = env_split(toks)
     if split:   # env -S 'A=1 cmd x': read the text env runs as a command
         r = decide_text(split, ctx)
@@ -7155,7 +7342,7 @@ def segment_reason(toks, ctx, loose):
     for rs in REFUSE_SCRIPTS:   # the machine file's refuseScripts: a project tool that disables workflows itself
         if os.path.basename(script) == rs['name'] and rs['flag'] in args \
                 and any(os.path.isfile(resolve_path(script, d)) for d in folders(ctx)):   # a real run, not prose
-            return reason(f'`{rs["name"]} {rs["flag"]}` {rs.get("why") or "is refused by this machine's settings"}')
+            return firm(f'`{rs["name"]} {rs["flag"]}` {rs.get("why") or "is refused by this machine's settings"}')
     if interp:
         files = interp_files(kind, args, pos, ctx)
         if any(is_self(p, ctx) for p, _ in files):
@@ -8042,6 +8229,11 @@ class NotRead(Exception):
         self.what, self.word, self.full = what or f'`{redact(word)}`', word, full
 
 
+class NotReadFile(NotRead):
+    """NotRead for files the guard cannot read or put in order, or a limit: no text made at run time, so clear-only
+    mode answers as strict (fed_reason)."""
+
+
 def core_toks(toks):
     """The words without the keywords in front (`do eval "$l"`, `while read -r l`, `{ cat f`)."""
     i = 0
@@ -8736,7 +8928,7 @@ class Fed:
         """The files a shell text runs (as toks_runs), and when it feeds a shell the files it reads there (`sh -c
         'cat y.sh | sh'`, `sh -c 'sh < y.sh'`: each `cat` file and `<` file of that text counts as run by a shell)."""
         if depth >= MAX_NEST:
-            raise NotRead('shell text nested too deep for the guard to follow')
+            raise NotReadFile('shell text nested too deep for the guard to follow')
         cmds, _, taint, rest = parse(text)
         env = variables(cmds, taint)
         env['base'] = base_env('')
@@ -8817,7 +9009,7 @@ class Fed:
 
     def guard(self, key):
         if key in self.busy or len(self.busy) > 64:
-            raise NotRead('a file that the same command both reads and writes into a shell')
+            raise NotReadFile('a file that the same command both reads and writes into a shell')
         self.busy.add(key)
 
     def piped(self, j):
@@ -8827,7 +9019,7 @@ class Fed:
             return ['']
         mine, theirs = self.runs[k][0].get('groups', ()), self.runs[j][0].get('groups', ())
         if tuple(theirs[:len(mine)]) != tuple(mine):   # (rev x) | bash, { rev x; } | bash
-            raise NotRead('a ( .. ) or { ..; } group')
+            raise NotReadFile('a ( .. ) or { ..; } group')
         return self.out(k)
 
     def stdin(self, k):
@@ -8930,13 +9122,13 @@ class Fed:
         if hidden(name):
             return
         if std_stream(name) and word == 'ln' and not null_file(name):
-            raise NotRead('a link to a stream (ln -s /dev/stdin q)')
+            raise NotReadFile('a link to a stream (ln -s /dev/stdin q)')
         for d in folders(self.ctx):
             p = resolve_path(name, d)
             if not std_stream(name) and (named_stream(p) or os.path.exists(p) and not os.path.isfile(p) and
                                          not os.path.isdir(p) and not null_file(p)):
-                raise NotRead(f'a copy or link of {redact(os.path.basename(p))}, which is no regular file (a named '
-                              'pipe, socket or device)')
+                raise NotReadFile(f'a copy or link of {redact(os.path.basename(p))}, which is no regular file (a named '
+                                  'pipe, socket or device)')
 
     def out(self, k):
         """The texts command k hands on (its stdout)."""
@@ -8946,11 +9138,11 @@ class Fed:
         for toks in variants:
             if not toks:
                 if cmd.get('group_redir'):
-                    raise NotRead('a ( .. ) or { ..; } group')
+                    raise NotReadFile('a ( .. ) or { ..; } group')
                 opts.append('')   # `< f` alone hands on nothing
                 continue
             if toks[0] in CLOSERS or toks[0] in LEAD:   # { ..; } > y.sh, done | bash, fi | bash
-                raise NotRead('a ( .. ) or { ..; } group, a loop or an `if`')
+                raise NotReadFile('a ( .. ) or { ..; } group, a loop or an `if`')
             if toks in (['ssh-agent'], ['ssh-agent', '-s']) and 'ssh-agent' not in self.ctx.get('funcs', ()) \
                     and 'ssh-agent' not in self.ctx.get('aliases', {}) and not path_script('ssh-agent', self.ctx) \
                     and not agent_swapped(self.runs, self.ctx):   # hash -p F ssh-agent, PATH=.:$PATH (#1208 r1, r2)
@@ -8999,7 +9191,7 @@ class Fed:
             # no file: the word stays (cat fails), or with nullglob it goes and cat reads its stdin
             parts.append([''.join(texts)] if texts else [''] + self.stdin(k))
         if unordered and not all(ends_whole(t) for p in parts for t in p):   # cat a.sh o*.sh: a.sh runs on too
-            raise NotRead(UNORDERED)
+            raise NotReadFile(UNORDERED)
         return fed_all(parts)
 
     def glob_written(self, name, k):
@@ -9037,8 +9229,8 @@ class Fed:
             if why:
                 raise NotRead(full=why)
         if self.glob_written(name, k):
-            raise NotRead('a glob that can name a file the same command writes (or a folder it makes, copies, '
-                          'moves or links on the way to one)')
+            raise NotReadFile('a glob that can name a file the same command writes (or a folder it makes, copies, '
+                              'moves or links on the way to one)')
         found, why = name_files(name, gctx, each=True)
         if why:
             raise NotRead(full=name_limit(name, why, 'a file it hands a shell'))
@@ -9049,11 +9241,11 @@ class Fed:
                 raise NotRead(full=why)
             # a copier's source (copied) that is a binary: its bytes run on into the next match
             if text is None and len(found) > 1 and os.path.isfile(p) and os.path.getsize(p):
-                raise NotRead(f'a file the glob {shown_name(name)} names that is no text the guard reads '
-                              f'({redact(shown)})')
+                raise NotReadFile(f'a file the glob {shown_name(name)} names that is no text the guard reads '
+                                  f'({redact(shown)})')
             texts.append(text or '')
         if len(texts) > 1 and not all(ends_whole(t) for t in texts):
-            raise NotRead(UNORDERED)
+            raise NotReadFile(UNORDERED)
         return texts
 
 
@@ -9098,15 +9290,16 @@ def fed_reason(e, how):
     'sub' (a $(..), `..` or <(..) whose output the command runs, sub_text_reason)."""
     if e.full:
         return e.full
+    refuse = reason if isinstance(e, NotReadFile) else run_time
     if how == 'sub':
-        return reason(f'{e.what} prints text that the same command runs as shell or code through $(..), `..` or '
+        return refuse(f'{e.what} prints text that the same command runs as shell or code through $(..), `..` or '
                       '<(..) (eval "$(..)", `bash -c "$(..)"`, `source <(..)`, `bash <<< "$(..)"`), and the guard '
                       f'cannot work out that text before it runs ({FED_WHAT})',
                       SUB_HINT.format(make=redact(e.word) + ' ..' if e.word else '..'))
     into = 'hands a shell its script (down a pipe, or in a file the same command writes first)' if how == 'pipe' \
         else 'writes a file that a later part of the same command runs or feeds to a shell'
     make = f'`{redact(e.word.split()[0])} .. > out.sh`' if e.word else '`.. > out.sh`'
-    return reason(f'{e.what} {into}, and the guard cannot work out that text before it runs ({FED_WHAT})',
+    return refuse(f'{e.what} {into}, and the guard cannot work out that text before it runs ({FED_WHAT})',
                   f'Write the text to a file in a Bash call of its own ({make}), then run that file in a separate Bash '
                   'call (`bash out.sh`): the guard reads the file there.')
 
@@ -9552,7 +9745,7 @@ def gh_words_reason(toks, ctx):
             rep = xargs_replace(toks[x + 1:i])
             args = [HID if rep and rep in a else a for a in args] + [WILD]
         if unwritten(args) is not None:
-            return reason('`gh` whose subcommand (or a flag before it) is not written out in the command: it comes '
+            return run_time('`gh` whose subcommand (or a flag before it) is not written out in the command: it comes '
                           'from command output, a variable, "$@", an array, a ${..} or `xargs`, so the guard cannot '
                           'read which gh command runs', WORDS_HINT)
     return None
@@ -9730,7 +9923,7 @@ def program_reason(toks):
         return None
     args = toks[h + 1:]
     if WILD in toks[h] or any(hidden(args[c]) for c in sub_candidates(args)):
-        return reason('a command whose program is not written out (command output or a variable: it may be gh) '
+        return run_time('a command whose program is not written out (command output or a variable: it may be gh) '
                       'and whose next word is made at run time too, so the guard cannot read which command runs',
                       WORDS_HINT)
     return None
@@ -9841,7 +10034,7 @@ def call_reason_now(toks, h, env, ctx, texts, cue, stack):
             own = None if uses else (tuple(bound), bool(cue), frozenset(ctx.get('ghs', ())))
             if own not in passed and (words_reason(bound, ctx) or (cue and runs_as_shell(bound))) or \
                     call_reason(bound, env, ctx, texts, cue, stack + (toks[h],)):
-                return reason(f'a call of the shell function `{toks[h]}` with words made at run time, where the '
+                return run_time(f'a call of the shell function `{toks[h]}` with words made at run time, where the '
                               'function puts its words ("$@", $1) in the place of gh\'s subcommand or of the '
                               'program it runs, or runs them as shell text, so the guard cannot read which command '
                               'runs', WORDS_HINT)
@@ -9885,7 +10078,8 @@ def in_script(r, where, name=None):
     name: the script's, for a reason said at the end of the call (file_reason_now names it for the others)."""
     what = r[len(PREFIX):].partition(' What to do instead: ')[0].rstrip('.')
     hint = SCRIPT_RUN_HINT if what.startswith('a command that runs text') else SCRIPT_WORDS_HINT
-    return reason((f'the script {name} holds: ' if name else '') + where + what, hint)
+    kind = firm if isinstance(r, Firm) else run_time if isinstance(r, Noted) else reason
+    return kind((f'the script {name} holds: ' if name else '') + where + what, hint)
 
 
 def runs_stdin(toks):
@@ -10040,7 +10234,7 @@ def built_reason(runs, env, text, ctx, hows, feeds_at, loose, tgts):
             ctx['flow']['unknown'] = f'text a script makes at run time and runs ({what})'
             return None
         if what:
-            r = reason(f'a command that runs text made at run time ({what}), and that also makes words '
+            r = run_time(f'a command that runs text made at run time ({what}), and that also makes words '
                        f'({cue}): the guard cannot read what runs', RUN_HINT)
             return in_script(r, script_line(text, cmd) if top else '') if in_file else r
     return None
@@ -10279,8 +10473,10 @@ def decide_text(text, ctx, scan_raw=True):
     # more than 400 $(..) `..` <(..): what was not read may run anything (#1602 round 1: fail closed), unless each
     # piece left is one inert builtin with plain words (`$(:)` a thousand times stays lockout care)
     if any(not INERT_PIECE.fullmatch(x.strip()) for x in rest):
-        return reason('more than 400 $(..), `..` or <(..) in one text: more than the guard reads',
-                      'Run it as smaller commands.')
+        r = run_time('more than 400 $(..), `..` or <(..) in one text: more than the guard reads',
+                   'Run it as smaller commands.')
+        if r or MODE[0]:
+            return r   # clear-only mode reads on: a clear disable in the first 400 still refuses
     env = variables(cmds, taint, text)
     # functions the caller exports or a file it has bash source: any may set any name, and text this shell runs that
     # the guard cannot read may be theirs (built_reason: fn_cue), so it is refused as with a gh call (#1602 round 1)
@@ -10411,6 +10607,7 @@ def decide_text(text, ctx, scan_raw=True):
         shells = cmd.get('shells', ())   # in a ( .. ) of lost_shells, however deep
         return any(shells[:k] in lost_shells for k in range(1, len(shells) + 1))
 
+    ctx.setdefault('memo', {}).setdefault(FOLDERS, []).extend(cwds)
     c = dict(ctx, raw=plain if scan_raw else ctx.get('raw', text), scan_raw=scan_raw, nest=nest + 1, funcs=funcs,
              aliases=aliases, cfg=cfg, cfg_hidden=cfg_hidden, cwds=cwds, cwd_lost=cwd_lost, messages={})   # read_once
     gh_set = list(ctx.get('gh_set', ()))
@@ -10552,6 +10749,9 @@ def decide_text(text, ctx, scan_raw=True):
                   built_args=c.get('built_args') or any(hidden(t) for toks in variants if toks
                                                         for h in [head(toks)[0]] if h is not None
                                                         for t in toks[h + 1:]))   # the words a script it runs gets
+        why = not ctx.get('depth') and emptied_workflow(cmd, variants[0] if variants else [], env)
+        if why:
+            NOTED.append(why)   # a note, as workflow_file_reason's
         for toks in variants:   # bash -n x.sh: a syntax check runs nothing (#1208)
             r = toks and not syntax_only(toks) and segment_reason(toks, cc, loose)
             if r:
@@ -10571,14 +10771,31 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
         return None
     for marks in MARKS:   # which glob made which word: this command's only
         marks.clear()
-    ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
-           'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': [],
-           'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
-    try:   # late: built_reason's made program words, said only when nothing more exact refuses (see built_reason)
-        why = decide_text(cmd, ctx) or flow_reason(ctx['flow']) or next(iter(ctx['late']), None)
-    except Slow:
-        why = SLOW
-        ctx['cache'] = {}   # a reading cut off half-way keeps nothing
+    # clear-only mode reads strictly a command whose own text names a guarded token (`python3 -c "..gh workflow
+    # disable.."`, `X=$(..); gh api .../actions/permissions -X $X`): there the unread part is the disable itself
+    MODE[0] = strict_reading(cmd)
+    stop_at = None if budget is None else time.monotonic() + budget   # a strict second reading gets no more time
+    while True:
+        del NOTED[:]
+        MADE[0] = False
+        ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
+               'stop_at': stop_at, 'cache': {}, 'late': [],
+               'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
+        try:   # late: built_reason's made program words, said only when nothing more exact refuses (see built_reason)
+            why = decide_text(cmd, ctx) or flow_reason(ctx['flow']) or next(iter(ctx['late']), None)
+            if not why and MADE[0] and made_hides(cmd, ctx):
+                escalate()
+        except Escalate:   # clear-only mode met something only the strict reading may judge: read it all again
+            MODE[0] = True   # (escalate() raises only in clear-only mode: one second reading at most)
+            for marks in MARKS:   # the first reading's glob notes, as at the start
+                marks.clear()
+            continue
+        except Slow:   # in both modes: what was not read yet may be a file with a clear disable
+            why = SLOW
+            ctx['cache'] = {}   # a reading cut off half-way keeps nothing
+        break
+    if not why:
+        why = None   # a Noted reason (clear-only mode): the command passes, NOTED says why for the log
     if why:
         why = owner_marker(why, cmd, ctx['cwd'], env, use_id)
     if saves is not None:
@@ -10586,6 +10803,192 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     else:
         save_quietly([ctx])
     return why
+
+
+def names_token(text):
+    """Whether a text names a guarded token or disabling words (named, LOOSE_RE)."""
+    try:
+        return bool(named(text) or LOOSE_RE.search(text) or LOOSE_RE.search(re.sub(r'["\'\\]', '', text)))
+    except Exception:   # noqa: BLE001 - cannot tell: strict
+        return True
+
+
+def strict_reading(cmd):
+    """Whether this command is read strictly: actionsDisable.strict, or a command whose own text names a guarded
+    token or disabling words."""
+    return STRICT or names_token(cmd)
+
+
+# The words that end or name a guarded call, as words of their own, outside option words (--disable-auto): `set --
+# disable 1`, `"${2:-disable}"`, `$(printf 'disable\n')`, `read v <<<disable`, `put repos/o/r/actions permissions`,
+# `del repos/o/r/branches/main protection`, `set -- repos/o/r/rulesets 12`, a remote `.github/workflows/ci.yml`, and
+# the GraphQL names. Next to words made at run time they may be the words that make a guarded call (made_hides).
+GUARD_WORD = re.compile(r'(?<!\w)(?:disable|permissions|protection|rulesets|workflows)(?!\w)'
+                        r'|RepositoryRuleset|BranchProtectionRule', re.I)
+OPTION_WORD = re.compile(r'(?<![^\s"\'=])-[\w-]*')   # -X, --disable-auto (not the `-` of ${2:-disable} or ${V-x})
+SWEEP_WORD = re.compile(r'[\w.~/+@%,:*?\[\]!^-]+')   # maximal runs only: linear on a long unbroken line
+SWEEP_QUOTED = re.compile(r'"([^"\n]*)"|\'([^\'\n]*)\'')
+SWEEP_MAX = 5000      # made_hides(): the files one glob names, and the folders it tries names in
+FOLLOW_MAX = 1000     # made_hides(): the files it reads
+PROBE_MAX = 300_000   # made_hides(): the names it looks up
+NAME_MAX, PATH_MAX = 255, 4096
+
+
+def guard_words(text):
+    """Whether a text holds a word of GUARD_WORD, also with its quotes and backslashes taken out (dis""able)."""
+    text = OPTION_WORD.sub(' ', text)
+    return bool(GUARD_WORD.search(text) or GUARD_WORD.search(OPTION_WORD.sub(' ', re.sub(r'["\'\\]', '', text))))
+
+
+def sweep_names(text):
+    """The file names a text may name: each word (`@file` without its @), and every tail of it after a slash, so a
+    word after `$(dirname "$0")/`, `$X/` or `$(pwd)/` is tried in every folder as well."""
+    for w in itertools.chain(SWEEP_WORD.findall(text), (a or b for a, b in SWEEP_QUOTED.findall(text))):
+        w = w.lstrip('@')
+        if not w or len(w) > PATH_MAX:
+            continue
+        parts = w.split('/')
+        if any(len(p) > NAME_MAX for p in parts):   # no file has that name
+            continue
+        yield w
+        for i in range(1, len(parts)):
+            tail = '/'.join(parts[i:])
+            if tail:
+                yield tail
+
+
+def shell_text(path, text):
+    """Whether a file is a shell script (its name or its #! line), whose comments the shell does not run."""
+    if path.endswith(SHELL_EXT):
+        return True
+    m = re.match(r'#!\s*(\S+)(?:[ \t]+(\S+))?', text)
+    return bool(m) and (os.path.basename(m.group(1)) in SHELLS or
+                        os.path.basename(m.group(1)) == 'env' and os.path.basename(m.group(2) or '') in SHELLS)
+
+
+def made_hides(cmd, ctx):
+    """Whether the words made at run time that clear-only mode would pass with a note (MADE) may stand for something the
+    command shows elsewhere, so that the strict reading (main's answer) must answer. Clear-only only adds passes for
+    what this search reads in full and finds harmless; whatever it cannot finish counts as a yes.
+    It reads the command, every script it ran (SCRIPTS), the gh config (an alias), and every file any of those name,
+    to any depth: a file is named by a word, by any tail of a word after a slash (`"$(dirname "$0")/d.sh"`,
+    `$X/sub/d.sh`), by a glob, or by `@file`, in the command's folders, the folders of the files it reads, every
+    folder a word names (`cd sub` inside an unread $(..)) and every folder a `$NAME` it uses holds. Yes when a text
+    holds a guarded word of its own (GUARD_WORD: `disable` as in `g disable workflow`, `permissions`, `protection`,
+    `rulesets`, `workflows`), when a file names a guarded token (file_names_token), and when a name is a named pipe or
+    socket. A shell script's comments do not count; a binary named only by a file is no script.
+    More files, folders or look-ups than it makes (FOLLOW_MAX, SWEEP_MAX, PROBE_MAX), an error, and too long a search
+    (Slow) are a yes too: no limit here ends in a pass. Every regular expression here is linear in its text."""
+    try:
+        return _made_hides(cmd, ctx)
+    except (Slow, Escalate):
+        raise
+    except Exception:   # noqa: BLE001 - cannot tell: the strict reading answers
+        return True
+
+
+def _made_hides(cmd, ctx):
+    memo, env, stop = ctx['memo'], ctx.get('env') or {}, ctx.get('stop_at')
+    dirs = list(dict.fromkeys([ctx['cwd']] + list(folders(ctx)) + memo.get(FOLDERS, [])))
+    dir_set = set(dirs)
+    names, name_set = [], {}   # name -> whether the command itself names it
+    texts = [(cmd, True, True)]   # (text, from the command, shell text)
+    read, looked = set(), [0]
+
+    def tick():
+        looked[0] += 1
+        if looked[0] > PROBE_MAX:
+            raise LookupError('too many names')
+        if looked[0] % 256 == 0 and stop is not None and time.monotonic() > stop:
+            raise Slow()
+
+    def add_dir(d):
+        if d not in dir_set:
+            dir_set.add(d)
+            dirs.append(d)
+            if len(dirs) > SWEEP_MAX:
+                raise LookupError('too many folders')
+
+    def found(q, by_cmd):
+        """A path that is there: True when it may hide the disable."""
+        tick()
+        try:
+            st = os.stat(q)
+        except (OSError, ValueError):
+            return False
+        if S_ISDIR(st.st_mode):
+            add_dir(q)
+            return False
+        if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):   # a named pipe: no way to read it now
+            return True
+        if not S_ISREG(st.st_mode) or os.path.realpath(q) == SELF:
+            return False
+        real = os.path.realpath(q)
+        if real in read:
+            return False
+        text = body(q, ctx)
+        if text is None and not script_like(q, False) and not (by_cmd and st.st_size <= MAX_FILE):
+            return False   # a binary or a big data file a script names (/usr/bin/env)
+        read.add(real)
+        if len(read) > FOLLOW_MAX:
+            raise LookupError('too many files')
+        if file_names_token(q, ctx):
+            return True
+        if text is not None:
+            texts.append((text, False, shell_text(q, text)))
+            add_dir(os.path.dirname(q))
+        return False
+
+    for p in dict.fromkeys(memo.get(SCRIPTS, ())):
+        if found(p, False):
+            return True
+    cfg = env.get('GH_CONFIG_DIR') or os.path.join(env.get('XDG_CONFIG_HOME') or os.path.join(
+        env.get('HOME') or os.path.expanduser('~'), '.config'), 'gh')   # gh_config(): an alias (`gh wd 1`)
+    for c in [cfg] + list(ctx.get('cfg', ())):
+        if isinstance(c, str) and found(os.path.join(c, 'config.yml'), False):
+            return True
+    done_t, done_n, done_d = 0, 0, 0
+    while True:
+        while done_t < len(texts):
+            text, by_cmd, shell = texts[done_t]
+            done_t += 1
+            words = shell_uncomment(text) if shell else text
+            if guard_words(words):
+                return True
+            for v in re.findall(r'\$\{?(\w+)', words):   # "$D/d.sh", "${HOME}/x.sh"
+                val = env.get(v)
+                if isinstance(val, str) and val.startswith('/') and len(val) <= PATH_MAX and os.path.isdir(val):
+                    add_dir(os.path.normpath(val))
+            for n in sweep_names(words):
+                if n not in name_set:
+                    name_set[n] = by_cmd
+                    names.append(n)
+                elif by_cmd:
+                    name_set[n] = True
+        if done_n == len(names) and done_d == len(dirs):
+            return False
+        n_end, d_end = len(names), len(dirs)
+        for i in range(n_end):   # new names in every folder, and every name in the new folders
+            n = names[i]
+            plain = os.path.expanduser(n)
+            if os.path.isabs(plain):
+                if i < done_n:
+                    continue
+                at = [plain]
+            else:
+                at = [os.path.join(d, plain) for d in dirs[(done_d if i < done_n else 0):d_end]]
+            for q in at:
+                q = os.path.normpath(q)
+                if re.search(r'[*?\[]', n):
+                    tick()
+                    hits = list(itertools.islice(glob.iglob(q), SWEEP_MAX + 1))
+                    if len(hits) > SWEEP_MAX:
+                        return True
+                    if any(found(h, name_set[n]) for h in hits):
+                        return True
+                elif found(q, name_set[n]):
+                    return True
+        done_n, done_d = n_end, d_end
 
 
 def save_quietly(ctxs):
@@ -10623,8 +11026,11 @@ def redact(s):
     return s[:300]
 
 
+LOG_MAX = 1_000_000   # bytes of the guard log before it moves to log.1 (lines are short: redact() cuts at 300)
+
+
 def log(cmd, why, env):
-    """One line per refusal. Written after the answer, and only until 2 s past the budget: a slow disk must not
+    """One line per refusal or note (the command cut to 300 characters). Written after the answer, and only until 2 s past the budget: a slow disk must not
     keep the hook past its limit (a hook that is cut off answers nothing)."""
     try:
         left = BUDGET + 2.0 - process_age()
@@ -10637,13 +11043,29 @@ def log(cmd, why, env):
         if not d:
             return
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, 'log'), 'a') as f:
+        path = os.path.join(d, 'log')
+        try:   # clear-only notes come often: keep the log and one older copy, each about LOG_MAX bytes at most
+            if os.stat(path).st_size >= LOG_MAX:
+                os.replace(path, path + '.1')   # atomic: two hooks at once lose at most the older copy
+        except OSError:
+            pass
+        with open(path, 'a') as f:
             f.write(time.strftime('%Y-%m-%dT%H:%M:%SZ ', time.gmtime()) + json.dumps(
                 {'cmd': redact(cmd), 'why': why[:160], 'cwd': os.getcwd()}) + '\n')
     except BaseException:   # also Slow: the answer is out already
         pass
     finally:
         alarm_off()
+
+
+def note(cmd, what, env):
+    """A command passed with a note (clear-only mode could not read it fully, or it deletes a workflow file): one line
+    on stderr (Claude Code shows it only in verbose mode) and one in the log, marked as a pass."""
+    try:
+        sys.stderr.write(f'actions-disable-guard: passed with a note ({what[:120]})\n')
+    except Exception:   # noqa: BLE001
+        pass
+    log(cmd, f'passed with a note: {what}', env)
 
 
 ANSWERED = []
@@ -10782,7 +11204,7 @@ def main():
         alarm_off()
         if ANSWERED:   # a second answer would break the first one (two JSON objects are no answer)
             return 0
-        deny(reason(f'the guard itself failed ({type(e).__name__}) while it answered, so it refuses; tell the owner '
+        deny(refusal(f'the guard itself failed ({type(e).__name__}) while it answered, so it refuses; tell the owner '
                     'if this repeats'))
         return 0
 
@@ -10827,6 +11249,8 @@ def answer():
             deny(why)   # the answer first: a slow or hung file system then holds up only the save, cut by the alarm
         save_quietly(saves)
         alarm_off()
+        if not why and NOTED:   # clear-only mode passed text it could not read fully: one line in the log
+            note(cmd, NOTED[0], env)
     except Slow:
         alarm_off()   # first: the handlers below must not be cut off by the alarm (that answers nothing)
         why, cmd = SLOW, raw
@@ -10838,11 +11262,11 @@ def answer():
         except Exception:
             tok = True
         if tok or LOOSE_RE.search(raw) or LOOSE_RE.search(re.sub(r'["\'\\]', '', raw)) or CRASH_RE.search(raw):
-            why = reason(f'the guard itself failed ({type(e).__name__}) on a command that uses gh or an HTTP client '
+            why = refusal(f'the guard itself failed ({type(e).__name__}) on a command that uses gh or an HTTP client '
                          'or names disabling Actions, so it refuses; tell the owner if this repeats')
             cmd = raw
         elif not crash_passes(raw, env):   # ( bash ) < f: a crash fails closed where text comes from elsewhere
-            why = reason(f'the guard itself failed ({type(e).__name__}) on a command that may run text it does not '
+            why = refusal(f'the guard itself failed ({type(e).__name__}) on a command that may run text it does not '
                          'spell out (a file, a redirect, $(..), a variable, a shell, interpreter or script), so it '
                          'refuses; tell the owner if this repeats')
             cmd = raw

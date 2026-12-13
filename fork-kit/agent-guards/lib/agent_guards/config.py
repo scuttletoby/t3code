@@ -10,7 +10,8 @@ problem in its answer (systemMessage, and additionalContext where the event take
 
   "agent-guards": {
     "actionsDisable": {"stateDir": "~/.local/state/actions-disable-guard",
-                       "refuseScripts": [{"name": "garden.py", "flag": "--fix", "why": "it disables workflows"}]},
+                       "refuseScripts": [{"name": "garden.py", "flag": "--fix", "why": "it disables workflows"}],
+                       "strict": false},
     "capacityPipe":   {"commands": ["t3-capacity"]},
     "memoryIndex":    {"maxChars": 6000, "maxLine": 160, "stateDir": "~/.cache/memory-index-guard"},
     "bgGuard":        {"skipSessionsFiles": [], "maxBlocks": 3, "stateDir": "~/.local/state/bg-guard"},
@@ -243,6 +244,7 @@ SPEC = {
     'actionsDisable': {
         'stateDir': (str, '~/.local/state/actions-disable-guard', _path),
         'refuseScripts': (list, [], _scripts),
+        'strict': (bool, False, None),
     },
     'capacityPipe': {
         'commands': (list, ['t3-capacity'], _commands),
