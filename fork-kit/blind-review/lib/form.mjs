@@ -1,7 +1,7 @@
 // The answer form of one blind pack: one self-contained HTML page (images embedded) for T3's HTML preview or any
-// browser. It holds only what the pack holds: opaque case ids, stripped images and the questions. Answers are kept as
-// a draft in the browser while typing and saved as a local JSON file; the page sends nothing anywhere.
-
+// browser. It holds only what the pack holds: opaque case ids, stripped images and the questions. The reviewer gives
+// their kind and label first; answers are kept as a draft in the browser under that reviewer only (a new reviewer on
+// the same browser starts empty) and saved as a local JSON file; the page sends nothing anywhere.
 const LABELS = {
   defect: "Defect",
   none: "No defect",
@@ -60,6 +60,8 @@ button.primary{background:var(--accent);border-color:var(--accent);color:var(--a
 .bar .grow{flex:1}
 #status.ok{color:var(--ok)}#status.warn{color:var(--warn)}
 #json{width:100%;min-height:160px;font:12px ui-monospace,monospace;margin-top:8px}
+[hidden]{display:none!important}
+.reviewer input:disabled+*,.reviewer label:has(input:disabled){opacity:.75}
 </style></head><body><main>
 <h1>Blind review</h1>
 <p class="intro muted">Pack <code>${pack.pack}</code> · ${cases.length} cases in random order. Names, versions and order are hidden. For each image, say what stands out, what you expect to happen next, and drag over the detail that supports your answer. "Cannot tell" and "Neither" are real answers: use them when they are true.</p>
@@ -68,48 +70,69 @@ button.primary{background:var(--accent);border-color:var(--accent);color:var(--a
 <label><input type="radio" name="kind" value="person"> Person</label>
 <label><input type="radio" name="kind" value="model"> Model</label>
 <label>Label <input type="text" id="label" placeholder="initials or model name" autocomplete="off"></label>
+<button id="start" type="button" class="primary">Start review</button>
 </section>
+<p id="hint" class="muted">Choose person or model, give a label, then start. Answers are kept in this browser under that reviewer only: the next reviewer starts empty, and you get yours back by starting with the same kind and label.</p>
 <div id="cases"></div>
 <details class="card" id="jsonbox"><summary>Answers as JSON (to copy if saving a file is not possible here)</summary><textarea id="json" readonly></textarea></details>
 </main>
 <div class="bar"><div class="bar-in"><span id="progress" class="grow"></span><span id="status" role="status"></span>
-<button id="copy" type="button">Copy JSON</button><button id="save" type="button" class="primary">Save answers file</button></div></div>
+<button id="new" type="button" hidden>Start a new review</button><button id="copy" type="button">Copy JSON</button><button id="save" type="button" class="primary">Save answers file</button></div></div>
 <script type="application/json" id="pack-data">${scriptJson(data)}</script>
 <script>
 (() => {
   const P = JSON.parse(document.getElementById("pack-data").textContent);
-  const KEY = "blind-review:" + P.pack;
-  const state = { kind: null, label: "", answers: {} };
-  for (const c of P.cases) state.answers[c.id] = { verdict: null, standsOut: "", next: "", detail: "", box: null };
-  try {
-    const d = JSON.parse(localStorage.getItem(KEY) || "null");
-    if (d && d.answers) {
-      state.kind = d.kind ?? null;
-      state.label = d.label ?? "";
-      for (const id of Object.keys(state.answers)) if (d.answers[id]) Object.assign(state.answers[id], d.answers[id]);
-    }
-  } catch {}
+  const ROOT = "blind-review:" + P.pack;
+  // Storage can be missing or refused (private windows, some previews): the form then works without a draft.
+  const get = (area, k) => { try { return window[area].getItem(k); } catch { return null; } };
+  const put = (area, k, v) => { try { window[area].setItem(k, v); } catch {} };
+  const del = (area, k) => { try { window[area].removeItem(k); } catch {} };
+  const parse = (t) => { try { return JSON.parse(t); } catch { return null; } };
+  // The first version of this form kept one draft per pack for everyone using the browser; whose it is cannot be
+  // told, so it is dropped unread.
+  del("localStorage", ROOT);
+  // Drafts are per reviewer (kind and label); the reviewer open in this tab is kept for a reload of the tab only.
+  const draftKey = (kind, label) => ROOT + ":draft:" + kind + ":" + label.trim().toLowerCase();
+  const ACTIVE = ROOT + ":active";
+  const newSession = () => {
+    const b = new Uint8Array(8);
+    try { crypto.getRandomValues(b); } catch { for (let i = 0; i < b.length; i++) b[i] = Math.floor(Math.random() * 256); }
+    return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  };
+  const blank = () => ({ verdict: null, standsOut: "", next: "", detail: "", box: null });
+  const str = (v) => (typeof v === "string" ? v : "");
+  const okBox = (b, c) => !!b && ["x", "y", "w", "h"].every((k) => Number.isInteger(b[k]) && b[k] >= 0) && b.w > 0 && b.h > 0 && b.x + b.w <= c.width && b.y + b.h <= c.height;
+  // Only values the scorer accepts come back from a stored draft; anything else starts blank.
+  const restore = (d, c) => (d && typeof d === "object" ? {
+    verdict: P.verdicts.includes(d.verdict) ? d.verdict : null,
+    standsOut: str(d.standsOut), next: str(d.next), detail: str(d.detail),
+    box: okBox(d.box, c) ? { x: d.box.x, y: d.box.y, w: d.box.w, h: d.box.h } : null,
+  } : blank());
+  let state = null; // { kind, label, session, saved, answers } while a review is open
   const el = (tag, attrs = {}, kids = []) => {
     const e = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) k === "text" ? (e.textContent = v) : e.setAttribute(k, v);
     for (const k of kids) e.append(k);
     return e;
   };
+  const byId = (id) => document.getElementById(id);
   const doc = () => ({
     tool: "blind-review", kind: "answers", version: 1, pack: P.pack,
     reviewer: { kind: state.kind, label: state.label },
+    session: state.session, saved: state.saved,
     answers: P.cases.map((c) => ({ case: c.id, ...state.answers[c.id] })),
   });
-  const status = (msg, cls = "") => { const s = document.getElementById("status"); s.textContent = msg; s.className = cls; };
+  const status = (msg, cls = "") => { const s = byId("status"); s.textContent = msg; s.className = cls; };
   const refresh = () => {
+    if (!state) return;
     const done = P.cases.filter((c) => state.answers[c.id].verdict).length;
-    document.getElementById("progress").textContent = done + " of " + P.cases.length + " verdicts";
-    document.getElementById("json").value = JSON.stringify(doc(), null, 2);
-    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {}
+    byId("progress").textContent = done + " of " + P.cases.length + " verdicts";
+    byId("json").value = JSON.stringify(doc(), null, 2);
+    put("localStorage", draftKey(state.kind, state.label), JSON.stringify(state));
   };
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  const root = document.getElementById("cases");
-  P.cases.forEach((c, i) => {
+  const root = byId("cases");
+  const renderCase = (c, i) => {
     const a = state.answers[c.id];
     const img = el("img", { src: c.src, width: String(c.width), height: String(c.height), alt: "Case " + (i + 1), draggable: "false" });
     const box = el("div", { class: "box", hidden: "" });
@@ -171,31 +194,76 @@ button.primary{background:var(--accent);border-color:var(--accent);color:var(--a
       el("fieldset", {}, [el("legend", { text: "Verdict" }), verdicts]),
     ]));
     drawBox();
+  };
+  const kinds = [...document.querySelectorAll("input[name=kind]")];
+  const label = byId("label");
+  const lock = (on) => {
+    for (const r of kinds) r.disabled = on;
+    label.disabled = on;
+    byId("start").hidden = on;
+    byId("hint").hidden = on;
+    byId("new").hidden = !on;
+  };
+  const start = (kind, name) => {
+    name = name.trim();
+    if (!kind) { status("Choose person or model first.", "warn"); return; }
+    if (!name) { status("Give a label (initials or model name) first.", "warn"); return; }
+    const d = parse(get("localStorage", draftKey(kind, name)));
+    const ok = !!d && typeof d === "object" && !!d.answers && typeof d.answers === "object";
+    const session = ok && typeof d.session === "string" && /^[0-9a-f]{16}$/.test(d.session) ? d.session : null;
+    state = { kind, label: name, session: session ?? newSession(), saved: session && Number.isInteger(d.saved) && d.saved > 0 ? d.saved : 0, answers: {} };
+    for (const c of P.cases) state.answers[c.id] = ok ? restore(d.answers[c.id], c) : blank();
+    put("sessionStorage", ACTIVE, JSON.stringify({ kind, label: name }));
+    for (const r of kinds) r.checked = r.value === kind;
+    label.value = name;
+    lock(true);
+    root.replaceChildren();
+    P.cases.forEach(renderCase);
+    refresh();
+    status(ok ? "Your draft from earlier in this browser is back." : "", ok ? "ok" : "");
+  };
+  byId("start").addEventListener("click", () => start(kinds.find((r) => r.checked)?.value ?? null, label.value));
+  byId("new").addEventListener("click", () => {
+    if (!state) return;
+    if (!confirm("Start a new review? This removes these answers from this browser; save them first if you have not.")) return;
+    del("localStorage", draftKey(state.kind, state.label));
+    del("sessionStorage", ACTIVE);
+    state = null;
+    root.replaceChildren();
+    for (const r of kinds) r.checked = false;
+    label.value = "";
+    byId("json").value = "";
+    byId("progress").textContent = "";
+    lock(false);
+    status("Ready for the next reviewer.", "ok");
   });
-  for (const r of document.querySelectorAll("input[name=kind]")) {
-    r.checked = r.value === state.kind;
-    r.addEventListener("change", () => { state.kind = r.value; refresh(); });
-  }
-  const label = document.getElementById("label");
-  label.value = state.label;
-  label.addEventListener("input", () => { state.label = label.value; refresh(); });
-  const ready = () => { if (!state.kind) { status("Choose person or model first.", "warn"); return false; } return true; };
-  document.getElementById("save").addEventListener("click", () => {
+  const ready = () => {
+    if (state) return true;
+    status("Start the review first: choose person or model and give a label.", "warn");
+    return false;
+  };
+  // Each save or copy counts up "saved": when one reviewer hands in several files, the scorer keeps the latest.
+  const bump = () => { state.saved += 1; refresh(); };
+  const fileName = () => "answers-" + P.pack + "-" + (state.label.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 40) || "reviewer") + ".json";
+  byId("save").addEventListener("click", () => {
     if (!ready()) return;
+    bump();
     const blob = new Blob([JSON.stringify(doc(), null, 2) + "\\n"], { type: "application/json" });
-    const link = el("a", { href: URL.createObjectURL(blob), download: "answers-" + P.pack + ".json" });
+    const link = el("a", { href: URL.createObjectURL(blob), download: fileName() });
     document.body.append(link);
     link.click();
     link.remove();
-    status("Saved answers-" + P.pack + ".json (if no file appeared, use Copy JSON).", "ok");
+    status("Saved " + fileName() + " (if no file appeared, use Copy JSON). Saving again replaces it in the score.", "ok");
   });
-  document.getElementById("copy").addEventListener("click", async () => {
+  byId("copy").addEventListener("click", async () => {
     if (!ready()) return;
-    document.getElementById("jsonbox").open = true;
-    try { await navigator.clipboard.writeText(document.getElementById("json").value); status("Copied. Paste it into a .json file.", "ok"); }
-    catch { document.getElementById("json").select(); status("Select all in the box below and copy it.", "warn"); }
+    bump();
+    byId("jsonbox").open = true;
+    try { await navigator.clipboard.writeText(byId("json").value); status("Copied. Paste it into a .json file.", "ok"); }
+    catch { byId("json").select(); status("Select all in the box below and copy it.", "warn"); }
   });
-  refresh();
+  const active = parse(get("sessionStorage", ACTIVE));
+  if (active && kinds.some((r) => r.value === active.kind) && typeof active.label === "string") start(active.kind, active.label);
 })();
 </script>
 </body></html>
