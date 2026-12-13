@@ -121,10 +121,14 @@ class Vectors(unittest.TestCase):
 
 
 class SmallChange(unittest.TestCase):   # issue #1966 A; the shared `cases` with `lines` hold T3 to the same
-    def test_numstat_counts_added_and_deleted_lines_and_a_rename_once(self):
-        self.assertEqual(rj.numstat_lines('3\t2\ta.py\x0010\t0\t\x00old.py\x00new.py\x00'), 15)
-        self.assertIsNone(rj.numstat_lines('-\t-\tlogo.png\x001\t0\ta.py\x00'))   # binary: unknown, never small
+    def test_numstat_counts_added_and_deleted_lines_and_what_it_cannot_read_is_unknown(self):
+        self.assertEqual(rj.numstat_lines('3\t2\ta.py\x0010\t0\tb\tc.py\x00'), 15)
         self.assertEqual(rj.numstat_lines(''), 0)
+        for name, text in (('binary', '-\t-\tlogo.png\x001\t0\ta.py\x00'), ('cut short', '3\t2\ta.py\x001\t0\tb.p'),
+                           ('a rename: git counts a moved file as 0', '0\t0\t\x00old.py\x00new.py\x00'),
+                           ('no count', 'a.py\x00')):
+            with self.subTest(name):
+                self.assertIsNone(rj.numstat_lines(text))
 
     def test_the_summary_says_small_and_what_the_paths_alone_need(self):
         j = rj.judge(CONFIGS['small'], [('M', ('src/app/main.py',))], CONFIG_PATH, lines=7)

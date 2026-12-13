@@ -688,6 +688,26 @@
       "protected": [".github/workflows/ci.yml"]
     },
     {
+      "name": "small: an empty change is never small",
+      "config": "small",
+      "changes": [],
+      "lines": 0,
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["code"],
+      "protected": []
+    },
+    {
+      "name": "small: one line of a fork CI pin file keeps the path lenses",
+      "config": "small",
+      "changes": [["M", ".github/fork-ci.json"]],
+      "lines": 1,
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["code"],
+      "protected": []
+    },
+    {
       "name": "no small_change key: a one-line change keeps its lenses",
       "config": "basic",
       "changes": [["M", "src/app/main.py"]],

@@ -328,19 +328,27 @@ def changed_paths(checkout, base, head):
     return changes, None
 
 
+# A `git diff --raw -z` entry with a submodule (mode 160000) on either side. An entry starts the output or follows a NUL.
+SUBMODULE_RE = re.compile(r'(?:^|\0):(?:160000 [0-7]{6}|[0-7]{6} 160000) ')
+
+
 def changed_lines(checkout, base, head):
-    """Added plus deleted lines the head changes against its merge base(s) with `base` (`git diff --numstat -z -M`,
-    summed over every merge base: more, never fewer), for the small class (issue #1966). None when git cannot say or a
-    file is binary: unknown is never small."""
+    """Added plus deleted lines the head changes against its merge base(s) with `base` (`git diff --numstat -z
+    --no-renames`, summed over every merge base: more, never fewer), for the small class (issue #1966). A moved file
+    counts in full, deleted and added: a rename can bring a file no lens read (a test, a doc) into app code. None when
+    git cannot say, a file is binary or a submodule moves (one line, any amount of code): unknown is never small."""
     r = checkout.git('merge-base', '--all', base, head)
     bases = r.stdout.split() if r.returncode == 0 else []
     if not bases or not all(SHA.fullmatch(b) for b in bases):
         return None
     total = 0
     for b in bases:
-        d = checkout.git('diff', '--no-ext-diff', '--no-textconv', '--no-relative', '--ignore-submodules=none',
-                         '--no-color', '--numstat', '-z', '-M', b, head, '--', errors='surrogateescape')
-        n = review_judge.numstat_lines(d.stdout) if d.returncode == 0 else None
+        counts, raw = (checkout.git('diff', '--no-ext-diff', '--no-textconv', '--no-relative',
+                                    '--ignore-submodules=none', '--no-color', form, '-z', '--no-renames', b, head,
+                                    '--', errors='surrogateescape') for form in ('--numstat', '--raw'))
+        if counts.returncode or raw.returncode or SUBMODULE_RE.search(raw.stdout):
+            return None
+        n = review_judge.numstat_lines(counts.stdout)
         if n is None:
             return None
         total += n

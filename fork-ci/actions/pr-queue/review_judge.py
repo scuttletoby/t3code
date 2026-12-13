@@ -170,22 +170,19 @@ def parse_name_status(text):
 
 
 def numstat_lines(text):
-    """Added plus deleted lines of `git diff --numstat -z` output, or None when a file has no count (binary: `-`) or
-    a line cannot be read. Renames (-z writes `a\td\t\0old\0new\0`) count once."""
-    total, parts, i = 0, text.split('\0'), 0
-    while i < len(parts):
-        entry = parts[i]
-        i += 1
-        if entry == '':
-            continue
-        fields = entry.split('\t')
-        if len(fields) != 3 or not fields[0].isascii() or not fields[1].isascii():
+    """Added plus deleted lines of `git diff --numstat -z --no-renames` output, or None when a file has no count
+    (binary: `-`), the output is cut short (no closing NUL) or an entry cannot be read. A rename entry (its path is
+    empty) is one of those: git counts a moved file as 0 lines, whatever it holds."""
+    if text == '':
+        return 0
+    if not text.endswith('\0'):
+        return None
+    total = 0
+    for entry in text[:-1].split('\0'):
+        added, deleted, path = (entry.split('\t', 2) + ['', ''])[:3]
+        if not path or not all(n.isascii() and n.isdigit() for n in (added, deleted)):
             return None
-        if not (fields[0].isdigit() and fields[1].isdigit()):
-            return None
-        total += int(fields[0]) + int(fields[1])
-        if fields[2] == '':   # a rename or copy: its two paths follow as their own fields
-            i += 2
+        total += int(added) + int(deleted)
     return total
 
 
@@ -238,6 +235,7 @@ def catch_all(review):
 PIN_WORKFLOW_RE = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
 PIN_FILE, PIN_INDEX = '.github/fork-ci.json', '.t3code/project.json'
 CHECKOUT_STATE = '.github/checkout-state.json'
+PIN_FILES = (PIN_FILE, PIN_INDEX, CHECKOUT_STATE)
 PIN_MODES = ('100644', '100755')
 # head_check.pin_sides reads no side larger than this, nor more than the second in all (the sides and the base's pin
 # file and index): a pin file is a few KiB.
@@ -272,7 +270,7 @@ class PinSides:
 
 
 def is_pin_path(path):
-    return bool(PIN_WORKFLOW_RE.fullmatch(path)) or path in (PIN_FILE, PIN_INDEX, CHECKOUT_STATE)
+    return bool(PIN_WORKFLOW_RE.fullmatch(path)) or path in PIN_FILES
 
 
 def is_link_path(path, links):
@@ -722,14 +720,20 @@ def own_rules(review, changes, replaces=()):
 def small_problem(review, j, lines):
     """Why the path Judgement `j` is not a small change (issue #1966, owner decision A), '' when it is: at most
     small_change.max_lines changed lines (`lines`: added plus deleted from the merge base; None when the caller could
-    not count them, a binary file among them), no path counted for a critical rule and no built-in protected path.
-    Unknown is never small."""
+    not count them, a binary file among them), no path counted for a critical rule, no built-in protected path and no
+    fork CI pin file (PIN_FILES: those are the pin-only class's to judge). Unknown is never small, nor is an empty
+    change."""
+    if not j.paths:
+        return 'it changes no path'
     if lines is None:
-        return 'the changed lines could not be counted (a binary file, or no line count read)'
+        return 'the changed lines could not be counted (a binary file, a submodule, or no line count read)'
     if lines > review.small_lines:
         return f'{lines} changed lines, over small_change.max_lines {review.small_lines}'
     if j.protected:
         return f'it changes a protected path ({_some(j.protected)})'
+    pins = [p for h in j.hits for p in h.paths if p in PIN_FILES]
+    if pins:
+        return f'it changes a fork CI pin file ({_some(pins)})'
     critical = [h.rule for h in j.hits if h.weight == 'critical']
     if critical:
         return f'it changes paths of the critical rule {", ".join(critical)}'
@@ -744,7 +748,7 @@ def judge(review, changes, config_path, sides=None, lines=None):
     j = _by_path(review, changes, config_path)
     if review.small_lines is not None:
         why = small_problem(review, j, lines)
-        if why == '':   # a small change never touches a pin file (protected), so the pin-only class cannot apply
+        if why == '':   # a small change touches no workflow and no pin file, so the pin-only class cannot apply
             return dataclasses.replace(j, lenses=(), small='', lines=lines, by_path=j.lenses)
         j = dataclasses.replace(j, small=why, lines=lines)
     links = review.pin_links

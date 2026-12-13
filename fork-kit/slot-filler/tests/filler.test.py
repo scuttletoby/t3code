@@ -254,11 +254,11 @@ class FakeWorld:
 
 
 def green(head=HEAD):
-    """An open pull request whose CI, body issue check and gate head check passed on `head`."""
+    """An open pull request whose CI and body issue check passed on `head`. No head_check run: most projects' merge
+    command judges the head and posts none."""
     return {'state': 'OPEN', 'headRefOid': head, 'checks': [
         {'id': 2, 'status': 'completed', 'conclusion': 'success'},
-        {'id': 3, 'name': 'Issues named', 'status': 'completed', 'conclusion': 'success'},
-        {'id': 4, 'name': 'head_check', 'status': 'completed', 'conclusion': 'success'}]}
+        {'id': 3, 'name': 'Issues named', 'status': 'completed', 'conclusion': 'success'}]}
 
 
 class Base(unittest.TestCase):
@@ -2411,6 +2411,13 @@ class Lenses(Base):
                                               'lens-7-security-a1b2c3d', 'lens-7-security-bbbbbbb'])
         self.assertTrue(any('not rendering lens-7-code-ccccccc: 2 rounds' in l for l in self.log_lines()))
 
+    def test_an_entrys_own_max_rounds_wins_over_the_round_cap(self):
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}], 'maxRounds': 3}))
+        for h in (HEAD, HEAD2, HEAD3):
+            self.w.prs[7] = green(h)
+            self.run_filler()
+        self.assertEqual(self.started_ids(), ['lens-7-code-a1b2c3d', 'lens-7-code-bbbbbbb', 'lens-7-code-ccccccc'])
+
     def test_a_broken_watch_file_or_missing_rules_is_refused(self):
         self.write('queue/lens-watch/bad.json', '{"pr": "seven"}')
         os.remove(self.rules)
@@ -3096,8 +3103,9 @@ class Autostep(Base):
         self.assertEqual(len(self.label_calls()), 1)
 
     def test_no_label_until_the_gate_head_check_passed_on_the_head(self):   # #888: lens reads at the current head
+        self.cfg['dispatchCheck'] = {'headCheck': 'head_check'}
         self.w.prs[7] = green()
-        self.w.prs[7]['checks'][2]['conclusion'] = 'failure'
+        self.w.prs[7]['checks'].append({'id': 4, 'name': 'head_check', 'status': 'completed', 'conclusion': 'failure'})
         self.w.api.steps = [row(7, {'type': 'label', 'why': 'lens round 1 clean on this head'})]
         self.run_filler()
         self.at(10)
@@ -3112,6 +3120,22 @@ class Autostep(Base):
         self.assertEqual((self.label_calls(), len(told())), ([], 1))
         self.w.prs[7]['checks'][2].update(status='completed', conclusion='success')
         self.at(30)
+        self.run_filler()
+        self.assertEqual(len(self.label_calls()), 1)
+
+    def test_a_label_waiting_for_a_check_nobody_posts_is_told_once_then_goes_on(self):   # never blocked silently
+        self.w.prs[7] = green()
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'})]
+        self.cfg['dispatchCheck'] = {'headCheck': 'head_check'}   # named, but this repository posts no such run
+        self.run_filler()
+        self.at(10)
+        self.run_filler()
+        told = [text for _, rid, text in self.w.api.notified if rid.startswith('label:')]
+        self.assertEqual((self.label_calls(), len(told)), ([], 1), told)
+        self.assertIn('head_check has no run on a1b2c3d', told[0])
+        self.assertIn('"dispatchCheck": {"headCheck": null}', told[0])
+        del self.cfg['dispatchCheck']   # the default does not wait for one
+        self.at(20)
         self.run_filler()
         self.assertEqual(len(self.label_calls()), 1)
 
@@ -4716,6 +4740,16 @@ MUTATIONS = {
     'dispatch: no label before the gate head check passed': (
         "for name in (dc['issueCheck'], dc['headCheck']):", 'for name in ():',
         'Autostep.test_no_label_until_the_gate_head_check_passed_on_the_head'),
+    'dispatch: no head check is waited for unless the config names one': (
+        "'headCheck': None, 'roundCap': 2}", "'headCheck': 'head_check', 'roundCap': 2}",
+        'Autostep.test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once'),
+    'dispatch: a check with no run is told, never only logged': (
+        "'label goes on by itself once the check passes or is off'), True",
+        "'label goes on by itself once the check passes or is off'), False",
+        'Autostep.test_a_label_waiting_for_a_check_nobody_posts_is_told_once_then_goes_on'),
+    'dispatch: lens-watch maxRounds wins over the round cap': (
+        "if 'maxRounds' not in lw:", 'if True:',
+        'Lenses.test_an_entrys_own_max_rounds_wins_over_the_round_cap'),
     'dispatch: a lens starts with its role profile': (
         "task['narrowMcpProfile'] = profile", 'pass',
         'DispatchCheck.test_a_lens_starts_with_its_role_profile_and_is_told_not_to_run_tests'),

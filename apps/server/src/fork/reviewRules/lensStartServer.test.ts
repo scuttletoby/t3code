@@ -559,6 +559,15 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       });
       current.current = compare({ files: [patched("a.ts", 3, 2), patched("b.ts", 10, 0)] });
       assert.strictEqual((yield* world.readChanges("main", HEAD)).lines, 15);
+      // GitHub counts only a moved file's edits (the gate the whole file), and a submodule move as 2 lines.
+      const submodule = `@@ -1 +1 @@\n-Subproject commit ${"1".repeat(40)}\n+Subproject commit ${"2".repeat(40)}`;
+      for (const hides of [
+        { ...patched("b.ts", 1, 1), status: "renamed", previous_filename: "b.test.ts" },
+        { ...patched("vendor/lib", 1, 1), patch: submodule },
+      ]) {
+        current.current = compare({ files: [patched("a.ts", 3, 2), hides] });
+        assert.strictEqual((yield* world.readChanges("main", HEAD)).lines, null);
+      }
       const many = Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}`, status: "added" }));
       current.current = compare({ files: many });
       assert.include(

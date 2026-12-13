@@ -187,15 +187,21 @@ export function planReview(
   return small === "" ? { ...plan, lenses: [], small } : { ...plan, small };
 }
 
+/** review_judge.PIN_FILES: the files that hold the fork CI pin, the gate's pin-only class's to judge. */
+const PIN_FILES = [".github/fork-ci.json", ".t3code/project.json", ".github/checkout-state.json"];
+
 /**
  * review_judge.small_problem: why `plan` is not a small change, "" when it is. `lines`: added plus deleted lines from
- * the merge base; null (a binary file, or not read) is never small.
+ * the merge base; null (a binary file, a submodule, a rename, or not read) is never small, nor is an empty change.
  */
 function smallProblem(max: number, plan: Omit<ReviewPlan, "small">, lines: number | null): string {
+  const paths = plan.hits.flatMap((h) => h.paths);
+  if (paths.length === 0) return "it changes no path";
   if (lines === null)
-    return "the changed lines could not be counted (a binary file, or no line count read)";
+    return "the changed lines could not be counted (a binary file, a submodule, or no line count read)";
   if (lines > max) return `${lines} changed lines, over small_change.max_lines ${max}`;
   if (plan.protected.length > 0) return "it changes a protected path";
+  if (paths.some((p) => PIN_FILES.includes(p))) return "it changes a fork CI pin file";
   const critical = plan.hits.filter((h) => h.weight === "critical").map((h) => h.rule);
   return critical.length > 0 ? `it changes paths of the critical rule ${critical.join(", ")}` : "";
 }

@@ -2,7 +2,8 @@
 
 You review one pull request of this repository from one angle: can it let a
 change merge that should not, or leak or weaken anything? Read the diff and
-the files it touches; run its tests.
+the files it touches. CI runs the tests: run one test file at most, only for a
+fact a test alone shows.
 
 - Every gate, check, ruleset and workflow it touches: can a head pass that no
   review read, or a check pass without running?

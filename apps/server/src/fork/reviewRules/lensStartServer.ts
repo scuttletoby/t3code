@@ -244,13 +244,16 @@ function changeOf(file: Record<string, unknown>): ReadonlyArray<string> | null {
 }
 
 /**
- * Added plus deleted lines of the compare API's files, for the small class; null when a file has no
- * patch (binary, too large, or a pure rename: GitHub counts those 0), so an unknown count is never small.
+ * Added plus deleted lines of the compare API's files, for the small class; null (unknown, never small) when a file
+ * has no patch (binary or too large: GitHub counts those 0), moved (the gate counts a moved file in full, GitHub only
+ * its edits) or is a submodule: never small here where the gate (head_check.changed_lines) says it is not.
  */
 function changedLines(files: ReadonlyArray<unknown>): number | null {
   let total = 0;
   for (const file of files) {
     if (!isRecord(file) || typeof file.patch !== "string") return null;
+    if (file.status === "renamed" || file.status === "copied") return null;
+    if (/^[-+]Subproject commit [0-9a-f]{40}/mu.test(file.patch)) return null;
     if (typeof file.additions !== "number" || typeof file.deletions !== "number") return null;
     total += file.additions + file.deletions;
   }

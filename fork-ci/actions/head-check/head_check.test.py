@@ -813,6 +813,23 @@ class PathRules(unittest.TestCase):
         self.assertEqual(code, 1, out)   # 1 line, but a critical rule's path
         self.assertIn('required lens without a read: data-1, data-2', out)
 
+    def test_a_moved_file_or_a_submodule_is_never_a_free_small_change(self):   # #1966: what one numstat line can hide
+        cfg = review_cfg(small_change={'max_lines': 5})
+        tree = {**PROMPTS, **self.STORE, 'src/app.py': lines(20)}
+        base = self.w.commit(base_files(cfg_raw=cfg, **tree, **{'docs/big.md': lines(40)}), [self.m0])
+        code, out = self.check(base, self.w.commit(base_files(cfg_raw=cfg, **tree, **{'src/big.py': lines(40)}),
+                                                   [base]), comments=[])   # a pure rename: git -M counts it 0
+        self.assertEqual(code, 1, out)
+        self.assertIn('not small: 80 changed lines, over small_change.max_lines 5', out)
+        work = self.w.work
+        self.w.commit(base_files(cfg_raw=cfg, **tree, **{'docs/big.md': lines(40)}), [self.m0])   # the index: the base
+        self.w.git(work, 'update-index', '--add', '--cacheinfo', f'160000,{"1" * 40},vendor/lib')
+        head = self.w.git(work, 'commit-tree', self.w.git(work, 'write-tree'), '-p', base, '-m', 'submodule')
+        self.w.git(work, 'push', '-q', 'origin', f'{head}:refs/keep/submodule')
+        code, out = self.check(base, head, comments=[])
+        self.assertEqual(code, 1, out)
+        self.assertIn('not small: the changed lines could not be counted', out)
+
     def test_a_pin_bump_takes_the_pin_only_lenses(self):   # #1714: read from git, one sha in several workflow files
         cfg = review_cfg(pin_only={'lenses': ['code']})
 

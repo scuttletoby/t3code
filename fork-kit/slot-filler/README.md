@@ -671,13 +671,16 @@ checkout:
   are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
 - `dispatchCheck` (optional; `false` turns it off): the check before a `lens` or `writer` item starts and before
   autostep's ready label (fork issue #888). Keys and defaults: `issueCheck` `"Issues named"`, `headCheck`
-  `"head_check"`, `roundCap` `2` (null turns one off). A lens never starts on a merged or closed pull request (the
+  null, `roundCap` `2` (null turns one off; set `roundCap` to the merge gate's `rounds.max` when that is not 2). A lens never starts on a merged or closed pull request (the
   ones its `pr`, `prs`, readyWhen and autostep mark name; a readyWhen `pr-merged` PR is one it waits for, not one it
   reads), nor while `issueCheck` failed on the head (it starts by itself once the check passes). A lens or writer
-  whose `round` (an item field; autostep and lens-watch set it) is past `roundCap` never starts. The ready label goes
-  on only when `issueCheck` and `headCheck` both passed on the head (every required lens read that head, findings and
-  rounds judged by the gate). Each refusal is told to the item's parent once (per item and reason, per head for a
-  label), never only logged; a check still running, or GitHub unreadable, only waits.
+  whose `round` (an item field; autostep sets it, and lens-watch when its entry has no `maxRounds` of its own) is past
+  `roundCap` never starts. The ready label goes on only when `issueCheck` passed on the head, and `headCheck` too when
+  it is set: name the gate's check run there (`"head_check"`: every required lens read that head, findings and rounds
+  judged by the gate) only in a project that posts one as a check run; where only the merge command judges the head,
+  leave it out. Each refusal is told to the item's parent once (per item and reason, per head for a label), never only
+  logged, and so is a label that waits for a check with no run on the head at all; a check still running, or GitHub
+  unreadable, only waits.
 - `roleProfiles` (optional): `{"<kind>": "<MCP profile name>"}`. Each child of that kind starts with that profile
   (`narrowMcpProfile` of delegate_task; T3 refuses one wider than the parent's, so it can only take tools away). Set
   `lens` to a read-only profile (GitHub reads and the repository); writers keep theirs. Every lens task also says

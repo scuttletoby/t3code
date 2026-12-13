@@ -74,7 +74,9 @@ KINDS = ('writer', 'lens', 'other')
 LENS_NO_TESTS = ('Do not run test suites, builds or installs: CI runs them on this head and its results are on the '
                  'pull request. Read the diff, the code around it and the CI results; a lens that needs one fact a '
                  'test would show runs that one test file at most.')
-DISPATCH_CHECK_DEFAULTS = {'issueCheck': 'Issues named', 'headCheck': 'head_check', 'roundCap': 2}
+# headCheck is off unless the config names it: a project whose merge command judges the head posts no such check run,
+# and waiting for one would stop every ready label.
+DISPATCH_CHECK_DEFAULTS = {'issueCheck': 'Issues named', 'headCheck': None, 'roundCap': 2}
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
 RESULT_RULE = ('\n\nYour final result goes to your parent thread: at most five short lines (what, PR and SHA, state, '
@@ -2015,9 +2017,11 @@ class Filler:
         return why
 
     def label_gate_problem(self, n, head, repo):
-        """None when the ready label may go on now, else (why, told): the body's issue check and the gate's head check
-        (every required lens read this head, the rounds within the cap) both passed on `head`. A failed one is told
-        to the parent once per head; one still running only waits."""
+        """None when the ready label may go on now, else (why, told): the body's issue check and, when the config names
+        one, the gate's head check (every required lens read this head, the rounds within the cap) passed on `head`.
+        A failed one is told to the parent once per head, and so is one with no run at all: the lenses have read this
+        head by now, so a check that still never showed up is most likely one this project does not post. One still
+        running only waits."""
         dc = dispatch_check_cfg(self.cfg.get('dispatchCheck'), 'the config')
         for name in (dc['issueCheck'], dc['headCheck']):
             if not name:
@@ -2026,7 +2030,12 @@ class Filler:
                 newest = self.newest_run(repo, head, name)
             except Exception as e:  # noqa: BLE001
                 return f'its {name} check could not be read ({str(e)[:120]})', False
-            if not (isinstance(newest, dict) and newest.get('status') == 'completed'):
+            if not isinstance(newest, dict):
+                key = 'issueCheck' if name == dc['issueCheck'] else 'headCheck'
+                return (f'{name} has no run on {head[:7]}. If this repository posts no check of that name, set '
+                        f'"dispatchCheck": {{"{key}": null}} (or its right name) in the slot filler\'s config; the '
+                        'label goes on by itself once the check passes or is off'), True
+            if newest.get('status') != 'completed':
                 return f'{name} has no finished run on {head[:7]} yet', False
             if newest.get('conclusion') != 'success':
                 return (f'{name} is {newest.get("conclusion")} on {head[:7]}'
@@ -2091,8 +2100,10 @@ class Filler:
             f.write(DEFAULT_LENS_BRIEF.format(pr=pr, head=head, lens=lens['lens'], focus=focus, text=text))
         os.replace(brief + '.tmp', brief)
         item = {'id': iid, 'title': f'lens {lens["lens"]} #{pr} {head[:7]}', 'kind': 'lens', 'role': 'review',
-                'brief': brief, 'priority': lw.get('priority', 0), 'pr': pr, 'round': len(rounds) + 1,
+                'brief': brief, 'priority': lw.get('priority', 0), 'pr': pr,
                 'readyWhen': {'type': 'pr-green', 'pr': pr, 'head': head}}
+        if 'maxRounds' not in lw:   # an entry's own maxRounds is its cap (above), not dispatchCheck.roundCap
+            item['round'] = len(rounds) + 1
         for k in ('account', 'model', 'effort') + PARENT_KEYS:   # never its machines: memory places a lens (#882)
             if k in lw:
                 item[k] = lw[k]

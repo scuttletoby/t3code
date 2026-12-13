@@ -16,15 +16,18 @@ nothing.
 ### pr-queue and head-check: `small_change`, no lens for a small change off the critical paths (#1966)
 
 The optional `review.small_change` (`{"max_lines": N}`) makes a change of at most N changed lines (added plus deleted,
-`git diff --numstat` from the merge base, summed over every merge base) need no lens, when none of its paths counts
-for a critical rule and none is a built-in protected path (the queue config, a lens prompt, a workflow). A binary file
-or a count git could not give is never small. The summary row says `small, lenses none (N changed lines ...; by path:
+`git diff --numstat --no-renames` from the merge base, summed over every merge base) need no lens, when none of its paths counts
+for a critical rule and none is a built-in protected path (the queue config, a lens prompt, a workflow). A moved
+file counts in full. A binary file, a submodule, a fork CI pin file, an empty change or a count git could not give is
+never small. The summary row says `small, lenses none (N changed lines ...; by path:
 ...)`, or `not small: <why>`. head_check, the review kit's `plan` and T3's lens tools (lens_start and lens_arm, which
 count the compare API's lines) read it alike.
 
 **Upgrade**: nothing. To use it, add the key only once every reader of the queue config has it, as for
 `pin_only.replaces`: the gate's pin, the T3 app and the installed fork-kit copy. Add it in a pull request of its own,
-after the pin move.
+after the pin move, with a critical rule (before or with the key) for every area that must keep its lenses however
+small the change: login and tokens, database migrations, and whatever sets the ready label. Only the built-in
+protected paths are kept without one.
 
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
