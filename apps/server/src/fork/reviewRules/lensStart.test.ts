@@ -210,7 +210,10 @@ describe("lens_start on the shared vectors", () => {
         input({
           review,
           required: shadow ? ["code"] : [],
-          pullList: [pull(7, { changes: c.changes })],
+          // `lines`: the small class: a small change starts no lens, as the gate requires none.
+          pullList: [
+            pull(7, { changes: Object.assign([...c.changes], { lines: c.lines ?? null }) }),
+          ],
         }),
       );
       assert.deepStrictEqual(plan.refused, [], c.name);
@@ -531,6 +534,11 @@ describe("lens_start answers the state question", () => {
       input({ pullList: [pull(1, { posts: [short], changeOf: () => "same" })] }),
     );
     assert.deepStrictEqual(lensesOf(plan), ["code"]);
+  });
+
+  it("every lens prompt says CI runs the tests: a lens never runs a test suite", () => {
+    const plan = planLensStart(input({ pullList: [pull(1)] }));
+    assert.include(plan.starts[0]!.prompt, "Do not run test suites, builds or installs");
   });
 
   it("a hidden report of this head is no earlier read in the prompt", () => {

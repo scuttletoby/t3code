@@ -10,6 +10,8 @@ place of a changed file, the file at the head around it (30 lines before and aft
 lens's prompt file; and the pull request's earlier reads of this lens, so round 2 sees round 1. The diff and the
 context share one total cap (--max-total-lines): what does not fit is listed under "Not in this packet" at the top.
 It does not replace reading every changed file in full.
+A later round (--since auto, the default) reads only the fix: the diff and the lines around it start at the newest
+read of this lens when the head still holds that commit; after a rebase, or with --since none, the whole change.
 
 Run it from a checkout of the pull request's BASE (a worktree of the base tip), with --repo naming the clone at the
 head: its code comes from the folder it runs from, the pull request from --repo. A lens never runs the head's copy:
@@ -340,6 +342,48 @@ def earlier_rounds(cfg, pr_view, name, all_lenses):
     return lines, [(k, post) for _, _, k, post in shown]
 
 
+def since_of(repo, base, head, rounds, name, choice):
+    """(sha, None): the commit a later round's diff starts at, or (None, why the whole change; '' for a first round).
+    `auto`: the newest read of this lens (`rounds`, the gate's own reads) at another commit that the head holds and
+    that holds the merge base, so its diff to the head is the fix pushed since; a rebased or force-pushed branch has
+    no such commit, and the whole change is read again. `none`: always the whole change. A sha: that commit, checked
+    the same way (else no packet)."""
+    if choice == 'none':
+        return None, ''
+    if choice != 'auto':
+        sha = choice.strip().lower()
+        if not re.fullmatch(r'[0-9a-f]{40}', sha):
+            raise Stop(f'--since {choice!r} is no full commit sha (or auto, or none)')
+        why = since_problem(repo, base, head, sha)
+        if why:
+            raise Stop(f'--since {sha[:12]}: {why}')
+        return sha, None
+    reads = []
+    for kind, post in rounds:
+        try:
+            header = lens.lens_header(post.get('body')) if kind == 'own' else None
+        except lens.UnicodeDrift:
+            header = None
+        if header and header[1] and lens.lens_key(header[0]) == lens.lens_key(name):
+            reads.append(header[1])
+    last = next((sha for sha in reversed(reads) if sha != head), None)
+    if last is None:
+        return None, ''
+    why = since_problem(repo, base, head, last)
+    return (None, f'the last read of this lens, {last[:12]}, {why}') if why else (last, None)
+
+
+def since_problem(repo, base, head, sha):
+    """Why the fix diff cannot start at `sha`, or None."""
+    if subprocess.run(['git', '-C', repo, 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True).returncode:
+        return 'is not in the clone (fetch it, or the branch was force-pushed)'
+    if subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', sha, head], capture_output=True).returncode:
+        return 'is not an ancestor of the head (a rebase or force-push)'
+    if subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', base, sha], capture_output=True).returncode:
+        return 'does not hold the merge base (the base moved since)'
+    return None
+
+
 def gh_run(cwd):
     """A gh caller shaped as pr_queue.review_flags wants it: gh(*args) -> CompletedProcess with text output."""
     def call(*args):
@@ -396,7 +440,8 @@ def build(args):
     out.append('Made by fork-kit/review/lens-packet. Read this first. It does not replace reading every changed file '
                'in full: it holds the diff and the lines around each change, not whole files. The diff and the files '
                'are read at the head above (if `git rev-parse HEAD` differs, make a new packet); the lens prompt and '
-               'the lens list at the base tip, as the gate reads them.')
+               'the lens list at the base tip, as the gate reads them. Do not run test suites, builds or installs: CI '
+               'runs them on this head and its results are on the pull request.')
     if config_changed:
         out += ['', f'This pull request changes the lens config ({", ".join(config_changed)}); the packet uses the '
                 f'base version. See the diff for the change.']
@@ -432,6 +477,36 @@ def build(args):
                 who = (c.get('author') or {}).get('login', '?')
                 out += ['', f'- {who}, {c.get("createdAt", "")}:', '',
                         untrusted(shorten(c.get('body'), ISSUE_COMMENT_CHARS))]
+
+    # The earlier rounds first: a later round's diff starts at the last read of this lens (since_of).
+    text, err = gh(['pr', 'view', str(pr['number']), '-R', slug, '--json', 'comments,reviews'], repo)
+    view, view_lines, lines, rounds = None, [], [], []
+    if err:
+        gaps.append(f'pull request comments and reviews: gh could not read them: {err}')
+        view_lines = ['', f'(not read: {err})']
+    else:
+        view = json.loads(text)
+        flags, inline, why = pr_queue.review_flags(gh_run(repo), slug, pr['number'])
+        if flags is None:
+            gaps.append(f'pull request reviews and inline comments: {why}')
+            view_lines = ['', f'Reviews and inline review comments not read ({why}): only conversation comments '
+                          'below.']
+            view = {'comments': view.get('comments') or []}
+        else:
+            view[lens.REVIEW_FLAGS], view[lens.REVIEW_COMMENTS] = flags, inline
+    if view is not None:
+        lines, rounds = earlier_rounds(cfg, view, args.lens, args.all_lenses)
+    since, why_whole = since_of(repo, base, head, rounds, args.lens, args.since)
+    whole = files
+    if since:
+        files = changed_files(repo, since, head)
+        top += ['', f'A later round: the diff and the lines around it below are the fix since the last read of this '
+                f'lens at {since[:12]} (git diff {since[:12]} {head[:12]}), not the whole change. Check that the '
+                f'findings under "Earlier lens comments" are fixed and that the fix is right. The whole change: '
+                f'{len(whole)} file(s), git diff {base[:12]} {head[:12]} (--since none builds that packet).']
+        base = since
+    elif why_whole:
+        top += ['', f'The whole change below: {why_whole}.']
 
     out += ['', Heading(f'## Changed files ({len(files)})'), '']
     for st, old, new, a, d in files:
@@ -484,22 +559,8 @@ def build(args):
     out += ['', Heading('## Earlier lens comments on this pull request'),
             '', 'Rounds before this one: check whether their findings are fixed at this head; form your own view of '
             'the rest.']
-    text, err = gh(['pr', 'view', str(pr['number']), '-R', slug, '--json', 'comments,reviews'], repo)
-    view = None
-    if err:
-        gaps.append(f'pull request comments and reviews: gh could not read them: {err}')
-        out += ['', f'(not read: {err})']
-    else:
-        view = json.loads(text)
-        flags, inline, why = pr_queue.review_flags(gh_run(repo), slug, pr['number'])
-        if flags is None:
-            gaps.append(f'pull request reviews and inline comments: {why}')
-            out += ['', f'Reviews and inline review comments not read ({why}): only conversation comments below.']
-            view = {'comments': view.get('comments') or []}
-        else:
-            view[lens.REVIEW_FLAGS], view[lens.REVIEW_COMMENTS] = flags, inline
+    out += view_lines
     if view is not None:
-        lines, rounds = earlier_rounds(cfg, view, args.lens, args.all_lenses)
         out += lines
         if not rounds:
             out += ['', '(none)']
@@ -571,6 +632,9 @@ def main(argv):
     p.add_argument('--repo', default='.')
     p.add_argument('-R', help='OWNER/REPO, else gh finds it from the clone')
     p.add_argument('--settings', help='the kit settings, as for review_kit.py (default: found in .github at the base)')
+    p.add_argument('--since', default='auto',
+                   help='where the diff starts: auto (default: the last read of this lens, so a later round reads the '
+                        'fix only), none (the whole change), or a full commit sha')
     p.add_argument('--all-lenses', action='store_true',
                    help="also other lenses' reports and `not a lens:` notes (the author or orchestrator, never a lens)")
     p.add_argument('--max-diff-lines', type=int, default=400, help='diff lines per file (default 400)')

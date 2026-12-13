@@ -35,7 +35,7 @@ import {
   type RedHeadVerdict,
   redPartOf,
 } from "./knownFlakes.ts";
-import type { ReviewBlock } from "./plan.ts";
+import type { PlanChanges, ReviewBlock } from "./plan.ts";
 import { type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
 import { reviewBlockProblems } from "./reviewConfig.ts";
 
@@ -138,10 +138,7 @@ export interface LensStartWorld {
   /** A file's text at a ref; null: there is no such file. */
   readonly readFile: (ref: string, path: string) => Effect.Effect<string | null, LensReadError>;
   /** `[status, path]` or `[R|C<score>, old, new]` of base...head (the merge base, as the gate reads it). */
-  readonly readChanges: (
-    base: string,
-    head: string,
-  ) => Effect.Effect<ReadonlyArray<ReadonlyArray<string>>, LensReadError>;
+  readonly readChanges: (base: string, head: string) => Effect.Effect<PlanChanges, LensReadError>;
   /** The caller's checkout; null: none, or not a git checkout. */
   readonly checkout: (prHead: string) => Effect.Effect<CheckoutState | null>;
   readonly children: {

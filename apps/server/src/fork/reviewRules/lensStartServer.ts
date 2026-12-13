@@ -67,6 +67,7 @@ import {
   type RoundArmRequest,
   type RoundPullWorld,
 } from "./roundRun.ts";
+import type { PlanChanges } from "./plan.ts";
 import * as RoundSends from "./roundSends.ts";
 import type { LensStartChild } from "./lensStart.ts";
 import * as LensChildren from "./lensStartChildren.ts";
@@ -241,6 +242,23 @@ function changeOf(file: Record<string, unknown>): ReadonlyArray<string> | null {
     default:
       return ["M", path];
   }
+}
+
+/**
+ * Added plus deleted lines of the compare API's files, for the small class; null (unknown, never small) when a file
+ * has no patch (binary or too large: GitHub counts those 0), moved (the gate counts a moved file in full, GitHub only
+ * its edits) or is a submodule: never small here where the gate (head_check.changed_lines) says it is not.
+ */
+function changedLines(files: ReadonlyArray<unknown>): number | null {
+  let total = 0;
+  for (const file of files) {
+    if (!isRecord(file) || typeof file.patch !== "string") return null;
+    if (file.status === "renamed" || file.status === "copied") return null;
+    if (/^[-+]Subproject commit [0-9a-f]{40}/mu.test(file.patch)) return null;
+    if (typeof file.additions !== "number" || typeof file.deletions !== "number") return null;
+    total += file.additions + file.deletions;
+  }
+  return total;
 }
 
 /** The compare API lists at most this many files: at this many lens_start cannot know it read them all. */
@@ -556,7 +574,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       base: string,
       head: string,
     ) {
-      if (repo === null) return [];
+      if (repo === null) return [] as PlanChanges;
       const data = yield* ghJson(cwd, [
         "api",
         `repos/${repo}/compare/${encodeURIComponent(base)}...${head}`,
@@ -577,10 +595,11 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           message: `the change lists ${files.length} files or more, the most GitHub's compare lists: lens_start cannot know it read every path, so no lens is started rather than too few`,
         });
       }
-      return files.flatMap((file) => {
+      const changes = files.flatMap((file) => {
         const change = isRecord(file) ? changeOf(file) : null;
         return change === null ? [] : [change];
       });
+      return Object.assign(changes, { lines: changedLines(files) }) satisfies PlanChanges;
     });
 
     /**

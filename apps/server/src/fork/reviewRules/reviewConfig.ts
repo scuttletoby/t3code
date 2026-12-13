@@ -25,8 +25,13 @@ const KEYS = [
  * posted before the listing (older than the base commit that adds it): agents have posted overrides as the owner's
  * login, and listed, each would clear older reports and pass the round cap (review_config.py OPTIONAL says the same).
  */
-/** pin_only: the lenses of a change that only moves the fork CI pin; review_config.py OPTIONAL says more. */
-const OPTIONAL = ["override_authors", "pin_only"];
+/**
+ * pin_only: the lenses of a change that only moves the fork CI pin; small_change: no lens for a change of at most
+ * max_lines changed lines off the critical rules and protected paths. review_config.py OPTIONAL says more.
+ */
+const OPTIONAL = ["override_authors", "pin_only", "small_change"];
+/** review_config.MAX_SMALL_LINES. */
+const MAX_SMALL_LINES = 10000;
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u;
 const MAX_OVERRIDE_AUTHORS = 20;
 const RULE_KEYS = ["name", "weight", "paths", "lenses"];
@@ -468,6 +473,15 @@ function pinReplacesOk(
   }
 }
 
+/** review_config._small_change: max_lines, a whole number 1-MAX_SMALL_LINES. */
+function smallChangeOk(raw: unknown, problems: string[]): void {
+  if (!keysOk(raw, ["max_lines"], "small_change", problems)) return;
+  if (has(raw, "max_lines") && !isInt(raw.max_lines, 1, MAX_SMALL_LINES))
+    problems.push(
+      `small_change.max_lines is ${show(raw.max_lines)}: must be a whole number 1-${MAX_SMALL_LINES}`,
+    );
+}
+
 /**
  * review_config._pin_only: at least one lens, each declared, each lens once as the gate reads names; links and replaces
  * optional.
@@ -552,6 +566,7 @@ export function reviewBlockProblems(obj: unknown): string[] {
   if (has(obj, "rounds")) roundsOk(obj.rounds, declared, problems);
   overrideAuthorsOk(has(obj, "override_authors") ? obj.override_authors : [], problems);
   if (has(obj, "pin_only")) pinOnlyOk(obj.pin_only, declared, obj.rules, rules, problems);
+  if (has(obj, "small_change")) smallChangeOk(obj.small_change, problems);
   if (obj.mode !== "shadow") problems.push(...shadowed(rules));
   return problems;
 }

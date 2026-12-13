@@ -217,6 +217,35 @@ class Packet(unittest.TestCase):
             n, heading = t.split(': ', 1)
             self.assertEqual(lines_[int(n) - 1], heading)
 
+    def test_a_later_round_reads_only_the_fix_since_the_last_read(self):   # #888: round 2 reads the fix, not all
+        r1 = self.head
+        self.put('src/new.py', 'x = 1\ny = 20\nz = 3\n')
+        fix = self.commit('fix round 1')
+        self.answers[PR_KEY] = self.pr(fix)
+        self.answers[COMMENTS_KEY] = comments(
+            comment(1, f'lens: code · reviewer: r · read at: {r1}\nblocker: none\nmajor: y is wrong'))
+        r, text = self.packet()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'the fix since the last read of this lens at {r1[:12]}', text)
+        self.assertIn('## Changed files (1)', text)
+        self.assertIn('+y = 20', text)
+        self.assertNotIn('+line fifty', text)          # round 1's change: not read again
+        self.assertIn('major: y is wrong', text)        # the findings the fix answers
+        r, text = self.packet('--since', 'none')
+        self.assertIn('+line fifty', text)
+        self.assertNotIn('the fix since', text)
+
+    def test_a_rebased_head_reads_the_whole_change_again(self):
+        self.answers[COMMENTS_KEY] = comments(comment(1, f'lens: code · reviewer: r · read at: {LENS_SHA}\nblocker: x'))
+        r, text = self.packet()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'The whole change below: the last read of this lens, {LENS_SHA[:12]}, is not in the clone', text)
+        self.assertIn('+line fifty', text)
+
+    def test_the_packet_tells_a_lens_not_to_run_test_suites(self):   # #888: CI runs them
+        r, text = self.packet()
+        self.assertIn('Do not run test suites, builds or installs', text)
+
     def test_the_same_head_and_comments_give_the_same_bytes(self):
         r1, first = self.packet()
         r2, second = self.packet()
