@@ -803,6 +803,7 @@ TABLE_RE = re.compile(r'\s*\|')
 TABLE_RULE_RE = re.compile(r'\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?')   # on a stripped line: linear time
 ROUND_RE = re.compile(r'r(\d{1,9})')
 SHOW_FINDING = 120   # characters of a finding line named in the reason
+NOT_SAFE_FINDING = 'the report says NOT SAFE'   # the start of a NOT SAFE title or verdict line's finding text
 BLOCKING = ('blocker', 'major')
 
 
@@ -953,7 +954,7 @@ def read_findings(body, unmarked=False):
         line = _plain(raw, False)
         if (i in first and NOT_SAFE_RE.search(line)) or VERDICT_NOT_SAFE_RE.match(line) \
                 or (unmarked and NOT_SAFE_TO_MERGE_RE.search(line)):
-            found[i] = ('blocker', f'the report says NOT SAFE: {line}'[:SHOW_FINDING])
+            found[i] = ('blocker', f'{NOT_SAFE_FINDING}: {line}'[:SHOW_FINDING])
     return [found[i] for i in sorted(found)], seen >= set(BLOCKING)
 
 
@@ -969,6 +970,33 @@ def has_state_line(body):
 def findings(body, unmarked=False):
     """[(kind, line)] of the report's blocker and major findings (read_findings)."""
     return read_findings(body, unmarked)[0]
+
+
+AREA_LABEL_RE = re.compile(r'\w\s*\(')   # a label match naming an area (`major (a.py):`), not `(major)` alone
+
+
+def said_none(body):
+    """{kind: line} of each kind ('blocker', 'major') a line of the report, read on its own as read_findings reads a
+    line (both ways), labels and says nothing for the whole report (`major: none`, `findings: none`), with the first
+    such line (stripped, cut to SHOW_FINDING). A `finding: <kind>` line says nothing about the other kinds, and a table
+    row or a label naming an area (`major (a.py): none`) says it for one part only: neither counts. Not used by the
+    gate: the review kit's `check` names a finding that contradicts it (a recap like `(major 1) x is FIXED` under
+    `major: none` reads as an open major)."""
+    out, fence = {}, None
+    for raw in (body or '').splitlines():
+        fence, fenced = lens.fence_step(fence, raw)
+        if fenced or TABLE_RE.match(raw):
+            continue
+        for narrow in (False, True):
+            line = _plain(raw, narrow)
+            if FINDING_LINE_RE.match(line):
+                continue
+            got, seen = _read(raw, narrow)
+            scoped = {_kind(m.group('kw') or m.group('kw2') or m.group('kw3'))
+                      for m in LABEL_RE.finditer(line) if AREA_LABEL_RE.search(m.group(0))}
+            for kind in sorted(seen - scoped - {k for _, k, _ in got}):
+                out.setdefault(kind, raw.strip()[:SHOW_FINDING])
+    return out
 
 
 def round_marker(name):
