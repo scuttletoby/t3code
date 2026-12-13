@@ -50,6 +50,15 @@ import {
   LaneToolsFailure,
 } from "../../../fork/lanes/laneTools.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
+import {
+  HostListToolInput,
+  HostListToolResult,
+  HostReadToolInput,
+  HostReadToolResult,
+  HostStatToolInput,
+  HostStatToolResult,
+  hostToolsCallersOnly,
+} from "../../../hostTools/hostReadTools.ts";
 import { HandoffNowToolResult } from "./handoffNow.ts";
 import {
   NeedsYouStepToolInput,
@@ -390,6 +399,62 @@ const NeedsYouStepTool = Tool.make("needs_you_step", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (host tools, issue 885): Stage 1's read tools on a linked computer (docs/fork/host-tools.md §9). Listed only for
+// a thread whose project may use host tools here (hostToolsVisibility.ts) and to a linked machine, whose call reaches
+// the computer with no thread; any other outside client is not offered them.
+const hostReadDependencies = [
+  McpInvocationContext.McpInvocationContext,
+  ThreadManagementService.ThreadManagementService,
+  ServerSettings.ServerSettingsService,
+];
+
+const HostReadTool = Tool.make("host_read", {
+  description:
+    "Read a file on a linked computer (environmentId), 1 MB a page: read on from nextOffset while truncated. Secrets and areas the computer's policy keeps are refused with the reason.",
+  parameters: HostReadToolInput,
+  success: HostReadToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: hostReadDependencies,
+})
+  .annotate(Tool.Title, "Read a file on a linked computer")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, hostToolsCallersOnly);
+
+const HostStatTool = Tool.make("host_stat", {
+  description: "What a path on a linked computer (environmentId) is: kind, size, modified time.",
+  parameters: HostStatToolInput,
+  success: HostStatToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: hostReadDependencies,
+})
+  .annotate(Tool.Title, "Stat a path on a linked computer")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, hostToolsCallersOnly);
+
+const HostListTool = Tool.make("host_list", {
+  description:
+    "List a folder on a linked computer (environmentId), 2,000 names a page: list again with after: next. A secret shows as its name only.",
+  parameters: HostListToolInput,
+  success: HostListToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: hostReadDependencies,
+})
+  .annotate(Tool.Title, "List a folder on a linked computer")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, hostToolsCallersOnly);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -408,4 +473,7 @@ export const WaitsToolkit = Toolkit.make(
   LaneReleaseTool,
   HandoffNowTool,
   NeedsYouStepTool,
+  HostReadTool,
+  HostStatTool,
+  HostListTool,
 );

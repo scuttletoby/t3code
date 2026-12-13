@@ -20,6 +20,12 @@ import { lensStartCall } from "../../../fork/reviewRules/lensStartTool.ts";
 import { threadRolesCall } from "../../../fork/threadRolesTool.ts";
 import { rolePassCall } from "../../../fork/threadRolePassTool.ts";
 import { needsYouStepCall } from "../../../fork/needsYou/needsYouTool.ts";
+import {
+  asListResult,
+  asReadResult,
+  asStatResult,
+  hostReadToolCall,
+} from "../../../hostTools/hostReadTools.ts";
 import { callingThread as threadOfCaller } from "./callingThread.ts";
 import { handoffNowCall } from "./handoffNow.ts";
 import { playtestCall } from "./playtest.ts";
@@ -128,6 +134,25 @@ const handlers = {
   lane_release: McpToolAccess.actsAsCaller((input) => laneReleaseCall(input)),
   handoff_now: McpToolAccess.actsAsCaller(() => handoffNowCall()),
   needs_you_step: McpToolAccess.actsAsCaller((input) => needsYouStepCall(input)),
+  // Fork (host tools): the agent machine checks its hostTools setting before it forwards
+  // (launchMcpProfile.ts checkForwarded); the computer checks the rest (hostReadTools.ts).
+  host_read: McpToolAccess.reads((input) =>
+    hostReadToolCall("host_read", {
+      op: "read",
+      path: input.path,
+      ...(input.offset === undefined ? {} : { offset: input.offset }),
+    }).pipe(Effect.map(asReadResult)),
+  ),
+  host_stat: McpToolAccess.reads((input) =>
+    hostReadToolCall("host_stat", { op: "stat", path: input.path }).pipe(Effect.map(asStatResult)),
+  ),
+  host_list: McpToolAccess.reads((input) =>
+    hostReadToolCall("host_list", {
+      op: "list",
+      path: input.path,
+      ...(input.after === undefined ? {} : { after: input.after }),
+    }).pipe(Effect.map(asListResult)),
+  ),
 } satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
 
 export const layer = McpToolAccess.toLayer(WaitsToolkit, handlers);
