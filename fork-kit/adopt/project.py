@@ -216,7 +216,13 @@ jobs:
           GIT_CONFIG_VALUE_0: ''
           GIT_CONFIG_KEY_1: credential.https://github.com.helper
           GIT_CONFIG_VALUE_1: '!gh auth git-credential'
+        shell: bash
         run: |
+          # gh reads an empty GH_TOKEN (a missing secret) as not set and would use the runner's own login.
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::The fork CI pin update needs the FORK_ADOPT_TOKEN secret'
+            exit 1
+          fi
           # git before 2.31 ignores GIT_CONFIG_COUNT without a word and would use the runner's own login.
           if [ "$(git config --get credential.https://github.com.helper)" != "$GIT_CONFIG_VALUE_1" ]; then
             echo '::error::The fork CI pin update needs git 2.31 or newer on its runner'
