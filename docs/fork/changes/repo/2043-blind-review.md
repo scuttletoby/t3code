@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/blind-review`: builds blind case packs from matched-views folders (images under seeded opaque ids with names, metadata and order stripped, clean controls, held-back cases in their own pack, a sealed key kept outside), one HTML answer form per pack (what stands out, what happens next, the supporting detail as a native pixel box, a verdict; saved as a local JSON file) and scores answers against the key per reviewer kind.
+- Why: A reviewer, person or model, is checked on whether it really finds problems, not on names, order or metadata; held-back cases check a reviewer on examples it was not tuned on. CPU only, never calls a model.
+- Setting: none
+- Default: only when run
+- PR: [#2045](https://github.com/scuttletoby/t3code/pull/2045)
