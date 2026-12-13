@@ -31,45 +31,55 @@
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
-        "^fork-ci/actions/owner-questions/rule-cases\\.json$"
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
       ],
-      "why": "every path but the fork-owned folders (.github/fork-owned-paths.txt: no app job reads them)"
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
     },
     "test": {
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
-        "^fork-ci/actions/owner-questions/rule-cases\\.json$"
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
       ],
-      "why": "every path but the fork-owned folders (.github/fork-owned-paths.txt: no app job reads them)"
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
     },
     "test_web": {
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
-        "^fork-ci/actions/owner-questions/rule-cases\\.json$"
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
       ],
-      "why": "every path but the fork-owned folders (.github/fork-owned-paths.txt: no app job reads them)"
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
     },
     "test_server": {
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
-        "^fork-ci/actions/owner-questions/rule-cases\\.json$"
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
       ],
-      "why": "every path but the fork-owned folders (.github/fork-owned-paths.txt: no app job reads them)"
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
     },
     "mobile_native": {
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
-        "^fork-ci/actions/owner-questions/rule-cases\\.json$"
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
       ],
-      "why": "every path but the fork-owned folders (.github/fork-owned-paths.txt: no app job reads them)"
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
     },
     "workflows": {
       "inputs": ["."],

@@ -2067,7 +2067,7 @@ jobs:
           PARTS = {
               'lint': ('lint', {'fork_only': 'false', 'rust': 'true', 'release_smoke': 'true', 'tooling': 'all'}),
               'tooling_map': ('lint', {}),
-              'build': ('build', {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true'}),
+              'build': ('build', {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test_web': 'true'}),
               'test': ('test', {'test': 'true', 'test_packages': '', 'vitest_changed': ''}),
               'test_web': ('test_web', {'test_web': 'true', 'vitest_changed': ''}),
               'test_server': ('test_server', {'test_server': 'true', 'vitest_changed': ''}),
