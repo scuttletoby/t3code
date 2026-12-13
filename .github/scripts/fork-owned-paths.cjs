@@ -60,17 +60,31 @@ function judge(files, rules) {
   return { forkOnly: files.length > 0 && notOwned.length === 0, notOwned };
 }
 
+/**
+ * The detector's gates with the fork's typecheck gate first (fork-tests.yml's `Typecheck gate` step): upstream's
+ * detector dropped it when its lint pass began to type check; then it is the build gate.
+ */
+function gates(outputs) {
+  return { typecheck: outputs.build, ...outputs };
+}
+
 /** Upstream's gates for a change with no path left (all false), as `key=value` lines. */
 function forkOnlyOutputs() {
   const { outputs } = decide([], [], false);
-  return ["fork_only=true", ...Object.entries(outputs).map(([key, value]) => `${key}=${value}`)];
+  return [
+    "fork_only=true",
+    ...Object.entries(gates(outputs)).map(([key, value]) => `${key}=${value}`),
+  ];
 }
 
 /** Upstream's gates for `paths` alone (the paths that are not fork-owned), as `key=value` lines. */
 function narrowedOutputs(paths, packages = readWorkspace()) {
   if (paths.length === 0 || packages.length === 0) throw new Error("nothing to narrow to");
   const { outputs } = decide(paths, packages, false);
-  return ["fork_only=false", ...Object.entries(outputs).map(([key, value]) => `${key}=${value}`)];
+  return [
+    "fork_only=false",
+    ...Object.entries(gates(outputs)).map(([key, value]) => `${key}=${value}`),
+  ];
 }
 
 function git(args) {
@@ -118,7 +132,7 @@ function main(env = process.env, log = console.error) {
   }
 }
 
-module.exports = { NEVER, parseList, owned, judge, forkOnlyOutputs, narrowedOutputs, main };
+module.exports = { NEVER, parseList, owned, judge, gates, forkOnlyOutputs, narrowedOutputs, main };
 
 if (require.main === module) {
   for (const line of main()) console.log(line);
