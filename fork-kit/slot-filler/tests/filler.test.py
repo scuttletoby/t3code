@@ -796,6 +796,24 @@ class HoldFiles(Base):
         line = [l for l in self.log_lines() if 'waiting n1' in l][0]
         self.assertIn('antigravity out of usage until 2026-11-21T13:00:00Z (hold file)', line)
 
+    def test_a_held_neon_lens_runs_as_opus_high_and_other_kinds_still_wait(self):
+        # owner 12-13: a review never waits for Neon's week to end; work Claude refused (a writer) still waits
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z', 'why': 'quota reached'}))
+        self.item('l1', kind='lens', account='antigravity', model='gemini-4-neon', effort='high')
+        self.item('w1', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        target = self.w.api.starts[0]['task']['target']
+        self.assertEqual((target['providerInstanceId'], target['model'], target['options']),
+                         ('claudeAgent', 'claude-opus-5-5', [{'id': 'effort', 'value': 'high'}]))
+        self.assertTrue(any('l1 runs as claudeAgent claude-opus-5-5/high: antigravity has no usage left' in l
+                            for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.cfg['usageFallback'] = {}                  # turned off: a lens waits as before
+        self.item('l2', kind='lens', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+
     def test_a_hold_also_stops_a_metered_account(self):
         self.hold('claudeAgent', json.dumps({'until': '2026-11-21T13:00:00Z'}))
         self.item('w1')
