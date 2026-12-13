@@ -2545,6 +2545,42 @@ class Contract(unittest.TestCase):
             policy = model_guard.parse_policy(f.read(), 'model-policy.example.json')
         self.assertTrue(policy['allow'])
 
+    def test_the_start_rows_match_across_t3_readme_and_lock_doc(self):
+        """MODEL_POLICY_START_ROWS (packages/contracts/src/modelPolicy.ts), the paste-ready policy in
+        fork-kit/model-guard/README.md and the lock-step policy in docs/fork/model-policy.md stay in step,
+        including every row's useFor note, and both doc snippets pass model-guard's own checks."""
+        ts_src = self.read_repo('packages/contracts/src/modelPolicy.ts')
+        ts_match = re.search(
+            r'export const MODEL_POLICY_START_ROWS:\s*ReadonlyArray<ModelPolicyRow>\s*=\s*(\[.*?\]);',
+            ts_src, re.S)
+        self.assertIsNotNone(ts_match, 'MODEL_POLICY_START_ROWS not found in packages/contracts/src/modelPolicy.ts')
+        ts_json = re.sub(r'ProviderDriverKind\.make\(("[^"]+")\)', r'\1', ts_match.group(1))
+        ts_json = re.sub(r'^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:', r'\1"\2":', ts_json, flags=re.M)
+        ts_json = re.sub(r',(\s*[\]}])', r'\1', ts_json)
+        ts_rows = json.loads(ts_json)
+        self.assertTrue(ts_rows)
+
+        readme = self.read_repo('fork-kit/model-guard/README.md')
+        readme_match = re.search(
+            r"cat > /etc/fork-kit/model-policy\.json \) <<'JSON'[^\n]*\n(.*?)\nJSON\n", readme, re.S)
+        self.assertIsNotNone(readme_match, 'paste-ready model-policy.json snippet not found in model-guard README.md')
+        hook_policy = model_guard.parse_policy(readme_match.group(1), 'fork-kit/model-guard/README.md')
+        self.assertEqual(model_guard.effort_id_problems(hook_policy), [])
+        readme_t3_rows = [{k: v for k, v in row.items() if k in model_guard.T3_ROW_KEYS}
+                          for row in json.loads(readme_match.group(1))['allow']]
+        self.assertEqual(readme_t3_rows, ts_rows,
+                         'fork-kit/model-guard/README.md start rows drifted from MODEL_POLICY_START_ROWS')
+
+        lock_doc = self.read_repo('docs/fork/model-policy.md')
+        lock_match = re.search(
+            r"cat > /etc/t3code/policy\.json \) <<'JSON'[^\n]*\n(.*?)\nJSON\n", lock_doc, re.S)
+        self.assertIsNotNone(lock_match, 'lock-step policy.json snippet not found in docs/fork/model-policy.md')
+        lock_val = json.loads(lock_match.group(1))['settings']['modelPolicy']['value']
+        self.assertIsNone(model_guard._t3_value_problem(lock_val))
+        self.assertIsNone(model_guard._wider_row(lock_val['allow'], hook_policy['allow']))
+        self.assertEqual(lock_val['allow'], ts_rows,
+                         'docs/fork/model-policy.md lock-step rows drifted from MODEL_POLICY_START_ROWS')
+
 
 class Command(unittest.TestCase):
     def test_a_broken_guard_blocks_with_exit_2(self):

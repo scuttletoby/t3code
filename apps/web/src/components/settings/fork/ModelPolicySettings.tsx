@@ -144,8 +144,8 @@ function AllowDialog({
           <div className="grid gap-3">
             {modelPolicyStartsFromStartRows(value) ? (
               <p className="text-xs text-muted-foreground">
-                No rows are saved, so this starts from the fork&apos;s start rows (Opus 5.5 and
-                Fable 5.2). Save them as they are, or change them first.
+                No rows are saved, so this starts from the fork&apos;s start rows (Opus 5.5, Fable
+                5.2 and Gemini 4 Neon). Save them as they are, or change them first.
               </p>
             ) : null}
             {unreadableText !== null ? (
