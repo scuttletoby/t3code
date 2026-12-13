@@ -49,7 +49,7 @@ env:
 jobs:
   plan:
     name: Plan
-    if: ${{ !inputs.smoke-only }}
+    if: ${{ github.repository_id == '1455037189' && !inputs.smoke-only }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -324,6 +324,7 @@ jobs:
     name: Consumer smoke test
     needs: [plan, guard, release]
     if: >-
+      github.repository_id == '1455037189' &&
       !cancelled() &&
       contains(fromJSON('["success", "skipped"]'), needs.plan.result) &&
       contains(fromJSON('["success", "skipped"]'), needs.guard.result) &&
@@ -424,7 +425,7 @@ jobs:
   alert:
     name: Release alert
     needs: [plan, guard, release, smoke]
-    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Two runs at once would both find no open issue and open two.
