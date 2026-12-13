@@ -233,6 +233,8 @@ class MachineFile(unittest.TestCase):
         self.write(GOOD)
         with mock.patch.object(self.mf.os, 'name', 'nt'):
             self.refused('Windows')
+            os.unlink(self.path)   # not there: missing, as on every OS (the speed hooks then run on their defaults)
+            self.assertIsNone(self.mf.read_section('heavy', self.path, os.getuid(), optional=True))
 
     def test_default_paths(self):
         self.assertEqual(mf.default_path('linux'), '/etc/fork-kit/machine.json')

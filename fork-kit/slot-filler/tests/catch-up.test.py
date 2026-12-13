@@ -20,7 +20,7 @@ UTC = datetime.timezone.utc
 TAG = 'fork-follow/pre-v9-old'
 
 FAKE_GH = r'''
-import json, os, sys
+import json, os, sys, urllib.parse
 d = os.environ["FAKE_GH_DIR"]
 args = sys.argv[1:]
 with open(os.path.join(d, "calls.jsonl"), "a") as f:
@@ -31,6 +31,13 @@ elif args[:2] == ["pr", "view"]:
     p = os.path.join(d, "comments.jsonl")
     rows = [json.loads(x) for x in open(p)] if os.path.exists(p) else []
     print(json.dumps({"comments": [{"body": r["body"]} for r in rows if r["pr"] == args[2]]}))
+elif args[:1] == ["api"] and "/actions/runs?" in args[1]:   # the run cap's count: runs.json holds created times
+    if os.path.exists(os.path.join(d, "runs-down")):
+        sys.stderr.write("HTTP 502\n")
+        sys.exit(1)
+    p = os.path.join(d, "runs.json")
+    since = urllib.parse.parse_qs(args[1].split("?", 1)[1])["created"][0].removeprefix(">=")
+    print(len([t for t in (json.load(open(p)) if os.path.exists(p) else []) if t >= since]))
 elif args[:2] == ["pr", "comment"]:
     fail = os.path.join(d, "comment-fails")   # holds how many posts fail (empty: one)
     if os.path.exists(fail):
@@ -310,6 +317,165 @@ class CatchUp(Base):
         st = self.read_state()
         self.assertEqual(st['prs']['1']['result'], 'pushed')
         self.assertEqual(st['tags'][TAG]['state'], 'done')
+
+    # --- the run cap (#1858): a catch-up pushes most open PRs at once, and each push starts CI runs ---
+    def stale(self, *numbers):
+        """A catch-up with PR 1 and these PRs, all stale and all clean to replay (PR 2 really conflicts: left out)."""
+        self.repo.catch_up()
+        for n in numbers:
+            self.repo.push_pr(n, self.repo.commit({f'f{n}.txt': f'by {n}\n'}, f'P{n}', parent=self.repo.old_main))
+        self.mergeable = {n: 'CONFLICTING' for n in (1, *numbers)}
+        self.heads = {n: self.repo.branch(f'pr{n}') for n in self.mergeable}
+        self.t0 = datetime.datetime.now(UTC).replace(microsecond=0)
+
+    def pushed(self):
+        return [n for n, head in self.heads.items() if self.repo.branch(f'pr{n}') != head]
+
+    def runs(self, at, *minutes_ago):
+        """What GitHub's runs list holds: one run created this many minutes before `at` each; None: it is down."""
+        down = os.path.join(self.gh_dir, 'runs-down')
+        if minutes_ago == (None,):
+            open(down, 'w').close()
+            return
+        if os.path.exists(down):
+            os.remove(down)
+        with open(os.path.join(self.gh_dir, 'runs.json'), 'w') as f:
+            json.dump([cu.iso(at - datetime.timedelta(minutes=m)) for m in minutes_ago], f)
+
+    def set_cap(self, cap):
+        with open(self.cfg_path) as f:
+            cfg = json.load(f)
+        with open(self.cfg_path, 'w') as f:
+            json.dump({**cfg, 'runCap': cap}, f)
+
+    def after(self, minutes):
+        return self.t0 + datetime.timedelta(minutes=minutes)
+
+    def status(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cu.main(['--config', self.cfg_path, '--status']), 0)
+        return out.getvalue()
+
+    def test_the_run_cap_holds_pushes_while_the_repository_started_enough_runs(self):
+        for runs, cap, pushed, why in (
+                ([], None, [1, 3, 4, 5], '2 PR(s) held by the run cap (0 runs in the last 10 minutes, at most 20; 0 in '
+                 'the last hour, at most 100; plus 4 push(es) of this run, 5 runs each): #6 #7, the oldest for 0 '
+                 'minutes (after 30 one goes anyway)'),
+                ([1] * 14 + [30] * 60, None, [1, 3], '(14 runs in the last 10 minutes, at most 20; 74 in the last hour'),
+                ([9] * 20, None, [], '(20 runs in the last 10 minutes, at most 20; 20 in the last hour'),
+                ([30] * 100 + [61] * 9, None, [], '(0 runs in the last 10 minutes, at most 20; 100 in the last hour'),
+                ([1] * 20, {'maxRunsPer10Minutes': 50}, [1, 3, 4, 5, 6, 7], None)):
+            with self.subTest(runs=len(runs), cap=cap):
+                self.setUp()
+                self.stale(3, 4, 5, 6, 7)
+                self.runs(self.t0, *runs)
+                if cap:
+                    self.set_cap(cap)
+                out = self.run_tool(now=self.t0)
+                self.assertEqual(self.pushed(), pushed, out)
+                self.assertEqual(len([c for c in self.calls() if c[0] == 'api']), 2)   # one count a run
+                st = self.read_state()
+                self.assertEqual(sorted(st['held']), [str(n) for n in self.heads if n not in pushed])
+                self.assertEqual(st['tags'][TAG]['state'], 'pending' if why else 'done')
+                held = [line for line in out if 'held by the run cap' in line]
+                self.assertEqual(len(held), 1 if why else 0, out)
+                self.assertIn(why or 'held: none', self.status())
+                if why:
+                    self.assertIn(why, held[0])
+
+    def test_a_pr_held_too_long_goes_anyway_one_a_run_the_oldest_first(self):
+        for runs, why in (([1] * 20, '(20 runs in the last 10 minutes'),
+                          ([None], '(its runs could not be counted: gh api repos/o/r/actions/runs?')):
+            with self.subTest(runs=len(runs)):
+                self.setUp()
+                self.stale(3, 4)
+                self.mergeable[1] = 'UNKNOWN'              # PR 1 is first held 5 minutes after the others
+                for minutes, pushed in ((0, []), (5, []), (29, []), (30, [3]), (35, [3, 4]), (40, [1, 3, 4])):
+                    self.runs(self.after(minutes), *runs)
+                    out = self.run_tool(now=self.after(minutes))
+                    self.assertEqual(self.pushed(), pushed, (minutes, out))
+                    self.mergeable = {n: 'CONFLICTING' for n in self.heads if n not in pushed}
+                    over = [line for line in out if 'goes although the run cap is reached' in line]
+                    self.assertEqual(len(over), 1 if pushed else 0, out)
+                    self.assertIn(why, '\n'.join(out))
+                    if minutes == 29:
+                        self.assertIn('the oldest for 29 minutes (after 30 one goes anyway)', self.status())
+                        self.assertIn(why, self.status())
+                st = self.read_state()
+                self.assertEqual((st['tags'][TAG]['state'], st['held'], 'runCap' in st), ('done', {}, False))
+
+    def test_the_pr_held_longest_goes_first_when_room_opens(self):
+        self.stale(3)
+        self.mergeable[1] = 'UNKNOWN'
+        self.runs(self.t0, *[1] * 20)
+        self.run_tool(now=self.t0)                         # only PR 3 is held
+        self.mergeable[1] = 'CONFLICTING'
+        self.runs(self.after(5), *[1] * 15)                # room for one push
+        self.run_tool(now=self.after(5))
+        self.assertEqual(self.pushed(), [3])
+
+    def test_a_push_past_the_cap_that_origin_refuses_leaves_the_turn_to_the_next_pr(self):
+        self.stale(3)
+        self.runs(self.t0, *[1] * 20)
+        self.run_tool(now=self.t0)
+        hook = os.path.join(self.repo.origin, 'hooks', 'update')
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        with open(hook, 'w') as f:
+            f.write('#!/bin/sh\n[ "$1" != refs/heads/pr1 ]\n')
+        os.chmod(hook, 0o755)
+        self.runs(self.after(30), *[1] * 20)
+        out = self.run_tool(now=self.after(30))
+        self.assertIn('#1: push refused', '\n'.join(out))
+        self.assertEqual(self.pushed(), [3], out)
+
+    def test_pr_mode_skips_the_run_cap(self):
+        self.stale(3)
+        self.runs(self.t0, None)
+        self.run_tool(now=self.t0)                         # the timer holds both
+        self.assertEqual(sorted(self.read_state()['held']), ['1', '3'])
+        calls = len(self.calls())
+        out = self.run_tool(now=self.after(1), only_pr=1)
+        self.assertEqual((self.code, self.pushed()), (0, [1]), out)
+        self.assertIn('#1: --pr: its push does not ask the run cap', '\n'.join(out))
+        self.assertFalse([c for c in self.calls()[calls:] if c[0] == 'api'])
+        self.assertEqual(sorted(self.read_state()['held']), ['3'])
+        self.mergeable = {3: 'UNKNOWN'}                    # exit 3 says why, to the caller too
+        self.list_prs()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cu.main(['--config', self.cfg_path, '--pr', '3']), cu.SKIPPED)
+        self.assertIn('catch-up-rebase: #3: GitHub calls it UNKNOWN', err.getvalue())
+
+    def test_a_held_pr_outlives_pending_hours_and_odd_hold_times_start_now(self):
+        self.stale()
+        self.runs(self.t0, None)
+        self.run_tool(now=self.t0)
+        path = os.path.join(self.state, 'catch-up.json')
+        late = self.after(7 * 60)
+        for held in ({'1': {'since': 'x'}}, {'1': 5}, [], {'1': {'since': cu.iso(late + datetime.timedelta(days=1))}}):
+            with self.subTest(held=held):
+                st = {**self.read_state(), 'held': held}
+                with open(path, 'w') as f:
+                    json.dump(st, f)
+                self.run_tool(now=late)                    # past pendingHours (6): still pending, not dropped
+                st = self.read_state()
+                self.assertEqual((self.pushed(), st['tags'][TAG]['state']), ([], 'pending'))
+                self.assertEqual(st['held'], {'1': {'since': cu.iso(late)}})
+        self.mergeable = {1: 'UNKNOWN'}                    # not held in this run, but the cap delayed it
+        self.run_tool(now=late)
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')
+        self.run_tool(now=late + datetime.timedelta(hours=7))
+        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')   # an UNKNOWN PR ends as before
+        self.run_tool(now=late + datetime.timedelta(hours=8))
+        self.assertNotIn('held', self.read_state())
+
+    def test_a_bad_run_cap_is_refused(self):
+        for bad in (5, {'maxRunsPerHour': 0}, {'maxRunsPer10Minutes': 101}, {'maxRunsPerHour': '40'}, {'perHour': 40},
+                    {'maxHoldMinutes': 0}, {'maxHoldMinutes': 1441}, {'maxHoldMinutes': True}):
+            self.set_cap(bad)
+            with self.subTest(bad=bad), self.assertRaises(cu.Refused):
+                cu.load_config(self.cfg_path)
 
     def test_real_conflict_queues_one_writer_with_the_files(self):
         self.repo.catch_up()

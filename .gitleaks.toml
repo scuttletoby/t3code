@@ -183,6 +183,19 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''^fork-kit/slot-filler/tests/filler\.test\.py$''']
 regexes = ['''^\x30123456789ab$''']
+
+# A fake PEM block in the named-commands test (#885, PR #1907): the test checks that a private key
+# block in a command's output is redacted. Its body is the 6 characters b3Blbn, so private-key reads
+# on over the lines between it and the next fixture's BEGIN line as one key. The first commit of that
+# pull request held it whole (a later commit builds the lines at run time); that commit stays public
+# and scanned, so it is allowed by value. Only that rule, only that file, only this exact value
+# (\x2d is the first dash of each BEGIN line, so this file does not match itself; \x0a a newline).
+[[allowlists]]
+description = "named commands test: a fake PEM block of PR #1907's first commit (#885)"
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''^apps/server/src/hostTools/hostNamed\.test\.ts$''']
+regexes = ['''^\x2d----BEGIN OPENSSH PRIVATE KEY-----\\nb3Blbn\\n-----END OPENSSH PRIVATE KEY-----\\nok",\x0a      "\[redacted\]\\nok",\x0a    \],\x0a    \["\x2d----BEGIN PRIVATE KEY-----$''']
 [[rules]]
 id = "1password-secret-key"
 description = "Uncovered a possible 1Password secret key, potentially compromising access to secrets in vaults."
