@@ -49,6 +49,7 @@ jobs:
   # Upstream drift of windows-tests.yml (see the header); the test legs run either way.
   drift:
     name: Upstream drift
+    if: github.repository_id == '1455037189'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -61,6 +62,7 @@ jobs:
 
   test:
     name: Test (${{ matrix.leg }})
+    if: github.repository_id == '1455037189'
     runs-on: windows-2025
     timeout-minutes: 120
     strategy:
