@@ -544,6 +544,25 @@ print(json.dumps(body))
         self.assertEqual(self.commits_of(self.base, merge), {'tested': merge, 'head': merge, 'base': merge})
         self.assertEqual(json.loads((self.d / 'tmp' / 'check-record-run.json').read_text()), {'id': 5})
 
+    def test_a_github_blip_on_the_run_json_or_the_upload_is_a_warning_and_no_record(self):
+        # the run JSON fetch fails: an empty run JSON (write refuses it: no record), the step passes with a warning
+        self.set_routes({'actions/runs/5/attempts/1': 'FAIL'})
+        env = {**self.env, 'GH_TOKEN': 't', 'HEAD_SHA': self.base, 'RUN_ID': '5', 'RUN_ATTEMPT': '1'}
+        r = run_bash(step('What this run tested')['run'], env, cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('::warning title=check-record::', r.stdout)
+        self.assertEqual(json.loads((self.d / 'tmp' / 'check-record-run.json').read_text()), {})
+        self.assertEqual(read_outputs(self.d / 'out')['tested'], self.base)
+        # the upload fails: the job goes on, and the next step warns
+        self.assertIs(step('Upload the record').get('continue-on-error'), True)
+        sha = step_named('Record sha256 ')
+        self.assertEqual(sha['env']['UPLOAD'], '${{ steps.upload.outcome }}')
+        self.assertEqual(step('Upload the record')['id'], 'upload')
+        for outcome, warned in (('failure', True), ('success', False), ('skipped', False)):
+            r = run_bash(sha['run'], {**self.env, 'SHA256': 'a' * 64, 'UPLOAD': outcome})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual('::warning title=check-record::the record upload failed' in r.stdout, warned, outcome)
+
     def shadow(self, plan, results):
         if plan is not None:
             (self.d / 'plan.json').write_text(json.dumps(plan))

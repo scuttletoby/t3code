@@ -2088,7 +2088,11 @@ jobs:
             head=$tested
             base=$tested
           fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" > "$RUNNER_TEMP/check-record-run.json"
+          # A failed fetch (a GitHub API blip) is no failure of this job: an empty run JSON, which write refuses.
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" > "$RUNNER_TEMP/check-record-run.json"; then
+            echo "::warning title=check-record::this run's JSON could not be read: no record is written" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo '{}' > "$RUNNER_TEMP/check-record-run.json"
+          fi
           echo "Tested $tested (head $head, base $base)."
           { echo "tested=$tested"; echo "head=$head"; echo "base=$base"; } >> "$GITHUB_OUTPUT"
 
@@ -2157,8 +2161,12 @@ jobs:
           coverage: ${{ steps.parts.outputs.coverage }}
           out: ${{ runner.temp }}/check-record/record.json
 
+      # An artifact service blip is no failure of this job (a warning): the next run's Find finds no artifact and
+      # passes this run over.
       - name: Upload the record
+        id: upload
         if: steps.write.outputs.sha256 != ''
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: check-record-${{ github.run_attempt }}
@@ -2170,7 +2178,10 @@ jobs:
       - name: Record sha256 ${{ steps.write.outputs.sha256 || 'none' }}
         env:
           SHA256: ${{ steps.write.outputs.sha256 }}
-        run: echo "Record sha256 ${SHA256:-none}"
+          UPLOAD: ${{ steps.upload.outcome }}
+        run: |
+          [[ "$UPLOAD" != failure ]] || echo "::warning title=check-record::the record upload failed: no record of this run"
+          echo "Record sha256 ${SHA256:-none}"
 
       # Shadow comparison: each part the plan would reuse, beside this run's own result for it. Never fails the job (a
       # failed part already fails fork-ci-result); a miss is an error annotation for the reuse review.
