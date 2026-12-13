@@ -62,6 +62,10 @@ finished; the next job starts from the last upload. `stop-after` with a shorter 
 write a pass. The filter above takes runs of this repository's `main` only. On a self-hosted runner the state can be a
 folder that stays on the machine instead, if no untrusted job runs there.
 
+The action needs the checkout at the workspace root (`actions/checkout` without `path`): its first step is the
+[git-clean](../git-clean/README.md) check, which refuses a missing `.git` and a git config `actions/checkout` does not
+write, before the tool runs git there.
+
 | Input        | Default    | Meaning                                                                          |
 | ------------ | ---------- | -------------------------------------------------------------------------------- |
 | `config`     | (required) | the config, a path in the checkout                                               |

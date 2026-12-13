@@ -45,6 +45,10 @@ outputs:
 runs:
   using: composite
   steps:
+    # Before any git call: a .git config that actions/checkout does not write (one an earlier job left) is refused.
+    - name: Refuse a git config actions/checkout does not write (fork-ci git-clean)
+      shell: bash
+      run: exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require
     # exec: a cancelled job's signal reaches the tool itself, which then ends the part and removes its scratch.
     - id: batch
       shell: bash

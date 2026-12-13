@@ -399,24 +399,27 @@ class Scratch(Batch):
 
 
 class Example(unittest.TestCase):
-    """The examples run through the action's own step, in a copy."""
+    """The examples run through the action's own steps, in a copy that is a git checkout."""
 
     def step(self, name):
         with open(os.path.join(HERE, 'action.yml'), encoding='utf-8') as f:
             action = yaml.safe_load(f)
-        (step,) = action['runs']['steps']
-        self.assertNotIn('${{', step['run'])
         top = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, top)
+        # A checkout, as actions/checkout leaves it: the action's first step refuses to run git without one.
         work = shutil.copytree(os.path.join(HERE, 'examples', name), os.path.join(top, 'work'))
+        subprocess.run(['git', 'init', '-q', work], check=True, stdin=subprocess.DEVNULL)
         values = {'config': 'batch.json', 'state': 'state', 'report': 'report.json'}
-        env = {k: values.get(v.removeprefix('${{ inputs.').removesuffix(' }}'),
-                             action['inputs'][v.removeprefix('${{ inputs.').removesuffix(' }}')].get('default', ''))
-               for k, v in step['env'].items()}
-        r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']], cwd=work, text=True,
-                           capture_output=True, env={**os.environ, **env, 'GITHUB_ACTION_PATH': HERE, 'RUNNER_TEMP': top,
-                                                     'GITHUB_OUTPUT': f'{top}/out', 'GITHUB_STEP_SUMMARY': f'{top}/sum'})
-        self.assertEqual(r.returncode, 0, r.stderr)
+        for step in action['runs']['steps']:
+            self.assertNotIn('${{', step['run'])
+            env = {k: values.get(v.removeprefix('${{ inputs.').removesuffix(' }}'),
+                                 action['inputs'][v.removeprefix('${{ inputs.').removesuffix(' }}')].get('default', ''))
+                   for k, v in step.get('env', {}).items()}
+            r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']], cwd=work,
+                               text=True, capture_output=True,
+                               env={**os.environ, **env, 'GITHUB_ACTION_PATH': HERE, 'RUNNER_TEMP': top,
+                                    'GITHUB_OUTPUT': f'{top}/out', 'GITHUB_STEP_SUMMARY': f'{top}/sum'})
+            self.assertEqual(r.returncode, 0, r.stderr)
         with open(f'{top}/out', encoding='utf-8') as f:
             out = dict(x.split('=', 1) for x in f.read().splitlines())
         self.assertEqual(set(out), set(action['outputs']))
