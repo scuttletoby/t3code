@@ -666,7 +666,8 @@ chmod 600 /etc/fork-fleet/launch.conf
 # defaults fit this host; add a line only to change one):
 #   JOB_MEMORY_MAX_MB   MemoryMax: above it the kernel kills the job. Empty (default): MemTotal minus RESERVE_MB,
 #                       shared by the RUNNER_USERS (each slot's share: all jobs together never reach the reserve).
-#                       Under 1024 starts nothing. Keep it at least the biggest memory_mb the pool holds.
+#                       Under 1024 starts nothing. Keep it at least the biggest memory_mb the pool holds:
+#                       python3 -I /opt/fork-fleet/fork-fleet.py --config /opt/fork-fleet/fork-fleet.json biggest --pool vm
 #   JOB_MEMORY_HIGH_MB  MemoryHigh: above it the job is slowed and its memory taken back. Empty: 90% of MemoryMax.
 #                       The pool's job_memory_mb in fork-fleet.json is this number: change both together (route
 #                       keeps a job whose memory_mb is bigger off the pool).
