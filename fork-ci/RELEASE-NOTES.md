@@ -29,6 +29,21 @@ README now asks for the record writer's own job on every event, not only on a di
 
 **Upgrade**: nothing. A caller that writes records outside a job of their own should move `write` into one.
 
+### head-check and pr-queue: another lens's clean read no longer clears a finding (#888)
+
+Only a later report of the same lens clears that lens's blocker or major (or a listed person's override, as before).
+Since ci/v82 a clean read of the head by any lens cleared every older report of another change. Where an agent's
+override stood in for the stale lens's read, the head passed though the lens that found the blocker never read the fix.
+An override still vouches for a stale read with no finding, but not for an older report with no findings section. No
+round count or rebased head is held by this. A report of an older commit with a finding that only an agent's override
+covers is now judged STALE: the gate names that lens, and T3's `lens_start` starts it on the head (before, it counted the
+override as that lens's read and started nothing, so the head waited for good). The TypeScript port (`lens_arm`,
+`lens_start`) and `review.vectors.json` follow. Still open: a later report of the same lens clears its finding whatever
+commit it names (#2028).
+
+**Upgrade**: nothing to change in a config. An open pull request that passed only this way is held until the lens that
+reported the finding reads the fixed head. Skip ci/v82 if you still pin an older release.
+
 ### pr-queue and head-check: `small_change`, no lens for a small change off the critical paths (#1966)
 
 The optional `review.small_change` (`{"max_lines": N}`) makes a change of at most N changed lines (added plus deleted,
