@@ -5,7 +5,7 @@
   t3-golive-install uninstall
   t3-golive-install self-check
 
-install copies bin/t3-golive, sbin/t3-golive-install, lib/golive/, README.md and
+install copies bin/t3-golive, bin/t3-golive-quiet, sbin/t3-golive-install, lib/golive/, README.md and
 fork-kit/common/{machine_file,kit_install}.py of one release into /usr/local/libexec/t3-golive/versions/<sha>/ (with
 MANIFEST.sha256), checks the copy (every module imports, `t3-golive --help`), switches the link `current` to it and
 links /usr/local/bin/t3-golive and /usr/local/sbin/t3-golive-install to it. An old /usr/local/bin/t3-golive that is
@@ -44,12 +44,12 @@ class GoliveInstaller(kit_install.Installer):
     LIBEXEC = '/usr/local/libexec/t3-golive'
     LINKS = {COMMAND: 'bin/t3-golive', '/usr/local/sbin/t3-golive-install': 'sbin/t3-golive-install'}
     KEEP_OLD = (COMMAND,)
-    SOURCE_FILES = ('bin/t3-golive', 'sbin/t3-golive-install', 'README.md', 'common/machine_file.py',
-                    'common/kit_install.py')
-    EXECUTABLE = frozenset({'bin/t3-golive', 'sbin/t3-golive-install'})
+    SOURCE_FILES = ('bin/t3-golive', 'bin/t3-golive-quiet', 'sbin/t3-golive-install', 'README.md',
+                    'common/machine_file.py', 'common/kit_install.py')
+    EXECUTABLE = frozenset({'bin/t3-golive', 'bin/t3-golive-quiet', 'sbin/t3-golive-install'})
     PACKAGE = 'golive'
     MODULES = ('__init__', 'back', 'check', 'coldcopy', 'config', 'handoff', 'journal', 'keptruntime', 'live',
-               'osadapter', 'prune', 'rehearse', 'strays', 'switch')
+               'osadapter', 'prune', 'quiet', 'rehearse', 'strays', 'switch')
     HELP = ('bin/t3-golive', 'switch-guard')
     SYSTEM_UID = 0          # tests only: root, as the owner of a link make_lock goes along, and of a folder it makes
                             # no lock in
