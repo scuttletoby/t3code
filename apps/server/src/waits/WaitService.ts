@@ -789,7 +789,12 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     readonly parentThreadId?: ThreadId | undefined;
     readonly input: WaitForInput;
     /** Fork (review rules): a `pr` wait for only these checks at this head (lens_start {afterCi}). */
-    readonly narrow?: { readonly checks: ReadonlyArray<string>; readonly head: string };
+    readonly narrow?: {
+      readonly checks: ReadonlyArray<string>;
+      readonly head: string;
+      /** The host of `input.pr.repository`, for a project with no remote to give it (stored as a first read's pin). */
+      readonly host?: string;
+    };
     /** Fork (review rules): what the server does once the wake is in the thread. */
     readonly action?: "lens_start";
   }) {
@@ -816,7 +821,12 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
       narrow !== undefined && valid.target.kind === "pr"
         ? {
             kind: "pr",
-            spec: { ...valid.target.spec, checks: [...narrow.checks], head: narrow.head },
+            spec: {
+              ...valid.target.spec,
+              ...(narrow.host === undefined ? {} : { host: narrow.host }),
+              checks: [...narrow.checks],
+              head: narrow.head,
+            },
           }
         : valid.target;
     // A narrowed spec the store could not read back (no check, too many, a bad head) is refused, never stored.
