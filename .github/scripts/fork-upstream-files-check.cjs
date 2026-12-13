@@ -67,12 +67,17 @@ function findUpstreamFileChanges(
     // The branch carries main's copy (e.g. it sits on the same upstream as main, reached another
     // way): it changes nothing main does not already have.
     if (head === base) continue;
+    const [mode, type, blob] = base.split(" ");
+    const now = head?.split(" ") ?? [];
+    // An approval covers a content edit only: never a mode or type change (symlink, folder) with it.
     const what =
       head === undefined
         ? "deletes or renames it"
-        : head.split(" ")[2] === base.split(" ")[2]
+        : now[2] === blob
           ? "changes its file mode"
-          : "changes it";
+          : now[0] === mode && now[1] === type
+            ? "changes it"
+            : "changes it and its file mode or type";
     if (what === "changes it" && approved.has(file)) {
       onApproved(file);
       continue;

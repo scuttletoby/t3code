@@ -45,6 +45,18 @@ test("an edit, a delete and a mode change of a listed file are refused, each nam
   assert.deepEqual(judge(["a.ts"], BASE, { ...BASE, "a.ts": "100644 blob 9" }), [
     "a.ts: this branch changes it",
   ]);
+  // An approval covers the content edit alone, not a mode or type change made with it.
+  const approved = new Set(["a.ts"]);
+  const judged = (entry) =>
+    findUpstreamFileChanges(["a.ts"], ["a.ts"], {
+      atBase: (file) => BASE[file],
+      atHead: () => entry,
+      approved,
+    });
+  assert.deepEqual(judged("100644 blob 9"), []);
+  for (const entry of ["100755 blob 9", "120000 blob 9", "040000 tree 9"]) {
+    assert.deepEqual(judged(entry), ["a.ts: this branch changes it and its file mode or type"]);
+  }
 });
 
 test("a branch that carries main's copy of a listed file is not refused", () => {
@@ -301,9 +313,31 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
     const refused = repo.check(base, deleted, undefined, { configRef: main, pr: 7 });
     assert.equal(refused.code, 1, refused.output);
     assert.ok(refused.output.includes(`- ${file}: this branch deletes or renames it`));
+    // Nor an edit made executable at the same time.
+    repo.git("checkout", "-q", "pr");
+    fs.writeFileSync(path.join(repo.dir, file), `${UPSTREAM_TREE[file]}// fork 2\n`, {
+      mode: 0o755,
+    });
+    fs.chmodSync(path.join(repo.dir, file), 0o755);
+    const chmod = repo.check(base, repo.commit({}, "edit and chmod"), undefined, {
+      configRef: main,
+      pr: 7,
+    });
+    assert.equal(chmod.code, 1, chmod.output);
+    assert.ok(chmod.output.includes(`- ${file}: this branch changes it and its file mode or type`));
     // A broken approvals file fails closed, naming it.
     repo.git("checkout", "-q", "main");
-    for (const text of ["{", approval("7"), approval(7, []), '{"approvals": {}}']) {
+    const entry = (fields) =>
+      JSON.stringify({ approvals: [{ pr: 7, files: [file], decision: "https://e", ...fields }] });
+    for (const text of [
+      "{",
+      approval("7"),
+      approval(0),
+      approval(7, []),
+      entry({ files: [""] }),
+      entry({ decision: "see the issue" }),
+      '{"approvals": {}}',
+    ]) {
       const broken = repo.commit({ [APPROVALS]: text }, "broken");
       const result = repo.check(base, head, undefined, { configRef: broken, pr: 7 });
       assert.equal(result.code, 1, text);
@@ -313,6 +347,21 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
         text,
       );
     }
+  } finally {
+    repo.done();
+  }
+});
+
+test("e2e: the test-name check still runs on the base and head after --config-ref", () => {
+  const repo = scratchRepo();
+  try {
+    const names = JSON.stringify({ roots: [".github/scripts/"], allow: {} });
+    const base = repo.commit({ ...UPSTREAM_TREE, ".github/fork-test-names.json": names }, "base");
+    const test = 'test("pr 1234 is fixed", () => {});\n';
+    const head = repo.commit({ ".github/scripts/x.test.cjs": test }, "pr");
+    const result = repo.check(base, head, undefined, { configRef: base });
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, /names a PR, issue or round/);
   } finally {
     repo.done();
   }
