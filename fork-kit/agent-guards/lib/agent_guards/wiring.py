@@ -10,6 +10,10 @@ first checks that the hook file is there, so a missing hook fails the way its ki
                          "onFailure": "block" refuses the call (without it a timed-out hook lets the call run).
   leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
                          back (an edit keeps its history).
+  overseer-guard         runs only in a session T3 marked an overseer (GATES: every other session exits at once);
+                         there it fails OPEN like the hooks below: it limits an overseer's turn, it is not a
+                         security guard, and refusing every call (replies and delegate_task too) because python3 is
+                         gone, the guard crashed or it timed out would stop the overseer altogether.
   capacity-pipe-guard,   fail OPEN: exit 1, which Claude Code shows as a hook error and then runs the call. These
   memory-index-guard,    guard mistakes, not attacks; refusing every call because a helper is gone would stop all
   bg-guard, agent-slots, work on the machine.
@@ -43,8 +47,10 @@ DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
-         'leak-guard', 'rule-guard')
+         'leak-guard', 'rule-guard', 'overseer-guard')
 CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
+# a gated hook runs only in a session whose environment carries its marker (overseer-guard: T3's server sets it)
+GATES = {'overseer-guard': ('T3CODE_THREAD_ROLE', 'overseer')}
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
 FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard',
               'rule-guard')   # run on every Bash call
@@ -60,6 +66,7 @@ WHAT_IS_LOST = {
     'batch-nudge': 'hook skipped, no batching hint',
     'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
     'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
+    'overseer-guard': 'hook skipped, an overseer\'s turn is NOT limited',
 }
 # No hook's work is cut off because a machine is slow (#1891). Claude Code needs a number, so it is one that no working
 # hook reaches: CLOSED_SECONDS for the hooks that refuse when they are cut off, OPEN_SECONDS for the ones that are
@@ -79,10 +86,13 @@ ENTRIES = (
     ('PreToolUse', POST_TOOLS_MATCHER, ['leak-guard']),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor|Read|Grep', ['rule-guard']),   # Read, Grep: secretRead (#870)
     ('PreToolUse', CREATE_ISSUE_MATCHER, ['rule-guard']),   # issueDuplicates (#1769)
+    ('PreToolUse', None, ['overseer-guard']),
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['memory-index-guard']),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', ['batch-nudge']),
-    ('UserPromptSubmit', None, ['agent-slots']),
-    ('Stop', None, ['agent-slots', 'bg-guard']),
+    ('PostToolUse', None, ['overseer-guard']),
+    ('PostToolUseFailure', None, ['overseer-guard']),
+    ('UserPromptSubmit', None, ['agent-slots', 'overseer-guard']),
+    ('Stop', None, ['agent-slots', 'bg-guard', 'overseer-guard']),
     ('SessionStart', None, ['facts-hook']),
     ('PreCompact', None, ['facts-hook']),
 )
@@ -95,16 +105,19 @@ def seconds(hook):
 def command(hook, bin_dir=BIN, python='/usr/bin/python3'):
     """The shell command of one hook's settings entry."""
     path = f'{bin_dir}/{hook}'
+    gate = GATES.get(hook)
+    # a gated hook: nothing to do (exit 0, no Python) unless the session carries its marker
+    only = f'[ "${gate[0]}" = {gate[1]} ] || exit 0; ' if gate else ''
     # f: the fast path when it is there and not empty (an older install, a missing or empty file: the hook as before)
     fast, run = ((f'f={bin_dir}/{FAST}; [ -r "$f" ] && [ -s "$f" ] || f=; ', f'{python} -IBS ${{f:+"$f"}} "$g"')
                  if hook in FAST_HOOKS else ('', f'{python} -IB "$g"'))
     if hook in CLOSED:
         run = f'{SECONDS_ENV}={CLOSED_SECONDS} {run}'
         # exit 2 is the guard's own refusal (its message says why); any other non-zero code is a failure, refused too
-        return (f'g={path}; [ -r "$g" ] && [ -s "$g" ] || {{ echo "{hook}: $g is missing or empty: {WHAT_IS_LOST[hook]}" >&2; exit 2; }}; '
+        return (f'g={path}; {only}[ -r "$g" ] && [ -s "$g" ] || {{ echo "{hook}: $g is missing or empty: {WHAT_IS_LOST[hook]}" >&2; exit 2; }}; '
                 f'{fast}{run} || {{ c=$?; [ "$c" = 2 ] || echo "{hook}: the guard failed (exit $c): the command is refused" >&2; '
                 'exit 2; }')
-    return (f'g={path}; [ -r "$g" ] || {{ echo "{hook}: $g is missing: {WHAT_IS_LOST[hook]}" >&2; exit 1; }}; '
+    return (f'g={path}; {only}[ -r "$g" ] || {{ echo "{hook}: $g is missing: {WHAT_IS_LOST[hook]}" >&2; exit 1; }}; '
             f'{fast}exec {run}')
 
 

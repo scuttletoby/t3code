@@ -19,6 +19,31 @@ export interface OverseerSettings {
   readonly assistant: { readonly enabled: boolean };
 }
 
+/** The env marker of a Claude process opened by a thread holding a role; agent-guards reads it. */
+export const THREAD_ROLE_ENV = "T3CODE_THREAD_ROLE";
+
+/** The threads whose live Claude process opened holding a role (bounded like the T3 tool sets). */
+const openedOverseers = new Set<ThreadId>();
+
+/** Records the role the thread's new process opens with; called as its options are read. */
+export const keepOpenedRole = (threadId: ThreadId, role: RoleQuestionRole | undefined) => {
+  openedOverseers.delete(threadId);
+  if (role === undefined) return;
+  openedOverseers.add(threadId);
+  for (const oldest of openedOverseers) {
+    if (openedOverseers.size <= MAX_T3_TOOL_SETS) break;
+    openedOverseers.delete(oldest);
+  }
+};
+
+/**
+ * The marker for the env of the thread's opening process: `overseer`, or unset, so a server that
+ * inherited the marker never passes it to a thread without a role.
+ */
+export const threadRoleEnv = (threadId: ThreadId): Record<string, string | undefined> => ({
+  [THREAD_ROLE_ENV]: openedOverseers.has(threadId) ? "overseer" : undefined,
+});
+
 /** T3's tools that can hold a turn, and what an overseer does instead of each. */
 const INSTEAD = {
   t3_thread_wait:
@@ -148,6 +173,7 @@ export const withOverseerThreads = Effect.fnUntraced(function* (
   const note = opened === null ? undefined : firstPromptContextHooks(overseerSessionNote(opened));
   return {
     ...plan,
+    ...(opened === null ? {} : { overseer: opened }),
     options: {
       ...plan.options,
       hooks: {
