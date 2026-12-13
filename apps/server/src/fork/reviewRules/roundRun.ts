@@ -2,6 +2,7 @@
  * Fork: review rounds part 2: after a lens report, the round step (roundStep.ts) goes out once, as one record
  * (roundSends.ts) with one receiver. A pull request's steps take turns only for a read and one try, never a pause;
  * a waiting send reads the head again about once a minute (and before a relay) and drops itself when the head moved. `resume` sends what a restart left pending.
+ * An `arm` step runs lens_arm for the parent first (`arm` in the world), and the parent hears only when nothing was armed.
  */
 import { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -39,6 +40,24 @@ export interface RoundRunnerWorld {
   readonly headOf: (record: RoundSendRecord) => Effect.Effect<string | null, LensReadError>;
   /** How many tries go between two head reads of one waiting send (the slot check itself is local, every try). */
   readonly headEvery: number;
+  /**
+   * lens_arm for the parent, run by T3 when the step says `arm` (lensStartServer.ts): the parent is told only when it
+   * did not arm, with why. Absent: the parent is told to call lens_arm, as before.
+   */
+  readonly arm?: (args: RoundArmRequest) => Effect.Effect<RoundArmAnswer>;
+}
+
+export interface RoundArmRequest {
+  readonly projectId: string;
+  readonly pr: number;
+  readonly head: string;
+  readonly parent: ThreadId;
+}
+
+/** `armed`: auto-merge is on for the head. Not armed: `why` says what lens_arm (or the parent's thread) answered. */
+export interface RoundArmAnswer {
+  readonly armed: boolean;
+  readonly why: string;
 }
 
 export interface RoundSend {
@@ -78,12 +97,15 @@ const ownerText = (step: Extract<RoundStep, { kind: "owner" }>) =>
   `Review rounds on #${step.pr}${step.head === null ? "" : ` (head ${short(step.head)})`} need you: ${step.reason}. ` +
   "T3 sends nothing more for this head and reason; decide the next step.";
 
-const armText = (step: Extract<RoundStep, { kind: "arm" }>) =>
+/** `tried`: why T3 did not arm it for the parent (the parent decides); absent: the parent calls lens_arm. */
+const armText = (step: Extract<RoundStep, { kind: "arm" }>, tried?: string) =>
   `Review round ${step.round} on #${step.pr}: every lens read head ${short(step.head)}, no blocker or major is open, ` +
   (step.ci === "green"
     ? "and CI is green. "
     : "and the config names no head check, so T3 does not know CI (lens_arm reads the required checks). ") +
-  `Call lens_arm for #${step.pr} with head ${step.head}.`;
+  (tried === undefined
+    ? `Call lens_arm for #${step.pr} with head ${step.head}.`
+    : `T3 did not arm #${step.pr} at head ${step.head} for you: ${tried} Decide the next step.`);
 
 const redText = (step: Extract<RoundStep, { kind: "ci" }>) =>
   `Review round ${step.round} on #${step.pr}: every lens read head ${short(step.head)} and no blocker or major is ` +
@@ -255,8 +277,13 @@ export function makeRoundRunner(world: RoundRunnerWorld) {
         const records = yield* world.store.list;
         const known = records.find((record) => record.key === draft.key);
         if (known !== undefined) {
-          // Sent, or dropped for a moved head: done. Pending (a loop that was lost) or failed: tried again.
-          if (known.state === "sent" || known.state === "dropped" || running.has(known.key)) {
+          // Sent, armed by T3, or dropped for a moved head: done. Pending (a loop that was lost) or failed: tried again.
+          if (
+            known.state === "sent" ||
+            known.state === "dropped" ||
+            known.state === "armed" ||
+            running.has(known.key)
+          ) {
             return { step, record: null };
           }
           const again = { ...known, state: "pending" } as const;
@@ -317,8 +344,31 @@ export function makeRoundRunner(world: RoundRunnerWorld) {
         return { step, record };
       }),
     );
-    if (taken.record !== null) yield* drive(taken.record, sent, false);
-    return { step: taken.step, sent } satisfies RoundRunOutcome;
+    const step = taken.step;
+    let record = taken.record;
+    if (record !== null && step?.kind === "arm" && world.arm !== undefined) {
+      // Outside the pull request's lock: lens_arm may wait for re-runs. `running` keeps a second report off this key.
+      const answer = yield* world
+        .arm({ projectId: args.projectId, pr: args.pr, head: step.head, parent: args.parent })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.succeed({
+              armed: false,
+              why: `lens_arm stopped: ${String(cause).slice(0, 300)}.`,
+            }),
+          ),
+        );
+      if (answer.armed) {
+        running.delete(record.key);
+        yield* Effect.logInfo(`review rounds: ${record.key}: armed by T3 (${answer.why})`);
+        yield* save({ ...record, state: "armed" });
+        return { step, sent } satisfies RoundRunOutcome;
+      }
+      record = { ...record, text: armText(step, answer.why) };
+      yield* save(record);
+    }
+    if (record !== null) yield* drive(record, sent, false);
+    return { step, sent } satisfies RoundRunOutcome;
   });
 
   /**
