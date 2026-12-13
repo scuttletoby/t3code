@@ -113,6 +113,8 @@ export interface SlotThread {
 export interface RunningAgent {
   readonly threadId: string;
   readonly instanceId: string;
+  /** The thread's active run: another id is another run of the same thread. */
+  readonly runId?: string;
 }
 
 /**
@@ -129,7 +131,11 @@ export function runningAgents(
     if (thread.activeRunId === null || thread.blockedOnThreadWait === true) continue;
     if (thread.id === callerThreadId || seen.has(thread.id)) continue;
     seen.add(thread.id);
-    running.push({ threadId: thread.id, instanceId: thread.providerInstanceId });
+    running.push({
+      threadId: thread.id,
+      instanceId: thread.providerInstanceId,
+      runId: thread.activeRunId,
+    });
   }
   return running;
 }

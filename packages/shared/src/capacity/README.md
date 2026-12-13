@@ -47,10 +47,13 @@ A piece is admitted, in this order:
      (`minPercent` of its kind's start cost, the lowest cost it can learn), and the `growthRoom.keptGrowths`
      largest rests of the debts.
    - An agent start keeps `max(growthRoom.keptGrowths, ceil(n / growthRoom.agentsPerKeptGrowth))` rests, `n` the
-     live agents, so the room does not grow with the agent count. Beside it an agent keeps its whole debt unless it
+     live agents: past `keptGrowths * agentsPerKeptGrowth` agents the room grows by one kept rest per
+     `agentsPerKeptGrowth` more. Beside it an agent keeps its whole debt unless it
      is settled: its demand is a trusted reading and its `runSeconds` is at least `growthRoom.agentSettledSeconds`.
      A fan-out read seconds after its start sits at boot memory and still grows; a reading without a run time (the
-     server's unread agents, another user's) is never settled.
+     server's unread agents, another user's) is never settled. The server's `runSeconds` is the time since the
+     agent's demand was first read in its current run (any running agent; a new run of the thread starts over);
+     the kit's is its own agent scope's age.
 
    Unused is `mb - useMb`, without `owedMb` taken off: this piece does not pay most debts, so they free no
    reservation. If more agents do grow in full, they grow into the margin and then into swap; the pressure level
