@@ -26,14 +26,14 @@ level: it is judged, and a systemMessage names the cause.
    id with every character other than letters, digits, `.`, `_`, `-` and `:` made `_`). Each open item is a line
    `- [ ] <item> | wake: <kind>:<ref>`. Done items are `- [x] ...`; any other line is a note.
 
-   | Wake           | Fires when                        | Checked                                                                                                                                                                             |
-   | -------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `owner`        | the owner answers                 | no                                                                                                                                                                                  |
-   | `agent:<name>` | a delegated agent reports back    | no                                                                                                                                                                                  |
-   | `thread:<id>`  | another thread messages this one  | no                                                                                                                                                                                  |
-   | `watch:#<pr>`  | T3's watch of that pull request   | only that the pull request is still open: T3 has no route that lists a thread's watched pull requests, so the agent names its `watch_pull_request` here; it covers `#<pr>` (rule 2) |
-   | `wait:<id>`    | a T3 wait sends its message       | the wait list must show it `waiting` (or `delivering`, `firing`)                                                                                                                    |
-   | `bg:<task>`    | a background command or task ends | a PID that runs, or a process holding `…/<task>.output` open, or a process whose command line has `<task>` as a word (a unit or session name)                                       |
+   | Wake           | Fires when                        | Checked                                                                                                                                                                                                                                                                                                                                   |
+   | -------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `owner`        | the owner answers                 | no                                                                                                                                                                                                                                                                                                                                        |
+   | `agent:<name>` | a delegated agent reports back    | no                                                                                                                                                                                                                                                                                                                                        |
+   | `thread:<id>`  | another thread messages this one  | no                                                                                                                                                                                                                                                                                                                                        |
+   | `watch:#<pr>`  | T3's watch of that pull request   | only that the pull request is still open: T3 has no route that lists a thread's watched pull requests, so the agent names its `watch_pull_request` here; it covers `#<pr>` (rule 2)                                                                                                                                                       |
+   | `wait:<id>`    | a T3 wait sends its message       | the wait list must show it `waiting` (or `delivering`, `firing`)                                                                                                                                                                                                                                                                          |
+   | `bg:<task>`    | a background command or task ends | a PID that runs, or a process holding `…/<task>.output` open, or a process whose command line has `<task>` as a word (a unit or session name), or an in-process agent of this session (`<task>` = its agent id) whose meta file is not finished, whose end is not in the transcript and that wrote since this Claude Code process started |
 
    A line whose every wake can no longer fire blocks too: a `wait:` that was delivered, dropped or is not in the
    list, a `bg:` that is gone (the reason says whether its `<task-notification>` is in the transcript or no result
@@ -225,7 +225,7 @@ tells the orchestrator. `turn-end-guard watchdog --dry-run` prints what it would
   longer open is caught; a watch dropped (`unwatch_pull_request`) on a pull request still open is not. A dead one
   clears its item, also a pull request named as `#<n>`.
 - The owed-work check is a phrase list, not a reader: a promise in other words ("will send later") is missed (the
-  other checks still run), and a running child counts only as an `agent:` ledger line or a wait.
+  other checks still run), and a running child counts only as an `agent:` or `bg:<agent id>` ledger line or a wait.
 - The watchdog sees only waits in a project's wait list: a wait T3 pruned (past its kept hours) or a wait record
   without an end time (an older T3) is left to the hook's next stop.
 

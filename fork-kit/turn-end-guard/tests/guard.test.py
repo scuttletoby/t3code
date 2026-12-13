@@ -259,16 +259,20 @@ class Guard(unittest.TestCase):
         self.blocked(session='s2')                             # another session: its own count starts at one
         self.assertIn('ESCALATED', self.stop(active=True)['systemMessage'])
 
-    def fake_proc(self, chain):
-        """A /proc of the hook's own process (this test's pid) and the given ancestors [(pid, comm, environ)]."""
+    def fake_proc(self, chain, started=0):
+        """A /proc of the hook's own process (this test's pid) and the given ancestors [(pid, comm, environ)]; each
+        process started `started` seconds after boot, and the machine booted at the epoch."""
         proc = os.path.join(self.root, 'proc')
+        os.makedirs(proc, exist_ok=True)
+        with open(os.path.join(proc, 'stat'), 'w') as f:
+            f.write('cpu 0 0 0\nbtime 0\n')
         rows = [(os.getpid(), 'python3', {'T3CODE_THREAD_ID': THREAD, 'CLAUDECODE': '1'})] + chain
         for i, (pid, comm, env) in enumerate(rows):
             d = os.path.join(proc, str(pid))
             os.makedirs(d)
             ppid = rows[i + 1][0] if i + 1 < len(rows) else 1
             with open(os.path.join(d, 'stat'), 'w') as f:
-                f.write(f'{pid} ({comm}) S {ppid} 0 0')
+                f.write(f'{pid} ({comm}) S {ppid} 0 0' + ' 0' * 15 + f' {int(started * os.sysconf("SC_CLK_TCK"))}')
             with open(os.path.join(d, 'comm'), 'w') as f:
                 f.write(comm + '\n')
             with open(os.path.join(d, 'cmdline'), 'wb') as f:
@@ -277,10 +281,11 @@ class Guard(unittest.TestCase):
                 f.write(b''.join(f'{k}={v}'.encode() + b'\0' for k, v in env.items()))
         return proc
 
-    def decide_in(self, proc):
+    def decide_in(self, proc, **event):
         self.config(repo=None, author=None)
         env = {'HOME': self.home, 'T3CODE_THREAD_ID': THREAD}
-        return guard.decide({'session_id': 's1', 'stop_hook_active': False}, env, paths=guard.Paths(env, proc=proc))
+        return guard.decide(dict({'session_id': 's1', 'stop_hook_active': False}, **event), env,
+                            paths=guard.Paths(env, proc=proc))
 
     def test_a_claude_session_started_inside_the_thread_is_not_judged(self):
         self.ledger('- [ ] the orchestrator item\n')
@@ -322,6 +327,28 @@ class Guard(unittest.TestCase):
         self.ledger('- [ ] read it | wake: bg:b7x9k2\n')
         self.assertIn('bg b7x9k2 has ended and its result is in this conversation',
                       self.blocked(transcript=transcript))
+
+    def test_a_bg_wake_naming_an_in_process_agent_lives_while_it_runs_in_this_process(self):
+        session = os.path.join(self.root, 'project', 's1')
+        os.makedirs(os.path.join(session, 'subagents'))
+        transcript = session + '.jsonl'
+        open(transcript, 'w').close()
+        for ref, meta, age in (('a1running', {}, 0), ('a2restart', {}, 1000), ('a3finished', {'finished': True}, 0)):
+            path = os.path.join(session, 'subagents', f'agent-{ref}.meta.json')
+            with open(path, 'w') as f:
+                json.dump(dict({'requestShape': 'background'}, **meta), f)
+            os.utime(path, (time.time() - age,) * 2)
+        top = {'T3CODE_THREAD_ID': THREAD}
+        proc = self.fake_proc([(900, 'sh', dict(top, CLAUDECODE='1')), (903, 'claude', top),
+                               (904, 'node-MainThread', {})], started=time.time() - 100)
+        self.ledger('- [ ] read the lens | wake: bg:a1running\n')
+        self.assertIsNone(self.decide_in(proc, transcript_path=transcript))
+        self.ledger('- [ ] read the lens | wake: bg:a1running\n- [ ] old | wake: bg:a2restart\n'
+                    '- [ ] done | wake: bg:a3finished\n')
+        reason = self.decide_in(proc, transcript_path=transcript)['reason']
+        self.assertNotIn('a1running', reason)
+        for ref in ('a2restart', 'a3finished'):     # written before this process started, or finished
+            self.assertIn(f'bg {ref} is an in-process agent of this session that no longer runs', reason)
 
     def test_gh_down_warns_and_is_asked_once_a_minute(self):
         self.prs([42])

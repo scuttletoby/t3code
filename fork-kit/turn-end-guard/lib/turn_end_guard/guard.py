@@ -508,6 +508,54 @@ def result_posted(transcript, ref):
     return f'<task-id>{ref}</task-id>'.encode() in tail
 
 
+AGENT_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
+
+
+def subagent_meta(transcript, ref):
+    """The meta file of in-process subagent `ref` of this session (a native `Agent` child: Claude Code keeps
+    …/<session>/subagents/agent-<id>.meta.json beside the session's transcript), or None."""
+    if not transcript or not transcript.endswith('.jsonl') or not AGENT_ID.fullmatch(ref):
+        return None
+    meta = os.path.join(transcript[:-len('.jsonl')], 'subagents', f'agent-{ref}.meta.json')
+    return meta if os.path.isfile(meta) else None
+
+
+def claude_started(paths):
+    """When the nearest Claude Code process above the hook started (seconds since the epoch), or None."""
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f'{paths.proc}/{pid}/stat') as f:
+                fields = f.read().rsplit(')', 1)[1].split()
+            if is_claude(paths, pid):
+                with open(f'{paths.proc}/stat') as f:
+                    btime = next(int(line.split()[1]) for line in f if line.startswith('btime '))
+                return btime + int(fields[19]) / os.sysconf('SC_CLK_TCK')
+            pid = int(fields[1])
+        except (OSError, IndexError, ValueError, StopIteration):
+            return None
+    return None
+
+
+def subagent_running(paths, transcript, ref):
+    """In-process subagent `ref` of this session still runs: its meta file does not say finished, no notice of its
+    end is in the transcript, and it wrote after this Claude Code process started (an agent of an earlier process,
+    before a restart or reboot, ended with it). Unknown start: not running."""
+    meta = subagent_meta(transcript, ref)
+    if not meta:
+        return False
+    try:
+        with open(meta, encoding='utf-8') as f:
+            if json.load(f).get('finished') is True:
+                return False
+        written = max(os.stat(p).st_mtime for p in (meta, meta[:-len('.meta.json')] + '.jsonl') if os.path.exists(p))
+    except (OSError, ValueError, AttributeError):
+        return False
+    started = claude_started(paths)
+    return started is not None and written >= started and not result_posted(transcript, ref)
+
+
 def my_chain(paths):
     out, pid = set(), os.getpid()
     while pid > 1 and pid not in out:
@@ -652,7 +700,9 @@ def judge(thread, project, paths, event, now, check_owed=True):
         if ref in bg_cached:
             return bg_cached[ref]
         if ref not in bg_new:
-            bg_new[ref] = bg_alive(paths, ref, procs)
+            alive = bg_alive(paths, ref, procs)
+            bg_new[ref] = True if alive is not True and subagent_running(
+                paths, event.get('transcript_path'), ref) else alive
         return bg_new[ref]
 
     covered_by_ledger, live_lines = set(), 0
@@ -693,8 +743,11 @@ def judge(thread, project, paths, event, now, check_owed=True):
                     bg_unknown.append(ref)
                 if alive is not False:
                     break                       # running, or not known in time: never blocks (warned below)
+                transcript = event.get('transcript_path')
                 dead.append(f'bg {clip(ref, 60)} has ended and its result is in this conversation' if result_posted(
-                    event.get('transcript_path'), ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
+                    transcript, ref) else f'bg {clip(ref, 60)} is an in-process agent of this session that no longer '
+                    'runs (it ended, or this session restarted) and no result reached you' if subagent_meta(
+                    transcript, ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
             else:
                 break                           # owner, agent:, thread:, an open watch: are taken on trust (README)
         else:
