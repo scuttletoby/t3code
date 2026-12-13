@@ -116,10 +116,15 @@ workflow with a pin that contains this adopter, or bump an older pin manually wi
 `project pin` shows the update plan. `project pin --write` updates the index, matching fork workflow pins, and the blob
 IDs in `.github/fork-ci.json` if the project uses that file. A project that keeps the fork CI commit in other files too
 (a `.github/checkout-state.json` `uses:` entry, review-kit links in `.github/lenses/*.md` or a review skill) lists them
-in the index's `pinFiles` (paths or globs), and the update moves them with the rest: in each fork reference
-(`<fork>/<path>@<sha>`, `<fork>/blob/<sha>/...`) the old sha becomes the new one, and the old tag on that line the new
-tag. Other text stays. The update refuses a pattern that names no file, a listed file with no fork reference, and one
-pinned to a third sha. The scheduled update runs the pinned release's `project.py`, so add `pinFiles` once the pin is at
+in the index's `pinFiles` (paths or globs), and the update moves them with the rest. A fork reference is
+`<fork>/<path>@<version>` or a link `<fork>/blob/<version>/...` (or `/tree/`), the version a `ci/vN` tag, a sha or a
+short sha. On each line that holds one, the old tag becomes the new tag and the old sha, or a prefix of it, the new sha
+cut to the same length, as the review gate's pin-only check reads a link line. A loose tag or sha belongs to the
+nearest reference before it (else after it): one that belongs to another repository's reference stays, as do other
+text and the line ends. The update refuses a pattern that names no file, a listed file that is not UTF-8 or holds no
+fork reference, and one pinned to a third tag or sha. In `check`, each fork reference must be at the index's pin, and
+on its line the loose tags must include the index's tag (an older tag there is history) and the loose shas the index's
+sha or a prefix of it. The scheduled update runs the pinned release's `project.py`, so add `pinFiles` once the pin is at
 a release that knows the key (`project check` refuses it otherwise). `project pin --open-pr` is the scheduled
 workflow's entry point. It uses the project checkout's Git credentials, and expects a clean checkout at the current
 default branch tip.

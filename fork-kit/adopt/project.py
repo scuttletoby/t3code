@@ -111,9 +111,8 @@ def parse_index(raw):
     if not isinstance(patterns, list) or len(set(map(str, patterns))) != len(patterns):
         raise TemplateError('pinFiles must list distinct project-relative paths or globs')
     for pattern in patterns:
-        relative_path(pattern)
-        if pattern in (INDEX, PIN_FILE) or pattern.startswith('.github/workflows/'):
-            raise TemplateError(f'pinFiles: {pattern} is updated by its own rule; leave it out')
+        if own_rule(relative_path(pattern)):
+            raise TemplateError(f'pinFiles: {pattern} is moved by its own rule or is Git\'s; leave it out')
     return raw
 
 
@@ -329,7 +328,8 @@ def write_files(root, files, *, create=False):
     for name, value in files.items():
         path = location(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='', dir=path.parent,
+                                         delete=False) as handle:
             temp = Path(handle.name)
             try:
                 handle.write(value)
@@ -404,54 +404,98 @@ def workflow_pins(root, repo):
         yield name, location(root, name).read_text(encoding='utf-8'), refs
 
 
+def own_rule(name):
+    """True for a path the pin update moves by its own rule (the index, the pin file, a workflow) or never touches
+    (.git). Case is ignored, as on a case-insensitive disk."""
+    folded = name.casefold()
+    return (folded in (INDEX.casefold(), PIN_FILE.casefold()) or folded.startswith('.github/workflows/')
+            or '.git' in folded.split('/'))
+
+
 def pin_files(root, index):
-    """The files the index's pinFiles name (each a path or glob), as {name: text}. Files the pin update moves by its
-    own rule are left out. A pattern that names no file is refused, so a moved or misspelt entry is never skipped."""
-    own = {INDEX, PIN_FILE}
+    """The files the index's pinFiles name (each a path or glob), as {name: text}, line ends as on disk. Files the pin
+    update moves by its own rule are left out. A pattern that names no file is refused, so a moved or misspelt entry is
+    never skipped."""
     files = {}
     for pattern in index.get('pinFiles', []):
         names = sorted(name for path in root.glob(pattern) if path.is_file()
-                       and '.git' not in (name := path.relative_to(root).as_posix()).split('/')
-                       and name not in own and not name.startswith('.github/workflows/'))
+                       and not own_rule(name := path.relative_to(root).as_posix()))
         if not names:
             raise TemplateError(f'pinFiles: {pattern} names no file. Fix or remove the entry.')
         for name in names:
-            files[name] = location(root, name).read_text(encoding='utf-8')
+            try:
+                files[name] = location(root, name).read_bytes().decode('utf-8')
+            except UnicodeDecodeError:
+                raise TemplateError(f'pinFiles: {name} (from {pattern}) is not UTF-8 text') from None
     return files
 
 
-def fork_refs(repo):
-    """A reference to the fork at a commit outside a workflow `uses:` line: `<repo>/<path>@<sha>` (a checkout-state
-    entry) or a link `<repo>/blob/<sha>/<path>`. Group 1 is the sha."""
-    return re.compile(rf'(?<![A-Za-z0-9_.-]){re.escape(repo)}(?=[/@])[^\s"\'<>()\[\]@]*?[@/]([0-9a-f]{{40}})'
-                      r'(?![0-9a-f])')
+# A reference to a repository at a version: `<owner>/<name>/<path>@<version>` (a checkout-state entry) or a link
+# `<owner>/<name>/blob/<version>/...`. The version is a ci/vN tag, a full sha or a short one (7 or more hex digits, at
+# least one a letter, so an issue number is no version).
+REPO_REF = re.compile(r'(?<![A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)(?=[/@])[^\s"\'<>()\[\]@]*?[@/]'
+                      r'(ci/v[1-9][0-9]{0,8}|[0-9a-f]{40}|(?=[0-9]*[a-f])[0-9a-f]{7,39})(?![0-9A-Za-z])')
+# A tag or a sha (or a prefix of one) anywhere on a line: a whole token each, as the review gate's link_line reads them.
+PIN_TOKEN = re.compile(r'(?<![A-Za-z0-9])(?:ci/v[1-9][0-9]{0,8}|[0-9a-f]{7,40})(?![0-9A-Za-z])')
 
 
-def tag_word(tag):
-    return re.compile(rf'(?<![A-Za-z0-9_.-]){re.escape(tag)}(?![0-9])')
+def move_tag(text, old, new):
+    """`text` with each whole ci/vN token equal to `old` moved to `new` (ci/v20 is never read as ci/v2, and a rerun
+    never moves ci/v7 to ci/v744)."""
+    return PIN_TOKEN.sub(lambda m: new if m[0] == old else m[0], text)
+
+
+def line_pins(line, repo):
+    """(refs, loose) spans on one line: the versions of `repo`'s references, and the loose tag and sha tokens that
+    belong to them (each belongs to the nearest reference before it, else the one after it). Another repository's
+    references, and the loose tokens that belong to them, are left out. A line without a `repo` reference has neither.
+    Repository names are compared without case, as GitHub does."""
+    matches = [(m, m[1].casefold() == repo.casefold()) for m in REPO_REF.finditer(line)]
+    ours = [m.span(2) for m, mine in matches if mine]
+    if not ours:
+        return [], []
+    refs = [(m.start(), m.end(), mine) for m, mine in matches]
+    loose = []
+    for token in PIN_TOKEN.finditer(line):
+        if any(start <= token.start() < end for start, end, _ in refs):
+            continue
+        before = [ref for ref in refs if ref[1] <= token.start()]
+        owner = before[-1] if before else next(ref for ref in refs if ref[0] >= token.end())
+        if owner[2]:
+            loose.append(token.span())
+    return ours, loose
 
 
 def move_pin_file(name, text, old, new):
-    """A pinFiles file with every fork reference at the old sha moved to the new one, and the old tag moved on those
-    lines only (a tag in other text stays). A file without a reference, or with one at another sha, is refused."""
-    refs = fork_refs(old['repo'])
-    shas = [match[1] for match in refs.finditer(text)]
-    if not shas:
-        raise TemplateError(f'{name} (pinFiles) holds no {old["repo"]} pin. Fix or remove the entry.')
-    if any(sha not in (old['sha'], new['sha']) for sha in shas):
-        raise TemplateError(f'{name} has a different fork CI pin. Reconcile it before updating the index.')
-    lines = []
+    """A pinFiles file with the pin moved on each line that holds a fork reference: the old tag becomes the new one and
+    the old sha, or a prefix of it, the new sha cut to the same length (the review gate's link_line). Other text,
+    another repository's references and the line ends stay. A file without a fork reference, or with one at another
+    tag or sha, is refused."""
+    found, lines = False, []
     for line in text.splitlines(keepends=True):
-        if refs.search(line):
-            line = refs.sub(lambda m: m[0][:m.start(1) - m.start()] + new['sha'], line)
-            line = tag_word(old['tag']).sub(new['tag'], line)
+        ours, loose = line_pins(line, old['repo'])
+        for start, end in ours:
+            version = line[start:end]
+            if version not in (old['tag'], new['tag']) and not any(p['sha'].startswith(version) for p in (old, new)):
+                raise TemplateError(f'{name} has a different fork CI pin. Reconcile it before updating the index.')
+            found = True
+        for start, end in sorted(ours + loose, reverse=True):
+            token = line[start:end]
+            if token == old['tag']:
+                line = line[:start] + new['tag'] + line[end:]
+            elif not token.startswith('ci/v') and old['sha'].startswith(token):
+                line = line[:start] + new['sha'][:len(token)] + line[end:]
         lines.append(line)
+    if not found:
+        raise TemplateError(f'{name} (pinFiles) holds no {old["repo"]} pin. Fix or remove the entry.')
     return ''.join(lines)
 
 
 def pin_disagreements(root, index):
     """Each (file, found, expected) whose fork CI sha or tag is not the index's: workflow `uses:` pins, the scheduled
-    workflow's runtime checkout, the pin file and the pinFiles references. Offline."""
+    workflow's runtime checkout (while the pin is scheduled), the pin file and the pinFiles references. On a pinFiles
+    line each reference must be at the index's pin, and its loose tags must include the index's tag (an older tag in
+    the text is history) and its loose shas the index's sha or a prefix of it. Offline."""
     pin = index['forkCi']
     found = []
 
@@ -465,20 +509,39 @@ def pin_disagreements(root, index):
     for name, text, refs in workflow_pins(root, pin['repo']):
         for match in refs.finditer(text):
             compare(name, match[2], (tags.search(match[3]) or [None])[0])
-        if name == PIN_WORKFLOW:
+        if name == PIN_WORKFLOW and pin.get('scheduled', True):
             for match in re.finditer(r"^[ \t]*ref:[ \t]*'([0-9a-f]{40})'[ \t]*#[ \t]*(ci/v[1-9][0-9]*)", text, re.M):
                 compare(name, match[1], match[2])
     if location(root, PIN_FILE).exists():
         cfg = load_json(root / PIN_FILE)
-        cfg = cfg if isinstance(cfg, dict) else {}
-        compare(PIN_FILE, cfg.get('sha'), cfg.get('tag'))
-    refs = fork_refs(pin['repo'])
+        if not isinstance(cfg, dict):
+            found.append((PIN_FILE, 'no JSON object', 'a repo, tag and sha'))
+        else:
+            for key in ('repo', 'tag', 'sha'):
+                if cfg.get(key) != pin[key]:
+                    value = cfg[key] if isinstance(cfg.get(key), str) else f'no {key}' if key not in cfg else \
+                        f'{key} {json.dumps(cfg[key])}'
+                    found.append((PIN_FILE, value, pin[key]))
     for name, text in pin_files(root, index).items():
-        if not refs.search(text):
-            found.append((name, f'no {pin["repo"]} pin', pin['sha']))
+        held = False
         for line in text.splitlines():
-            for match in refs.finditer(line):
-                compare(name, match[1], (tags.search(line) or [None])[0])
+            ours, loose = line_pins(line, pin['repo'])
+            held = held or bool(ours)
+            for start, end in ours:
+                version = line[start:end]
+                if version.startswith('ci/v'):
+                    compare(name, None, version)
+                elif not pin['sha'].startswith(version):
+                    found.append((name, version, pin['sha']))
+            loose_tags = [line[s:e] for s, e in loose if line.startswith('ci/v', s)]
+            if loose_tags and pin['tag'] not in loose_tags:
+                found.append((name, loose_tags[0], pin['tag']))
+            loose_shas = [line[s:e] for s, e in loose if not line.startswith('ci/v', s)
+                          and re.search('[a-f]', line[s:e])]
+            if loose_shas and not any(pin['sha'].startswith(sha) for sha in loose_shas):
+                found.append((name, loose_shas[0], pin['sha']))
+        if not held:
+            found.append((name, f'no {pin["repo"]} pin', pin['sha']))
     return list(dict.fromkeys(found))
 
 
@@ -494,7 +557,7 @@ def upgrade_files(root, index, new, gh):
             if original.count(old_checkout) + original.count(new_checkout) != 1:
                 raise TemplateError(f'{name} has a different runtime checkout. Reconcile it before updating the pin.')
             updated = original.replace(old_checkout, new_checkout, 1)
-        updated = refs.sub(lambda m: m[1] + new['sha'] + m[3].replace(old['tag'], new['tag']), updated)
+        updated = refs.sub(lambda m: m[1] + new['sha'] + move_tag(m[3], old['tag'], new['tag']), updated)
         if original != updated:
             files[name] = updated
     if location(root, PIN_FILE).exists():
