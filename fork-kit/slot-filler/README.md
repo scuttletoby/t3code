@@ -535,7 +535,7 @@ and writing nothing, unless one of these holds:
   `wake.reconcileSeconds` (300) while nothing does, which finds whatever an event missed.
 
 The last finished run is in `stateDir/wake.json`, and `slot-filler status` prints the next time. A run that stopped
-half-way, or that T3 did not answer, records nothing, so the next tick runs. So does a missing or broken file, one
+half-way, or that T3 did not answer, leaves no record, so the next tick runs. So does a missing or broken file, one
 from the future (the clock was set back), and a change made while the run was going. Plain `slot-filler run` always
 runs, as before, and leaves the file alone. With `idleAlarm.passes` 3 an idle alarm comes after about three minutes
 instead of 45 seconds.
@@ -872,9 +872,11 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   is idle or the slots are full by now), or starts it now. So a start is never lost and never doubled. Only `request_rejected` (T3 refused that id for good) gets a new id;
   its backoff count stays.
 - **An item cancelled or deleted while its start has no answer:** T3 may have made its task, so the marker stays and
-  the request is only looked up (`lookupOnly`), never started. A task found is recorded in `started/` as any other. When
-  none shows up within 15 minutes of the start, the marker is dropped (not while its machine is offline). Until then
-  `add` refuses that id as in flight, so the same work never gets a second request id.
+  the request is only looked up (`lookupOnly`), never started. A task found is recorded in `started/` as any other. The
+  marker is dropped when T3 clearly answers that the request has no task, 15 minutes or more after the last real start
+  (`askedAt` in the marker; a marker without it counts from when its item was first seen gone). A lookup that failed
+  says nothing, so the marker stays, as it does while its machine is offline. Until then `add` refuses that id as in
+  flight: for the same work wait, since a new id could run it twice.
 - **An unclear answer:** a refusal T3 gives before it dispatches (`slots_full`, `parent_not_active`,
   `usage_pacing_hold`, `provider_unavailable`, ...) means nothing started. Any other answer (`orchestration_error`,
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not

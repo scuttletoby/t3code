@@ -1514,6 +1514,57 @@ class StopsHalfWay(Base):
         self.run_filler()
         self.assertEqual(len(self.w.api.by_request), 1)
 
+    def run_at(self, seconds):
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=seconds)
+        self.meter('claudeAgent', 40, age_min=-seconds / 60)
+        self.meter('claude-north', 40, age_min=-seconds / 60)
+        self.run_filler()
+        return os.listdir(os.path.join(self.state, 'inflight'))
+
+    def test_a_cancelled_item_retried_after_15_minutes_keeps_its_claim(self):
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')] * 2
+        path = self.item('w1')
+        text = json.dumps(sf.read_json(path))
+        self.assertEqual(self.run_at(0), ['w1.json'])
+        self.assertEqual(self.run_at(1000), ['w1.json'])     # a real start again, as unclear as the first
+        self.assertEqual([b.get('lookupOnly') for b in self.w.api.starts], [None, None])
+        os.remove(path)
+        self.assertEqual(self.run_at(1015), ['w1.json'])
+        self.assertEqual(sf.add(self.cfg, text, world=self.w, out=io.StringIO(), err=io.StringIO()), 3)
+        self.assertEqual(self.run_at(1000 + sf.CLAIM_S - 1), ['w1.json'])
+        self.w.api.by_request[self.w.api.starts[0]['requestId']] = 'late-task'     # the launch records its task
+        self.assertEqual(self.run_at(1000 + sf.CLAIM_S), [])
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'late-task')
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+
+    def test_a_failed_lookup_after_the_claim_ends_keeps_the_marker(self):
+        path = self.item('w1')
+        with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
+            self.run_filler()
+        os.remove(path)
+        failed = {'state': 'refused', 'code': 'orchestration_error', 'message': 'the lookup failed'}
+        with patch.object(self.w.api, 'start', return_value=failed) as asked:
+            for seconds in (sf.CLAIM_S, 3 * sf.CLAIM_S):
+                self.assertEqual(self.run_at(seconds), ['w1.json'])
+            self.assertEqual([c.args[0].get('lookupOnly') for c in asked.call_args_list], [True, True])
+        self.assertFalse(any('has no task' in l for l in self.log_lines()))
+        self.assertEqual(self.run_at(3 * sf.CLAIM_S + 15), [])        # a clear "not_found" ends it
+
+    def test_the_claim_of_a_marker_without_a_usable_last_ask_counts_from_when_its_item_was_seen_gone(self):
+        for asked in (None, 'x', '2027-11-21T12:00:00Z'):      # from before askedAt, broken, the clock was set back
+            with self.subTest(asked):
+                self.setUp()
+                path = self.item('w1')
+                with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
+                    self.run_filler()
+                os.remove(path)
+                marker = os.path.join(self.state, 'inflight', 'w1.json')
+                intent = {k: v for k, v in sf.read_json(marker).items() if k not in ('askedAt', 'at')}
+                self.write('state/inflight/w1.json', json.dumps(dict(intent, askedAt=asked) if asked else intent))
+                self.assertEqual(self.run_at(2000), ['w1.json'])
+                self.assertEqual(self.run_at(2000 + sf.CLAIM_S - 1), ['w1.json'])
+                self.assertEqual(self.run_at(2000 + sf.CLAIM_S), [])
+
     def test_a_crash_at_each_boundary_of_a_start_resumes_once_at_the_next_tick(self):
         real = {'replace': os.replace, 'remove': os.remove}
         at = 0
@@ -1650,6 +1701,34 @@ class IfDue(Base):
             self.write('state/wake.json', text)
             self.assertTrue(self.tick(405), text)
 
+    def test_a_run_that_stops_after_its_start_is_due_at_the_next_tick(self):
+        self.assertTrue(self.tick(0))
+        self.item('w1')
+        with patch.object(sf.Filler, 'idle_check', side_effect=sf.ApiError('T3 stopped')):
+            self.assertTrue(self.tick(15))
+        self.assertEqual(self.started_ids(), ['w1'])         # its file and marker are gone: the old marks again
+        self.assertTrue(self.tick(30))
+        self.assertFalse(self.tick(45))
+
+    def test_a_hold_that_ends_while_a_run_goes_on_is_due_at_the_next_tick(self):
+        self.write('state/holds/claudeAgent.json', json.dumps({'until': '2026-11-21T12:00:10Z'}))
+        self.item('w1')
+
+        def slow(*_):
+            self.w.now = lambda: NOW + datetime.timedelta(seconds=12)
+        with patch.object(sf.Filler, 'idle_check', slow):
+            self.assertTrue(self.tick(0))
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(self.tick(15))
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_autostep_wakes_at_its_next_sweep(self):
+        with patch.object(sf.Filler, 'autostep_cfg', return_value=({'everyMinutes': 2}, None)), \
+                patch.object(sf.Filler, 'autostep'):
+            self.assertTrue(self.tick(0))
+            self.assertFalse(self.tick(105))
+            self.assertTrue(self.tick(120))
+
     def test_a_repeating_item_wakes_at_its_next_run(self):
         self.cfg['wake']['reconcileSeconds'] = 3600
         self.item('sweep', kind='other', folder=os.path.join(self.tmp, 'backlog'), repeat=10)
@@ -1681,6 +1760,17 @@ class OfflineMachines(Base):
 
     def offline_lines(self):
         return [l for l in self.log_lines() if ' offline: ' in l or ' back online' in l]
+
+    def test_the_claim_of_a_cancelled_item_does_not_end_while_its_machine_is_offline(self):
+        self.pin_to_north()
+        os.remove(os.path.join(self.q, 'w1.json'))
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=2 * sf.CLAIM_S)
+        self.run_filler()
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), ['w1.json'])
+        self.w.api.link_status = {}
+        self.run_filler()
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
 
     def test_an_unreachable_machine_is_not_asked_and_logged_once_each_way(self):
         self.pin_to_north()
@@ -1949,6 +2039,13 @@ class RefusedFiles(Base):
         self.assertEqual(len(self.w.api.notified), 3)
         self.assertTrue(os.path.exists(path))
 
+    def test_a_refused_file_with_a_time_far_ahead_is_told_at_once(self):
+        self.cfg['idleAlarm'] = {'enabled': False}
+        self.item('soon', kind='writr', mtime=NOW.timestamp() + 30)     # clocks differ a little: maybe being written
+        self.item('ahead', kind='writr', mtime=NOW.timestamp() + 365 * 86400)
+        self.run_filler()
+        self.assertEqual(['ahead.json' in text for _, _, text in self.w.api.notified], [True])
+
 
 class AddItem(Base):
     """`slot-filler add`: an item is checked with the timer's own rules when it is added, not later at a start."""
@@ -2054,6 +2151,7 @@ class AddItem(Base):
         rc, _, err = self.add(self.spec('w2'))
         self.assertEqual(rc, 3)
         self.assertIn('a start of w2 is in flight', err)
+        self.assertIn('for the same work wait until that file is gone', err)
         self.assertEqual(self.queue_names(), ['started'])
 
     def test_a_retry_while_its_start_is_in_flight_is_the_same_item(self):
@@ -5263,6 +5361,15 @@ MUTATIONS = {
         "            intent['prompt'] = body['task']['task']\n",
         '            pass\n',
         'AnyMachine.test_a_retry_is_never_bigger_than_its_first_try'),
+    'the claim of a cancelled item counts from the last real start': (
+        "            intent['askedAt'] = iso(self.w.now())\n", "            intent.setdefault('askedAt', iso(self.w.now()))\n",
+        'StopsHalfWay.test_a_cancelled_item_retried_after_15_minutes_keeps_its_claim'),
+    'a failed lookup is not "no task"': (
+        "return 'not_found' if code == 'not_found' else 'unknown'", "return 'not_found'",
+        'StopsHalfWay.test_a_failed_lookup_after_the_claim_ends_keeps_the_marker'),
+    'a claim does not end while its machine is offline': (
+        "elif got == 'not_found' and machine not in self.offline:", "elif got == 'not_found':",
+        'OfflineMachines.test_the_claim_of_a_cancelled_item_does_not_end_while_its_machine_is_offline'),
     'a bad_request on a retry keeps the marker': (
         "        if retry and code == 'bad_request':\n",
         '        if False:\n',
@@ -5272,8 +5379,8 @@ MUTATIONS = {
         '            if False:\n',
         'AnyMachine.test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking'),
     'a stopped marker holds no slot': (
-        "        for name in self.pinned(stopped=False).values():\n",
-        "        for name in self.pinned().values():\n",
+        "        for iid, name in self.pinned(stopped=False).items():\n",
+        "        for iid, name in self.pinned().items():\n",
         'AnyMachine.test_a_stopped_marker_holds_no_slot'),
     'status shows a stopped marker as stopped': (
         "    inflight = sorted(f.pinned(stopped=False).items())\n",
@@ -5500,6 +5607,18 @@ class Memory(Base):
             self.item(f'o{i}', kind='other', priority=-2)
         self.run_filler()
         self.assertEqual(self.started_ids(), ['o1', 'r0', 'w1'])            # 3 agents there, 1 of them a writer
+        self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
+
+    def test_an_unclear_writer_takes_a_writer_slot_of_its_host(self):
+        for m in self.cfg['machines'].values():
+            m['host'] = 'desk'
+        self.cfg['hosts'] = {'desk': {'maxWriters': 1}}
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+        self.item('w1', priority=1)
+        self.item('w2')
+        self.run_filler()
+        self.run_filler()                                    # in the run that asked, and in the next one
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task w1'])
         self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
 
     def test_a_wrong_host_or_wake_setting_refuses_the_config(self):

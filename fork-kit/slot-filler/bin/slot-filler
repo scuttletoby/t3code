@@ -100,7 +100,7 @@ TMP_RE = re.compile(r'\.json\.tmp-\d+$')   # the name write_json gives a JSON fi
 TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is from a stopped write: removed
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
-CLAIM_S = 15 * 60       # how long an unanswered start whose item left the queue is looked up before it is dropped
+CLAIM_S = 15 * 60       # how long after its last ask an unanswered start whose item left the queue is kept
 REFUSED_TELL_S = 60     # a refused file is told to its parent once it is this old (someone may still be writing it)
 WAKE_FILE = 'wake.json'
 WAKE_WAIT_S, WAKE_RECONCILE_S = 60, 300   # `run --if-due`: the longest gap while something waits, and while nothing does
@@ -1915,7 +1915,8 @@ class Filler:
         """A file written by hand (not with `add`, which answers at once) that is refused: its parent is told once per
         content. A file younger than REFUSED_TELL_S may still be being written."""
         try:
-            if self.w.now().timestamp() - os.stat(path).st_mtime < REFUSED_TELL_S:
+            # One from the future (a copied time, a wrong clock) says nothing about that: told now.
+            if -FUTURE_SKEW_S <= self.w.now().timestamp() - os.stat(path).st_mtime < REFUSED_TELL_S:
                 return
             with open(path, 'rb') as f:
                 data = f.read()
@@ -2955,6 +2956,13 @@ class Filler:
             if kind == 'writer':
                 slot['writers'] += 1
         return counts
+
+    @staticmethod
+    def take_slot(counts, name, kind):
+        slot = counts.setdefault(name, {'agents': 0, 'writers': 0})
+        slot['agents'] += 1
+        if kind == 'writer':
+            slot['writers'] += 1
 
     def room(self, name, kind, counts):
         """Why the machine's count cap refuses one more of this kind, or None. A cap is an owner setting only:
@@ -4095,7 +4103,8 @@ class Filler:
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
-        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up."""
+        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up, and
+        'not_found' when T3 says clearly that the request has no task ('unknown': it did not say)."""
         mk = self.marker(it['id'])
         current = self.parent_of(it)
         retry = os.path.exists(mk)
@@ -4192,10 +4201,11 @@ class Filler:
         except (OSError, UnicodeError, BriefTooLong) as e:
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
-        if not look_only and kept is None:
-            intent['prompt'] = body['task']['task']
-            write_json(mk, intent)
-        elif not retry:
+        if not look_only:
+            # Written before each real ask: the claim of a cancelled item counts from the last one (reconcile_gone).
+            intent['askedAt'] = iso(self.w.now())
+            if kept is None:
+                intent['prompt'] = body['task']['task']
             write_json(mk, intent)
         ans = self.w.api.start(body)
         if ans.get('state') == 'started' and ans.get('taskId'):
@@ -4222,7 +4232,7 @@ class Filler:
                 self.note(f'inflight/{it["id"]}', f'kept the intent for {it["id"]} on {machine}: {hold}; it is '
                           f'only looked up (request {rid}: {code}), and recorded as started if found; delete {mk} '
                           'to drop it')
-                return 'unknown'
+                return 'not_found' if code == 'not_found' else 'unknown'
             self.note(f'inflight/{it["id"]}', f'cannot tell whether {it["id"]} started on {machine} under the old '
                       f'parent {parent} (request {rid}: {code}); it is looked up there each run and never started '
                       f'again; check that thread\'s children, then delete {mk} to start it under {current}')
@@ -4486,22 +4496,27 @@ class Filler:
 
     def reconcile_gone(self, path, intent):
         """A start without a clear answer whose item left the queue (cancelled or deleted): T3 may still have made its
-        task, so the request is looked up, never started, until it is found or CLAIM_S old. Dropped at once, the id
-        could be queued again under a new request id and run twice."""
+        task, so the request is looked up, never started, until it is found, or T3 says it has no task CLAIM_S after
+        the last real ask. Dropped sooner, or on a lookup that failed, the id could be queued again under a new
+        request id and run twice."""
         iid, machine = intent['item']['id'], intent['machine']
-        now, at = self.w.now().timestamp(), parse_time(intent.get('at'))
-        age = now - at.timestamp() if at is not None else CLAIM_S
-        over = not -FUTURE_SKEW_S <= age < CLAIM_S
         what = f'its {"backlog" if intent.get("from") else "queue"} file is gone'
         if machine not in self.cfg['machines']:
             os.remove(path)
             self.log(f'dropped the intent for {iid}: {what}, and {machine} is not in the config')
             return
-        if self.start(intent['item'], machine, hold=what) != 'unknown':
+        now, asked = self.w.now().timestamp(), parse_time(intent.get('askedAt'))
+        if asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
+            # A marker from before askedAt, or a clock set back: the last ask is not known, so it counts from now.
+            asked = self.w.now()
+            write_json(path, dict(intent, askedAt=iso(asked)))
+        ends = asked.timestamp() + CLAIM_S
+        got = self.start(intent['item'], machine, hold=what)
+        if got not in ('not_found', 'unknown'):
             return                  # found and recorded, or dropped: refused for good, or its parent is gone
-        if not over:
-            self.wakes.append((now - age + CLAIM_S, f'the claim of {iid} on {machine} ends'))
-        elif machine not in self.offline:      # an offline machine may still tell of its task when it is back
+        if now < ends:
+            self.wakes.append((ends, f'the claim of {iid} on {machine} ends'))
+        elif got == 'not_found' and machine not in self.offline:      # offline: it may still tell of its task
             os.remove(path)
             self.log(f'dropped the intent for {iid} on {machine}: {what}, and request {intent["requestId"]} has no task')
 
@@ -4741,14 +4756,8 @@ class Filler:
                     reasons.append(r)
                     continue
                 got = self.start(it, name, account, skipped, src, keep)
-                if got == 'started':
-                    counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
-                    if it['kind'] == 'writer':
-                        counts[name]['writers'] += 1
-                    self.add_pending(name, it)
-                    break
-                if got == 'unknown':
-                    counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+                if got in ('started', 'unknown'):     # no clear answer: it may run there
+                    self.take_slot(counts, name, it['kind'])
                     self.add_pending(name, it)
                     break
                 if got == 'parent_missing':
@@ -4809,14 +4818,8 @@ class Filler:
                           'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
                     got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc)
-                    if got == 'started':
-                        counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
-                        if it['kind'] == 'writer':
-                            counts[name]['writers'] += 1
-                        self.add_pending(name, it)
-                        return
-                    if got == 'unknown':
-                        counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+                    if got in ('started', 'unknown'):     # no clear answer: it may run there
+                        self.take_slot(counts, name, it['kind'])
                         self.add_pending(name, it)
                         return
                     if got == 'parent_missing':
@@ -5072,7 +5075,7 @@ class Filler:
 
     def save_wake(self, before):
         """After a finished run: what it saw, and when the next one is due at the latest. `before`: wake_marks() before
-        it looked, so a change while it ran is still new to the next tick. A stopped run writes nothing, so it is
+        it looked, so a change while it ran is still new to the next tick. A stopped run leaves no record, so it is
         due again."""
         after, own = self.wake_marks(), (self.q, self.backlog_dir, self.inflight_dir)
         marks = {p: t for p, t in before.items() if os.path.dirname(p) not in own}
@@ -5090,7 +5093,7 @@ class Filler:
         a, _ = self.autostep_cfg()
         if a:
             at, why = min((at, why), (now + a['everyMinutes'] * 60, 'autostep'))
-        at, why = min([(at, why)] + [(t, y) for t, y in self.wakes if t > now])
+        at, why = min([(at, why)] + self.wakes)      # one that came while it ran: due now
         write_json(os.path.join(self.state, WAKE_FILE), {'at': now, 'nextAt': at, 'why': why, 'marks': marks})
 
     # --- one run ---------------------------------------------------------------------------------------------
@@ -5128,8 +5131,11 @@ class Filler:
         self.tell_stopped()
         # An unclear start may hold a slot there that T3 does not show yet. A stopped one holds none: the server
         # has answered it, so a task its first try made is a live child in T3 and is counted there.
-        for name in self.pinned(stopped=False).values():
-            counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+        for iid, name in self.pinned(stopped=False).items():
+            kind = None
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                kind = read_json(self.marker(iid))['item'].get('kind')
+            self.take_slot(counts, name, kind)
         self.seen = self.queue_marks()
         queue = self.collect_queue()
         queued = {os.path.basename(p)[:-5] for p in self.queue_files()}
@@ -5164,8 +5170,11 @@ def run_once(cfg, world=None, if_due=False):
         world = world or World(cfg)
         for n in range(RERUNS + 1):
             f = Filler(cfg, world)
-            if if_due and n == 0 and not f.due():
-                return 0
+            if if_due and n == 0:
+                if not f.due():
+                    return 0
+                with contextlib.suppress(FileNotFoundError):     # a run that stops half-way is due at the next tick
+                    os.remove(os.path.join(f.state, WAKE_FILE))
             before = f.wake_marks() if if_due else None
             try:
                 f.run()
@@ -5581,7 +5590,9 @@ def add_problem(f, it, backlog):
         return (f'it needs workflowPush, and no machine of {", ".join(runs)} can push workflow files (their GitHub '
                 f'token scopes, as last measured in {f.caps_path})')
     if os.path.exists(os.path.join(f.inflight_dir, name)):
-        return f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}): use a new id'
+        return (f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}) and may have made its task: '
+                'for the same work wait until that file is gone and add it again (a new id could run it twice); for '
+                'other work use a new id')
     queue_ids = {os.path.basename(p)[:-5] for p in f.queue_files()}
     backlog_paths = f.queue_files(f.backlog_dir)
     backlog_ids = {os.path.basename(p)[:-5] for p in backlog_paths}
