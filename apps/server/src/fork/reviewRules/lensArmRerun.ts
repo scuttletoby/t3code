@@ -33,7 +33,8 @@ const READING = "in_progress";
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const JOB_URL = /\/actions\/runs\/(\d+)\/job\/(\d+)(?:[/?#]|$)/u;
+/** An Actions check run's `details_url`: its workflow run and job. */
+export const JOB_URL = /\/actions\/runs\/(\d+)\/job\/(\d+)(?:[/?#]|$)/u;
 
 /**
  * The runs of `name` in one check-runs answer; null: not that answer's shape, or one page did not hold all of them
