@@ -250,6 +250,10 @@ class Fake:
             if self.workflow is None:
                 raise urllib.error.HTTPError(path, 404, 'Not Found', {}, None)
             return {'encoding': 'base64', 'content': base64.b64encode(self.workflow.encode()).decode()}
+        if base == f'actions/workflows/{CFG["workflow"]}/runs' and 'head_sha' in q:
+            listed = sorted((r for r in self.runs.values() if r['head_sha'] == q['head_sha'][0]
+                             and r['event'] == q['event'][0]), key=lambda r: -r['id'])
+            return {'total_count': len(listed), 'workflow_runs': paged(listed)}
         if base == f'actions/workflows/{CFG["workflow"]}/runs':
             since = cr.stamp(urllib.parse.unquote(q['created'][0]).lstrip('>='))
             listed = sorted((r for r in self.runs.values() if cr.stamp(r['created_at']) >= since),
@@ -1302,6 +1306,45 @@ class Scope(Rerun):
                 gh = lost()
                 gh.heads = heads
                 self.assertLeft(gh, *sweep(gh)[:2], 'has moved on or is gone')
+
+    def test_a_newer_run_on_the_same_commit_is_not_cancelled_by_a_re_run(self):
+        # #1858: a re-run joins the pull request's concurrency group, so it would cancel the label's full run, or put
+        # a cheap result over it. A newer run that ran nothing (another label) does not count, nor does a cheap run
+        # that has ended after a full one (the full run's re-run cancels nothing and reports the stronger result).
+        full_job = job(32, CFG['full_run_job'], 'failure', steps=[])
+        for status, conclusion, jobs, full, left in (
+                ('in_progress', None, [], True, True), ('queued', None, [], False, True),
+                ('completed', 'success', [job(31, 'Lint', 'success')], False, True),
+                ('completed', 'success', [job(31, 'Lint', 'skipped')], False, False),
+                ('completed', 'success', [job(31, 'Lint', 'success')], True, False),
+                ('completed', 'failure', [job(31, 'Lint', 'success'), full_job], True, True)):
+            with self.subTest(status=status, jobs=jobs, full=full):
+                gh = lost(event='pull_request', branch='feature')
+                if full:
+                    gh.jobs[1].append(dict(full_job, id=14))
+                gh.runs[2] = run(2, status=status, conclusion=conclusion, event='pull_request', branch='feature',
+                                 created=T0 - 60, updated=T0 - 1000000)
+                gh.jobs[2] = jobs
+                if left:
+                    self.assertLeft(gh, *sweep(gh, run_id=1)[:2], 'run 2 (')
+                else:
+                    self.assertReran(gh, sweep(gh, run_id=1)[1])
+
+    def test_a_run_started_on_the_commit_while_the_pass_records_is_not_cancelled(self):
+        # The label added between the decision and the re-run request: the newer runs are read again after the
+        # tracking comment, right before the request.
+        gh = lost(event='pull_request', branch='feature')
+        real = gh.call
+
+        def call(path, method='GET', data=None):
+            if method == 'POST' and path.startswith('issues/') and path.endswith('/comments') and 2 not in gh.runs:
+                gh.runs[2] = run(2, status='queued', conclusion=None, event='pull_request', branch='feature',
+                                 created=T0 - 1, updated=T0 - 1000000)
+            return real(path, method, data)
+        gh.call = call
+        code, out, _ = sweep(gh, run_id=1)
+        self.assertEqual((code, gh.posts()), (0, []), out)
+        self.assertIn('run 2 (queued) started on the same commit since the decision', out)
 
     def test_runs_that_passed_are_still_running_or_ended_long_ago_cost_nothing(self):
         gh = Fake([run(1, conclusion='success'), run(2, status='in_progress', conclusion=None),
