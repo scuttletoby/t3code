@@ -127,6 +127,21 @@ class Store:
             os.close(fd)
 
 
+class Empty(Store):
+    """A dry run's stand-in for a record it was refused (newer, or the system cannot read it): read as empty with a
+    note, never opened and never written."""
+    def __init__(self, note):
+        self.folder = self.path = None
+        self.note = note
+
+    def read(self):
+        return {}
+
+    @contextlib.contextmanager
+    def change(self):
+        yield {}
+
+
 def _aside(path):
     n = 0
     while os.path.lexists(path + '.broken' + (f'.{n}' if n else '')):
@@ -143,7 +158,7 @@ def _usable(r):
             and isinstance(r.get('holds', []), list)
             and all(type(n) is int for n in _list(r, 'freed')) and all(isinstance(b, str) for b in _list(r, 'unheld'))
             and isinstance(r.get('seen', []), list) and type(r.get('count', 1)) is int
-            and all(isinstance(r.get(k, ''), (str, type(None))) for k in ('detail', 'reopened', 'owner')))
+            and all(isinstance(r.get(k, ''), (str, type(None))) for k in ('detail', 'reopened', 'owner', 'reported')))
 
 
 def _usable_sighting(s):
