@@ -156,6 +156,8 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as CodexMcpProfile from "../../fork/codexMcpProfile.ts"; // Fork: MCP profiles
+import * as McpStartupRemoved from "../../fork/mcpStartupRemoved.ts"; // Fork: issue 2101
+import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
@@ -2656,6 +2658,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       );
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
+  const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions
   const skillNamesByCwd = adapterOptions.skillNamesByCwd ?? new Map<string, ReadonlySet<string>>();
   // Lets promotion find a loaded thread's skills without I/O.
   const threadCwds = new Map<ProviderThreadId, string>();
@@ -2903,6 +2906,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }),
             ),
             Effect.map((response) => codexMcpServerNames(response.config)),
+            Effect.tap(McpStartupRemoved.dropUnlisted(mcpSessions, adapterOptions.instanceId)),
             Effect.catch(() =>
               Effect.logDebug("Codex config read failed.").pipe(
                 Effect.as(NO_CODEX_MCP_SERVER_NAMES),
@@ -8091,6 +8095,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 payload,
               );
             }
+            const kept = yield* roleQuestions.codex(context, payload); // Fork: role-thread questions
+            if (kept !== null) return kept; // Fork: role-thread questions
 
             const artifacts = yield* buildUserInputRequestArtifacts({
               context,

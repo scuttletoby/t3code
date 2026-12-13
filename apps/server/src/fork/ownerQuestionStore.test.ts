@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 
 import { ServerConfig } from "../config.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
+import { makeOwnerQuestionThreadEnd } from "./ownerQuestionThreadEnd.ts";
 import { type OwnerQuestionRecord, ownerQuestionId } from "./roleQuestion.ts";
 
 const THREAD = ThreadId.make("thread-orchestrator");
@@ -178,6 +179,73 @@ it.layer(NodeServices.layer)("OwnerQuestionStore", (it) => {
       const after = yield* store.withdraw(record.id, "thread_gone", LATER);
       assert.strictEqual(after?.status, "answered");
     }),
+  );
+
+  it.effect(
+    "withdraws the open records of a deleted thread on its event, and keeps an archived one's",
+    () =>
+      Effect.gen(function* () {
+        const { start } = yield* harness;
+        const store = yield* start;
+        const other = ThreadId.make("thread-other");
+        const first = open("toolu_1");
+        const second = open("toolu_2");
+        const elsewhere = {
+          ...open("toolu_3"),
+          id: ownerQuestionId(other, "toolu_3"),
+          threadId: other,
+        };
+        for (const record of [first, second, elsewhere]) yield* store.insertNew(record);
+        const ends = makeOwnerQuestionThreadEnd({ store, readShell: () => Effect.succeed(null) });
+        // Another thread's delete withdraws only its own records; an archive can be undone: none.
+        yield* ends.onEvent({ type: "thread.deleted", threadId: other });
+        yield* ends.onEvent({ type: "thread.archived", threadId: THREAD });
+        assert.deepStrictEqual(
+          (yield* store.listOpen).map((record) => record.id).toSorted(),
+          [first.id, second.id].toSorted(),
+        );
+        yield* ends.onEvent({ type: "thread.deleted", threadId: THREAD });
+        assert.deepStrictEqual(yield* store.listOpen, []);
+        assert.strictEqual((yield* store.get(first.id))?.status, "withdrawn");
+        assert.strictEqual((yield* store.get(elsewhere.id))?.status, "withdrawn");
+      }),
+  );
+
+  it.effect(
+    "the start sweep withdraws deleted threads' records, never archived or unread ones",
+    () =>
+      Effect.gen(function* () {
+        const { start } = yield* harness;
+        const store = yield* start;
+        const thread = (name: string) => ThreadId.make(`thread-${name}`);
+        // As ProjectionStore.getThreadShell answers: a deleted thread is null.
+        const shells: Record<string, object | null | "unreadable"> = {
+          "thread-live": { archivedAt: null },
+          "thread-archived": { archivedAt: LATER },
+          "thread-deleted": null,
+          "thread-unreadable": "unreadable",
+        };
+        const records = Object.keys(shells).map((name) => ({
+          ...open(name),
+          id: ownerQuestionId(ThreadId.make(name), name),
+          threadId: ThreadId.make(name),
+        }));
+        for (const record of records) yield* store.insertNew(record);
+        const ends = makeOwnerQuestionThreadEnd({
+          store,
+          readShell: (id) => {
+            const shell = shells[id];
+            return shell === "unreadable"
+              ? Effect.fail("store down")
+              : Effect.succeed(shell ?? null);
+          },
+        });
+        yield* ends.sweep;
+        assert.deepStrictEqual(
+          (yield* store.listOpen).map((record) => record.threadId).toSorted(),
+          [thread("live"), thread("archived"), thread("unreadable")].toSorted(),
+        );
+      }),
   );
 
   it.effect("lists open records only, oldest first", () =>
