@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""checkout-cleanup-user-install: checkout-cleanup once a day for this user (fork-kit/checkout-cleanup/README.md).
+
+  checkout-cleanup-user-install [--config FILE]
+  checkout-cleanup-user-install --uninstall
+
+Copies the tool to ~/.local/share/fork-kit/checkout-cleanup and starts it daily: a systemd user timer on Linux and
+in WSL, a launchd agent on macOS, a scheduled task (PowerShell) on Windows. First it does a dry run with the same
+settings, and installs nothing when the tool refuses them. Run again: updates the copy and the job. --uninstall
+takes the job and the copy away and leaves the settings and the log. No root. Exit 0 done, 2 an error.
+"""
+import argparse, os, plistlib, shutil, subprocess, sys
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+COMMON = os.path.join(os.path.dirname(KIT), 'common')
+JOB = 'fork-checkout-cleanup'
+LABEL = 'fork-kit.checkout-cleanup'
+# not %LOCALAPPDATA%: Windows gives the Microsoft Store Python a private copy of AppData that no other program sees
+HOME_DIR = ('.local', 'share', 'fork-kit', 'checkout-cleanup')
+FILES = [('bin/checkout-cleanup', os.path.join(KIT, 'bin', 'checkout-cleanup'))] + [
+    (f'common/{name}', os.path.join(COMMON, name)) for name in ('alert.py', 'machine_file.py')]
+
+
+class Refused(Exception):
+    pass
+
+
+def unit_word(text):
+    """One quoted word of a systemd unit line."""
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+
+def power_shell(text):
+    return "'" + text.replace("'", "''") + "'"
+
+
+def job(platform, home, argv, path):
+    """(the job's files {path: bytes}, the commands that start it, the commands that stop it) for one OS. `path` is
+    the PATH the job gets: launchd and systemd give a short one, where git may not find its login helper."""
+    if platform == 'darwin':
+        plist = os.path.join(home, 'Library', 'LaunchAgents', f'{LABEL}.plist')
+        stop = ['launchctl', 'bootout', f'gui/{os.getuid()}/{LABEL}']
+        body = plistlib.dumps({'Label': LABEL, 'ProgramArguments': argv, 'EnvironmentVariables': {'PATH': path},
+                               'StartCalendarInterval': {'Hour': 4, 'Minute': 30}, 'ProcessType': 'Background'})
+        return {plist: body}, [['launchctl', 'bootstrap', f'gui/{os.getuid()}', plist]], [stop]
+    if platform == 'win32':
+        arguments = subprocess.list2cmdline(argv[1:])
+        start = (f'$ErrorActionPreference = "Stop"; Register-ScheduledTask -Force -TaskName {power_shell(JOB)} '
+                 f'-Action (New-ScheduledTaskAction -Execute {power_shell(argv[0])} -Argument {power_shell(arguments)}) '
+                 '-Trigger (New-ScheduledTaskTrigger -Daily -At 04:30) '
+                 '-Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) | Out-Null')
+        stop = f'Unregister-ScheduledTask -Confirm:$false -TaskName {power_shell(JOB)}'
+        return {}, [['powershell', '-NoProfile', '-NonInteractive', '-Command', start]], \
+            [['powershell', '-NoProfile', '-NonInteractive', '-Command', stop]]
+    units = os.path.join(home, '.config', 'systemd', 'user')
+    service = (f'[Unit]\nDescription=Delete agent checkouts that are over\n\n[Service]\nType=oneshot\nNice=10\n'
+               f'Environment={unit_word("PATH=" + path).replace("$$", "$")}\n'
+               f'ExecStart={" ".join(map(unit_word, argv))}\n')
+    timer = ('[Unit]\nDescription=checkout-cleanup once a day\n\n[Timer]\nOnCalendar=*-*-* 04:30\n'
+             'RandomizedDelaySec=30min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n')
+    return ({os.path.join(units, f'{JOB}.service'): service.encode(), os.path.join(units, f'{JOB}.timer'): timer.encode()},
+            [['systemctl', '--user', 'daemon-reload'], ['systemctl', '--user', 'enable', '--now', f'{JOB}.timer']],
+            [['systemctl', '--user', 'disable', '--now', f'{JOB}.timer']])
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    part = path + '.part'
+    with open(part, 'wb') as f:
+        f.write(data)
+    os.replace(part, path)
+
+
+def call(argv, must=True, run=subprocess.run):
+    try:
+        done = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except OSError as ex:
+        raise Refused(f'{argv[0]}: {ex.strerror}') from None
+    if done.returncode and must:
+        raise Refused(f'{argv[0]} exited {done.returncode}: {(done.stderr or done.stdout).strip()[:500]}')
+    return done
+
+
+def install(config, home, platform=sys.platform, run=subprocess.run, path=None):
+    dest = os.path.join(home, *HOME_DIR)
+    python = getattr(sys, '_base_executable', None) or sys.executable      # not a virtual environment's: that may go
+    tail = ['run'] + (['--config', os.path.abspath(config)] if config else [])
+    dry = call([python, '-I', '-B', FILES[0][1], *tail, '--dry-run'], must=False, run=run)
+    if dry.returncode not in (0, 1):
+        raise Refused(f'the dry run refused, nothing installed: {dry.stderr.strip()[:500]}')
+    for name, source in FILES:
+        with open(source, 'rb') as f:
+            write(os.path.join(dest, *name.split('/')), f.read())
+    files, start, stop = job(platform, home, [python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup'), *tail],
+                             path or os.environ.get('PATH', os.defpath))
+    for name, data in files.items():
+        write(name, data)
+    if platform == 'darwin':        # bootstrap refuses a label that is loaded already
+        for argv in stop:
+            call(argv, must=False, run=run)
+    for argv in start:
+        call(argv, run=run)
+    print(dry.stdout, end='')
+    print(f'installed in {dest}, runs daily; the first run deletes what the dry run above names')
+
+
+def uninstall(home, platform=sys.platform, run=subprocess.run):
+    files, _, stop = job(platform, home, ['python'], '')
+    for argv in stop:
+        call(argv, must=False, run=run)
+    for name in files:
+        if os.path.lexists(name):
+            os.unlink(name)
+    dest = os.path.join(home, *HOME_DIR)
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        shutil.rmtree(dest)
+    print('uninstalled; the settings and the log stay')
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='checkout-cleanup-user-install')
+    parser.add_argument('--config', metavar='FILE')
+    parser.add_argument('--uninstall', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        if os.name != 'nt' and os.geteuid() == 0:
+            raise Refused('run it as the user whose checkouts these are, not as root')
+        home = os.path.expanduser('~')
+        uninstall(home) if args.uninstall else install(args.config, home)
+        return 0
+    except (Refused, OSError) as ex:
+        print(f'checkout-cleanup-user-install: {ex}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
