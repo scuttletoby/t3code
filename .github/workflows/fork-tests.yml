@@ -1743,7 +1743,8 @@ jobs:
           T3CODE_WIRE_BENCHMARK_REPORT_PATH: ${{ runner.temp }}/t3code-wire-benchmark.md
           T3CODE_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/wire-transfer-benchmark.json
           # As the Test job: a pull request runs only the files its change can reach (unless the detector runs every
-          # package), maybe none. Every other run, and Fork tests daily, runs every file.
+          # package), maybe none: by imports, and by the files a test or its testkit opens by path (the script's scan).
+          # Every other run, and Fork tests daily, runs every file.
           CHANGED: ${{ needs.changes.outputs.vitest_changed }}
         # As upstream: one process per file spends ~2s starting before its tests run; one file per
         # vCPU overlaps that. Fork: this shard's files come from fork-server-shards.cjs, which cuts
@@ -1752,7 +1753,7 @@ jobs:
         run: |
           list=$(node .github/scripts/fork-server-shards.cjs --shard ${{ matrix.shard }}/${{ strategy.job-total }} ${CHANGED:+"$CHANGED"})
           if [[ -n "$CHANGED" && -z "$list" ]]; then
-            echo "::notice title=Test Server::No server test file imports what this pull request changes: none runs here, all run in Fork tests daily."
+            echo "::notice title=Test Server::No server test file imports or reads what this pull request changes: none runs here, all run in Fork tests daily."
             exit 0
           fi
           mapfile -t files <<< "$list"
