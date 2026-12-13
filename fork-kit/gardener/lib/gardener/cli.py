@@ -8,21 +8,37 @@
                  fix are run with fix off.
       --timer:   what the timer passes: a project runs only once its "schedule" time has passed today and, when it
                  has "quietHours", only inside them (its day then starts when they start).
+  gardener repair ask --project NAME --pr N --head SHA [--follower CHECK]... [--thread ID]
+      may another try on this red pull request start? One JSON line; exit 0 go, 3 held (another pull request fixes the
+      same failure on the same base). Anything unclear is go. --follower: a check that only repeats the others' result.
+      --thread: the T3 thread to wake when the hold ends.
+  gardener repair list --project NAME [--all]
+  gardener repair set --project NAME KEY [--owner WHO] [--issue N]
+  gardener repair fixed --project NAME KEY --pr N       that merged pull request fixed the test: ends its holds
+  gardener repair release --project NAME KEY            the hold is wrong: ends it, every pull request may try again,
+                                                        and nobody is held for that test on that base any more
+  gardener brief --project NAME
+      what a new session has to know now, at most 15 KB: holds, what comes next, what is open, where the rest is.
+      Reads the state folder only. For T3's handoff `command`; private, never post it.
   gardener check
       read the config and print each project and its checks; no check runs, no network.
 
 The config is the machine file's "gardener" section. Exit codes: 0 fine, 1 a project's run failed (it runs again on
 the next tick) or its report issue could not be written (the next ticks try the issue alone, MAX_REPORT_TRIES a
-day), 2 the config is refused.
+day), 2 the config is refused, 3 (repair ask) held.
 """
-import datetime, errno, fcntl, json, os, subprocess, sys
+import datetime, errno, fcntl, json, os, re, subprocess, sys, time
 
-from gardener import config, judge, report, runner
+from gardener import brief, config, judge, repairs, report, runner
+
+import t3_api  # noqa: E402 - from common/, which config put on the path
 
 STATE_VERSION = 1
 MAX_REPORT_TRIES = 3         # writes of one day's report issue: the run's own and two on later ticks
 PULL_TIMEOUT = 300           # seconds for the root's `git pull` ("pull": true)
 NOT_PULLED = 'gardener.root-not-pulled'
+WAKE_SECONDS = 60            # all wakes of one look; what is left is sent at the next
+ASK_SECONDS = 20             # wakes of a `repair ask` end this long after it began: the slot filler stops it at 60
 
 
 def now():
@@ -71,7 +87,8 @@ def day_and_window(project, t):
 
 class State:
     """<stateDir>/<project>/state.json: {"version": 1, "doneDay": "YYYY-MM-DD", "issue": N, "lastRun": ISO,
-    "findings": N, "reportPending": bool, "reportTries": N, "reportRepo": "OWNER/REPO"}. A reportRepo other
+    "findings": N, "reportPending": bool, "reportTries": N, "reportListed": {record key: why} of the saved part,
+    "reportRepo": "OWNER/REPO"}. A reportRepo other
     than the config's (changed by hand) is not done today: the day runs again for the new repository, so a part
     rendered for one repository never goes to another. Missing, broken or of an older version: read as empty,
     with a note in the report. Of a NEWER version (a downgraded kit): `newer` is set and a run refuses, so the newer
@@ -169,6 +186,16 @@ def run_project(cfg, project, args, t, gh_factory):
             say(f'{name}: the state file is of a newer gardener (version {state.newer}); refused, nothing changed: '
                 'upgrade the gardener kit')
             return 1
+        store = repairs.Store(folder)
+        try:
+            store.read()
+        except repairs.Refused as e:
+            if not args.dry_run:
+                say(f'{name}: {e}; refused, nothing changed')
+                return 1
+            store = repairs.Store(os.devnull)
+        if not args.dry_run:
+            tend(cfg, project, store, gh_factory, t)
         moved = (state.data.get('reportRepo') or '') != project['reportRepo']
         if moved and state.done_day() == today and not args.dry_run:
             say(f'{name}: the report repository changed today; it runs again for the new one')
@@ -176,14 +203,14 @@ def run_project(cfg, project, args, t, gh_factory):
             state.data.pop('issue', None)      # that number is of the old report repository
         if not args.dry_run and not args.force and state.done_day() == today and not moved:
             if state.data.get('reportPending') is True and project['reportRepo']:
-                return send_report(cfg, project, state, folder, gh_factory)
+                return send_report(cfg, project, state, folder, gh_factory, store)
             say(f'{name}: ran today already ({today}); nothing to do (--force runs it again)')
             return 0
         if args.timer and not args.force and why_not:
             say(f'{name}: {why_not}; skipped')
             return 0
         notes = [state.note] if state.note else []
-        findings = []
+        findings, complete = [], {'gardener'}
         if project['pull'] and args.dry_run:
             say(f'{name}: dry run: the root is not pulled; the checks read it as it is')
         elif project['pull']:
@@ -199,13 +226,21 @@ def run_project(cfg, project, args, t, gh_factory):
             except Exception as e:             # a MemoryError too: one check never stops the run
                 got, ok = [runner.failed(check, 'the gardener could not run it', type(e).__name__)], False
             findings += got
+            if ok and not any(f['id'].endswith('.partial') or f['id'] == 'gardener.more-findings' for f in got):
+                complete.add(check['id'])
             say(f'{name}: check {check["id"]}: ' + (f'{len(got)} finding(s)' if ok else f'failed: {got[0]["text"]}'
                                                     + (f' ({got[0]["detail"]})' if got[0].get('detail') else '')))
+        if any(f['id'] == NOT_PULLED for f in findings):
+            complete = {'gardener'}            # the checks read an old tree: a finding that is gone there proves nothing
+        checks = {c['id'] for c in project['checks']} | {'gardener', 'repairs'}
+        findings = compare(project, store, findings, today, checks, complete, args.dry_run)
+        if store.note:
+            notes.append(store.note)
         root = config.expand(project['root']) if project['root'] else ''
         home = report.home_dir()
-        text_checks = {c['id'] for c in project['checks'] if c['name'] or c['publicText']}
+        text_checks = {c['id'] for c in project['checks'] if c['name'] or c['publicText']} | {'repairs'}
         counts = counts_only(cfg, project, gh_factory)
-        public = report.public_findings(findings, root, home, project['reportRepo'], text_checks, counts,
+        public = report.public_findings(report.news(findings), root, home, project['reportRepo'], text_checks, counts,
                                         project['repo'])
         answer, note = judge.judge(project['model'], public, root)
         if note:
@@ -227,14 +262,142 @@ def run_project(cfg, project, args, t, gh_factory):
         # The done marker before the issue write: a stop or a GitHub error from here on never runs the checks (and
         # their fixes) again today; the next ticks send the saved issue part alone (send_report).
         state.save(doneDay=today, lastRun=t.isoformat(timespec='seconds'), findings=len(findings),
-                   reportPending=bool(project['reportRepo']), reportTries=0, reportRepo=project['reportRepo'])
+                   reportPending=bool(project['reportRepo']), reportListed=repairs.listed(findings),
+                   reportTries=0, reportRepo=project['reportRepo'])
         if not project['reportRepo']:
+            told(store, state)
             say(f'{name}: {len(findings)} finding(s); report {report_path}')
             return 0
-        return send_report(cfg, project, state, folder, gh_factory)
+        return send_report(cfg, project, state, folder, gh_factory, store)
     finally:
         if held is not None:
             os.close(held)
+
+
+def compare(project, store, findings, today, checks, complete, dry_run):
+    """The findings with what the repair record knows: why each is news (None: it is not), since when, its owner and
+    its issue. A dry run compares and writes nothing."""
+    days = [c['options'].get('days', 2) for c in project['checks'] if c['name'] == 'flakes']
+    window = max([d + 1 for d in days if type(d) is int] + [repairs.WINDOW_DAYS])
+    def merged(records):
+        everything = findings + repairs.hold_findings(records, {repairs.key_of(f) for f in findings})
+        out = []
+        for f, why in repairs.merge(records, everything, today, checks, complete, project['repair']['overdueDays'],
+                                         window):
+            r = records[repairs.key_of(f)]
+            out.append(dict(f, why=why, since=r.get('reopened') or r['firstSeen'], owner=r.get('owner') or '',
+                            issue=r.get('issue')))
+        return out
+    if dry_run:
+        return merged(store.read())
+    with store.change() as records:
+        return merged(records)
+
+
+def told(store, state):
+    """The saved part is out: mark what it listed."""
+    part = state.data.get('reportListed')
+    with store.change() as records:
+        repairs.mark_reported(records, state.done_day(), part if isinstance(part, dict) else {})
+
+
+def tend(cfg, project, store, gh_factory, t):
+    """End the holds that are over and send the wakes that are due; never an error."""
+    try:
+        if project['repo']:
+            repairs.refresh(store, gh_factory(cfg['gh']), project['repo'], t, report.GitHubError)
+        for problem in wake(cfg, store, t):
+            say(f'{project["name"]}: {problem}')
+    except Exception as e:  # noqa: BLE001 - the daily report does not depend on it; the next tick looks again
+        say(f'{project["name"]}: the holds could not be looked at: {type(e).__name__}: {e}')
+
+
+def wake(cfg, store, t, seconds=WAKE_SECONDS):
+    """Deliver the due wakes through T3 (none without "t3" in the config: the brief lists them), for at most about
+    this many seconds."""
+    if not cfg['t3']:
+        return []
+    client = t3_api.Client(cfg['t3']['serverUrl'], config.expand(cfg['t3']['tokenFile'][len('file:'):]), 30)
+    end = time.monotonic() + seconds
+
+    def notify(thread, request_id, text):
+        client.timeout = max(1.0, min(30.0, end - time.monotonic()))
+        try:
+            got = client.notify(thread, request_id, text)
+        except t3_api.ApiError as e:
+            if e.code == 'parent_missing':
+                return 'gone'
+            raise
+        if not isinstance(got, dict) or got.get('state') != 'sent':
+            raise RuntimeError('refused')
+        return 'sent'
+    return repairs.deliver(store, notify, t, lambda: end - time.monotonic() >= 1)
+
+
+def repair(cfg, project, args, t, gh_factory):
+    store = repairs.Store(os.path.join(config.expand(cfg['stateDir']), project['name']))
+    if args.what == 'ask':
+        return repair_ask(cfg, project, store, args, t, gh_factory)
+    try:
+        if args.what == 'list':
+            records = store.read()
+            for key, r in sorted(records.items()):
+                if r['state'] == 'open' or args.all:
+                    print(json.dumps({'key': key, **{k: r.get(k) for k in (
+                        'state', 'severity', 'title', 'where', 'firstSeen', 'lastSeen', 'owner', 'issue', 'detail',
+                        'fixed')}, 'holds': repairs.active(r)}, ensure_ascii=False))
+            if store.note:
+                print(f'gardener: {store.note}', file=sys.stderr)
+            return 0
+        sha = ''
+        if args.what == 'fixed':
+            how, sha = repairs.pull_state(gh_factory(cfg['gh']), project['repo'], args.pr)
+            if how != 'merged':
+                print(f'gardener: #{args.pr} is {how}, not merged: it fixed nothing yet', file=sys.stderr)
+                return 1
+        with store.change() as records:
+            r = records.get(args.key)
+            if r is None:
+                print(f'gardener: no record {args.key!r} (gardener repair list --all)', file=sys.stderr)
+                return 1
+            if args.what == 'set':
+                if args.owner is not None:
+                    r['owner'] = ' '.join(args.owner.split())[:100]
+                if args.issue is not None:
+                    r['issue'] = args.issue or None
+            else:
+                for h in repairs.active(r):
+                    repairs.release(r, h, 'fixed' if args.what == 'fixed' else 'released', t)
+                    h['owner'] = args.pr if args.what == 'fixed' else h['owner']
+                if args.what == 'fixed':
+                    repairs.close(r, t.date().isoformat(), args.pr, sha)
+    except (repairs.Refused, repairs.Unclear, report.GitHubError, OSError) as e:
+        print(f'gardener: {e}', file=sys.stderr)
+        return 1
+    for problem in wake(cfg, store, t):
+        print(f'gardener: {problem}', file=sys.stderr)
+    return 0
+
+
+def repair_ask(cfg, project, store, args, t, gh_factory):
+    """One JSON line. Whatever goes wrong is "go": a hold never comes from not knowing. The wakes come after the answer
+    and cannot change it."""
+    began = time.monotonic()
+    try:
+        if not project['repo']:
+            raise repairs.Unclear('the project has no "repo"')
+        got = repairs.ask(store, gh_factory(cfg['gh']), project['repo'], args.pr, args.head, t,
+                          project['repair']['holdHours'], args.follower or (), args.thread or '', report.GitHubError)
+    except Exception as e:  # noqa: BLE001
+        got = {'verdict': 'go', 'why': f'not certain, so nothing is held: {type(e).__name__}: {str(e)[:200]}',
+               'advice': [], 'holds': []}
+    print(json.dumps(got, ensure_ascii=False), flush=True)
+    try:
+        for problem in wake(cfg, store, t, ASK_SECONDS - (time.monotonic() - began)):
+            print(f'gardener: {problem}', file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - still due: the next look sends them
+        print(f'gardener: the wakes could not be sent: {type(e).__name__}: {e}', file=sys.stderr)
+    return 3 if got['verdict'] == 'held' else 0
 
 
 def pull(project):
@@ -337,7 +500,7 @@ def counts_only(cfg, project, gh_factory):
         return True
 
 
-def send_report(cfg, project, state, folder, gh_factory):
+def send_report(cfg, project, state, folder, gh_factory, store):
     """Write the day's saved issue part (issue.md) to the report issue. 0 written (or no tries left today), 1 not."""
     name = project['name']
     tries = state.count('reportTries')
@@ -362,9 +525,23 @@ def send_report(cfg, project, state, folder, gh_factory):
             (f'the next tick tries the issue again ({MAX_REPORT_TRIES - tries} more today)' if tries < MAX_REPORT_TRIES
              else 'no more tries today'))
         return 1
+    told(store, state)                         # before the marker: a stop between them sends the same report again
     state.save(issue=number, reportPending=False, reportTries=0)
     say(f'{name}: {state.count("findings")} finding(s); report {project["reportRepo"]}#{number} ({how})')
     return 0
+
+
+def _number(text):
+    n = int(text)
+    if n <= 0:
+        raise ValueError('not a number above 0')
+    return n
+
+
+def _sha(text):
+    if not re.fullmatch('[0-9a-f]{40}', text):
+        raise ValueError('not a full commit id')
+    return text
 
 
 def main(argv, gh_factory=report.GitHub):
@@ -378,6 +555,25 @@ def main(argv, gh_factory=report.GitHub):
     r.add_argument('--force', action='store_true')
     r.add_argument('--timer', action='store_true')
     sub.add_parser('check')
+    b = sub.add_parser('brief')
+    b.add_argument('--project', required=True)
+    acts = sub.add_parser('repair').add_subparsers(dest='what', required=True)
+    for what in ('ask', 'list', 'set', 'fixed', 'release'):
+        a = acts.add_parser(what)
+        a.add_argument('--project', required=True)
+        if what in ('set', 'fixed', 'release'):
+            a.add_argument('key')
+        if what in ('ask', 'fixed'):
+            a.add_argument('--pr', type=_number, required=True)
+        if what == 'ask':
+            a.add_argument('--head', type=_sha, required=True)
+            a.add_argument('--follower', action='append')
+            a.add_argument('--thread')
+        elif what == 'list':
+            a.add_argument('--all', action='store_true')
+        elif what == 'set':
+            a.add_argument('--owner')
+            a.add_argument('--issue', type=int)
     args = parser.parse_args(argv)
     try:
         cfg = config.load()
@@ -396,12 +592,20 @@ def main(argv, gh_factory=report.GitHub):
                 say(f'  {c["id"]}: {c["name"] or c["path"]}' + (' (fix)' if c['fix'] else '')
                     + f', timeout {c["timeoutSeconds"]} s')
         return 0
-    if args.project:
+    if args.project is not None:
         projects = [p for p in projects if p['name'] == args.project]
         if not projects:
             print(f'gardener: no project {args.project!r} in the config', file=sys.stderr)
             return 2
     t = now()
+    if args.cmd == 'repair':
+        return repair(cfg, projects[0], args, t, gh_factory)
+    if args.cmd == 'brief':
+        p = projects[0]
+        folder = os.path.join(config.expand(cfg['stateDir']), p['name'])
+        print(brief.render(p, State(folder), repairs.Store(folder), t, folder, p['brief']['rules'],
+                           p['brief']['files']), end='')
+        return 0
     code = 0
     for p in projects:
         try:

@@ -34,12 +34,17 @@ judge_rounds judges the review itself, from the lens comments (README.md, "Revie
     anything. A report with no findings section (a blocker label and a major label, `none` allowed) cannot be judged
     and fails that lens.
     Owner decision: issue #99.
-  - Rounds: a round is a lens read of a different change, not of a different sha: review_round counts the different
-    own changes (head_check.own_change: the diff from the merge base, so a head that only merges the base in is the
-    same round) the lens headers name, old, edited and hidden ones too, or the highest round marker (`r3`), whichever
-    is higher. From round `rounds.approach_at` the approach lens is required; a round past `rounds.max` fails the head
-    until a person's override for the head, newer than every lens comment, lets it through (it alone is enough: it
-    also waives the approach lens). Owner decision: issue #100.
+  - Rounds: a round is a lens read of a different change, not of a different sha (head_check.own_change: the diff from
+    the merge base, so a head that only merges the base in is the same round), old, edited and hidden headers too. The
+    cap counts FIX rounds, not reads (fix_rounds): the first round counts, and a later one only when the round before it
+    had a blocker or major, or its findings cannot be read (no findings section, an edited, hidden or unread report, no
+    body given). A confirm read after a round with no blocker or major is no round, a read of a merge-in after it too; a
+    merge that resolves a conflict after a round with a major is a fix round (git cannot tell a resolution from a fix).
+    A round marker (`r3`) higher than the reads seen says a read was deleted: its findings are unknown, so then every
+    read counts, the marker too. From round `rounds.approach_at` the approach lens is required; a round past
+    `rounds.max` fails the head until a person's override for the head, newer than every lens comment, lets it through
+    (it alone is enough: it also waives the approach lens). Owner decisions: issue #100 (cap), 2026-11-16 (one fix
+    round; round 3+ never by default; the cap stops fix loops, not reads).
 Pure as judge is: the lens comments come in (lens.Review.lens_scan), the verdict goes out.
 
 has_state_line says what counts as a report's `state:` line (the answer to the state question). The `state_line`
@@ -805,6 +810,7 @@ SAFE_TO_MERGE_RE = re.compile(r'\bsafe\s+to\s+merge\b', re.I)   # lens.Review.re
 BR_RE = re.compile(r'<br(?=[\s/>])[^<>]*>', re.I)
 ROUND_RE = re.compile(r'r(\d{1,9})')
 SHOW_FINDING = 120   # characters of a finding line named in the reason
+NOT_SAFE_FINDING = 'the report says NOT SAFE'   # the start of a NOT SAFE title or verdict line's finding text
 BLOCKING = ('blocker', 'major')
 
 
@@ -963,7 +969,7 @@ def read_findings(body, unmarked=False):
             line = _plain(text, narrow)
             if (i in first and NOT_SAFE_RE.search(line)) or VERDICT_NOT_SAFE_RE.match(line) \
                     or (unmarked and NOT_SAFE_TO_MERGE_RE.search(line)):
-                found[i] = ('blocker', f'the report says NOT SAFE: {line}'[:SHOW_FINDING])
+                found[i] = ('blocker', f'{NOT_SAFE_FINDING}: {line}'[:SHOW_FINDING])
                 break
     if unmarked:
         _wrapped_not_safe(lines, found)
@@ -986,7 +992,7 @@ def _wrapped_not_safe(lines, found):
                 a, b = bisect.bisect_right(starts, m.start()) - 1, bisect.bisect_right(starts, m.end() - 1) - 1
                 span = [para[min(k, len(para) - 1)] for k in range(a, b + 1)]
                 if not any(i in found for i in span):
-                    found[span[0]] = ('blocker', f'the report says NOT SAFE: {" ".join(segs[a:b + 1])}'[:SHOW_FINDING])
+                    found[span[0]] = ('blocker', f'{NOT_SAFE_FINDING}: {" ".join(segs[a:b + 1])}'[:SHOW_FINDING])
 
 
 def _paragraphs(lines):
@@ -1044,6 +1050,33 @@ def findings(body, unmarked=False):
     return read_findings(body, unmarked)[0]
 
 
+AREA_LABEL_RE = re.compile(r'\w\s*\(')   # a label match naming an area (`major (a.py):`), not `(major)` alone
+
+
+def said_none(body):
+    """{kind: line} of each kind ('blocker', 'major') a line of the report, read on its own as read_findings reads a
+    line (both ways), labels and says nothing for the whole report (`major: none`, `findings: none`), with the first
+    such line (stripped, cut to SHOW_FINDING). A `finding: <kind>` line says nothing about the other kinds, and a table
+    row or a label naming an area (`major (a.py): none`) says it for one part only: neither counts. Not used by the
+    gate: the review kit's `check` names a finding that contradicts it (a recap like `(major 1) x is FIXED` under
+    `major: none` reads as an open major)."""
+    out, fence = {}, None
+    for raw in (body or '').splitlines():
+        fence, fenced = lens.fence_step(fence, raw)
+        if fenced or TABLE_RE.match(raw):
+            continue
+        for narrow in (False, True):
+            line = _plain(raw, narrow)
+            if FINDING_LINE_RE.match(line):
+                continue
+            got, seen = _read(raw, narrow)
+            scoped = {_kind(m.group('kw') or m.group('kw2') or m.group('kw3'))
+                      for m in LABEL_RE.finditer(line) if AREA_LABEL_RE.search(m.group(0))}
+            for kind in sorted(seen - scoped - {k for _, k, _ in got}):
+                out.setdefault(kind, raw.strip()[:SHOW_FINDING])
+    return out
+
+
 def round_marker(name):
     """The highest round marker (`r3`) among the words of a lens name after its first, or 0. Markdown emphasis or
     backticks around the marker are stripped first (`data **r3**` is round 3), and the name is folded (`r３`)."""
@@ -1052,15 +1085,42 @@ def round_marker(name):
 
 
 def review_round(history, change_of=None):
-    """The fix-and-review round the lens headers say: how many different changes they read, or the highest round
-    marker, whichever is higher. history: [(lens name, sha or None)] of every lens header that counts
-    (lens.Review.lens_scan), old, edited and hidden ones too, a short sha too. change_of(sha): what the pull request
-    changes at that commit (head_check.own_change: the diff from its merge base with the base, so a commit that only
-    merges the base in, or another lens's read of the same change, is the same round); without it each different sha
-    is one. 0: no lens header yet."""
+    """The fix-and-review round the lens headers say (fix_rounds' count)."""
+    return fix_rounds(history, change_of)[0]
+
+
+def opens_round(entry):
+    """Whether a read makes the read after it a fix round: its report has a blocker or major, or its findings cannot
+    be read (no body given: a `(lens name, sha)` entry, an edited, hidden or unread report; no findings section: an
+    old report). Unknown opens one: it counts more rounds, never fewer."""
+    body = entry[2] if len(entry) > 2 else None
+    if body is None:
+        return True
+    said, section = read_findings(body)
+    return bool(said) or not section
+
+
+def fix_rounds(history, change_of=None):
+    """(rounds, reads). reads: how many different changes the lens headers read. rounds: how many of those reads are fix
+    rounds (issue #100): the first read, and each later one whose round before had a blocker or major (opens_round). A
+    round marker (`r3`) higher than the reads says a read was deleted, and its findings are unknown: then every read
+    counts (as before), and the marker if higher. history: [(lens name, sha or None) or (lens name, sha or None, body or
+    None)] of every lens header that counts (lens.Review.round_history), in post order, old, edited and hidden ones too,
+    a short sha too. change_of(sha): what the pull request changes at that commit (head_check.own_change: the diff from
+    its merge base with the base, so a commit that only merges the base in, or another lens's read of the same change,
+    is the same round); without it each different sha is one. A round's reads are ordered by its first read. (0, 0): no
+    lens header yet."""
     change_of = change_of or (lambda sha: sha)
-    changes = {change_of(sha.lower()) for _, sha in history if sha}
-    return max([len(changes)] + [round_marker(name) for name, _ in history])
+    opens = {}   # each read change, in the order of its first read: whether it opens a fix round
+    for entry in history:
+        if entry[1]:
+            change = change_of(entry[1].lower())
+            opens[change] = opens.get(change, False) or opens_round(entry)
+    marker = max([round_marker(entry[0]) for entry in history], default=0)
+    if marker > len(opens):
+        return marker, len(opens)
+    before = list(opens.values())[:-1]   # whether the round before each later read opens a fix round
+    return (1 if opens else 0) + sum(before), len(opens)
 
 
 # How judge_rounds reads each lens's newest entry (head_check.review_rounds says which one it is):
@@ -1075,16 +1135,20 @@ NOT_JUDGED = 'skip'     # it reads nothing and nothing covers it: the head fails
 
 @dataclass(frozen=True)
 class Rounds:
-    round: int          # review_round of the lens headers
+    round: int          # review_round of the lens headers: the fix rounds
     approach: bool      # the approach lens is required (round >= rounds.approach_at, not null, and no person decided)
     over_cap: bool      # round > rounds.max and no person decided
     findings: tuple     # (lens key, kind, line) of every blocker or major no later round or person cleared
     problems: tuple     # why the head fails, plain text; empty: findings and rounds pass
+    reads: int = 0      # how many different changes the lens headers read (fix_rounds); more than round: some are no
+    #                     fix round
 
     def text(self, review):
         """One line for the check summary."""
         cap = review.rounds.max
         said = f'round {self.round} of {cap}'
+        if self.reads > self.round:
+            said += f' ({self.reads} reads: a read after a round with no blocker or major is no round)'
         if self.approach:
             said += f', approach lens {review.rounds.approach_lens} required from round {review.rounds.approach_at}'
         if not review.findings:
@@ -1103,12 +1167,13 @@ def person_way(review, prefix='override for head'):
 
 
 def judge_rounds(review, history, reports, decided=False, change_of=None, prefix='override for head'):
-    """Rounds of a pull request's lens comments under the parsed `review` rules. history: [(lens name, sha)] of every
-    lens header that counts (lens.Review.lens_scan); reports: {lens key: (how, body)} of each lens's newest entry, how
-    one of REPORT, LOOSE, UNREAD, CLEARED, NOT_JUDGED (head_check.review_rounds); decided: a person's override (one of
-    review.override_authors) for this head is newer than every lens comment; change_of: review_round's. prefix: the
-    config's override prefix, for the reasons."""
-    n, cap = review_round(history, change_of), review.rounds.max
+    """Rounds of a pull request's lens comments under the parsed `review` rules. history: fix_rounds' (lens name, sha)
+    or (lens name, sha, body or None) of every lens header that counts (lens.Review.scan_posts); reports: {lens key:
+    (how, body)} of each lens's newest entry, how one of REPORT, LOOSE, UNREAD, CLEARED, NOT_JUDGED
+    (head_check.review_rounds); decided: a person's override (one of review.override_authors) for this head is newer
+    than every lens comment; change_of: fix_rounds'. prefix: the config's override prefix, for the
+    reasons."""
+    (n, reads), cap = fix_rounds(history, change_of), review.rounds.max
     over = n > cap and not decided
     way = person_way(review, prefix)
     problems = []
@@ -1145,4 +1210,4 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
                      f'(`major: none`); or {way}')
             problems.append(f'lens {key} reported a {kind} that no later round cleared (issue #99): {lens.py_repr(line)}; {again}')
     approach = review.rounds.approach_at is not None and n >= review.rounds.approach_at and not decided
-    return Rounds(n, approach, over, tuple(found), tuple(problems))
+    return Rounds(n, approach, over, tuple(found), tuple(problems), reads)
