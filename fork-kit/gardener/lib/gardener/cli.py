@@ -193,7 +193,7 @@ def run_project(cfg, project, args, t, gh_factory):
             if not args.dry_run:
                 say(f'{name}: {e}; refused, nothing changed')
                 return 1
-            store = repairs.Store(os.devnull)
+            store = repairs.Empty(f'{e}; this dry run reads it as empty')
         if not args.dry_run:
             tend(cfg, project, store, gh_factory, t)
         moved = (state.data.get('reportRepo') or '') != project['reportRepo']
