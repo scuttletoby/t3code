@@ -43,6 +43,19 @@ name: Fork tests
 # Two modes:
 # - pull_request / push to main: CI. Jobs a change cannot affect are skipped by
 #   upstream's detector; every skip is named with its reason in the run summary.
+#   A pull request has two tiers (#1858: one full run per pull request; the `tooling` step of `changes`,
+#   .github/scripts/fork-tooling-select.py). A push runs the cheap tier: Changes, Lint, the secret scan and the
+#   chosen tooling tests of the short jobs (workflows, action_tests); the app jobs, the kit tests and the secret
+#   scan's tests skip, and the run posts no `tested main`, so its green fork-ci-result says only "cheap tier green"
+#   and the merge conveyor never merges on it (review_kit.py merge holds a head whose newest green fork-ci-result
+#   has no `tested main`). Adding fork:merge-ready starts the full run (a `labeled` run; still only the jobs and
+#   tooling tests the change affects), and so does a push while the label is on, or while auto-merge is on. The
+#   full run posts `tested main`, which the conveyor reads. A `labeled` run for any other label runs nothing:
+#   its own concurrency group (it cancels no run), `changes` skips, so every job skips, and fork_ci_result skips
+#   under another check name (a skipped job counts as passed for a required check, and GitHub names a skipped job
+#   whose name has an expression by the raw text). The repository variable FORK_CI_CHEAP_TIER `off` makes
+#   every run full. Tests: fork-tooling-select.test.py (Tier), fork-contracts.test.py (tests-concurrency,
+#   label-run).
 # - workflow_call / workflow_dispatch with `ref`: release. Every Linux job runs
 #   on that commit, no path filter. Covers release.yml's quality, test, test_web
 #   and test_server (ci.yml checks a superset of them).
@@ -61,7 +74,9 @@ name: Fork tests
 # (fork-tests-daily.yml) runs the full suite on main once a day and saves the caches. The `already` step below and the
 # push conditions stay for a push run started by hand or a later return of the trigger.
 on:
+  # GitHub's default three, and `labeled` for fork:merge-ready (the full run, see above).
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_call:
     inputs:
       ref:
@@ -90,10 +105,14 @@ permissions:
 # `inputs.ref` is set only by workflow_call and workflow_dispatch, so a call from a caller that runs
 # on pull_request is never put in the pull request's group. A called run's run id is its caller's.
 # The secret scan does not depend on this: fork-secret-scan.yml also runs on its own for each push.
+# A `labeled` run for another label than fork:merge-ready runs nothing, so it too has a group of its own: it must not
+# cancel the pull request's run. Adding fork:merge-ready cancels the pull request's older run (its cheap run, or a
+# full run when the label was taken off and put on again: a deliberate new full run).
+# (`!inputs.ref` last in cancel-in-progress: actionlint types the expression as a string otherwise.)
 # Test: fork-contracts.test.py (tests-concurrency).
 concurrency:
-  group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.ref }}
+  group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'labeled' && github.event.label.name != 'fork:merge-ready') && !inputs.ref }}
 
 # Every job but two starts with the same condition: on a pull request, only one whose branch is in
 # this repository. A pull request from another fork gets only `outside_pr`, which checks nothing
@@ -124,7 +143,9 @@ jobs:
 
   changes:
     name: Changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    # Not on a `labeled` run for another label than fork:merge-ready: every job needs this one, so every job skips
+    # (see the header; the app jobs, whose if: has !cancelled(), skip on `needs.changes.result`).
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # pull-requests: read for a head run's pull request lookup (the resolve step); actions: read for the run and job
@@ -137,19 +158,19 @@ jobs:
       # Release runs: the commit every job checks out. Empty on pull_request and
       # push, where each checkout already takes the run's own commit.
       sha: ${{ steps.resolve.outputs.sha }}
-      typecheck: ${{ steps.release.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.detect.outputs.typecheck }}
-      build: ${{ steps.release.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
-      desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
-      test: ${{ steps.release.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
+      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.detect.outputs.typecheck }}
+      build: ${{ steps.release.outputs.build || steps.cheap.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
+      desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.cheap.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
+      test: ${{ steps.release.outputs.test || steps.cheap.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
       test_packages: ${{ steps.release.outputs.test_packages || steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
       # The vitest option the Test and Test Web jobs add: --changed=HEAD^1 or nothing (every file). The `vitest` step.
       vitest_changed: ${{ steps.vitest.outputs.changed }}
-      test_web: ${{ steps.release.outputs.test_web || steps.fork_only.outputs.test_web || steps.detect.outputs.test_web }}
-      test_server: ${{ steps.release.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server }}
+      test_web: ${{ steps.release.outputs.test_web || steps.cheap.outputs.test_web || steps.fork_only.outputs.test_web || steps.detect.outputs.test_web }}
+      test_server: ${{ steps.release.outputs.test_server || steps.cheap.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server }}
       rust: ${{ steps.release.outputs.rust || steps.fork_only.outputs.rust || steps.detect.outputs.rust }}
       release_smoke: ${{ steps.release.outputs.release_smoke || steps.fork_only.outputs.release_smoke || steps.detect.outputs.release_smoke }}
       # The `fork` step takes the fork_only step's answer (else the detector's) and adds the fork's own rule.
-      mobile_native: ${{ steps.release.outputs.mobile_native || steps.fork.outputs.mobile_native }}
+      mobile_native: ${{ steps.release.outputs.mobile_native || steps.cheap.outputs.mobile_native || steps.fork.outputs.mobile_native }}
       # 'true' only on a pull request whose every changed path is fork-owned (the `fork_only` step); its
       # gates also come first on a pull request with only some paths fork-owned (those are left out).
       fork_only: ${{ steps.fork_only.outputs.fork_only || 'false' }}
@@ -158,6 +179,9 @@ jobs:
       fleet_mode: ${{ steps.route.outputs.mode }}
       fleet_attempt: ${{ steps.route.outputs.attempt }}
       fleet_watch: ${{ steps.route.outputs.watch || 'false' }}
+      # `cheap` or `full` (the `tooling` step; a release run, and any run whose step gave none: full). A cheap run's
+      # `cheap` step turns the app gates off above.
+      tier: ${{ steps.tooling.outputs.tier || 'full' }}
       # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
       # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does each job that runs only tooling tests have one?
       tooling: ${{ steps.tooling.outputs.tooling || 'all' }}
@@ -249,11 +273,11 @@ jobs:
       # into the default branch runs only the ones its change can affect, by the declared map
       # .github/fork-test-select.json; everything else runs every one, and so does a pull request that changes a CI
       # file, the map, a ledger or shared code, or a path only the whole-tree (`**`) tests read that a tooling-only
-      # job checks out (its sparse checkout below: why this job checks out this workflow), has fork:merge-ready when
-      # the run starts (adding the label starts no run), has auto-merge
+      # job checks out (its sparse checkout below: why this job checks out this workflow), has auto-merge
       # on when the run starts (GitHub keeps it on after a push and merges on this run's green), or when the
       # repository variable FORK_CI_TOOLING_SELECT is `off`. A tooling test the map does not name runs on every pull
-      # request. Never fails: any error means every test. Release runs skip it (every test).
+      # request. It also says the tier (`tier`, see the header): a cheap run keeps the chosen tests of the short jobs
+      # only. Never fails: any error means every test and the full tier. Release runs skip it (every test, full).
       - name: Tooling tests to run
         id: tooling
         if: inputs.ref == ''
@@ -262,7 +286,20 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           FORK_CI_TOOLING_SELECT: ${{ vars.FORK_CI_TOOLING_SELECT }}
+          FORK_CI_CHEAP_TIER: ${{ vars.FORK_CI_CHEAP_TIER }}
         run: python3 -I .github/scripts/fork-tooling-select.py
+
+      # The cheap tier (see the header): the app jobs and the macOS lint skip; the others keep the detector's answer
+      # (Rust and Release Smoke are Lint steps). All gates, so `route` sends no job that does not run.
+      - name: Cheap tier
+        id: cheap
+        if: inputs.ref == '' && steps.tooling.outputs.tier == 'cheap'
+        env:
+          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
+        run: |
+          jq -r '. + {typecheck: "false", build: "false", desktop_launch: "false", test: "false", test_web: "false",
+            test_server: "false", mobile_native: "false"} | to_entries[] | "\(.key)=\(.value)"' <<< "$GATES" >> "$GITHUB_OUTPUT"
+          echo "Cheap tier: Changes, Lint, the secret scan and the short jobs' tooling tests. Adding fork:merge-ready starts the full run." >> "$GITHUB_STEP_SUMMARY"
 
       # A branch name is resolved once, here: jobs start minutes apart, and a
       # branch that moves in between would otherwise test two commits in one run.
@@ -342,8 +379,9 @@ jobs:
       # and whose second parent must be the head (else: none). A push to the main branch, a head run on it and a
       # release run of the name `main` test main itself, recorded only when the tested commit is the one this run's
       # checks land on (a release run of `main` dispatched on another branch tests main's tip, not that branch's head).
-      # Anything else tested no main commit (a stacked pull request, a train, a release of a SHA or tag, a pull request
-      # run that ran only some fork tooling tests, #1390: the conveyor then sees no full run of that main): empty. Never
+      # Anything else tested no main commit (a stacked pull request, a train, a release of a SHA or tag, a cheap-tier
+      # pull request run, #1858: the conveyor then sees no full run of that main): empty. A full run that ran only the
+      # affected tooling tests posts it (#1858: the label's full run is the one the conveyor merges on). Never
       # fails the run; the conveyor checks the commit is on main and reruns when it is not (fail closed). Test:
       # fork-ci-tested-main.test.py.
       - name: Tested main
@@ -359,7 +397,7 @@ jobs:
           RESOLVED: ${{ steps.resolve.outputs.sha }}
           PR_BASE: ${{ steps.resolve.outputs.pr_base }}
           RUN_SHA: ${{ github.sha }}
-          TOOLING: ${{ steps.tooling.outputs.tooling || 'all' }}
+          TIER: ${{ steps.tooling.outputs.tier || 'full' }}
         run: |
           tested=$(git rev-parse --verify -q "${RESOLVED:-HEAD}^{commit}" || true)
           base=""
@@ -369,7 +407,7 @@ jobs:
           }
           on_main=false
           [[ -n "$DEFAULT_BRANCH" && "$RUN_REF" == "refs/heads/$DEFAULT_BRANCH" ]] && on_main=true
-          if [[ -z "$tested" || -z "$DEFAULT_BRANCH" || "${TOOLING:-all}" != all ]]; then
+          if [[ -z "$tested" || -z "$DEFAULT_BRANCH" || "${TIER:-full}" != full ]]; then
             :
           elif [[ -z "$REF" ]]; then
             if [[ "$EVENT" == pull_request ]]; then
@@ -433,7 +471,7 @@ jobs:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           FLEET_BEACON_PC: ${{ vars.FLEET_BEACON_PC }}
           FLEET_BEACON_VM: ${{ vars.FLEET_BEACON_VM }}
-          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
+          GATES: ${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
         run: python3 -I .github/scripts/fork-fleet.py route
 
   # A fleet job that waits too long for its runner cancels the run with an
@@ -1143,7 +1181,7 @@ jobs:
   build:
     name: Build and Typecheck
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.result != 'skipped' && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['build'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['build'][0], fromJSON(needs.changes.outputs.runners || '{}')['build'][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 120
@@ -1367,7 +1405,7 @@ jobs:
   test:
     name: Test ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1609,7 +1647,7 @@ jobs:
   test_web:
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1741,7 +1779,7 @@ jobs:
   test_server:
     name: Test Server ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1946,7 +1984,7 @@ jobs:
   mobile_native_static_analysis:
     name: Mobile Native Static Analysis
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.tested_by) }}
     runs-on: macos-26
     timeout-minutes: 120
     steps:
@@ -1982,10 +2020,14 @@ jobs:
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing result.
   fork_ci_result:
-    name: fork-ci-result
+    # The required check. On a `labeled` run for another label than fork:merge-ready (which runs nothing, see the
+    # header) the job skips, and a skipped job whose name has an expression is listed by the raw text, not as
+    # fork-ci-result: a skipped fork-ci-result would count as passed, newer than a red one on the same head. A literal
+    # prefix: readers of job names (fork-ci-rerun.py's shown()) take each ${{ }} for any text.
+    name: fork-ci-result${{ github.event.action == 'labeled' && github.event.label.name != 'fork:merge-ready' && ' (label run, nothing ran)' || '' }}
     # Runs on every pull request, outside ones too, so that it fails there (its first step; it checks out only for the
     # fork-checks steps, which never run on an outside pull request).
-    if: ${{ always() }}
+    if: ${{ always() && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') }}
     needs:
       [
         outside_pr,
@@ -2039,15 +2081,21 @@ jobs:
             outside_pr: "not a pull request from another fork",
             fleet_watch: "no job of this run went to the fleet"
           }'
+          # The jobs the cheap tier skips (`changes` tier, see the header).
+          # shellcheck disable=SC2016
+          cheap='if $tier == "cheap" and (.key | IN("build", "test", "test_web", "test_server",
+            "mobile_native_static_analysis", "kit_tests", "kit_root_tests")) then "cheap tier: fork:merge-ready starts the full run" else null end'
           {
             echo "### fork-ci-result"
             echo
             echo "| Job | Result | Why skipped |"
             echo "| --- | --- | --- |"
-            echo "$RESULTS" | jq -r --arg release "$RELEASE_RUN" "$why as \$why
+            echo "$RESULTS" | jq -r --arg release "$RELEASE_RUN" --arg tier "$(echo "$RESULTS" | jq -r '.changes.outputs.tier // "full"')" "$why as \$why
               | (.changes.outputs.tested_by // \"\") as \$by
               | to_entries[]
-              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (if \$by != \"\" and (.key | IN(\"outside_pr\", \"fleet_watch\") | not) then \"tree already tested by run \(\$by)\" else (\$why[.key] // \"no reason: fails\") end) else \"\" end) |\""
+              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (if \$by != \"\" and (.key | IN(\"outside_pr\", \"fleet_watch\") | not) then \"tree already tested by run \(\$by)\" else (($cheap) // \$why[.key] // \"no reason: fails\") end) else \"\" end) |\""
+            echo
+            echo "Tier: $(echo "$RESULTS" | jq -r '.changes.outputs.tier // "full"') (a cheap run posts no \`tested main\`: the merge conveyor merges only on a full run)."
             if [[ "$(echo "$RESULTS" | jq -r '.changes.outputs.fork_only')" == true ]]; then
               echo
               echo "Fork-only pull request: every changed path is fork-owned (.github/fork-owned-paths.txt), so the app jobs were skipped."
@@ -2463,7 +2511,7 @@ jobs:
           FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
                   'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '', 'vitest_changed': '',
                   'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true', 'kit_root_tests': 'true',
-                  'secret_tests': 'true'}
+                  'secret_tests': 'true', 'tier': 'full'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url'}

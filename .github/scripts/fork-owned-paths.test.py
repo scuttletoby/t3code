@@ -366,8 +366,9 @@ release = outputs(ctx("workflow_call", release=True, detect={}))
 check("workflow: a release run keeps every gate true", all(release.get(g) == "true" for g in UPSTREAM_GATES if g != "test_packages"),
       json.dumps(release))
 route_gates = steps.get("route", {}).get("env", {}).get("GATES", "")
-check("workflow: the runner routing gets the fork_only step's gates whenever it printed them",
-      route_gates == "${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}",
+check("workflow: the runner routing gets the cheap tier's gates, else the fork_only step's, whenever they printed them",
+      route_gates == "${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || "
+                     "steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}",
       route_gates)
 check("workflow: ... which it does exactly when it prints typecheck (with every other gate)",
       "typecheck" in UPSTREAM_GATES and runs_everything(["fork_only=false"]), route_gates)
