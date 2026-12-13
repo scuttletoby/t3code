@@ -1,8 +1,7 @@
 /**
- * Fork: POST/GET /api/fork/delegate start and list a parent thread's children for a program (the slot filler)
- * through this server's own delegate_task (docs/fork/README.md). A session token only, no browser. A requestId is
- * looked up before any refusal, so a retry returns its task. An idle parent is woken, at most START_WAKES_MAX times per
- * request and WAKE_WINDOW; its run is held until the child is in, and one left held is let go at the next start.
+ * Fork: POST/GET /api/fork/delegate start and list a parent's children for the slot filler through delegate_task
+ * (docs/fork/README.md). A requestId is looked up before any refusal, so a retry returns its task. A start on a linked
+ * machine wakes nobody (fillerParentRun.ts); one here wakes an idle parent, its run held until the child is in.
  */
 import {
   AuthOrchestrationOperateScope,
@@ -38,6 +37,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 
 export const FILLER_DELEGATE_PATH = "/api/fork/delegate";
@@ -689,6 +689,10 @@ export interface MachineMemory {
   /** Its placement labels (placement.labels and its factsCommand lines): e.g. a token scope it reports. */
   readonly labels?: ReadonlyArray<string>;
   readonly sampledAt?: number;
+  /**
+   * That machine's learned memory cost per agent start, by capacity kind (its `agentCostMb`): whole numbers above 0 only. Left out when it gives none (no kit there, an older T3).
+   */
+  readonly learnedCostMb?: Readonly<Record<string, number>>;
   readonly error?: string;
   /** Set with `error` when that machine answered but its read carries no memory (an older T3 there): the filler places
    * it by its count cap, if it keeps one, instead of skipping it. */
@@ -734,6 +738,10 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
   const pressure = record(machine?.pressure)?.memory;
   const labels = record(content.placement)?.labels;
   const sampledAt = count(host?.sampledAt);
+  const learned = Object.entries(record(content.agentCostMb) ?? {}).filter(
+    (entry): entry is [string, number] =>
+      typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] > 0,
+  );
   return {
     environmentId,
     availableMb,
@@ -747,6 +755,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
       ? { labels: labels.filter((label): label is string => typeof label === "string") }
       : {}),
     ...(sampledAt === undefined ? {} : { sampledAt }),
+    ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
   };
 }
 
@@ -975,6 +984,7 @@ const makeWorld = (
             ),
           ),
         ),
+        Effect.provideService(FillerParentRun.FillerStart, true),
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, serverClient),
       );

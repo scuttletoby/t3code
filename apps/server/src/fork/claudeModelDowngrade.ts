@@ -154,8 +154,9 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
   const stopped = new WeakSet<C>();
 
   /**
-   * Interrupts the refused turn, and closes its process only while that turn is still the
-   * active one: once it settled, the process may already run the next turn.
+   * Interrupts the refused turn and closes its process, each only while that turn is still the
+   * active one: once it settled, the process may already run the next turn, and a user Stop that
+   * settled it keeps its outcome.
    */
   const stopTurn = Effect.fn("ClaudeModelDowngrade.stopTurn")(function* (
     context: C,
@@ -163,6 +164,8 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     failure: OrchestrationV2ProviderFailure,
   ) {
     const stillRunning = Effect.map(Ref.get(activeTurn), (active) => active === context);
+    // This runs on its own fiber, so the turn may have settled since the refusal was read.
+    if (!(yield* stillRunning)) return;
     stopped.add(context);
     yield* live.query.interrupt.pipe(Effect.timeoutOption(STOP_WAIT), Effect.ignore);
     if (!(yield* stillRunning)) return;
@@ -222,12 +225,16 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     if (message.type !== "assistant" || message.parent_tool_use_id !== null) return Effect.void;
     const reported = message.message.model;
     const known = typeof reported === "string" && reported !== "<synthetic>";
+    // A superseding reply may be the silent refusal fallback's retry, which has no refusal frame, or
+    // a harmless same-model retry of a dropped reply. So only this reply's model is compared and the
+    // process stays unmarked: a later reply may come from a skill's own `model:`.
+    const superseding = (message.supersedes?.length ?? 0) > 0;
     if (message.message.stop_reason === "refusal") {
       refusedProcesses.add(live);
       if (!refused.has(context)) refused.set(context, { model: known ? reported : requested });
       return Effect.void;
     }
-    if (!known || !refusedProcesses.has(live)) return Effect.void;
+    if (!known || !(superseding || refusedProcesses.has(live))) return Effect.void;
     const asked = [requested, live.selection.apiModelId];
     const check = claudeModelDowngradeCheck(catalog, asked, reported);
     if ("skipped" in check) {

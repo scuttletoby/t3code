@@ -1,0 +1,311 @@
+/**
+ * Fork (issue 1499): the queues a restart held start again once the server is ready. Upstream's own
+ * orchestrator and recovery over one database: each thread is left as a stop leaves it, recovery
+ * runs, then the server is ready.
+ */
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  type ModelSelection,
+  type OrchestrationV2Run,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import { layerNoTaskFolders } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as ModelManifest from "../provider/ModelManifest.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as WorkAdmission from "../workAdmission.ts";
+import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
+
+const INSTANCE = ProviderInstanceId.make("codex");
+const modelSelection = { instanceId: INSTANCE, model: "gpt-5.4" } satisfies ModelSelection;
+const driver = ProviderDriverKind.make("codex");
+const providerInstance = {
+  instanceId: INSTANCE,
+  driverKind: driver,
+  continuationIdentity: { driverKind: driver, continuationKey: "codex:test" },
+  displayName: "Codex test",
+  enabled: true,
+  snapshot: { getSnapshot: Effect.succeed({}) } as unknown as ProviderInstance["snapshot"],
+  orchestrationAdapter: {
+    instanceId: INSTANCE,
+    driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: () => Effect.die("sessions are not used here"),
+  } as ProviderAdapter.ProviderAdapterV2["Service"],
+  textGeneration: {} as ProviderInstance["textGeneration"],
+} satisfies ProviderInstance;
+
+// As pullRequestWatchSlot.test.ts builds upstream's runtime.
+const layerPlatform = Layer.mergeAll(
+  NodeServices.layer,
+  NodeCrypto.layer,
+  Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+    resolveLink: () => Effect.die("unused title link"),
+  }),
+);
+const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
+  prefix: "t3-fork-queued-at-ready-",
+});
+const layerRuntime = Layer.mergeAll(
+  RuntimeLayer.layer,
+  RuntimeLayer.layerEventSink,
+  ProjectionStore.layer,
+  ThreadCommandExecutor.layer,
+).pipe(
+  Layer.provide(McpSessionRegistryTestkit.layer),
+  Layer.provide(McpProviderSessions.layer),
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+  Layer.provide(
+    CheckpointStore.layer.pipe(
+      Layer.provide(
+        VcsDriverRegistry.layer.pipe(
+          Layer.provide(VcsProcess.layer),
+          Layer.provide(layerServerConfig),
+          Layer.provide(layerPlatform),
+        ),
+      ),
+    ),
+  ),
+  Layer.provide(layerServerConfig),
+  Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(
+    Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+      getInstance: (instanceId) =>
+        Effect.succeed(instanceId === INSTANCE ? providerInstance : undefined),
+      listInstances: Effect.succeed([providerInstance]),
+      listUnavailable: Effect.succeed([]),
+      streamChanges: Stream.empty,
+      subscribeChanges: Effect.never,
+    }),
+  ),
+  Layer.provide(Layer.mock(GitWorkflow.GitWorkflowService)({ pruneWorktrees: () => Effect.void })),
+  Layer.provide(Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone })),
+  Layer.provide(Layer.merge(layerNoTaskFolders, ModelManifest.layerTest)),
+  Layer.provide(Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({})),
+  Layer.provide(layerPlatform),
+);
+
+/** The server's `ready` and its gate, as the layer under test reads them. */
+const server = (awaitReady: Effect.Effect<void>, heldFromBoot = false) =>
+  Layer.merge(
+    Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({ awaitReady }),
+    Layer.succeed(WorkAdmission.WorkAdmission, { heldFromBoot } as never),
+  );
+
+/** A thread with a first message starting and a person's message queued behind it. */
+const queuedThread = Effect.fn(function* (name: string) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const threadId = ThreadId.make(`queued-at-ready:${name}`);
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    createdBy: "user",
+    creationSource: "web",
+    commandId: CommandId.make(`${threadId}:create`),
+    threadId,
+    projectId: ProjectId.make(`${threadId}:project`),
+    title: "Queued at ready",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: process.cwd(),
+  });
+  for (const type of ["start_immediately", "queue_after_active"] as const) {
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      ...(name === SERVER_START_CUT && type === "start_immediately"
+        ? { createdBy: "agent", creationSource: "server" }
+        : { createdBy: "user", creationSource: "web" }),
+      commandId: CommandId.make(`${threadId}:${type}`),
+      threadId,
+      messageId: MessageId.make(`${threadId}:${type}`),
+      text: type,
+      attachments: [],
+      modelSelection,
+      dispatchMode: { type },
+    });
+  }
+  const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+  return {
+    threadId,
+    first: runs.find((run) => run.status === "starting")!,
+    queued: runs.find((run) => run.status === "queued")!,
+  };
+});
+
+type Saved = { readonly first: OrchestrationV2Run; readonly queued: OrchestrationV2Run };
+
+/** An earlier run that completed, so the thread looks idle by its last executed run. */
+const completedRun = (first: OrchestrationV2Run, at: DateTime.Utc, instance = INSTANCE) => ({
+  ...first,
+  id: RunId.make(`${first.id}:other`),
+  ordinal: 3,
+  providerInstanceId: instance,
+  status: "completed" as const,
+  startedAt: at,
+  completedAt: at,
+});
+
+const SERVER_START_CUT = "a server message still starting, which recovery cancels";
+
+/** What each thread's last events said when the server stopped, before anything reacted to them. */
+const savedAtStop: Record<
+  string,
+  (thread: Saved, now: DateTime.Utc) => ReadonlyArray<OrchestrationV2Run>
+> = {
+  "a person's message still starting": ({ first }, now) => [completedRun(first, now)],
+  [SERVER_START_CUT]: ({ first }, now) => [completedRun(first, now)],
+  "its provider failed": ({ first }, now) => [{ ...first, status: "failed", completedAt: now }],
+  "held by something else": ({ first, queued }, now) => [
+    { ...queued, queueHeld: true },
+    { ...first, status: "completed", startedAt: now, completedAt: now },
+  ],
+  "its provider failed before another ran": ({ first }, now) => [
+    { ...first, status: "failed", completedAt: DateTime.subtract(now, { minutes: 1 }) },
+    completedRun(first, now, ProviderInstanceId.make("other")),
+  ],
+  "queued two days ago": ({ first }, now) => [
+    { ...first, status: "completed", startedAt: now, completedAt: now },
+  ],
+  // Last in the order the threads are read, so once it starts the others were decided.
+  "z idle": ({ first }, now) => [
+    { ...first, status: "completed", startedAt: now, completedAt: now },
+  ],
+};
+
+describe("QueuedRunsAtReady", () => {
+  it.effect.each(["crash", "clean stop"] as const)(
+    "after a %s, starts the queue that only the restart held and leaves the others held",
+    (stop) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const locks = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const old = yield* queuedThread("queued two days ago");
+        yield* TestClock.adjust("2 days");
+        const threads = new Map([["queued two days ago", old]]);
+        for (const name of Object.keys(savedAtStop))
+          if (!threads.has(name)) threads.set(name, yield* queuedThread(name));
+        const idle = threads.get("z idle")!;
+
+        // The stop comes before the run-end reactions, which wait for each thread's lock.
+        const stopAndRecover = Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          for (const [name, thread] of threads) {
+            const runs = savedAtStop[name]!(thread, now);
+            yield* eventSink.write({
+              events: runs.map((run, index) => ({
+                id: EventId.make(`${thread.threadId}:saved:${index}`),
+                type: run.id.endsWith(":other") ? "run.created" : "run.updated",
+                threadId: thread.threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: run,
+              })),
+            });
+          }
+          if (stop === "clean stop") yield* recovery.reconcile("shutdown");
+          yield* recovery.recover;
+        });
+        yield* [...threads.values()].reduce<typeof stopAndRecover>(
+          (effect, { threadId }) => locks.withLock(threadId, effect),
+          stopAndRecover,
+        );
+
+        yield* Layer.build(QueuedRunsAtReady.layerOver.pipe(Layer.provide(server(Effect.void))));
+        yield* eventSink.stream({ threadId: idle.threadId, afterSequence: 0 }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === idle.queued.id &&
+              event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+
+        const held: Array<string> = [];
+        for (const [name, { threadId, queued }] of threads) {
+          const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+          const run = runs.find((candidate) => candidate.id === queued.id)!;
+          if (run.status === "queued" && run.queueHeld === true) held.push(name);
+        }
+        expect(held.toSorted()).toEqual(
+          Object.keys(savedAtStop)
+            .filter((name) => name !== "z idle")
+            .toSorted(),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerRuntime)),
+  );
+
+  it.effect("looks once, after `ready`; a server held from boot never does", () =>
+    Effect.gen(function* () {
+      const looksOf = (heldFromBoot: boolean) =>
+        Effect.gen(function* () {
+          const ready = yield* Deferred.make<void>();
+          const looks: Array<"before ready" | "after ready"> = [];
+          yield* Layer.build(
+            QueuedRunsAtReady.layerOver.pipe(
+              Layer.provide(server(Deferred.await(ready), heldFromBoot)),
+              Layer.provide(
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getRecoveryThreadIds: () =>
+                    Effect.map(Deferred.isDone(ready), (done) => {
+                      looks.push(done ? "after ready" : "before ready");
+                      return [];
+                    }),
+                }),
+              ),
+              Layer.provide(Layer.mock(Orchestrator.OrchestratorV2)({})),
+              Layer.provide(SqlitePersistence.layerMemory),
+            ),
+          );
+          yield* TestClock.adjust("1 second");
+          yield* Deferred.succeed(ready, undefined);
+          yield* TestClock.adjust("1 second");
+          return looks;
+        }).pipe(Effect.scoped);
+      expect(yield* looksOf(false)).toEqual(["after ready"]);
+      expect(yield* looksOf(true)).toEqual([]);
+    }),
+  );
+});

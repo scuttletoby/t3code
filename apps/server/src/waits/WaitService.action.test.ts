@@ -1,7 +1,7 @@
 /**
  * Fork (review rules): a wait with `action: "lens_start"` (lens_start {afterCi: true}). Its action
- * runs once the wake is in the thread and only when the narrowed checks passed at the head asked
- * for; red, a moved head and a timeout start nothing. A restart half-way runs it again (it is
+ * runs once the wake is in the thread when the narrowed checks passed at the head asked for, or
+ * ended red (it starts the lenses only past known flakes); a moved head and a timeout start nothing. A restart half-way runs it again (it is
  * idempotent), never loses it.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -126,7 +126,8 @@ const registerAfterCi = (service: WaitService.WaitService) =>
     threadId: THREAD,
     projectId: PROJECT,
     input: { kind: "pr", pr: { number: 7, repository: "o/r" }, timeoutMinutes: 60 },
-    narrow: { checks: ["ci-result"], head: HEAD },
+    // A project with no remote: lens_start names the host of its `reviewRulesRepo`.
+    narrow: { checks: ["ci-result"], head: HEAD, host: "github.com" },
     action: "lens_start",
   });
 
@@ -144,10 +145,11 @@ it.layer(NodeServices.layer)("WaitService action: lens_start", (it) => {
 
       const registered = yield* registerAfterCi(service);
       assert.strictEqual(registered.state, "waiting");
-      // The judge reads the narrowed target.
+      // The judge reads the narrowed target, pinned to the host named.
       assert.deepStrictEqual(pr.asked[0], {
         number: 7,
         repository: "o/r",
+        host: "github.com",
         until: "checks",
         checks: ["ci-result"],
         head: HEAD,
@@ -172,30 +174,32 @@ it.layer(NodeServices.layer)("WaitService action: lens_start", (it) => {
     }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
   );
 
-  it.effect("red, a moved head and a timeout wake the caller and start nothing", () =>
-    Effect.gen(function* () {
-      for (const end of ["failed", "moved", "timeout"] as const) {
-        yield* TestClock.setTime(NOW);
-        const filePath = yield* storePath;
-        const pr = scriptedPrJudge();
-        const send = recordingDelivery();
-        const action = recordingAction();
-        const service = yield* make(filePath, pr.judge, send.delivery, action.action);
-        yield* registerAfterCi(service);
-        if (end === "timeout") {
-          yield* TestClock.adjust(61 * 60_000);
-        } else {
-          pr.answer({ type: "met", outcome: end, detail: `${end}.` });
-          yield* TestClock.adjust(130_000);
+  it.effect(
+    "red runs the action (known flakes only); a moved head and a timeout start nothing",
+    () =>
+      Effect.gen(function* () {
+        for (const end of ["failed", "moved", "timeout"] as const) {
+          yield* TestClock.setTime(NOW);
+          const filePath = yield* storePath;
+          const pr = scriptedPrJudge();
+          const send = recordingDelivery();
+          const action = recordingAction();
+          const service = yield* make(filePath, pr.judge, send.delivery, action.action);
+          yield* registerAfterCi(service);
+          if (end === "timeout") {
+            yield* TestClock.adjust(61 * 60_000);
+          } else {
+            pr.answer({ type: "met", outcome: end, detail: `${end}.` });
+            yield* TestClock.adjust(130_000);
+          }
+          yield* service.runDue();
+          yield* service.deliverDue();
+          assert.strictEqual(send.sent.length, 1, end);
+          assert.include(send.sent[0]!.text, end, end);
+          assert.include(send.sent[0]!.text, "No review lens starts for this head", end);
+          assert.strictEqual(action.runs.length, end === "failed" ? 1 : 0, end);
         }
-        yield* service.runDue();
-        yield* service.deliverDue();
-        assert.strictEqual(send.sent.length, 1, end);
-        assert.include(send.sent[0]!.text, end, end);
-        assert.include(send.sent[0]!.text, "No review lens starts for this head", end);
-        assert.strictEqual(action.runs.length, 0, end);
-      }
-    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+      }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
   );
 
   it.effect("a restart after the send but before it was recorded runs the action then", () =>

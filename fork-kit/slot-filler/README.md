@@ -19,21 +19,22 @@ be a thread with an active run (the parent). The fork adds one small route that 
 `delegate_task` as the parent thread (`apps/server/src/fork/fillerDelegate.ts`, the same path the lens starter
 uses):
 
-- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, issue?, task}` where `task` is `delegate_task`'s input
+- `POST /api/fork/delegate` `{parentThreadId, requestId, issue?, task}` where `task` is `delegate_task`'s input
   (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). `issue`: the
   issue or pull request number the task is for, which T3's pacing gate reads labels of
   ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
-  `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. When the parent has no run,
-  the route sends it one short queued message (once per parent, request id and half hour) so it gets one, then
-  starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
+  `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. A start sends
+  the parent no message of its own: what started where is in `filler.log`, and the parent is woken by the child's
+  result. On a linked machine it needs no parent run: while the parent is idle the task goes under its last ended
+  run. A start on the parent's own machine still needs a run, so there (and for a parent with no ended run that
+  can take a child) T3 gives an idle parent one short message and starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
-  A remote start also needs a parent run, so an idle parent takes one short wake turn per start (this uses usage).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
   `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
   its children, so their slots stay counted until each ends.
-- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message the way the
-  wake is sent (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
+- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message
+  (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
 - `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
   `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
@@ -71,10 +72,14 @@ without printing it).
 ```
 
 - `id` equals the file name; letters, digits, `.`, `_`, `-`. `kind`: `writer`, `lens` or `other`.
+- To cancel a queued item, move its file from the queue folder to the cancelled folder (`fixRed.cancelledDir`, default
+  `cancelled/` next to the queue folder). An id in there never starts: a queue file with the same id is moved there too
+  and logged. To queue it again, delete the cancelled file first or use a new id.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
-  `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
-  field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
-  items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
+  `ciCheck` (the repo's own, see `parents`) on the PR's current head succeeded; the PR is open), or
+  `{"type": "pr-merged", "pr": n}`. A `head` field pins `pr-green` to one head. `{"type": "pr-red", "pr": n,
+  "head": "<sha>"}` (the filler's own fix-red items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on
+  that head failed; a rerun makes it wait.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -133,7 +138,8 @@ without printing it).
   Default: the config's `parentThreadId`. `parentEnvironmentId` (optional): the environment that thread lives on;
   only this T3's own (the config's `environmentId`) is taken.
 - The task text is "Act as the `<kind>` sub-agent for this task. Read `<brief>` fully and do what it says. It is
-  your whole brief." (`taskTemplate` changes it).
+  your whole brief." (`taskTemplate` changes it), then asks for a final result of at most five short lines (what, PR
+  and SHA, state, anything the parent must do), with the details in the pull request or a comment.
 
 A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId`,
 `parentThreadId` and `startedAt`. An id that is already in `started/` is refused: use a new id.
@@ -143,6 +149,12 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
 lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
 `review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+
+Every `lens` item's task, a rendered or a hand-queued one, ends with the project's lens post format when the config
+names one for the item's repository (`lensPostFormat`, below): the merge gate counts a lens report only in that
+format, so a lens whose brief left it out, or holds an old copy, would post a report that counts for nothing. A
+brief that already holds the format's text (blanks and line breaks aside), as a rendered brief whose `lensRules`
+carry it does, gets nothing added: the format is in the task once.
 A watch file's `parentThreadId` (and `parentEnvironmentId`) goes into each lens item it queues.
 
 ## Several parent threads
@@ -171,6 +183,10 @@ per workstream, that each queue their own work and get their own children's resu
   on the server's own machine runs in its parent thread's project, so it starts there only when the item's `repo`
   is its parent's (`parents[].repo`, else the config's `repo`); a linked machine needs that repository in its
   `projects`.
+  When that repository's CI check has another name than the config's `ciCheck`, the entry names it too
+  (`"ciCheck": "CI / test"`): green, red (fix-red) and the `label` step then read that check for its PRs. One
+  repository has one check name (the loader refuses two, or a `ciCheck` without `repo`). An item that waits on a PR
+  with no run of its check on the head says so in the log (`has no <check> run on <head7> yet (another name? ...)`).
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
@@ -226,8 +242,8 @@ file (not `stateDir` nor `filler.lock`), so a run at the same moment can make it
 item, apart from the `account`, `provider`, `model` and `effort` the start recorded from T3's answer and the config's
 `parentThreadId` for an item without one, so a retry after a timeout is not a refusal; the `provider`, `model` and
 `effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
-asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 4 a filler run
-held the lock for 120 s (nothing written: try again), 2 a bad config, command line or unreadable file.
+asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 2 a bad config, command line or unreadable file. While a
+filler run holds the lock, `add` waits for it, however long, and says so once a minute.
 
 ## Red PRs
 
@@ -263,6 +279,8 @@ abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a
 - **Listed in status:** a PR still red after its fix-red ran on this head, or after `maxRuns` red heads, is noted
   once in the log and kept in `stateDir/fix-red.json`; `slot-filler status` prints it ("fix-red: PR #41 red on
   abc1234: 2 fix-red runs on red heads already (...); not queued again: look at it by hand").
+- **Told past `maxRuns`:** a PR whose CI check still fails after `maxRuns` fix-red runs is also told to the parent the
+  writer would have had, in one message per red head in the run that sees it ([Told once](#told-once)).
 - **Ours, no longer red:** a queued fix-red item (not yet started) whose PR head went green, moved on, or whose PR
   closed or merged is moved to `fixRed.cancelledDir` (default `cancelled/` next to the queue folder, as
   catch-up-rebase) and logged. The moved file gets `"cancelled": {"by": "slot-filler", "why", "at"}`: that mark
@@ -466,26 +484,38 @@ and every machine is then asked as before.
 
 A machine is idle on a run when it has a free agent slot, its capacity check passes, at least one account
 (`defaults.account`, or `claudeAgent`) passes the usage rules there, and no ready queue or backlog item fits it (a
-ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or
-other slots are free). After `idleAlarm.passes` (3) idle runs in a row, the filler sends the parent one message
-through `POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>` `<free>/<max>` agents
-(`<free>/<max>` writers) free since T; ...; queue+backlog empty for those machines." When a repeating backlog item
-only waits for its gap or its last run, the message says so instead ("nothing else ready for those machines
-(repeats waiting below)") and lists them last ("Repeats waiting: backlog/<id>.json repeats every N min, next after
-T."). The message is at most 1500 chars, in the order a person acts on it: the idle machines and what to do first,
-then the stopped markers ("N stopped (a person looks): ..."; each one named is whole, the rest are counted:
-`slot-filler status` lists them all), then the waiting repeats, which are cut first. Room is kept for the first
-repeat, so "below" is said only when one is shown whole; when even that does not fit, the message says "N repeating
-items wait, cut here: the slot filler log names them" instead. It sends again at most every
-`idleAlarm.everyMinutes` (15) while that lasts, and logs every alarm, delivered or not ("idle alarm NOT
-delivered (...)": a T3 without the notify route, or no slot to wake the parent). A busy run, or full slots,
-restarts the count. `"idleAlarm": {"enabled": false}` turns it off. The state is in `stateDir/idle.json`.
-`idleAlarm.to` (a list of thread ids, default: the config's `parentThreadId`) names who gets it; one that is settled
-by hand or gone is skipped ("idle alarm NOT sent to X: ...").
+ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or other
+slots are free). An item that is queued but not ready (its `readyWhen` is not met yet, or its start is stopped) is work
+too, as a ready one of its kind is: no alarm for the machines it may run on. An item that can never start is no work:
+its PR closed without a merge, or merged while it waits for CI, or its pinned head moved. Its parent is told ([Told
+once](#told-once)). After `idleAlarm.passes` (3) idle runs in a row, the filler sends the parent one message through
+`POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>` `<free>/<max>` agents (`<free>/<max>` writers)
+free since T; ...; queue+backlog empty for those machines." When a repeating backlog item only waits for its gap or its
+last run, the message says so instead ("nothing else ready for those machines (repeats waiting below)") and lists them
+last ("Repeats waiting: backlog/<id>.json repeats every N min, next after T."). The message is at most 1500 chars, in
+the order a person acts on it: the idle machines and what to do first, then the stopped markers on other machines ("N
+stopped (a person looks): ..."; each one named is whole, the rest are counted: `slot-filler status` lists them all),
+then the waiting repeats, which are cut first. Room is kept for the first repeat, so "below" is said only when one is
+shown whole; when even that does not fit, the message says "N repeating items wait, cut here: the slot filler log names
+them" instead. It sends one alarm per idle streak of a machine (a busy run, or full slots, ends the streak and restarts
+the count), and two alarms are at least `idleAlarm.everyMinutes` (15) apart. Every alarm is logged, delivered or not
+("idle alarm NOT delivered (...)": a T3 without the notify route, or no slot to wake the parent); one that nobody got
+is tried again after `everyMinutes`. `"idleAlarm": {"enabled": false}` turns it off. The state is in
+`stateDir/idle.json`. `idleAlarm.to` (a list of thread ids, default: the config's `parentThreadId`) names who gets it;
+one that is settled by hand or gone is skipped ("idle alarm NOT sent to X: ...").
 
 `slot-filler status` (read only) prints each machine's live agents and writers from T3, its free slots, the
 queue, backlog and in-flight counts, and an `idle:` line per idle machine (free slots, since when, the runs counted,
 the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
+
+### Told once
+
+Three things the filler cannot clear itself are sent to the parent in the run that sees them, one message each: a new
+stopped marker (a start whose retry was refused `bad_request`, [below](#the-state-question)), to its item's parent; a
+PR past `fixRed.maxRuns`, once per red head; and an item that can never start (see [Idle alarm](#idle-alarm)), to its
+parent, unless autostep queued it and is on (its next sweep cancels it). The item stays queued. When that parent is
+settled or gone, the config's `parentThreadId` gets it. The request ids T3 took are in `stateDir/told.json`, so a
+message is never sent again; one T3 did not take is logged once ("NOT delivered to ...") and tried again each run.
 
 ## Config
 
@@ -505,6 +535,7 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
   "lensRules": "/abs/path/lens-rules.md",
+  "lensPostFormat": { "owner/repo": "/abs/path/to/the/project/lens-post-format.md" },
   "defaults": {
     "account": "claudeAgent",
     "model": "claude-opus-5-5",
@@ -637,6 +668,25 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `usageFallback` (optional): `{account: {"account", "model", "effort", "kinds", "machines"?}}`. An item of one of
+  those `kinds` that names only that account (by `account` or `provider`) and finds no usage left for it on any
+  online machine that could run it starts as the fallback's account, model and effort instead of waiting, on the
+  fallback's `machines` when it lists some, else on the item's own; the log says so once ("`<id>` runs as ...").
+  No usage left is what stops a start by usage everywhere else: meter full, hold file, a missing or stale reading, the
+  wait after a usage refusal. No machine having the account counts too, but an offline machine does not: when only
+  offline machines have the account, and no hold file holds it, the item waits for them. The `started/` record keeps
+  what the item asked for (`itemAsked`, and `fellBackFrom` names its account), so adding the same item again is still
+  "already started". Default:
+  `{"antigravity": {"account": "claudeAgent", "model": "claude-opus-5-5", "effort": "high", "kinds": ["lens"]}}`, so
+  a Neon review never waits for Neon's week to end, while other Neon work still waits. `{}` turns it off. Tiered
+  items (`jobKind`) never fall back here: their tier lists their models.
+- `lensPostFormat` (optional): the project's lens post format, a file whose text goes at the end of every `lens`
+  item's task (see Lenses above; inline, so a lens on a linked machine needs no file of this one). Either one file
+  for every repository, or `{"owner/name": file}` for each project that has one (case ignored); a repository the
+  map does not name, and a config without the key, get nothing added, as before. A missing, unreadable or empty
+  file keeps the project's lens items queued ("waiting <id>: the lens post format file ... is empty; kept") instead
+  of starting a lens whose report would not count; its other items start as usual. The format and the lens names
+  are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
@@ -781,7 +831,7 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 ## The state question
 
 - **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). `slot-filler add` takes the same lock from its
-  check to its write (waiting up to 120 s for a run), so no run starts or moves an item of that id in between; a run
+  check to its write (waiting for a run that holds it, without a limit), so no run starts or moves an item of that id in between; a run
   that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
   there (or its start is in flight, or it already started) and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
@@ -815,15 +865,17 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   `stopped`), pinned to that machine, and is not asked again: the log says to check that machine's children and
   then delete the marker. A new start refused `bad_request` drops its marker as before. A stopped marker holds
   no slot: the server has answered it, so a task its first try made is a live child in T3 and is counted there.
-  `slot-filler status` lists it as `stopped:` (not in flight) with the refusal and the file to delete, the idle
-  alarm names every stopped marker, and the log repeats its line once a day while it stays. Deleting it starts
-  the item again with the same request id, so a task the first try made is found, not started twice.
+  `slot-filler status` lists it as `stopped:` (not in flight) with the refusal and the file to delete, its parent
+  gets one message about it ([Told once](#told-once)), and the log repeats its line once a day while it stays.
+  Deleting it starts the item again with the same request id, so a task the first try made is found, not started
+  twice.
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. When that old thread is
   gone or archived and the lookup finds no task, the marker is dropped and the item starts under the current one. If the started record was written before the stop, it only finishes the
   move. The queue file moves only after T3 returned a task id. Every file it writes is written atomically.
-- **T3 down or the token bad:** the run stops at its first call, logs it once, and keeps everything. When T3 answers
+- **T3 down or the token bad:** the run stops at its first call, logs why, and keeps everything. One such run is a
+  skipped tick (exit 0); from the second in a row on it exits 1. When T3 answers
   again it logs that and carries on.
 - **Machine offline or environment unlinked:** T3 refuses the start (`environment_*`, `slots_full`, ...). The filler
   logs the refusal once, removes the marker (nothing was started), keeps the item, and tries the next allowed machine
@@ -860,6 +912,10 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   anew, so a run again, a stop half-way or an old queue item without `needs` changes nothing. A linked T3 too old to
   give facts labels counts as "does not say", never as a match. When gh settles a guessed workflow need, the queue
   file keeps its other needs (an `os:` one stays).
+- **Lens post format (`lensPostFormat`):** a lens started again (a new id) gets the same text added once, never
+  stacked; a start asked again from a left-over marker sends its kept task text unchanged, which already holds it.
+  Items already in `started/` are not changed. A config without the key adds nothing. A missing or empty file keeps
+  the project's lens items queued until it is back.
 - **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
   second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
   either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
@@ -893,8 +949,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   `inlinePreamble` or `serverOnlyPaths` works as before, except that an inlined brief naming a file under the home,
   queue or state folder is refused on a linked machine (it could not read it there). An in-flight marker left by
   an older filler (no `prompt`) is checked as a new start before it is asked again.
-- **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Delete them
-  by hand.
+- **PR closed:** `pr-green` and `pr-merged` items wait with a log line ("closed without a merge"). Their
+  parent is told once and they do not hold back the idle alarm. Delete them by hand. One whose PR is opened again
+  waits (and counts as work) as before.
 - **Items of another repository (`repo`):** an old item, record or marker without `repo` is the config's
   repository, so it reads, matches and is placed exactly as before; old fix-red ids, `fix-red.json` keys and
   autostep state are unchanged. A repository gh cannot read holds only its items (each logged once, kept) and stops
@@ -934,10 +991,17 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **Backlog item killed half-way:** its marker records where it came from (`from`, and `keep` for a repeating
   item). The next run asks again with the same request id and only finishes the move, so a one-off never starts
   twice; a repeating item's run id `<id>.r<n>` is fixed until that run's record is written.
-- **Idle alarm runs again or stops half-way:** the time of an alarm is written to `idle.json` before the message
-  is sent, so a stop never sends a second one within 15 minutes (a stop before the send loses that one alarm; the
-  next comes 15 minutes later). Each alarm has its own request id (`idle-alarm:<time>`), so T3 sends it once.
-  `idle.json` is written only when it changes (the count stops at `passes`), so long idle runs write nothing.
+- **Idle alarm runs again or stops half-way:** the time of an alarm is written to `idle.json` before the message is
+  sent, with `told` on each machine it names, so a stop never sends a second one for that streak (a stop before the
+  send loses that one alarm). Its request id is made from the machines it names and the start of their streaks, so a
+  retry that names the same ones is the same message, and one that names another machine is a new one. An `idle.json`
+  without `told` (from before) sends one more alarm for a streak that still lasts. `idle.json` is written only when it
+  changes (the count stops at `passes`), so long idle runs write nothing.
+- **Told once, runs again or stops half-way:** `told.json` is written after T3 took the message. A stop in between
+  sends it again with the same request id, which T3 takes as one message within the same half hour of the clock (a
+  retry after :00 or :30 is sent twice). A missing or broken `told.json` (also the first run of this version) tells
+  each stopped marker, each red PR past `maxRuns` and each item that can never start once more. Its ids are never
+  removed (one short line each).
 - **Recovery starts even if caps are now full:** the route's own slot gate still refuses it.
 - **Fix-red, runs again:** the item's id is one per PR head, and the run count is read from `started/`
   (`fix-red-<n>-*`), so a run with nothing new writes nothing; `fix-red.json` is written only when its list
@@ -996,8 +1060,11 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
   the measured cold costs (one constant in the code). On this machine the host kit's learned cost (`heavy facts
   --kind agent-writer` or `agent-light`, its `memory.costMb`: what that kind's last runs used, #882 D5) raises it
   when it is more, never lowers it: the kit's writer cost is the agent alone (its tests are separate heavy jobs),
-  while 1536 MB is a writer with its tests. The kit is read once per run, 5 s at most per kind; where it is
-  missing, slow or does not say, and on linked machines, the config or default cost stands.
+  while 1536 MB is a writer with its tests. The kit is read once per run, 5 s at most per kind. A linked
+  machine's learned cost comes the same way from its own kit, in its memory reading (`learnedCostMb`, #882 S8: its
+  T3's slot gate reads its kit at most once a minute, in the background, so the reading never waits on it). Where
+  the kit is missing, slow or does not say (or a linked T3 is older), the config or default cost stands. Pending
+  starts are priced when asked, after the machine's reading, so they count at the same cost as a new start there.
 - `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
   runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
   starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
@@ -1029,10 +1096,14 @@ starts nothing. A linked machine without `maxAgents` also waits until this machi
 
 The units belong to the machine's private config: a user service running
 `/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), a path unit that starts it
-when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once), and a timer with
-`OnUnitInactiveSec=15s` as the fallback: a child that ends shows only in T3's answer, so its freed memory is used
-within 15 s (a completion event from T3 is a follow-up). Enable with `systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing
-to start reads, counts and writes nothing new; it takes well under a second (its time is T3's answers).
+when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
+child ends (`PathChanged=<T3 home>/userdata/agent-ended.json`: T3 writes that file beside its
+`server-runtime.json` each time one ends, so the freed slot fills at once), and a timer with
+`OnUnitInactiveSec=15s` as the fallback. The timer still covers what has no event: a child that ends while a run
+is going (the run holds the lock), memory a finished child frees later when its session stops, and a T3 older
+than the file. Enable with
+`systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing to start reads, counts and
+writes nothing new; it takes well under a second (its time is T3's answers).
 
 ## After an upstream catch-up: `catch-up-rebase`
 
@@ -1116,6 +1187,22 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   head, not on main or any tag) is in a tag's old series by patch-id or by author, date and subject (fork #43: a
   PR from a series older than every tag). A series' patch-ids are kept in `<stateDir>/catch-up-series/<tip>.json`
   (the first time fetches its blobs: a minute or two per tag).
+- **Run cap (#1858):** each push starts CI runs, and a catch-up can push most open PRs at once. Before the first push of
+  a run, two small runs-list calls count the runs the repository started in the last 10 minutes and the last hour, of
+  every workflow and every event (GitHub blocks a whole repository's Actions for its compute, not one workflow's). A
+  run pushes only while fewer than `maxRunsPer10Minutes` (1 to 100, default 20) were created in the last 10 minutes and
+  fewer than `maxRunsPerHour` (1 to 100, default 100) in the last hour. Each push of its own counts as 5 runs (a push
+  starts 4 to 5), so on a quiet repository a run pushes 4 PRs, not all of them. The other PRs are held for a later
+  run. The count includes runs this tool did not start, so set the caps above the repository's normal rate.
+- **A hold is never silent and never endless.** Each run logs one line, and `catch-up-rebase --status` prints it: how
+  many PRs are held and which, the counts and how long the oldest has waited. When room opens, the PR held longest goes
+  first. A PR held for `maxHoldMinutes` (1 to 1440, default 30) is pushed although the cap is reached, at most one a run
+  and only when the cap left the run no room at all, and the log says so. So on a repository that never drops under the
+  cap this adds at most 12 pushes an hour (a run every 5 minutes), and with several PRs held each next one waits 5
+  minutes more. A count that fails holds the PRs like a reached cap, says so in the same line, and has the same longest
+  hold. A held PR keeps its catch-up pending past `pendingHours`, so it is not dropped.
+- **`--pr` skips the run cap.** It is one PR, and a merge may wait for it, so it is pushed at once and the log says that
+  it did not ask the cap. Its runs count toward the totals the next timer run reads.
 - **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
   On a MERGEABLE PR it acts only when the head carries an old series (a writer merged the rewritten main into the
   old branch): with the current main in it, one commit on main with the same tree; after an older main (main moved
@@ -1125,9 +1212,12 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.
+  Exit 3 prints the last log line (why nothing was done) to stderr.
   `--dry-run` logs what it would do and changes nothing (it fetches no blobs for the content check either).
   A failing run (exit 1, "refused" or "stopped") prints its reason to stderr as well as to the log.
-- **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
+- **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off. The run cap's keys are in a
+  top-level `runCap` block beside it (`"runCap": { "maxRunsPer10Minutes": 20, "maxRunsPerHour": 100, "maxHoldMinutes": 30 }`),
+  each optional; another key or a value out of range is refused (exit 1, nothing pushed).
 
 ```json
 "catchUp": {
@@ -1151,6 +1241,17 @@ per head and main (a later catch-up looks at the same head again), the state wri
 while GitHub still calls it CONFLICTING (the comment's marker stops a second one),
 a queue item already in the queue or `started/` is not written again, an old tag on a first run or of a newly watched
 prefix is only noted, a
-broken state file is refused and kept. Pushing needs the user's git credentials for the repository (as a
+broken state file is refused and kept.
+
+| The run cap meets                    | What happens                                                                                        |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| A second run                         | it counts again from GitHub; only since when each PR is held is kept (`held` in `catch-up.json`)    |
+| A run stopped half-way               | each hold is written at once, so no waiting time is lost; pushed PRs are recorded as before         |
+| A config without the run cap's keys  | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                |
+| A state file from before the run cap | no PR is held yet: a hold starts now                                                                |
+| An empty run list                    | full room                                                                                           |
+| A GitHub error on the count          | the PRs are held, the line says why, the next run asks again; after `maxHoldMinutes` one a run goes |
+
+Pushing needs the user's git credentials for the repository (as a
 writer's push). Units: a user service `/usr/bin/python3 -I -B <path>/bin/catch-up-rebase --config <config>`
 (`Type=oneshot`) and a timer with `OnUnitActiveSec=5min`. Tests: `tests/catch-up.test.py`.

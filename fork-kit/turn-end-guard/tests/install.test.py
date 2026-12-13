@@ -38,7 +38,8 @@ class Install(fx.FakeHost):
         hooks = self.drop_in()['hooks']
         self.assertEqual(list(hooks), ['Stop'])
         (entry,) = hooks['Stop'][0]['hooks']
-        self.assertEqual(entry['timeout'], 5)
+        self.assertEqual(entry['timeout'], 60)
+        self.assertIn('TURN_END_GUARD_SECONDS=60 ', entry['command'])     # #1891: the guard's limits follow it
         self.assertNotIn('onFailure', entry)                     # a failed hook never blocks a stop
         self.assertEqual(self.run_main('self-check')[0], 0)
         cmd = entry['command']
@@ -78,8 +79,10 @@ class Install(fx.FakeHost):
         self.assertEqual(code, 0, err)
         self.assertIn('systemctl --user enable --now turn-end-guard-watchdog.timer', out)
         with open(self.path(UNITS[0])) as f:
-            self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/'
-                          'turn-end-guard watchdog', f.read())
+            unit = f.read()
+        self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/turn-end-guard/current/bin/'
+                      'turn-end-guard watchdog', unit)
+        self.assertIn('SyslogIdentifier=turn-end-guard-watchdog\n', unit, 'a run\'s lines are found under load')
         self.assertTrue(os.path.isfile(self.path(UNITS[1])))
         self.assertEqual(self.run_main('self-check')[0], 0)
         self.assertEqual(self.install('--no-settings')[0], 0)

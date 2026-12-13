@@ -775,7 +775,9 @@ class Transports(Temp):
             ('GET', runs): (200, {'x-ratelimit-remaining': '4321', 'x-ratelimit-reset': '1790000000'},
                             {'total_count': 1, 'workflow_runs': [{'created_at': '2026-11-21T05:00:00Z',
                                                                   'event': 'schedule', 'head_branch': 'main'}]}),
-            ('POST', f'/repos/{R1}/actions/workflows/nightly.yml/dispatches'): (204, {}, None)}
+            ('POST', f'/repos/{R1}/actions/workflows/nightly.yml/dispatches'): (204, {}, None),
+            ('GET', f'/repos/{R1}/actions/runs'): (200, {}, {'total_count': 120, 'workflow_runs': [
+                {'created_at': '2026-11-21T05:00:00Z'}]})}
         api = github.TokenApi('tok123', base=base)
         self.assertEqual(api.runs_since(R1, 'nightly.yml', 'main', at('2026-11-21T04:17:00')),
                          [{'created': '2026-11-21T05:00:00Z', 'event': 'schedule', 'branch': 'main'}])
@@ -785,6 +787,10 @@ class Transports(Temp):
         self.assertEqual((m1, p1), ('GET', f'{runs}?created=%3E%3D2026-11-21T04%3A17%3A00Z&branch=main&per_page=100'))
         self.assertEqual(h1['Authorization'], 'Bearer tok123')
         self.assertEqual((m2, json.loads(b2)), ('POST', {'ref': 'main', 'inputs': {'mode': 'quick'}}))
+        # heads.py's run cap: every workflow of the repository; GitHub's total, with the smallest page
+        self.assertEqual(api.runs_created(R1, at('2026-11-21T04:17:00')), 120)
+        self.assertEqual(TokenServer.seen[2][1],
+                         f'/repos/{R1}/actions/runs?created=%3E%3D2026-11-21T04%3A17%3A00Z&per_page=1')
 
     def test_token_api_reads_a_rate_limit(self):
         base = self.server()
@@ -848,12 +854,15 @@ class Transports(Temp):
         api = github.GhAsApi(self.gh_as, self.tmp)
         with mock.patch.dict(os.environ, {'GH_TOKEN': 'person', 'GITHUB_TOKEN': 'person', 'GH_CONFIG_DIR': '/x'}):
             self.assertEqual(api.runs_since(R1, 'nightly.yml', 'main', at('2026-11-21T04:17:00')), [])
+            self.assertEqual(api.runs_created(R1, at('2026-11-21T04:17:00')), 0)
             api.dispatch(R1, 'nightly.yml', 'main', {'mode': 'quick', 'x': 'a=b'})
         with open(os.path.join(os.path.dirname(self.gh_as), 'calls.json')) as f:
             calls = json.load(f)
         self.assertEqual([c['argv'] for c in calls], [
             ['--repo', R1, 'gh', 'run', 'list', '--workflow', 'nightly.yml', '--branch', 'main', '--created',
              '>=2026-11-21T04:17:00Z', '--limit', '100', '--json', 'createdAt,event,headBranch'],
+            ['--repo', R1, 'gh', 'run', 'list', '--created', '>=2026-11-21T04:17:00Z', '--limit', '100', '--json',
+             'createdAt'],
             ['--repo', R1, 'gh', 'workflow', 'run', 'nightly.yml', '--ref', 'main', '-f', 'mode=quick', '-f',
              'x=a=b']])
         for c in calls:
@@ -1008,18 +1017,21 @@ class AuthByOwner(Temp):
 
     def test_keep_on_uses_each_owners_login_and_its_status_names_it(self):
         cfg = kick.load_config(self.two_owners(keepOn=[{'repo': R1, 'workflows': ['a.yml']},
-                                                        {'repo': R3, 'workflows': ['b.yml']}]))
+                                                        {'repo': R3, 'workflows': ['b.yml'], 'actionsSwitch': True}]))
         api, fakes = self.logins(cfg)
+        fakes['tokenFile'].actions_on = {R3: False}
         for kind, repo, name in (('ghAs', R1, 'a.yml'), ('tokenFile', R3, 'b.yml')):
             fakes[kind].workflow_rows = {repo: [{'id': 1, 'path': f'.github/workflows/{name}',
                                                  'state': 'disabled_manually'}]}
         folder = kick.state_folder(self.state_dir)
         code = keepon.run(cfg, folder, api, NOW, io.StringIO(), io.StringIO(), kick.write_json,
                                kick.waiting_until, kick.pause, kick.epoch, kick.MIN_REMAINING,
-                               send=lambda text: (True, ''))
+                               send=lambda text, event: (True, ''))
         self.assertEqual(code, 0)
         self.assertEqual([c[:2] for c in fakes['ghAs'].calls], [('workflows', R1), ('enable', R1)])
-        self.assertEqual([c[:2] for c in fakes['tokenFile'].calls], [('workflows', R3), ('enable', R3)])
+        self.assertEqual([c[:2] for c in fakes['tokenFile'].calls], [('actions_enabled', R3), ('turn_actions_on', R3),
+                                                                     ('actions_enabled', R3), ('workflows', R3),
+                                                                     ('enable', R3)])
         with open(os.path.join(folder, 'keep-on-status.json')) as f:
             self.assertEqual(json.load(f)['auth'], {R1: 'ghAs (auth)', R3: f'tokenFile (authByOwner {OTHER})'})
 
@@ -1281,8 +1293,9 @@ MUTATIONS = {
         'kick', 'lambda self, value: setattr(self.last, name, value))', 'lambda self, value: None)',
         'AuthByOwner.test_two_owners_with_one_token_file_share_one_login_and_its_budget'),
     'the keep-on status names each login': (
-        'keepon', "'warnings': warnings, 'auth': {e.repo: cfg.auth_for(e.repo)[2] for e in cfg.keep_on}})",
-        "'warnings': warnings})", 'AuthByOwner.test_keep_on_uses_each_owners_login_and_its_status_names_it'),
+        'keepon', "'warnings': warnings + extra,\n                        'auth': {e.repo: cfg.auth_for(e.repo)[2] "
+        "for e in cfg.keep_on}})", "'warnings': warnings + extra})",
+        'AuthByOwner.test_keep_on_uses_each_owners_login_and_its_status_names_it'),
     'a 401 budget is no login\'s': ('github', '            if e.code != 401:', '            if True:',
                                    'AuthByOwner.test_a_token_github_does_not_take_never_pauses_the_other_owners'),
     'no routed runner': ('kick', "    runs_since, dispatch = _routed('runs_since'), _routed('dispatch')",

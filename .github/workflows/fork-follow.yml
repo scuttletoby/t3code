@@ -85,7 +85,7 @@ jobs:
   guard:
     name: Guard the token
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 120
     permissions:
       actions: read
       contents: read
@@ -104,7 +104,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -193,7 +193,7 @@ jobs:
     if: needs.guard.outputs.attempt == github.run_attempt
     environment: fork-push
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -217,7 +217,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -410,6 +410,8 @@ jobs:
       AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
       AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
       AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+      FORK_MAC_SIGNING_P12: ${{ secrets.FORK_MAC_SIGNING_P12 }}
+      FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}
     with:
       ref: ${{ needs.plan.outputs.candidate }}
       publish: true
@@ -425,7 +427,7 @@ jobs:
        (needs.plan.outputs.action == 'rebase' && needs.release.result == 'success' &&
         needs.release.outputs.published == 'true'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -437,7 +439,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
@@ -567,7 +569,7 @@ jobs:
     needs: [guard, plan, release, advance]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -577,7 +579,7 @@ jobs:
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
       # submodule foreach`, which fails on them, sparse checkout or not. The repository is public,
       # so no token is used. Every job of fork-follow.yml and fork-release.yml checks out with this
-      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_checks_ran.
+      # same step (fork-contracts.test.py); fork-tests.yml keeps actions/checkout but in fork_ci_result's fork-checks steps.
       - name: Checkout
         shell: bash
         env:
