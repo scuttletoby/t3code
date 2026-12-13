@@ -1456,7 +1456,7 @@ approval_commit() {
 # approve SHA SYNCED: the approval pull request merges: main's list gains "SHA SYNCED test" (commit
 # "fork: approve"). main_was follows main: the approval is the state the run starts from.
 approve() { gain "fork: approve" "echo '$1 $2 test' >> .github/fork-follow-approved.txt" && main_was="$(series)"; }
-approved_on_main() { git -C "$root/work" show "main:.github/fork-follow-approved.txt" 2> /dev/null | grep -q "^$1 "; }
+approved_on_main() { git -C "$root/work" show "main:.github/fork-follow-approved.txt" 2> /dev/null | grep "^$1 " > /dev/null; }
 # land [REF [SHA [SYNCED]]]: a new run (RUN_SHA is main's head) with series_ref REF (prepared) and
 # series_sha SHA (its head), which main approves as up to date with main at SYNCED (main now) unless
 # it approves SHA already. A landing therefore also brings main's "fork: approve" commit along.
