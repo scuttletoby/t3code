@@ -18,7 +18,9 @@ owed     for every admitted job: the part of its reservation it has not used yet
 
 and the slice is not under memory pressure (full avg10 > pressureFull10 or some avg60 > pressureSome60), and the
 machine has swapFreeMinMb of swap free or, short of that, room in MemAvailable (less vmReserveMb and owed) for the
-job and swapFreeMinMb besides (not checked on a machine without swap), and then the optional admitCommand
+job and swapFreeMinMb besides and no memory pressure on the whole machine (/proc/pressure/memory, same limits; low
+swap with that file missing or garbled, or with no SwapFree or MemAvailable figure, waits; not checked on a machine
+without swap), and then the optional admitCommand
 (the machine's own check, argv with {mb} filled in, run under the queue lock with a time limit) exits 0; any other
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it
 by the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of
@@ -300,6 +302,25 @@ def pressure(folder):
     return full10, some60
 
 
+def machine_pressure(path):
+    """(full avg10, some avg60) of the machine's /proc/pressure/memory; None when the file is missing, unreadable or
+    lacks either figure (no PSI on this kernel, or garbled). Unlike pressure(), never read as 0: the low-swap rule
+    refuses on None, as lib/capacity_rule.py counts unreadable PSI as elevated."""
+    full10 = some60 = None
+    try:
+        for line in _read(path).splitlines():
+            words = dict(w.split('=', 1) for w in line.split()[1:] if '=' in w)
+            if line.startswith('full '):
+                full10 = float(words['avg10'])
+            elif line.startswith('some '):
+                some60 = float(words['avg60'])
+    except (OSError, ValueError, KeyError):
+        return None
+    if full10 is None or some60 is None or not all(0 <= p <= 100 for p in (full10, some60)):
+        return None
+    return full10, some60
+
+
 def meminfo_figures(meminfo):
     """{'MemAvailable', 'SwapTotal', 'SwapFree'} in bytes; a figure that cannot be read is missing."""
     out = {}
@@ -324,12 +345,13 @@ class Box:
     """Where the figures come from. heavy builds one from the slice; the tests build one on a fake cgroup tree."""
 
     def __init__(self, slice_name, slice_cg, limit_bytes, cg_root='/sys/fs/cgroup', meminfo='/proc/meminfo',
-                 queue_root=None, state_dir=None, resolve=None):
+                 queue_root=None, state_dir=None, resolve=None, machine_psi='/proc/pressure/memory'):
         self.slice_name = slice_name
         self.slice_cg = slice_cg            # '' while the slice is not active; resolve() asks again
         self.limit_bytes = limit_bytes      # memory.high, else memory.max, of the slice (None: neither)
         self.cg_root = cg_root
         self.meminfo = meminfo
+        self.machine_psi = machine_psi      # the whole machine's memory pressure (the low-swap rule)
         self.queue_dir = os.path.join(queue_root or f'/run/user/{os.getuid()}/heavy-queue', slice_name)
         self.state_dir = state_dir or os.path.join(os.path.expanduser('~'), '.local', 'state', 'heavy')
         self.resolve = resolve
@@ -354,7 +376,8 @@ class Box:
                           f'heavy.queue.budgetMb')
         mem = meminfo_figures(self.meminfo)
         return {'budget': budget - cfg['headroomMb'] * MB, 'used': used or 0, 'full10': full10, 'some60': some60,
-                'avail': mem.get('MemAvailable'), 'swapTotal': mem.get('SwapTotal'), 'swapFree': mem.get('SwapFree')}
+                'avail': mem.get('MemAvailable'), 'swapTotal': mem.get('SwapTotal'), 'swapFree': mem.get('SwapFree'),
+                'machinePsi': machine_pressure(self.machine_psi)}
 
     def scope_used(self, scope):
         folder = self.folder(scope) if scope else None
@@ -575,14 +598,29 @@ class Queue:
                            f'some avg60 {facts["some60"]:.1f}%)'), fig
         # Low swap alone is cold pages of idle processes (swapped out once, never touched again): it holds jobs
         # only while memory is tight too, when MemAvailable less vmReserveMb and what admitted jobs owe cannot take
-        # this job and swapFreeMinMb besides (12-13: 214 MB of swap free beside 22 GB available held CI an hour).
-        # Real pressure is the brake above.
+        # this job and swapFreeMinMb besides (12-13: 214 MB of swap free beside 22 GB available held CI an hour),
+        # or while the whole machine waits for memory. Swap is a machine-wide state: the slice's own pressure (the
+        # brake above) says nothing about other slices swapping hard, so the machine's PSI counts here, and a PSI
+        # that cannot be read waits (a wrong admit is the worst outcome; lib/capacity_rule.py counts it elevated).
+        # A figure missing from meminfo is never a silent pass.
         swap_total, swap_free = facts.get('swapTotal'), facts.get('swapFree')
-        if cfg['swapFreeMinMb'] and swap_total and swap_free is not None and swap_free < cfg['swapFreeMinMb'] * MB:
-            covered = box_room is not None and box_room >= min(me.mb * MB, budget) + cfg['swapFreeMinMb'] * MB
-            if not covered:
-                return False, (f'swap free {_mb(swap_free)} MB is under swapFreeMinMb {cfg["swapFreeMinMb"]} MB and '
-                               f'available memory does not cover it'), fig
+        floor = cfg['swapFreeMinMb'] * MB
+        if floor and swap_total != 0:       # SwapTotal 0: a machine without swap; missing: unknown, so checked
+            if swap_free is None:
+                return False, 'swap free unknown (no SwapFree figure in meminfo): cannot tell free swap', fig
+            if swap_free < floor:
+                low = f'swap free {_mb(swap_free)} MB is under swapFreeMinMb {cfg["swapFreeMinMb"]} MB'
+                psi = facts.get('machinePsi')
+                if box_room is None:
+                    return False, f'{low} and available memory is unknown (no MemAvailable figure in meminfo)', fig
+                if box_room < min(me.mb * MB, budget) + floor:
+                    return False, f'{low} and available memory does not cover it', fig
+                if psi is None:
+                    return False, (f'{low} and the machine memory pressure is unknown (its PSI file is missing, '
+                                   f'unreadable or garbled): cannot tell cold pages from swapping'), fig
+                if psi[0] > cfg['pressureFull10'] or psi[1] > cfg['pressureSome60']:
+                    return False, (f'{low} and the machine is under memory pressure (full avg10 {psi[0]:.1f}%, '
+                                   f'some avg60 {psi[1]:.1f}%)'), fig
 
         def need(t):
             return min(t.mb * MB, budget)
