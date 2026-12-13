@@ -87,6 +87,12 @@ const ENFORCE_SAMPLE_INTERVAL = Duration.seconds(30);
 const PEAKS_SAVE_ON_STOP_TIMEOUT = Duration.seconds(2);
 
 /**
+ * Now on the monotonic clock (ms, arbitrary origin): run ages and spans subtract two of these, so a
+ * wall-clock step (a VM or laptop resume, an NTP step) never ages a run.
+ */
+const monotonicMs = Effect.map(Clock.monotonicTimeNanos, (nanos) => Number(nanos / 1_000_000n));
+
+/**
  * Settings that cannot be read: the gate keeps the fixed limit of agents on this machine (the
  * capacity rule's fixed ceiling, `fixed` mode), never no limit.
  */
@@ -726,16 +732,16 @@ const make = Effect.gen(function* () {
     agentScope?.markKind?.(threadId, kind) ?? Effect.void;
   /**
    * The highest memory demand read of each of those children while it runs (MB, by thread), and
-   * when its demand was first and last read (ms).
+   * when its demand was first and last read (`monotonicMs`).
    */
   const runPeaks = new Map<
     string,
     { readonly mb: number; readonly firstMs: number; readonly lastMs: number }
   >();
   /**
-   * When each running agent's demand was first read in its current run (ms, by thread; any agent,
-   * not only the gate's children): the run's age the rule's settled test reads. A new run of the
-   * thread, or the thread no longer shown running, starts it over.
+   * When each running agent's demand was first read in its current run (`monotonicMs`, by thread;
+   * any agent, not only the gate's children): the run's age the rule's settled test reads. A new run
+   * of the thread, or the thread no longer shown running, starts it over.
    */
   const runFirstReads = new Map<
     string,
@@ -883,6 +889,7 @@ const make = Effect.gen(function* () {
     running: ReadonlyArray<RunningAgent> | undefined,
     nowMs: number,
   ) {
+    const readMs = yield* monotonicMs;
     const read = yield* observer.enforceRead(
       (running ?? []).map((agent) => agent.threadId),
       Object.keys(ruleState.fallback.agentKills),
@@ -897,7 +904,7 @@ const make = Effect.gen(function* () {
       }
       for (const [threadId, demandMb] of read?.demand ?? []) {
         if (demandMb === null || !runs.has(threadId) || runFirstReads.has(threadId)) continue;
-        runFirstReads.set(threadId, { runId: runs.get(threadId), firstMs: nowMs });
+        runFirstReads.set(threadId, { runId: runs.get(threadId), firstMs: readMs });
       }
     }
     if (read !== null) {
@@ -907,8 +914,8 @@ const make = Effect.gen(function* () {
         const run = runPeaks.get(threadId);
         runPeaks.set(threadId, {
           mb: Math.max(run?.mb ?? 0, demandMb),
-          firstMs: run?.firstMs ?? nowMs,
-          lastMs: nowMs,
+          firstMs: run?.firstMs ?? readMs,
+          lastMs: readMs,
         });
       }
     }
@@ -941,7 +948,7 @@ const make = Effect.gen(function* () {
     } else if (ruleState.unreadSinceMs === null) {
       unreadWarned = false;
     }
-    return { read, step };
+    return { read, step, readMs };
   });
 
   /**
@@ -955,7 +962,7 @@ const make = Effect.gen(function* () {
     read: { readonly running: ReadonlyArray<RunningAgent>; readonly visible: ReadonlySet<string> },
     nowMs: number,
   ) {
-    const { read: facts, step } = yield* readAndStep(read.running, nowMs);
+    const { read: facts, step, readMs } = yield* readAndStep(read.running, nowMs);
     yield* endFinishedRuns(read.visible);
     const state = ruleState;
     const peaks = agentPeaks;
@@ -973,7 +980,7 @@ const make = Effect.gen(function* () {
             : {
                 kind,
                 demandMb,
-                runSeconds: Math.max(0, Math.floor((nowMs - first.firstMs) / 1000)),
+                runSeconds: Math.max(0, Math.floor((readMs - first.firstMs) / 1000)),
               };
         });
         const starting = [
