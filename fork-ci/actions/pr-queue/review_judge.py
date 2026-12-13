@@ -29,9 +29,8 @@ into a failure.
 judge_rounds judges the review itself, from the lens comments (README.md, "Review rules", Findings and rounds):
   - Findings (`findings: true`): a lens whose newest entry has a blocker or major finding (read_findings: labels,
     headings, bold, tables, folded Unicode; never inside a fenced code block) fails the head, until that lens posts a
-    new report on a fixed head without one (a later round clears it), a later read of the head (any lens, a confirm
-    read too) has neither (head_check.review_rounds: it clears every report of another change older than it; owner
-    12-13: the latest reads decide), or a person's override newer than the report covers it (every older report,
+    new report on a fixed head without one (a later round of the same lens clears it; another lens's clean read never
+    does, head_check.review_rounds), or a person's override newer than the report covers it (every older report,
     blockers too, of any lens and round). A person is a login listed in `override_authors`; none listed (the default)
     means no override clears anything. A report with no findings section (a blocker label and a major label, `none`
     allowed) cannot be judged and fails that lens.

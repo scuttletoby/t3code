@@ -365,16 +365,21 @@ describe("lens_arm arms only a head the gate passes", () => {
     assert.strictEqual(clean.kind, "arm", JSON.stringify(clean));
   });
 
-  it("a later clean read of the head clears an older major of another change", () => {
-    const posts = [
-      post("state", C, "state: fine\nblocker: none\nmajor: lost write"),
-      post("confirm r2", A),
-    ];
-    const plan = arm({
-      posts,
-      base: { review: { ...basic, rounds: { approach_at: null, max: 2 } } },
+  it("only the same lens's clean read of the head clears its older major, not another lens's", () => {
+    const review: ReviewBlock = { ...basic, rounds: { approach_at: null, max: 2 } };
+    const stale = post("state", C, "state: fine\nblocker: none\nmajor: lost write");
+    const q = quick(A, "yes");
+    // the override arm would post vouches for state's read, never for its finding
+    refusedWith(
+      arm({ posts: [stale, post("code", A), q], why: `quick check ${q.where}`, base: { review } }),
+      "findings",
+      /lost write/u,
+    );
+    const reread = arm({
+      posts: [stale, post("code", A), post("state r2", A)],
+      base: { review },
     });
-    assert.notMatch(JSON.stringify(plan), /lost write/u);
+    assert.strictEqual(reread.kind, "arm", JSON.stringify(reread));
   });
 });
 
