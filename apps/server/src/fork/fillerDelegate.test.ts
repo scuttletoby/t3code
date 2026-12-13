@@ -8,6 +8,8 @@ import {
   CommandId,
   EventId,
   MessageId,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpFailure,
@@ -15,6 +17,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -24,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -41,6 +45,7 @@ import * as ServerHttp from "../http.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { isActiveRun } from "../orchestration-v2/CommandPolicy.ts";
+import * as DelegatedTaskQuestionReactor from "../orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -59,6 +64,7 @@ import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
+import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
 const parentId = ThreadId.make("thread:filler-parent");
 const parent = { threadId: parentId, providerInstanceId: ProviderInstanceId.make("claudeAgent") };
@@ -370,6 +376,8 @@ interface Store {
   refuse?: string;
   /** Tasks delegate_task started, by request id (their ids derived as the server derives them). */
   tasks?: Map<string, string>;
+  /** The next this many asks for an agent slot crash. */
+  gateCrashes?: number;
   /** Command ids whose receipt is "rejected". */
   rejected?: Set<string>;
   /** The links T3 lists, by status; undefined: the listing fails. */
@@ -516,15 +524,21 @@ const layerStore = (store: Store) =>
 const layerGate = (store: Store) =>
   Layer.mock(SlotGate.SlotGate)({
     acquire: () =>
-      Effect.sync(() =>
-        store.slotsFull === true
-          ? ({
-              type: "refuse",
-              message: "full",
-              refusal: { type: "unread", problem: "timeout" },
-            } as never)
-          : ({ type: "allow", token: "slot-token" } as never),
-      ),
+      Effect.suspend(() => {
+        if (store.gateCrashes !== undefined && store.gateCrashes > 0) {
+          store.gateCrashes -= 1;
+          return Effect.die("the gate crashed");
+        }
+        return Effect.succeed(
+          store.slotsFull === true
+            ? ({
+                type: "refuse",
+                message: "full",
+                refusal: { type: "unread", problem: "timeout" },
+              } as never)
+            : ({ type: "allow", token: "slot-token" } as never),
+        );
+      }),
     started: () => Effect.void,
     release: () => Effect.void,
     leave: () => Effect.void,
@@ -1435,11 +1449,33 @@ describe("a message to the parent while every agent slot is taken", () => {
     ),
   );
 
+  it.effect("a crash in one pass over the held: logged, and the next pass still sends it", () =>
+    provided(
+      Effect.gen(function* () {
+        const store = fullStore();
+        const server = yield* serveFull(store);
+        expect((yield* server.notify(operate, noteOf("alert-1"))).status).toBe(200);
+        store.slotsFull = false;
+        store.gateCrashes = 1;
+        yield* TestClock.adjust("5 seconds");
+        expect(store.gateCrashes).toBe(0);
+        expect(wakesOf(store)).toEqual([]);
+        yield* TestClock.adjust("5 seconds");
+        expect(wakesOf(store)).toHaveLength(1);
+      }),
+    ),
+  );
+
   it.effect("a request id T3 rejected for good: 503, never held for a later drop", () =>
     provided(
       Effect.gen(function* () {
         const store = fullStore();
-        store.rejected = new Set([`slot-filler:wake:${parentId}:alert-1:0`]);
+        const own = CommandId.make(`slot-filler:wake:${parentId}:alert-1:0`);
+        store.rejected = new Set(
+          Array.from({ length: WorkerWakeSlots.RESENDS_MAX + 1 }, (_, nth) =>
+            WorkerWakeSlots.resendId(own, nth),
+          ),
+        );
         const server = yield* serveFull(store);
         expect((yield* server.notify(operate, noteOf("alert-1"))).status).toBe(503);
       }),
@@ -1483,8 +1519,11 @@ describe("a slot filler start on the real orchestrator", () => {
       Effect.flatMap((orchestrator) => orchestrator.getThreadRecords(threadId, ["runs"])),
       Effect.map((records) => records.runs),
     );
-  /** A thread whose first turn is over. */
-  const idleThread = Effect.fn("test.idleThread")(function* (threadId: ThreadId) {
+  /** A thread whose first turn is over; `during` runs while it goes. */
+  const idleThread = Effect.fn("test.idleThread")(function* (
+    threadId: ThreadId,
+    during?: (run: OrchestrationV2Run) => Effect.Effect<unknown, Orchestrator.OrchestratorV2Error>,
+  ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
     yield* orchestrator.dispatch({
@@ -1512,6 +1551,7 @@ describe("a slot filler start on the real orchestrator", () => {
     });
     const now = yield* DateTime.now;
     const first = (yield* runsOf(threadId))[0]!;
+    if (during !== undefined) yield* during(first);
     yield* sink.write({
       commandId: CommandId.make(`command:first-ends:${threadId}`),
       events: [
@@ -1710,8 +1750,8 @@ describe("a slot filler start on the real orchestrator", () => {
       ),
   );
 
-  it.effect("a held alert whose send meets one failed read is delivered exactly once", () => {
-    // Read only while T3 plans a message: T3 then stores a "rejected" receipt for the command.
+  /** The real orchestrator whose next `failNext` reads made only to plan a message fail: T3 then stores a "rejected" receipt. */
+  const failingReads = () => {
     const reads = { failNext: 0 };
     const layerFailing = layerRealWith((store) => ({
       ...store,
@@ -1724,6 +1764,11 @@ describe("a slot filler start on the real orchestrator", () => {
           );
         }),
     }));
+    return { reads, layerFailing };
+  };
+
+  it.effect("a held alert whose send meets one failed read is delivered exactly once", () => {
+    const { reads, layerFailing } = failingReads();
     return provided(
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1772,4 +1817,158 @@ describe("a slot filler start on the real orchestrator", () => {
       }).pipe(Effect.provide(layerFailing)),
     );
   });
+
+  it.effect(
+    "a direct alert that meets one failed read: 503, then sent once when asked again",
+    () => {
+      const { reads, layerFailing } = failingReads();
+      return provided(
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          yield* idleThread(parentId);
+          const server = yield* serveReal([], { callTool: () => Effect.die("nothing is asked") });
+          const note = { parentThreadId: parentId, requestId: "alert-1", text: "[kit] m: drift" };
+          const status = server.notify(operate, note).pipe(Effect.map((answer) => answer.status));
+          const delivered = orchestrator
+            .getThreadRecords(parentId, ["messages"])
+            .pipe(
+              Effect.map(({ messages }) =>
+                messages.filter((message) => message.text === note.text),
+              ),
+            );
+          reads.failNext = 1;
+          expect(yield* status).toBe(503);
+          expect(reads.failNext).toBe(0);
+          expect(yield* delivered).toEqual([]);
+          expect(yield* status).toBe(200);
+          expect(yield* status).toBe(200);
+          expect(yield* delivered).toHaveLength(1);
+        }).pipe(Effect.provide(layerFailing)),
+      );
+    },
+  );
+
+  it.effect(
+    "a held task question whose send meets one failed read, then a restart, is delivered exactly once",
+    () => {
+      const { reads, layerFailing } = failingReads();
+      return provided(
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const config = yield* ServerConfig.ServerConfig;
+          // The parent delegates a task in its first turn and is idle when the child asks.
+          yield* idleThread(parentId, (run) =>
+            orchestrator.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make("command:delegate"),
+              parentThreadId: parentId,
+              parentRunId: run.id,
+              parentNodeId: run.rootNodeId!,
+              task: "Research the sources",
+              completionWake: "always",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            }),
+          );
+          const { subagents } = yield* orchestrator.getThreadRecords(parentId, ["subagents"]);
+          const childId = subagents[0]!.childThreadId!;
+          const childRun = (yield* runsOf(childId))[0]!;
+          const now = yield* DateTime.now;
+          const question = {
+            id: EventId.make("event:question"),
+            type: "runtime-request.updated",
+            threadId: childId,
+            runId: childRun.id,
+            occurredAt: now,
+            payload: {
+              id: RuntimeRequestId.make("request:question"),
+              nodeId: childRun.rootNodeId!,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "pending",
+              responseCapability: { type: "message" },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          } satisfies OrchestrationV2DomainEvent;
+          yield* sink.write({ events: [question] });
+
+          const slots: Store = {
+            shell: { activeRunId: null },
+            dispatched: [],
+            calls: [],
+            slotsFull: true,
+          };
+          /** A server's workers over the same database and state folder, until its scope closes. */
+          const start = Effect.fn("test.startWorkers")(function* () {
+            const scope = yield* Scope.make();
+            const services = yield* Layer.buildWithMemoMap(
+              DelegatedTaskQuestionReactor.layer.pipe(
+                Layer.provide(WorkerWakeSlots.layerOver),
+                Layer.provide(
+                  Layer.mergeAll(
+                    layerGate(slots),
+                    Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                    Layer.succeed(ProjectionStore.ProjectionStoreV2, projections),
+                    Layer.succeed(ServerConfig.ServerConfig, config),
+                    ServerSettingsService.ServerSettingsService.layerTest(),
+                  ),
+                ),
+                Layer.provide(NodeServices.layer),
+              ),
+              yield* Layer.makeMemoMap,
+              scope,
+            );
+            const reactor = Context.get(
+              services,
+              DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor,
+            );
+            return { ask: reactor.handle(question), stop: Scope.close(scope, Exit.void) };
+          });
+          const key = `delegated-task-question:${parentId}:${question.payload.id}`;
+          const delivered = orchestrator
+            .getThreadRecords(parentId, ["messages"])
+            .pipe(
+              Effect.map(({ messages }) =>
+                messages.filter((message) => message.notification !== undefined),
+              ),
+            );
+
+          const first = yield* start();
+          yield* first.ask;
+          expect(yield* delivered).toEqual([]);
+          slots.slotsFull = false;
+          reads.failNext = 1;
+          yield* TestClock.adjust("5 seconds");
+          expect(reads.failNext).toBe(0);
+          const receipt = yield* receipts.getByCommandId(CommandId.make(`server:${key}`));
+          expect(Option.getOrThrow(receipt).status).toBe("rejected");
+          expect(yield* delivered).toEqual([]);
+
+          // Stopped before the next try: the next server sends it, under the message id T3 finds it by.
+          yield* first.stop;
+          const second = yield* start();
+          yield* TestClock.adjust("5 seconds");
+          expect((yield* delivered).map((message) => message.id)).toEqual([`message:${key}`]);
+          // Later passes, the same question again and one more start send no second one.
+          yield* TestClock.adjust("1 minute");
+          yield* second.ask;
+          yield* second.stop;
+          const third = yield* start();
+          yield* third.ask;
+          yield* TestClock.adjust("1 minute");
+          yield* third.stop;
+          expect(yield* delivered).toHaveLength(1);
+          expect((yield* runsOf(parentId)).length).toBe(2);
+        }).pipe(Effect.provide(layerFailing)),
+      );
+    },
+  );
 });

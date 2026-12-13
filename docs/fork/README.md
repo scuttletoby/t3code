@@ -78,13 +78,13 @@ browser request (one with `Origin`) gets a plain `404`.
   parent, request id and half hour (asking again with the same id never sends a second). `text` is trimmed and cut
   to 1,500 characters. The slot filler's idle alarm and the host kits' alerts use it. With no agent slot free to give
   the parent a run it is held (in `fork-held-notifies.json` in the state folder, kept over a restart) and sent once
-  a slot frees, oldest first per parent; a send that fails then is kept and tried again, under fresh ids
-  when T3 recorded the command as rejected (it does so for one failed read too), at most 8 times over about 20
-  minutes. A held one is given up only when its parent is archived or deleted or all those are rejected, each with
-  a log line. It answers `200`
-  `{state: "sent"}` (`held: true` when it is on disk and waits), or `{state: "refused", code, message}` with `404`
-  (`parent_missing`), `503` (`orchestration_error`: not sent and not saved, or too many are held; ask again) or
-  `400` (a bad body or no text).
+  a slot frees, oldest first per parent; a send that fails then is kept and tried again, under a fresh command
+  id when T3 recorded the one before as rejected (it does so for one failed read too), at most 8 times over about 20
+  minutes. A delegated task's question held for a slot is sent by the same code. A `503` send asked again gets a
+  fresh command id the same way. A held one is given up only when its parent is archived or deleted or all those are
+  rejected, each with a log line. It answers `200` `{state: "sent"}` (`held: true` when it is on disk and waits), or
+  `{state: "refused", code, message}` with `404` (`parent_missing`), `503` (`orchestration_error`: not sent and not
+  saved, or too many are held; ask again) or `400` (a bad body or no text).
 - `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
   each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.

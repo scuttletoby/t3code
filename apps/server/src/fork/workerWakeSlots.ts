@@ -5,7 +5,7 @@
  * question wake (or a route's message, `holds`) is kept in a file and sent once with a slot.
  */
 import {
-  type CommandId,
+  CommandId,
   OrchestrationV2Command,
   type OrchestrationV2ServerCommand,
   type ProviderInstanceId,
@@ -46,14 +46,22 @@ type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "m
 /** In the server's state folder. */
 export const HELD_WAKES_FILE = "fork-held-wakes.json";
 /** As a wait's wake-up. */
-export const HELD_WAKE_RETRY = Duration.seconds(5);
+const HELD_WAKE_RETRY = Duration.seconds(5);
 /** A held message whose send failed is tried again after `HELD_WAKE_RETRY`, doubled each time up to this. */
 const FAILED_SEND_RETRY_MAX = Duration.minutes(5);
 /**
- * A held message T3 rejected is sent again under fresh ids (`resendAs`) at most this many times, over
- * about 20 minutes: T3 rejects a command for good on a passing fault too, such as one failed read.
+ * A message T3 rejected is sent again under a fresh command id (`resendId`) at most this many times, a
+ * held one over about 20 minutes: T3 rejects a command for good on a passing fault too, such as one
+ * failed read.
  */
 export const RESENDS_MAX = 8;
+/**
+ * The command id of a message's `nth` send (0: its own): always the same for the same `nth`, so T3's
+ * receipts tell which were rejected or sent, over a restart too. The message id stays: a rejected
+ * command stored nothing under it, and T3 finds a question's wake by it.
+ */
+export const resendId = (commandId: CommandId, nth: number) =>
+  nth === 0 ? commandId : CommandId.make(`${commandId}:resend-${nth}`);
 /** A refused idle compaction asks again after this, while its window is open. */
 const COMPACTION_SLOT_RETRY = Duration.seconds(5);
 const COMPACTION_COMMAND = "server:idle-compact:";
@@ -195,12 +203,6 @@ export interface WorkerWakeInput<
    * written at a later pass.
    */
   readonly refusesUnsaved?: { readonly max: number };
-  /**
-   * The held message under its `nth` fresh ids (1 to `RESENDS_MAX`), always the same for the same
-   * `nth`: T3's receipts then tell which were rejected or sent, over a restart too. Default: none, a
-   * rejected message is dropped (T3 finds a question's wake by its message id).
-   */
-  readonly resendAs?: (command: MessageDispatch, nth: number) => MessageDispatch;
   readonly gate: Option.Option<SlotGate.SlotGate["Service"]>;
   readonly threadOf: (threadId: ThreadId) => Effect.Effect<WakeThread, E>;
   /** Whether the question is still open: pending, and its task not settled. */
@@ -218,7 +220,7 @@ export interface WorkerWakeInput<
 
 /**
  * Upstream's orchestrator with the two gated, and `retry`, which sends the held wakes that have a
- * slot now (the layer runs it every `HELD_WAKE_RETRY`). With no gate it is upstream's own.
+ * slot now (`keepRetrying` runs it every `HELD_WAKE_RETRY`). With no gate it is upstream's own.
  */
 export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
   E,
@@ -230,17 +232,33 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
   const holds = input.holds ?? isQuestionWake;
   const kind = input.kind ?? "delegated task question";
   const heldName = input.kind === undefined ? "held wakes" : `held ${kind}s`;
+  /**
+   * Sends a message under its first command id that T3 has not rejected. A "rejected" receipt means
+   * nothing was stored, so no second copy goes; one already sent is answered from its receipt. Any
+   * other failure (a receipt that could not be read) may have stored it: never a reason for a new id.
+   */
+  const dispatchMessage = (
+    command: MessageDispatch,
+    nth = 0,
+  ): ReturnType<WakeDispatcher["dispatch"]> =>
+    orchestrator.dispatch({ ...command, commandId: resendId(command.commandId, nth) }).pipe(
+      Effect.catchTags({
+        OrchestratorCommandPreviouslyRejectedError: (error) =>
+          nth < RESENDS_MAX ? dispatchMessage(command, nth + 1) : Effect.fail(error),
+      }),
+    );
   if (Option.isNone(gate))
     return {
       orchestrator,
       send: (command: MessageDispatch): Effect.Effect<SendOutcome> =>
-        orchestrator.dispatch(command).pipe(
+        dispatchMessage(command).pipe(
           Effect.matchCause({
             onFailure: (cause) => ({ type: "send_failed", cause }) as const,
             onSuccess: (result) => ({ type: "sent", result }) as const,
           }),
         ),
       retry: Effect.void,
+      keepRetrying: Effect.void,
       held: (): ReadonlyArray<MessageDispatch> => [],
     };
   const held = new Map<CommandId, MessageDispatch>();
@@ -394,34 +412,11 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     (effect, command) => Effect.ensuring(effect, leaveLine(gate, [compactionPlace(command).key])),
   );
 
-  /**
-   * Sends a held message under its first ids that T3 has not rejected. A "rejected" receipt means
-   * nothing was stored, so no second copy goes; one already sent is answered from its receipt. Any
-   * other failure (a receipt that could not be read) may have stored it: never a reason for new ids.
-   */
-  const dispatchHeld = (
-    command: MessageDispatch,
-    nth = 0,
-  ): ReturnType<WakeDispatcher["dispatch"]> => {
-    const { resendAs } = input;
-    if (resendAs === undefined) return orchestrator.dispatch(command);
-    return orchestrator.dispatch(nth === 0 ? command : resendAs(command, nth)).pipe(
-      Effect.catchTags({
-        OrchestratorCommandPreviouslyRejectedError: (error) =>
-          nth < RESENDS_MAX ? dispatchHeld(command, nth + 1) : Effect.fail(error),
-      }),
-    );
-  };
-
   /** Asks for a slot and sends, with the slot ended by how the dispatch went. */
-  const attempt = Effect.fn("WorkerWakeSlots.attempt")(function* (
-    command: MessageDispatch,
-    dispatch: (command: MessageDispatch) => ReturnType<WakeDispatcher["dispatch"]> = (one) =>
-      orchestrator.dispatch(one),
-  ) {
+  const attempt = Effect.fn("WorkerWakeSlots.attempt")(function* (command: MessageDispatch) {
     const slot = yield* slotFor(command, questionPlace(command), true);
     if (typeof slot === "string") return { type: "no_slot", detail: slot } as const;
-    const exit = yield* Effect.exit(dispatch(command));
+    const exit = yield* Effect.exit(dispatchMessage(command));
     if (Exit.isSuccess(exit)) {
       yield* slot.end(command.threadId);
       return { type: "sent", result: exit.value } as const;
@@ -509,8 +504,28 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
       ),
     );
 
-  /** Held messages whose send failed: how often, and when the next try is due. Memory only. */
+  /** Held messages whose try failed: how often, and when the next one is due. Memory only. */
   const failed = new Map<CommandId, { readonly times: number; readonly nextMs: number }>();
+  const tryLater = Effect.fn("WorkerWakeSlots.tryLater")(function* (
+    command: MessageDispatch,
+    cause: Cause.Cause<unknown>,
+  ) {
+    const times = (failed.get(command.commandId)?.times ?? 0) + 1;
+    const delayMs = Math.min(
+      Duration.toMillis(HELD_WAKE_RETRY) * 2 ** (times - 1),
+      Duration.toMillis(FAILED_SEND_RETRY_MAX),
+    );
+    const nextMs = (yield* Clock.currentTimeMillis) + delayMs;
+    failed.set(command.commandId, { times, nextMs });
+    yield* Effect.logWarning(`sending a held ${kind} failed: kept, tried again`, {
+      threadId: command.threadId,
+      commandId: command.commandId,
+      times,
+      nextTryInMs: delayMs,
+      cause,
+    });
+    return "waits" as const;
+  });
 
   /**
    * One held message. "done": it leaves the file (sent, or no longer owed). "waits": so do the
@@ -518,6 +533,9 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
    */
   const retryOne = Effect.fn("WorkerWakeSlots.retryOne")(function* (command: MessageDispatch) {
     const about = { threadId: command.threadId, commandId: command.commandId };
+    const before = failed.get(command.commandId);
+    if (before !== undefined && (yield* Clock.currentTimeMillis) < before.nextMs)
+      return "waits" as const;
     // No longer owed: it leaves the line too, so it holds no slot from the waiters behind it.
     const owedNoMore = leaveLine(gate, [questionPlace(command).key]).pipe(
       Effect.as("done" as const),
@@ -540,34 +558,19 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
       }
       if (!open.value) return yield* owedNoMore;
     }
-    const before = failed.get(command.commandId);
-    const nowMs = yield* Clock.currentTimeMillis;
-    if (before !== undefined && nowMs < before.nextMs) return "waits" as const;
-    const tried = yield* attempt(command, dispatchHeld);
+    const tried = yield* attempt(command);
     if (tried.type === "sent") return "done" as const;
     if (tried.type === "no_slot") return "waits" as const;
     if (tried.final) {
-      // Its receipt is "rejected", and so are those of its fresh ids if it has any: given up.
+      // Its receipt is "rejected", and so are those of all its fresh ids: given up.
       yield* Effect.logError(`held ${kind} dropped: its send was rejected for good`, {
         ...about,
-        resends: input.resendAs === undefined ? 0 : RESENDS_MAX,
+        resends: RESENDS_MAX,
         cause: tried.cause,
       });
       return yield* owedNoMore;
     }
-    const times = (before?.times ?? 0) + 1;
-    const delayMs = Math.min(
-      Duration.toMillis(HELD_WAKE_RETRY) * 2 ** (times - 1),
-      Duration.toMillis(FAILED_SEND_RETRY_MAX),
-    );
-    failed.set(command.commandId, { times, nextMs: nowMs + delayMs });
-    yield* Effect.logWarning(`sending a held ${kind} failed: kept, tried again`, {
-      ...about,
-      times,
-      nextTryInMs: delayMs,
-      cause: tried.cause,
-    });
-    return "waits" as const;
+    return yield* tryLater(command, tried.cause);
   });
 
   const retry = Effect.gen(function* () {
@@ -577,7 +580,10 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     const waiting = new Set<ThreadId>();
     for (const command of held.values()) {
       if (waiting.has(command.threadId)) continue;
-      const outcome = yield* retryOne(command);
+      // A crash over one message ends neither the pass nor the message: it waits, the others go.
+      const outcome = yield* retryOne(command).pipe(
+        Effect.catchCause((cause) => tryLater(command, cause)),
+      );
       if (outcome === "waits") waiting.add(command.threadId);
       if (outcome !== "done") continue;
       held.delete(command.commandId);
@@ -587,6 +593,32 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     }
     if (changed || behind) yield* save;
   }).pipe(Effect.withSpan("WorkerWakeSlots.retry"));
+
+  let crashLogged = false;
+  /**
+   * `retry` now and then every `HELD_WAKE_RETRY`, for good: a pass that crashes is logged (once, until
+   * one ends well) and the next still runs. A stop waits for a pass's file write: a send it cut off
+   * would be sent again (receipts dedupe).
+   */
+  const keepRetrying = retry.pipe(
+    Effect.matchCauseEffect({
+      onSuccess: () =>
+        Effect.sync(() => {
+          crashLogged = false;
+        }),
+      onFailure: (cause) =>
+        Effect.suspend(() => {
+          if (crashLogged) return Effect.void;
+          crashLogged = true;
+          return Effect.logError(`a pass over the ${heldName} crashed: run again in 5 s`, {
+            cause,
+          });
+        }),
+    }),
+    Effect.uninterruptible,
+    Effect.andThen(Effect.sleep(HELD_WAKE_RETRY)),
+    Effect.forever,
+  );
 
   // Same signature as the given dispatch: a held message is NOTHING_STORED, compaction's checks fail-safe.
   const isHeld = (command: OrchestrationV2ServerCommand): command is MessageDispatch =>
@@ -601,6 +633,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     orchestrator: { ...orchestrator, dispatch },
     send,
     retry,
+    keepRetrying,
     held: (): ReadonlyArray<MessageDispatch> => [...held.values()],
   };
 });
@@ -747,14 +780,8 @@ export const layerOver = Layer.effect(
       compactionDue: compactionDueOver(settings, projections),
       store: yield* fileStore(path.join(config.stateDir, HELD_WAKES_FILE)),
     });
-    // A stop waits for a send's file write: a send it cut off would be sent again (receipts dedupe).
     // The first pass runs at once, so wakes from the file take their places in line first.
-    yield* forkParked(
-      Effect.uninterruptible(slots.retry).pipe(
-        Effect.andThen(Effect.sleep(HELD_WAKE_RETRY)),
-        Effect.forever,
-      ),
-    );
+    yield* forkParked(slots.keepRetrying);
     return slots.orchestrator;
   }),
 );
