@@ -4,14 +4,9 @@
     "FORK_MAC_SIGNING_P12: { required: false }",
     "FORK_MAC_SIGNING_P12_PASSWORD: { required: false }",
     "FORK_MAC_SIGNING_P12: ${{ secrets.FORK_MAC_SIGNING_P12 }}",
-    "FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}"
-  ],
-  "announced": {
-    "since": "2026-12-12",
-    "added": [
-      "- name: Read only Ubuntu apt sources (fork issue 1827)",
-      "if: ${{ inputs.platform == 'linux' }}",
-      "run: test ! -f /etc/apt/sources.list.d/ubuntu.sources || printf '%s\\n' 'Dir::Etc::sourcelist \"/etc/apt/sources.list.d/ubuntu.sources\";' 'Dir::Etc::sourceparts \"/dev/null\";' | sudo tee /etc/apt/apt.conf.d/99-fork-ubuntu-sources-only > /dev/null"
-    ]
-  }
+    "FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}",
+    "- name: Read only Ubuntu apt sources (fork issue 1827)",
+    "if: ${{ inputs.platform == 'linux' }}",
+    "run: test ! -f /etc/apt/sources.list.d/ubuntu.sources || printf '%s\\n' 'Dir::Etc::sourcelist \"/etc/apt/sources.list.d/ubuntu.sources\";' 'Dir::Etc::sourceparts \"/dev/null\";' | sudo tee /etc/apt/apt.conf.d/99-fork-ubuntu-sources-only > /dev/null"
+  ]
 }
