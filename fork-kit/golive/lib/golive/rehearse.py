@@ -37,6 +37,7 @@ FEATURE_OFF = {
     'stopFinishedChildren': {'enabled': False},
     'childPullRequestWatch': False,
     'armedSweep': {'mode': 'off'},
+    'limitReportOnce': False,
 }
 # Written into every clone's settings.json, whatever the report says: what `serve --hold-work` does not hold and the
 # report does not count. The clone's database holds the live worktree paths, so the rest of this acts on real work.
