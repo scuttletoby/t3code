@@ -39,6 +39,11 @@ const BAD: ReadonlyArray<readonly [string, unknown]> = [
   ["a runner without a model", { ...ON, runner: { driver: "claudeAgent", effort: "high" } }],
   ["a runner with a misspelt key", { ...ON, runner: { ...RUNNER, efort: "high" } }],
   [
+    "a runner with an invalid effortOption",
+    { ...ON, runner: { ...RUNNER, effortOption: "bad option" } },
+  ],
+  ["a runner with an empty effortOption", { ...ON, runner: { ...RUNNER, effortOption: "" } }],
+  [
     "a lens runner without an effort",
     { ...ON, lensRunners: { approach: { driver: "codex", model: "m" } } },
   ],

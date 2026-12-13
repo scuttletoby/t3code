@@ -94,7 +94,13 @@ const fakeServer = (
             posts: [],
           }),
         readFile: (_ref, path) =>
-          Effect.succeed(path === ".github/pr-queue.json" ? CONFIG : `prompt of ${path}`),
+          Effect.succeed(
+            path === ".github/pr-queue.json"
+              ? CONFIG
+              : path === ".github/review-kit.json"
+                ? null
+                : `prompt of ${path}`,
+          ),
         readChanges: () => Effect.succeed([["M", "src/x.ts"]]),
         checkout: () => Effect.succeed(null),
         children: { list: Effect.succeed([]), add: () => Effect.void },
