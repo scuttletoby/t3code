@@ -105,12 +105,12 @@ was kept, see below).
 
 ### What it reads
 
-| Input                          | Rows                                                                                                     |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `<archive>/events/**/*.jsonl`  | one JSON object per line: event rows, or a change's GitHub timeline                                      |
-| `<archive>/releases/**/*.jsonl` | event rows with a `release`                                                                             |
-| `<archive>/agents/**/*.jsonl`  | the server's [run records](../../../docs/fork/run-records.md), or copied Claude Code transcripts; not both for the same work |
-| `--cache`                      | the pages `ci_demand.py` saved: every job of every attempt                                               |
+| Input                           | Rows                                                                                                                         |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `<archive>/events/**/*.jsonl`   | one JSON object per line: event rows, or a change's GitHub timeline                                                          |
+| `<archive>/releases/**/*.jsonl` | event rows with a `release`                                                                                                  |
+| `<archive>/agents/**/*.jsonl`   | the server's [run records](../../../docs/fork/run-records.md), or copied Claude Code transcripts; not both for the same work |
+| `--cache`                       | the pages `ci_demand.py` saved: every job of every attempt                                                                   |
 
 An event row is `{"project", "event", "at"}` (a time with a zone) plus what it knows of `change` or `changes`,
 `revision`, `run`, `release`, `id`, `area`, `risk` and `size`. Events:
