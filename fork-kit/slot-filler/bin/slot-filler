@@ -69,7 +69,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -95,6 +95,8 @@ PATH_SPACES = 8
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
 PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
+NO_COUNT = 'could not count its runs'
+NO_COUNT_RE = re.compile(NO_COUNT + r' \(.*\)')
 
 
 def waits_for_problem(it):
@@ -119,8 +121,9 @@ def waits_for_problem(it):
 
 
 def note_key(line):
-    """Normalize ticking numbers (reading age, usage/pace/reserve percents) so a held item stays quiet."""
-    return PCT_RE.sub('%', AGE_RE.sub('is old', line))
+    """Normalize ticking numbers (reading age, usage/pace/reserve percents) and the error of a failed run count (it may
+    carry a request id or a time) so a held item stays quiet."""
+    return PCT_RE.sub('%', AGE_RE.sub('is old', NO_COUNT_RE.sub(NO_COUNT, line)))
 # An item's dependencies are data the filler checks, or the item never starts: `readyWhen` (one condition) and
 # `waitsFor` (a list, all must hold). A free-text `waitsFor`, or a dependency under a name the filler does not read
 # (a misspelt `readywhen`, `dependsOn`, `after`), was ignored, and the item started before what it waited for existed.
@@ -172,6 +175,14 @@ BATCH_CHARS = 80_000    # the longest brief of a lens batch (MAX_INLINE less roo
 ISSUE_REF_RE = re.compile(r'\b(?:clos(?:e|es|ed|ing)|fix(?:es|ed)?|resolv(?:e|es|ed)|part of|issues?|refs?)\b[:\s]*'
                           r'((?:#\d+\b(?:\s*(?:,|and|&)\s*)?)+)', re.I)
 RERUNS = 3             # extra passes in one run when queue items arrive while it runs
+# The run cap (#1858): a writer starts only while the item's repository started fewer Actions runs (every workflow,
+# every event: GitHub blocked the whole fork's Actions for its compute) than these, as its pushes start CI runs. One
+# held maxHoldMinutes starts anyway, one such writer every PAST_CAP_MINUTES. The same names and defaults as schedule-kick's heads;
+# catch-up-rebase reads the same config object.
+PAST_CAP_MINUTES = 5
+RUN_CAP = {'maxRunsPer10Minutes': 20, 'maxRunsPerHour': 100, 'maxHoldMinutes': 30}
+RUN_CAP_MOST = {'maxRunsPer10Minutes': 100, 'maxRunsPerHour': 100,    # one runs-list page: more could not be read
+                'maxHoldMinutes': 24 * 60}
 CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
@@ -1086,6 +1097,11 @@ def load_config(path):
         if cost is not None and not (isinstance(cost, dict) and all(
                 k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
             raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
+    rc = c.get('runCap')
+    if rc is not None and not (isinstance(rc, dict) and all(
+            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k] for k, v in rc.items())):
+        raise ConfigError(f'config {path}: "runCap" must map ' + ', '.join(
+            f'"{k}" (1 to {most})' for k, most in RUN_CAP_MOST.items()) + ' to whole numbers; each may be left out')
     load_areas(path, c)
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
@@ -1567,6 +1583,12 @@ class Filler:
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
+        self.run_rooms = {}     # repo -> [writer starts the run cap still allows, runs in 10 minutes, in the hour,
+        #                         writers started in 10 minutes], or why the count failed; one call a pass (run_room)
+        self.uncounted = []     # (machines with room, why): ready writers held by a failed count (the idle alarm)
+        self.run_cap_path = os.path.join(self.state, 'run-cap.json')
+        self.holds, self.past_cap = self.read_run_cap()   # item id -> when the run cap first held it; the last writer
+        #                                                   started past the cap ({'id', 'at'}) or {}
         self.recs = None        # the started/ records, read once per pass (count)
         self.learned = None     # this machine's learned cost per start class (heavy facts; the World reads it once)
         self.caps_path = os.path.join(self.state, 'capabilities.json')
@@ -3931,11 +3953,126 @@ class Filler:
         return sum(self.cost_mb(it, m) for m, it, _ in self.pending if m in mates)
 
     def add_pending(self, name, it):
-        """After a start: its cost counts there now, and this machine is read again before the next start here."""
+        """After a start: its cost counts there now, and this machine is read again before the next start here. A
+        writer also takes one of its repository's run-cap room for this pass."""
         self.pending.append((name, it, it.get('id')))
+        room = self.run_rooms.get(self.item_repo(it)) if it.get('kind') == 'writer' else None
+        if isinstance(room, list):
+            if room[0] <= 0:     # only run_cap_hold's longest hold lets a writer get here without room
+                cap = self.run_cap()
+                self.past_cap = {'id': it['id'], 'at': iso(self.w.now())}
+                self.log(f'start of {it["id"]} sent although the run cap is reached ({self.item_repo(it)}: '
+                         f'{room[1]} runs in the last 10 minutes, at most {cap["maxRunsPer10Minutes"]}; {room[2]} in the last hour, at '
+                         f'most {cap["maxRunsPerHour"]}; {room[3]} writers started in the last 10 minutes): it was held '
+                         f'{self.held_minutes(it["id"])} minutes (after {cap["maxHoldMinutes"]} one every '
+                         f'{PAST_CAP_MINUTES} minutes goes anyway)')
+            room[0] -= 1
         for n in self.host_mates(name):
             if not self.cfg['machines'][n].get('environmentId'):
                 self.readings.pop(n, None)
+
+    def run_cap(self):
+        return dict(RUN_CAP, **(self.cfg.get('runCap') or {}))
+
+    def read_run_cap(self):
+        """({item id: when the run cap first held it}, the last writer started past it) from run-cap.json. A missing or
+        broken file, an unreadable time or one ahead of the clock is an unknown start: that hold starts now."""
+        try:
+            st = read_json(self.run_cap_path)
+        except (OSError, ValueError):
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        held = st.get('held') if isinstance(st.get('held'), dict) else {}
+        held = {i: parse_time(at) for i, at in held.items()}
+        past = st.get('past')
+        past = past if isinstance(past, dict) and isinstance(past.get('id'), str) and parse_time(past.get('at')) else {}
+        return {i: at for i, at in held.items() if at is not None and at <= self.w.now()}, past
+
+    def save_run_cap(self, queued):
+        """Keeps the holds of the items still queued (`queued`: ids) and not started; writes only on a change."""
+        held = {i: iso(at) for i, at in self.holds.items()
+                if i in queued and not os.path.exists(os.path.join(self.started_dir, i + '.json'))}
+        st = dict({'held': held} if held else {}, **({'past': self.past_cap} if self.past_cap else {}))
+        try:
+            old = read_json(self.run_cap_path)
+        except FileNotFoundError:
+            old = {}
+        except (OSError, ValueError):
+            old = None
+        if st != old:
+            write_json(self.run_cap_path, st)
+
+    def held_minutes(self, iid):
+        """How many whole minutes the run cap has held this item (0: not held, or not known)."""
+        at = self.holds.get(iid)
+        return int((self.w.now() - at).total_seconds() // 60) if at is not None else 0
+
+    def overdue(self, iid):
+        return iid in self.holds and self.held_minutes(iid) >= self.run_cap()['maxHoldMinutes']
+
+    def past_cap_lately(self):
+        """Whether a writer was started past the run cap in the last PAST_CAP_MINUTES (this pass too). A time ahead of
+        the clock does not count, so a wrong clock cannot hold the writers for good."""
+        at = parse_time(self.past_cap.get('at'))
+        return at is not None and 0 <= (self.w.now() - at).total_seconds() < PAST_CAP_MINUTES * 60
+
+    def run_room(self, repo):
+        """[room, runs created in the last 10 minutes, in the last hour, writers started in the last 10 minutes] for
+        `repo`, the runs of every workflow and event from one runs-list call a pass; or why they could not be counted (a
+        str). room: how many more writers may start. A writer pushes minutes after its start, so each one started in
+        the last 10 minutes takes one too (from started/), else passes 15 s apart would each get the full room."""
+        if repo not in self.run_rooms:
+            now, cap = self.w.now(), self.run_cap()
+            query = urllib.parse.urlencode({'created': f'>={iso(now - datetime.timedelta(hours=1))}',
+                                            'per_page': 100})
+            try:
+                got = self.w.gh(['api', f'repos/{repo}/actions/runs?{query}', '--jq',
+                                 '{total: .total_count, created: [.workflow_runs[].created_at]}'])
+            except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: writers wait (fail closed)
+                self.run_rooms[repo] = f'{NO_COUNT} ({" ".join(str(e).split())[:160]})'
+                return self.run_rooms[repo]
+            times = got.get('created') if isinstance(got, dict) else None
+            times = [parse_time(t) for t in times] if isinstance(times, list) else [None]
+            if None in times:
+                self.run_rooms[repo] = f'{NO_COUNT} (an answer without their created times)'
+                return self.run_rooms[repo]
+            total = got.get('total')
+            hour = total if type(total) is int and total >= len(times) else len(times)
+            since = now - datetime.timedelta(minutes=10)
+            recent = sum(t >= since for t in times)
+            begun = [parse_time(rec.get('startedAt'))
+                     for rec in (self.recs if self.recs is not None else self.started_records()).values()
+                     if rec.get('kind') == 'writer' and self.item_repo(rec) == repo]
+            begun = sum(t is not None and since <= t <= now for t in begun)
+            self.run_rooms[repo] = [min(cap['maxRunsPer10Minutes'] - recent, cap['maxRunsPerHour'] - hour) - begun,
+                                    recent, hour, begun]
+        return self.run_rooms[repo]
+
+    def run_cap_hold(self, it):
+        """Why a writer item waits for its repository's run cap this pass, else None. Its words stay the same while
+        the counts move, so a held item logs once. A hold starts its clock (self.holds), room ends it. One held
+        maxHoldMinutes goes although there is no room, one every PAST_CAP_MINUTES (fill brings the longest held first); a
+        failed count lets nobody through, but the clock runs on."""
+        repo = self.item_repo(it)
+        if it['kind'] != 'writer' or not repo:
+            return None
+        room = self.run_room(repo)
+        if not isinstance(room, str) and room[0] > 0:
+            self.holds.pop(it['id'], None)
+            return None
+        self.holds.setdefault(it['id'], self.w.now())
+        if isinstance(room, str):
+            return f'the run cap holds writer starts: {repo}: {room}'
+        if self.overdue(it['id']) and not self.past_cap_lately():
+            return None
+        cap = self.run_cap()
+        if room[1] >= cap['maxRunsPer10Minutes']:
+            why = f'{repo} started {cap["maxRunsPer10Minutes"]} or more runs in the last 10 minutes'
+        elif room[2] >= cap['maxRunsPerHour']:
+            why = f'{repo} started {cap["maxRunsPerHour"]} or more runs in the last hour'
+        else:
+            why = f'the writers started in the last 10 minutes take the room {repo} has left'
+        return f'the run cap holds writer starts: {why}'
 
     def mem_room(self, name, it):
         """(MB left there after the item's start, None), (None, why it cannot start there now), or (None, None):
@@ -5537,11 +5674,13 @@ class Filler:
                 wanted.setdefault(name, set()).add(it['kind'])
 
     def fill(self, items, counts, pinned, full, wanted):
-        """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
+        """Starts the ready items, highest priority first (before them the writers the run cap held for its longest
+        hold, the longest held first), on the first allowed machine with room. `wanted` gets,
         per machine, the kinds of the items that could run there, ready or still waiting (the idle alarm reads
         it). Returns the items that did not start because a machine backs off for them (or refused them just now):
         [(item, the first such machine)], so the queue pass can keep that slot from the backlog."""
-        items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
+        items.sort(key=lambda x: (*((0, self.holds[x[0]['id']].timestamp()) if self.overdue(x[0]['id']) else (1, 0)),
+                                  -x[0]['priority'], x[1], x[0]['id']))
         backing = []
         machines = set(self.cfg['machines'])
 
@@ -5589,10 +5728,8 @@ class Filler:
                 continue
             asked, it = it, self.usage_fallback(it)
             allowed = it.get('machines') or list(self.cfg['machines'])
-            for name in allowed:
-                if name not in self.offline and self.takes(name, it['kind']) and not (
-                        it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name):
-                    wanted.setdefault(name, set()).add(it['kind'])
+            fitting = [name for name in allowed if name not in self.offline and self.takes(name, it['kind']) and not (
+                it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name)]
             reasons, backed, ranked = [], None, []
             for i, name in enumerate(allowed):
                 if name in self.offline:      # an item names only machines from the config (read_item)
@@ -5633,6 +5770,19 @@ class Filler:
                 ranked.sort(key=lambda x: (-x[0], x[1]))
             if ranked and it['kind'] == 'lens':
                 self.fold_lenses(it, [x[0] for x in items[at + 1:]], pinned, asked)
+            # Ready, and a machine has room, but its pushes would start CI runs: GitHub is asked only now. A writer
+            # held by a failed count is no work for the machines it would get: the idle alarm then says why it waits.
+            why = self.run_cap_hold(it) if ranked else None
+            blind = ([name for _, _, name in ranked if name in fitting]
+                     if why and isinstance(self.run_rooms[self.item_repo(it)], str) else [])
+            if blind:
+                self.uncounted.append((blind, why))
+            for name in fitting:
+                if name not in blind:
+                    wanted.setdefault(name, set()).add(it['kind'])
+            if why:
+                self.note(key, f'waiting {it["id"]}: {why}')
+                continue
             if job_kind_of(it) is not None:
                 self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
                 continue
@@ -5902,7 +6052,7 @@ class Filler:
         old = self.read_idle()
         prev = old.get('machines') if isinstance(old.get('machines'), dict) else {}
         now = self.w.now()
-        idle = {}
+        idle, blind = {}, {name for names, _ in self.uncounted for name in names}
         for name in self.cfg['machines']:
             if name in self.offline:
                 continue                                    # offline: its slots are not free, nothing can start
@@ -5915,12 +6065,16 @@ class Filler:
             if self.capacity(name, 'other') or self.startable(name):
                 continue                                    # low memory or no usage left: nothing could start
             p = prev.get(name) if isinstance(prev.get(name), dict) else {}
+            if name in blind and not p.get('uncounted'):
+                p = {}                                      # a new streak: an alarm for an empty queue said nothing of it
             idle[name] = {'passes': min(passes, int(p.get('passes') or 0) + 1),
                           'since': p.get('since') or iso(now),
                           'free': (f'{free_a}/{max_a} agents ({free_w}/{max_w} writers)' if self.capped(name) else
                                    f'room for {free_a} agents ({free_w} writers) by memory')}
             if p.get('told'):
                 idle[name]['told'] = True
+            if name in blind:
+                idle[name]['uncounted'] = True
         st = {'machines': idle}
         for k in ('lastAlarmAt', 'lastAlarm'):
             if k in old:
@@ -5931,19 +6085,23 @@ class Filler:
             # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
             waits = [f'{f} {why}' for f, machines, why in self.waiting_repeats
                      if not machines or set(machines) & set(ripe)]
+            # Ready writers whose repository's runs could not be counted: the first reason (the log has each).
+            held = next((f'; {why}: check that gh can read its Actions' for names, why in self.uncounted
+                         if set(names) & set(ripe)), '')
             # What a person acts on first, the stopped markers next (cut whole), the waiting repeats last (cut).
             # Room is kept for the first repeat, so "below" is said only when one is shown whole.
 
-            held = len(self.queue_files(self.held_dir))
-            outside = f'; {held} held outside the focus ({", ".join(self.cfg.get("focus") or [])})' if held else ''
+            held_n = len(self.queue_files(self.held_dir))
+            outside = f'; {held_n} held outside the focus ({", ".join(self.cfg.get("focus") or [])})' if held_n else ''
 
             def alarm(empty, keep=0):
                 text = ('[slot filler] slots idle: '
                         + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}' for n in ripe)
-                        + empty + outside + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
+                        + held + empty + outside + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
                 return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)
             first = f' Repeats waiting: {waits[0]}.' if waits else ''
             text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits
+                         else '; nothing else ready for those machines' if held
                          else '; queue+backlog empty for those machines', len(first))
             if waits and len(text) + len(first) <= NOTIFY_MAX:
                 text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]
@@ -6091,6 +6249,7 @@ class Filler:
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
+        self.save_run_cap(queued | backlog_ids)
         self.note_batched()
         try:
             self.retire_parked()       # last: what this run started or retired from the queue is not looked at again
@@ -6208,6 +6367,20 @@ def status(cfg, world=None, out=None):
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
+    repo, cap = cfg.get('repo'), f.run_cap()
+    room = f.run_room(repo) if repo else 'no "repo" in the config: nothing counted'
+    print(f'run cap: {repo}: {room}: writers wait' if isinstance(room, str) else
+          f'run cap: {repo} started {room[1]} runs in the last 10 minutes (at most {cap["maxRunsPer10Minutes"]}) and '
+          f'{room[2]} in the last hour (at most {cap["maxRunsPerHour"]}), {room[3]} writers started in the last 10 '
+          f'minutes: writers {"start" if room[0] > 0 else "wait"}', file=out)
+    if f.holds:
+        oldest = min(f.holds, key=lambda i: (f.holds[i], i))
+        print(f'run cap: holds {len(f.holds)} writer(s) (last run), the oldest {oldest} for {f.held_minutes(oldest)} '
+              f'minutes; after {cap["maxHoldMinutes"]} minutes one every {PAST_CAP_MINUTES} minutes starts anyway, the '
+              'oldest first, unless the runs cannot be counted', file=out)
+    if f.past_cap:
+        print(f'run cap: last start sent although the cap was reached: {f.past_cap["id"]} at {f.past_cap["at"]}',
+              file=out)
     held = [os.path.basename(p)[:-5] for p in f.queue_files(f.held_dir)]
     if cfg.get('focus') or held:
         print(f'focus: {", ".join(cfg.get("focus") or []) or "none (everything)"}; held outside it: '
@@ -6231,7 +6404,8 @@ def status(cfg, world=None, out=None):
     if idle:
         for name, v in sorted(idle.items()):
             print(f'idle: {name} {v.get("free")} free since {v.get("since")}, {v.get("passes")}/{passes} runs with '
-                  f'nothing ready for it{alarm}', file=out)
+                  f'{"only writers whose runs could not be counted" if v.get("uncounted") else "nothing"} ready for it'
+                  f'{alarm}', file=out)
     else:
         print(f'idle: none (last run){alarm}', file=out)
     stuck = f.read_fix_red().get('stuck')
