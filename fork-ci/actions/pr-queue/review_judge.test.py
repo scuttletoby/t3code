@@ -1022,15 +1022,17 @@ class _MergeCommit:
     fetch = has
 
 
-AGAIN_RE = re.compile(r'lens (.+?): its newest report (?:reads nothing|has no findings section)')
+AGAIN_RE = re.compile(r'lens (.+?)(?:: its newest report (?:reads nothing|has no findings section)| reported a '
+                      r'(?:blocker|major) at an older commit)')
 
 
 def replay_reads(v):
     """What the gate reads of the lens posts at `head`, under the `basic` rules in enforce with findings judged:
-    lens.Review.lens_reads (each key's sha), the keys review_rounds fails until that lens posts again (UNREAD, or a
-    report with no findings section), and whether head_check.verdict and the rounds pass. `same`: the reads that are
-    the head's change merged with the base (head_check.same_change). `override_prefix`: the config's, if not the
-    vectors' own (an override whose prefix reads as a lens header is a lens post too: lens.Review.scan_posts)."""
+    lens.Review.lens_reads (each key's sha), the keys review_rounds fails until that lens posts again (UNREAD, a
+    report with no findings section, or a STALE report with a blocker or major), and whether head_check.verdict and
+    the rounds pass. `same`: the reads that are the head's change merged with the base (head_check.same_change).
+    `override_prefix`: the config's, if not the vectors' own (an override whose prefix reads as a lens header is a
+    lens post too: lens.Review.scan_posts)."""
     head = v['head']
     pr = {**vector_pr(v['posts']), 'isDraft': False, 'headRefOid': head}
     rules = dataclasses.replace(CONFIGS['basic'], mode='enforce', findings=True,
@@ -1046,7 +1048,7 @@ def replay_reads(v):
         ok, _, _ = head_check.verdict(pr, scan, checkout, {lens.lens_key(n): n for n in v['required']})
     if rounds is None:
         raise AssertionError(why)
-    again = sorted(m.group(1) for p in rounds.problems for m in [AGAIN_RE.match(p)] if m)
+    again = sorted({m.group(1) for p in rounds.problems for m in [AGAIN_RE.match(p)] if m})
     return {'reads': reads, 'again': again, 'passes': ok and not rounds.problems}
 
 

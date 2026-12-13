@@ -35,7 +35,19 @@ import {
   type ReviewPlan,
 } from "./plan.ts";
 import { PyTextError } from "./pyText.ts";
-import { judgeRounds, personWay, type HistoryRead, type Rounds } from "./rounds.ts";
+import {
+  CLEARED,
+  LOOSE,
+  NOT_JUDGED,
+  REPORT,
+  STALE,
+  UNREAD,
+  judgeRounds,
+  personWay,
+  type EntryHow,
+  type HistoryRead,
+  type Rounds,
+} from "./rounds.ts";
 
 const isPlanError = Schema.is(ReviewPlanError);
 const isPyTextError = Schema.is(PyTextError);
@@ -330,12 +342,55 @@ export function sameLogin(a: string | undefined, b: string | undefined): boolean
 /** What the gate says of a lens whose newest entry fails it until that lens posts again. */
 const UNREAD_SAID = "reads nothing (only an override that is no person's covers it)";
 const NO_SECTION_SAID = "has a newest report with no findings section";
+const STALE_SAID =
+  "has a blocker or major in its newest report, of an older commit (an override that is no person's covers its " +
+  "read, never its finding)";
 
 /**
- * The lens keys whose newest entry the gate fails in enforce with findings on until that lens posts again (or a person
- * overrides), however the reads look (head_check.review_rounds, review_judge.judge_rounds), each with what it says:
- * UNREAD (no full sha of its own, and an override newer than it covers it), or a REPORT (a full sha) with no finding
- * and no findings section. A person's override for this head newer than an entry clears it (CLEARED).
+ * head_check.review_rounds: each lens key's newest entry as the gate judges it. A person's override for this head newer
+ * than it: CLEARED. A full sha: REPORT, or STALE when it reads neither the head nor its change and a newer override
+ * covers it (that override stands in for its read, never its findings). No full sha: UNREAD, NO_HEADER: LOOSE, under a
+ * newer override; else NOT_JUDGED. decided: a person's override for this head is newer than every entry.
+ */
+export function gateEntries(
+  review: ReviewBlock,
+  posts: ReadonlyArray<LensStartPost>,
+  head: string,
+  sameChange: (read: string) => boolean = () => false,
+  overridePrefix?: string,
+): {
+  readonly reports: Readonly<Record<string, readonly [EntryHow, string]>>;
+  readonly roundHistory: ReturnType<typeof lensEntries>["roundHistory"];
+  readonly decided: boolean;
+} {
+  const headSha = head.toLowerCase();
+  const newest = newestOverride(posts);
+  const person = newestOverride(
+    posts,
+    (post) =>
+      isPersonsOverride(review, post) && (post.override === headSha || sameChange(post.override!)),
+  );
+  const { entries, roundHistory } = lensEntries(posts, overridePrefix, isOverride);
+  const reports: Record<string, readonly [EntryHow, string]> = Object.create(null);
+  const newer = (at: PostAt) => newest !== null && olderThan(at, newest.at);
+  for (const [key, { at, sha, body }] of entries) {
+    let how: EntryHow;
+    if (person !== null && olderThan(at, person.at)) how = CLEARED;
+    else if (key.startsWith(NO_HEADER)) how = newer(at) ? LOOSE : NOT_JUDGED;
+    else if (sha !== null && SHA.test(sha))
+      how = newer(at) && sha !== headSha && !sameChange(sha) ? STALE : REPORT;
+    else how = newer(at) ? UNREAD : NOT_JUDGED;
+    reports[key] = [how, body];
+  }
+  const decided =
+    person !== null && [...entries.values()].every(({ at }) => olderThan(at, person.at));
+  return { reports, roundHistory, decided };
+}
+
+/**
+ * The lens keys the gate fails in enforce with findings on until that lens posts again (head_check.review_rounds,
+ * review_judge.judge_rounds), each with what it says: UNREAD, a REPORT or STALE entry with no findings section, or a
+ * STALE one with a blocker or major (its override counts as its read, so lens_start would otherwise start nothing).
  */
 export function postAgainKeys(
   posts: ReadonlyArray<LensStartPost>,
@@ -344,19 +399,14 @@ export function postAgainKeys(
   sameChange: (read: string) => boolean = () => false,
   overridePrefix?: string,
 ): Map<string, string> {
-  const newest = newestOverride(posts);
-  const person = newestOverride(
-    posts,
-    (post) =>
-      isPersonsOverride(review, post) && (post.override === head || sameChange(post.override!)),
-  );
+  const { reports } = gateEntries(review, posts, head, sameChange, overridePrefix);
   const again = new Map<string, string>();
-  for (const [key, { at, sha, body }] of lensEntries(posts, overridePrefix, isOverride).entries) {
-    if ((person !== null && olderThan(at, person.at)) || key.startsWith(NO_HEADER)) continue;
-    if (sha !== null && SHA.test(sha)) {
-      const [said, section] = readFindings(body);
-      if (said.length === 0 && !section) again.set(key, NO_SECTION_SAID);
-    } else if (newest !== null && olderThan(at, newest.at)) again.set(key, UNREAD_SAID);
+  for (const [key, [how, body]] of Object.entries(reports)) {
+    if (how === UNREAD) again.set(key, UNREAD_SAID);
+    if (how !== REPORT && how !== STALE) continue;
+    const [said, section] = readFindings(body);
+    if (said.length > 0 && how === STALE) again.set(key, STALE_SAID);
+    else if (said.length === 0 && !section) again.set(key, NO_SECTION_SAID);
   }
   return again;
 }

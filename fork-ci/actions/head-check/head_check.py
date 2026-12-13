@@ -25,8 +25,8 @@ optional `pin_only` key, also the two sides of a change of pin and review-kit li
 change it cannot judge (no merge base, a failed diff) is refused, never passed. The same block judges the review itself
 (review_judge.judge_rounds, review_rounds): in `enforce` a lens's newest report with a blocker or major finding that
 no later round or person cleared fails the head (`findings: true`), and so does a report with no findings section;
-a later read of the head with neither (any lens, a confirm read too) clears every report of another change older
-than it (owner 12-13: the latest reads decide). The approach lens is required from round `rounds.approach_at`. A
+only a later report of the same lens with neither clears it, never another lens's read or an override that is no
+person's (owner 12-04). The approach lens is required from round `rounds.approach_at`. A
 round past `rounds.max` never fails the head by itself: the cap only plans how many lens rounds start (owner 12-13).
 A person's override (a login in `override_authors`; none listed: no override is a person's, issue #78, and the fork
 lists none until agents post under their own App identity, issue #916) clears every lens report older than it,
@@ -609,10 +609,11 @@ def review_rounds(rules, review, pr, checkout, prefix):
     or major, so a confirm read of a clean round, a merge-in check after it too, is no round). Each lens's newest entry
     is judged as review_judge says (REPORT ...): a person's override (an override comment by a login in
     review.override_authors that vouches for this head: its sha or the same change, same_change) newer than the entry
-    clears it; any other override clears no finding. A lens report that reads the head (same_change) with a findings
-    section and no blocker or major (any lens, a confirm read too) clears every lens report of another change older
-    than it (owner 12-13: the latest reads decide); a report of the head's own change is never cleared by another
-    lens's read of it. Any error is a why, never a pass."""
+    clears it; any other override clears no finding (owner 12-04). Only the same lens's later report clears a lens's
+    report: entries holds each lens's newest one, so a re-read replaces the older. Another lens's clean read clears
+    nothing: an override may stand in for the stale lens's read (lens_reads), so the head would pass with a finding no
+    one re-read. Such a report of an older commit is STALE: its findings hold the head, and lens_start starts that
+    lens again (its problem names it). Any error is a why, never a pass."""
     try:
         head = str(pr.get('headRefOid') or '').lower()
         parents = checkout.merge_parents()
@@ -641,27 +642,13 @@ def review_rounds(rules, review, pr, checkout, prefix):
             elif key.startswith(lens.NO_HEADER):
                 how = review_judge.LOOSE if newest is not None and at < newest else review_judge.NOT_JUDGED
             elif lens.FULL_SHA.fullmatch(sha or ''):
-                how = review_judge.REPORT
+                # an override that is no person's stands in for an older read, not for its findings (STALE, #888)
+                stale = newest is not None and at < newest and sha != head \
+                    and not same_change(checkout, head, sha)[0]
+                how = review_judge.STALE if stale else review_judge.REPORT
             else:
                 how = review_judge.UNREAD if newest is not None and at < newest else review_judge.NOT_JUDGED
             reports[key] = (how, post.get('body') or '')
-        of_head = {}
-
-        def reads_head(sha):
-            if sha not in of_head:
-                of_head[sha] = sha == head or same_change(checkout, head, sha)[0]
-            return of_head[sha]
-
-        def clean(body):
-            said, section = review_judge.read_findings(body)
-            return section and not said
-
-        latest = max((at for key, (at, sha, _, post) in entries.items() if reports[key][0] == review_judge.REPORT
-                      and clean(post.get('body') or '') and reads_head(sha.lower())), default=None)
-        for key, (at, sha, _, post) in entries.items():
-            if latest is not None and at < latest and reports[key][0] == review_judge.REPORT \
-                    and not reads_head(sha.lower()):
-                reports[key] = (review_judge.CLEARED, reports[key][1])
         decided = person is not None and all(at < person for at, _, _, _ in entries.values())
         return review_judge.judge_rounds(rules, history, reports, decided, own_change(checkout, parents[0]),
                                          prefix), None
