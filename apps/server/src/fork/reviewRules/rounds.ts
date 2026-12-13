@@ -56,7 +56,7 @@ function opensRound(read: HistoryRead): boolean {
  * (or unknown findings); a round marker above the reads (a deleted read) makes every read count, and the marker.
  * changeOf(sha): the pull request's own change at that commit; without it each different sha is one change.
  */
-export function fixRounds(
+function fixRounds(
   history: ReadonlyArray<HistoryRead>,
   changeOf: (sha: string) => string = (sha) => sha,
 ): readonly [number, number] {
