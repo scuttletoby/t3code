@@ -1217,36 +1217,122 @@ def own_caps(uid):
         return []
     if path is None:                                # #996 item 5: above the namespace's root (/..): unreadable, busy
         return [{'path': own[:200], 'limitMb': None, 'roomMb': None, 'why': OUTSIDE_WHY}]
-    caps, parts = [], path.split('/')[1:]
-    for i in range(1, len(parts) + 1):
-        rel = '/' + '/'.join(parts[:i])
-        folder = ROOT + rd.CGROUP + rel
-        limit = why = None
-        for name in ('memory.max', 'memory.high'):
-            text, err = _small_text(f'{folder}/{name}')
-            if err == 'missing':
-                continue
-            value = None if err else text.strip()
-            if value == 'max':
-                continue
-            if err or not re.fullmatch(r'[0-9]{1,19}', value or '', re.ASCII):
-                why = f'{name} cannot be read ({err or "not a number"})'
-                break
-            limit = int(value) if limit is None else min(limit, int(value))
-        if why:
-            caps.append({'path': rel, 'limitMb': None, 'roomMb': None, 'why': why})
+    parts = path.split('/')[1:]
+    return [c for c in (cgroup_cap('/' + '/'.join(parts[:i])) for i in range(1, len(parts) + 1)) if c is not None]
+
+
+def cgroup_cap(rel, must=False):
+    """One cgroup's memory cap as own_caps gives it ({'path', 'limitMb', 'roomMb', 'why'}), or None when it has none
+    (no memory.max or memory.high below "max", or no memory controller there). rel: below the cgroup root. must: its
+    limit files have to be there (a slice named to be checked, #1711); a missing one is a cap that cannot be read."""
+    folder = ROOT + rd.CGROUP + rel
+    limit = None
+    for name in ('memory.max', 'memory.high'):
+        text, err = _small_text(f'{folder}/{name}')
+        if err == 'missing' and not must:
             continue
-        if limit is None:
+        value = None if err else text.strip()
+        if value == 'max':
             continue
-        current, err = _small_text(f'{folder}/memory.current')
-        stat, err2 = _small_text(f'{folder}/memory.stat')
-        used = None
-        if not err and not err2 and re.fullmatch(r'[0-9]{1,19}\n?', current, re.ASCII):
-            inactive = re.search(r'^inactive_file ([0-9]{1,19})$', stat, re.M | re.ASCII)
-            used = None if inactive is None else max(0, int(current) - int(inactive.group(1)))
-        caps.append({'path': rel, 'limitMb': limit // MIB, 'why': None if used is not None else
-                     'its use cannot be read', 'roomMb': None if used is None else max(0, limit - used) // MIB})
-    return caps
+        if err or not re.fullmatch(r'[0-9]{1,19}', value or '', re.ASCII):
+            return {'path': rel, 'limitMb': None, 'roomMb': None,
+                    'why': f'{name} cannot be read ({err or "not a number"})'}
+        limit = int(value) if limit is None else min(limit, int(value))
+    if limit is None:
+        return None
+    current, err = _small_text(f'{folder}/memory.current')
+    stat, err2 = _small_text(f'{folder}/memory.stat')
+    used = None
+    if not err and not err2 and re.fullmatch(r'[0-9]{1,19}\n?', current, re.ASCII):
+        inactive = re.search(r'^inactive_file ([0-9]{1,19})$', stat, re.M | re.ASCII)
+        used = None if inactive is None else max(0, int(current) - int(inactive.group(1)))
+    return {'path': rel, 'limitMb': limit // MIB, 'why': None if used is not None else 'its use cannot be read',
+            'roomMb': None if used is None else max(0, limit - used) // MIB}
+
+
+BOX_ENV = 'T3_CAPACITY_BOX'
+BOX_RE = re.compile(r'[A-Za-z0-9:_.\\-]{1,200}\.slice\Z', re.ASCII)
+
+
+def box_path(name):
+    """#1711: (the cgroup of the slice a job runs in and names in $T3_CAPACITY_BOX, below the cgroup root, None) or
+    (None, why it cannot be checked). It is the deepest folder of that name (`ci-light.slice`) among the caller's own
+    cgroups (/proc/self/cgroup), wherever the slice sits (a user manager's or the machine's)."""
+    if not BOX_RE.match(name) or name.startswith('.'):
+        return None, 'not a slice name (like "ci-light.slice")'
+    text, err = _small_text(ROOT + '/proc/self/cgroup')
+    own = None if err else next((line[3:] for line in text.splitlines() if line.startswith('0::')), None)
+    path = rd.cgroup_path(own) if own is not None else None
+    parts = (path or '').split('/')
+    if name not in parts:
+        return None, f'this process does not run in it ({f"/proc/self/cgroup {err}" if err else (own or "")[:200]})'
+    rel = '/'.join(parts[:len(parts) - parts[::-1].index(name)])
+    return (rel, None) if os.path.isdir(ROOT + rd.CGROUP + rel) else (None, f'its cgroup folder {rel} cannot be seen')
+
+
+def box_check(name):
+    """#1711: what the slice in $T3_CAPACITY_BOX leaves its jobs: (the memory caps, as own_caps gives them, of the slice
+    and of every slice above it: a limit on `ci.slice` binds `ci-light.slice` too; the highest CPU pressure "some
+    avg10" among them in percent or None; notes). What cannot be checked (box_path's why, a memory file missing or
+    unreadable, a broken cpu.pressure) is a cap of unknown room: busy for every kind, never the machine's alone. Only
+    a kernel without CPU pressure readings leaves the CPU to the machine's, with a note."""
+    rel, why = box_path(name)
+    if why is not None:
+        return [{'path': f'${BOX_ENV} {name[:200]}', 'limitMb': None, 'roomMb': None, 'why': why}], None, []
+    caps, psi, off, parts = [], None, [], rel.split('/')[1:]
+    for at in ('/' + '/'.join(parts[:i]) for i in range(1, len(parts) + 1)):
+        cap = cgroup_cap(at, must=True)
+        if cap is not None:
+            caps.append(cap)
+        pressure, err = _small_text(ROOT + rd.CGROUP + at + '/cpu.pressure')
+        if err in ('missing', os.strerror(errno.EOPNOTSUPP)):       # turned off
+            off.append(at)
+            continue
+        some = None if err else rd._psi_line('some', pressure)
+        if some is None or float(some) > 100:
+            caps.append({'path': at, 'limitMb': None, 'roomMb': None,
+                         'why': f'cpu.pressure cannot be read ({err or "no some line"})'})
+        else:
+            psi = float(some) if psi is None else max(psi, float(some))
+    notes = [] if caps else [f'{BOX_ENV} {rel}: no memory limit']
+    if psi is not None:
+        notes.append(f'{BOX_ENV} {rel}: cpu pressure {psi:g}% (some avg10, the highest from it up)')
+    if off:
+        notes.append(f'{BOX_ENV} {rel}: no cpu pressure reading of {", ".join(off)}: the machine\'s decides')
+    return caps, psi, notes
+
+
+def apply_box(readings, name):
+    """#1711: (the readings as the box has them: its tightest memory room and limit, its CPU pressure as well as the
+    machine's, the higher of the two; what a refusal names: why its room is unknown, else the setting). A copy; the
+    cached readings are the machine's and stay as they are."""
+    caps, psi, notes = box_check(name)
+    boxed = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
+    notes += apply_caps(boxed['facts'], caps)
+    boxed['notes'] += [n for n in notes if n not in boxed['notes']]     # own_caps may have said the same
+    if psi is not None:
+        cpu = dict(readings.get('cpu') or {})
+        cpu['pressureSome10'] = max(psi, cpu.get('pressureSome10') or 0.0)
+        boxed['cpu'] = cpu
+    return boxed, next((f'{c["path"]}: {c["why"]}' for c in caps if c['why'] is not None), f'${BOX_ENV} {name[:200]}')
+
+
+def answer_in_box(rule, readings, name, *ask):
+    """#1711: answer() for a caller in the slice `name`: free only when the machine alone has room (judged exactly as
+    without the slice: its own total, margin, level and CPU brake) and the slice has too. Two whole answers, never one
+    from mixed numbers: the machine's margin worked out from a small slice's limit said OK on a full machine. The
+    object is the refusing answer's, else the one with less free memory; level is the worse one's, fits the smaller."""
+    boxed, why = apply_box(readings, name)
+    machine = answer(rule, dict(readings, notes=boxed['notes']), *ask)
+    box = answer(rule, boxed, *ask)
+    if 'reason' in box[1]:
+        box[1]['reason'] += f'; {why[:400]}'
+    both = (machine, box)
+    code, out = min(both, key=lambda a: (a[1]['free'], a[1]['memory']['freeMb'] or 0))
+    levels = ('ok', 'elevated', 'severe')
+    out['level'] = max((o['level'] for _, o in both), key=levels.index)
+    out['fits'] = {k: min(o['fits'][k] for _, o in both) for k in out['fits']}
+    return code, out
 
 
 def apply_caps(m, caps):
@@ -2562,8 +2648,10 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         if caps:
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
-        code, out = answer(rule, readings, opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None,
-                           (os.getcwd(),), job)
+        asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job)
+        box = os.environ.get(BOX_ENV)           # #1711: per call too, like the caps (the cache is the machine's); set
+        code, out = answer(rule, readings, *asked) if box is None else \
+            answer_in_box(rule, readings, box, *asked)                          # but empty is no slice's name: busy
     except Exception as e:      # a reading this code did not expect: no answer, never "free"
         print(f'heavy: facts: {e.__class__.__name__}: {e}', file=sys.stderr)
         return EXIT_ERROR
@@ -2604,14 +2692,15 @@ def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False):
     return verdict, why, obj
 
 
-def question(kind, mb, own=(), own_job=None):
+def question(kind, mb, own=(), own_job=None, box=None):
     """The hold's key for one question: the same kind and MB is the same question for every caller that reads the
     same numbers. own: the reservations the caller works in (they do not hold it back, so it reads more free memory
     than a caller outside them): a NOT OK read outside them does not hold it. own_job: the scope of the heavy job
-    it asks from inside (the answer's ownJob), for the same reason."""
+    it asks from inside (the answer's ownJob), for the same reason. box: the slice it names in $T3_CAPACITY_BOX
+    (#1711: a full slice holds its own callers only)."""
     own = sorted({o for o in own if isinstance(o, str)})
     return f'{kind or ""}:{"" if mb is None else mb}' + (f':own={",".join(own)}' if own else '') + \
-        (f':job={own_job}' if isinstance(own_job, str) and own_job else '')
+        (f':job={own_job}' if isinstance(own_job, str) and own_job else '') + ('' if box is None else f':box={box[:200]}')
 
 
 def read_at(d):
@@ -2633,7 +2722,7 @@ def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS):
            if isinstance(r, dict) and r.get('own') is True]
     job = d.get('ownJob') if d_ok else None
     job = job.get('scope') if isinstance(job, dict) else None
-    verdict, held, note = hold(question(kind, mb, own, job), verdict, who=caller_id(),
+    verdict, held, note = hold(question(kind, mb, own, job, os.environ.get(BOX_ENV)), verdict, who=caller_id(),
                                read_ms=read_at(d) if d_ok else None)
     if note and d is not None and isinstance(d.get('notes'), list):     # another script's object may have none
         d['notes'].append(note)
@@ -2647,7 +2736,8 @@ def ready(hq, slice_name=None):
     waiting --wait (7200 s) for nothing. slice_name: heavy's slice, whose folder in this user's manager must be
     listable when it is there (read_machine's other structural cause of the basic tier). A caller outside its cgroup
     namespace (own_caps: OUTSIDE_WHY, #998 item 2) is refused too: its own caps can never be read. The basic tier from
-    reservations or sessions that cannot be read is not refused here: a person can fix those while a job waits."""
+    reservations or sessions that cannot be read is not refused here: a person can fix those while a job waits. A
+    $T3_CAPACITY_BOX that names no slice this caller runs in (#1711) is refused: no wait changes it."""
     try:
         cr.shipped_rule()
         mf = hq.machine_file
@@ -2665,6 +2755,10 @@ def ready(hq, slice_name=None):
     outside = [c['path'] for c in own_caps(uid) if c['why'] == OUTSIDE_WHY]
     if outside:
         return f'this cgroup ({outside[0]}) {OUTSIDE_WHY}: heavy facts is never free here'
+    named = os.environ.get(BOX_ENV)
+    why = None if named is None else box_path(named)[1]
+    if why:
+        return f'${BOX_ENV} {named[:200]}: {why}: heavy facts is never free here'
     if tier == 'full' and slice_name:
         box = f'{USERS}/user-{uid}.slice/user@{uid}.service/{slice_path(slice_name)}'
         try:
