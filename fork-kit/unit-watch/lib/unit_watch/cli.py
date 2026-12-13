@@ -125,7 +125,17 @@ class World:
 
     def journal(self, scope, unit, n):
         """The unit's last `n` journal entries as raw JSON lines ([] when this user can read none)."""
-        tries = ([['--user', '-u', unit], [f'--user-unit={unit}']] if scope == 'user' else [['-u', unit]])
+        return self._entries(([['--user', '-u', unit], [f'--user-unit={unit}']] if scope == 'user'
+                              else [['-u', unit]]), n)
+
+    def journal_tagged(self, scope, tag, since, n):
+        """The last `n` entries logged under the syslog identifier `tag` since `since` (systemd's own timestamp
+        text), as raw JSON lines. Under load journald can read a short-lived unit's output only after the process
+        ended: those lines lose the unit field, so `-u` misses them, but they keep the identifier."""
+        match = [f'--identifier={tag}', f'--since={since}']
+        return self._entries(([['--user', *match], match] if scope == 'user' else [match]), n)
+
+    def _entries(self, tries, n):
         for match in tries:
             try:
                 r = subprocess.run([self.cfg['journalctl'], *match, '-n', str(n), '--no-pager', '-q', '-o', 'json',
@@ -214,11 +224,46 @@ def read_failed(cfg, world, say):
     return failed, judged, own, problems
 
 
+def run_tag(world, scope, unit):
+    """(SyslogIdentifier, ExecMainStartTimestamp) of the unit's last run; ('', '') when it sets no identifier, its
+    run has no start time, or systemd does not answer. Only an identifier the unit sets is used: the default one
+    (the program's name, e.g. `python3`) would bring in other programs' lines."""
+    try:
+        out = world.systemctl(scope, 'show', '--property=SyslogIdentifier,ExecMainStartTimestamp', '--', unit)
+    except Broken:
+        return '', ''
+    p = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+    tag, since = p.get('SyslogIdentifier', '').strip(), p.get('ExecMainStartTimestamp', '').strip()
+    return (tag, since) if tag and since not in ('', 'n/a') else ('', '')
+
+
+def merged(reads, n):
+    """The last `n` entries of several journal reads, each entry once (by its cursor), oldest first."""
+    seen = {}
+    for raw in reads:
+        for line in raw:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            try:
+                stamp = int(e.get('__REALTIME_TIMESTAMP'))
+            except (TypeError, ValueError):
+                stamp = 0
+            seen.setdefault(e.get('__CURSOR') or line, (stamp, len(seen), line))
+    return [line for _, _, line in sorted(seen.values())][-n:]
+
+
 def add_journal(cfg, world, facts, k):
     if cfg['journalLines'] <= 0:
         return facts
     scope, unit = k.split(':', 1)
-    lines = journal_lines(world.journal(scope, unit, cfg['journalLines']))
+    n = cfg['journalLines']
+    raw = world.journal(scope, unit, n)
+    tag, since = run_tag(world, scope, unit)
+    if tag:     # the failed run's lines journald read too late to tag with the unit
+        raw = merged([raw, world.journal_tagged(scope, tag, since, n)], n)
+    lines = journal_lines(raw)
     note = None if lines else ('no journal lines this user can read' + (
         ': add it to the systemd-journal group for system units' if scope == 'system' else ''))
     return dict(facts, journal=lines, journalNote=note)
