@@ -101,7 +101,7 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   // A person's steer parked for an earlier run joins the thread's next steerable turn (issue 1499).
   SteerIn.layer,
-  // Messages left queued by the last stop, on a thread with no hold, start once the server is ready.
+  // A queue that only the restart held, on a thread with nothing cut, starts once the server is ready.
   QueuedRunsAtReady.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
