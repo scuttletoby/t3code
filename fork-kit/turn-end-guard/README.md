@@ -204,18 +204,22 @@ the user timer `turn-end-guard-watchdog.timer` every 2 minutes, closes that gap 
 
 Exit codes (the journal holds every line: `journalctl --user -t turn-end-guard-watchdog`; on a loaded machine
 journald can file a short run's last lines without their unit, so `-u turn-end-guard-watchdog.service` may show a
-failed run with no line of its own): 0 nothing due, everything due sent, or only "no agent slot free" (for
-less than 45 minutes) or "no wait store yet" (a wait list command that fails while a file it names does not exist, as `cat` on a fresh T3
-without `waits.json`: no waits), logged and tried again next run; 1 a wake not sent yet (T3 down, its token
-unusable, a wait list that failed on 3 runs, or that no run read for 45 minutes, with no good read between: a slow
-one, no answer in 30 s, is a log line until then, as a command that hangs looks the same, and so are the first two
-failures. Both are kept per project in `watchdog-lists.json`, and only a run that reads the list clears them; a missing
-or broken file is none. Until then a wait of that source that comes due is not woken for and nothing but the log line
-says so: it is woken by the first run that reads the list again), or a wake kept as `sending` for over 45 minutes (no slot all that
-time, which T3 also answers for any dispatch error, or T3 down): tried again next run, and that one is written once
-to `escalations.log`, and `turn-end-guard status` warns while it lasts; 2 the config or the state cannot be used,
-nothing sent. A failed run leaves the unit failed, so [unit-watch](../unit-watch/README.md)
-tells the orchestrator. `turn-end-guard watchdog --dry-run` prints what it would send and changes nothing.
+failed run with no line of its own): 0 nothing due, everything due sent, or only "no agent slot free" (for less
+than 45 minutes), T3 not reached (down, a timeout, a 5xx: one line says which) or "no wait store yet" (a wait list
+command that fails while a file it names does not exist, as `cat` on a fresh T3 without `waits.json`: no waits),
+logged and tried again next run; 1 a wake not sent for a reason a retry does not mend (its token unusable or
+refused), a thread's ledger that cannot be read (the other threads are still served), an error of the watchdog
+itself (one line, with its place), a wait list that failed on 3 runs, or that no run read for 45 minutes, with no
+good read between (a slow one, no answer in 30 s, is a log line until then, as a command that hangs looks the same,
+and so are the first two failures. Both are kept per project in `watchdog-lists.json`, and only a run that reads
+the list clears them; a missing or broken file is none. Until then a wait of that source that comes due is not
+woken for and nothing but the log line says so: it is woken by the first run that reads the list again), or a wake
+with no slot free for over 45 minutes (T3 also answers that for any dispatch error): tried again next run; 2 the
+config or the state cannot be used, nothing sent. A wake not delivered for over 45 minutes, whatever the reason, is
+written once to `escalations.log`, and `turn-end-guard status` warns while it lasts: with T3 down that is the only
+sign, as the run exits 0. No run fails without a line that says why. A failed run leaves the unit failed, so
+[unit-watch](../unit-watch/README.md) tells the orchestrator. `turn-end-guard watchdog --dry-run` prints what it
+would send and changes nothing.
 
 ## Known limits
 
