@@ -6,7 +6,7 @@ owned by the user who runs it (config.OWNER_UID). RedCheck copies lib/ to a temp
 one module, and runs one named test against that copy (GARDENER_TEST_LIB names it). The test must then fail.
 A module named "checks/NAME" is a general check: it is broken in a copy of checks/ (GARDENER_TEST_CHECKS); one named
 "common/NAME.py" is a shared kit file the checks import, broken in the copy's common/."""
-import json, os, shutil, subprocess, sys, tempfile, textwrap, unittest
+import concurrent.futures, json, os, shutil, subprocess, sys, tempfile, textwrap, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -146,36 +146,52 @@ COMMON_FILES = ('machine_file.py', 'branch_work.py')       # the shared files th
 GATE_FILES = ('config.py', 'lens.py', 'review_config.py', 'review_glob.py', 'review_judge.py', 'review.vectors.json')
 
 
+RED_CHECK_JOBS = 3       # rules run at once: most of a rule's run is its test waiting on a timeout, not the CPU
+
+
 def red_check(case, test_file, mutations):
-    """mutations: {rule: (module, text, broken text, 'Class.test_name')}."""
-    for rule, (module, text, broken, test) in mutations.items():
+    """mutations: {rule: (module, text, broken text, 'Class.test_name')}. Each rule breaks its own copy and runs its
+    test in its own process, RED_CHECK_JOBS at once; each is then judged in its own subTest, in the rules' order."""
+    def run(rule, module, text, broken, test):
+        """(times the text is in the module, the test's run or what stopped it)."""
+        tmp = tempfile.mkdtemp(prefix='gardener-red-')
+        try:
+            lib = os.path.join(tmp, 'lib')
+            shutil.copytree(os.path.join(KIT, 'lib'), lib, ignore=shutil.ignore_patterns('__pycache__'))
+            os.makedirs(os.path.join(tmp, 'common'))      # where config and the checks find it in an installed copy
+            for name in COMMON_FILES:
+                shutil.copy(os.path.join(os.path.dirname(KIT), 'common', name), os.path.join(tmp, 'common'))
+            env = {LIB_ENV: lib}
+            if module.startswith(('checks/', 'common/')):
+                shutil.copytree(os.path.join(KIT, 'checks'), os.path.join(tmp, 'checks'), symlinks=True)
+                gate = os.path.join(os.path.dirname(os.path.dirname(KIT)), 'fork-ci', 'actions', 'pr-queue')
+                os.makedirs(os.path.join(tmp, 'gate'))     # where review-tiers finds it in an installed copy
+                for name in GATE_FILES:
+                    shutil.copy(os.path.join(gate, name), os.path.join(tmp, 'gate'))
+                env[CHECKS_ENV] = os.path.join(tmp, 'checks')     # the folder (it once named the file: no test ran)
+                path = os.path.join(tmp, module)
+            else:
+                path = os.path.join(lib, 'gardener', f'{module}.py')
+            with open(path, encoding='utf-8') as f:
+                source = f.read()
+            if source.count(text) != 1:
+                return source.count(text), None
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(source.replace(text, broken))
+            return 1, subprocess.run([sys.executable, '-I', '-B', test_file, test], capture_output=True, text=True,
+                                     timeout=300, env=dict(os.environ, **env), stdin=subprocess.DEVNULL)
+        except Exception as e:      # judged in the rule's own subTest, like an error in a test
+            return 1, e
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    with concurrent.futures.ThreadPoolExecutor(RED_CHECK_JOBS) as pool:
+        runs = [pool.submit(run, rule, *m) for rule, m in mutations.items()]
+    for (rule, (module, _, _, test)), done in zip(mutations.items(), runs):
         with case.subTest(rule=rule):
-            tmp = tempfile.mkdtemp(prefix='gardener-red-')
-            try:
-                lib = os.path.join(tmp, 'lib')
-                shutil.copytree(os.path.join(KIT, 'lib'), lib, ignore=shutil.ignore_patterns('__pycache__'))
-                os.makedirs(os.path.join(tmp, 'common'))      # where config and the checks find it in an installed copy
-                for name in COMMON_FILES:
-                    shutil.copy(os.path.join(os.path.dirname(KIT), 'common', name), os.path.join(tmp, 'common'))
-                env = {LIB_ENV: lib}
-                if module.startswith(('checks/', 'common/')):
-                    shutil.copytree(os.path.join(KIT, 'checks'), os.path.join(tmp, 'checks'), symlinks=True)
-                    gate = os.path.join(os.path.dirname(os.path.dirname(KIT)), 'fork-ci', 'actions', 'pr-queue')
-                    os.makedirs(os.path.join(tmp, 'gate'))     # where review-tiers finds it in an installed copy
-                    for name in GATE_FILES:
-                        shutil.copy(os.path.join(gate, name), os.path.join(tmp, 'gate'))
-                    env[CHECKS_ENV] = os.path.join(tmp, 'checks')     # the folder (it once named the file: no test ran)
-                    path = os.path.join(tmp, module)
-                else:
-                    path = os.path.join(lib, 'gardener', f'{module}.py')
-                with open(path, encoding='utf-8') as f:
-                    source = f.read()
-                case.assertEqual(source.count(text), 1, f'{rule}: the text is not in {module} exactly once')
-                with open(path, 'w', encoding='utf-8') as f:
-                    f.write(source.replace(text, broken))
-                r = subprocess.run([sys.executable, '-I', '-B', test_file, test], capture_output=True, text=True,
-                                   timeout=300, env=dict(os.environ, **env), stdin=subprocess.DEVNULL)
-                case.assertIn('Ran 1 test', r.stderr, f'{rule}: {test} did not run:\n{r.stderr[-800:]}')
-                case.assertNotEqual(r.returncode, 0, f'{test} still passes with {rule!r} broken')
-            finally:
-                shutil.rmtree(tmp, ignore_errors=True)
+            count, r = done.result()
+            case.assertEqual(count, 1, f'{rule}: the text is not in {module} exactly once')
+            if isinstance(r, Exception):
+                raise r
+            case.assertIn('Ran 1 test', r.stderr, f'{rule}: {test} did not run:\n{r.stderr[-800:]}')
+            case.assertNotEqual(r.returncode, 0, f'{test} still passes with {rule!r} broken')
