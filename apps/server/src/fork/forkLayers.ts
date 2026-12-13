@@ -45,7 +45,9 @@ import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
+import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
 import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
+import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as SteerIn from "./steerIn.ts";
@@ -183,6 +185,9 @@ export const layerRoutes = Layer.mergeAll(
   // GET /api/fork/needs-you-steps and POST .../done: steps only a person at this machine can take,
   // for the Waiting on you page; a signed-in session only.
   NeedsYouRoutes.layer,
+  // GET /api/fork/role-questions and POST .../answer, .../dismiss: the answer card of a role
+  // thread's kept questions (issue 808); a signed-in session only.
+  RoleQuestionRoutes.layer.pipe(Layer.provide(OwnerQuestionStore.layer)),
   // A pull request a delegated child links is watched for its parent (childPullRequestWatch; off).
   ChildPullRequestWatch.layer,
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
