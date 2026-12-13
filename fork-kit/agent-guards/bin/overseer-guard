@@ -4,8 +4,9 @@ queue work and reply; they never run long work themselves, so the owner's messag
 Part of fork-kit/agent-guards (README.md there: install, settings entry, the machine file's "agent-guards" section).
 
 Active only in a session whose Claude process carries T3CODE_THREAD_ROLE=overseer: T3's server sets it when the
-thread holds a role as its process opens, and a model cannot change its hooks' environment. The settings entry exits
-at once without it, so other sessions pay one `[` test. A sub-agent's calls (agent_id) pass and are not counted.
+thread holds a role as its process opens, and a command does not change it for the hooks (Claude Code's own settings
+files might, so a Bash command that writes one is refused). The settings entry exits at once without it, so other
+sessions pay one `[` test. A sub-agent's calls (agent_id) pass and are not counted.
 
 PreToolUse, in this order (every refusal says what to do instead: delegate it to a child or a sub-orchestrator):
   foreground   an Agent/Task call without run_in_background: true
@@ -15,12 +16,14 @@ PreToolUse, in this order (every refusal says what to do instead: delegate it to
                a Read, Write or Edit in editDirs (its notes, briefs and queue files, so it can hand the work on)
   waits        tools that hold the call (WaitForMcpServers, preview_wait_for, playtest)
   transcript   a Read, Grep, Glob or LS of agent transcripts (a .claude* folder, its projects/ except a project's
-               memory/, sub-agent files), or a command that names them
+               memory/ and a session's tool-results/, sub-agent files), or a command that names them (not in the text
+               of a gh, git, echo or printf argument)
   command      a Bash or Monitor command, read word by word as the shell runs it (quoted text, heredoc bodies and
-               comments are not commands; $(...), backticks, sh -c, eval and a heredoc fed to a shell are; wrappers
-               such as timeout, nice, env and xargs and shell keywords are looked through): one that runs as root,
-               installs, builds or tests, runs a heavy job, starts a server or background work, or waits on other
-               work (built-in, general; plus refuseCommands). Nesting too deep to read is refused
+               comments are not commands; $(...) and backticks (also in a heredoc body whose delimiter is not
+               quoted), sh -c, eval and a heredoc fed to a shell are; wrappers such as timeout, nice, env, xargs and
+               uv run and shell keywords are looked through): one that runs as root, installs, builds or tests, runs a
+               heavy job, starts a server or background work, or waits on other work (built-in, general; plus
+               refuseCommands). Nesting too deep to read is refused
   repo write   a command that writes a file of a git checkout outside editDirs: a redirect, tee, cp, mv, sed -i, perl
                -i, patch, git apply, and Python or Node text (-c, -e, a heredoc) that opens a file to write. It is
                read, not run: a script file, a formatter or a path made at run time is not seen (the turn limits are
@@ -67,6 +70,7 @@ T3_PASS_TOOLS = ('send_to_user', 'needs_you_step', 't3_submit_output', 'delegate
                  'task_cancel', 'handoff_now', 'role_pass')
 PERSON_TOOLS = ('AskUserQuestion', 'request_secret')   # their time is a person's, not the overseer's
 LOCK_WAIT_SECONDS = 2        # the turn state's lock, waited for at most this long
+LATE_SECONDS = 5             # a call's end event reaches its hook at most about this long after the call ended
 DEFAULTS = {'logOnly': True, 'callCapSeconds': 30, 'turnBudgetSeconds': 120, 'turnWallSeconds': 600, 'passTools': [],
             'editDirs': [], 'refuseCommands': [], 'stateDir': '~/.local/state/overseer-guard'}
 INSTEAD = 'Delegate this to a child or a sub-orchestrator (delegate_task, or a background Agent), or queue it.'
@@ -83,14 +87,27 @@ MAX_DEPTH = 4                # nested shells (sh -c, eval, $(...)) read at most;
 CLAUDE_DIR = r'(?:^|[/\s\'"=:])\.claude[^/\s\'"]*'
 TRANSCRIPT_ROOT = re.compile(CLAUDE_DIR + r'(?:/projects)?/?(?=[\s\'"*]|$)')
 TRANSCRIPT_IN = re.compile(CLAUDE_DIR + r'/projects/([^\s\'"]*)')
-SUBAGENTS = re.compile(r'/subagents(/|$)')
-HEREDOC_WORD = re.compile(r"""(['"]?)([^\s'";&|<>()]*)\1""")
+NOT_TRANSCRIPT = re.compile(r'[^/]+/(?:memory|[^/]+/tool-results)(?:/(?!(?:.*/)?\.\.(?:/|$))|$)')
+# a sub-agent's files by their names or their session's folder, wherever they are (src/subagents/ is source code)
+SUBAGENTS = re.compile(r'(?:^|/)(?:subagents/[^/\s]*\.jsonl|'
+                       r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/subagents(?:/|$))')
+PROSE = {'gh', 'git', 'echo', 'printf'}   # their arguments with spaces are text (a comment, a message), not paths
+CLAUDE_SETTINGS = re.compile(r'(?:^|/)\.claude[^/]*/settings(?:\.local)?\.json$')
+HEREDOC_WORD = re.compile(r"""(?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s'"\\;&|<>()])*""")
+# $(( ... )) on one line, with two levels of ( ) in it; anything else is read as commands
+ARITHMETIC = re.compile(r'\$\(\((?:[^()\n;]|\((?:[^()\n;]|\([^()\n;]*\))*\))*\)\)')
 
 RUNNERS = {'vp', 'vpr', 'pnpm', 'npm', 'yarn', 'bun', 'npx', 'bunx', 'pnpx', 'deno'}
 INSTALL_WORDS = {'install', 'i', 'add', 'ci', 'update', 'upgrade', 'rebuild', 'sync'}
 SERVER_WORDS = {'dev', 'start', 'serve', 'preview', 'watch'}
 BUILD_WORDS = {'build', 'test', 'tests', 'check', 'typecheck', 'lint', 'knip', 'check:changed', 'vitest', 'jest',
                'playwright', 'tsc', 'tsgo', 'oxlint', 'eslint', 'biome', 'e2e', 'run-p', 'run-s', 'turbo', 'nx'}
+LOOKS = {'--version', '--help', '-h', '-V'}          # a build tool with nothing but these only tells
+DRY_MAKE = {'-n', '--dry-run', '--just-print'}
+COMPOSE_LOOKS = {'ps', 'ls', 'config', 'images', 'port', 'top', 'version'}
+MUX_LOOKS = {'ls', 'list-sessions', 'list-windows', 'list-panes', 'capture-pane', 'has-session', '-ls', '-list', '-V'}
+TOOL_BUILDS = {'go': {'build', 'test', 'run', 'install', 'generate'}, 'swift': {'build', 'test', 'run'},
+               'dotnet': {'build', 'test', 'run', 'publish', 'pack', 'restore', 'watch'}}
 BUILD_TOOLS = {'make', 'gmake', 'cargo', 'gradle', 'gradlew', 'mvn', 'mvnw', 'ctest', 'cmake', 'ninja', 'meson',
                'bazel', 'bazelisk', 'pytest', 'tox', 'nox', 'jest', 'vitest', 'tsc', 'playwright', 'turbo', 'nx',
                'tsgo', 'oxlint', 'eslint', 'biome'}
@@ -110,7 +127,12 @@ WRAPPERS = {'env': {'-u', '-C', '-S', '--unset', '--chdir'}, 'nice': {'-n', '--a
             'timeout': {'-s', '-k', '--signal', '--kill-after'}, 'stdbuf': {'-i', '-o', '-e'},
             'xargs': {'-n', '-P', '-I', '-L', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--arg-file'},
             'chrt': set(), 'taskset': set(), 'flock': {'-w', '-E', '--timeout', '--conflict-exit-code'},
-            'time': {'-f', '-o'}, 'command': set(), 'exec': {'-a'}, 'builtin': set()}
+            'time': {'-f', '-o'}, 'command': set(), 'exec': {'-a'}, 'builtin': set(),
+            'uvx': {'--from', '--with', '-p', '--python'}}
+# tools that run the rest of their words after `run`, and that form's options that take a value
+RUN_WRAPPERS = {'uv': {'--with', '--extra', '--group', '--package', '--project', '--directory', '--env-file', '-p',
+                       '--python'}, 'poetry': set(), 'pdm': set(), 'pipenv': set(), 'hatch': set(), 'rye': set(),
+                'pipx': {'--spec', '--python'}}
 # wrappers whose first word after their options is not the command: a duration, a lock file, a CPU mask, a priority
 POSITIONAL = {'timeout', 'flock', 'taskset', 'chrt'}
 REDIRECT = re.compile(r'&?>{1,2}[|&]?[ \t]*')
@@ -127,11 +149,15 @@ CODE_TEXT = re.compile(r"""(['"`])([^'"`\n]{2,300})\1""")
 
 
 class Cmd(list):
-    """A simple command's words, the files its redirects write (`targets`) and its heredoc's text (`stdin`)."""
+    """A simple command's words, the files its redirects write (`targets`) and the text of its heredoc or
+    here-string (`stdin`)."""
 
     def __init__(self, words=()):
         super().__init__(words)
         self.targets, self.stdin = [], ''
+
+
+OPEN, CLOSE = Cmd(['(']), Cmd([')'])   # where a subshell begins and ends (compared by identity)
 
 
 def _settings():
@@ -210,70 +236,73 @@ def passes(tool, names, t3_names=()):
 
 
 def transcript(text):
-    """True for a path or command text that reaches agent transcripts (a project's memory/ folder is not one)."""
+    """True for a path or command text that reaches agent transcripts (a project's memory/ folder is not one, nor is
+    a session's tool-results/: there Claude Code saves a result too large to show, for the session to read)."""
     if SUBAGENTS.search(text) or TRANSCRIPT_ROOT.search(text):
         return True
-    return any(not re.match(r'[^/]+/memory(/|$)', m.group(1)) for m in TRANSCRIPT_IN.finditer(text))
-
-
-def _closing(text, i, opener, closer):
-    """The index of the `closer` that ends the group opened before i (nested, quotes skipped), or len(text)."""
-    depth, n = 1, len(text)
-    while i < n:
-        c = text[i]
-        if c == '\\':
-            i += 2
-            continue
-        if c in '\'"':
-            j = text.find(c, i + 1)
-            i = n if j < 0 else j + 1
-            continue
-        if c == opener:
-            depth += 1
-        elif c == closer:
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    return n
+    return any(not NOT_TRANSCRIPT.match(m.group(1)) for m in TRANSCRIPT_IN.finditer(text))
 
 
 def commands(text, depth=0):
     """The simple commands of shell text, each a list of words with quotes removed. Text in quotes, heredoc bodies
-    and comments are words or nothing, never commands; $(...) and backticks (in double quotes too), and a heredoc fed
-    to a shell, are read as commands. A lone `&` is the command ['&']. Raises RecursionError past MAX_DEPTH."""
+    and comments are words or nothing, never commands; $(...) and backticks are read as commands (in double quotes and
+    in the body of a heredoc with a bare delimiter too: the shell runs them there), between OPEN and CLOSE as a ( ... )
+    is: a `cd` in them ends with them. A lone `&` is the command ['&']. Raises RecursionError past MAX_DEPTH."""
+    return _read(text, 0, depth, False)[0]
+
+
+def _read(text, i, depth, inner):
+    """(the commands of `text` from i on, the index after them): to its end, or, `inner`, to the `)` that closes the
+    $( opened before i. One reader for both, so a quote or a `)` in a nested heredoc's body is text there too."""
     if depth > MAX_DEPTH:
         raise RecursionError('nested too deep')
     out, words, heredocs = [], Cmd(), []
-    word, into, i, n = None, False, 0, len(text)     # into: the next word is a redirect's file
+    word, into, parens, n = None, None, 0, len(text)     # into: the next word is a redirect's file or here-string
 
     def end_word():
         nonlocal word, into
         if word is not None:
-            (words.targets if into else words).append(word)
-            word, into = None, False
+            if into == 'stdin':
+                words.stdin = word
+            else:
+                (words.targets if into else words).append(word)
+            word, into = None, None
 
     def end_command():
         nonlocal words, into
         end_word()
-        into = False
+        into = None
         if words or words.targets:
             out.append(words)
             words = Cmd()
 
-    def nested(sub):
-        out.extend(commands(sub, depth + 1))
-
     def substitution(start):
         """Reads $( ... ) or ` ... ` at `start` as commands; the index after it."""
         if text.startswith('$(', start):
-            j = _closing(text, start + 2, '(', ')')
-            nested(text[start + 2:j])
+            sum_ = ARITHMETIC.match(text, start)
+            if sum_:                                   # $((3 & 1)): only what it substitutes runs
+                return max(sum_.end(), expand(start + 3, sum_.end() - 2)[1])
+            found, j = _read(text, start + 2, depth + 1, True)
         else:
             j = text.find('`', start + 1)
             j = n if j < 0 else j
-            nested(text[start + 1:j])
-        return j + 1
+            found, j = commands(text[start + 1:j], depth + 1), j + 1
+        out.extend((OPEN, *found, CLOSE))
+        return j
+
+    def expand(k, end, quote=None):
+        """(the text from k to `end` or the `quote` before it, the index there): only its substitutions run."""
+        got = ''
+        while k < end and text[k] != quote:
+            if text[k] == '\\':
+                got += text[k + 1:k + 2]
+                k += 2
+            elif text.startswith('$(', k) or text[k] == '`':
+                k = substitution(k)
+            else:
+                got += text[k]
+                k += 1
+        return got, k
 
     while i < n:
         c = text[i]
@@ -287,17 +316,8 @@ def commands(text, depth=0):
             word = (word or '') + text[i + 1:j]
             i = j + 1
         elif c == '"':
-            i += 1
-            word = word or ''
-            while i < n and text[i] != '"':
-                if text[i] == '\\':
-                    word += text[i + 1:i + 2]
-                    i += 2
-                elif text.startswith('$(', i) or text[i] == '`':
-                    i = substitution(i)
-                else:
-                    word += text[i]
-                    i += 1
+            got, i = expand(i + 1, n, '"')
+            word = (word or '') + got
             i += 1
         elif text.startswith('$(', i) or c == '`':
             i = substitution(i)
@@ -316,21 +336,27 @@ def commands(text, depth=0):
         elif c == '\n':
             end_command()
             i += 1
-            for delim, strip, reader in heredocs:
-                lines = []
+            for delim, bare, strip, reader in heredocs:
+                start, end, lines = i, n, []
                 while i < n:
                     j = text.find('\n', i)
                     j = n if j < 0 else j
                     line = text[i:j]
-                    i = j + 1
-                    if (line.lstrip('\t') if strip else line) == delim:
+                    at = len(line) - len(line.lstrip('\t')) if strip else 0
+                    if line[at:] == delim or inner and line.startswith(delim + ')', at):   # bash ends it at `EOF)` too
+                        end, i = i, j + 1 if line[at:] == delim else i + at + len(delim)
                         break
                     lines.append(line)
+                    i = j + 1
                 reader.stdin = '\n'.join(lines)
-                if core(reader)[:1] and core(reader)[0] in SHELLS:
-                    nested(reader.stdin)
+                if bare:
+                    expand(start, end)
             heredocs.clear()
-        elif text.startswith('<<', i) and not text.startswith('<<<', i):
+        elif text.startswith('<<<', i):
+            end_word()
+            into = 'stdin'
+            i += 3
+        elif text.startswith('<<', i):
             end_word()
             i += 2
             strip = i < n and text[i] == '-'
@@ -338,7 +364,8 @@ def commands(text, depth=0):
             while i < n and text[i] in ' \t':
                 i += 1
             m = HEREDOC_WORD.match(text, i)
-            heredocs.append((m.group(2), strip, words))
+            delim = re.sub(r"""['"\\]""", '', m.group())
+            heredocs.append((delim, delim == m.group(), strip, words))
             i = m.end()
         elif c == '>' or text.startswith('&>', i):
             if word is not None and word.isdigit():
@@ -347,7 +374,7 @@ def commands(text, depth=0):
             m = REDIRECT.match(text, i)
             i = m.end()
             dup = re.compile(r'\d+-?|-').match(text, i) if '>&' in m.group() else None
-            into, i = dup is None, dup.end() if dup else i
+            into, i = None if dup else 'file', dup.end() if dup else i
         elif c == '&' and text.startswith('&&', i):
             end_command()
             i += 2
@@ -358,14 +385,27 @@ def commands(text, depth=0):
             end_command()
             out.append(Cmd(['&']))
             i += 1
-        elif c in ';|()':
+        elif c == '(':
+            end_command()
+            out.append(OPEN)
+            parens += 1
+            i += 1
+        elif c == ')':
             end_command()
             i += 1
+            if parens:
+                parens -= 1
+                out.append(CLOSE)
+            elif inner:
+                return out, i
+        elif c in ';|':
+            end_command()
+            i += 2 if text.startswith('|&', i) else 1
         else:
             word = (word or '') + c
             i += 1
     end_command()
-    return out
+    return out, n
 
 
 def core(words):
@@ -380,6 +420,18 @@ def core(words):
         if '/' in w[0] and not w[0].endswith('/'):
             w[0] = os.path.basename(w[0])
         first = w[0]
+        if first == 'command' and re.fullmatch(r'-p?[vV]', ''.join(w[1:2])):
+            break                                # `command -v make` only says where it is
+        if first in RUN_WRAPPERS and w[1:2] == ['run']:
+            del w[:2]
+            while w and w[0].startswith('-'):
+                opt = w.pop(0)
+                if opt in ('-m', '--module'):
+                    w[:0] = ['python', '-m']
+                    break
+                if opt in RUN_WRAPPERS[first] and w:
+                    w.pop(0)
+            continue
         if first in WRAPPERS:
             w.pop(0)
             takes = WRAPPERS[first]
@@ -425,9 +477,14 @@ def what(w):
         return 'runs a heavy job'
     if TEST_FILE.search(first):
         return 'builds or tests'
+    if first in SHELLS and any(map(TEST_FILE.search, rest[:3])):
+        return 'builds or tests'
     if first in RUNNERS:
-        if words & INSTALL_WORDS:
+        plain = [r for r in rest if not r.startswith('-')]
+        if words & INSTALL_WORDS or first == 'yarn' and not plain and not words & {*LOOKS, '-v'}:
             return 'installs'
+        if first == 'npm' and plain[:1] in (['t'], ['tst']):
+            return 'builds or tests'
         if words & SERVER_WORDS:
             return 'starts a server'
         if words & BUILD_WORDS or any(r.startswith(('test:', 'build:', 'dev:')) for r in rest):
@@ -436,8 +493,10 @@ def what(w):
     if first in SYSTEM_PACKAGES and words & SYSTEM_CHANGES \
             or first in ('pip', 'pip3', 'pipx', 'uv') and words & {'install', 'sync'}:
         return 'installs'
-    if first in BUILD_TOOLS or first == 'go' and words & {'build', 'test', 'run', 'install', 'generate'} \
-            or first in ('docker', 'podman') and words & {'build', 'buildx', 'compose', 'run'} \
+    if first in BUILD_TOOLS and not (words and words <= LOOKS or first in ('make', 'gmake') and words & DRY_MAKE) \
+            or words & TOOL_BUILDS.get(first, set()) \
+            or first in ('docker', 'podman') and (words & {'build', 'buildx', 'run'} or 'compose' in words
+                                                  and not (words & COMPOSE_LOOKS and not words & {'up', 'exec'})) \
             or first == 'node' and (words & {'--test', '--watch'} or any(map(TEST_FILE.search, rest[:8]))):
         return 'builds or tests'
     if PYTHON.fullmatch(first):
@@ -452,7 +511,7 @@ def what(w):
         if TEST_FILE.search(script) or script.endswith('.py') and re.search(r'(^|/)tests?/', script):
             return 'builds or tests'
         return None
-    if first in SERVERS:
+    if first in SERVERS and not (first in ('tmux', 'screen') and rest[:1] and rest[0] in MUX_LOOKS):
         return 'starts a server'
     if first == 'sleep' and sum(_seconds(r) for r in rest) >= 6 or first in ('wait', 'watch', 'inotifywait'):
         return 'waits on other work'
@@ -464,14 +523,15 @@ def what(w):
     return None
 
 
-def _shell_text(w):
-    """The text a shell (`sh -c TEXT`) or eval runs, or None."""
+def _shell_text(w, stdin):
+    """The text a shell (`sh -c TEXT`, or its heredoc or here-string `stdin`) or eval runs, or None."""
     if w[0] == 'eval':
         return ' '.join(w[1:])
     if w[0] in SHELLS:
         for k, x in enumerate(w[1:-1], 1):
             if x.startswith('-') and not x.startswith('--') and 'c' in x:
                 return w[k + 1]
+        return stdin or None
     return None
 
 
@@ -486,12 +546,12 @@ def code_writes(text, at):
 
 
 GIT_WRITES = {'apply', 'am', 'checkout', 'restore', 'switch', 'merge', 'cherry-pick', 'revert', 'pull', 'rebase',
-              'reset', 'stash', 'clean', 'rm', 'mv'}   # git commands that change a checkout's files
+              'reset', 'stash', 'clean', 'rm', 'mv', 'submodule'}   # git commands that change a checkout's files
 GIT_VALUES = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'}   # git's own options with a value
 # the arguments with which one of them only shows something (elsewhere -n is not a dry run: revert -n, merge -n)
 GIT_DRY = re.compile(r'--dry-run|-[dfiqxXrkv]*n[dfinqxXrkv]*')
 GIT_READS = {'apply': re.compile(r'--check|--stat|--numstat|--summary'), 'stash': re.compile(r'list|show'),
-             'clean': GIT_DRY, 'rm': GIT_DRY, 'mv': GIT_DRY}
+             'submodule': re.compile(r'status|summary'), 'clean': GIT_DRY, 'rm': GIT_DRY, 'mv': GIT_DRY}
 
 
 def git_writes(words):
@@ -505,8 +565,10 @@ def git_writes(words):
     sub, args = words[k] if k < len(words) else '', words[k + 1:]
     args = args[:args.index('--')] if '--' in args else args
     shows = GIT_READS.get(sub)
+    if sub in ('stash', 'submodule'):            # judged by their own subcommand; a bare `git submodule` is its status
+        args = args[:1] or (['status'] if sub == 'submodule' else [])
     if sub not in GIT_WRITES or {'-h', '--help'} & set(args) \
-            or shows and any(map(shows.fullmatch, args[:1] if sub == 'stash' else args)):
+            or shows and any(map(shows.fullmatch, args)):
         return None
     return folder
 
@@ -520,14 +582,57 @@ def find_roots(w):
     return rest[:end] or ['.']
 
 
+MOVE_FLAGS = 'abdfilnrRpsuvxTPLHD'   # options of cp, mv, install and ln without a value
+
+
 def removes(w):
     """The files and folders a command (its core words `w`) takes away from where they are."""
     plain = [x for x in w[1:] if not x.startswith('-')]
     if w[:1] == ['find']:
         return find_roots(w) if '-delete' in w else []
     if w[:1] == ['mv']:
-        return plain[:-1]
+        into = option(w[1:], 't', '--target-directory', MOVE_FLAGS)
+        return [x for x in plain if x not in into] if into else plain[:-1]
     return plain if w and w[0] in ('rm', 'rmdir', 'unlink', 'shred') else []
+
+
+def option(rest, letter, long, flags='a-zA-Z'):
+    """The values of an option among a command's words: `-o X`, `-oX`, `--output X`, `--output=X`, also after other
+    short options without a value (`flags`: `-sSLo X`). A `letter` or `long` that is None is not looked for."""
+    found = []
+    for k, x in enumerate(rest):
+        short = letter and re.fullmatch(rf'-[{flags}]*?{letter}(.*)', x, re.S)
+        if x == long or short and not short[1]:
+            found += rest[k + 1:k + 2]
+        elif short or long and x.startswith(long + '='):
+            found.append(short[1] if short else x[len(long) + 1:])
+    return found
+
+
+def fetched(w):
+    """The files that a command (its core words) which downloads, unpacks or sorts makes."""
+    first, rest = w[0], w[1:]
+    if first == 'curl':
+        found = option(rest, 'o', '--output', '#fgijkLsSvIRJNO')
+        if any(re.fullmatch(r'-[#fgijkLsSvIRJN]*O[#fgijkLsSvIRJN]*|--remote-name(-all)?', x) for x in rest):
+            found += option(rest, None, '--output-dir') or ['.']
+    elif first == 'wget':
+        found = option(rest, 'O', '--output-document', 'qcNSv')
+        if not found and not {'--spider', *LOOKS} & set(rest):
+            found = option(rest, 'P', '--directory-prefix', 'qcNSv') or ['.']
+    elif first == 'sort':
+        found = option(rest, 'o', '--output', 'bdfghinrRsuVz')
+    elif first in ('tar', 'bsdtar'):
+        takes = any(re.fullmatch(r'-[A-Za-z]*x[A-Za-z]*|--extract|--get', x) for x in rest) \
+            or bool(rest) and re.fullmatch(r'[A-Za-z]*x[A-Za-z]*', rest[0])
+        shown = any(re.fullmatch(r'-[a-zA-Z]*O[a-zA-Z]*|--to-stdout', x) for x in rest)
+        found = (option(rest, 'C', '--directory', 'xvzjJ') or ['.']) if takes and not shown else []
+    elif first == 'unzip':
+        shown = not rest or any(re.fullmatch(r'-[a-zA-Z]*[lptvzZ][a-zA-Z]*', x) for x in rest)
+        found = [] if shown else option(rest, 'd', None, 'jnoq') or ['.']
+    else:
+        return []
+    return [x for x in found if x != '-']        # - is the output
 
 
 def writes(w, cmd, at):
@@ -537,6 +642,7 @@ def writes(w, cmd, at):
         return found
     first, rest = w[0], w[1:]
     plain = [x for x in rest if not x.startswith('-')]
+    found += fetched(w)
     if first == 'sed' and any(x.startswith('--in-place') or re.match(r'-[nErsuz]*i', x) for x in rest):
         script = any(x.startswith(('-e', '-f', '--expression', '--file')) for x in rest)
         files = [x for k, x in enumerate(rest) if not x.startswith('-') and not (k and rest[k - 1] in ('-e', '-f'))]
@@ -548,8 +654,13 @@ def writes(w, cmd, at):
         found += plain
     elif first in ('truncate', 'touch'):
         found += plain
-    elif first in ('cp', 'mv', 'install'):
-        found += plain[-1:]
+    elif first in ('cp', 'mv', 'install', 'ln'):
+        into = option(rest, 't', '--target-directory', MOVE_FLAGS)
+        found += into or (plain[-1:] if len(plain) > 1 or first != 'ln' else ['.'])
+        hard, soft = (any(re.fullmatch(rf'-[a-zA-Z]*{letter}[a-zA-Z]*|--{long}', x) for x in rest)
+                      for letter, long in (('l', 'link'), ('s', 'symbolic')))
+        if first == 'ln' and not soft or first == 'cp' and hard:   # the same file under a name that may be edited
+            found += [x for x in plain if x not in into][:None if into or len(plain) == 1 else -1]
     elif first == 'rsync':
         found += [x for x in plain[-1:] if not re.match(r'[^/]*:', x)]   # host:path, host::module: another machine
     elif first == 'dd':
@@ -560,6 +671,11 @@ def writes(w, cmd, at):
         found += [rest[rest.index('-d') + 1] if '-d' in rest[:-1] else '.']
     elif first == 'git':
         found += [x for x in [git_writes(rest)] if x]
+    elif first == 'gh' and not {'-h', '--help'} & set(rest) \
+            and (plain[:1] == ['co'] or ('pr', 'checkout') in zip(rest, rest[1:])):
+        found.append('.')
+    elif 'prettier' in (w[:4] if first in RUNNERS else w[:1]) and {'--write', '-w'} & set(rest):
+        found += [x for x in w[w.index('prettier') + 1:] if not x.startswith('-')] or ['.']
     elif PYTHON.fullmatch(first) or first in ('node', 'bun', 'deno'):
         text = next((rest[k + 1] for k, x in enumerate(rest[:-1]) if x in ('-c', '-e', '-p', '--eval')), cmd.stdin)
         found += code_writes(text, at)
@@ -582,12 +698,13 @@ def repo_file(path, dirs):
 def command_refusal(command, extra, cwd='/', edit_dirs=(), guard_dir=None):
     """The refusal of a Bash or Monitor command, or None. Each simple command is read by its own words; a shell or
     eval's text is read as commands too. What cannot be read (nesting past MAX_DEPTH) is refused. `cd` and plain
-    assignments are followed, so a path is read from the folder it is used in. A path in `guard_dir` (the turn
-    states) is refused, and so is removing a folder that holds it: without its turn state the turn would be undone."""
-    names = {}
+    assignments are followed to the end of their subshell, so a path is read from the folder it is used in. A path in
+    `guard_dir` (the turn states) is refused, and so is a `cd` into it and removing or locking up a folder that holds
+    it: without its turn state the turn would be undone."""
+    names, outer = {}, []                # outer: the folder and the names around each open subshell
 
     def value(text):
-        return os.path.expanduser(re.sub(r'\$(?:\{(\w+)\}|(\w+))', lambda m: names.get(
+        return os.path.expanduser(re.sub(r'\$(?:\{(\w+)(?::?[?=-][^}]*)?\}|(\w+))', lambda m: names.get(
             m[1] or m[2], os.environ.get(m[1] or m[2], m[0])), text))
 
     def at(path):
@@ -600,16 +717,27 @@ def command_refusal(command, extra, cwd='/', edit_dirs=(), guard_dir=None):
         queue = [(c, 0) for c in commands(command)]
         while queue:
             words, depth = queue.pop(0)
-            if any(transcript(word) for word in (*words, *words.targets)):
+            if words is OPEN:
+                outer.append((cwd, dict(names)))
+                continue
+            if words is CLOSE:
+                cwd, names = outer.pop()
+                continue
+            w = core(words)
+            prose = w[:1] and w[0] in PROSE
+            if any(transcript(word) for word in (*(x for x in words if not (prose and re.search(r'\s', x))),
+                                                 *words.targets)):
                 return 'an overseer never reads agent transcripts (they are big and their text is data).'
             if guard_dir and any(at(word) and inside(at(word), [guard_dir]) for word in (*words, *words.targets)
                                  if '/' in word or word.startswith('~')):
                 return GUARD_FILES
-            w = core(words)
             if guard_dir and any(inside(guard_dir, [path]) or inside(path, [guard_dir])
-                                 for word in removes(w) if at(word) for path in glob.glob(at(word)) or [at(word)]):
+                                 for word in (*removes(w), *(w[1:] if w[:1] in (['chmod'], ['chown']) else ()))
+                                 if at(word) for path in glob.glob(at(word)) or [at(word)]):
                 return GUARD_FILES
             for word in writes(w, words, at):
+                if CLAUDE_SETTINGS.search(at(word)):
+                    return f'this command writes {word}, Claude Code\'s own settings, which hold this session\'s hooks.'
                 if at(word) and repo_file(at(word), edit_dirs):
                     return f'this command writes {word} in a git checkout: ' + own_folders(edit_dirs)
             if not w or w[0] == 'export':
@@ -618,8 +746,10 @@ def command_refusal(command, extra, cwd='/', edit_dirs=(), guard_dir=None):
                     if eq:
                         names[name] = value(text)
                 continue
-            if w[0] == 'cd':
+            if w[0] in ('cd', 'pushd'):
                 cwd = at(w[-1] if len(w) > 1 else '~') or cwd
+                if guard_dir and inside(cwd, [guard_dir]):
+                    return GUARD_FILES
             if w[0] == 'find':
                 run = [k for k, x in enumerate(w) if x in ('-exec', '-execdir', '-ok')]
                 roots = find_roots(w)      # what `{}` stands for, as far as the command tells
@@ -629,11 +759,12 @@ def command_refusal(command, extra, cwd='/', edit_dirs=(), guard_dir=None):
             for row in extra:
                 if re.match(r'(?:' + row['match'] + r')', line):
                     return f'this command {row["why"]}, which is long work for an overseer.'
-            inner = _shell_text(w)
+            inner = _shell_text(w, words.stdin)
             if inner is not None:
                 if depth >= MAX_DEPTH:
                     return deep
-                queue[:0] = [(c, depth + 1) for c in commands(inner, depth + 1)]
+                within = commands(inner, depth + 1)
+                queue[:0] = [(c, depth + 1) for c in (within if w[0] == 'eval' else (OPEN, *within, CLOSE))]
                 continue
             found = what(w)
             if found:
@@ -664,11 +795,13 @@ def _prune(folder, keep):
         pass
 
 
-def turn(settings, event, add_ms=0, new=False, person=False):
+def turn(settings, event, add_ms=None, new=False, person=False):
     """(tool time, time since it began) of the turn in ms, after adding a call of `add_ms` that just ended (`person`:
-    it waited for a person, so neither time counts it). Raises OSError when the state cannot be kept (TimeoutError:
-    its lock is held past LOCK_WAIT_SECONDS) or the event has no session id. A missing file, another prompt's, one
-    idle for IDLE_RESET_SECONDS, or a garbled one (empty, not JSON, no spentMs: logged) starts at 0 (fails open).
+    it waited for a person, so neither time counts it). A call of an earlier prompt that ends after the next turn began
+    changes nothing: its turn is over, and the new one keeps its time. Raises OSError when the state cannot be kept
+    (TimeoutError: its lock is held past LOCK_WAIT_SECONDS) or the event has no session id. A missing file, another
+    prompt's, one idle for IDLE_RESET_SECONDS, or a garbled one (empty, not JSON, no spentMs: logged) starts at 0
+    (fails open).
     Parallel calls count once: only the time after the last counted end is added. The state is written to a
     temporary file and renamed, so a run stopped half-way leaves the old state or the new one."""
     path, now = state_path(settings, event), time.time()
@@ -684,7 +817,8 @@ def turn(settings, event, add_ms=0, new=False, person=False):
 
     def number(key, default):
         v = read.get(key)
-        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+        # NaN, Infinity and numbers past any time (json.load takes them all) are no number here
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e15 else default
 
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     with open(path + '.lock', 'a') as lock:
@@ -713,7 +847,10 @@ def turn(settings, event, add_ms=0, new=False, person=False):
         # an older kit's {"locked": true} (a garbled state it locked) is ignored: its time counts as any other
         same = bool(read) and not new and (prompt is None or read.get('prompt') == prompt) \
             and now - number('at', 0) < IDLE_RESET_SECONDS
-        call = add_ms / 1000
+        call = (add_ms or 0) / 1000
+        if add_ms is not None and read and None not in (prompt, read.get('prompt')) and read['prompt'] != prompt \
+                and (not add_ms or number('startedAt', 0) > now - call - LATE_SECONDS):
+            return 0, 0
         spent = number('spentMs', 0) if same else 0
         busy = number('busyUntil', 0) if same else 0
         # a state of an older kit has no start: the last call it saw

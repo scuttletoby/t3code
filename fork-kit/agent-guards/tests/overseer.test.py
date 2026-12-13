@@ -37,6 +37,13 @@ STOP = {'hook_event_name': 'Stop', 'session_id': SID, 'prompt_id': PROMPT}
 LONG_TURN = {'state': json.dumps({'prompt': PROMPT, 'spentMs': 1000, 'at': time.time(),
                                   'startedAt': time.time() - 700})}
 PY_EDIT = "python3 - <<'EOF'\np = 'src/a.ts'\ns = open(p).read()\nopen(p, 'w').write(s.replace('a', 'b'))\nEOF"
+# a comment or commit message as agents write it: "$(cat <<'EOF' ... EOF)", its text with an apostrophe or a lone )
+def message(text, start='gh issue comment 1 --body', word="'EOF'", end='EOF\n)'):
+    return f'{start} "$(cat <<{word}\n{text}\n{end}"'
+
+
+COMMIT = message("don't count twice", 'git -C {out} commit -m')
+OPTIONS = 'Options:\n1) merge now\n2) wait\n\nChecks: `vp run check:changed` passed.'
 HEREDOC = "cat > {own}/STATE.md <<'EOF'\nwait for the merge\nsu note: vp test run\nEOF"
 # (name, events before, the call, its answer: passed | refused | rewritten, what the answer says, options)
 #   options: marker (default True), machine ('garbled': a file that does not parse), nolib (a copy without the kit's
@@ -83,6 +90,60 @@ ROWS = [
     ('words in quotes are not commands', [], bash('git commit -m "docs; su note" && gh issue comment 1 --body '
                                                   "'Ran (vp test run a.test.ts): pass'", **SHORT), 'passed', '', {}),
     ('a heredoc body into a file is not commands', [], bash(HEREDOC, **SHORT), 'passed', '', {}),
+    # the text of a heredoc inside "$( )" is no command, whatever quotes and parentheses it holds
+    *((f'a comment from a heredoc in quotes: {name}', [], bash(c, **SHORT), 'passed', '', {}) for name, c in (
+        ('an apostrophe', message("It's fixed (we don't need a second round). `pnpm test` passed on the head.")),
+        ('a lone )', message(OPTIONS)), ('no parentheses', message(OPTIONS.replace(')', '.'))),
+        ('a lone "', message('a 5" disk; $(pnpm test) (')), ('a tab before the end', message(
+            "don't\n\t`pnpm test`", word="-'EOF'", end='\tEOF\n)')),
+        ('ended by EOF)', message("don't `pnpm test`", end='EOF)')),
+        ('an escaped delimiter', message("don't `pnpm test`", word='\\EOF')),
+        ('not in quotes', "git log --grep $(cat <<'EOF'\nit's a) `pnpm test`\nEOF\n)"),
+        ('two of them', message("don't `pnpm test`") + ' && ' + message("can't; 1) `pnpm test`")),
+        ('a short command after it', COMMIT + ' && git status'))),
+    # ... and what comes after that text is still read
+    *((f'{name}: the build is seen', [], bash(c, **SHORT), 'refused', 'builds or tests', {}) for name, c in (
+        ('a commit, then a build', message('fix the row', 'git commit -m') + ' && pnpm test'),
+        ("a commit with don't, then a build", COMMIT + ' && pnpm test'),
+        ('a commit with a lone ), then a build', message(OPTIONS, 'git commit -m') + '\npnpm test'),
+        ('a build after EOF) and an apostrophe', message("don't", end='EOF)') + ' && pnpm test'),
+        ('a build after an escaped delimiter', message("don't", word='\\EOF') + '; pnpm test'),
+        ('a build after the heredoc, in the same $( )', message("don't", end='EOF\npnpm test)')),
+        ('a build after two of them', message("don't") + '; ' + message('1) x') + '; pnpm test'),
+        ('a nested $( ) with a build', 'echo "$(echo "$(echo \')\'; pnpm test)")"'),
+        ('a bare delimiter: the shell runs $( ) in the text', message("it's $(pnpm test)", word='EOF')),
+        ('a bare delimiter: the shell runs backticks in the text', 'cat <<EOF\nit\'s `pnpm test`\nEOF'),
+        ('a build after a sum with <<', 'echo $((1 << 3))\npnpm test'),
+        ('a build in a sum', 'echo $(( $(pnpm test) + 1 ))'),
+        ('a here-string fed to a shell', 'bash <<< "pnpm test"'),
+        ('a build after a here-string', 'cat <<< "a b"\npnpm test'))),
+    ("a commit with don't, then sed -i in a checkout", [], bash(COMMIT + '; sed -i s/x/y/ a.ts', **SHORT), 'refused',
+     'writes a.ts', {}),
+    ('escaped backticks in a bare heredoc are text', [], bash('cat <<EOF\n\\`pnpm test\\`\nEOF', **SHORT), 'passed',
+     '', {}),
+    # commands that only look, and an & or | that starts nothing in the background
+    *((f'{c}: only looks', [], bash(c, **SHORT), 'passed', '', {}) for c in (
+        'command -v vitest', 'command -V tmux', 'git log |& head', 'echo $((3 & 1))', 'docker compose ps',
+        'docker compose -f x.yml ps', 'tmux ls', 'pytest --version', 'make -n all', 'yarn --version')),
+    *((f'{c}: is work', [], bash(c, **SHORT), 'refused', 'builds or tests', {}) for c in (
+        'command make all', 'docker compose up', 'pytest -q --version-x', 'git log |& pnpm test', 'uv run pytest',
+        'uv run --with x -m pytest', 'poetry run pytest -q', 'uvx pytest', 'bash scripts/run.test.sh', 'npm t',
+        'dotnet test', 'swift build')),
+    ('a bare yarn installs', [], bash('yarn', **SHORT), 'refused', 'installs', {}),
+    ('tmux new', [], bash('tmux new -d x', **SHORT), 'refused', 'starts a server', {}),
+    # transcripts by path, not by a mention of one in a text
+    *((f'{c}: names no transcript', [], bash(c, **SHORT), 'passed', '', {}) for c in (
+        'gh issue comment 1 --body "the hook reads ~/.claude and more"',
+        'git commit -m "skip ~/.claude/projects/ here"', 'grep -rn x src/subagents/list.ts',
+        'tail -3 ~/.claude/projects/p/s1/tool-results/b1.txt')),
+    *((f'{c}: names a transcript', [], bash(c, **SHORT), 'refused', 'agent transcripts', {}) for c in (
+        'gh issue comment 1 --body-file ~/.claude/projects/p/s.jsonl', 'echo "$(cat ~/.claude/projects/p/s.jsonl)"',
+        'cat s1/subagents/agent-1.jsonl', 'cat ~/.claude/projects/p/s1/tool-results/../../s.jsonl',
+        "python3 -c \"print(open('/home/u/.claude/projects/p/s.jsonl').read())\"")),
+    ('a Read of source code in a subagents folder', [], pre('Read', file_path='/repo/src/subagents/list.ts'), 'passed',
+     '', {}),
+    ("a Read of Claude Code's saved output", [],
+     pre('Read', file_path='/home/u/.claude/projects/p/s1/tool-results/b.txt'), 'passed', '', {}),
     ('read-only commands near the rows', [], bash('apt list --installed; python3 scripts/latest.py; pnpm ls',
                                                   **SHORT), 'passed', '', {}),
     ('a short command', [], bash('git status', **SHORT), 'passed', '', {}),
@@ -135,6 +196,12 @@ ROWS = [
      'builds or tests', {}),
     ('an empty turn state, then a new prompt', [pre('Read', file_path='/repo/a.ts')],
      pre('Read', prompt='prompt-2', file_path='/repo/a.ts'), 'passed', '', {'state': ''}),
+    *((f'a turn state with spentMs {n[:9]}: a fresh turn, the rules stand', [], bash('vp run build', **SHORT),
+       'refused', 'builds or tests', {'state': f'{{"prompt": "{PROMPT}", "spentMs": {n}, "at": {time.time()}}}'})
+      for n in ('Infinity', 'NaN', '1' + '0' * 400)),
+    # a call of the turn before that ends late does not undo the new turn's time
+    ('a late end of an earlier call: the new turn keeps its time', [post(130_000, 'prompt-2'), post(200_000)],
+     pre('Read', prompt='prompt-2', file_path='/repo/a.ts'), 'refused', 'over the overseer budget of 120 s', {}),
     ('a state folder it cannot use does not lock it', [], pre('Read', file_path='/repo/a.ts'), 'passed', '',
      {'stateDir': 'file'}),
     ('a state folder it cannot use: the other rules stand', [], bash('vp run build', **SHORT), 'refused',
@@ -200,7 +267,10 @@ ROWS = [
      'refused', 'turn states', {}),
     *((f'a command that removes the folder of its turn state: {c}', [], bash(c, **SHORT), 'refused', 'turn states', {})
       for c in ('rm -rf {state}', 'cd {state} && rm -rf turns', 'rm -rf {state}/*', 'mv {state} {out}/x',
-                "find {state} -name '*.json' -delete", 'find {state} -type f -exec rm {} +')),
+                "find {state} -name '*.json' -delete", 'find {state} -type f -exec rm {} +', 'chmod 000 {state}',
+                'cd {state}; cd turns; echo x > s.json', 'S={state}; rm -rf "${S:?}"')),
+    ("a command that writes Claude Code's settings", [], bash('echo {} > ~/.claude/settings.json', **SHORT), 'refused',
+     "Claude Code's own settings", {}),
     *((f'{c}: its turn state stays', [], bash(c, **SHORT), 'passed', '', {})
       for c in ('rm -f {state}/brief.md', 'mv {out}/brief.md {state}/', 'ls {state}')),
     ('a Write of its turn state, stateDir in editDirs', [],
@@ -217,7 +287,16 @@ ROWS = [
        'in a git checkout', {}) for c in ('rm src/a.ts', 'git checkout main', 'git stash pop', 'truncate -s0 src/a.ts')),
     *((f'{c} in a checkout', [], bash(f'cd {{repo}} && {c}', **SHORT), 'refused', 'in a git checkout', {}) for c in (
         'git -c a.b=c merge --stat topic', 'git revert -n HEAD', 'git clean -fd', 'mv src/a.ts {out}/',
-        'find src -name "*.ts" -delete', 'find src -name "*.ts" -exec rm {} +', 'rsync -a host:/srv/x/ src/')),
+        'find src -name "*.ts" -delete', 'find src -name "*.ts" -exec rm {} +', 'rsync -a host:/srv/x/ src/',
+        'gh pr checkout 5', 'curl -sSLo a.ts http://x', 'curl -O http://x/a.ts', 'wget -O a.ts http://x',
+        'wget http://x/a', 'tar xf {out}/a.tar', 'unzip {out}/a.zip', 'cp -t . {out}/x', 'mv -t {out} src/a.ts',
+        'sort -o a.ts a.ts', 'ln -f {out}/x a.ts', 'ln src/a.ts {out}/x.ts', 'cp -l src/a.ts {out}/x.ts',
+        'git submodule update', 'npx prettier --write src', '(cd {out}); echo x > a.ts', 'echo $(cd {out}); echo x > a.ts')),
+    *((f'{c}: the checkout stays as it is', [], bash(f'cd {{repo}} && {c}', **SHORT), 'passed', '', {}) for c in (
+        'curl -s -o /dev/null http://x', 'curl -so {out}/a http://x', 'wget -qO- http://x', 'wget -P {out} http://x',
+        'tar tf {out}/a.tar', 'tar xf {out}/a.tar -C {out}', 'unzip -l {out}/a.zip', 'unzip {out}/a.zip -d {out}',
+        'cp -t {out} src/a.ts', 'sort src/a.ts', 'ln -s {repo}/src/a.ts {out}/x.ts', 'git submodule status',
+        'npx prettier --check src', '(cd {out}; echo x > a.ts)', 'gh pr view 5')),
     # git is read by its subcommand: a word that only looks like one, a dry run or --help changes nothing
     *((f'{c} in a checkout', [], bash(f'cd {{repo}} && {c}', **SHORT), 'passed', '', {}) for c in (
         'git stash list', 'git log --grep merge', 'git log -S reset', 'git show stash', 'git help merge',

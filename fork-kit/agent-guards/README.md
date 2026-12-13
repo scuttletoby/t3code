@@ -252,25 +252,31 @@ It refuses, and says to delegate instead:
 
 - a foreground sub-agent, a background Bash command, and tools that wait (`WaitForMcpServers`, `preview_wait_for`,
   `playtest`);
-- a read or search of agent transcripts;
+- a read or search of agent transcripts (not a project's `memory/`, nor `tool-results/`, where Claude Code saves a
+  result too large to show);
 - a command that runs as root, installs, builds, tests or lints, runs a job through `heavy`, starts a server or
   background work, or waits. It is read word by word as the shell runs it: quoted text and heredoc bodies are not
-  commands; `$(...)`, `sh -c`, `eval`, `find -exec` and wrappers such as `timeout`, `env` (also `env -S`), `xargs`,
-  `flock` (also `flock FILE -c`), `taskset` and `chrt` are looked through;
+  commands (also the body in `"$(cat <<'EOF' ... EOF)"`); `$(...)`, `sh -c`, `eval`, `find -exec` and wrappers such as
+  `timeout`, `env` (also `env -S`), `xargs`, `flock` (also `flock FILE -c`), `taskset`, `chrt` and `uv run` are looked
+  through. Quote the delimiter of a message: with a bare `<<EOF` the shell runs the `$(...)` and backticks in the text;
 - an Edit or Write outside `editDirs`, and a command that writes into a git checkout outside `editDirs`: a redirect,
   `tee`, `cp`, `mv`, `rm`, `touch`, `truncate`, `rsync`, `install`, `dd of=`, `sed -i`, `perl -i`, `ruby -i`,
-  `awk -i inplace`, `patch`, `find -delete`, git commands that change files (`apply`, `am`, `checkout`, `restore`, `switch`, `merge`,
-  `cherry-pick`, `revert`, `pull`, `rebase`, `reset`, `stash`, `clean`, `rm`, `mv`), and Python or Node text (`-c`,
-  `-e`, a heredoc) that opens a file to write;
+  `awk -i inplace`, `patch`, `find -delete`, `ln`, `sort -o`, `curl -o`, `wget`, `tar x`, `unzip`, `prettier --write`,
+  `gh pr checkout`, git commands that change files (`apply`, `am`, `checkout`, `restore`, `switch`, `merge`,
+  `cherry-pick`, `revert`, `pull`, `rebase`, `reset`, `stash`, `clean`, `rm`, `mv`, `submodule`), and Python or
+  Node text (`-c`, `-e`, a heredoc) that opens a file to write;
 - a command or an Edit/Write that names the guard's own turn states (`stateDir/turns/`), or a command that removes a
-  folder above them, even inside `editDirs`: without its state the turn would be undone;
+  folder above them or changes its mode, even inside `editDirs`: without its state the turn would be undone. This
+  stops a slip, not intent: a brace list (`{turns,x}`) or a script still reaches them;
+- a command that writes a Claude Code settings file (`.claude*/settings.json`), which holds the session's hooks;
 - a Bash call over `callCapSeconds` (cut to it with `bypassPermissions`, else refused with the timeout to pass);
 - past `turnBudgetSeconds` of tool time or `turnWallSeconds` since the turn began: every tool but the pass tools and
   a Read, Write or Edit in `editDirs`.
 
 **What it cannot see.** The work of a script it does not read, code piped into an interpreter, a path made at run time,
-a command on another machine over `ssh`, a hard link that makes a checkout file look like one in `editDirs`, a
-wrapper it does not know, and how long an MCP tool runs. The cap and the two turn limits are the net under these.
+a command on another machine over `ssh`, a hard link a script makes (a checkout file then looks like one in
+`editDirs`), a wrapper it does not know, and how long an MCP tool runs. The cap and the two turn limits are the net
+under these.
 
 **It never locks a session for good, and fails open.** It limits a turn; it is not a security guard. The pass tools
 (by their exact names: Claude Code's own, and T3's under `mcp__t3-code__`, not another server's tool of the same name)
