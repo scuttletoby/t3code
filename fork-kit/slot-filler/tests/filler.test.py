@@ -2303,6 +2303,45 @@ class Lenses(Base):
         self.assertTrue(any('waiting lens-watch/pr7.json: the lens rules file' in l for l in lines))
         self.assertEqual(self.started_ids(), [])
 
+    def test_every_lens_task_ends_with_its_repositorys_post_format_once(self):
+        fmt = self.write('fmt/lens-post.md', 'lens: <name> · read at: <sha>\nblocker: none\nmajor: none\n')
+        self.cfg['lensPostFormat'] = {'Example/App': fmt, 'other/repo': self.write('fmt/other.md', 'OTHER\n')}
+        with open(self.rules, 'w') as f:        # the lens-watch brief carries the format in its rules, rewrapped
+            f.write('Lens rules.\nlens: <name> · read at: <sha>\n  blocker: none\nmajor: none\n')
+        self.item('hand', kind='lens', priority=9)
+        self.item('mine', kind='writer', priority=8)
+        self.w.prs[7] = green()
+        self.run_filler()
+        tasks = {s['task']['title']: s['task']['task'] for s in self.w.api.starts}
+        self.assertTrue(tasks['Task hand'].endswith('\n\nlens: <name> · read at: <sha>\nblocker: none\nmajor: none\n'),
+                        tasks['Task hand'])
+        for title in ('Task mine', 'lens code #7 a1b2c3d'):
+            self.assertNotIn('blocker: none', tasks[title])
+        self.assertNotIn('OTHER', ''.join(tasks.values()))
+        self.assertEqual(sf.Filler(self.cfg, self.w).lens_post_format({'kind': 'lens', 'repo': 'third/repo'}), '')
+
+    def test_a_missing_or_empty_post_format_keeps_lens_items_queued(self):
+        self.cfg['lensPostFormat'] = os.path.join(self.tmp, 'fmt/none.md')
+        self.item('hand', kind='lens')
+        self.item('mine', kind='writer')
+        self.w.prs[7] = green()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['mine'])
+        self.write('fmt/none.md', '\n  \n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['mine'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'hand.json')))
+        lines = self.log_lines()
+        self.assertTrue(any('waiting hand: the lens post format file' in l and 'cannot be read' in l for l in lines))
+        self.assertTrue(any('waiting hand: the lens post format file' in l and 'is empty' in l for l in lines))
+        for bad in (5, '', {}, {'not a repo': '/x'}, {'a/b': ''}):
+            self.cfg['lensPostFormat'] = bad
+            path = os.path.join(self.tmp, 'config.json')
+            with open(path, 'w') as fh:
+                json.dump(self.cfg, fh)
+            with self.subTest(bad=bad), self.assertRaises(sf.ConfigError):
+                sf.load_config(path)
+
 
 class Backlog(Base):
     """Standing work in backlog/ next to the queue folder: started only into slots no ready queue item fits."""
