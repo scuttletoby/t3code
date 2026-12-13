@@ -88,9 +88,36 @@ AGE_RE = re.compile(r'is \d+ min old')
 PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
 
 
+def waits_for_problem(it):
+    """Why an item's dependency fields are refused, or None: `waitsFor` must be data the filler checks, and a field
+    that looks like a dependency under another name is never ignored (the item would start before it)."""
+    alike = sorted(k for k in it if k not in ('readyWhen', 'waitsFor')
+                   and re.sub(r'[\s_-]', '', str(k)).lower() in DEPENDENCY_LOOKALIKES)
+    if alike:
+        return (f'"{alike[0]}" is not a field the filler reads, so it cannot check that dependency and the item never '
+                'starts: put the condition in readyWhen/waitsFor as data (waitsFor: [{"type":"pr-merged","pr":<n>}])')
+    if 'waitsFor' not in it:
+        return None
+    wf = it['waitsFor']
+    if isinstance(wf, str):
+        return (f'"waitsFor" is free text ({wf.strip()[:80]!r}): the filler cannot check it, so the item never starts; '
+                'put the condition in readyWhen/waitsFor as data: [{"type":"pr-merged","pr":<n>}, ...]')
+    if not (isinstance(wf, list) and wf and all(
+            isinstance(c, dict) and set(c) == {'type', 'pr'} and c['type'] == 'pr-merged' and pr_number_ok(c['pr'])
+            for c in wf)):
+        return WAITS_FOR_HELP
+    return None
+
+
 def note_key(line):
     """Normalize ticking numbers (reading age, usage/pace/reserve percents) so a held item stays quiet."""
     return PCT_RE.sub('%', AGE_RE.sub('is old', line))
+# An item's dependencies are data the filler checks, or the item never starts: `readyWhen` (one condition) and
+# `waitsFor` (a list, all must hold). A free-text `waitsFor`, or a dependency under a name the filler does not read
+# (a misspelt `readywhen`, `dependsOn`, `after`), was ignored, and the item started before what it waited for existed.
+# Field names compared without case, `-`, `_` and spaces.
+DEPENDENCY_LOOKALIKES = ('readywhen', 'waitsfor', 'waitfor', 'dependson', 'dependencies', 'blockedby', 'after')
+WAITS_FOR_HELP = '"waitsFor" must be a non-empty list of {"type":"pr-merged","pr":<n>}, all merged before it starts'
 IDLE_PASSES = 3
 IDLE_EVERY_S = 15 * 60
 NOTIFY_MAX = t3_api.NOTIFY_MAX
@@ -1512,6 +1539,9 @@ class Filler:
         if rw.get('head') is not None and not isinstance(rw['head'], str):
             return None, '"readyWhen" must give a string for "head" when set'
         it['readyWhen'] = rw
+        why = waits_for_problem(it)
+        if why:
+            return None, why
         if 'repo' in it and not (isinstance(it['repo'], str) and ITEM_REPO_RE.match(it['repo'])):
             return None, '"repo" must be owner/name (the repository its PRs live in), or left out (the config\'s)'
         if 'autostep' in it and not autostep_mark_ok(it['autostep']):
@@ -1847,13 +1877,20 @@ class Filler:
         return c if newest.get('status') == 'completed' and c in bad else None
 
     def ready(self, it):
-        """None when ready, else why not."""
+        """None when ready, else why not: each `waitsFor` condition holds (in order), then `readyWhen`."""
         mark = it.get('autostep')
         if isinstance(mark, dict) and isinstance(mark.get('pr'), int):
             why = self.still_wanted(mark, it)
             if why:
                 return why
-        rw = it['readyWhen']
+        for c in it.get('waitsFor') or ():
+            why = self.ready_when(c, it)
+            if why:
+                return f'waitsFor: {why}'
+        return self.ready_when(it['readyWhen'], it)
+
+    def ready_when(self, rw, it):
+        """None when one condition (a readyWhen, or a waitsFor entry) holds for item `it`, else why not."""
         if rw['type'] == 'none':
             return None
         n, repo = rw['pr'], self.item_repo(it)
@@ -1884,7 +1921,12 @@ class Filler:
     def dead(self, it):
         """True when a not ready item waits for what cannot come any more: its PR is closed (or merged, when it waits
         for CI), or its head moved. A PR that cannot be read is not known to be dead."""
-        waits, mark = [(it['readyWhen'], self.item_repo(it))], it.get('autostep')
+        return self.dead_wait(it) is not None
+
+    def dead_wait(self, it):
+        """The first condition of `it` that cannot hold any more (dead), or None."""
+        waits, mark = [(c, self.item_repo(it)) for c in it.get('waitsFor') or ()], it.get('autostep')
+        waits.append((it['readyWhen'], self.item_repo(it)))
         if isinstance(mark, dict) and isinstance(mark.get('pr'), int):
             waits.append((dict(mark, type='autostep'), self.mark_repo(it)))
         for rw, repo in waits:
@@ -1896,13 +1938,19 @@ class Filler:
                 continue
             if p['state'] == 'CLOSED' or rw['type'] != 'pr-merged' and (
                     p['state'] != 'OPEN' or rw.get('head') and rw['head'] != p['head']):
-                return True
-        return False
+                return rw
+        return None
 
     def tell_dead(self, it, why, path):
         """One message per item that can never start, to its parent. Not for an autostep item while autostep is on:
         its next sweep cancels it."""
         if it.get('autostep') and self.autostep_cfg()[0]:
+            return
+        gone = self.dead_wait(it)
+        if any(gone is c for c in it.get('waitsFor') or ()):    # a dependency PR closed without a merge
+            self.tell(f'dead:{it["id"]}:waitsFor:{gone["pr"]}', self.parent_of(it),
+                      f'[slot filler] {it["id"]} can not start any more: {why}. Delete {path}, or queue it again '
+                      'with another waitsFor.')
             return
         rw = it['readyWhen']
         # Without the reason: a PR whose head moves again, or closes later, is no news for this item.
@@ -2555,6 +2603,9 @@ class Filler:
             got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))
             if rw.get('type') == 'pr-merged' and pr_number_ok(pr):
                 got.discard(pr)   # it waits for that pull request to merge: it never holds its steps
+            for c in it.get('waitsFor') if isinstance(it.get('waitsFor'), list) else ():
+                if isinstance(c, dict) and c.get('type') == 'pr-merged' and pr_number_ok(c.get('pr')):
+                    got.discard(c['pr'])
             return got
 
         for d in (self.q, self.backlog_dir):
@@ -5535,7 +5586,7 @@ ADD_MAX_BYTES = 1_000_000
 ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, and says so this often
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
-ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines', 'account', 'model', 'effort', 'role',
+ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
               'isolation', 'capacityMb', 'pr', 'prs', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
               'otherReviewerFamily', 'soleReviewer') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start

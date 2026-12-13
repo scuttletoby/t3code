@@ -1310,6 +1310,114 @@ class ReadyWhen(Base):
         self.assertEqual(len(self.w.gh_calls), 2)   # one pr view, one check-runs read
 
 
+
+class WaitsFor(Base):
+    """An item's dependencies are data the filler checks (`waitsFor`: every listed PR merged), or the item never
+    starts. Seen 12-13: backlog items with a free-text "waitsFor" started before the PRs they waited for existed."""
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.backlog = os.path.join(self.tmp, 'backlog')
+
+    def dead_texts(self):
+        return [t for _, _, t in self.w.api.notified if 'can not start any more' in t]
+
+    def test_a_free_text_or_unread_dependency_is_refused_not_started(self):
+        """Old items with free-text waitsFor, in the queue or the backlog, are refused (kept, logged once) and
+        never start; so is a dependency under a name the filler does not read, or a waitsFor that is not data."""
+        self.item('q-text', waitsFor='After A and #1968')
+        self.item('b-text', folder=self.backlog, waitsFor='#1976 merged')
+        self.item('q-alias', dependsOn=[{'type': 'pr-merged', 'pr': 7}])
+        self.item('q-lower', readywhen={'type': 'pr-merged', 'pr': 7})
+        for name, wf in (('w-empty', []), ('w-ids', [1968]), ('w-item', [{'type': 'item-done', 'id': 'w-x'}]),
+                         ('w-extra', [{'type': 'pr-merged', 'pr': 7, 'note': 'after A'}]),
+                         ('w-bad-pr', [{'type': 'pr-merged', 'pr': '7'}])):
+            self.item(name, waitsFor=wf)
+        self.item('plain')
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), ['plain'])
+        lines = self.log_lines()
+        free = [l for l in lines if 'refused q-text.json' in l]
+        self.assertEqual(len(free), 1, lines)        # logged once, not every tick
+        self.assertIn('"waitsFor" is free text (\'After A and #1968\')', free[0])
+        self.assertIn('put the condition in readyWhen/waitsFor as data', free[0])
+        self.assertEqual(len([l for l in lines if 'refused backlog/b-text.json' in l and 'free text' in l]), 1)
+        self.assertTrue(any('refused q-alias.json: "dependsOn" is not a field the filler reads' in l for l in lines))
+        self.assertTrue(any('refused q-lower.json: "readywhen" is not a field the filler reads' in l for l in lines))
+        for name in ('w-empty', 'w-ids', 'w-item', 'w-extra', 'w-bad-pr'):
+            self.assertTrue(any(f'refused {name}.json: "waitsFor" must be' in l for l in lines), name)
+        self.assertTrue(os.path.isfile(os.path.join(self.q, 'q-text.json')))
+        self.assertTrue(os.path.isfile(os.path.join(self.backlog, 'b-text.json')))
+
+    def test_a_pr_merged_dependency_blocks_until_every_pr_merged(self):
+        """Half done (one of two PRs merged) waits and is work, logged once; all merged starts it."""
+        self.w.prs[7] = {'state': 'MERGED', 'headRefOid': HEAD}
+        self.w.prs[8] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}, {'type': 'pr-merged', 'pr': 8}])
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        waits = [l for l in self.log_lines() if 'waiting w1' in l]
+        self.assertEqual(waits, [waits[0]])
+        self.assertIn('waiting w1: waitsFor: PR #8 not merged yet', waits[0])
+        self.assertEqual(self.dead_texts(), [])
+        self.w.prs[8]['state'] = 'MERGED'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_waits_for_holds_before_ready_when(self):
+        self.w.prs[7] = green()
+        self.w.prs[8] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 8}], readyWhen={'type': 'pr-green', 'pr': 7})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.w.prs[8]['state'] = 'MERGED'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_dependency_closed_without_a_merge_never_starts_and_is_told_once(self):
+        self.w.prs[7] = {'state': 'MERGED', 'headRefOid': HEAD}
+        self.w.prs[8] = {'state': 'CLOSED', 'headRefOid': HEAD}
+        path = self.item('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}, {'type': 'pr-merged', 'pr': 8}])
+        for _ in range(4):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        waits = [l for l in self.log_lines() if 'waiting w1' in l]
+        self.assertEqual(len(waits), 1, waits)
+        self.assertIn('waitsFor: PR #8 is closed without a merge', waits[0])
+        self.assertEqual(self.dead_texts(), [
+            '[slot filler] w1 can not start any more: waitsFor: PR #8 is closed without a merge. Delete '
+            f'{path}, or queue it again with another waitsFor.'])
+
+    def test_the_backlog_idle_start_respects_it(self):
+        """A free slot and an empty queue: the backlog item still waits for its dependency."""
+        self.cfg['machines']['local']['maxAgents'] = 1
+        self.w.prs[7] = {'state': 'OPEN', 'headRefOid': HEAD}
+        self.item('b1', folder=self.backlog, waitsFor=[{'type': 'pr-merged', 'pr': 7}])
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len([l for l in self.log_lines() if 'waiting b1: waitsFor: PR #7 not merged yet' in l]), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.backlog, 'b1.json')))
+        self.w.prs[7]['state'] = 'MERGED'
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['b1'])
+        self.assertTrue(any('started b1 from the backlog on local' in l for l in self.log_lines()))
+
+    def test_add_takes_it_and_refuses_free_text(self):
+        f = sf.Filler(self.cfg, self.w)
+
+        def spec(iid, **extra):
+            return dict(id=iid, title=f'Task {iid}', kind='writer', brief=self.write(f'briefs/{iid}.md', 'Brief.\n'),
+                        **extra)
+        ok = spec('w1', waitsFor=[{'type': 'pr-merged', 'pr': 7}])
+        self.assertEqual(f.check_item(ok, 'w1')[1], None)
+        self.assertIsNone(sf.add_problem(f, ok, False))
+        _, why = f.check_item(spec('w2', waitsFor='#1976 merged'), 'w2')
+        self.assertIn('free text', why)
+
+
 class StopsHalfWay(Base):
     def setUp(self):
         super().setUp()
@@ -4688,6 +4796,12 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'waitsFor: every listed PR merged before a start': (
+        "                return f'waitsFor: {why}'\n", "                pass\n",
+        'WaitsFor.test_a_pr_merged_dependency_blocks_until_every_pr_merged'),
+    'waitsFor: free text is refused': (
+        "        why = waits_for_problem(it)\n        if why:\n            return None, why\n", "",
+        'WaitsFor.test_a_free_text_or_unread_dependency_is_refused_not_started'),
     'repos: one PR number in two repos is two PRs': (
         'key = (repo.lower(), n)', 'key = n', 'OtherRepos.test_one_pr_number_in_two_repos_is_two_prs'),
     'repos: a machine without the project of the repo is skipped': (
