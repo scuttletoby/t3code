@@ -1,0 +1,6 @@
+{
+  "why": "Fork: claudeModelDowngrade turns Claude Code's refusal fallback off in every query's env, so upstream's exact env check for Claude in Chrome also sees that switch.",
+  "added": [
+    "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: \"1\", // Fork: claudeModelDowngrade turns it off"
+  ]
+}
