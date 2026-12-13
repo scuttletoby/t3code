@@ -121,10 +121,12 @@ FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a w
 PSI_SOME, PSI_FULL = 10.0, 2.0   # memory pressure avg10 (%) at which nothing starts there (as capacity_rule's elevated)
 RERUNS = 3             # extra passes in one run when queue items arrive while it runs
 # The run cap (#1858): a writer starts only while the item's repository started fewer Actions runs (every workflow,
-# every event: GitHub blocked the whole fork's Actions for its compute) than these. A writer's pushes start CI runs:
-# 4 to 5 runs a push, so 25 runs are about 5 pushes.
-RUN_CAP = {'maxRunsPer10Minutes': 25, 'maxRunsPerHour': 100}
-RUN_CAP_MOST = 100     # the most one runs-list page holds: a larger cap could not be read
+# every event: GitHub blocked the whole fork's Actions for its compute) than these, as its pushes start CI runs. One
+# held maxHoldMinutes starts anyway, one such writer a pass. The same names and defaults as schedule-kick's heads;
+# catch-up-rebase reads the same config object.
+RUN_CAP = {'maxRunsPer10Minutes': 20, 'maxRunsPerHour': 100, 'maxHoldMinutes': 30}
+RUN_CAP_MOST = {'maxRunsPer10Minutes': 100, 'maxRunsPerHour': 100,    # one runs-list page: more could not be read
+                'maxHoldMinutes': 24 * 60}
 CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
@@ -891,9 +893,9 @@ def load_config(path):
             raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
     rc = c.get('runCap')
     if rc is not None and not (isinstance(rc, dict) and all(
-            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST for k, v in rc.items())):
-        raise ConfigError(f'config {path}: "runCap" must map "maxRunsPer10Minutes" and/or "maxRunsPerHour" to a whole '
-                          f'number from 1 to {RUN_CAP_MOST}')
+            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k] for k, v in rc.items())):
+        raise ConfigError(f'config {path}: "runCap" must map ' + ', '.join(
+            f'"{k}" (1 to {most})' for k, most in RUN_CAP_MOST.items()) + ' to whole numbers; each may be left out')
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
         raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')
@@ -1344,6 +1346,10 @@ class Filler:
         self.run_rooms = {}     # repo -> [writer starts the run cap still allows, runs in 10 minutes, in the hour,
         #                         writers started in 10 minutes], or why the count failed; one call a pass (run_room)
         self.uncounted = []     # (machines with room, why): ready writers held by a failed count (the idle alarm)
+        self.run_cap_path = os.path.join(self.state, 'run-cap.json')
+        self.holds, self.past_cap = self.read_run_cap()   # item id -> when the run cap first held it; the last writer
+        #                                                   started past the cap ({'id', 'at'}) or {}
+        self.past_now = None    # the one writer this pass started past the run cap
         self.recs = None        # the started/ records, read once per pass (count)
         self.learned = None     # this machine's learned cost per start class (heavy facts; the World reads it once)
         self.caps_path = os.path.join(self.state, 'capabilities.json')
@@ -3027,12 +3033,56 @@ class Filler:
         self.pending.append((name, it, it.get('id')))
         room = self.run_rooms.get(self.item_repo(it)) if it.get('kind') == 'writer' else None
         if isinstance(room, list):
+            if room[0] <= 0:     # only run_cap_hold's longest hold lets a writer get here without room
+                cap = self.run_cap()
+                self.past_now = it['id']
+                self.past_cap = {'id': it['id'], 'at': iso(self.w.now())}
+                self.log(f'start of {it["id"]} sent although the run cap is reached ({self.item_repo(it)}: '
+                         f'{room[1]} runs in the last 10 minutes, at most {cap["maxRunsPer10Minutes"]}; {room[2]} in the last hour, at '
+                         f'most {cap["maxRunsPerHour"]}; {room[3]} writers started in the last 10 minutes): it was held '
+                         f'{self.held_minutes(it["id"])} minutes (after {cap["maxHoldMinutes"]} one a pass goes anyway)')
             room[0] -= 1
         if not self.cfg['machines'][name].get('environmentId'):
             self.readings.pop(name, None)
 
     def run_cap(self):
         return dict(RUN_CAP, **(self.cfg.get('runCap') or {}))
+
+    def read_run_cap(self):
+        """({item id: when the run cap first held it}, the last writer started past it) from run-cap.json. A missing or
+        broken file, an unreadable time or one ahead of the clock is an unknown start: that hold starts now."""
+        try:
+            st = read_json(self.run_cap_path)
+        except (OSError, ValueError):
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        held = st.get('held') if isinstance(st.get('held'), dict) else {}
+        held = {i: parse_time(at) for i, at in held.items()}
+        past = st.get('past')
+        past = past if isinstance(past, dict) and isinstance(past.get('id'), str) and parse_time(past.get('at')) else {}
+        return {i: at for i, at in held.items() if at is not None and at <= self.w.now()}, past
+
+    def save_run_cap(self, queued):
+        """Keeps the holds of the items still queued (`queued`: ids) and not started; writes only on a change."""
+        held = {i: iso(at) for i, at in self.holds.items()
+                if i in queued and not os.path.exists(os.path.join(self.started_dir, i + '.json'))}
+        st = dict({'held': held} if held else {}, **({'past': self.past_cap} if self.past_cap else {}))
+        try:
+            old = read_json(self.run_cap_path)
+        except FileNotFoundError:
+            old = {}
+        except (OSError, ValueError):
+            old = None
+        if st != old:
+            write_json(self.run_cap_path, st)
+
+    def held_minutes(self, iid):
+        """How many whole minutes the run cap has held this item (0: not held, or not known)."""
+        at = self.holds.get(iid)
+        return int((self.w.now() - at).total_seconds() // 60) if at is not None else 0
+
+    def overdue(self, iid):
+        return iid in self.holds and self.held_minutes(iid) >= self.run_cap()['maxHoldMinutes']
 
     def run_room(self, repo):
         """[room, runs created in the last 10 minutes, in the last hour, writers started in the last 10 minutes] for
@@ -3068,14 +3118,20 @@ class Filler:
 
     def run_cap_hold(self, it):
         """Why a writer item waits for its repository's run cap this pass, else None. Its words stay the same while
-        the counts move, so a held item logs once."""
+        the counts move, so a held item logs once. A hold starts its clock (self.holds), room ends it. One held
+        maxHoldMinutes goes although there is no room, one a pass (fill brings the longest held first); a failed
+        count lets nobody through, but the clock runs on."""
         repo = self.item_repo(it)
         if it['kind'] != 'writer' or not repo:
             return None
         room = self.run_room(repo)
+        if not isinstance(room, str) and room[0] > 0:
+            self.holds.pop(it['id'], None)
+            return None
+        self.holds.setdefault(it['id'], self.w.now())
         if isinstance(room, str):
             return f'the run cap holds writer starts: {repo}: {room}'
-        if room[0] > 0:
+        if self.past_now is None and self.overdue(it['id']):
             return None
         cap = self.run_cap()
         if room[1] >= cap['maxRunsPer10Minutes']:
@@ -4542,11 +4598,13 @@ class Filler:
         return items, run_ids
 
     def fill(self, items, counts, pinned, full, wanted):
-        """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
+        """Starts the ready items, highest priority first (before them the writers the run cap held for its longest
+        hold, the longest held first), on the first allowed machine with room. `wanted` gets,
         per machine, the kinds of the items that could run there, ready or still waiting (the idle alarm reads
         it). Returns the items that did not start because a machine backs off for them (or refused them just now):
         [(item, the first such machine)], so the queue pass can keep that slot from the backlog."""
-        items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
+        items.sort(key=lambda x: (*((0, self.holds[x[0]['id']].timestamp()) if self.overdue(x[0]['id']) else (1, 0)),
+                                  -x[0]['priority'], x[1], x[0]['id']))
         backing = []
         machines = set(self.cfg['machines'])
 
@@ -5007,6 +5065,7 @@ class Filler:
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
+        self.save_run_cap(queued | backlog_ids)
         self.idle_check(counts, wanted)
 
 
@@ -5102,6 +5161,14 @@ def status(cfg, world=None, out=None):
           f'run cap: {repo} started {room[1]} runs in the last 10 minutes (at most {cap["maxRunsPer10Minutes"]}) and '
           f'{room[2]} in the last hour (at most {cap["maxRunsPerHour"]}), {room[3]} writers started in the last 10 '
           f'minutes: writers {"start" if room[0] > 0 else "wait"}', file=out)
+    if f.holds:
+        oldest = min(f.holds, key=lambda i: (f.holds[i], i))
+        print(f'run cap: holds {len(f.holds)} writer(s) (last run), the oldest {oldest} for {f.held_minutes(oldest)} '
+              f'minutes; after {cap["maxHoldMinutes"]} minutes one a pass starts anyway, the oldest first, unless the '
+              'runs cannot be counted', file=out)
+    if f.past_cap:
+        print(f'run cap: last start sent although the cap was reached: {f.past_cap["id"]} at {f.past_cap["at"]}',
+              file=out)
     inflight = sorted(f.pinned(stopped=False).items())
     print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)

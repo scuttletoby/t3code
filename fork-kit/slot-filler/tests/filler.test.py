@@ -398,9 +398,9 @@ class Caps(Base):
             return sf.iso(NOW - datetime.timedelta(minutes=minutes))
         for runs, cap, started, why in (
                 ([], None, ['l1', 'w1', 'w2'], None),         # an empty runs list is full room
-                ([ago(1)] * 24 + [ago(30)] * 75, None, ['l1', 'w1'],
+                ([ago(1)] * 19 + [ago(30)] * 80, None, ['l1', 'w1'],
                  'the writers started in the last 10 minutes take the room example/app has left'),
-                ([ago(9)] * 25, None, ['l1'], 'example/app started 25 or more runs in the last 10 minutes'),
+                ([ago(9)] * 20, None, ['l1'], 'example/app started 20 or more runs in the last 10 minutes'),
                 ([ago(30)] * 100 + [ago(61)] * 9, None, ['l1'],
                  'example/app started 100 or more runs in the last hour'),
                 ([ago(1)] * 5, {'maxRunsPer10Minutes': 5}, ['l1'],
@@ -443,6 +443,100 @@ class Caps(Base):
         self.item('w3')
         self.run_filler()
         self.assertEqual(count(), 3)                      # no machine has a writer slot: GitHub is not asked
+
+    def busy(self, minutes, runs=20):
+        """The clock at NOW + minutes, with the 10-minute cap reached then."""
+        now = NOW + datetime.timedelta(minutes=minutes)
+        self.w.now = lambda: now
+        self.w.runs = [sf.iso(now - datetime.timedelta(minutes=1))] * runs
+
+    def held(self):
+        path = os.path.join(self.state, 'run-cap.json')
+        return sf.read_json(path).get('held', {}) if os.path.exists(path) else {}
+
+    def status(self):
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        return out.getvalue()
+
+    def test_a_writer_held_for_the_longest_hold_starts_anyway_one_a_pass_the_oldest_first(self):
+        self.cfg['machines']['local'].update(maxAgents=9, maxWriters=9)
+        self.busy(0)
+        self.item('w1')
+        self.run_filler()
+        self.busy(1)
+        self.item('w2', priority=5)                       # a higher priority, held later
+        self.item('w3', folder=os.path.join(self.tmp, 'backlog'))
+        self.run_filler()
+        self.assertEqual(self.held(), {'w1': '2026-11-21T12:00:00Z', 'w2': '2026-11-21T12:01:00Z',
+                                       'w3': '2026-11-21T12:01:00Z'})
+        self.busy(29)
+        before = self.snapshot()
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.snapshot()), ([], before))     # still held: nothing written
+        self.assertIn('run cap: holds 3 writer(s) (last run), the oldest w1 for 29 minutes; after 30 minutes one a '
+                      'pass starts anyway', self.status())
+        self.busy(31)                                     # all three are due: one a pass, the longest held first
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertTrue(any('start of w1 sent although the run cap is reached (example/app: 20 runs in the last 10 '
+                            'minutes, at most 20; 20 in the last hour, at most 100; 0 writers started in the last 10 '
+                            'minutes): it was held 31 minutes' in l for l in self.log_lines()))
+        self.assertEqual(sorted(self.held()), ['w2', 'w3'])
+        self.assertIn('run cap: last start sent although the cap was reached: w1 at 2026-11-21T12:31:00Z\n',
+                      self.status())
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held()), (['w1', 'w2', 'w3'], {}))
+        self.assertNotIn('run cap: holds', self.status())
+
+    def test_the_writer_held_longest_goes_before_a_higher_priority(self):
+        self.cfg['runCap'] = {'maxHoldMinutes': 5}
+        for m, iid, priority in ((0, 'w1', 0), (1, 'w2', 9)):
+            self.busy(m)
+            self.item(iid, priority=priority)
+            self.run_filler()
+        self.busy(7)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_hold_ends_when_there_is_room_or_the_item_is_gone(self):
+        self.busy(0)
+        self.item('w1')
+        path = self.item('w2')
+        self.run_filler()
+        self.assertEqual(sorted(self.held()), ['w1', 'w2'])
+        os.unlink(path)
+        self.busy(1, runs=0)                              # room, but T3 refuses the start: no longer held by the cap
+        self.w.api.refuse = {None: ('usage_pacing_hold', 'wait'), 'env-north': ('usage_pacing_hold', 'wait')}
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held()), ([], {}))
+
+    def test_an_unknown_hold_start_is_a_hold_that_starts_now(self):
+        for broken in ('', '[]', '{"held": ["w1"]}', '{"held": {"w1": null}}', '{"held": {"w1": "2026-11-21"}}',
+                       '{"held": {"w1": "2027-01-01T00:00:00Z"}, "past": 5}'):
+            with self.subTest(broken=broken):
+                self.setUp()
+                self.busy(20)
+                self.write('state/run-cap.json', broken)
+                self.item('w1')
+                self.run_filler()
+                self.assertEqual((self.started_ids(), self.held()), ([], {'w1': '2026-11-21T12:20:00Z'}))
+                self.busy(50)
+                self.run_filler()
+                self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_failed_count_lets_no_long_held_writer_through_but_its_clock_runs_on(self):
+        self.w.runs_down = True
+        self.item('w1')
+        self.run_filler()
+        self.busy(45)
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held()), ([], {'w1': '2026-11-21T12:00:00Z'}))
+        self.w.runs_down = False                          # GitHub answers again, the cap is reached: it goes at once
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
 
     def test_a_failed_run_count_holds_writer_starts(self):
         self.w.runs_down = True
@@ -1803,7 +1897,9 @@ class BrokenQueueFiles(Base):
         self.assertIn('"stateDir" is required', r.stderr)
         for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}},
                     {'runCap': 5}, {'runCap': {'maxRunsPerHour': 0}}, {'runCap': {'maxRunsPer10Minutes': 101}},
-                    {'runCap': {'maxRunsPerHour': '40'}}, {'runCap': {'perHour': 40}}):
+                    {'runCap': {'maxRunsPerHour': '40'}}, {'runCap': {'perHour': 40}},
+                    {'runCap': {'maxHoldMinutes': 0}}, {'runCap': {'maxHoldMinutes': 1441}},
+                    {'runCap': {'maxHoldMinutes': True}}):
             with self.subTest(bad=bad):
                 with self.assertRaises(sf.ConfigError):
                     sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, **bad))))
@@ -2841,7 +2937,7 @@ class IdleAlarm(Base):
         text = out.getvalue()
         self.assertIn('local: 0/3 agents, 0/2 writers live (T3); 3 agent / 2 writer slots free', text)
         self.assertIn('queue: 0 item(s); backlog: 0 item(s)', text)
-        self.assertIn('run cap: example/app started 0 runs in the last 10 minutes (at most 25) and 0 in the last hour '
+        self.assertIn('run cap: example/app started 0 runs in the last 10 minutes (at most 20) and 0 in the last hour '
                       '(at most 100), 0 writers started in the last 10 minutes: writers start', text)
         self.assertIn('idle: local 3/3 agents (2/2 writers) free since 2026-11-21T12:00:00Z, 3/3 runs with nothing '
                       'ready for it; last alarm 2026-11-21T12:02:00Z', text)
@@ -2871,6 +2967,7 @@ class IdleAlarm(Base):
         sf.status(self.cfg, self.w, out)
         self.assertIn('3/3 runs with only writers whose runs could not be counted ready for it', out.getvalue())
         self.w.runs_down = False                            # a count that works, but holds: work, so no alarm
+        self.cfg['runCap'] = {'maxHoldMinutes': 1440}
         self.w.runs = [sf.iso(NOW + datetime.timedelta(minutes=m)) for m in range(21, 61) for _ in range(3)]
         self.w.now = lambda: NOW + datetime.timedelta(minutes=60)
         for _ in range(4):
@@ -4630,6 +4727,22 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'run cap: the longest hold ends': (
+        "if self.past_now is None and self.overdue(it['id']):", "if False:",
+        'Caps.test_a_writer_held_for_the_longest_hold_starts_anyway_one_a_pass_the_oldest_first'),
+    'run cap: one writer a pass goes past it': (
+        "if self.past_now is None and self.overdue(it['id']):", "if self.overdue(it['id']):",
+        'Caps.test_a_writer_held_for_the_longest_hold_starts_anyway_one_a_pass_the_oldest_first'),
+    'run cap: the writer held longest goes first': (
+        "if self.overdue(x[0]['id']) else (1, 0)", "if False else (1, 0)",
+        'Caps.test_the_writer_held_longest_goes_before_a_higher_priority'),
+    'run cap: a failed count lets no long-held writer through': (
+        "        if isinstance(room, str):\n            return f'the run cap holds writer starts: {repo}: {room}'",
+        "        if isinstance(room, str):\n            return None if self.overdue(it['id']) else f'{NO_COUNT}'",
+        'Caps.test_a_failed_count_lets_no_long_held_writer_through_but_its_clock_runs_on'),
+    'run cap: room ends a hold': (
+        "            self.holds.pop(it['id'], None)\n", "",
+        'Caps.test_a_hold_ends_when_there_is_room_or_the_item_is_gone'),
     'run cap: a writer started in the last 10 minutes takes room': (
         "cap['maxRunsPerHour'] - hour) - begun,", "cap['maxRunsPerHour'] - hour),",
         'Caps.test_the_run_cap_counts_the_writers_started_in_the_last_10_minutes'),
@@ -4932,7 +5045,7 @@ MUTATIONS = {
         "if kind == 'writer' and max_w is not None and c['writers'] >= int(max_w):", "if False:",
         'Caps.test_starts_by_priority_until_every_machine_is_full'),
     'priority order': (
-        "items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))", "items.sort(key=lambda x: x[0]['id'])",
+        "-x[0]['priority'], x[1], x[0]['id']))", "x[1], x[0]['id']))",
         'Caps.test_starts_by_priority_until_every_machine_is_full'),
     'usage full': (
         "if w['usedPercent'] >= maxp:", "if w['usedPercent'] > 200:",

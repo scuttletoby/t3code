@@ -466,21 +466,27 @@ and every machine is then asked as before.
 
 A writer's pushes start CI runs, and GitHub blocks a repository's Actions when it starts too many (#1858). So a
 ready writer item starts only while the item's repository (its `repo`, else the config's) started fewer than
-`runCap.maxRunsPer10Minutes` (default 25) Actions runs in the last 10 minutes and fewer than `runCap.maxRunsPerHour`
+`runCap.maxRunsPer10Minutes` (default 20) Actions runs in the last 10 minutes and fewer than `runCap.maxRunsPerHour`
 (default 100) in the last hour. Every workflow and every event counts, also runs the filler did not cause. Each writer
 of that repository started in the last 10 minutes takes one more from that room, as it pushes only later. One
 runs-list call per repository a pass, made only once a writer is ready and a machine has room for it. A held item
 waits, logged as "the run cap holds writer starts: ...", and starts on a later pass. Lenses and other kinds push
 nothing and never wait for it. `slot-filler status` prints the config repository's counts and whether writers start.
 
-Why 25 and 100: one push starts 4 to 5 runs, so 25 runs are about 5 pushes, the "5 starts per 10 minutes" of #1858. A
-cap of 5 and 40 runs would have held every writer in 76% of the 12 hours before it was measured, 25 and 100 in 17%.
-The block came after about 400 hosted jobs an hour; 100 runs are now about 250 jobs. GitHub does not publish its
-limit, so this is a margin, not a guarantee: lower the hour cap when a run starts more jobs again.
+A hold is never endless. A writer held for `runCap.maxHoldMinutes` (default 30) starts although the cap is reached, at
+most one a pass, the one held longest first (also before a higher priority; queue items still go before the backlog).
+The log says "start of ... sent although the run cap is reached", with the counts and how long it was held, and
+`slot-filler status` prints how many writers are held, for how long the oldest is, and the last one sent this way. It
+is a deliberate leak: passes can be seconds apart, so several writers held that long follow each other quickly, as far
+as the machines have room for them.
 
-A count that fails (GitHub down, or a repository gh cannot read) holds the writers too. It is logged once for each
-held item, `status` prints the error, and the [idle alarm](#idle-alarm) tells the parent when the machines stand idle
-for it.
+`schedule-kick`'s `heads` entries have the same three keys and defaults (its README says how they were chosen), and
+`catch-up-rebase` reads this same `runCap` object for its pushes (#1914): one setting for both. GitHub does not publish
+its limit, so the caps are a margin, not a guarantee: lower the hour cap when a run starts more jobs again.
+
+A count that fails (GitHub down, or a repository gh cannot read) holds the writers too, also one held for
+`maxHoldMinutes` (its clock runs on, so it goes once a count works). It is logged once for each held item, `status`
+prints the error, and the [idle alarm](#idle-alarm) tells the parent when the machines stand idle for it.
 
 ## Idle alarm
 
@@ -579,7 +585,7 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
     }
   },
   "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } },
-  "runCap": { "maxRunsPer10Minutes": 25, "maxRunsPerHour": 100 }
+  "runCap": { "maxRunsPer10Minutes": 20, "maxRunsPerHour": 100, "maxHoldMinutes": 30 }
 }
 ```
 
@@ -675,7 +681,8 @@ checkout:
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
-- `runCap` (optional, whole numbers from 1 to 100): the [run cap](#run-cap); each left out keeps its default.
+- `runCap` (optional; whole numbers, `maxRunsPer10Minutes` and `maxRunsPerHour` from 1 to 100, `maxHoldMinutes` from 1
+  to 1440): the [run cap](#run-cap), also read by `catch-up-rebase`; each left out keeps its default.
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
@@ -975,11 +982,16 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   retry that names the same ones is the same message, and one that names another machine is a new one. An `idle.json`
   without `told` (from before) sends one more alarm for a streak that still lasts. `idle.json` is written only when it
   changes (the count stops at `passes`), so long idle runs write nothing.
-- **Run cap, runs again, stops half-way, or meets an old config or a GitHub error:** nothing is stored for it: each
-  pass counts again from GitHub and `started/`, and a held item stays in its file. A start cut short is asked again
-  from its marker without asking the cap (at most that one item). A config without `runCap` gets the defaults. An empty
-  runs list is full room. A count that fails holds the writers until a pass can count. `uncounted` in `idle.json` marks
-  an idle streak of such a hold; a file without it (from before) starts a new streak, so it sends at most one more alarm.
+- **Run cap, runs again, stops half-way, or meets an old config or a GitHub error:** each pass counts again from
+  GitHub and `started/`, and a held item stays in its file. `run-cap.json` keeps only when the cap first held each
+  queued writer, and the last one sent past it; it is written at the end of a pass, only on a change. A hold ends when
+  a pass finds room for the item, it starts, or its file is gone. A stop before the write loses that pass's new holds:
+  they start a pass later. An unknown hold start (no or a broken file, an unreadable time, one ahead of the clock) is
+  now, so it waits at most `maxHoldMinutes` more and nothing goes early. A start cut short is asked again from its
+  marker without asking the cap (at most that one item). A config without `runCap`, or without `maxHoldMinutes` in it,
+  gets the defaults. An empty runs list is full room. A count that fails holds the writers until a pass can count,
+  however long they were held; their clocks run on, and then one a pass goes. `uncounted` in `idle.json` marks an idle
+  streak of such a hold; a file without it (from before) starts a new streak, so it sends at most one more alarm.
 - **Told once, runs again or stops half-way:** `told.json` is written after T3 took the message. A stop in between
   sends it again with the same request id, which T3 takes as one message within the same half hour of the clock (a
   retry after :00 or :30 is sent twice). A missing or broken `told.json` (also the first run of this version) tells
