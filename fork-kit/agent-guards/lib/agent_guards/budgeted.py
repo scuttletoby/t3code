@@ -459,10 +459,20 @@ def generate_one(entry, state_dir, t, log):
             if (hand or lost) and copied is None:
                 copied = os.path.join(state_dir, 'hand-edits',
                                       f'{entry["name"]}-{time.strftime("%Y%m%dT%H%M%S", time.gmtime(t))}.md')
-                write(copied, text, mode=0o600)
-                if hand:
-                    log(f'{entry["name"]}: part(s) {", ".join(hand)} hold text the generator did not write; written '
-                        f'again from the sources (the file as it was is kept at {copied})')
+                try:
+                    write(copied, text, mode=0o600)
+                except OSError as e:   # no copy: nothing is written, and the state stays, so the next run sees it too
+                    return (f'error: cannot keep the file as it was at {copied} ({e.strerror or e}); the file is left '
+                            'as it is')
+                down = [p for p in hand if isinstance(rendered[p], SourceError)]
+                if len(down) < len(hand):
+                    log(f'{entry["name"]}: part(s) {", ".join(p for p in hand if p not in down)} hold text the '
+                        f'generator did not write; written again from the sources (the file as it was is kept at '
+                        f'{copied})')
+                if down:
+                    log(f'{entry["name"]}: part(s) {", ".join(down)} hold text the generator did not write; kept as '
+                        f'its last good text while its source cannot be read, then written again from the sources '
+                        f'(the file as it was is kept at {copied})')
                 if lost:
                     log(f'{entry["name"]}: part(s) {", ".join(lost)} are no longer in the config; removed (the file '
                         f'as it was is kept at {copied})')
