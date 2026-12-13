@@ -209,6 +209,42 @@ class Scorecard(unittest.TestCase):
         self.assertNotIn('runs_without_jobs', self.kinds(doc))
         self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['milestones']['green']), (120, t(10, 3)))
 
+    def jobs_page(self, rid, key_attempt, jobs):
+        """A jobs page as ci_demand.py saves it under `#attempt=key_attempt`: [(attempt, minutes, conclusion)]."""
+        start = t(10, 2)
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            ci_demand.Api(self.cache, 1, 1).save(
+                f'repos/acme/widgets/actions/runs/{rid}/jobs?filter=all&per_page=100&page=1#attempt={key_attempt}', {
+                    'total_count': len(jobs), 'jobs': [
+                        {'id': rid * 10 + a, 'run_attempt': a, 'head_sha': 'a1', 'status': 'completed', 'labels': [],
+                         'conclusion': c, 'runner_name': 'r', 'created_at': start, 'started_at': start,
+                         'completed_at': t(10, 2 + m // 60, m % 60)} for a, m, c in jobs]})
+
+    def test_a_re_run_between_the_list_page_and_the_jobs_page_is_not_complete(self):
+        # ci_demand.py takes the attempt from the list page it saved (and reuses for hours), but GitHub answers a jobs
+        # request with every attempt that exists then: a re-run in between puts a newer attempt on the page.
+        self.rows('events', [ev('pushed', t(10), 1, revision='a1')])
+        cases = {   # the list page's conclusion (attempt 1), the attempt the jobs page is saved under, its jobs
+            'a failed re-run is not green': ('success', 1, [(1, 60, 'success'), (2, 120, 'failure')]),
+            'a green re-run is not left out unseen': ('failure', 1, [(1, 60, 'failure'), (2, 120, 'success')]),
+            'a re-run still going (its 2nd job not made yet)': ('success', 1, [(1, 60, 'success'), (2, 60, 'success')]),
+            'no stop: the newer jobs page was saved, the list page not': ('success', 2,
+                                                                           [(1, 60, 'success'), (2, 120, 'failure')])}
+        for why, (conclusion, key, jobs) in cases.items():
+            with self.subTest(why):
+                shutil.rmtree(self.cache, ignore_errors=True)
+                self.ci((12, 'a1', t(10, 2), [(1, 60)], conclusion))
+                self.jobs_page(12, key, jobs)
+                doc = self.card()
+                self.assertIn('runs_without_jobs', self.kinds(doc))
+                self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['milestones']['green'],
+                                  doc['ci']['runner_minutes']), (None, None, None))
+        # ci_demand.py run again: the list page names attempt 2, and its jobs page is complete.
+        self.ci((12, 'a1', t(10, 2), [(1, 60), (2, 60)], 'success'))
+        doc = self.card()
+        self.assertNotIn('runs_without_jobs', self.kinds(doc))
+        self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['milestones']['green']), (120, t(10, 3)))
+
     def test_a_busy_day_listed_in_halves_shows_a_half_that_was_not_saved(self):
         self.rows('events', [ev('accepted', t(10), 1)])
         runs = [{'id': 20 + h, 'head_sha': 'x', 'path': '.github/workflows/ci.yml', 'status': 'completed',
