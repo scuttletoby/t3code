@@ -116,6 +116,8 @@ export interface ForkReport {
       readonly childPullRequestWatch: "on" | "off";
       /** The armed pull request sweep's mode: `dry` lists and logs, `on` also wakes. */
       readonly armedSweep: "off" | "dry" | "on";
+      /** Reporting a delegated task's usage-limit stop to its parent once per account and window. */
+      readonly limitReportOnce: "on" | "off";
     };
     readonly featuresOn: ReadonlyArray<string>;
     /**
@@ -559,6 +561,7 @@ function readSettings(
     stopFinishedChildren: onOff("stopFinishedChildren"),
     childPullRequestWatch: onOff("childPullRequestWatch"),
     armedSweep: settings.armedSweep.mode,
+    limitReportOnce: onOff("limitReportOnce"),
   } as const;
   return {
     settings: {
