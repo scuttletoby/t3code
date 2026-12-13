@@ -328,6 +328,25 @@ def changed_paths(checkout, base, head):
     return changes, None
 
 
+def changed_lines(checkout, base, head):
+    """Added plus deleted lines the head changes against its merge base(s) with `base` (`git diff --numstat -z -M`,
+    summed over every merge base: more, never fewer), for the small class (issue #1966). None when git cannot say or a
+    file is binary: unknown is never small."""
+    r = checkout.git('merge-base', '--all', base, head)
+    bases = r.stdout.split() if r.returncode == 0 else []
+    if not bases or not all(SHA.fullmatch(b) for b in bases):
+        return None
+    total = 0
+    for b in bases:
+        d = checkout.git('diff', '--no-ext-diff', '--no-textconv', '--no-relative', '--ignore-submodules=none',
+                         '--no-color', '--numstat', '-z', '-M', b, head, '--', errors='surrogateescape')
+        n = review_judge.numstat_lines(d.stdout) if d.returncode == 0 else None
+        if n is None:
+            return None
+        total += n
+    return total
+
+
 def path_judgement(checkout, rules, config_path):
     """(review_judge.Judgement, None) of the head's changed paths under the base's `review` rules, or (None, why)."""
     parents = checkout.merge_parents()
@@ -337,8 +356,9 @@ def path_judgement(checkout, rules, config_path):
     if changes is None:
         return None, why
     sides = pin_sides(checkout, *parents, changes, rules.pin_links) if rules.pin_only is not None else None
+    lines = changed_lines(checkout, *parents) if rules.small_lines is not None else None
     try:
-        return review_judge.judge(rules, changes, config_path, sides), None
+        return review_judge.judge(rules, changes, config_path, sides, lines), None
     except review_judge.JudgeError as e:
         return None, str(e)
 

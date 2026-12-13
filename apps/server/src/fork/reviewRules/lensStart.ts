@@ -27,7 +27,13 @@ import {
   type PostAt,
 } from "./lensComment.ts";
 import { readFindings } from "./findings.ts";
-import { ReviewPlanError, planReview, type ReviewBlock, type ReviewPlan } from "./plan.ts";
+import {
+  ReviewPlanError,
+  planReview,
+  type PlanChanges,
+  type ReviewBlock,
+  type ReviewPlan,
+} from "./plan.ts";
 import { PyTextError } from "./pyText.ts";
 import { judgeRounds, personWay, type Rounds } from "./rounds.ts";
 
@@ -110,7 +116,7 @@ export interface LensStartPullRequest {
   /** The branch it merges into: its rules plan it (`LensStartInput.bases`). */
   readonly base: string;
   /** `git diff --name-status -M <merge-base> <head>`, one [status, path] or [R|C<score>, old, new] per line. */
-  readonly changes: ReadonlyArray<ReadonlyArray<string>>;
+  readonly changes: PlanChanges;
   /** The lens comments that count and the valid override comments, in the gate's order (lensComment.ts). */
   readonly posts: ReadonlyArray<LensStartPost>;
   /** A person's override for this head is newer than every lens comment (the gate's `decided`). */

@@ -796,6 +796,23 @@ class PathRules(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('the path rules decide: light, lenses none', out)
 
+    def test_a_small_change_passes_with_no_lens_comment(self):   # #1966 A: lines counted with git from the merge base
+        cfg = review_cfg(small_change={'max_lines': 5})
+        base = self.w.commit(base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, 'src/app.py': lines(20)}), [self.m0])
+
+        def head(**files):
+            return self.w.commit(base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, 'src/app.py': lines(20), **files}),
+                                 [base])
+        code, out = self.check(base, head(**{'src/app.py': lines(20, ['a', 'b'], 3)}), comments=[])
+        self.assertEqual(code, 0, out)
+        self.assertIn('the path rules decide: small, lenses none (2 changed lines', out)
+        code, out = self.check(base, head(**{'src/app.py': lines(20, ['a', 'b', 'c', 'd', 'e', 'f'], 3)}), comments=[])
+        self.assertEqual(code, 1, out)   # 6 lines: over the key
+        self.assertIn('not small: 6 changed lines, over small_change.max_lines 5', out)
+        code, out = self.check(base, head(**{'src/storage/s.py': lines(40, ['x'], 3)}), comments=[])
+        self.assertEqual(code, 1, out)   # 1 line, but a critical rule's path
+        self.assertIn('required lens without a read: data-1, data-2', out)
+
     def test_a_pin_bump_takes_the_pin_only_lenses(self):   # #1714: read from git, one sha in several workflow files
         cfg = review_cfg(pin_only={'lenses': ['code']})
 

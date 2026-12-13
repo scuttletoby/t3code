@@ -90,6 +90,10 @@ class Judgement:
     pin_move: str = ''    # pin-only: `ci/vA to ci/vB`, and how many review-kit link files moved with it
     kept: tuple = ()      # pin-only: the rules whose own lenses stay required (own_rules)
     replaced: tuple = ()  # pin-only: the rules that would keep theirs, but pin_only.replaces names them
+    # None: the config has no small_change key. '': the change is small (no lens; `by_path` holds what the path rules
+    # alone require). Else why it is not small. `lines`: the changed lines counted, None when unknown.
+    small: str | None = None
+    lines: int | None = None
 
     def text(self):
         """One line for the check summary: weight, lenses, then why. Pin-only: the class first, then what the path
@@ -99,6 +103,11 @@ class Judgement:
         protected = f'; protected: {_some(self.protected)}' if self.protected else ''
         text = f'{self.weight}, lenses {lenses} ({self.paths} changed path{"s" if self.paths != 1 else ""}; {why}' \
                f'{protected})'
+        if self.small == '':
+            return (f'small, lenses none ({self.lines} changed lines, at most small_change.max_lines, no critical rule '
+                    f'and no protected path; by path: {text})')
+        if self.small:
+            text = f'{text}; not small: {self.small}'
         if self.pin_only == '':
             kept = f'; rule {", ".join(self.kept)} keeps its lenses' if self.kept else ''
             gone = f'; rule {", ".join(self.replaced)} gives way (pin_only.replaces)' if self.replaced else ''
@@ -158,6 +167,26 @@ def parse_name_status(text):
         out.append((letter, paths))
         i += 1 + n
     return out
+
+
+def numstat_lines(text):
+    """Added plus deleted lines of `git diff --numstat -z` output, or None when a file has no count (binary: `-`) or
+    a line cannot be read. Renames (-z writes `a\td\t\0old\0new\0`) count once."""
+    total, parts, i = 0, text.split('\0'), 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if entry == '':
+            continue
+        fields = entry.split('\t')
+        if len(fields) != 3 or not fields[0].isascii() or not fields[1].isascii():
+            return None
+        if not (fields[0].isdigit() and fields[1].isdigit()):
+            return None
+        total += int(fields[0]) + int(fields[1])
+        if fields[2] == '':   # a rename or copy: its two paths follow as their own fields
+            i += 2
+    return total
 
 
 def unread_lenses(required, read_keys):
@@ -690,11 +719,34 @@ def own_rules(review, changes, replaces=()):
                  if r.name in first and not all(review_config.matches_every_path(g) for g in r.paths))
 
 
-def judge(review, changes, config_path, sides=None):
+def small_problem(review, j, lines):
+    """Why the path Judgement `j` is not a small change (issue #1966, owner decision A), '' when it is: at most
+    small_change.max_lines changed lines (`lines`: added plus deleted from the merge base; None when the caller could
+    not count them, a binary file among them), no path counted for a critical rule and no built-in protected path.
+    Unknown is never small."""
+    if lines is None:
+        return 'the changed lines could not be counted (a binary file, or no line count read)'
+    if lines > review.small_lines:
+        return f'{lines} changed lines, over small_change.max_lines {review.small_lines}'
+    if j.protected:
+        return f'it changes a protected path ({_some(j.protected)})'
+    critical = [h.rule for h in j.hits if h.weight == 'critical']
+    if critical:
+        return f'it changes paths of the critical rule {", ".join(critical)}'
+    return ''
+
+
+def judge(review, changes, config_path, sides=None, lines=None):
     """The Judgement of `changes` ([(status, paths)], parse_name_status) under the parsed `review` rules; the config
     file is `config_path` (repo-relative). sides: the PinSides head_check.pin_sides read, for the pin-only class;
-    None: not read, so not pin-only. JudgeError when it cannot say."""
+    None: not read, so not pin-only. lines: the change's added plus deleted lines (numstat_lines), for the small class;
+    None: unknown, so not small. JudgeError when it cannot say."""
     j = _by_path(review, changes, config_path)
+    if review.small_lines is not None:
+        why = small_problem(review, j, lines)
+        if why == '':   # a small change never touches a pin file (protected), so the pin-only class cannot apply
+            return dataclasses.replace(j, lenses=(), small='', lines=lines, by_path=j.lenses)
+        j = dataclasses.replace(j, small=why, lines=lines)
     links = review.pin_links
     if review.pin_only is None or pin_files(changes, links) is None:   # no class, or the names already rule it out
         return j

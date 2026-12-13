@@ -198,7 +198,10 @@ describe("lens_start on the shared vectors", () => {
         input({
           review,
           required: shadow ? ["code"] : [],
-          pullList: [pull(7, { changes: c.changes })],
+          // `lines`: the small class: a small change starts no lens, as the gate requires none.
+          pullList: [
+            pull(7, { changes: Object.assign([...c.changes], { lines: c.lines ?? null }) }),
+          ],
         }),
       );
       assert.deepStrictEqual(plan.refused, [], c.name);

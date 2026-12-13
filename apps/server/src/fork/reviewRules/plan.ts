@@ -26,6 +26,8 @@ export interface ReviewBlock {
     | { readonly approach_at: null; readonly max: number; readonly approach_lens?: string };
   readonly findings: boolean;
   readonly override_authors?: ReadonlyArray<string>;
+  /** The owner's small class: no lens for a change of at most max_lines changed lines off the critical rules and protected paths. */
+  readonly small_change?: { readonly max_lines: number };
 }
 
 export class ReviewPlanError extends Schema.TaggedError<ReviewPlanError>()("ReviewPlanError", {
@@ -91,6 +93,12 @@ function matchesEveryPath(glob: string): boolean {
 
 const catchAll = (review: ReviewBlock) => review.rules.find((r) => r.paths.some(matchesEveryPath));
 
+/**
+ * `git diff --name-status -M` lines, as planReview reads them, that may carry the change's added plus deleted lines
+ * (`lines`, for the small class; null or absent: unknown, never small).
+ */
+export type PlanChanges = ReadonlyArray<ReadonlyArray<string>> & { readonly lines?: number | null };
+
 export interface ReviewPlan {
   readonly weight: ReviewWeight;
   /** The required lens names, in rule order, each once. */
@@ -103,6 +111,8 @@ export interface ReviewPlan {
   }>;
   /** The changed paths that are built-in protected: the config file, a lens prompt, a workflow. */
   readonly protected: ReadonlyArray<string>;
+  /** review_judge.small_problem: "" when the change is small (no lens), why not, or absent without small_change. */
+  readonly small?: string;
 }
 
 /**
@@ -113,8 +123,9 @@ export interface ReviewPlan {
  */
 export function planReview(
   review: ReviewBlock,
-  changes: ReadonlyArray<ReadonlyArray<string>>,
+  changes: PlanChanges,
   configPath: string,
+  lines: number | null = changes.lines ?? null,
 ): ReviewPlan {
   const paths: string[] = [];
   const seen = new Set<string>();
@@ -170,5 +181,21 @@ export function planReview(
   const lenses = review.rules
     .filter((r) => hits.some((h) => h.rule === r.name))
     .flatMap((r) => r.lenses);
-  return { weight, lenses: [...new Set(lenses)], hits, protected: isProtected };
+  const plan = { weight, lenses: [...new Set(lenses)], hits, protected: isProtected };
+  if (review.small_change === undefined) return plan;
+  const small = smallProblem(review.small_change.max_lines, plan, lines);
+  return small === "" ? { ...plan, lenses: [], small } : { ...plan, small };
+}
+
+/**
+ * review_judge.small_problem: why `plan` is not a small change, "" when it is. `lines`: added plus deleted lines from
+ * the merge base; null (a binary file, or not read) is never small.
+ */
+function smallProblem(max: number, plan: Omit<ReviewPlan, "small">, lines: number | null): string {
+  if (lines === null)
+    return "the changed lines could not be counted (a binary file, or no line count read)";
+  if (lines > max) return `${lines} changed lines, over small_change.max_lines ${max}`;
+  if (plan.protected.length > 0) return "it changes a protected path";
+  const critical = plan.hits.filter((h) => h.weight === "critical").map((h) => h.rule);
+  return critical.length > 0 ? `it changes paths of the critical rule ${critical.join(", ")}` : "";
 }
