@@ -66,7 +66,8 @@ EMBEDDED = 'holds a lens header line'   # lens_problem: `not a lens:` cannot cle
 # lens_problem: below a `not a lens:` first line, a hex `read at` outside a `>` quote (issue #77)
 OPT_OUT_READ = 'says on its first line that it is no lens report, but holds a hex read-at sha outside a `>` quote'
 # What a lens report looks like (ONE rule on normalised lines): on a plain line (outside code blocks and quotes) a
-# `lens:`, a `read at:` or `read at <hex>`, `safe to merge`, or in its first TOP_LINES plain lines a Markdown heading
+# `lens:`, a `read at:` or `read at <hex>`, `safe to merge` (also over the lines of one paragraph:
+# review_judge.reads_safe_to_merge), or in its first TOP_LINES plain lines a Markdown heading
 # naming a lens (looks_heading: the heading marks as GitHub reads them, on the raw line, then the lens word in NFKC;
 # normalising drops `#`; a full-width `＃` is no heading, issue #1005), or two `covered:`/`checks:` field lines;
 # on ANY line, fenced, indented or quoted too, a `read at` with a hex sha, a header line or a `lens:` field with any hex
@@ -409,13 +410,16 @@ def fence_step(fence, line):
     return (m.group(1) or m.group(2), True) if m else (None, False)
 
 
-def plain_lines(body):
-    """The comment's lines outside fenced blocks (fence_step), 4-space/tab indented blocks and quotes."""
+def plain_lines(body, blank=False):
+    """The comment's lines outside fenced blocks (fence_step), 4-space/tab indented blocks and quotes. blank: every
+    other line is an empty one in its place, so the lines keep their places and paragraphs."""
     out, fence = [], None
     for line in (body or '').splitlines():
         fence, fenced = fence_step(fence, line)
         if not fenced and line.strip() and not re.match(r' {4}|\t|[ ]{0,3}>', line):
             out.append(line)
+        elif blank:
+            out.append('')
     return out
 
 
@@ -686,6 +690,9 @@ class Review:
             return start
         if any(READ_AT_RE.search(line) for line in normed) or any(LOOKS_RE.search(norm(line)) for line in plain) \
                 or any(looks_heading(line) for line in plain[:TOP_LINES]):
+            return start
+        import review_judge   # noqa: PLC0415 - review_judge imports this module
+        if review_judge.reads_safe_to_merge(body, narrow):   # `safe to merge` hard-wrapped in one paragraph (#888)
             return start
         return None
 
