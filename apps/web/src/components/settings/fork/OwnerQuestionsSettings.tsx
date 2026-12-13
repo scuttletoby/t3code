@@ -3,10 +3,9 @@
  * entry opens "Waiting on you" (components/fork/ownerQuestions); off, upstream's Issues page.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
-import { DEFAULT_OWNER_QUESTION_RULE } from "@t3tools/contracts";
+import { DEFAULT_OWNER_QUESTION_RULE, ownerQuestionRuleText } from "@t3tools/contracts";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
-import { ownerQuestionRuleText } from "../../fork/ownerQuestions/waitingOnYou.logic";
 import { Switch } from "../../ui/switch";
 import { SettingsRow } from "../settingsLayout";
 import { useSearchableSetting } from "../settingsSearch";
