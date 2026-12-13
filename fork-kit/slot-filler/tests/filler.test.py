@@ -6858,7 +6858,8 @@ class FocusAndAreas(Base):
                       2: dict(green(), files=['tools/ci-x/run.py']),
                       3: dict(green(), files=['tools/ci-x/deep/run.py']),          # `*` stays in one folder
                       4: dict(green(), files=['src/a', 'src/b', '.github/c']),     # mostly the app
-                      5: dict(green(), files=['docs/a', 'docs/b', '.github/c'])}   # mostly no area
+                      5: dict(green(), files=['docs/a', 'docs/b', '.github/c']),   # mostly no area
+                      6: dict(green(), files=['.github/a', 'src/a', 'src/x/a', '.github/b'])}   # half: the focus wins
         self.w.issues = {20: {'labels': ['AREA:CI']}, 21: {'labels': ['area:app', 'area:ci']}, 22: {'labels': ['x']}}
         self.cfg['machines'] = {'local': self.cfg['machines']['local']}
         self.w.token_scopes = ['repo', 'workflow']
@@ -6868,7 +6869,7 @@ class FocusAndAreas(Base):
             self.item(f'i{n}', issue=n)
         self.item('none')
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['i20', 'i21', 'p1', 'p2'])
+        self.assertEqual(self.started_ids(), ['i20', 'i21', 'p1', 'p2', 'p6'])
         self.assertEqual(self.held_ids(), ['i22', 'none', 'p3', 'p4', 'p5'])
         self.assertIn('its area is unknown', self.lines('held none')[0])
         asked = len(self.w.gh_calls)

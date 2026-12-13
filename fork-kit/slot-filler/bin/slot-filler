@@ -2117,15 +2117,15 @@ class Filler:
         return next((a for a in got if a in (self.cfg.get('focus') or [])), got[0] if got else None)
 
     def area_of_paths(self, paths):
-        """The area that holds the most of the changed paths, when that is at least half of them (one CI file in a
-        large app change does not make it CI work). On a tie one in focus first, else the map's order."""
+        """The area that holds at least half of the changed paths (one CI file in a large app change does not make it
+        CI work). Of several such areas: one in focus first, then the one with the most paths, then the map's order."""
         focus = self.cfg.get('focus') or []
         best = None
         for i, (a, r) in enumerate(self.cfg['areas'].items()):
             globs = [glob_re(g) for g in r.get('paths') or []]
             n = sum(any(g.fullmatch(p) for g in globs) for p in paths)
             if n and n * 2 >= len(paths):
-                best = max(best or (0,), (n, a in focus, -i, a))
+                best = max(best or (False,), (a in focus, n, -i, a))
         return best[3] if best else None
 
     def judged_area(self, what, n, repo):

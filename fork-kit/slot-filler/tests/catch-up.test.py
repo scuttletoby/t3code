@@ -559,6 +559,15 @@ class CatchUp(Base):
         self.assertEqual(self.items(), [])
         self.assertEqual(self.read_state()['prs']['2']['item'], item_id)
 
+    def test_an_item_held_outside_the_focus_is_not_queued_again(self):
+        self.repo.catch_up()
+        item_id = self.item_id(2, self.repo.pr_heads[2])
+        os.makedirs(os.path.join(self.queue, 'held'))
+        with open(os.path.join(self.queue, 'held', f'{item_id}.json'), 'w') as f:
+            json.dump({'id': item_id}, f)
+        self.run_tool()
+        self.assertEqual(self.items(), [])
+
     def test_comment_failure_is_retried_once(self):
         self.repo.catch_up()
         open(os.path.join(self.gh_dir, 'comment-fails'), 'w').close()

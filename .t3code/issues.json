@@ -25,6 +25,16 @@
         "description": "Fork CI, runners, merge path, workflows"
       },
       {
+        "name": "area:token-efficiency",
+        "color": "bfdadc",
+        "description": "Less usage per result: pacing, cache, model policy, MCP profiles"
+      },
+      {
+        "name": "area:server-move",
+        "color": "bfdadc",
+        "description": "Moving the agents to a new server: kits, set-up, switch"
+      },
+      {
         "name": "area:release",
         "color": "bfdadc",
         "description": "Upstream sync, releases, signing, adopting the fork in a project"

@@ -166,8 +166,8 @@ class ForkConfig(unittest.TestCase):
         config = labels.load_config(FORK_CONFIG)
         names = [l['name'] for l in config['labels']]
         self.assertEqual([n for n in names if n.startswith('area:')],
-                         ['area:agents', 'area:machines', 'area:guards', 'area:ci', 'area:release', 'area:ui',
-                          'area:process'])
+                         ['area:agents', 'area:machines', 'area:guards', 'area:ci', 'area:token-efficiency',
+                          'area:server-move', 'area:release', 'area:ui', 'area:process'])
         self.assertEqual(config['required'], ['type', 'size', 'area'])   # D2: prio optional in the fork
         self.assertEqual(config['unset'], {'prio': 'prio:medium'})       # ... and unset counts as medium
 
