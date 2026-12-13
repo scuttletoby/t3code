@@ -206,7 +206,11 @@ for (const file of LISTED) {
     const result = prAgainstBase({ [file]: `${UPSTREAM_TREE[file]}// fork\n` });
     assert.equal(result.code, 1, result.output);
     assert.ok(result.output.includes(`- ${file}: this branch changes it`), result.output);
-    assert.match(result.output, /the owner merges past it/);
+    assert.match(
+      result.output,
+      /first take it off the list in \.github\/workflows\/fork-checks\.yml/,
+    );
+    assert.doesNotMatch(result.output, /owner/);
   });
 
   test(`e2e: deleting or renaming ${path.basename(file)} is refused`, () => {

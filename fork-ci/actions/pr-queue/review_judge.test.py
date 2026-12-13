@@ -1348,6 +1348,24 @@ class ForkConfig(unittest.TestCase):
             self.assertEqual(rj.judge(self.review, changes, FORK_CONFIG), rj.judge(before, changes, FORK_CONFIG),
                              changes)
 
+    def test_guard_files_take_the_gate_rule_and_no_other_path_gets_more_lenses(self):
+        # fork-schema-check.cjs passes an edit of its own files or of a .gitattributes, so the gate rule must judge them.
+        # They get no rule of their own: protected paths (every workflow, the config, the lens prompts) take the FIRST
+        # critical rule's lenses, so a stricter rule placed first adds a paid read to every workflow pull request.
+        gate = ('merge-path', 'state')
+        for path in ('.github/scripts/fork-schema-check.cjs', '.github/scripts/fork-schema-check.test.cjs',
+                     '.github/scripts/fork-upstream-files-check.cjs', '.github/scripts/fork-upstream-files-check.test.cjs',
+                     '.github/workflows/fork-checks.yml', '.gitattributes', '.github/.gitattributes',
+                     'apps/mobile/x/.gitattributes'):
+            with self.subTest(path):
+                j = self.judge(path)
+                self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('critical', gate, 'gate'))
+        for path in ('.github/workflows/ci.yml', '.github/workflows/new.yml', FORK_CONFIG, '.github/fork-lens-code.md'):
+            with self.subTest(path):
+                j = self.judge(path)
+                self.assertTrue(j.protected)
+                self.assertEqual((j.weight, j.lenses), ('critical', gate))
+
     def test_every_fork_kit_folder_is_sorted(self):   # a new kit must be sorted too
         top = sorted(os.listdir(os.path.join(ROOT, 'fork-kit')))
         self.assertTrue(set(GATE_KITS) <= set(top), 'a gate kit moved: update GATE_KITS and the gate rule')

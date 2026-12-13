@@ -8,6 +8,7 @@ const {
   CHECK_FILES,
   compareTrees,
   findSchemaChanges,
+  guardFileChanges,
   parseRawDiff,
   schemaClosure,
   traceSchema,
@@ -35,7 +36,7 @@ const treeOf = (files) => ({
   read: (file) => files[file] ?? "",
 });
 const changed = (file, before, after) => ({ path: file, before, after });
-const noClosure = { closure: new Set(), baseHasCheck: true };
+const noClosure = { closure: new Set() };
 
 test("refuses any change to a migration or the schema setup", () => {
   const reasons = findSchemaChanges(
@@ -93,24 +94,23 @@ test("a check file or .gitattributes the branch carries unchanged from the base 
     sameAsBase: true,
   }));
   assert.deepEqual(findSchemaChanges(changes, noClosure), []);
+  assert.deepEqual(guardFileChanges(changes), []);
 });
 
-test("a branch built on an old, rebased main is told to rebase, not to merge past red", () => {
+test("a branch built on an old, rebased main is told to rebase, not that it edits the check", () => {
   const changes = [{ ...changed(CHECK_FILES[0], undefined, "old copy"), fromOldMain: true }];
   const reasons = findSchemaChanges(changes, { ...noClosure, staleCommits: 2 });
   assert.equal(reasons.length, 2);
-  for (const reason of reasons) {
-    assert.match(reason, /rebase/);
-    assert.doesNotMatch(reason, /merges past/);
-  }
+  for (const reason of reasons) assert.match(reason, /rebase/);
+  assert.deepEqual(guardFileChanges(changes, { staleCommits: 2 }), []);
 });
 
-test("on a stale branch, a real edit to the check is still reported as one", () => {
+test("on a stale branch, a real edit to the check is still listed as a guard file", () => {
   const changes = [{ ...changed(CHECK_FILES[0], "a", "weakened"), fromOldMain: false }];
   const reasons = findSchemaChanges(changes, { ...noClosure, staleCommits: 1 });
-  assert.equal(reasons.length, 2);
+  assert.equal(reasons.length, 1);
   assert.match(reasons[0], /already on main/);
-  assert.match(reasons[1], /changes the schema check itself.*\(also rebase onto main\)/);
+  assert.deepEqual(guardFileChanges(changes, { staleCommits: 1 }), [CHECK_FILES[0]]);
 });
 
 test("parseRawDiff fails loudly on output it cannot read", () => {
@@ -148,22 +148,30 @@ test("allows schema statements in tests and ordinary changes elsewhere", () => {
 test("refuses changes to files the migrations import", () => {
   const reasons = findSchemaChanges([changed("packages/shared/src/helper.ts", "a", "b")], {
     closure: new Set(["packages/shared/src/helper.ts"]),
-    baseHasCheck: true,
   });
   assert.match(reasons[0], /helper\.ts: changes the database schema, its migrations or code/);
 });
 
-test("refuses changes to the check itself and to .gitattributes once the base has the check", () => {
-  const changes = [...CHECK_FILES, ".gitattributes", "apps/.gitattributes"].map((file) =>
-    changed(file, "a", "b"),
+test("edits of the check's own files and of .gitattributes pass, listed as guard files", () => {
+  const files = [...CHECK_FILES, ".gitattributes", "apps/.gitattributes"];
+  const changes = files.map((file) => changed(file, "a", "b"));
+  assert.deepEqual(findSchemaChanges(changes, noClosure), []);
+  assert.deepEqual(guardFileChanges(changes), files);
+  assert.deepEqual(guardFileChanges([changed("apps/server/src/feature/Store.ts", "a", "b")]), []);
+});
+
+test("every guard file is in the merge gate's first critical rule, the gate rule", () => {
+  // The check passes guard file edits because this rule makes the gate require their review: a guard
+  // file its paths miss would merge with the code lens only.
+  const queue = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "fork-pr-queue.json"), "utf8"),
   );
-  const reasons = findSchemaChanges(changes, noClosure);
-  assert.equal(reasons.length, CHECK_FILES.length + 2);
-  for (const reason of reasons.slice(0, CHECK_FILES.length)) {
-    assert.match(reason, /Only the owner may do that/);
+  const rule = queue.review.rules[0];
+  assert.equal(rule.name, "gate");
+  assert.equal(rule.weight, "critical");
+  for (const file of [...CHECK_FILES, "**/.gitattributes"]) {
+    assert.ok(rule.paths.includes(file), file);
   }
-  // The series that first adds the check (base is an upstream tag) may add its files.
-  assert.equal(findSchemaChanges(changes, { closure: new Set(), baseHasCheck: false }).length, 2);
 });
 
 test("the closure follows relative and package subpath imports, not root barrels, type-only imports or test-only files", () => {
@@ -833,16 +841,24 @@ test("e2e: an ordinary change passes and says how many files it checked", () => 
   assert.match(result.output, /No database schema changes \(1 changed files checked\)/);
 });
 
-test("e2e: a pull request that edits the check is refused, however small the edit", () => {
+test("e2e: a pull request that edits the check passes, listing it for the gate's review", () => {
   const result = prAgainstBase({ [CHECK_FILES[0]]: "// the check, weakened\n" });
-  assert.equal(result.code, 1, result.output);
-  assert.match(result.output, /fork-schema-check\.cjs: changes the schema check itself/);
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /Guard files changed: the merge gate requires their critical review/);
+  assert.match(result.output, /\n- \.github\/scripts\/fork-schema-check\.cjs\n/);
 });
 
-test("e2e: a pull request that deletes the workflow is refused", () => {
+test("e2e: a pull request that deletes the workflow passes, listing it for the gate's review", () => {
   const result = prAgainstBase({ [CHECK_FILES[2]]: null });
-  assert.equal(result.code, 1, result.output);
-  assert.match(result.output, /fork-checks\.yml: changes the schema check itself/);
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /Guard files changed/);
+  assert.match(result.output, /\n- \.github\/workflows\/fork-checks\.yml\n/);
+});
+
+test("e2e: an ordinary change lists no guard files", () => {
+  const result = prAgainstBase({ "apps/server/src/feature/Store.ts": "export const x = 3;\n" });
+  assert.equal(result.code, 0, result.output);
+  assert.doesNotMatch(result.output, /Guard files changed/);
 });
 
 test("e2e: the series that first adds the check passes (base has no check)", () => {
@@ -905,7 +921,7 @@ test("e2e: .gitattributes cannot hide a migration change", () => {
     [`${MIGRATIONS}/081_Search.ts`]: `${BASE_TREE[`${MIGRATIONS}/081_Search.ts`]}// more\n`,
   });
   assert.equal(result.code, 1, result.output);
-  assert.match(result.output, /\.gitattributes: changes how git treats files/);
+  assert.match(result.output, /\n- \.gitattributes\n/);
   assert.match(result.output, /081_Search\.ts: changes the database schema/);
 });
 
@@ -1000,7 +1016,7 @@ test("e2e: after main is rebased onto a new upstream release, an old branch is t
     assert.match(stale.output, /1 commit\(s\) of this branch are already on main/);
     assert.match(stale.output, /rebase it onto main/);
     assert.doesNotMatch(stale.output, /rebased copies|has since been rebased/);
-    assert.doesNotMatch(stale.output, /merges past it|changes the schema check itself/);
+    assert.doesNotMatch(stale.output, /Guard files changed/);
 
     // The same branch rebased onto the new main passes.
     repo.git("checkout", "-q", "pr");
@@ -1008,11 +1024,14 @@ test("e2e: after main is rebased onto a new upstream release, an old branch is t
     const rebased = repo.check(newMain, repo.git("rev-parse", "HEAD"));
     assert.equal(rebased.code, 0, rebased.output);
 
-    // A branch that really edits the check is still refused against the new main.
+    // A branch that really edits the check still lists it against the new main.
     const edit = repo.commit({ [CHECK_FILES[0]]: "// weakened\n" }, "weaken the check");
-    const refused = repo.check(newMain, edit);
-    assert.equal(refused.code, 1, refused.output);
-    assert.match(refused.output, /fork-schema-check\.cjs: changes the schema check itself/);
+    const listed = repo.check(newMain, edit);
+    assert.equal(listed.code, 0, listed.output);
+    assert.match(
+      listed.output,
+      /Guard files changed[^]*\n- \.github\/scripts\/fork-schema-check\.cjs\n/,
+    );
   } finally {
     fs.rmSync(repo.dir, { recursive: true, force: true });
   }
@@ -1047,7 +1066,10 @@ test("e2e: a stale branch that also edits the check is told both", () => {
     const result = repo.check(repo.git("rev-parse", "HEAD"), head);
     assert.equal(result.code, 1, result.output);
     assert.match(result.output, /already on main/);
-    assert.match(result.output, /fork-schema-check\.cjs: changes the schema check itself/);
+    assert.match(
+      result.output,
+      /Guard files changed[^]*\n- \.github\/scripts\/fork-schema-check\.cjs\n/,
+    );
   } finally {
     fs.rmSync(repo.dir, { recursive: true, force: true });
   }
