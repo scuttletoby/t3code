@@ -62,7 +62,7 @@ export const NOTIFY_TEXT_MAX = 1500;
  * restart). An alert is never dropped because the slots are full. */
 export const HELD_NOTIFIES_FILE = "fork-held-notifies.json";
 /** The most notify messages held at once, for all parents; one more is refused (503), never an accepted one dropped. */
-export const HELD_NOTIFIES_MAX = 200;
+const HELD_NOTIFIES_MAX = 200;
 
 /** One namespace per parent thread: the same request id gives the same task after a restart. */
 const fillerNamespace = (threadId: string) => `slot_filler:${threadId}`;
