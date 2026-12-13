@@ -633,7 +633,7 @@ class Wiring(unittest.TestCase):
                           else self.jobs[k]['needs'])
         # The jobs a full suite need not pass are exactly the ones that never skip for a tested tree, plus the macOS
         # lint (judged by its result) and fleet_watch (off when `route` did not run).
-        never = set(self.jobs) - skipping - {'changes', 'fork_ci_result'}
+        never = set(self.jobs) - skipping - {'changes', 'fork_ci_result', 'fork_full_result'}
         self.assertEqual(never, {'outside_pr', 'fleet_watch', 'secrets'})
         self.assertEqual(step('changes', 'Route')['if'], "inputs.ref == '' && !steps.already.outputs.tested_by")
 
@@ -646,7 +646,8 @@ class Wiring(unittest.TestCase):
         self.assertEqual(known, set(self.jobs['changes']['outputs']))
         m = re.search(r'^NOT_SUITE = (\{.*?\})$', src, re.M | re.S)
         self.assertEqual(eval(m[1]), {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis'})
-        self.assertEqual(set(self.jobs) - eval(m[1]) - {'changes', 'fork_ci_result'}, set(SUITE))
+        # fork_full_result follows fork_ci_result (#1858): no test of the tree, so not in its `needs`.
+        self.assertEqual(set(self.jobs) - eval(m[1]) - {'changes', 'fork_ci_result', 'fork_full_result'}, set(SUITE))
 
     def test_the_mark_steps_end_the_result_job_and_run_only_after_every_check(self):
         steps = self.jobs['fork_ci_result']['steps']

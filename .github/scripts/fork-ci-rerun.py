@@ -35,7 +35,9 @@ THE rules, in one place (the facts, patterns and numbers are CONFIG's, .github/f
   seconds fit the runner's own times of the probe's start and end steps (a note printed earlier cannot know them).
   One failed job without a sign (a test failure, no note, a garbled note, two notes) leaves the run red: fail
   closed. GitHub's "canceled by" (signs.cancelled_by) on any failed job leaves it red: a person's cancel stands.
-  A run whose branch has moved on, or is gone, is not re-run.
+  A run whose branch has moved on, or is gone, is not re-run. Nor is a pull request run with a newer run of the workflow
+  on the same commit that is queued, running or ran a job (#1858): its re-run would join the pull request's concurrency
+  group and cancel that run (the fork:merge-ready label's full run), or put a cheap-tier result over it.
 - With CONFIG skip_when (fleet mode), a run that qualifies is only reported, once.
 Visible and durable: every re-run (and every fleet-mode report) is first a comment on one tracking issue (CONFIG
 notice: opened once, by github-actions, then a comment per re-run with the run, the signs and the numbers), then a
@@ -560,6 +562,24 @@ def current(gh, run):
     return (branch.get('commit') or {}).get('sha') == run.get('head_sha')
 
 
+def newer_run(cfg, gh, run):
+    """A pull request run's newer run of the workflow on the same commit that its re-run would cancel (same concurrency
+    group) or put an older kind of result over (a cheap-tier run over the label's full run, #1858): 'run <id> (<state>)'
+    or None. A newer run whose jobs all skipped (a `labeled` run for another label) ran nothing and does not count."""
+    if run.get('event') != 'pull_request':
+        return None
+    rid, sha = int(run['id']), urllib.parse.quote(str(run.get('head_sha') or ''), safe='')
+    for r in gh.pages(f'actions/workflows/{cfg["workflow"]}/runs?event=pull_request&head_sha={sha}', 'workflow_runs'):
+        if int(r.get('id') or 0) <= rid:
+            continue
+        if r.get('status') != 'completed':
+            return f'run {r["id"]} ({r.get("status")})'
+        if any(j.get('conclusion') != 'skipped' for j in gh.pages(f'actions/runs/{int(r["id"])}/jobs?filter=latest',
+                                                                   'jobs')):
+            return f'run {r["id"]} ({r.get("conclusion")})'
+    return None
+
+
 def decide(cfg, gh, run, env):
     """('quiet', None) for a run that is no candidate, ('leave', why), ('report', evidence) or ('rerun', evidence)."""
     rid, attempt = int(run['id']), int(run.get('run_attempt') or 1)
@@ -588,6 +608,10 @@ def decide(cfg, gh, run, env):
         evidence.append(f'{j.get("name")} ({j.get("conclusion")}): {sign}: {why}')
     if not current(gh, run):
         return 'leave', f'{run.get("head_branch")!r} has moved on or is gone; it qualified: ' + ' | '.join(evidence)
+    newer = newer_run(cfg, gh, run)
+    if newer:
+        return 'leave', (f'{newer} is newer on the same commit: a re-run would cancel it or report over it; it '
+                         'qualified: ' + ' | '.join(evidence))
     skip = cfg['skip_when']
     if (env.get(skip['variable']) or '').strip() in skip['is']:
         return 'report', ' | '.join(evidence)

@@ -37,7 +37,7 @@
   ],
   "trust": "fork-fleet.json",
   "workflow": "fork-tests.yml",
-  "followers": ["fork-ci-result"],
+  "followers": ["fork-ci-result", "fork-full-result"],
   "list_hours": 6,
   "catch_up_minutes": 300,
   "window_hours": 24,
