@@ -15,7 +15,7 @@ export const SIDES = ["before", "after"];
 const CACHE_VERSION = 1;
 const THUMB_MAX_WIDTH = 240;
 const THUMB_MAX_HEIGHT = 720;
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,119}$/;
+export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,119}$/;
 
 export class InputError extends Error {}
 
@@ -23,7 +23,7 @@ const fmt = (n) => Number(n).toLocaleString("en-US");
 const kb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1024).toFixed(1)} KB`);
 const sha256 = (buf) => NodeCrypto.createHash("sha256").update(buf).digest("hex");
 
-function readJson(file, what) {
+export function readJson(file, what) {
   let text;
   try {
     text = NodeFS.readFileSync(file, "utf8");
@@ -39,7 +39,7 @@ function readJson(file, what) {
 
 // Written to a temporary name and renamed, so a run that stops half-way never leaves a half-written file that a
 // later run would trust.
-function writeAtomic(file, data) {
+export function writeAtomic(file, data) {
   const tmp = `${file}.${process.pid}.tmp`;
   NodeFS.writeFileSync(tmp, data);
   NodeFS.renameSync(tmp, file);
@@ -95,8 +95,8 @@ function folderNames(dir) {
 }
 
 // One side of one view: the file's hash, its size from the header, and the capture conditions of its optional
-// sidecar (<name>.json: {"fullHeight": 5200, "scale": 2}), which win over the views list.
-function readSide(dir, view, stats) {
+// sidecar (<name>.json: {"fullHeight": 5200, "scale": 2}), which win over the views list. Also used by blind-review.
+export function readSide(dir, view, stats) {
   const file = NodePath.join(dir, `${view.name}.png`);
   if (!NodeFS.existsSync(file)) return { missing: true };
   const buf = NodeFS.readFileSync(file);
