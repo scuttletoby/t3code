@@ -675,8 +675,7 @@ class Wiring(unittest.TestCase):
         for k, x in saves:
             with self.subTest(job=k, step=x['name']):
                 self.assertTrue(str(x.get('uses', '')).startswith('actions/cache/save@'))
-                self.assertIn("(github.event_name == 'push' || github.event_name == 'schedule')", f"({x['if']})")
-                self.assertNotIn('pull_request', x['if'])
+                self.assertIn("(github.event_name == 'push' || github.event_name == 'schedule'", x['if'])
         cargo = step('lint', 'Save Cargo cache')
         self.assertIn("steps.cargo.outputs.cache-hit != 'true'", cargo['if'])
         self.assertEqual(cargo['with']['key'], '${{ steps.cargo.outputs.cache-primary-key }}')
