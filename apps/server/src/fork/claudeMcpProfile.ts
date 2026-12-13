@@ -54,7 +54,8 @@ import {
 } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
 import { cleanPauseHook, compactReportHook } from "./cleanPauseGate.ts";
-import { withOverseerThreads } from "./overseerThreads.ts";
+import { keepOpenedRole, withOverseerThreads } from "./overseerThreads.ts";
+import type { RoleQuestionRole } from "./roleQuestion.ts";
 import {
   assistantThreadMarksUnreadable,
   makeAssistantThreadMarks,
@@ -112,6 +113,8 @@ export interface ClaudeMcpProfilePlan {
   /** Set when every prompt gets {@link ASSISTANT_OWNER_RULE}. */
   readonly ownerRule?: true;
   readonly builtinTools?: McpProfileSet["builtinTools"];
+  /** The role the thread held as this plan was made (overseerThreads.ts). */
+  readonly overseer?: RoleQuestionRole;
 }
 
 export type LineageThread = Pick<
@@ -1023,10 +1026,14 @@ const fixedWhenOpened = (
     get: () => {
       fixT3ToolSet(threadId, set, turn);
       keepOpenedPlanKey(threadId, planKey(plan));
+      keepOpenedRole(threadId, plan.overseer);
       return options;
     },
   }) as ClaudeMcpProfilePlan;
 };
+
+/** The env marker for the thread's opening Claude process (ClaudeAdapterV2's `openQuery`). */
+export { threadRoleEnv } from "./overseerThreads.ts";
 
 /** The thread's Claude plan, or a refusal, from {@link makeThreadMcpProfiles}. */
 export const makeClaudeMcpProfiles = Effect.gen(function* () {
