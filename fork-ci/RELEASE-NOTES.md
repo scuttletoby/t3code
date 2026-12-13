@@ -13,6 +13,13 @@ nothing.
 
 ## After ci/v14
 
+### resumable-batch: a new action that keeps the finished parts of a long batch
+
+[resumable-batch](actions/resumable-batch/README.md) runs a list of checks part by part (a mutation run, a content
+review) and stores each finished part under the versions it was made from. After a stop only the missing cases run, and
+the report is the one an uninterrupted run writes. Stale, unknown and surviving cases are separate numbers. Nothing
+uses it until a project adds a config and a step.
+
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
 A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
