@@ -587,6 +587,16 @@ class Setup(Case):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.lexists(self.path(k.PENDING)))
 
+    def test_a_watch_looks_twice_even_when_its_first_look_outlasts_it(self):
+        # A loaded machine: the first look at T3 takes longer than the whole watch. One look is not "stayed up".
+        self.ready()
+        self.write('/log/t3-dies', '')
+        self.machine({**CONFIG, 'memoryMax': '4G'})
+        k.SETTLE = 1e-9
+        code, out = self.setup_run()
+        self.assertEqual(code, 1, out)
+        self.assertIn('T3 did not start or stay up (T3 is inactive)', out)
+
     def test_rerun_within_the_start_limit_still_restarts_t3(self):
         self.ready()
         self.write('/log/units/t3code-agents.service.limit', '')   # systemd: start request repeated too quickly
