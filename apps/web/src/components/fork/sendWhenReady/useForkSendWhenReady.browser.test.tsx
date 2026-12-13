@@ -9,6 +9,7 @@ import "~/index.css";
 import { act, render } from "../../../../test/render";
 import { resolveThreadSyncPhase } from "../../../threadSync";
 import { type ComposerThreadTarget, useComposerDraftStore } from "../../../composerDraftStore";
+import { ensureClientSettingsHydrated } from "../../../hooks/useSettings";
 import { ComposerBannerStack } from "../../chat/ComposerBannerStack";
 
 const state = vi.hoisted(() => ({ toast: vi.fn() }));
@@ -76,6 +77,8 @@ function Composer(props: Case & { readonly send: () => void }) {
 
 async function setup(target: ComposerThreadTarget, text: string) {
   state.toast.mockClear();
+  // Until the saved settings are read a send waits on them; these cases start after that.
+  await ensureClientSettingsHydrated();
   await act(() => useComposerDraftStore.getState().setPrompt(target, text));
   // A real send clears the draft; a refused one leaves it as it was.
   const send = vi.fn(() => useComposerDraftStore.getState().setPrompt(target, ""));
