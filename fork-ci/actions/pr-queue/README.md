@@ -1123,6 +1123,21 @@ the run waited for the new head, after a stopped run, or after a run that saw
 it armed again right before the update) is re-armed too, if its head holds the
 change read.
 
+"Holds the change read" is one answer, `pr_queue.carries`, that both the queue
+and the head check use: the head is the commit read, or the base merged into it
+(`holds`), or the read change rebased onto the base (`rebased`, owner 12-13). A
+head the head check passes is a head the queue re-arms; there is no second copy
+of the rule to drift.
+
+A `gh` call that gives no answer within `GH_SECONDS` (exit 124) is stuck, not
+failed: whether GitHub did it is unknown. After a stuck disarm, update or arm
+the queue reads the pull request back and goes on from what GitHub shows: an
+update that landed is checked as one, auto-merge that is on counts as armed. If
+the read shows nothing either, the plan stays on disk and the next run finishes
+it; a second run that still gets no clear answer comments once on the pull
+request and keeps the plan. A clock that ran out never removes the plan or
+leaves auto-merge off with a comment (owner 12-12).
+
 The plan is on disk, and that is why the runner rule above exists. It could
 live in a comment of the queue's own login instead (trusted by
 `viewerDidAuthor`, as the told notices are): the next run reads the review and
