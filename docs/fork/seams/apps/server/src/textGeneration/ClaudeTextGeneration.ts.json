@@ -1,0 +1,11 @@
+{
+  "why": "Announced, no model downgrade in text generation (fork issue 1666 item 2): `claude -p` for commit messages, titles and pull request text gets CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK from apps/server/src/fork/claudeModelDowngrade.ts, as the adapter's turns do, so a refusal there cannot fall back to another model. One import and one line that sets the switch on the environment before makeClaudeEnvironment reads it.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-13",
+    "added": [
+      "import * as Downgrade from \"../fork/claudeModelDowngrade.ts\"; // Fork: no model downgrade",
+      "environment = Downgrade.fallbackOffEnv(environment); // Fork: no model downgrade"
+    ]
+  }
+}
