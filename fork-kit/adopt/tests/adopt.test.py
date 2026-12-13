@@ -9,7 +9,7 @@ pinFiles references, and `check` naming each file whose pin disagrees with the i
 
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
-import contextlib, copy, io, json, os, subprocess, sys, tempfile, unittest, urllib.parse
+import contextlib, copy, io, json, os, subprocess, sys, tempfile, textwrap, unittest, urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
@@ -624,6 +624,75 @@ class ProjectTests(unittest.TestCase):
         (self.root / '.t3code').symlink_to(path.parent, target_is_directory=True)
         with self.assertRaisesRegex(adopt.TemplateError, 'symbolic link'):
             project.setup_plan(self.root, index)
+
+    def test_pin_workflow_runs_on_the_index_runner_labels(self):
+        def runner(index):
+            return [line.strip() for line in project.setup_plan(self.root, index)[0][project.PIN_WORKFLOW].splitlines()
+                    if line.strip().startswith('runs-on:')]
+        self.assertEqual(runner(self.index), ["runs-on: ['ubuntu-latest']"])
+        light = project.parse_index({**self.index, 'pinRunsOn': ['self-hosted', 'light']})
+        self.assertEqual(runner(light), ["runs-on: ['self-hosted', 'light']"])
+        for bad in ('', [], ['light', 'light'], 'light runner', ['light', 1], "x'y", 'x\n'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(adopt.TemplateError, 'pinRunsOn'):
+                project.parse_index({**self.index, 'pinRunsOn': bad})
+
+    def test_pin_workflow_git_credentials_stay_in_its_step(self):
+        # A self-hosted runner keeps its git config between jobs: the step's git must get GH_TOKEN from gh, skip
+        # a helper the runner already has, and write nothing.
+        text = project.pin_workflow(self.index['forkCi'])
+        self.assertNotIn('setup-git', text)
+        env = {key: value.strip("'") for key, value in
+               (line.strip().split(': ', 1) for line in text.splitlines() if line.strip().startswith('GIT_CONFIG_'))}
+        bin_dir, home = self.root / 'bin', self.root / 'home'
+        bin_dir.mkdir()
+        home.mkdir()
+        gh = bin_dir / 'gh'
+        gh.write_text('#!/bin/sh\n[ "$*" = "auth git-credential get" ] && printf "username=x\\npassword=%s\\n" "$GH_TOKEN"\n')
+        gh.chmod(0o755)
+        runner_config = home / 'runner.gitconfig'
+        runner_config.write_text('[credential]\n\thelper = "!printf password=leftover\\\\n #"\n')
+        before = runner_config.read_text()
+        result = subprocess.run(['git', 'credential', 'fill'], input='protocol=https\nhost=github.com\n\n', text=True,
+                                capture_output=True, env={**env, 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
+                                                          'HOME': str(home), 'GIT_CONFIG_GLOBAL': str(runner_config),
+                                                          'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
+                                                          'GH_TOKEN': 'step-token'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('password=step-token\n', result.stdout)
+        self.assertEqual((runner_config.read_text(), sorted(path.name for path in home.iterdir())),
+                         (before, ['runner.gitconfig']))
+
+    def run_pin_step(self, cases):
+        # Runs the generated step's script with bash, as its `shell: bash` says, and a stand-in for the updater.
+        text = project.pin_workflow(self.index['forkCi'])
+        self.assertIn('        shell: bash\n        run: |\n', text)
+        script = textwrap.dedent(text.rsplit('run: |\n', 1)[1])
+        bin_dir, config = self.root / 'bin', self.root / 'runner.gitconfig'
+        bin_dir.mkdir()
+        (bin_dir / 'python3').write_text('#!/bin/sh\necho updated\n')
+        (bin_dir / 'python3').chmod(0o755)
+        config.write_text('[credential "https://github.com"]\n\thelper = !/usr/bin/gh auth git-credential\n')
+        step = {key: value.strip("'") for key, value in
+                (line.strip().split(': ', 1) for line in text.splitlines() if line.strip().startswith('GIT_CONFIG_'))}
+        base = {**step, 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', 'HOME': str(self.root),
+                'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_NOSYSTEM': '1', 'GH_TOKEN': 'step-token'}
+        for name, change, code, output in cases:
+            with self.subTest(name):
+                settings = {key: value for key, value in {**base, **change}.items() if value is not None}
+                result = subprocess.run(['bash', '-e', '-c', script], cwd=self.root, env=settings, text=True,
+                                        capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(output, result.stdout)
+                self.assertEqual('updated' in result.stdout, code == 0)
+
+    def test_pin_workflow_stops_when_git_ignores_its_credential_settings(self):
+        # git before 2.31 does not read GIT_CONFIG_COUNT: leaving it out gives this git the same view.
+        self.run_pin_step((('read', {}, 0, 'updated'), ('ignored', {'GIT_CONFIG_COUNT': None}, 1, 'git 2.31 or newer')))
+
+    def test_pin_workflow_stops_without_its_token(self):
+        # GitHub passes a missing secret as '', which gh reads as not set: it would use the runner's own login.
+        self.run_pin_step((('empty', {'GH_TOKEN': ''}, 1, 'FORK_ADOPT_TOKEN'),
+                           ('unset', {'GH_TOKEN': None}, 1, 'FORK_ADOPT_TOKEN')))
 
     def test_pin_upgrade_preserves_unrelated_pins_and_updates_blob_ids(self):
         new = {**self.index['forkCi'], 'tag': 'ci/v20', 'sha': 'b' * 40}   # the old tag is a prefix of the new one
