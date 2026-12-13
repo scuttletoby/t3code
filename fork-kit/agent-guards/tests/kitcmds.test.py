@@ -860,12 +860,19 @@ class Precheck(Base):
 
 # fork-quickfix --------------------------------------------------------------------------------------------------
 
-# vp: `fmt PATHS` turns "ugly" into "pretty" in each file it is given (FAKE_FMT_FAIL: it edits, then fails, as a run
-# killed half-way leaves it); `install` as INSTALL.
+# vp: `fmt PATHS` turns "ugly" into "pretty" in each file it is given (then FAKE_FMT_FAIL: it fails; FAKE_FMT_KILL: it
+# kills fork-quickfix, as a machine stopping would; FAKE_FMT_DELETE=BARE: the PR's branch is deleted there meanwhile);
+# `install` as INSTALL, and it fails on a pnpm-lock.yaml that says "bad" (as --frozen-lockfile would).
 QUICKFIX_VP = INSTALL.replace("\nos.makedirs", "\nif sys.argv[1] == 'fmt':\n"
                               "    for f in [a for a in sys.argv[2:] if not a.startswith('-')]:\n"
                               "        t = open(f).read(); open(f, 'w').write(t.replace('ugly', 'pretty'))\n"
-                              "    sys.exit(1 if os.environ.get('FAKE_FMT_FAIL') else 0)\nos.makedirs", 1)
+                              "    if os.environ.get('FAKE_FMT_KILL'): os.kill(os.getppid(), 9)\n"
+                              "    if os.environ.get('FAKE_FMT_DELETE'):\n"
+                              "        import subprocess\n"
+                              "        subprocess.run(['git', '--git-dir', os.environ['FAKE_FMT_DELETE'], 'update-ref',"
+                              " '-d', 'refs/heads/feat'], check=True)\n"
+                              "    sys.exit(1 if os.environ.get('FAKE_FMT_FAIL') else 0)\n"
+                              "if 'bad' in open('pnpm-lock.yaml').read(): sys.exit(1)\nos.makedirs", 1)
 
 
 class Quickfix(Base):
@@ -896,9 +903,9 @@ class Quickfix(Base):
     def head(self, branch='feat'):
         return git('rev-parse', f'refs/heads/{branch}', cwd=self.bare)
 
-    def gh(self, state='OPEN', cross=False, oid=None):
-        view = {'url': 'https://github.com/o/r/pull/7', 'number': 7, 'state': state, 'headRefName': 'feat',
-                'headRefOid': oid or self.head(), 'baseRefName': 'main', 'isCrossRepository': cross}
+    def gh(self, state='OPEN', cross=False, oid=None, head='feat', base='main'):
+        view = {'url': 'https://github.com/o/r/pull/7', 'number': 7, 'state': state, 'headRefName': head,
+                'headRefOid': oid or self.head(head), 'baseRefName': base, 'isCrossRepository': cross}
         write(os.path.join(self.tmp, 'view.json'), json.dumps(view))
         self.fake('gh', f'''
 if sys.argv[1:3] == ['pr', 'view']:
@@ -916,6 +923,12 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
         return [c[2:] for c in self.calls('vp') if c[2] == 'fmt']
 
     def test_formats_only_the_pr_s_changed_files_then_commits_and_pushes_them(self):
+        os.symlink('../../outside.ts', os.path.join(self.dev, 'src/link.ts'))   # never formatted: it points outside
+        git('add', '-A', cwd=self.dev)
+        git('commit', '-q', '-m', 'a link', cwd=self.dev)
+        git('push', '-q', 'origin', 'feat', cwd=self.dev)
+        outside = write(os.path.join(self.work, 'outside.ts'), 'ugly, outside the clone\n')
+        self.gh()
         before = self.head()
         r = self.quickfix('--trailer', 'Co-Authored-By: A Bot <bot@example.invalid>')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -929,6 +942,8 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
         self.assertIn(f'pushed {self.head()[:9]} to feat (2 file(s) formatted): https://github.com/o/r/pull/7',
                       r.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.dest, '.git', kitcmds.QUICKFIX_PENDING)))
+        with open(outside) as f:
+            self.assertEqual(f.read(), 'ugly, outside the clone\n')
 
     def test_run_again_finds_nothing_to_format_and_pushes_nothing(self):
         self.assertEqual(self.quickfix().returncode, 0)
@@ -940,15 +955,53 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
         self.assertEqual(self.head(), head)
         self.assertEqual(len([c for c in self.calls('vp') if c[2] == 'install']), 1, 'the clone is reused')
 
-    def test_a_run_stopped_after_fmt_is_done_again_from_the_pr_head(self):
-        r = self.quickfix(env={'FAKE_FMT_FAIL': '1'})
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+    def test_a_run_killed_during_fmt_is_done_again_but_never_over_another_file_s_edit(self):
+        r = self.quickfix(env={'FAKE_FMT_KILL': '1'})
+        self.assertEqual(r.returncode, -9, r.stdout + r.stderr)
         self.assertEqual(self.pushed('src/a.ts'), 'ugly a', 'nothing pushed')
-        self.assertTrue(os.path.exists(os.path.join(self.dest, '.git', kitcmds.QUICKFIX_PENDING)))
+        write(os.path.join(self.dest, 'src/b.ts'), 'someone\'s work\n')   # not a file fmt got
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('did not make', r.stderr)
+        with open(os.path.join(self.dest, 'src/b.ts')) as f:
+            self.assertEqual(f.read(), 'someone\'s work\n')
+        git('checkout', '-q', '--', 'src/b.ts', cwd=self.dest)
         r = self.quickfix()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('a run stopped half-way', r.stdout)
+        self.assertIn('a run killed while fmt ran', r.stdout)
         self.assertEqual(self.pushed('src/a.ts'), 'pretty a')
+
+    def test_a_failed_fmt_undoes_its_changes_so_the_next_run_keeps_edits_made_after_it(self):
+        r = self.quickfix(env={'FAKE_FMT_FAIL': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(git('status', '--porcelain', '--untracked-files=no', cwd=self.dest), '')
+        write(os.path.join(self.dest, 'src/a.ts'), 'a fixed by hand\n')   # the syntax error fmt choked on
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        with open(os.path.join(self.dest, 'src/a.ts')) as f:
+            self.assertEqual(f.read(), 'a fixed by hand\n')
+        self.assertEqual(self.pushed('src/a.ts'), 'ugly a')
+
+    def test_an_install_that_failed_on_the_old_head_does_not_block_a_force_pushed_fix(self):
+        write(os.path.join(self.dev, 'pnpm-lock.yaml'), 'bad\n')
+        git('commit', '-q', '-am', 'a broken lockfile', cwd=self.dev)
+        git('push', '-q', 'origin', 'feat', cwd=self.dev)
+        self.gh()
+        self.assertNotEqual(self.quickfix().returncode, 0)
+        git('reset', '-q', '--hard', 'HEAD^', cwd=self.dev)      # the author drops it and force-pushes
+        write(os.path.join(self.dev, 'src/a.ts'), 'ugly a again\n')
+        git('commit', '-q', '-am', 'redone', cwd=self.dev)
+        git('push', '-q', '-f', 'origin', 'feat', cwd=self.dev)
+        self.gh()
+        r = self.quickfix()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.pushed('src/a.ts'), 'pretty a again')
+
+    def test_a_branch_deleted_while_fmt_ran_is_not_pushed_again(self):
+        r = self.quickfix(env={'FAKE_FMT_DELETE': self.bare})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('push refused', r.stderr)
+        self.assertEqual(git('branch', '--list', 'feat', cwd=self.bare), '')
 
     def test_an_unpushed_commit_of_its_own_is_dropped_and_a_moved_head_is_formatted_again(self):
         r = self.quickfix('--no-push')
@@ -1011,7 +1064,9 @@ sys.stderr.write('HTTP 404: Not Found\\n'); sys.exit(1)''')
         self.assertEqual(self.pushed('src/a.ts'), 'ugly a')
 
     def test_a_closed_or_outside_pr_and_a_wrong_call_are_refused_before_any_clone(self):
-        for kw, why in (({'state': 'MERGED'}, 'MERGED'), ({'cross': True}, 'another repository')):
+        git('push', '-q', 'origin', 'main:release', cwd=self.dev)
+        for kw, why in (({'state': 'MERGED'}, 'MERGED'), ({'cross': True}, 'another repository'),
+                        ({'head': 'main', 'base': 'release'}, 'default branch')):
             self.gh(**kw)
             r = self.quickfix()
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)

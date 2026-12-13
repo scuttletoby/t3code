@@ -500,15 +500,16 @@ Pipelines agents used to rebuild each time, several turns each, as one command (
   `vp fmt --check` (it writes nothing) and `vp lint`, and runs the fork checks; no tests, so no capacity check. A
   checked file with uncommitted changes fails: fmt and lint read the disk, not the commit. A stacked PR: `--base` its
   base branch. Exit 1 means CI would be red on one of these.
-- `fork-quickfix <pr> fmt`: for a formatting red, `vp fmt` on the files the pull request changes against its base,
-  one commit of them (`--trailer LINE` adds a line at its end, e.g. a co-author) and a plain fast-forward push to the
-  pull request's branch (never forced; `--no-push` stops after the commit). Only an open pull request whose branch is
-  in the repository (`-R`, by default the fork); it works in its own clone (`fork-clone`'s work folder,
-  `quickfix-<owner>-<repo>-<pr>`), never in the checkout you are in. A pull request rebased or force-pushed since an
-  earlier run is formatted again on its new head (commits once on its branch are dropped from the clone). Only the
-  pull request's own files are committed. Nothing to format is exit 0 and pushes nothing. The
-  repository's pre-commit hook is skipped for this commit: it would run the same fmt, and a lint red it finds is not
-  what a formatting commit fixes.
+- `fork-quickfix <pr> fmt`: for a formatting red, `vp fmt` on the files the pull request changes against its base, one
+  commit of them (`--trailer LINE` adds a line at its end, e.g. a co-author) and a plain fast-forward push to the pull
+  request's branch (never forced; `--no-push` stops after the commit). Only an open pull request whose branch is in the
+  repository (`-R`, by default the fork) and is not its default branch; it works in its own clone (`fork-clone`'s work
+  folder, `quickfix-<owner>-<repo>-<pr>`), never in the checkout you are in. A pull request rebased or force-pushed
+  since an earlier run is formatted again on its new head (commits once on its branch are dropped from the clone). Only
+  the pull request's own files are committed, never a link (fmt would rewrite what it points at). The push carries a
+  lease on the head it read, so a branch deleted or moved meanwhile is not pushed (exit 1). Nothing to format is exit 0
+  and pushes nothing. The repository's pre-commit hook is skipped for this commit: it would run the same fmt, and a lint
+  red it finds is not what a formatting commit fixes.
 
 COMMANDS.md is a state table that `facts` reads on every machine with the kit, after the configured ones, so
 `facts --index` and the session-start context list the commands with no setting ([FACTS.md](FACTS.md)).
@@ -520,12 +521,14 @@ and made again on the next run (a lock, `.<name>.lock`, keeps two runs for one n
 clone's `.git` (`fork-clone-pending`) until its install has finished makes the next run install again; another
 (`fork-clone-installed`) holds the sha256 of the `pnpm-lock.yaml` installed, so a branch with another lockfile is
 installed again (a clone from before that record installs once more). A
-`fork-precheck` stopped half-way has only formatted files in the working tree, as `vp fmt` would. `fork-quickfix`
-writes a marker (`fork-quickfix-pending` in its clone's `.git`) before fmt and removes it after the commit: the next
-run undoes the changes of a run stopped in between; an unpushed commit of its own (its subject is the command's) is
-dropped and the branch formatted again from the pull request's head, which also covers a push refused because the
-branch moved; changes or commits in that clone it did not make are left alone and refuse (exit 2). A branch that moved
-between `gh` reading it and the fetch is not touched (exit 1, run again). With no
+`fork-precheck` stopped half-way has only formatted files in the working tree, as `vp fmt` would. `fork-quickfix` writes
+a marker (`fork-quickfix-pending` in its clone's `.git`, naming the files fmt gets) before fmt and, whether fmt and the
+commit worked or not, undoes what is left uncommitted and removes it in that same run, so only a killed run leaves it:
+the next run undoes that run's changes to those files (a change to any other file refuses, exit 2; an edit to one of
+those files made after the kill is lost with them); an unpushed commit of its own (its subject is the command's) is
+dropped and the branch formatted again from the pull request's head, which also covers a push refused because the branch
+moved; changes or commits in that clone it did not make are left alone and refuse (exit 2). A branch that moved between
+`gh` reading it and the fetch is not touched (exit 1, run again). With no
 `t3-capacity` the tests run, with a note saying no capacity check was made.
 
 ## Tests
