@@ -30,6 +30,7 @@ if [[ "$1" == issue ]]; then
   case "$2" in
     list) cat "$api/issues" 2> /dev/null || true ;;
     create) echo "https://github.com/me/t3code/issues/9" ;;
+    view) cat "$api/issue_body" 2> /dev/null || true ;;
     edit) [[ ! -e "$api/fail_label" ]] || exit 1 ;;
   esac
   exit 0
@@ -896,6 +897,18 @@ plan
 check "plan: a conflict the net change has too still stops, naming the file" \
   eval '[[ -z "$(out action)" && "$(work_head)" == "$before" && ! -d "$root/work/.git/rebase-merge" ]] \
     && has "stopped at: [0-9a-f]* fork: seam at the end" "$root/report.md" && has "^    long.txt$" "$root/report.md"'
+# The rebase stops at the first patch that conflicts; the report names the files behind it too.
+new_upstream
+up_release v0.1.11 'echo base > one.txt && echo base > two.txt'
+new_fork v0.1.11
+fork_commit "fork: seam list" "printf '{\"files\":{\"one.txt\":{\"why\":\"test\",\"added\":[\"fork\"]},\"two.txt\":{\"why\":\"test\",\"added\":[\"fork\"]}}}' > .github/fork-seams.json"
+fork_commit "fork: one" 'printf "base\nfork\n" > one.txt'
+fork_commit "fork: two" 'printf "base\nfork\n" > two.txt'
+up_release v0.1.12 'printf "base\nupstream\n" > one.txt && printf "base\nupstream\n" > two.txt'
+plan
+check "plan: a conflict report lists the files that conflict behind the stop too, with their key" \
+  eval 'has "stopped at: [0-9a-f]* fork: one$" "$root/report.md" && has "conflicts with v0.1.12; 2" "$root/report.md" \
+    && has "^    two.txt$" "$root/report.md" && has "^<!-- fork-follow-conflicts: [0-9a-f]\{40\} -->$" "$root/report.md"'
 
 # Only a plain content conflict is resolved so. Any other kind still stops at the patch, although the
 # series takes its change back later and the net merge is clean: git can move such a file aside to
@@ -1580,6 +1593,21 @@ check "report: the new issue gets its labels" \
   has "gh issue edit https://github.com/me/t3code/issues/9 --repo me/t3code --add-label type:ops,size:medium,area:release" "$root/api/calls"
 check "report: a repository without the labels still gets its issue" \
   eval 'reset_api true; touch "$root/api/fail_label"; report ACTION= PLAN_RESULT=failure; failed_run && has "Opened https://github.com/me/t3code/issues/9. Could not label it." "$root/summary.md"'
+# A rebase conflict: one prio:high issue whose text is the newest report, and a comment only when the
+# set of conflicting files changed.
+echo "<!-- fork-follow-conflicts: aaa111 -->" >> "$root/reports/plan.md"
+reset_api true
+echo 7 > "$root/api/issues"
+echo "<!-- fork-follow-conflicts: aaa111 -->" > "$root/api/issue_body"
+report ACTION= PLAN_RESULT=failure
+check "report: the same conflict on the next night updates the open issue, prio:high, without a comment or a second issue" \
+  eval 'failed_run && has "gh issue edit 7 --repo me/t3code --body-file" "$root/api/calls" && has "gh issue edit 7 --repo me/t3code --add-label prio:high" "$root/api/calls" \
+    && hasnt "issue comment" "$root/api/writes" && hasnt "issue create" "$root/api/writes"'
+echo "<!-- fork-follow-conflicts: bbb222 -->" > "$root/api/issue_body"
+report ACTION= PLAN_RESULT=failure
+check "report: a conflict in other files comments on the open issue" \
+  eval 'failed_run && has "issue comment" "$root/api/writes" && hasnt "issue create" "$root/api/writes"'
+echo "Rebasing the series from v0.1.9 onto v0.1.10 stopped at: abc fork: x" > "$root/reports/plan.md"
 reset_api false
 report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
 check "report: a stopped plan whose upstream commit is not kept says so" has "Upstream commit of v0.1.10 not kept\*\*" "$root/summary.md"
