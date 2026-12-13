@@ -1610,14 +1610,20 @@ class Queue:
         may = ('GitHub may keep it blocked on that run. The queue cannot tell this from another merge requirement '
                '(such as an approving review a ruleset wants)')
         for check in sorted(alone):
-            # A commit status (a job of the project posts it, as a head check may be) has no run to re-run at all.
+            # A commit status has no run to re-run at all. The rollup keeps only the newest status of a context, so an
+            # older failed one is seen beside a newer green check run of its name, never beside a newer status. Its page
+            # is its poster's choice: one the lens reader could take for a lens field is left out (no_lens_text).
             status = all(c.get('__typename') == 'StatusContext' for c in reds[check])
-            page = next((c['targetUrl'] for c in reds[check] if status
-                         and re.match(r'https://[^\s]+$', c.get('targetUrl') or '')), None)
+            page = next((url for url in (c.get('targetUrl') or '' for c in reds[check] if status)
+                         if re.fullmatch(r'https://\S+', url) and lens.no_lens_text(url, True) == url), None)
             if status:
                 how = (f'{check} is a commit status that a job of the project posts on the head, not an Actions run, '
                        'so there is nothing to re-run: run the job that posts it again on this head'
                        + (f' (the failed status links {page})' if page else '') + ', or push')
+            elif check == self.cfg.head_check and all(c.get('workflowName') for c in reds[check]):
+                # A job of the project's own workflow (head-check in a plain job): the gate App's check names no workflow
+                how = ('The queue never re-runs the head check itself: re-run it by hand (Actions, "Re-run failed '
+                       'jobs"; it reads the pull request again) or push')
             elif check == self.cfg.head_check:
                 how = ('The head gate refuses a re-run of its own run, so the queue re-runs nothing: push (the gate '
                        'then judges the new head)')

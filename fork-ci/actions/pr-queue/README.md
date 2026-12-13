@@ -924,10 +924,13 @@ why on the pull request, once per head, check and reason, and passed over (with
   cannot be read or written asks for nothing. A re-run GitHub refuses (the
   token needs `actions: write` for it), or an old failure with no such run, is
   only said: the notice tells to re-run it by hand or push, and to check the
-  pull request's other merge requirements. A required check that is a commit
-  status (a job of the project posts it on the head) has no run to re-run: its
-  notice says to run that job again on the head or push, and links the failed
-  status's `https://` page. An old failure whose run the queue
+  pull request's other merge requirements. A `head_check` that is a plain Actions
+  job (no gate App) is told to be re-run by hand or pushed, never that the gate
+  refuses it. An older failed commit status (GitHub lists only the newest one of
+  a name, so this is one with a newer green check run of that name) has no run
+  to re-run: its notice says to run the job that posts it again on the head or
+  push, and names its `https://` page, unless that page could read as a lens
+  field. An old failure whose run the queue
   already re-ran is not told again. The re-run's own run then holds the queue
   like any running check.
 

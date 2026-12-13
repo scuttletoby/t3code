@@ -13,13 +13,17 @@ nothing.
 
 ## After ci/v14
 
-### pr-queue: an older failed commit status is not told to re-run a workflow (#1709)
+### pr-queue: the right way out for an older failed head check or commit status (#1709)
 
-When GitHub kept an up-to-date pull request blocked on an older failed run of a required check that is a commit
-status (one a job of the project posts on the head), the queue's notice said to re-run it in Actions ("Re-run failed
-jobs"), which has no run for a status. The notice now says the status comes from the project's own job, to run that job
-again on the head or push, and links the failed status's page (an `https://` target URL only), which `notify_command`
-gets as its link too.
+When GitHub kept an up-to-date pull request blocked on an older failed run of a required check, the queue's notice gave
+the wrong way out for two kinds of check. Nothing that merges, holds or is re-run changes:
+
+- A `head_check` that is a plain Actions job (no `head_check_app`) was told that the head gate refuses a re-run. The
+  notice now says to re-run it by hand in Actions or push.
+- A failed commit status with a newer green check run of the same name was told to re-run it in Actions, which has no
+  run for a status. The notice now says to run the project's job that posts it again on the head, or push, and names the
+  status's `https://` page. `notify_command` gets that page as its link only when it is a page of the repository on
+  github.com, else the pull request, as for every notice.
 
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
