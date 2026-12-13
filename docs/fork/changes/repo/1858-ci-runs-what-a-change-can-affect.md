@@ -1,0 +1,5 @@
+- Change: CI runs only what a pull request's change can affect: one tooling job that is skipped when no tooling test reads a changed file, the secret scan's own tests only for a change of the scanner, the server tests only for files the change reaches (by imports, or by a file they open by path), the Android build only with the label `fork:merge-ready`. Fork tests daily runs everything on main.
+- Why: GitHub limits the fork's CI compute; most of it found nothing.
+- Setting: repository variable `FORK_CI_TOOLING_SELECT` (`off` runs every tooling test on every pull request)
+- Default: on
+- PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858), [#1972](https://github.com/scuttletoby/t3code/pull/1972)

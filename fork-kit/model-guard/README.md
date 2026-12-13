@@ -745,9 +745,8 @@ effort option ids from `apps/server/src/usage/UsagePacingGate.ts`, the ultracode
 with the effort `ultracode` and one without) with its cache path and shape in `ModelManifest.ts`, Claude's effort and
 true/false ids in `apps/server/src/claudeModelOptions.ts`, and each built-in driver (`builtInDrivers.ts`), its kind
 and the file where it reads its effort (#629), failing on any entry of the list it cannot read (a spread, a call),
-and that T3's bundled list has option lists only for Claude models. The fork's CI checks out only the T3 files these tests read; three jobs
-of `.github/workflows/fork-tests.yml` (`workflows`, `action_tests` and `kit_tests`) each have a sparse list that
-names them.
+and that T3's bundled list has option lists only for Claude models. The fork's CI checks out only the T3 files these tests read; two jobs
+of `.github/workflows/fork-tests.yml` (`workflows` and `tooling_tests`) each have a sparse list that names them.
 
 `python3 -I -B fork-kit/model-guard/tests/install.test.py`: the installer and the self-check on a fake host in a
 temporary folder, no root: a fresh install and an upgrade stopped after each step, a first install without a

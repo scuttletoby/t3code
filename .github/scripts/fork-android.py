@@ -47,7 +47,8 @@ class Refused(Exception):
 
 
 def plan(event, ref, sha, main_tip=None, now=None):
-    """The build's numbers. A dispatch builds the current tip of main only; a pull request builds its head.
+    """The build's numbers. A dispatch builds the current tip of main only, the daily run main's commit
+    it started on, a pull request its head.
 
     `main_tip` is main's tip read when the plan runs, not when the run was made: "re-run all jobs" of an
     old dispatch keeps the old commit but gets a new, higher version code, which phones would install as
@@ -61,6 +62,9 @@ def plan(event, ref, sha, main_tip=None, now=None):
         if sha != main_tip:
             raise Refused(f"commit {sha} is not the tip of main ({main_tip or 'unknown'}): dispatch a new run "
                           "on main instead of re-running an old one")
+    elif event == "schedule":   # signed with a key thrown away with the run: no phone can take it as an update
+        if ref != "refs/heads/main":
+            raise Refused(f"the daily run builds main only, not {ref or '(no ref)'}")
     elif event != "pull_request":
         raise Refused(f"event {event or '(none)'} does not build the phone app")
     now = now or datetime.datetime.now(datetime.timezone.utc)

@@ -140,33 +140,33 @@ class RedCheck(unittest.TestCase):
         self.assertNotEqual(differences(plan, text), ([], []))
 
     def test_a_new_call_in_the_workflow(self):
-        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls\n"
         self.assertEqual(self.text.count(at), 1)
         extra = at + ("      - name: More\n        env:\n          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n"
                       "        run: node .github/scripts/fork-ci-tests.cjs --run x.test.py\n")
         self.assertDiffers(self.plan, self.text.replace(at, extra))
 
     def test_changed_args_in_the_workflow(self):
-        at = 'fork-ci-tests.cjs fork-ci/ .github/scripts/fork-fleet-walls'
+        at = 'fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls'
         self.assertEqual(self.text.count(at), 1)
-        self.assertDiffers(self.plan, self.text.replace(at, 'fork-ci-tests.cjs fork-ci/'))
+        self.assertDiffers(self.plan, self.text.replace(at, 'fork-ci-tests.cjs fork-kit/ fork-ci/'))
 
     def test_another_shard_count(self):
         # The kit job sharded in the workflow alone: its name, matrix and shard env, but not the plan.
         sharded = (self.text
-                   .replace('    name: Fork kit tests\n', '    name: Fork kit tests ${{ matrix.shard }}\n')
+                   .replace('    name: Fork tooling tests\n', '    name: Fork tooling tests ${{ matrix.shard }}\n')
                    .replace('    timeout-minutes: 120\n    steps:\n      # The same files as in `workflows`',
                             '    timeout-minutes: 120\n    strategy:\n      matrix:\n        shard: [1, 2]\n'
                             '    steps:\n      # The same files as in `workflows`')
-                   .replace('      - name: Fork kit tests\n        env:\n',
-                            '      - name: Fork kit tests\n        env:\n'
+                   .replace('      - name: Fork kit, action and fleet walls tests\n        env:\n',
+                            '      - name: Fork kit, action and fleet walls tests\n        env:\n'
                             '          FORK_CI_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}\n'))
         self.assertEqual(len(workflow_calls(sharded)), len(workflow_calls(self.text)))
         self.assertDiffers(self.plan, sharded)
 
     def test_a_renamed_step_or_job(self):
-        self.assertDiffers(self.plan, self.text.replace('- name: Fork kit tests\n', '- name: Kit tests\n'))
-        self.assertDiffers(self.plan, self.text.replace('    name: Fork kit tests\n', '    name: Kit\n'))
+        self.assertDiffers(self.plan, self.text.replace('- name: Fork kit, action and fleet walls tests\n', '- name: Kit tests\n'))
+        self.assertDiffers(self.plan, self.text.replace('    name: Fork tooling tests\n', '    name: Kit\n'))
 
     def test_a_part_only_in_the_plan(self):
         plan = copy.deepcopy(self.plan)
@@ -174,7 +174,7 @@ class RedCheck(unittest.TestCase):
         self.assertDiffers(plan, self.text)
 
     def test_a_call_this_test_cannot_read_is_an_error(self):
-        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls\n"
         for run in ('        run: node .github/scripts/fork-ci-tests.cjs a/ && '
                     'node .github/scripts/fork-ci-tests.cjs b/\n',
                     '        run: cd x && node .github/scripts/fork-ci-tests.cjs fork-kit/\n',
@@ -183,7 +183,7 @@ class RedCheck(unittest.TestCase):
                 workflow_calls(self.text.replace(at, run))
 
     def test_another_spelling_of_the_call_is_an_error(self):
-        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls\n"
         for run in ('node ./.github/scripts/fork-ci-tests.cjs fork-kit/', 'node  .github/scripts/fork-ci-tests.cjs fork-kit/',
                     'node --no-warnings .github/scripts/fork-ci-tests.cjs fork-kit/',
                     'node .github/scripts/fork-ci-tests.cjsx fork-kit/'):
@@ -191,15 +191,15 @@ class RedCheck(unittest.TestCase):
                 workflow_calls(self.text.replace(at, f'        run: {run}\n'))
 
     def test_a_setting_that_changes_the_call_is_an_error(self):
-        at = "      - name: Fork kit tests\n        env:\n"
+        at = "      - name: Fork kit, action and fleet walls tests\n        env:\n"
         self.assertEqual(self.text.count(at), 1)
         for extra in ("        working-directory: fork-kit\n", "        if: false\n", "        shell: sh\n"):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
-                workflow_calls(self.text.replace(at, "      - name: Fork kit tests\n" + extra + "        env:\n"))
+                workflow_calls(self.text.replace(at, "      - name: Fork kit, action and fleet walls tests\n" + extra + "        env:\n"))
         with self.assertRaises(ValueError):
             workflow_calls(self.text.replace(at, at + "          NODE_OPTIONS: --inspect\n"))
         rec = "          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n"
-        call = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        call = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls\n"
         sel = "          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}\n"
         self.assertEqual(self.text.count(rec + sel + call), 1)
         with self.assertRaises(ValueError):
@@ -212,7 +212,7 @@ class RedCheck(unittest.TestCase):
         self.assertEqual(len(workflow_calls(self.text.replace(rec + sel + call, rec + call))), len(workflow_calls(self.text)))
 
     def test_env_or_defaults_of_the_job_or_the_workflow_is_an_error(self):
-        at = "    name: Fork kit tests\n"
+        at = "    name: Fork tooling tests\n"
         self.assertEqual(self.text.count(at), 1)
         for extra in ("    env:\n      CI: x\n", "    defaults:\n      run:\n        shell: sh\n",
                       "    container: node:24\n", "    services:\n      db:\n        image: x\n"):
@@ -223,7 +223,7 @@ class RedCheck(unittest.TestCase):
                 workflow_calls(self.text.replace("\njobs:\n", f"\n{extra}jobs:\n", 1))
 
     def test_words_before_a_lane_call(self):
-        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/\n"
+        at = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls\n"
         self.assertDiffers(self.plan, self.text.replace(at, at.replace('run: node', 'run: CI=1 node')))
         heavy = 'XDG_RUNTIME_DIR="/run/user/$(id -u)" node .github/scripts/fork-ci-tests.cjs --run fork-kit/heavy'
         self.assertEqual(self.text.count(heavy), 1)       # a part left to Actions may have them

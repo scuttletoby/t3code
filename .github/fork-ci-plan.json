@@ -20,25 +20,17 @@
       "why": "runs as root"
     },
     {
-      "name": "action",
-      "job": "action_tests",
-      "check": "Fork action and fleet walls tests",
-      "step": "Fork action and fleet walls tests",
-      "args": ["fork-ci/", ".github/scripts/fork-fleet-walls"],
-      "lane": true
-    },
-    {
-      "name": "kit",
-      "job": "kit_tests",
-      "check": "Fork kit tests",
-      "step": "Fork kit tests",
-      "args": ["fork-kit/"],
+      "name": "tooling",
+      "job": "tooling_tests",
+      "check": "Fork tooling tests",
+      "step": "Fork kit, action and fleet walls tests",
+      "args": ["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"],
       "lane": true
     },
     {
       "name": "gh-apps-root",
-      "job": "kit_root_tests",
-      "check": "Fork kit tests as root",
+      "job": "tooling_tests",
+      "check": "Fork tooling tests",
       "step": "gh-apps kit as root",
       "args": ["--run", "fork-kit/gh-apps/tests/root.test.py"],
       "lane": false,
@@ -46,8 +38,8 @@
     },
     {
       "name": "heavy",
-      "job": "kit_root_tests",
-      "check": "Fork kit tests as root",
+      "job": "tooling_tests",
+      "check": "Fork tooling tests",
       "step": "heavy kit with a real systemd user manager",
       "args": ["--run", "fork-kit/heavy/tests/heavy.test.py"],
       "lane": false,
