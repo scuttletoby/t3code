@@ -259,16 +259,20 @@ class Guard(unittest.TestCase):
         self.blocked(session='s2')                             # another session: its own count starts at one
         self.assertIn('ESCALATED', self.stop(active=True)['systemMessage'])
 
-    def fake_proc(self, chain):
-        """A /proc of the hook's own process (this test's pid) and the given ancestors [(pid, comm, environ)]."""
+    def fake_proc(self, chain, started=0):
+        """A /proc of the hook's own process (this test's pid) and the given ancestors [(pid, comm, environ)]; each
+        process started `started` seconds after boot, and the machine booted at the epoch."""
         proc = os.path.join(self.root, 'proc')
+        os.makedirs(proc, exist_ok=True)
+        with open(os.path.join(proc, 'stat'), 'w') as f:
+            f.write('cpu 0 0 0\nbtime 0\n')
         rows = [(os.getpid(), 'python3', {'T3CODE_THREAD_ID': THREAD, 'CLAUDECODE': '1'})] + chain
         for i, (pid, comm, env) in enumerate(rows):
             d = os.path.join(proc, str(pid))
             os.makedirs(d)
             ppid = rows[i + 1][0] if i + 1 < len(rows) else 1
             with open(os.path.join(d, 'stat'), 'w') as f:
-                f.write(f'{pid} ({comm}) S {ppid} 0 0')
+                f.write(f'{pid} ({comm}) S {ppid} 0 0' + ' 0' * 15 + f' {int(started * os.sysconf("SC_CLK_TCK"))}')
             with open(os.path.join(d, 'comm'), 'w') as f:
                 f.write(comm + '\n')
             with open(os.path.join(d, 'cmdline'), 'wb') as f:
@@ -277,10 +281,11 @@ class Guard(unittest.TestCase):
                 f.write(b''.join(f'{k}={v}'.encode() + b'\0' for k, v in env.items()))
         return proc
 
-    def decide_in(self, proc):
+    def decide_in(self, proc, **event):
         self.config(repo=None, author=None)
         env = {'HOME': self.home, 'T3CODE_THREAD_ID': THREAD}
-        return guard.decide({'session_id': 's1', 'stop_hook_active': False}, env, paths=guard.Paths(env, proc=proc))
+        return guard.decide(dict({'session_id': 's1', 'stop_hook_active': False}, **event), env,
+                            paths=guard.Paths(env, proc=proc))
 
     def test_a_claude_session_started_inside_the_thread_is_not_judged(self):
         self.ledger('- [ ] the orchestrator item\n')
@@ -322,6 +327,90 @@ class Guard(unittest.TestCase):
         self.ledger('- [ ] read it | wake: bg:b7x9k2\n')
         self.assertIn('bg b7x9k2 has ended and its result is in this conversation',
                       self.blocked(transcript=transcript))
+
+    def in_process_agents(self, agents, started=100):
+        """A session whose in-process agents are {id: (meta file entries, seconds since it last wrote)}, under a Claude
+        Code process that started `started` seconds ago: (its /proc, its transcript)."""
+        session = os.path.join(self.root, 'project', 's1')
+        os.makedirs(os.path.join(session, 'subagents'))
+        now = time.time()
+        for ref, (meta, age) in agents.items():
+            path = self.agent_meta(ref)
+            with open(path, 'w') as f:
+                json.dump(dict({'requestShape': 'background'}, **meta), f)
+            os.utime(path, (now - age,) * 2)
+        open(session + '.jsonl', 'w').close()
+        top = {'T3CODE_THREAD_ID': THREAD}
+        return self.fake_proc([(900, 'sh', dict(top, CLAUDECODE='1')), (903, 'claude', top),
+                               (904, 'node-MainThread', {})], started=now - started), session + '.jsonl'
+
+    def agent_meta(self, ref):
+        return os.path.join(self.root, 'project', 's1', 'subagents', f'agent-{ref}.meta.json')
+
+    def assert_no_longer_runs(self, out, ref):
+        self.assertIn(f'bg {ref} is an in-process agent of this session that no longer runs', (out or {}).get('reason', ''))
+
+    def test_a_bg_wake_naming_an_in_process_agent_lives_while_it_runs_in_this_process(self):
+        proc, transcript = self.in_process_agents(
+            {'a1running': ({}, 0), 'a2restart': ({}, 1000), 'a3finished': ({'finished': True}, 0)})
+        self.ledger('- [ ] read the lens | wake: bg:a1running\n')
+        self.assertIsNone(self.decide_in(proc, transcript_path=transcript))
+        self.ledger('- [ ] read the lens | wake: bg:a1running\n- [ ] old | wake: bg:a2restart\n'
+                    '- [ ] done | wake: bg:a3finished\n')
+        out = self.decide_in(proc, transcript_path=transcript)
+        self.assertNotIn('a1running', out['reason'])
+        for ref in ('a2restart', 'a3finished'):     # written before this process started, or finished
+            self.assert_no_longer_runs(out, ref)
+
+    def test_a_stopped_in_process_agent_is_no_live_wake(self):
+        agents = {'a1stopped': {'stoppedByUser': True}, 'a2swept': {'sweptByStop': True},
+                  'a3both': {'stoppedByUser': True, 'sweptByStop': True}}
+        proc, transcript = self.in_process_agents({ref: (meta, 0) for ref, meta in agents.items()})
+        for ref in agents:
+            with self.subTest(ref):
+                self.ledger(f'- [ ] read the lens | wake: bg:{ref}\n')
+                self.assert_no_longer_runs(self.decide_in(proc, transcript_path=transcript), ref)
+
+    def test_an_in_process_agent_stopped_right_after_a_stop_is_no_live_wake(self):
+        proc, transcript = self.in_process_agents({'a1running': ({}, 0)})
+        self.ledger('- [ ] read the lens | wake: bg:a1running\n')
+        self.assertIsNone(self.decide_in(proc, transcript_path=transcript))
+        with open(self.agent_meta('a1running'), 'w') as f:
+            json.dump({'stoppedByUser': True}, f)
+        self.assert_no_longer_runs(self.decide_in(proc, transcript_path=transcript), 'a1running')
+
+    def test_a_stopped_in_process_agent_a_process_still_names_is_no_live_wake(self):
+        proc, transcript = self.in_process_agents({'a1stopped': ({'stoppedByUser': True}, 0)})
+        os.makedirs(os.path.join(proc, '950'))
+        with open(os.path.join(proc, '950', 'cmdline'), 'wb') as f:
+            f.write(b'tail\0-f\0/tmp/tasks/a1stopped.output\0')
+        self.ledger('- [ ] read the lens | wake: bg:a1stopped\n')
+        self.assert_no_longer_runs(self.decide_in(proc, transcript_path=transcript), 'a1stopped')
+
+    def test_an_end_notice_far_back_in_the_transcript_ends_an_in_process_agent(self):
+        proc, transcript = self.in_process_agents({'a1ended': ({}, 0)})
+        notice = json.dumps({'message': '<task-notification><task-id>a1ended</task-id></task-notification>'}) + '\n'
+        with open(transcript, 'w') as f:
+            f.write(notice)
+            for _ in range(5):
+                f.write(json.dumps({'message': 'k' * (1 << 20)}) + '\n')
+        self.ledger('- [ ] read the lens | wake: bg:a1ended\n')
+        self.assertIn('bg a1ended has ended and its result is in this conversation',
+                      (self.decide_in(proc, transcript_path=transcript) or {}).get('reason', ''))
+
+    def test_an_unreadable_transcript_makes_no_in_process_agent_a_live_wake(self):
+        proc, transcript = self.in_process_agents({'a1running': ({}, 0)})
+        self.ledger('- [ ] read the lens | wake: bg:a1running\n')
+        os.unlink(transcript)
+        self.assert_no_longer_runs(self.decide_in(proc, transcript_path=transcript), 'a1running')
+
+    def test_an_in_process_agent_that_wrote_just_before_a_quick_restart_is_no_live_wake(self):
+        # /proc gives the boot time in whole seconds: the computed start can be up to a second too early
+        proc, transcript = self.in_process_agents({'a1before': ({}, 99.5), 'a2after': ({}, 98)}, started=100)
+        self.ledger('- [ ] new | wake: bg:a2after\n')
+        self.assertIsNone(self.decide_in(proc, transcript_path=transcript))
+        self.ledger('- [ ] old | wake: bg:a1before\n')
+        self.assert_no_longer_runs(self.decide_in(proc, transcript_path=transcript), 'a1before')
 
     def test_gh_down_warns_and_is_asked_once_a_minute(self):
         self.prs([42])
