@@ -1,18 +1,13 @@
 {
-  "why": "The work panel's `fork.workPanel` handler (fork issue 1136) is one line that hands the request to the fork file fork/workPanel/workPanel.ts, which reads its own service only if it is there, so upstream's handler requirements and ws tests do not change. The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change. The MCP profile facts handler `fork.mcpProfileFacts` (fork issue 875) is one line that hands the request to the fork file fork/mcpProfileFacts.ts, which reads each store it needs only if it is there, so upstream's handler requirements and ws tests do not change. Announced (#1469, per-account thread rules): one import and one Layer.provide just before upstream's SqlClient line in the /ws connection layers wrap the settings service the handlers get, so each save first drops the rules of threads that no longer exist (fork/accountThreadRulesPrune.ts, one query on the projection's thread table through the route's own SQL client); upstream's settings handler does not change.",
+  "why": "The work panel's `fork.workPanel` handler (fork issue 1136) is one line that hands the request to the fork file fork/workPanel/workPanel.ts, which reads its own service only if it is there, so upstream's handler requirements and ws tests do not change. The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change. The MCP profile facts handler `fork.mcpProfileFacts` (fork issue 875) is one line that hands the request to the fork file fork/mcpProfileFacts.ts, which reads each store it needs only if it is there, so upstream's handler requirements and ws tests do not change. A save of accountThreadRules drops the rules of deleted threads (fork/accountThreadRulesPrune.ts): one import and one layer line in the /ws route's connection layers that wraps the settings service the handlers get, reading which threads exist with the SQL client the next upstream line gives, so the settings handler and server.ts do not change.",
   "added": [
     "import * as ForkWorkPanel from \"./fork/workPanel/workPanel.ts\"; // Fork (work panel)",
     "\"fork.workPanel\": (input) => ForkWorkPanel.read(input), // Fork (work panel)",
     "import * as ForkFleetUsage from \"./fork/fleetUsage/fleetUsage.ts\"; // Fork (fleet usage)",
     "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)",
     "import * as ForkMcpProfileFacts from \"./fork/mcpProfileFacts.ts\"; // Fork (MCP profile facts)",
-    "\"fork.mcpProfileFacts\": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)"
-  ],
-  "announced": {
-    "since": "2026-11-30",
-    "added": [
-      "import * as AccountThreadRulesPrune from \"./fork/accountThreadRulesPrune.ts\"; // Fork",
-      "Layer.provide(AccountThreadRulesPrune.layerPruningSettings), // Fork: settings saves"
-    ]
-  }
+    "\"fork.mcpProfileFacts\": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)",
+    "import * as AccountThreadRulesPrune from \"./fork/accountThreadRulesPrune.ts\"; // Fork",
+    "Layer.provide(AccountThreadRulesPrune.layerPruningSettings), // Fork: settings saves"
+  ]
 }
