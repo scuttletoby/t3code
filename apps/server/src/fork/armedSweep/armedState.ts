@@ -3,7 +3,7 @@
  * pull request, head and reason) and wakes pending (written before the send). A bad file reads as
  * empty; one of a newer build as `newer`, never overwritten.
  */
-import type { Tracked } from "./armedJudge.ts";
+import { type JudgedPush, PUSHES_KEPT, type Tracked } from "./armedJudge.ts";
 
 export const STATE_VERSION = 1;
 export const STATE_FILE = "fork-armed-sweep.json";
@@ -40,6 +40,21 @@ const isTime = (value: unknown): value is number =>
 const isTimeOrNull = (value: unknown): value is number | null => value === null || isTime(value);
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
+/** Added after the first files were written: absent reads as none, a bad entry is dropped alone. */
+function pushesOf(raw: unknown): ReadonlyArray<JudgedPush> {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .flatMap((entry): JudgedPush[] =>
+      isRecord(entry) &&
+      isText(entry.head) &&
+      (entry.result === "green" || entry.result === "red") &&
+      Array.isArray(entry.failures)
+        ? [{ head: entry.head, result: entry.result, failures: entry.failures.filter(isText) }]
+        : [],
+    )
+    .slice(-PUSHES_KEPT);
+}
+
 function trackedOf(raw: unknown): Tracked | null {
   if (!isRecord(raw)) return null;
   const { id, repository, number, url, title, head, notGreenSince, offSince } = raw;
@@ -75,6 +90,7 @@ function trackedOf(raw: unknown): Tracked | null {
     failedAt,
     rerunSince,
     missingSince,
+    pushes: pushesOf(raw.pushes),
   };
 }
 

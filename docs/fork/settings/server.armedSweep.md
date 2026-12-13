@@ -18,7 +18,16 @@ that owns it within 10 minutes, once per head, with nothing registered.
   - `red`: every check ended and one failed, `rerunGraceMinutes` (default 12) after the last failure
     ended, so the fork-ci re-run ([fork-ci-rerun.md](../../../.github/fork-ci-rerun.md), every 10
     minutes) has had its one try ([#160](https://github.com/scuttletoby/t3code/issues/160)); a
-    re-run starts the checks again, which is not red. Use 0 in a project without that re-run;
+    re-run starts the checks again, which is not red. Use 0 in a project without that re-run.
+    When the pull request goes round in circles, its red wake says so and why: the same check red
+    on 3 pushes in a row, or 3 pushes since its best head with no fewer failed checks (the loop
+    detector of [#860](https://github.com/scuttletoby/t3code/issues/860); a green head starts the
+    count again, and a re-run's result replaces its head's). The wake asks for the cause found by
+    hand or a new approach, not another fix round like the last ones. A check in
+    `aggregateChecks` (default `["fork-ci-result"]`, a job that needs every other job, so it fails
+    with any of them) is left out of a head's failures while another check failed on it too, so
+    3 red pushes that each fail a different job are not one failure; it counts when it is all that
+    failed. `[]` counts every check;
   - `stalled`: not green (checks pending, or none) for `stallMinutes` (default 30) on one head; a
     re-run after a failure gets its own `stallMinutes`, counted from the sweep that first saw it
     running, so a flaky first run is never `stalled` while its one re-run runs;
@@ -31,7 +40,8 @@ that owns it within 10 minutes, once per head, with nothing registered.
   ([#162](https://github.com/scuttletoby/t3code/issues/162)); with `linked` (default) it is left out.
 - Delivery: one message per thread per sweep, all its pull requests in it, queued after the
   thread's current run and through the agent slot gate. Once per pull request, head and reason, and
-  at most `maxWakesPerHead` (default 3) per head; a new head starts again. No slot, a send error, or
+  at most `maxWakesPerHead` (default 3) per head; a new head starts again (a pull request whose
+  head is capped stays followed, its pushed heads kept for the loop check). No slot, a send error, or
   no thread to send to: asked again next sweep. A `closed` or `disarmed` pull request stays followed
   until that wake is sent (or the cap holds it), so it is never lost. A send the engine rejected is
   sent again with a new id, at most 3 tries, then given up (logged).
@@ -41,7 +51,9 @@ that owns it within 10 minutes, once per head, with nothing registered.
   `project` every one of the caller's project.
 - `dry`: the same lists and a log line for each wake it would send; it sends nothing and marks
   nothing sent, so turning it `on` sends what is due then.
-- State: `fork-armed-sweep.json` in the server's state directory, written atomically. A wake is
+- State: `fork-armed-sweep.json` in the server's state directory, written atomically. Each
+  followed pull request keeps its last 10 heads whose checks all ended (green, or red and which
+  checks failed), for the loop check above; a file without them starts that count empty. A wake is
   written as pending before its send and settled from the engine's receipt after, so a sweep that
   stops half-way neither loses nor repeats one. A missing or unreadable file starts empty (a red
   already there wakes once); a file of a newer T3 stops the sweep and is never overwritten. A
@@ -51,5 +63,5 @@ that owns it within 10 minutes, once per head, with nothing registered.
   (`serve --hold-work`) does not sweep.
 
 In `settings.json`: `"armedSweep": { "mode": "dry", "scope": "linked" }`. A mode other than `dry`
-or `on` reads as off, a scope other than `all` as `linked`, a bad number as its default; a save
-with a bad value is refused.
+or `on` reads as off, a scope other than `all` as `linked`, a bad number or check list as its
+default; a save with a bad value is refused.

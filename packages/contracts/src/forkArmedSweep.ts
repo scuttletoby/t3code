@@ -34,6 +34,12 @@ const DEFAULTS = {
   rerunGraceMinutes: 12,
   /** At most this many wake-ups per pull request head, whatever the reasons. */
   maxWakesPerHead: 3,
+  /**
+   * Checks that fail whenever another check fails (a job that needs every other job), so they say
+   * nothing about which failure it is: the loop check leaves them out of a red head's failures
+   * while another check failed on it too (issue 860). `fork-ci-result` is this repository's.
+   */
+  aggregateChecks: ["fork-ci-result"] as ReadonlyArray<string>,
 } as const satisfies Record<string, unknown>;
 
 export const ArmedSweepSettings = Schema.Struct({
@@ -51,6 +57,9 @@ export const ArmedSweepSettings = Schema.Struct({
   maxWakesPerHead: NonNegativeInt.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULTS.maxWakesPerHead)),
   ),
+  aggregateChecks: Schema.Array(Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULTS.aggregateChecks)),
+  ),
 });
 export type ArmedSweepSettings = typeof ArmedSweepSettings.Type;
 
@@ -58,13 +67,17 @@ export const DEFAULT_ARMED_SWEEP_SETTINGS: ArmedSweepSettings = { ...DEFAULTS };
 
 type NumberKey = "intervalSeconds" | "stallMinutes" | "rerunGraceMinutes" | "maxWakesPerHead";
 
+/** A list of check names: each a non-empty text (`[]` turns the aggregate rule off). */
+const isNames = (value: unknown): value is ReadonlyArray<string> =>
+  Array.isArray(value) && value.every((name) => typeof name === "string" && name.length > 0);
+
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /**
  * The settings file's `armedSweep`, read leniently: a mode other than `dry` or `on` reads as off,
- * a scope other than `all` as `linked`, a bad number as its default, an interval below the floor as
- * the floor.
+ * a scope other than `all` as `linked`, a bad number or check list as its default, an interval below
+ * the floor as the floor.
  */
 export const ArmedSweepSettingsFromSettingsFile = Schema.Unknown.pipe(
   Schema.decodeTo(
@@ -84,6 +97,9 @@ export const ArmedSweepSettingsFromSettingsFile = Schema.Unknown.pipe(
           stallMinutes: count("stallMinutes"),
           rerunGraceMinutes: count("rerunGraceMinutes"),
           maxWakesPerHead: count("maxWakesPerHead"),
+          aggregateChecks: isNames(record.aggregateChecks)
+            ? [...record.aggregateChecks]
+            : [...DEFAULTS.aggregateChecks],
         };
       },
       encode: (settings: typeof ArmedSweepSettings.Encoded): unknown => settings,
@@ -102,5 +118,6 @@ export const ArmedSweepSettingsPatch = Schema.Struct({
   stallMinutes: Schema.optionalKey(NonNegativeInt),
   rerunGraceMinutes: Schema.optionalKey(NonNegativeInt),
   maxWakesPerHead: Schema.optionalKey(NonNegativeInt),
+  aggregateChecks: Schema.optionalKey(Schema.Array(Schema.String.check(Schema.isNonEmpty()))),
 });
 export type ArmedSweepSettingsPatch = typeof ArmedSweepSettingsPatch.Type;

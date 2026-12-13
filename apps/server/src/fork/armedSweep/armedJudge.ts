@@ -5,6 +5,8 @@
  */
 import type { ArmedSweepSettings } from "@t3tools/contracts";
 
+import { detectLoop } from "../budgets/loopDetector.ts";
+
 /** How long auto-merge must stay off before it is a reason (the queue's own off-and-on is shorter). */
 export const DISARM_GRACE_MS = 15 * 60_000;
 
@@ -31,6 +33,17 @@ export interface ArmedPull {
   readonly checks: ReadonlyArray<ArmedCheck>;
 }
 
+/** One head of a followed pull request whose checks all ended (issue 860's loop detector). */
+export interface JudgedPush {
+  readonly head: string;
+  readonly result: "green" | "red";
+  /** The checks that failed on it; empty when green. */
+  readonly failures: ReadonlyArray<string>;
+}
+
+/** Judged heads kept per pull request, newest last: the loop detector looks at 3 or 4. */
+export const PUSHES_KEPT = 10;
+
 /** What the sweep remembers of a followed pull request between sweeps (the state file). */
 export interface Tracked {
   readonly id: string;
@@ -49,6 +62,8 @@ export interface Tracked {
   readonly rerunSince: number | null;
   /** First sweep GitHub did not resolve this followed id (a deleted repository); null else. */
   readonly missingSince: number | null;
+  /** Its heads whose checks all ended, in push order, newest last (at most `PUSHES_KEPT`). */
+  readonly pushes: ReadonlyArray<JudgedPush>;
 }
 
 export type WakeReason = "conflict" | "red" | "stalled" | "disarmed" | "closed";
@@ -72,7 +87,10 @@ export interface Judged {
   readonly final?: true;
 }
 
-type JudgeSettings = Pick<ArmedSweepSettings, "stallMinutes" | "rerunGraceMinutes">;
+type JudgeSettings = Pick<
+  ArmedSweepSettings,
+  "stallMinutes" | "rerunGraceMinutes" | "aggregateChecks"
+>;
 
 const minutes = (ms: number) => `${Math.max(0, Math.floor(ms / 60_000))} min`;
 
@@ -90,8 +108,54 @@ const trackedOf = (pull: ArmedPull, previous: Tracked | undefined): Tracked => {
     failedAt: sameHead ? previous.failedAt : null,
     rerunSince: sameHead ? previous.rerunSince : null,
     missingSince: null,
+    pushes: previous?.pushes ?? [],
   };
 };
+
+/**
+ * The head's newest result, as its newest push: a re-run's result replaces the head's earlier one,
+ * and a head pushed again (back to an older commit) moves to the end.
+ */
+function recordPush(
+  pushes: ReadonlyArray<JudgedPush>,
+  push: JudgedPush,
+): ReadonlyArray<JudgedPush> {
+  return [...pushes.filter((entry) => entry.head !== push.head), push].slice(-PUSHES_KEPT);
+}
+
+/**
+ * What the loop check counts as a red head's failures: its failed checks, less the aggregate ones
+ * (a job that needs every other job fails with any of them, so on its own it would make any 3 red
+ * pushes look like one failure). An aggregate is kept when it is all that failed, so a red gate
+ * still counts.
+ */
+function loopFailures(
+  failures: ReadonlyArray<string>,
+  aggregates: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const own = failures.filter((name) => !aggregates.includes(name));
+  return own.length > 0 ? own : failures;
+}
+
+/**
+ * Said with a red wake when the pull request goes round in circles (the same check red on 3
+ * pushes in a row, or 3 pushes with no fewer failures): another fix round like the last ones is
+ * unlikely to help, so the owning thread hears that, not only the failing checks. The history keeps
+ * every failed check; the aggregates are left out here, so a changed setting applies to it too.
+ */
+function loopNote(
+  pull: ArmedPull,
+  pushes: ReadonlyArray<JudgedPush>,
+  aggregates: ReadonlyArray<string>,
+): string {
+  const heads = pushes.map((push) => ({
+    ...push,
+    failures: loopFailures(push.failures, aggregates),
+  }));
+  const loop = detectLoop({ task: `${pull.repository}#${pull.number}`, heads });
+  if (loop.kind === "continue") return "";
+  return `; going round in circles: ${loop.why} Find the cause by hand or change the approach, not another fix round like the last ones`;
+}
 
 /** One check per name: a pending run wins, else the one that ended last (a re-run's attempt). */
 export function latestChecks(checks: ReadonlyArray<ArmedCheck>): ReadonlyArray<ArmedCheck> {
@@ -195,7 +259,13 @@ export function judgePull(input: {
   if (failed.length === 0) {
     return {
       verdict: { type: "green" },
-      next: { ...base, notGreenSince: null, failedAt: null, rerunSince: null },
+      next: {
+        ...base,
+        notGreenSince: null,
+        failedAt: null,
+        rerunSince: null,
+        pushes: recordPush(base.pushes, { head: pull.head, result: "green", failures: [] }),
+      },
     };
   }
   const names = `failing: ${failed.map((check) => check.name).join(", ")}`;
@@ -203,8 +273,13 @@ export function judgePull(input: {
   const endedAt = Math.max(
     ...failed.map((check) => check.completedAt ?? base.notGreenSince ?? nowMs),
   );
+  const pushes = recordPush(base.pushes, {
+    head: pull.head,
+    result: "red",
+    failures: failed.map((check) => check.name),
+  });
   // Every check ended: a re-run that was running has finished (red), so its clock ends here.
-  const ended = { ...base, failedAt: endedAt, rerunSince: null };
+  const ended = { ...base, failedAt: endedAt, rerunSince: null, pushes };
   const graceLeft = endedAt + settings.rerunGraceMinutes * 60_000 - nowMs;
   if (graceLeft > 0) {
     return notGreenOnly(
@@ -213,7 +288,11 @@ export function judgePull(input: {
       `${names}; waiting ${minutes(graceLeft)} more for its one re-run`,
     );
   }
-  return notGreen(names, "red", { failedAt: endedAt, rerunSince: null });
+  return notGreen(`${names}${loopNote(pull, pushes, settings.aggregateChecks)}`, "red", {
+    failedAt: endedAt,
+    rerunSince: null,
+    pushes,
+  });
 }
 
 /** Red inside its re-run grace: listed and its time counted, never stalled (the re-run decides). */
