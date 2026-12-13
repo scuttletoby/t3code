@@ -145,7 +145,9 @@ class Fixture(unittest.TestCase):
         with open(self.event, 'w') as f:
             json.dump({'pull_request': {'labels': [{'name': n} for n in names], 'auto_merge': auto_merge}}, f)
 
-    def run_select(self, changed, event='pull_request', base='main', default='main', switch='', changed_file=True):
+    # cheap='off' (FORK_CI_CHEAP_TIER): the full tier, whose tests the rules below choose; Tier sets it ''.
+    def run_select(self, changed, event='pull_request', base='main', default='main', switch='', changed_file=True,
+                   cheap='off'):
         out = os.path.join(self.tmp, 'out')
         open(out, 'w').close()
         cp = os.path.join(self.tmp, 'changed')
@@ -156,13 +158,13 @@ class Fixture(unittest.TestCase):
                 f.write(''.join(c + '\n' for c in changed))
         env = {**BASE_ENV, 'FORK_TOOLING_ROOT': self.root, 'EVENT_NAME': event, 'BASE_REF': base,
                'DEFAULT_BRANCH': default, 'FORK_CI_TOOLING_SELECT': switch, 'GITHUB_EVENT_PATH': self.event,
-               'CHANGED_PATHS': cp, 'GITHUB_OUTPUT': out}
+               'CHANGED_PATHS': cp, 'GITHUB_OUTPUT': out, 'FORK_CI_CHEAP_TIER': cheap}
         p = subprocess.run([sys.executable, '-I', str(SCRIPT)], capture_output=True, text=True, env=env,
                            cwd=self.root)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         with open(out) as f:
             got = dict(line.split('=', 1) for line in f.read().splitlines())
-        self.assertEqual(set(got), {'tooling', *GATES}, got)
+        self.assertEqual(set(got), {'tier', 'tooling', *GATES}, got)
         return got, p.stdout
 
     def runs_all(self, why, **kw):
@@ -176,6 +178,48 @@ class Fixture(unittest.TestCase):
         self.assertNotEqual(got['tooling'], 'all', text)
         self.assertEqual(sorted(json.loads(got['tooling'])), sorted(tests), text)
         return got
+
+
+class Tier(Fixture):
+    """#1858: a pull request run is cheap until fork:merge-ready (or auto-merge); every other run is full."""
+
+    def test_a_pull_request_without_the_label_is_cheap(self):
+        # The chosen tests without the kit tests; every test (a CI file changed) becomes the list without the kit
+        # tests and the secret scan's, so their jobs' gates are off.
+        self.labels(['docs', 'fork:merge-blocked'])
+        got = self.picks(['.github/scripts/fork-fleet-walls/linux'], ['.github/scripts/fork-fleet-walls.test.py'],
+                         cheap='')
+        self.assertEqual((got['tier'], got['action_tests'], got['kit_tests']), ('cheap', 'true', 'false'))
+        got = self.picks(['.github/fork-ci-tests.txt'], ['fork-ci/actions/gamma/g.test.py',
+                                                         '.github/scripts/fork-fleet-walls.test.py',
+                                                         '.github/scripts/fork-other.test.py'], cheap='')
+        self.assertEqual({g: got[g] for g in GATES}, {'action_tests': 'true', 'kit_tests': 'false',
+                                                      'kit_root_tests': 'false', 'secret_tests': 'false'})
+
+    def test_the_label_or_auto_merge_is_full(self):
+        # Full, and still only the affected tests: the label no longer runs every one.
+        for labels, auto, tier_why in ((['fork:merge-ready'], None, 'has fork:merge-ready'),
+                                       ([], {'merge_method': 'squash'}, 'auto-merge is on')):
+            with self.subTest(tier_why):
+                self.labels(labels, auto_merge=auto)
+                got, text = self.run_select(['fork-kit/alpha/lib/a.py'], cheap='')
+                self.assertEqual(got['tier'], 'full', text)
+                self.assertIn('tier: full', text)
+                self.assertIn(tier_why, text)
+        self.labels(['fork:merge-ready'])
+        self.picks(['fork-kit/alpha/lib/a.py'], ['fork-kit/alpha/tests/a.test.py'], cheap='')
+
+    def test_other_runs_the_switch_and_an_unreadable_payload_are_full(self):
+        for kw, why in (({'event': 'push'}, 'a push run'), ({'cheap': ' OFF '}, 'FORK_CI_CHEAP_TIER is off')):
+            with self.subTest(why):
+                got, text = self.run_select(['fork-kit/alpha/lib/a.py'], **{'cheap': '', **kw})
+                self.assertEqual(got['tier'], 'full', text)
+                self.assertIn(why, text)
+        with open(self.event, 'w') as f:
+            f.write('{"pull_request": {"labels": [5]}}')
+        got, text = self.run_select(['fork-kit/alpha/lib/a.py'], cheap='')
+        self.assertEqual(got['tier'], 'full', text)
+        self.assertIn('cannot read the pull request\'s labels', text)
 
 
 class EveryTestRuns(Fixture):
@@ -194,13 +238,6 @@ class EveryTestRuns(Fixture):
     def test_a_stacked_pull_request(self):
         self.runs_all('not main', changed=['fork-kit/alpha/lib/a.py'], base='fork/parent')
         self.runs_all('not (none)', changed=['fork-kit/alpha/lib/a.py'], default='')
-
-    def test_the_merge_ready_label(self):
-        # A run that starts while the pull request has the label (adding it starts none: RealMap pins that).
-        self.labels(['docs', 'fork:merge-ready'])
-        self.runs_all('fork:merge-ready', changed=['fork-kit/alpha/lib/a.py'])
-        self.labels(['docs', 'fork:merge-blocked'])
-        self.picks(['fork-kit/alpha/lib/a.py'], ['fork-kit/alpha/tests/a.test.py'])
 
     def test_an_armed_auto_merge(self):
         # GitHub keeps it on after a push and merges the new head on this run's green.
@@ -861,16 +898,6 @@ class RealMap(unittest.TestCase):
         self.assertEqual(fts.star_only(str(ROOT), ['fork-kit/new-kit/x.py', 'apps/web/src/main.tsx']),
                          ['fork-kit/new-kit/x.py'])
         self.assertEqual(fts.star_only(str(ROOT), ['apps/server/src/fork/agentSlotsCountFile.ts']), [])
-
-    def test_adding_the_label_starts_no_run(self):
-        # fork:merge-ready picks every test only for a run that starts while the pull request has it. No run for
-        # the label itself: the merge conveyor never counts a pull request run (it starts a full head run), a
-        # label run would cancel the running one (the group cancels in progress), and every other label would
-        # start a run too. Adding `labeled` needs those answered first (#1401 round 1).
-        text = (ROOT / '.github/workflows/fork-tests.yml').read_text()
-        trigger = re.search(r'(?ms)^  pull_request:\n(.*?)^  \S', text)
-        self.assertIsNotNone(trigger)
-        self.assertNotIn('labeled', trigger.group(1))
 
     def test_the_part_prefixes_match_the_workflow(self):
         fts = load_script()
