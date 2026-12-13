@@ -26,6 +26,7 @@ import {
 } from "./lensComment.ts";
 import {
   FALLBACK_REVIEW,
+  gateEntries,
   gateReads,
   gateReadsPass,
   isOverride,
@@ -39,18 +40,7 @@ import {
 import { ReviewPlanError, planReview, type ReviewBlock, type ReviewPlan } from "./plan.ts";
 import { reviewBlockProblems } from "./reviewConfig.ts";
 import { PyTextError, splitlines, strip } from "./pyText.ts";
-import {
-  CLEARED,
-  LOOSE,
-  NOT_JUDGED,
-  REPORT,
-  UNREAD,
-  judgeRounds,
-  requiredLenses,
-  unjudgedProblems,
-  type EntryHow,
-  type Rounds,
-} from "./rounds.ts";
+import { STALE, judgeRounds, requiredLenses, unjudgedProblems, type Rounds } from "./rounds.ts";
 
 const isPlanError = Schema.is(ReviewPlanError);
 const isPyTextError = Schema.is(PyTextError);
@@ -207,9 +197,8 @@ function uncountedWhy(
 }
 
 /**
- * head_check.review_rounds on the posts: each lens's newest entry judged as the gate judges it (a person's override
- * for this head newer than it clears it, and so does a later clean report reading the head when it read another
- * change), then review_judge.judge_rounds.
+ * head_check.review_rounds on the posts: each lens's newest entry judged as the gate judges it (gateEntries), then
+ * review_judge.judge_rounds.
  */
 export function gateRounds(
   review: ReviewBlock,
@@ -219,57 +208,13 @@ export function gateRounds(
   changeOf?: (sha: string) => string,
   overridePrefix?: string,
 ): Rounds {
-  const headSha = head.toLowerCase();
-  let newest: PostAt | null = null;
-  let person: PostAt | null = null;
-  for (const [i, post] of posts.entries()) {
-    if (!trustedOverride(post)) continue;
-    const sha = post.override!;
-    const at: PostAt = [post.when, i];
-    if (newest === null || !olderThan(at, newest)) newest = at;
-    if (
-      isPersonsOverride(review, post) &&
-      (sha === headSha || sameChange(sha)) &&
-      (person === null || !olderThan(at, person))
-    ) {
-      person = at;
-    }
-  }
-  const { entries, roundHistory } = lensEntries(posts, overridePrefix, isOverride);
-  const reports: Record<string, readonly [EntryHow, string]> = {};
-  const newer = (at: PostAt) => newest !== null && olderThan(at, newest);
-  for (const [key, { at, sha, body }] of entries) {
-    let how: EntryHow;
-    if (person !== null && olderThan(at, person)) how = CLEARED;
-    else if (key.startsWith(NO_HEADER)) how = newer(at) ? LOOSE : NOT_JUDGED;
-    else if (sha !== null && SHA.test(sha)) how = REPORT;
-    else how = newer(at) ? UNREAD : NOT_JUDGED;
-    reports[key] = [how, body];
-  }
-  // A clean report reading the head clears every older report of another change (owner 12-13: the latest reads decide).
-  const readsHead = (sha: string | null) =>
-    sha !== null && (sha.toLowerCase() === headSha || sameChange(sha.toLowerCase()));
-  const clean = (body: string) => {
-    const [said, section] = readFindings(body);
-    return section && said.length === 0;
-  };
-  let latest: PostAt | null = null;
-  for (const [key, { at, sha, body }] of entries) {
-    if (reports[key]![0] !== REPORT || !clean(body) || !readsHead(sha)) continue;
-    if (latest === null || olderThan(latest, at)) latest = at;
-  }
-  for (const [key, { at, sha }] of entries) {
-    if (
-      latest !== null &&
-      olderThan(at, latest) &&
-      reports[key]![0] === REPORT &&
-      !readsHead(sha)
-    ) {
-      reports[key] = [CLEARED, reports[key]![1]];
-    }
-  }
-  const by: PostAt | null = person;
-  const decided = by !== null && [...entries.values()].every(({ at }) => olderThan(at, by));
+  const { reports, roundHistory, decided } = gateEntries(
+    review,
+    posts,
+    head,
+    sameChange,
+    overridePrefix,
+  );
   return judgeRounds(review, roundHistory, reports, decided, changeOf, overridePrefix);
 }
 
@@ -408,6 +353,8 @@ function judge(
 ): {
   readonly rounds: Rounds;
   readonly unread: ReadonlyArray<string>;
+  /** The lenses in `unread` only for a stale blocker or major: an override covers their read. */
+  readonly stale: ReadonlyArray<string>;
   readonly split: string | null;
   readonly uncounted: ReadonlyArray<string>;
   readonly passes: boolean;
@@ -434,7 +381,13 @@ function judge(
           .filter(([key]) => !required.has(key) && off(key))
           .map(([key, read]) => [key, read.name ?? key] as const),
       ];
-  const unread = missed.map(([, name]) => name);
+  // A lens whose report of an older commit has a blocker or major only an agent's override covers reads this head
+  // again (lens_start starts it): the round step waits for it, it asks no writer to fix what may be fixed.
+  const { reports } = gateEntries(block, posts, head, sameChange, overridePrefix);
+  const stale = [...new Set(rounds.findings.map(([key]) => key))]
+    .filter((key) => reports[key]?.[0] === STALE && !missed.some(([k]) => k === key))
+    .map((key) => required.get(key) ?? reads.get(key)?.name ?? key);
+  const unread = [...missed.map(([, name]) => name), ...stale];
   const { entries } = lensEntries(posts, overridePrefix, isOverride);
   const uncounted = missed.flatMap(([key, name]) => {
     const entry = entries.get(key);
@@ -449,7 +402,14 @@ function judge(
           .map(([key, read]) => `${read.name ?? key} reads ${read.sha?.slice(0, 12)}`)
           .join(", ") +
         "), and the gate needs every lens comment to name one head";
-  return { rounds, unread, split, uncounted, passes: passes && rounds.problems.length === 0 };
+  return {
+    rounds,
+    unread,
+    stale,
+    split,
+    uncounted,
+    passes: passes && rounds.problems.length === 0,
+  };
 }
 
 /** A judged head as the round step reads it. */
@@ -851,9 +811,11 @@ export function planLensArm(input: LensArmInput): LensArmPlan {
     }
     const left = [...after.rounds.problems];
     if (after.split !== null) left.unshift(after.split);
-    if (after.unread.length > 0) {
+    // A stale lens's problem says it posts again; the rest have no read at all.
+    const none = after.unread.filter((name) => !after.stale.includes(name));
+    if (none.length > 0) {
       left.unshift(
-        `lens ${after.unread.join(", ")} has no read an override can cover (an override adds no lens; the approach ` +
+        `lens ${none.join(", ")} has no read an override can cover (an override adds no lens; the approach ` +
           "lens posts its own report)",
       );
     }

@@ -1548,6 +1548,54 @@ class FindingsAndRounds(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('findings and rounds (enforce): round 2 of 4; no blocker or major open', out)
 
+    def test_an_override_never_lets_another_lens_clear_a_stale_finding(self):   # ci/v82 passed this head
+        # state found a blocker, the fix was pushed, only code read the fix, and the orchestrator vouched for the rest.
+        base, head = self.pair()
+        for finding in ('blocker: data lost on restart', 'major: two writers race'):
+            for order in ('read, override', 'override, read'):
+                with self.subTest(finding=finding, order=order):
+                    stale = self.said('state', OLD[0], finding)
+                    posts = [self.said('code', head), self.p.override(head)] if order == 'read, override' else \
+                        [self.p.override(head), self.said('code', head)]
+                    code, out = self.check(base, head, comments=[stale] + posts)
+                    self.assertEqual(code, 1, out)
+                    # STALE (#888): the problem names the lens that posts again, so lens_start starts it
+                    self.assertIn(f"lens state reported a {finding.split(':')[0]} at an older commit that no later "
+                                  f"round cleared (issue #99): '{finding}'", out)
+                    again = self.check(base, head, comments=[stale] + posts)   # runs again: the same answer
+                    self.assertEqual(again, (code, out))
+                    # only that lens's own clean read of the fix clears it
+                    code, out = self.check(base, head, comments=[stale] + posts + [self.said('state r2', head)])
+                    self.assertEqual(code, 0, out)
+                    self.assertIn('no blocker or major open', out)
+
+    def test_an_override_still_vouches_for_a_stale_clean_read(self):   # an override covers reads, never findings
+        base, head = self.pair()
+        posts = [self.said('state', OLD[0]), self.said('code', head)]
+        self.assertEqual(self.check(base, head, comments=posts)[0], 1)   # state did not read the head
+        code, out = self.check(base, head, comments=posts + [self.p.override(head)])
+        self.assertEqual(code, 0, out)
+
+    def test_an_override_of_another_head_clears_no_stale_finding_either(self):   # report, override and head all differ
+        base, head = self.pair()
+        posts = [self.said('state', OLD[0], 'blocker: x'), self.p.override(OLD[1]), self.said('code', head)]
+        code, out = self.check(base, head, comments=posts)
+        self.assertEqual(code, 1, out)
+        self.assertIn('lens state reported a blocker at an older commit that no later round cleared', out)
+        # the same once a vouch for the head itself follows
+        code, out = self.check(base, head, comments=posts + [self.p.override(head)])
+        self.assertEqual(code, 1, out)
+        self.assertIn('lens state reported a blocker at an older commit that no later round cleared', out)
+
+    def test_an_old_report_without_a_lens_name_is_cleared_by_no_lens_and_no_override(self):   # old state
+        base, head = self.pair()
+        nameless = self.p.post(f'{LENS}: reviewer: x · read at: {OLD[0]}\nblocker: x\nmajor: none')
+        unmarked = self.p.post('## Lens state, round 1\nblocker: x\nmajor: none')
+        for old in (nameless, unmarked):
+            with self.subTest(old['body'][:20]):
+                code, out = self.check(base, head, comments=[old, self.said('code', head), self.p.override(head)])
+                self.assertEqual(code, 1, out)
+
     def test_a_round_stopped_half_way_keeps_the_old_finding(self):   # the fix was pushed, the lens never read it
         base, head = self.pair()
         code, out = self.check(base, head, comments=[self.said('code', OLD[0], 'blocker: x')])
