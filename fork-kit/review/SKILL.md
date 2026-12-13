@@ -239,7 +239,10 @@ passes `--all-lenses` (that adds other lenses' reports and `not a lens:` notes, 
 ## 5. Who runs what
 
 Runners are kit settings, not rules: `weight_runners` (default `critical`: `claude-opus-5-5`, effort `high`) for every
-lens of a change of that tier, its code lens too, `runner` (default `claude-opus-5-5`, effort `medium`) for every
+lens of a change of that tier, its code lens too — either one runner or an ordered list of runners cycled across the
+tier's lenses in rule order (for example a second model family on critical code, each entry optionally naming `driver`,
+`effort_option` and a `fallback` runner used immediately when the primary is out of usage or its login is broken),
+`runner` (default `claude-opus-5-5`, effort `medium`) for every
 other lens (medium matched high on normal code in the 2026-11-28 eval, not on critical code), `lens_runners` for a
 lens that needs another (a project may give its critical twin lenses `xhigh`; it may also raise the effort for authors
 and fixes of critical code, which no kit key sets), `audit_runner` (default `claude-fable-5-2`, effort `high`) for the

@@ -761,6 +761,9 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
                 const flakes = [{ test: "a.test.ts", issue: 5 }];
                 return { stdout: JSON.stringify({ version: 1, flakes }) };
               }
+              if (url.includes("review-kit.json")) {
+                return { code: 1, stderr: "gh: Not Found (HTTP 404)" };
+              }
               if (url.includes("/contents/lenses/")) return { stdout: "Read the code." };
               if (url.includes("/contents/")) return { stdout: JSON.stringify(config) };
               if (url.includes("/compare/"))

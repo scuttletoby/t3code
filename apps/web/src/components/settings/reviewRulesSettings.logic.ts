@@ -75,7 +75,11 @@ const MINORS_LABELS: Readonly<Record<ReviewMinors, string>> = {
 const REVIEW_WEIGHTS: ReadonlyArray<ReviewWeight> = ["critical", "normal", "light"];
 
 function formatReviewRunner(runner: ReviewRunner): string {
-  return `${runner.driver} · ${runner.model} · ${runner.effort} effort`;
+  const level =
+    runner.effortOption !== undefined && runner.effortOption !== "effort"
+      ? `${runner.effortOption} ${runner.effort}`
+      : `${runner.effort} effort`;
+  return `${runner.driver} · ${runner.model} · ${level}`;
 }
 
 export interface ReviewRulesValueRow {

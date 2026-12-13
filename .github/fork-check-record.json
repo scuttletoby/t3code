@@ -30,6 +30,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
         "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
@@ -41,6 +42,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
         "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
@@ -52,6 +54,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
         "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
@@ -63,6 +66,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
         "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
@@ -74,6 +78,7 @@
       "inputs": [
         "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
         "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-kit/review/review-kit\\.vectors\\.json$",
         "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
         "^fork-ci/actions/owner-questions/rule-cases\\.json$",
         "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
