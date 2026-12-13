@@ -15,13 +15,15 @@ Every case is in exactly one group:
 - unknown: no usable result (not run yet, the command failed, or a word `outcomes` does not name).
 
 State: DIR/part-<hash of the id>.json, one file per part, written to a temporary name and renamed, so a file is whole
-or not there. Only this process writes there, and one at a time (DIR/.lock, a flock). An unreadable file, or one of
-another format, is no result. Scratch: each part gets an empty folder that is removed when the part ends; what a killed
-run left is removed by the next run on the machine (make_scratch). The report holds no times and nothing about which
-run did what, so an interrupted batch that was resumed writes the same bytes as one that never stopped.
+or not there. Only this process writes there, and one at a time (DIR/.lock, a flock that a killed run's command keeps
+until it ends: Store.locked). An unreadable file, or one of another format, is no result. Scratch: each part gets an
+empty folder that is removed when the part ends; what a killed run left is removed by the next run on the machine
+(make_scratch). The report holds no times and nothing about which run did what, so an interrupted batch that was
+resumed writes the same bytes as one that never stopped.
 
 Exit: 0 every case is settled or surviving (survivors are a number to read, not a failure); 1 some are stale or
-unknown; 2 bad config or use; 75 another run holds the state; 128+N stopped by signal N.
+unknown; 2 bad config or use; 75 another run, or the command of a killed one, holds the state; 128+N stopped by
+signal N.
 """
 import argparse, contextlib, errno, fcntl, glob, hashlib, json, os, re, shutil, signal, stat, subprocess, sys
 import tempfile, time
@@ -31,7 +33,7 @@ KEY_PARTS = ('source', 'tests', 'inputs', 'runtime', 'tool', 'rubric')
 GROUPS = ('settled', 'surviving', 'stale', 'unknown')
 CONFIG_KEYS = {'version', 'run', 'key', 'outcomes', 'parts', 'scratch_mb', 'part_minutes'}
 SCRATCH_MB = 2048         # the default bound of one part's scratch folder
-MAX_RESULT = 64 << 20     # bytes of a result read from the command or from the state
+MAX_RESULT = 64 << 20     # bytes of a result read from the command
 TERM_GRACE_S = 2.0        # SIGTERM to SIGKILL: a cancelled GitHub job has 10 s in all
 SUMMARY_ROWS = 50         # cases of one group listed in the job summary; the report has all
 BUSY = 75
@@ -127,11 +129,15 @@ def load_config(path):
 
 
 class Versions:
-    """Turns a version of the config into its hash. A file is read again only when its stat changed, and a command runs
-    once per run."""
+    """Turns a version of the config into its hash. A file is read again only when its stat changed, a command runs
+    again only after `again`."""
 
     def __init__(self):
         self.files, self.commands = {}, {}
+
+    def again(self):
+        """The next look runs the commands again: their output may have moved like a file."""
+        self.commands.clear()
 
     def file(self, path):
         st = os.stat(path)
@@ -206,14 +212,16 @@ def write_atomic(path, text):
         os.close(d)
 
 
-def read_json(path):
+def read_json(path, limit=None):
     """(value, None), or (None, why not). A FIFO, a device or a symlink in the result's place is never followed."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as f:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RESULT:
-                return None, f'not a file of at most {MAX_RESULT >> 20} MiB'
+            if not stat.S_ISREG(st.st_mode):
+                return None, 'not a file'
+            if limit and st.st_size > limit:
+                return None, f'over {limit >> 20} MiB'
             return json.loads(f.read()), None
     except FileNotFoundError:
         return None, 'no file'
@@ -234,7 +242,7 @@ class Store:
 
     def read(self, part_id):
         """({'versions', 'cases'}, None), (None, None) when there is none, or (None, why it is unusable)."""
-        data, why = read_json(self.path(part_id))
+        data, why = read_json(self.path(part_id))   # no limit: a result is stored larger than the command wrote it
         if data is None and why == 'no file':
             return None, None
         if why is None and not (isinstance(data, dict) and data.get('format') == FORMAT and data.get('part') == part_id
@@ -254,6 +262,10 @@ class Store:
 
     @contextlib.contextmanager
     def locked(self):
+        """Holds the state; yields the lock's fd, for the commands of this run. A SIGKILL ends this process but not its
+        command, which may be half-way through an edit of the checkout: with the fd in the command's hands too, the
+        state stays held until the command has ended as well. The kernel drops the flock with its last holder, so a
+        .lock file that was left behind or came from another machine holds nothing."""
         try:
             os.makedirs(self.folder, exist_ok=True)
             fd = os.open(os.path.join(self.folder, '.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -265,12 +277,15 @@ class Store:
             except OSError as e:
                 if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
                     raise
-                log(f'another run works on {self.folder}: nothing was started')
+                log(f'another run, or the command a killed run left, works on {self.folder}: nothing was started')
                 sys.exit(BUSY)
             for tmp in glob.glob(os.path.join(glob.escape(self.folder), '.tmp-*')):   # a run killed inside a write
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
-            yield
+            try:
+                yield fd
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)   # for every holder: this run ended its commands itself
         finally:
             os.close(fd)
 
@@ -370,7 +385,7 @@ def end_group(p):
     p.wait()
 
 
-def run_command(config, part_id, cases, scratch, lock_fd, stop):
+def run_command(config, part_id, cases, scratch, locks, stop):
     """({case: {'outcome', ...}}, None), or (None, why the command gave no result)."""
     folder = os.path.join(scratch, 'part')
     limit_mb = config.get('scratch_mb', SCRATCH_MB)
@@ -383,7 +398,7 @@ def run_command(config, part_id, cases, scratch, lock_fd, stop):
         os.mkdir(tmp)
         with open(asked, 'w', encoding='utf-8') as f:
             json.dump(cases, f)
-        p = subprocess.Popen(config['run'], stdin=subprocess.DEVNULL, process_group=0, pass_fds=(lock_fd,), env={
+        p = subprocess.Popen(config['run'], stdin=subprocess.DEVNULL, process_group=0, pass_fds=locks, env={
             **os.environ, 'BATCH_PART': part_id, 'BATCH_CASES': asked, 'BATCH_RESULT': result, 'TMPDIR': tmp})
     except OSError as e:
         return None, f'could not start it: {e}'
@@ -410,7 +425,7 @@ def run_command(config, part_id, cases, scratch, lock_fd, stop):
         why = f'the command ended with {p.returncode}'
     data = None
     if why is None:
-        data, why = read_json(result)
+        data, why = read_json(result, MAX_RESULT)
         if why:
             why = f'its result is unusable ({why})'
         elif not isinstance(data, dict) or not cases_ok(data.get('cases')):
@@ -429,7 +444,7 @@ def wanted(config, part, record, now):
     return kept, [c for c in part['cases'] if c not in kept or kept[c]['outcome'] not in config['outcomes']]
 
 
-def run_batch(config, store, versions, plan, args, stop):
+def run_batch(config, store, versions, plan, args, stop, state_fd):
     """Asks for every case without a current result, part by part. {part id: why it has none}."""
     whys, ran, kept_cases = {}, 0, 0
     deadline = time.monotonic() + args.stop_after * 60 if args.stop_after else None
@@ -448,6 +463,7 @@ def run_batch(config, store, versions, plan, args, stop):
                 continue
 
             def moved():
+                versions.again()
                 try:
                     return changed(now, versions_of(config, part, versions))
                 except Bad as e:
@@ -455,15 +471,15 @@ def run_batch(config, store, versions, plan, args, stop):
 
             # A result must belong to the files it was made from: a part that edits them, or a checkout that moves
             # under the run, is refused rather than stored under the key of the start.
-            if moved():
-                whys[pid] = f'not run: {", ".join(moved())} changed since this run began'
+            if now_other := moved():
+                whys[pid] = f'not run: {", ".join(now_other)} changed since this run began'
                 log(f'part {pid}: {whys[pid]}')
                 continue
             log(f'part {pid}: {len(ask)} of {len(part["cases"])} cases to run')
             ran += 1
-            cases, why = run_command(config, pid, ask, scratch, lock_fd, stop)
-            if why is None and moved():
-                why = f'{", ".join(moved())} changed while it ran'
+            cases, why = run_command(config, pid, ask, scratch, (lock_fd, state_fd), stop)
+            if why is None and (now_other := moved()):
+                why = f'{", ".join(now_other)} changed while it ran'
             if why:
                 whys[pid] = why
                 log(f'part {pid}: no result: {why}')
@@ -565,13 +581,16 @@ def main(argv):
     stop = Stop() if args.mode == 'run' else None
     try:
         config, store, versions = load_config(args.config), Store(args.state), Versions()
-        plan = {p['id']: versions_of(config, p, versions) for p in config['parts']}
+
+        def plan():
+            return {p['id']: versions_of(config, p, versions) for p in config['parts']}
+
         if args.mode == 'run':
-            with store.locked():
-                whys = run_batch(config, store, versions, plan, args, stop)
-                report = judge(config, store, plan, whys)
+            with store.locked() as state_fd:   # read the versions inside: a killed run's command may still edit them
+                now = plan()
+                report = judge(config, store, now, run_batch(config, store, versions, now, args, stop, state_fd))
         else:
-            report = judge(config, store, plan, {})
+            report = judge(config, store, plan(), {})
         if store.retired(config):
             log(f'{store.retired(config)} stored parts are not in the config: not counted, kept')
         publish(args, report)

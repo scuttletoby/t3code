@@ -1,8 +1,9 @@
 # resumable-batch
 
 A composite action for a long list of checks (a mutation run, a review of many sentences): it **runs them part by part,
-keeps every finished part, and after a stop runs only what is missing**. A cancelled job, a killed runner or a full
-time limit costs the part that was running, not the hours before it.
+keeps every finished part, and after a stop runs only what is missing**. A cancelled job or a full time limit costs the
+part that was running, not the hours before it. A runner that dies also costs what was finished since the state folder
+was last saved off it.
 
 - **A result counts only for what it was made from.** A part's key is the hash of six versions (source, tests, inputs,
   runtime, tool, rubric) and of the command. When one changes, the old result is **stale**: reported by the name of the
@@ -53,6 +54,9 @@ steps:
       overwrite: true
 ```
 
+This saves the state once, at the end of the job. A runner that dies before that step loses every part this job
+finished; the next job starts from the last upload. `stop-after` with a shorter time bounds that loss.
+
 **Bring back only a state your own trusted runs wrote.** A stored result is believed: whoever can write the state can
 write a pass. The filter above takes runs of this repository's `main` only. On a self-hosted runner the state can be a
 folder that stays on the machine instead, if no untrusted job runs there.
@@ -72,8 +76,8 @@ folder that stays on the machine instead, if no untrusted job runs there.
 | `settled`, `surviving`, `stale`, `unknown` | the number of cases in each group; together they are all cases of the config |
 
 The step exits 0 when the batch is complete (a surviving case is a number to read, not a failure), 1 when cases are
-stale or unknown, 2 for a bad config or a state that cannot be written, 75 when another run holds the state, and 128+N
-when signal N stopped it. After a 2 or 75 the outputs are empty.
+stale or unknown, 2 for a bad config or a state that cannot be written, 75 when another run, or the command a killed
+run left, holds the state, and 128+N when signal N stopped it. After a 2 or 75 the outputs are empty.
 
 ## The config
 
@@ -98,8 +102,9 @@ when signal N stopped it. After a 2 or 75 the outputs are empty.
 
 - **`key`** names all six versions, each as one of: `files` (patterns from the working directory, read in order; one
   that starts with `!` takes files out; a pattern that matches nothing is an error, so a renamed folder is noticed),
-  `command` (its output) or `value` (text; write `"none"` for a version the batch does not have). A part may have its
-  own `key` with some of them, so a change to one file makes one part stale.
+  `command` (its output; run again before and after each part, so keep it quick) or `value` (text; write `"none"` for a
+  version the batch does not have). A part may have its own `key` with some of them, so a change to one file makes one
+  part stale.
 - **`outcomes`** says what each word of the command means, `settled` or `surviving`. A word it does not name is
   unknown. It is not in the key: naming a word later needs no new run.
 - **`parts`**: the unit that is kept or lost. Make one a few minutes long. A case's id must mean the same check for as
@@ -126,18 +131,22 @@ changed while it ran. A command that edits the checkout must put it back, or its
 starts. A case it leaves out, or gives a word `outcomes` does not name, is asked again by the next run; its other cases
 are kept. Details of a surviving case are in the report.
 
-Processes the command leaves in its process group are ended with it. One that starts a session of its own is not found;
-the scratch of a killed run stays until such a process has ended. Only scratch under `TMPDIR` is bounded and removed.
+Processes the command leaves in its process group are ended with it. One that starts a session of its own is not found.
+After a SIGKILL of the tool its command goes on alone: the state and the scratch stay held until it has ended. A process
+the command started without handing on its open files (Python's `subprocess` does not) holds neither. Only scratch under
+`TMPDIR` is bounded and removed.
 
 ## When it runs again, stops half-way, or meets old state
 
 - **Runs again:** a complete batch starts no command and writes the same report.
 - **Stops half-way:** SIGTERM and SIGINT end the running part, remove its scratch and still write the report (the rest
-  is unknown). After a SIGKILL the next run removes the scratch. A finished part is written under a temporary name and
-  renamed, so it is whole or not there.
+  is unknown). After a SIGKILL the killed run's command may still be at work in the checkout: until it has ended, a new
+  run starts nothing and exits 75. The run after that removes the scratch. A finished part is written under a temporary
+  name and renamed, so it is whole or not there.
 - **Old or empty state:** no folder means every case is unknown. A stored file that is cut, empty or of another format
   costs only its own part. Results of parts the config no longer has are kept and not counted; delete the state folder
-  to drop them.
+  to drop them, but not while a run or a killed run's command is at work. A `.lock` file that was left behind, also by
+  another machine, holds nothing: the lock ends with the processes that hold it.
 
 ## Examples
 

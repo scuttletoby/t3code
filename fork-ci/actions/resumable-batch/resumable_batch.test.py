@@ -14,7 +14,7 @@ VERSIONS = ('source', 'tests', 'inputs', 'runtime', 'tool', 'rubric')
 # The batch's command. `do.json` (read by nothing but this) says how a case goes; a case it does not name is killed.
 # ran.log gets one line per case it was asked for.
 CHECK = r'''
-import json, os, signal, sys
+import json, os, signal, sys, time
 part, do = os.environ['BATCH_PART'], json.load(open('do.json'))
 cases = json.load(open(os.environ['BATCH_CASES']))
 open('ran.log', 'a').write(''.join(f'{part}/{c}\n' for c in cases))
@@ -29,12 +29,23 @@ for c in cases:
         if how == 'SIGTERM':
             signal.pause()
         sys.exit(1)
+    if how == 'SIGKILL, and go on':        # the tool is killed while this command has the checkout edited
+        source = open('source.txt').read()
+        open('source.txt', 'w').write('a planted bug')
+        for fd in (1, 2):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), fd)
+        os.kill(os.getppid(), signal.SIGKILL)
+        end = time.monotonic() + 60
+        while not os.path.exists('go') and time.monotonic() < end:
+            time.sleep(0.02)
+        open('source.txt', 'w').write(source)
+        sys.exit(1)
     if how == 'exit 3':
         sys.exit(3)
     if how == 'hang':
         signal.pause()
-    if how == 'edit the source':
-        open('source.txt', 'a').write('edited')
+    if how.startswith('edit the '):
+        open(how.removeprefix('edit the ') + '.txt', 'a').write('edited')
     if how == 'fill the scratch':
         open(os.environ['TMPDIR'] + '/big', 'wb').write(b'x' * (3 << 20))
     if how == 'lock a folder':
@@ -46,8 +57,10 @@ for c in cases:
     if how == 'not asked':
         c = 'other'
     out[c] = {'outcome': how}
-text = json.dumps({'cases': out})
-open(os.environ['BATCH_RESULT'], 'w').write('{' if 'not json' in do.values() else text)
+    if how == 'a long story':
+        out[c] = {'outcome': 'killed', 'what': '\u00e9' * (12 << 20)}
+text = json.dumps({'cases': out}, ensure_ascii=False)
+open(os.environ['BATCH_RESULT'], 'w', encoding='utf-8').write('{' if 'not json' in do.values() else text)
 '''
 DO = {'p1/b': 'survived', 'p3/a': 'survived'}
 CASES = [f'p{n}/{c}' for n in (1, 2, 3) for c in 'ab']
@@ -102,6 +115,10 @@ class Batch(unittest.TestCase):
         base = os.path.join(self.top, f'resumable-batch-{os.getuid()}')
         return sorted(n for n in os.listdir(base) if n.startswith('run-')) if os.path.isdir(base) else []
 
+    def wait_for_the_killed_runs_command(self):
+        with open(self.p('state', '.lock')) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+
     def group(self, report, name):
         return [f'{r["part"]}/{r["case"]}' for r in report[name]]
 
@@ -127,12 +144,38 @@ class Resume(Batch):
                     if how == 'SIGTERM':
                         self.assertEqual(self.group(report, 'unknown'), CASES[len(finished):])
                         self.assertEqual(self.scratch(), [])
+                    else:
+                        self.wait_for_the_killed_runs_command()
                     self.write('do.json', DO)
                     code, _, ran, err = self.tool()
                     self.assertEqual((code, ran), (0, CASES[len(finished):]), err)
                     self.assertEqual(self.read('report.json'), whole)
                     self.assertEqual(self.tool()[2], [], 'a third run has nothing left to do')
                     self.assertEqual(self.read('report.json'), whole)
+
+    def test_a_resume_starts_nothing_while_the_killed_runs_command_still_edits_the_checkout(self):
+        self.tool()
+        whole, source = self.read('report.json'), self.read('source.txt')
+        shutil.rmtree(self.p('state'))
+        self.addCleanup(self.write, 'go', '')
+        self.write('do.json', {**DO, 'p2/a': 'SIGKILL, and go on'})
+        self.assertEqual(self.tool()[0], -signal.SIGKILL)
+        self.write('do.json', DO)
+        self.assertNotEqual(self.read('source.txt'), source)
+        code, report, ran, err = self.tool()
+        self.assertEqual((code, report, ran), (75, None, []), err)
+        self.write('go', '')
+        self.wait_for_the_killed_runs_command()
+        self.assertEqual(self.read('source.txt'), source)
+        self.assertEqual(self.tool()[::2], (0, CASES[2:]))
+        self.assertEqual(self.read('report.json'), whole)
+
+    def test_a_result_that_is_stored_larger_than_the_limit_of_a_result_is_kept(self):
+        self.config['scratch_mb'] = 100
+        self.write('do.json', {**DO, 'p2/a': 'a long story'})
+        self.assertEqual(self.tool()[::2], (0, CASES))
+        self.assertGreater(os.path.getsize(self.stored('p2')), 64 << 20)
+        self.assertEqual(self.tool()[::2], (0, []))
 
     def test_only_the_cases_without_an_outcome_are_asked_again(self):
         self.write('do.json', {**DO, 'p1/a': 'timed out', 'p2/b': 'no outcome'})
@@ -203,12 +246,15 @@ class Keys(Batch):
         self.assertEqual((code, ran, report['cases']), (0, ['p1/new'], 6))
 
     def test_a_part_that_changes_its_own_versions_is_not_stored_and_stops_the_parts_after_it(self):
-        self.write('do.json', {**DO, 'p2/a': 'edit the source'})
-        code, report, ran, _ = self.tool()
-        self.assertEqual((code, ran), (1, CASES[:4]))
-        self.assertEqual([r['why'] for r in report['unknown']],
-                         ['source changed while it ran'] * 2 + ['not run: source changed since this run began'] * 2)
-        self.assertFalse(os.path.exists(self.stored('p2')))
+        for v in ('source', 'runtime'):   # one is read from a file, the other from a command
+            with self.subTest(v):
+                shutil.rmtree(self.p('state'), ignore_errors=True)
+                self.write('do.json', {**DO, 'p2/a': f'edit the {v}'})
+                code, report, ran, _ = self.tool()
+                self.assertEqual((code, ran), (1, CASES[:4]))
+                self.assertEqual([r['why'] for r in report['unknown']],
+                                 [f'{v} changed while it ran'] * 2 + [f'not run: {v} changed since this run began'] * 2)
+                self.assertFalse(os.path.exists(self.stored('p2')))
 
 
 class Refused(Batch):
@@ -246,6 +292,7 @@ class Refused(Batch):
                 self.assertEqual((code, report, ran), (2, None, []))
                 self.assertIn(word, err)
         self.config = json.loads(good)
+        shutil.rmtree(self.p('state'))
         self.write('state', 'a file where the folder should be')
         self.assertEqual(self.tool()[:3], (2, None, []))
 
@@ -254,6 +301,7 @@ class Scratch(Batch):
     def test_a_killed_runs_scratch_is_removed_by_the_next_run_and_a_live_runs_is_kept(self):
         self.write('do.json', {'p1/a': 'lock a folder', 'p1/b': 'SIGKILL'})
         self.tool()
+        self.wait_for_the_killed_runs_command()
         (dead,) = self.scratch()
         self.write('do.json', DO)
         base = os.path.join(self.top, f'resumable-batch-{os.getuid()}')
