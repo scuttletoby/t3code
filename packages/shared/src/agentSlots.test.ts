@@ -157,9 +157,9 @@ describe("runningAgents (T14)", () => {
       "caller",
     );
     expect(running).toEqual([
-      { threadId: "child-codex", instanceId: MAIN },
-      { threadId: "child-claude", instanceId: SECOND },
-      { threadId: "not-blocked", instanceId: SECOND },
+      { threadId: "child-codex", instanceId: MAIN, runId: "run:child-codex" },
+      { threadId: "child-claude", instanceId: SECOND, runId: "run:child-claude" },
+      { threadId: "not-blocked", instanceId: SECOND, runId: "run:not-blocked" },
     ]);
   });
 

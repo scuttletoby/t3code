@@ -64,7 +64,7 @@ const CALM_PSI =
 
 interface World {
   /** Threads the projection shows with an active run; `unit`: their own agent scope. */
-  threads: Array<{ id: string; unit?: string }>;
+  threads: Array<{ id: string; unit?: string; run?: string }>;
   snapshotReads: number;
   /** The thread list cannot be read (the count read fails). */
   snapshotFails?: boolean;
@@ -182,7 +182,7 @@ const layerFor = (
                 ({
                   id: ThreadId.make(thread.id),
                   providerInstanceId: MAIN,
-                  activeRunId: `run:${thread.id}`,
+                  activeRunId: thread.run ?? `run:${thread.id}`,
                 }) as unknown as OrchestrationV2ThreadShell,
             );
             const snapshot = {
@@ -2108,6 +2108,42 @@ describe("SlotGate enforce mode", () => {
         assert.include(writer.message, "writing agents are running or starting");
       }
     }),
+  );
+
+  it.effect(
+    "any running agent settles 600 s after its run was first read; a new run starts over",
+    () =>
+      Effect.gen(function* () {
+        // Three agents the gate did not start (no kind: writers) use 100 MB each. A light start
+        // fits only while they count at their usual use, i.e. once they settled
+        // (growthRoom.agentSettledSeconds): 4600 MB free is under the 4846 MB their whole debts
+        // need and over the 4462 MB of three usual uses and two growths.
+        const world = enforceWorld(4_600);
+        world.threads = ["a", "b", "c"].map((id) => ({ id, unit: `${id}.scope` }));
+        for (const id of ["a", "b", "c"]) scopeFiles(world, `${id}.scope`, 100);
+        const askLight = Effect.gen(function* () {
+          const answer = yield* ask(LIGHT_KIND);
+          yield* SlotGate.SlotGate.pipe(
+            Effect.flatMap((gate) => gate.release(answer.type === "allow" ? answer.token : null)),
+          );
+          return answer.type;
+        });
+        const answers = yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            const young = yield* askLight;
+            yield* TestClock.adjust(Duration.seconds(600));
+            const settled = yield* askLight;
+            // c's run ended and the next one started between two readings.
+            world.threads[2] = { id: "c", unit: "c.scope", run: "run:c-2" };
+            const resumed = yield* askLight;
+            return [young, settled, resumed];
+          }),
+        );
+        assert.deepStrictEqual(answers, ["refuse", "allow", "refuse"]);
+      }),
   );
 
   it.effect("the fallback ends after ten calm minutes and trips again on a new OOM kill", () =>
