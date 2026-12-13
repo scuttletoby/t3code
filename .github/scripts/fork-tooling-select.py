@@ -109,6 +109,7 @@ FIXTURES = (
     ('fork-kit/review/tests/merge.test.py', '.github/', 'a folder of its temporary repositories'),
     ('fork-kit/review/tests/merge.test.py', 'glob:.github/**', 'a rule in the config of its temporary repositories'),
     ('fork-kit/adopt/tests/adopt.test.py', 'fork-ci/', 'a path in the pin URLs, branches and uses: lines it writes'),
+    ('fork-kit/adopt/tests/adopt.test.py', 'glob:.github/**/*.*', 'a pinFiles glob in its temporary project'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', 'pnpm-lock.yaml', 'a hashFiles() expression of its fixture'),
     ('.github/scripts/fork-ci-cache-keys.test.cjs', '.repos/', 'a sparse-checkout line of its fixture'),
     ('.github/scripts/fork-setup-copy-check.test.cjs', 'package.json', 'a file of its temporary workspace'),
