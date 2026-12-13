@@ -234,6 +234,26 @@ class Report(Case):
         with open(path) as f:
             self.assertEqual(f.read(), '{"version": 2}')
 
+    def test_a_dry_run_reads_a_refused_record_as_empty_and_writes_nothing(self):
+        self.find(self.A)
+        self.day(0)
+        folder = os.path.join(self.state_dir, 'example')
+        with open(os.path.join(folder, 'repairs.json'), 'w') as f:
+            f.write('{"version": 2}')
+
+        def files():
+            return {n: os.stat(os.path.join(folder, n)).st_mtime_ns for n in os.listdir(folder)}
+        before = files()
+        with self.at(days=1):
+            code, out = self.run_cli('run', '--dry-run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('dry run: the report issue would get:', out)
+        self.assertIn('newer gardener (version 2)', out)
+        self.assertIn('nothing written', out)
+        self.assertEqual(files(), before)
+        with open(os.path.join(folder, 'repairs.json')) as f:
+            self.assertEqual(f.read(), '{"version": 2}')
+
     def test_a_record_the_system_cannot_read_is_refused_and_kept(self):
         self.find(self.A)
         self.day(0)
@@ -451,10 +471,11 @@ class Brief(Case):
         with open(path) as f:
             data = json.load(f)
         data['records']['other'] = dict(data['records'][KEY], count='2')
+        data['records']['late'] = dict(data['records'][KEY], reported=5)       # the brief reads it as a day
         del data['records'][KEY]['seen'][0]['pr']           # a hand edit
         with open(path, 'w') as f:
             json.dump(data, f)
-        self.assertIn('1 repair record(s) and 1 failure(s) could not be read', self.brief())
+        self.assertIn('2 repair record(s) and 1 failure(s) could not be read', self.brief())
         self.gh.red(14)
         self.assertNotIn('not certain', self.ask(14)['why'])
         self.assertIn(14, [s['pr'] for s in self.records()[KEY]['seen']])
@@ -551,6 +572,12 @@ MUTATIONS = {
     'a failure without its pull request is left out': (
         'repairs', "return isinstance(s, dict) and type(s.get('pr')) is int", 'return isinstance(s, dict)',
         'Brief.test_a_record_or_failure_with_a_wrong_field_is_left_out_not_an_error'),
+    'a record with a wrong day reported is left out': (
+        'repairs', "('detail', 'reopened', 'owner', 'reported')", "('detail', 'reopened', 'owner')",
+        'Brief.test_a_record_or_failure_with_a_wrong_field_is_left_out_not_an_error'),
+    'a dry run reads a refused record as empty': (
+        'cli', "store = repairs.Empty(f'{e}; this dry run reads it as empty')", 'store = repairs.Store(os.devnull)',
+        'Report.test_a_dry_run_reads_a_refused_record_as_empty_and_writes_nothing'),
     'the brief is cut': (
         'brief', '        if size(row) > left:', '        if False:',
         'Brief.test_it_stays_under_15_kb_and_keeps_rules_and_details'),
