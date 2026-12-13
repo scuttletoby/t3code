@@ -5,7 +5,9 @@
 # What was pushed and published is read back from the repository (branches, tags, releases), not
 # inferred from job results, so the summary never claims a state it did not see. When the
 # repository has Issues enabled it also opens or comments on one issue, "Fork cannot follow
-# upstream", and closes it once a run succeeds; with Issues disabled it says so and opens none.
+# upstream", and closes it once a run succeeds; with Issues disabled it says so and opens none. A
+# rebase conflict makes that issue prio:high and replaces its text with the newest report; it gets a
+# comment only when other files conflict than in the last run.
 #
 # Environment (from the run): REPOSITORY, SERIES_BRANCH, RUN_URL, ACTION, GUARD_RESULT,
 # GUARD_ATTEMPT (the run attempt the guard passed in), RUN_ATTEMPT, PLAN_RESULT, RELEASE_RESULT,
@@ -153,6 +155,9 @@ if [[ -n "$REPORTS" && -d "$REPORTS" ]]; then
   done
 fi
 
+# The key of the conflicting files, when the plan stopped on a conflict (fork-follow.sh).
+conflicts="$(grep -oE '<!-- fork-follow-conflicts: [0-9a-f]+ -->' <<< "$reasons" | head -n1 || true)"
+
 case "$ACTION" in
   none) what="Nothing to do: the series is released${RELEASED_TAG:+ as $RELEASED_TAG}." ;;
   release) what="Release the series on ${BASE_TAG:-?} as it is." ;;
@@ -215,6 +220,20 @@ elif ! issue="$(gh issue list --repo "$REPOSITORY" --state open --search "\"$tit
   --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n1)"; then
   note="Could not list the issues of $REPOSITORY, so no issue was opened or closed."
   failed=true
+elif [[ "$failed" == true && -n "$issue" && -n "$conflicts" ]]; then
+  # A stopped rebase: the issue's own text is always the newest report, and a comment (which
+  # notifies) is added only when the set of conflicting files changed, not every night.
+  known="$(gh issue view "$issue" --repo "$REPOSITORY" --json body --jq .body)" || known=""
+  if ! gh issue edit "$issue" --repo "$REPOSITORY" --body-file "$body" > /dev/null; then
+    note="Could not update issue #$issue."
+  elif [[ "$known" == *"$conflicts"* ]]; then
+    note="Updated issue #$issue: the same files conflict as in the last run."
+  else
+    gh issue comment "$issue" --repo "$REPOSITORY" --body-file "$body" > /dev/null \
+      && note="Updated issue #$issue and commented: other files conflict than in the last run." \
+      || note="Updated issue #$issue, but could not comment on it."
+  fi
+  gh issue edit "$issue" --repo "$REPOSITORY" --add-label "prio:high" > /dev/null || note+=" Could not label it."
 elif [[ "$failed" == true && -n "$issue" ]]; then
   gh issue comment "$issue" --repo "$REPOSITORY" --body-file "$body" > /dev/null \
     && note="Commented on issue #$issue." || { note="Could not comment on issue #$issue."; }
@@ -222,7 +241,7 @@ elif [[ "$failed" == true ]]; then
   if url="$(gh issue create --repo "$REPOSITORY" --title "$title" --body-file "$body")"; then
     note="Opened $url."
     # After the create, not in it: a repository without these labels still gets its issue (#1255).
-    gh issue edit "$url" --repo "$REPOSITORY" --add-label "type:ops,size:medium,area:release" > /dev/null || note+=" Could not label it."
+    gh issue edit "$url" --repo "$REPOSITORY" --add-label "type:ops,size:medium,area:release${conflicts:+,prio:high}" > /dev/null || note+=" Could not label it."
   else
     note="Could not open an issue."
   fi
