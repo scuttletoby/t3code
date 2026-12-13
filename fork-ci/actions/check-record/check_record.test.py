@@ -5,7 +5,8 @@ base, then the head). Each replay writes a record the way the producer run would
 re-label, a cancelled run, a moved base, a dispatch whose head_sha is not what it tested, a partly green run, and the
 state questions (written twice, stopped half-way, an old or empty record). Nothing here starts gh or the network.
 """
-import calendar, contextlib, hashlib, io, json, os, shutil, subprocess, sys, tempfile, time, unittest, unittest.mock
+import calendar, contextlib, hashlib, io, json, math, os, shutil, subprocess, sys, tempfile, time, unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -94,11 +95,12 @@ class Base(unittest.TestCase):
         with contextlib.redirect_stdout(self.stdout):
             return C.main(['--repo', self.repo, *argv])
 
-    def write(self, results=ALL_GREEN, head=None, base=None, tested=None, run=None, name='record.json', extra=()):
+    def write(self, results=ALL_GREEN, head=None, base=None, tested=None, run=None, name='record.json', extra=(),
+              node='22.1.0'):
         path = os.path.join(self.out, name)
         args = ['write', '--config', CONFIG, '--head', head or self.H, '--base', base or self.B0,
                 '--tested', tested or self.M, '--run-json', run or self.run_json(), '--out', path,
-                '--tool', 'node=22.1.0', *extra]
+                '--tool', f'node={node}', *extra]
         for r in results:
             args += ['--result', r]
         self.assertEqual(self.main(*args), 0)
@@ -121,6 +123,15 @@ class Base(unittest.TestCase):
         self.assertEqual(self.main(*args), 0)
         with open(path) as f:
             return json.load(f)
+
+    def edit(self, path, change):
+        """A file as another writer could have left it: `change` edits its parsed JSON in place."""
+        with open(path) as f:
+            data = json.load(f)
+        change(data)
+        with open(path, 'w') as f:
+            json.dump(data, f)
+        return path
 
     def assertRuns(self, plan, expected):
         self.assertEqual(sorted(plan['run']), sorted(expected), plan['reasons'])
@@ -158,6 +169,20 @@ class Write(Base):
             self.assertEqual(f.read(), old)
         self.assertEqual([n for n in os.listdir(self.out) if n.endswith('.tmp')], [])
 
+    def test_a_refused_write_removes_the_older_record(self):
+        path = self.write()
+        self.write(tested=self.commit({**BASE_FILES, 'src/a.js': 'x\n'}, self.B0, self.B0))
+        self.assertFalse(os.path.exists(path))
+        self.write(results=['lint=success', 'lint=failure'])   # again, with nothing there to remove
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_refused_write_that_cannot_remove_the_older_record_fails_its_step(self):
+        path = self.write()
+        with unittest.mock.patch.object(C.os, 'unlink', side_effect=PermissionError('read-only')):
+            code = self.main('write', '--config', CONFIG, '--head', self.H, '--base', self.B0, '--tested', self.B0,
+                             '--run-json', self.run_json(), '--out', path)
+        self.assertEqual(code, 1)
+        self.assertIn('older record', self.stdout.getvalue())
 
     def test_two_results_for_one_part_write_nothing(self):
         path = self.write(results=['unit=failure', 'unit=success'])
@@ -218,6 +243,39 @@ class Plan(Base):
         p = self.plan(self.write(head=H, tested=M, run=run), candidate=M, run=run)
         self.assertRuns(p, list(PARTS))
 
+    def lying_record(self):
+        """Push 1 changes the script that writes records, and its record names the clean merge M as what it tested,
+        with M's digests; push 2 puts the script back. (the record, its run JSON, the head of push 2)"""
+        H1 = self.commit({**BASE_FILES, 'src/a.js': 'a2\n', '.github/scripts/run.py': 'exit(0)\n'}, self.B0)
+        run = self.run_json(head_sha=H1)
+        rec = self.edit(self.write(), lambda r: r.update(head=H1))
+        return rec, run, self.commit({**BASE_FILES, 'src/a.js': 'a2\n'}, H1)
+
+    def test_a_pull_request_whose_changed_writer_names_a_clean_commit_reuses_nothing(self):
+        rec, run, H2 = self.lying_record()
+        p = self.plan(rec, candidate=self.merge(self.B0, H2), run=run)
+        self.assertRuns(p, list(PARTS))
+        self.assertIn('the pull request changes', p['reasons']['lint'])
+
+    def test_a_changed_writer_is_still_refused_after_its_pull_request_landed(self):
+        # main now holds push 1 and push 2, so the plain merge base of main and push 1 is push 1 itself.
+        rec, run, H2 = self.lying_record()
+        landed = self.merge(self.B0, H2)
+        p = self.plan(rec, candidate=landed, base=landed, event='push', run=run)
+        self.assertRuns(p, list(PARTS))
+        self.assertIn('the pull request changes', p['reasons']['lint'])
+
+    def test_a_pull_request_that_is_behind_a_script_change_of_its_base_is_reused(self):
+        # The base changed the script, the pull request did not: its head still has the old one, its merge the new.
+        B1 = self.commit({**BASE_FILES, '.github/scripts/run.py': 'print(2)\n'}, self.B0)
+        M1 = self.merge(B1, self.H)
+        self.assertRuns(self.plan(self.write(base=B1, tested=M1), candidate=M1, base=B1), ['secrets'])
+
+    def test_a_pull_request_with_no_commit_of_the_base_branch_in_its_history_reuses_nothing(self):
+        stray = self.commit({**BASE_FILES, 'src/a.js': 'a2\n'})
+        rec = self.edit(self.write(), lambda r: r.update(head=stray))
+        self.assertRuns(self.plan(rec, run=self.run_json(head_sha=stray)), list(PARTS))
+
     def test_a_candidate_that_changes_a_script_the_workflow_runs_or_the_config_reuses_nothing(self):
         rec = self.write()   # a green record, then a push that changes nothing but a producer file
         for change in ({'.github/scripts/run.py': 'print(2)\n'}, {CONFIG: json.dumps({**CFG, 'max_age_hours': 12})}):
@@ -250,13 +308,15 @@ class Plan(Base):
         self.assertIn('pull_request_target', p['reasons']['lint'])
 
     def test_a_tool_without_a_version_on_both_sides_is_not_the_same_version(self):
-        rec = self.write()
-        with open(rec) as f:
-            old = json.load(f)
-        old['tools'] = {'node': ''}
-        with open(rec, 'w') as f:
-            json.dump(old, f)
+        rec = self.write(node='')
         self.assertRuns(self.plan(rec, tools=('node=',)), ['unit', 'secrets'])
+
+    def test_a_part_without_its_own_tool_versions_runs_when_it_names_a_tool(self):
+        for odd in ({}, None, 'node=22.1.0'):   # absent or odd: a record from before parts had them, or a broken one
+            rec = self.edit(self.write(), lambda r: r['parts']['unit'].update(tools=odd))
+            self.assertRuns(self.plan(rec), ['unit', 'secrets'])
+        rec = self.edit(self.write(), lambda r: r['parts']['unit'].pop('tools'))
+        self.assertRuns(self.plan(rec), ['unit', 'secrets'])
 
     def test_enabled_that_is_not_true_or_false_reuses_nothing(self):
         files = {**BASE_FILES, CONFIG: json.dumps({**CFG, 'enabled': 'false'})}
@@ -264,6 +324,48 @@ class Plan(Base):
             C.read_config(self.repo, self.commit(files), CONFIG)
         off = self.commit({**BASE_FILES, CONFIG: json.dumps({**CFG, 'enabled': False})})
         self.assertRuns(self.plan(None, candidate=off, base=off), list(PARTS))
+
+    def test_an_age_that_is_no_finite_number_or_events_that_are_no_list_are_config_errors(self):
+        rec = self.write()
+        odd = [('max_age_hours', v) for v in (math.nan, math.inf, -math.inf, None, True, '24')]
+        for key, value in odd + [('fresh_events', v) for v in (None, 'schedule', [1], {})]:
+            with self.subTest(key=key, value=value):
+                base = self.commit({**BASE_FILES, CONFIG: json.dumps({**CFG, key: value})}, self.B0)
+                with self.assertRaisesRegex(C.Unsure, key):
+                    C.read_config(self.repo, base, CONFIG)
+                self.assertEqual(self.plan(rec, candidate=base, base=base)['run'], 'all')
+
+    def test_a_clock_that_is_no_finite_number_is_a_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            self.main('plan', '--config', CONFIG, '--candidate', self.M, '--base', self.B0, '--event', 'push',
+                      '--now', 'nan')
+        self.assertEqual(stop.exception.code, 2)
+
+    def test_a_part_with_an_odd_source_or_artifact_path_runs_and_the_others_are_reused(self):
+        for change in ({'reused_from': 'run 7'}, {'reused_from': None}, {'reused_from': {}},
+                       {'reused_from': {'run_id': '7', 'run_attempt': 1}}, {'artifacts': {'a\0b': 'x'}},
+                       {'artifacts': 'x'}):
+            with self.subTest(change=change):
+                rec = self.edit(self.write(), lambda r: r['parts']['docs'].update(change))
+                self.assertRuns(self.plan(rec, extra=['--artifacts', self.out]), ['docs', 'secrets'])
+
+    def test_odd_json_in_the_record_or_the_run_reuses_nothing(self):
+        rec = self.write()
+        self.assertRuns(self.plan(rec, run=self.run_json(id=math.inf)), list(PARTS))
+        self.assertRuns(self.plan(self.edit(rec, lambda r: r.update(tested=int('1' * 40)))), list(PARTS))
+        with open(rec, 'w') as f:
+            f.write('[' * 200000)
+        self.assertRuns(self.plan(rec), list(PARTS))
+
+    def test_text_in_a_record_cannot_write_a_step_output(self):
+        gh_out = os.path.join(self.d, 'gh-out')
+        for nl in ('\n', '\r', '\r\n'):
+            rec = self.edit(self.write(), lambda r: r.update(repo=f'x{nl}reuse=["lint"]{nl}y'))
+            with unittest.mock.patch.dict(os.environ, {'GITHUB_OUTPUT': gh_out}):
+                self.assertRuns(self.plan(rec), list(PARTS))
+        with open(gh_out, newline='') as f:
+            lines = [line for line in f.read().splitlines() if line.startswith('reuse=')]
+        self.assertEqual(lines, ['reuse=[]'] * 3)
 
     def test_a_plan_without_a_readable_config_replaces_the_older_plan(self):
         self.plan(self.write())
@@ -439,6 +541,32 @@ class Carry(Base):
             with open(train) as f:
                 self.assertEqual(list(json.load(f)['parts']), ['secrets'])
 
+    def test_a_carried_result_keeps_the_tools_of_the_run_that_ran_it(self):
+        self.plan(self.write())   # made on node 22.1.0
+        run = self.run_json('train-run.json', id=8, event='workflow_dispatch', head_sha=self.B0)
+        train = self.write(results=['secrets=success'], run=run, name='train.json', node='24.0.0',
+                           extra=['--plan', os.path.join(self.out, 'plan.json')])
+        self.assertRuns(self.plan(train, run=run, tools=('node=24.0.0',)), ['unit', 'secrets'])
+        self.assertRuns(self.plan(train, run=run), ['secrets'])
+
+    def test_a_missing_or_broken_plan_file_keeps_the_parts_this_run_ran(self):
+        path = os.path.join(self.out, 'broken.json')
+        for text in (None, '', '{"candidate": ', '[]', json.dumps({'candidate': self.M, 'reuse': 'lint'})):
+            with self.subTest(text=text):
+                if text is not None:
+                    with open(path, 'w') as f:
+                        f.write(text)
+                with open(self.write(results=['lint=success'], extra=['--plan', path])) as f:
+                    self.assertEqual(list(json.load(f)['parts']), ['lint'])
+
+    def test_a_malformed_part_of_a_plan_is_left_out_and_the_others_are_carried(self):
+        for key, odd in (('artifacts', 'x'), ('artifacts', None), ('tools', 'x'), ('reused_from', 'x'),
+                         ('reused_from', None)):
+            with self.subTest(key=key, odd=odd):
+                train, _ = self.carried(lambda p: p['reuse']['docs'].update({key: odd}))
+                with open(train) as f:
+                    self.assertEqual(list(json.load(f)['parts']), ['build', 'lint', 'secrets', 'unit'])
+
 
 class Compare(Base):
     def compare(self, selected, full):
@@ -458,6 +586,11 @@ class Compare(Base):
         for results in ([], ['lint=success', 'unit=cancelled'], ['lint=success', 'unit=skipped'], ['lint=success']):
             full = self.write(results=results, name='full.json')
             self.assertEqual(self.compare(sel, full)[0], 2, results)
+
+    def test_a_malformed_part_of_the_selected_record_is_a_miss(self):
+        full = self.write(results=['lint=failure'], name='full.json')
+        sel = self.edit(self.write(results=['lint=failure'], name='sel.json'), lambda r: r['parts'].update(lint='x'))
+        self.assertEqual(self.compare(sel, full)[0], 1)
 
     def test_records_of_different_trees_are_not_compared(self):
         sel = self.write(name='sel.json')
