@@ -7,9 +7,15 @@
 Neither reads GH_TOKEN, GITHUB_TOKEN or gh's own login: a person's login is never used.
 Each has runs_since(repo, workflow, ref, since) -> [{'created', 'event', 'branch'}, ...] (runs of that workflow
 created at or after `since`; the caller picks the ones that count), dispatch(repo, workflow, ref, inputs),
-graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), workflows(repo, etag=None) ->
-(rows [{'id', 'path', 'state'}, ...] or None, etag) and enable(repo, workflow_id) (keepon.py). There is no call that
-switches a workflow off: keep-on only ever turns the workflows it names back on.
+graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), runs_created(repo, since) ->
+a number (heads.py's run cap: the runs of every workflow of the repository created at or after `since`, any event; with
+gh-as at most LIST_LIMIT, which then means "at least that many"), workflows(repo, etag=None) ->
+(rows [{'id', 'path', 'state'}, ...] or None, etag) and enable(repo, workflow_id) (keepon.py). TokenApi alone also has
+actions_enabled(repo, etag=None) -> (True, False or None, etag, policy) and turn_actions_on(repo, policy=None): the
+repository's own Actions setting, which needs Administration: read and write. `policy` is the part of the setting that
+says which actions may run (actions_policy(): `allowed_actions`, `sha_pinning_required`); turn_actions_on() sends it
+back with `enabled`, so turning Actions on does not widen it. There is no call that switches a workflow or Actions
+off: keep-on only ever turns things back on.
 
 workflows() is a conditional request when given the ETag of an earlier answer (TokenApi only: `gh workflow list`
 cannot send one): GitHub's `304 Not Modified` does not count against the rate limit and gives (None, etag), meaning
@@ -126,6 +132,22 @@ def iso(when):
     return when.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+ALLOWED_ACTIONS = ('all', 'local_only', 'selected')
+
+
+def actions_policy(got):
+    """Which actions may run, from an answer of the repository's Actions setting (or a record of one): only the keys
+    GitHub has, each of its own type; None when there is neither. GitHub leaves them out while Actions is off."""
+    if not isinstance(got, dict):
+        return None
+    policy = {}
+    if got.get('allowed_actions') in ALLOWED_ACTIONS:
+        policy['allowed_actions'] = got['allowed_actions']
+    if type(got.get('sha_pinning_required')) is bool:
+        policy['sha_pinning_required'] = got['sha_pinning_required']
+    return policy or None
+
+
 def _number(text, most):
     """A header's whole number, or None when it is missing, not digits or larger than `most`."""
     if not isinstance(text, str) or not text.isascii() or not text.isdigit() or len(text) > 12:
@@ -233,6 +255,15 @@ class TokenApi(_Deadline):
         return [_row(r.get('created_at'), r.get('event'), r.get('head_branch'))
                 for r in got['workflow_runs'] if isinstance(r, dict)]
 
+    def runs_created(self, repo, since):
+        # GitHub's total_count, with the smallest page: one run's row is 12 to 16 KB, so about 80 pass MAX_REPLY
+        query = urllib.parse.urlencode({'created': f'>={iso(since)}', 'per_page': 1})
+        got = self._call('GET', f'/repos/{repo}/actions/runs?{query}')
+        total = got.get('total_count') if isinstance(got, dict) else None
+        if type(total) is not int or total < 0:
+            raise ApiError(f'runs of {repo}: an answer without total_count')
+        return total
+
     def run(self, repo, run_id):
         got = self._call('GET', f'/repos/{repo}/actions/runs/{int(run_id)}')
         if not isinstance(got, dict):
@@ -259,6 +290,21 @@ class TokenApi(_Deadline):
 
     def enable(self, repo, workflow_id):
         self._call('PUT', f'/repos/{repo}/actions/workflows/{int(workflow_id)}/enable')
+
+    def actions_enabled(self, repo, etag=None):
+        """(is Actions on for the repository, the answer's ETag, its policy or None); (None, etag, None) for a 304 to
+        `etag`."""
+        etag = etag_text(etag)
+        status, got, headers = self._request('GET', f'/repos/{repo}/actions/permissions', etag=etag)
+        if status == 304:
+            return None, etag, None
+        if not isinstance(got, dict) or type(got.get('enabled')) is not bool:
+            raise ApiError(f'Actions setting of {repo}: an answer without enabled')
+        return got['enabled'], etag_text(headers.get('etag')), actions_policy(got)
+
+    def turn_actions_on(self, repo, policy=None):
+        """Actions on, with the policy it had (None: `enabled` alone, and GitHub picks the rest)."""
+        self._call('PUT', f'/repos/{repo}/actions/permissions', {'enabled': True, **(actions_policy(policy) or {})})
 
 
 class GhAsApi(_Deadline):
@@ -304,6 +350,18 @@ class GhAsApi(_Deadline):
         if not isinstance(got, list):
             raise ApiError(f'runs of {repo} {workflow}: gh run list did not print a list')
         return [_row(r.get('createdAt'), r.get('event'), r.get('headBranch')) for r in got if isinstance(r, dict)]
+
+    def runs_created(self, repo, since):
+        # gh run list gives no total: LIST_LIMIT rows read means at least that many (a run cap is at most that)
+        out = self._gh(repo, ['run', 'list', '--created', f'>={iso(since)}', '--limit', str(LIST_LIMIT),
+                              '--json', 'createdAt'])
+        try:
+            got = json.loads(out)
+        except ValueError:
+            raise ApiError(f'runs of {repo}: gh run list did not print JSON') from None
+        if not isinstance(got, list):
+            raise ApiError(f'runs of {repo}: gh run list did not print a list')
+        return len(got)
 
     def dispatch(self, repo, workflow, ref, inputs):
         args = ['workflow', 'run', workflow, '--ref', ref]

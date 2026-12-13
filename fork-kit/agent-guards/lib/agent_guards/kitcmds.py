@@ -8,12 +8,16 @@ from agent_guards import facts
 
 GH = 'gh'        # tests point these at stand-ins
 GIT = 'git'
+# A git command that still moves data is never ended by the clock (#1891): over http git gives up by itself after
+# STALL_SECONDS with under 1 kB/s (a person's own GIT_HTTP_LOW_SPEED_* wins).
+STALL_SECONDS = 300
 
 
 def _run(cmd, cwd=None, timeout=None, capture=True):
     """(exit code, stdout, stderr); a command that is missing or does not finish in time is exit 127 or 124."""
     try:
-        r = subprocess.run(cmd, cwd=cwd, timeout=timeout, text=True, errors='replace',
+        env = {'GIT_HTTP_LOW_SPEED_LIMIT': '1000', 'GIT_HTTP_LOW_SPEED_TIME': str(STALL_SECONDS), **os.environ}
+        r = subprocess.run(cmd, cwd=cwd, timeout=timeout, text=True, errors='replace', env=env,
                            stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None)
         return r.returncode, r.stdout or '', r.stderr or ''
     except FileNotFoundError:
@@ -24,6 +28,41 @@ def _run(cmd, cwd=None, timeout=None, capture=True):
 
 def _say(prog, text, err=False):
     print(f'{prog}: {text}', file=sys.stderr if err else sys.stdout, flush=True)
+
+
+# A fork check has no time limit (#1891), but is never silent (#1892): it is named when it starts, said to be still
+# running once a minute, and past CHECK_STUCK (the old limit; seconds in CI) a warning says it may be stuck. It goes on.
+CHECK_EVERY, CHECK_STUCK = 60, 900
+
+
+def _run_check(prog, name, cmd, cwd, every=None, stuck=None):
+    """_run for one fork check, with its output captured as _run's: (exit code, stdout, stderr)."""
+    every, stuck = every or CHECK_EVERY, stuck or CHECK_STUCK
+    _say(prog, f'running the {name} check')
+    env = {'GIT_HTTP_LOW_SPEED_LIMIT': '1000', 'GIT_HTTP_LOW_SPEED_TIME': str(STALL_SECONDS), **os.environ}
+    try:
+        p = subprocess.Popen(cmd, cwd=cwd, text=True, errors='replace', env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        return 127, '', f'{cmd[0]}: not found'
+    start, warned = time.monotonic(), False
+    try:
+        while True:
+            try:
+                out, err = p.communicate(timeout=every)     # retried: no output is lost
+                return p.returncode, out or '', err or ''
+            except subprocess.TimeoutExpired:
+                ran = time.monotonic() - start
+                if ran >= stuck and not warned:
+                    warned = True
+                    _say(prog, f'WARNING: the {name} check has run {ran / 60:.0f} min (pid {p.pid}) and takes seconds '
+                               'in CI: it may be stuck. It goes on; Ctrl-C stops fork-precheck', err=True)
+                else:
+                    _say(prog, f'the {name} check is still running ({ran / 60:.0f} min)')
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
 
 
 # fork-ci-why ----------------------------------------------------------------------------------------------------
@@ -284,7 +323,7 @@ def _install(prog, work, dest):
     return f'installed ({time.monotonic() - started:.0f} s)'
 
 
-def _git(dest, *args, timeout=600):
+def _git(dest, *args, timeout=None):
     return _run([GIT, '-C', dest, *args], timeout=timeout)
 
 
@@ -402,7 +441,7 @@ def clone(argv):
         if os.path.lexists(partial):   # a clone stopped half-way (the lock says none is running): made again
             _say(prog, f'note: removing {partial}, left by a clone stopped half-way')
             shutil.rmtree(partial, ignore_errors=True)
-        code, _, err = _run([GIT, 'clone', '-q', '--filter=blob:none', repo, partial], timeout=1800)
+        code, _, err = _run([GIT, 'clone', '-q', '--filter=blob:none', repo, partial])
         if code != 0:
             shutil.rmtree(partial, ignore_errors=True)
             _say(prog, f'git clone failed: {err.strip()[:400]}', err=True)
@@ -560,7 +599,7 @@ def fork_checks(prog, top, base):
             return ['fork checks (not runnable)']
         failed = []
         for name, cmd in cmds:
-            code, out, err = _run(cmd, cwd=top, timeout=900)
+            code, out, err = _run_check(prog, name, cmd, top)
             if code == 0:
                 continue
             lines = [ln for ln in (err or out).splitlines() if ln.strip()] or [f'exit {code}, no output']
@@ -658,7 +697,7 @@ def fetch_base(prog, top, base, push=False):
     if code != 0 or not branch or remote not in remotes.split():
         return True
     code, _, err = _run([GIT, '-C', top, 'fetch', '-q', '--no-tags', remote,
-                         f'+refs/heads/{branch}:refs/remotes/{remote}/{branch}'], timeout=120)
+                         f'+refs/heads/{branch}:refs/remotes/{remote}/{branch}'])
     if code != 0:
         why = (err.strip().splitlines() or [f'exit {code}'])[-1][:200]
         if push:

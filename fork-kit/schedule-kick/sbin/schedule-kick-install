@@ -2,6 +2,7 @@
 """schedule-kick-install: install, uninstall or check the schedule-kick kit, as root (fork-kit/schedule-kick/README.md).
 
   schedule-kick-install install --source KIT_FOLDER --sha RELEASE_SHA [--timer | --no-timer]
+                                [--system-keep-on | --no-system-keep-on]
   schedule-kick-install uninstall
   schedule-kick-install self-check
 
@@ -11,11 +12,15 @@ MANIFEST.sha256), checks the copy, switches the link `current` to it and links /
 /usr/local/sbin/schedule-kick-install to it. With --timer it also writes the kit's timers: the user units
 schedule-kick.service and schedule-kick.timer in /etc/systemd/user/, which run `schedule-kick tick` every 5 minutes,
 and schedule-kick-keep-on.service and .timer, which run `schedule-kick keep-on` every 15 seconds, for each user who
-enables them (that user's own config file names the workflows and the token); --no-timer removes them. The choice is kept in /etc/schedule-kick/config.json, so a run without either option keeps it. Safe
+enables them (that user's own config file names the workflows and the token); --no-timer removes them.
+
+--system-keep-on runs keep-on as a user of its own (schedule-kick, made here) from a system timer, with the config
+/etc/schedule-kick/keep-on.json and token files only root can read: write both first. --no-system-keep-on removes the
+timer. Both choices are kept in /etc/schedule-kick/config.json, so a run without the options keeps them. Safe
 to run again, and to stop at any step; one installer at a time. The steps every kit shares are in
 fork-kit/common/kit_install.py.
 """
-import os, sys
+import os, pwd, subprocess, sys
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
@@ -28,6 +33,12 @@ except ImportError as e:     # a copy without common/kit_install.py (changed or 
 UNIT_DIR = '/etc/systemd/user'
 TIMER_UNITS = ('schedule-kick.service', 'schedule-kick.timer', 'schedule-kick-keep-on.service',
                'schedule-kick-keep-on.timer')
+SYSTEM_DIR = '/etc/systemd/system'
+SYSTEM_TIMER = 'schedule-kick-keep-on.timer'
+SYSTEM_UNITS = ('schedule-kick-keep-on.service', SYSTEM_TIMER)      # the timer last: written once its service is there
+SYSTEM_CONFIG = '/etc/schedule-kick/keep-on.json'
+SYSTEM_USER = 'schedule-kick'
+NO_LOGIN = ('/usr/sbin/nologin', '/sbin/nologin', '/bin/false', '/usr/bin/false')
 UNIT_HEADER = '# schedule-kick kit: written by schedule-kick-install.'
 ENABLE = ('systemctl --user daemon-reload && systemctl --user enable --now schedule-kick.timer (and, with keepOn, '
           'schedule-kick-keep-on.timer)')
@@ -43,20 +54,61 @@ class ScheduleKickInstaller(kit_install.Installer):
     LINKS = {'/usr/local/bin/schedule-kick': 'bin/schedule-kick',
              '/usr/local/sbin/schedule-kick-install': 'sbin/schedule-kick-install'}
     SOURCE_FILES = ('bin/schedule-kick', 'sbin/schedule-kick-install', 'README.md', 'common/kit_install.py',
-                    'common/machine_file.py', 'common/alert.py') + tuple(f'systemd/{u}' for u in TIMER_UNITS)
+                    'common/machine_file.py', 'common/alert.py') + tuple(f'systemd/{u}' for u in TIMER_UNITS) \
+        + tuple(f'systemd/system/{u}' for u in SYSTEM_UNITS)
     EXECUTABLE = frozenset({'bin/schedule-kick', 'sbin/schedule-kick-install'})
     PACKAGE = 'schedulekick'
     MODULES = ('__init__', 'cron', 'github', 'heads', 'keepon', 'kick', 'late')
     HELP = ('bin/schedule-kick', 'schedule-kick tick')
     HAS_CONFIG = True
-    KIT_STEPS = ('timer-units',)
+    KIT_STEPS = ('timer-units', 'system-keep-on')
 
     def add_install_options(self, parser):
         parser.add_argument('--timer', dest='timer', action='store_true', default=None)
         parser.add_argument('--no-timer', dest='timer', action='store_false')
+        parser.add_argument('--system-keep-on', dest='system', action='store_true', default=None)
+        parser.add_argument('--no-system-keep-on', dest='system', action='store_false')
 
     def unit_paths(self):
         return [f'{UNIT_DIR}/{name}' for name in TIMER_UNITS]
+
+    def system_paths(self):
+        return [f'{SYSTEM_DIR}/{name}' for name in SYSTEM_UNITS]
+
+    def host(self, *argv):
+        """Runs a command on the real host; Refused when it fails. Under a test PREFIX it only records the call."""
+        if self.PREFIX:
+            self.calls = getattr(self, 'calls', []) + [argv]
+            return
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            why = None if r.returncode == 0 else (r.stderr or r.stdout).strip()[-300:] or f'exit {r.returncode}'
+        except (OSError, subprocess.SubprocessError) as e:
+            why = str(e)
+        if why:
+            raise self.Refused(f'{" ".join(argv)} failed ({why}): fix it and run again')
+
+    def user(self):
+        """(uid, gid, login shell) of SYSTEM_USER, or None."""
+        try:
+            u = pwd.getpwnam(SYSTEM_USER)
+        except KeyError:
+            return None
+        return u.pw_uid, u.pw_gid, u.pw_shell
+
+    def check_system(self):
+        """Refuses, before anything is written, what --system-keep-on cannot run with."""
+        for path in self.system_paths():
+            if os.path.lexists(self.p(path)) and not self.ours_unit(path):
+                raise self.Refused(f'{path} exists and was not written by this kit: remove it and run again')
+        if not os.path.isfile(self.p(SYSTEM_CONFIG)):
+            raise self.Refused(f'--system-keep-on needs its config first: write {SYSTEM_CONFIG} '
+                               '(fork-kit/schedule-kick/README.md, Keep-on as its own user) and run again, or run with '
+                               '--no-system-keep-on')
+        user = self.user()
+        if user is not None and (0 in user[:2] or user[2] not in NO_LOGIN):
+            raise self.Refused(f'the user {SYSTEM_USER} exists and is root, in its group or has a login shell '
+                               f'({user[2]}): keep-on needs a user of its own')
 
     def ours_unit(self, path):
         """A unit file this kit wrote (its first line says so), and no link."""
@@ -75,12 +127,45 @@ class ScheduleKickInstaller(kit_install.Installer):
         if timer and foreign:
             raise self.Refused(f'{foreign[0]} exists and was not written by this kit: remove it and run again, or '
                                'run with --no-timer to leave it alone')
-        return {'timer': timer}
+        system = a.system if a.system is not None else bool(self.read_config().get('systemKeepOn'))
+        if system:
+            self.check_system()
+        return {'timer': timer, 'system': system}
 
     def config(self, a, plan):
-        return {'version': 1, 'timer': plan['timer']}
+        return {'version': 1, 'timer': plan['timer'], 'systemKeepOn': plan['system']}
+
+    def remove_system(self):
+        mine = [path for path in self.system_paths() if self.ours_unit(path)]
+        if not mine:
+            return
+        if f'{SYSTEM_DIR}/{SYSTEM_TIMER}' in mine:
+            self.host('systemctl', 'disable', '--now', SYSTEM_TIMER)
+        for path in reversed(mine):             # the timer first: never one without its service
+            os.unlink(self.p(path))
+            self.say(f'removed {path}')
+        self.host('systemctl', 'daemon-reload')
+        self.say(f'the user {SYSTEM_USER} and /var/lib/schedule-kick stay (userdel and rm by hand)')
+
+    def system_step(self, plan, dest):
+        if not plan['system']:
+            return self.remove_system()
+        self.check_system()
+        if self.user() is None:
+            self.host('useradd', '--system', '--user-group', '--no-create-home', '--home-dir', '/nonexistent',
+                      '--shell', NO_LOGIN[0], SYSTEM_USER)
+            self.say(f'made the user {SYSTEM_USER}')
+        self.ensure_dir(SYSTEM_DIR)
+        for name, path in zip(SYSTEM_UNITS, self.system_paths()):
+            with open(os.path.join(dest, 'systemd', 'system', name), encoding='utf-8') as f:
+                if self.write_file(path, f.read()):
+                    self.say(f'wrote {path}')
+        self.host('systemctl', 'daemon-reload')
+        self.host('systemctl', 'enable', '--now', SYSTEM_TIMER)
 
     def kit_step(self, step, a, plan, dest):
+        if step == 'system-keep-on':
+            return self.system_step(plan, dest)
         # after the links: the timer is only written once the release it runs is the one in use
         for name, path in zip(TIMER_UNITS, self.unit_paths()):
             if plan['timer']:
@@ -96,18 +181,19 @@ class ScheduleKickInstaller(kit_install.Installer):
                 self.say(f'removed {path} (users run `{DISABLE}`)')
 
     def kit_rows(self, plan):
-        if not plan['timer']:
-            return []
-        return [(path, 'file', kit_install.sha256_file(self.p(path))) for path in self.unit_paths()]
+        paths = (self.unit_paths() if plan['timer'] else []) + (self.system_paths() if plan['system'] else [])
+        return [(path, 'file', kit_install.sha256_file(self.p(path))) for path in paths]
 
     def kit_uninstall(self):
+        self.remove_system()
         for path in self.unit_paths():
             if self.ours_unit(path):
                 os.unlink(self.p(path))
                 self.say(f'removed {path} (users run `{DISABLE}`)')
 
     def installed_summary(self, plan):
-        return ', timer units written (tick every 5 minutes, keep-on every 15 seconds)' if plan['timer'] else ', no timer'
+        return (', timer units written (tick every 5 minutes, keep-on every 15 seconds)' if plan['timer']
+                else ', no timer') + (f', keep-on runs as the user {SYSTEM_USER}' if plan['system'] else '')
 
 
 INSTALLER = ScheduleKickInstaller()

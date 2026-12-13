@@ -26,14 +26,14 @@ level: it is judged, and a systemMessage names the cause.
    id with every character other than letters, digits, `.`, `_`, `-` and `:` made `_`). Each open item is a line
    `- [ ] <item> | wake: <kind>:<ref>`. Done items are `- [x] ...`; any other line is a note.
 
-   | Wake           | Fires when                        | Checked                                                                                                                                                                             |
-   | -------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `owner`        | the owner answers                 | no                                                                                                                                                                                  |
-   | `agent:<name>` | a delegated agent reports back    | no                                                                                                                                                                                  |
-   | `thread:<id>`  | another thread messages this one  | no                                                                                                                                                                                  |
-   | `watch:#<pr>`  | T3's watch of that pull request   | only that the pull request is still open: T3 has no route that lists a thread's watched pull requests, so the agent names its `watch_pull_request` here; it covers `#<pr>` (rule 2) |
-   | `wait:<id>`    | a T3 wait sends its message       | the wait list must show it `waiting` (or `delivering`, `firing`)                                                                                                                    |
-   | `bg:<task>`    | a background command or task ends | a PID that runs, or a process holding `…/<task>.output` open, or a process whose command line has `<task>` as a word (a unit or session name)                                       |
+   | Wake           | Fires when                        | Checked                                                                                                                                                                                                                                                                                                                                                                                                                            |
+   | -------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `owner`        | the owner answers                 | no                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+   | `agent:<name>` | a delegated agent reports back    | no                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+   | `thread:<id>`  | another thread messages this one  | no                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+   | `watch:#<pr>`  | T3's watch of that pull request   | only that the pull request is still open: T3 has no route that lists a thread's watched pull requests, so the agent names its `watch_pull_request` here; it covers `#<pr>` (rule 2)                                                                                                                                                                                                                                                |
+   | `wait:<id>`    | a T3 wait sends its message       | the wait list must show it `waiting` (or `delivering`, `firing`)                                                                                                                                                                                                                                                                                                                                                                   |
+   | `bg:<task>`    | a background command or task ends | a PID that runs, or a process holding `…/<task>.output` open, or a process whose command line has `<task>` as a word (a unit or session name), or an in-process agent of this session (`<task>` = its agent id) whose meta file says neither finished nor stopped, whose end is not in the transcript and that wrote since this Claude Code process started; any sign of its end wins, and what cannot be read never makes it live |
 
    A line whose every wake can no longer fire blocks too: a `wait:` that was delivered, dropped or is not in the
    list, a `bg:` that is gone (the reason says whether its `<task-notification>` is in the transcript or no result
@@ -103,11 +103,12 @@ item, a wait's spec or state) is quoted as one line of at most 160 characters.
   or rate-limited, the wait list command missing or failing, a broken config naming this thread) turns off only the
   check that needs it and says so in a systemMessage; the other checks still run. A missing hook file, or Python
   failing in any way, is a hook error (exit 1), never exit 2 (a block).
-- **Bounded time.** All waits of one stop together get 4 s; the settings entry's timeout is 5 s. Inside that, the
-  wait list gets at most 1 s, gh 1.2 s, a state lock 1.3 s of waiting (then the last pull request answer if it is
+- **Bounded time.** All waits of one stop together get 50 s; the settings entry's timeout is 60 s. Inside that, the
+  wait list gets at most 15 s, gh 15 s, a state lock 15 s of waiting (then the last pull request answer if it is
   under 10 minutes old, with a warning; otherwise the pull requests are not checked), the `/proc` scan for `bg:`
-  refs and arm processes 0.8 s (then the refs it did not reach count as live, with a warning), each cut to what is
-  left of the 4 s; a check that gets no time is skipped with a warning. A `bg:` verdict is reused for 10 s.
+  refs and arm processes 10 s (then the refs it did not reach count as live, with a warning), each cut to what is
+  left of the 50 s; a check that gets no time is skipped with a warning. A stop normally takes well under a second: the
+  room is for a loaded machine. A session that still has the entry from before (5 s) keeps the old limits (4 s in all). A `bg:` verdict is reused for 10 s.
 
 ## Config
 
@@ -131,14 +132,14 @@ the orchestrator writes when it registers a thread. [config.example.json](config
 }
 ```
 
-| Key               | Default | What                                                                                                                                                                                                                                                                                                                               |
-| ----------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `repo`, `author`  | none    | both or neither: the open pull requests to cover (`gh pr list --author`); without them no pull request is checked                                                                                                                                                                                                                  |
-| `waitListCommand` | none    | prints the waits as JSON: T3's wait store (`{"waits": [...]}`, in `<T3 home>/userdata/waits.json`) or a list of wait records; a leading `~/` is the home. Several sources: a list of such commands, their waits merged (one that fails makes the waits unknown to the hook; the watchdog still reads the others and fails the run) |
-| `armPattern`      | none    | a regular expression a running process's command line matches for one pull request; `{pr}` is its number (without `{pr}` the number must appear too)                                                                                                                                                                               |
-| `prCacheSeconds`  | 60      | one `gh pr list` per repo and author this often (30 to 3600), for every thread of the user (a failure is cached as long)                                                                                                                                                                                                           |
-| `silentEndHours`  | 24      | how far back a silently ended wait still blocks                                                                                                                                                                                                                                                                                    |
-| `ownerHeadings`   | 3 texts | the headings of a list that is the owner's to answer, not read by the owed-work check (default: Still waiting on you, Waiting on you, Open questions for you)                                                                                                                                                                      |
+| Key               | Default | What                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `repo`, `author`  | none    | both or neither: the open pull requests to cover (`gh pr list --author`); without them no pull request is checked                                                                                                                                                                                                                                                   |
+| `waitListCommand` | none    | prints the waits as JSON: T3's wait store (`{"waits": [...]}`, in `<T3 home>/userdata/waits.json`) or a list of wait records; a leading `~/` is the home. Several sources: a list of such commands, their waits merged (one that fails makes the waits unknown to the hook; the watchdog still reads the others, and fails the run when one failed 3 runs in a row) |
+| `armPattern`      | none    | a regular expression a running process's command line matches for one pull request; `{pr}` is its number (without `{pr}` the number must appear too)                                                                                                                                                                                                                |
+| `prCacheSeconds`  | 60      | one `gh pr list` per repo and author this often (30 to 3600), for every thread of the user (a failure is cached as long)                                                                                                                                                                                                                                            |
+| `silentEndHours`  | 24      | how far back a silently ended wait still blocks                                                                                                                                                                                                                                                                                                                     |
+| `ownerHeadings`   | 3 texts | the headings of a list that is the owner's to answer, not read by the owed-work check (default: Still waiting on you, Waiting on you, Open questions for you)                                                                                                                                                                                                       |
 
 An unknown key or a bad value turns that one setting off with a warning; the rest still guard.
 
@@ -202,17 +203,24 @@ the user timer `turn-end-guard-watchdog.timer` every 2 minutes, closes that gap 
   since goes in a message of its own. A `watchdog.json` that cannot be written sends nothing. A wait that ends
   again later (a new end time) is a new wake.
 
-Exit codes (the journal holds every line): 0 nothing due, everything due sent, or only "no agent slot free" (for
-less than 45 minutes) or "no wait store yet" (a wait list command that fails while a file it names does not exist, as `cat` on a fresh T3
-without `waits.json`: no waits), logged and tried again next run; 1 a wake not sent yet (T3 down, its token
-unusable, a wait list that could not be read on 3 runs in a row: one that times out once on a loaded disk is a log
-line only, counted per project in `watchdog-lists.json` and set back to 0 by a run that reads it; a missing or
-broken count is 0. For those first two runs, 2 to 4 minutes, a wait of that source that comes due is not woken for
-and nothing but the log line says so: it is woken by the first run that reads the list again), or a wake kept as `sending` for over 45 minutes (no slot all that
-time, which T3 also answers for any dispatch error, or T3 down): tried again next run, and that one is written once
-to `escalations.log`, and `turn-end-guard status` warns while it lasts; 2 the config or the state cannot be used,
-nothing sent. A failed run leaves the unit failed, so [unit-watch](../unit-watch/README.md)
-tells the orchestrator. `turn-end-guard watchdog --dry-run` prints what it would send and changes nothing.
+Exit codes (the journal holds every line: `journalctl --user -t turn-end-guard-watchdog`; on a loaded machine
+journald can file a short run's last lines without their unit, so `-u turn-end-guard-watchdog.service` may show a
+failed run with no line of its own): 0 nothing due, everything due sent, or only "no agent slot free" (for less
+than 45 minutes), T3 not reached (down, a timeout, a 5xx: one line says which) or "no wait store yet" (a wait list
+command that fails while a file it names does not exist, as `cat` on a fresh T3 without `waits.json`: no waits),
+logged and tried again next run; 1 a wake not sent for a reason a retry does not mend (its token unusable or
+refused), a thread's ledger that cannot be read (the other threads are still served), an error of the watchdog
+itself (one line, with its place), a wait list that failed on 3 runs, or that no run read for 45 minutes, with no
+good read between (a slow one, no answer in 30 s, is a log line until then, as a command that hangs looks the same,
+and so are the first two failures. Both are kept per project in `watchdog-lists.json`, and only a run that reads
+the list clears them; a missing or broken file is none. Until then a wait of that source that comes due is not
+woken for and nothing but the log line says so: it is woken by the first run that reads the list again), or a wake
+with no slot free for over 45 minutes (T3 also answers that for any dispatch error): tried again next run; 2 the
+config or the state cannot be used, nothing sent. A wake not delivered for over 45 minutes, whatever the reason, is
+written once to `escalations.log`, and `turn-end-guard status` warns while it lasts: with T3 down that is the only
+sign, as the run exits 0. No run fails without a line that says why. A failed run leaves the unit failed, so
+[unit-watch](../unit-watch/README.md) tells the orchestrator. `turn-end-guard watchdog --dry-run` prints what it
+would send and changes nothing.
 
 ## Known limits
 
@@ -222,7 +230,7 @@ tells the orchestrator. `turn-end-guard watchdog --dry-run` prints what it would
   longer open is caught; a watch dropped (`unwatch_pull_request`) on a pull request still open is not. A dead one
   clears its item, also a pull request named as `#<n>`.
 - The owed-work check is a phrase list, not a reader: a promise in other words ("will send later") is missed (the
-  other checks still run), and a running child counts only as an `agent:` ledger line or a wait.
+  other checks still run), and a running child counts only as an `agent:` or `bg:<agent id>` ledger line or a wait.
 - The watchdog sees only waits in a project's wait list: a wait T3 pruned (past its kept hours) or a wait record
   without an end time (an older T3) is left to the hook's next stop.
 
@@ -271,6 +279,11 @@ T3's own user service needs), then `turn-end-guard watchdog --dry-run`. `turn-en
   pull request cache is refreshed under its own lock, so several hooks at once make one gh call. A lock is never
   left behind (flock ends with the process), and no lock is waited for longer than 1.3 s. A loop entry whose numbers
   cannot be read (a hand-edited `1e309`) is dropped and counted again from one.
+- **An in-process agent (`bg:<agent id>`)** is judged afresh at every stop, never from `bg-cache.json`. After `/clear`
+  its files are in the old session's folder, and after a restart it last wrote before the new process started (or
+  within its first second, which counts as before): not live. The whole transcript is searched for its end notice, for
+  0.8 s at most; a missing, unreadable or not fully read transcript, or a meta file that cannot be read, never makes it
+  live. An agent resumed after its end notice was posted is not live either: give it an `agent:<name>` wake.
 - **Run again:** the hook keeps no state but the loop counts (with the owed-work "asked" mark), the caches, the
   registered set and the stop record; every stop judges afresh. The watchdog sends nothing for an end it already
   sent, and a run that finds another running ends at once (`watchdog.lock`).

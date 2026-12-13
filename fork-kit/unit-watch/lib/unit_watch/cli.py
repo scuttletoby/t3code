@@ -1,5 +1,5 @@
 """unit-watch: tells a T3 thread within minutes when a systemd unit fails, once per failure streak, with a reminder
-every few hours while it stays failed and a line when it recovers. It starts, stops and resets nothing but its own
+every day while it stays failed; a recovery alone sends nothing. It starts, stops and resets nothing but its own
 failed runs (fork-kit/unit-watch/README.md).
 
   unit-watch scan [--woken-by UNIT]   read the failed units, keep the state, send what is new (what the timer and
@@ -73,7 +73,7 @@ SPEC = {
     'scopes': (list, ['user'], _scopes),
     'allow': (list, [], _names),               # units failed on purpose or not ours: never alerted
     'transient': (bool, False, None),          # also systemd-run's run-u<N> units
-    'remindHours': (int, 6, _between(1, 168)),
+    'remindHours': (int, 24, _between(1, 168)),
     'holdMinutes': (int, 15, _between(0, 120)),     # a first failure waits this long for the unit's next run; 0: none
     'journalLines': (int, 5, _between(0, 20)),
     'machineName': (str, '', lambda v: None if len(v) <= 64 and '\n' not in v else 'must be one short line'),
@@ -125,7 +125,17 @@ class World:
 
     def journal(self, scope, unit, n):
         """The unit's last `n` journal entries as raw JSON lines ([] when this user can read none)."""
-        tries = ([['--user', '-u', unit], [f'--user-unit={unit}']] if scope == 'user' else [['-u', unit]])
+        return self._entries(([['--user', '-u', unit], [f'--user-unit={unit}']] if scope == 'user'
+                              else [['-u', unit]]), n)
+
+    def journal_tagged(self, scope, tag, since, n):
+        """The last `n` entries logged under the syslog identifier `tag` since `since` (systemd's own timestamp
+        text), as raw JSON lines. Under load journald can read a short-lived unit's output only after the process
+        ended: those lines lose the unit field, so `-u` misses them, but they keep the identifier."""
+        match = [f'--identifier={tag}', f'--since={since}']
+        return self._entries(([['--user', *match], match] if scope == 'user' else [match]), n)
+
+    def _entries(self, tries, n):
         for match in tries:
             try:
                 r = subprocess.run([self.cfg['journalctl'], *match, '-n', str(n), '--no-pager', '-q', '-o', 'json',
@@ -214,11 +224,46 @@ def read_failed(cfg, world, say):
     return failed, judged, own, problems
 
 
+def run_tag(world, scope, unit):
+    """(SyslogIdentifier, ExecMainStartTimestamp) of the unit's last run; ('', '') when it sets no identifier, its
+    run has no start time, or systemd does not answer. Only an identifier the unit sets is used: the default one
+    (the program's name, e.g. `python3`) would bring in other programs' lines."""
+    try:
+        out = world.systemctl(scope, 'show', '--property=SyslogIdentifier,ExecMainStartTimestamp', '--', unit)
+    except Broken:
+        return '', ''
+    p = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+    tag, since = p.get('SyslogIdentifier', '').strip(), p.get('ExecMainStartTimestamp', '').strip()
+    return (tag, since) if tag and since not in ('', 'n/a') else ('', '')
+
+
+def merged(reads, n):
+    """The last `n` entries of several journal reads, each entry once (by its cursor), oldest first."""
+    seen = {}
+    for raw in reads:
+        for line in raw:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            try:
+                stamp = int(e.get('__REALTIME_TIMESTAMP'))
+            except (TypeError, ValueError):
+                stamp = 0
+            seen.setdefault(e.get('__CURSOR') or line, (stamp, len(seen), line))
+    return [line for _, _, line in sorted(seen.values())][-n:]
+
+
 def add_journal(cfg, world, facts, k):
     if cfg['journalLines'] <= 0:
         return facts
     scope, unit = k.split(':', 1)
-    lines = journal_lines(world.journal(scope, unit, cfg['journalLines']))
+    n = cfg['journalLines']
+    raw = world.journal(scope, unit, n)
+    tag, since = run_tag(world, scope, unit)
+    if tag:     # the failed run's lines journald read too late to tag with the unit
+        raw = merged([raw, world.journal_tagged(scope, tag, since, n)], n)
+    lines = journal_lines(raw)
     note = None if lines else ('no journal lines this user can read' + (
         ': add it to the systemd-journal group for system units' if scope == 'system' else ''))
     return dict(facts, journal=lines, journalNote=note)
@@ -317,7 +362,8 @@ def enqueue(state, texts, now, say, events=(), fold=None):
 
     While T3 cannot take them, batches are folded: every waiting batch with events, except the oldest message (the
     only one that may have reached T3 already, so it keeps its request id), becomes one digest of all their events,
-    each unit named once per kind. An outage ends with a few messages, not one per scan, and no unit goes unnamed."""
+    each unit named once per kind. An outage ends with a few messages, not one per scan, and no unit that is still
+    failed goes unnamed."""
     outbox = list(state['outbox'])
     seq, outbox = _add(outbox, state['seq'], texts, now, say,
                        [[kind, k, facts, {'since': kept.get('since')}] for kind, k, facts, kept in events], 1)
@@ -352,11 +398,44 @@ def _batch_has_events(outbox, batch):
 
 
 def _merge(events):
-    """One event per unit and kind, the latest; a reminder is left out where the same unit's failure is there."""
+    """One event per unit and kind, the latest; a reminder is left out where the same unit's failure is there. A
+    recovery takes the unit's waiting failure and reminder with it: nobody heard of them, so none of it is said."""
     last = {}
     for e in events:
+        if e[0] == 'recovered' and [x for x in ('failed', 'reminder') if last.pop((x, e[1]), None)]:
+            continue
         last[(e[0], e[1])] = e
     return [list(e) for (kind, k), e in last.items() if not (kind == 'reminder' and ('failed', k) in last)]
+
+
+def _alerts(events):
+    """Whether the events ask for a look: a recovery alone does not."""
+    return any(e[0] != 'recovered' for e in events)
+
+
+def drop_ended(state, now, say, fold):
+    """`state` without the queued failures and reminders of units that ended well since (the scan no longer keeps
+    them), in the messages T3 was never asked to take (tries 0). What is left of such a message is written again;
+    one with no failure left is dropped."""
+    seq, out = state['seq'], []
+    redone = set()
+    for m in state['outbox']:
+        if m.get('batch') in redone:
+            continue                      # the other parts of a message written again or dropped
+        events = m.get('events') or []
+        live = [e for e in events if e[0] == 'recovered' or e[1] in state['units']]
+        if m['tries'] or not events or (live == events and _alerts(events)):
+            out.append(m)
+            continue
+        redone.add(m.get('batch'))
+        say(f'unit-watch: {m["id"]} was never sent and names units that ended well since: '
+            + ('written again without them' if _alerts(live) else 'dropped'))
+        if _alerts(live):
+            n = m.get('count', 1)
+            texts = fold([tuple(e) for e in live], (n, m['queuedAt']) if n > 1 else None)
+            seq, new = _add([], seq, texts, now, say, live, n, m['queuedAt'])
+            out += new
+    return dict(state, seq=seq, outbox=out)
 
 
 def flush(cfg, world, state, path, say):
@@ -446,11 +525,15 @@ def _scan(cfg, world, say, woken_by, path):
     failed = {k: (f if k in state['units'] and not f.get('again') and not _due(state['units'][k], now, cfg)
                   else add_journal(cfg, world, f, k)) for k, f in failed.items()}
     state, events = judge.step(state, failed, judged, now, cfg['remindHours'] * 3600, lambda k: allowed(cfg, k))
-    if events:
-        def render(evs, waited=None):
-            return judge.message(evs, cfg['machineName'], now, cfg['remindHours'], t3_api.NOTIFY_MAX, waited)
+
+    def render(evs, waited=None):
+        return judge.message(evs, cfg['machineName'], now, cfg['remindHours'], t3_api.NOTIFY_MAX, waited)
+    if _alerts(events):
         # journal lines are redacted where they are read (journal_lines); unit names and systemd's facts are not
         state = enqueue(state, render(events), now, say, events, render)
+    elif events:
+        say('unit-watch: journal only:\n' + '\n'.join(render(events)))
+    state = drop_ended(state, now, say, render)
     save(path, state)          # the verdict and its message together: a stop after this sends it on the next scan
     state, code = flush(cfg, world, state, path, say)
     if code == 0 and own:
