@@ -215,7 +215,11 @@ const seedParent = Effect.gen(function* () {
 });
 
 /** A running task whose child's run then fails on the account's usage limit (unless it keeps running). */
-const seedLimitedChild = (name: string, stops = true) =>
+const seedLimitedChild = (
+  name: string,
+  stops = true,
+  completionWake: "always" | "settled_only" = "always",
+) =>
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
@@ -282,7 +286,7 @@ const seedLimitedChild = (name: string, stops = true) =>
             prompt: `Run ${name}.`,
             title: null,
             model: null,
-            completionWake: "always",
+            completionWake,
             status: "running",
             result: null,
             startedAt: now,
@@ -356,13 +360,13 @@ const seedLimitedChild = (name: string, stops = true) =>
     return taskId;
   });
 
-/** Both tasks stop (a third may still run); upstream's recovery records each result under the
- * parent's lock, in turn. */
-const twoTasksStop = (keeper: boolean) =>
+/** Both tasks stop (a third may still run, waking the parent at its end or not); upstream's
+ * recovery records each result under the parent's lock, in turn. */
+const twoTasksStop = (keeper?: "always" | "settled_only") =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     yield* seedParent;
-    if (keeper) yield* seedLimitedChild("limit-report-keeper", false);
+    if (keeper) yield* seedLimitedChild("limit-report-keeper", false, keeper);
     const first = yield* seedLimitedChild("limit-report-child-a");
     const second = yield* seedLimitedChild("limit-report-child-b");
     yield* orchestrator.recoverDelegatedTasks;
@@ -380,7 +384,7 @@ describe("limit report through upstream's delegated completion delivery", () => 
   it.layer(layerOf(true))("limitReportOnce on", (it) => {
     it.effect("while another task runs, only the first limit stop wakes the parent", () =>
       Effect.gen(function* () {
-        const { states, tasks, waking } = yield* twoTasksStop(true);
+        const { states, tasks, waking } = yield* twoTasksStop("always");
         for (const task of tasks) assert.equal(task?.status, "failed");
         assert.deepEqual(states.toSorted(), ["claimed", "delivered"]);
         assert.equal(waking.length, 1);
@@ -390,10 +394,11 @@ describe("limit report through upstream's delegated completion delivery", () => 
     );
   });
 
-  it.layer(layerOf(true))("limitReportOnce on, nothing else running", (it) => {
+  it.layer(layerOf(true))("limitReportOnce on, no other task that wakes the parent", (it) => {
     it.effect("both stops wake the parent, which may be waiting for them", () =>
       Effect.gen(function* () {
-        const { states } = yield* twoTasksStop(false);
+        // The task still running hands its result to a blocking wait: its end wakes nobody.
+        const { states } = yield* twoTasksStop("settled_only");
         assert.deepEqual(states, ["claimed", "claimed"]);
       }),
     );
@@ -402,7 +407,7 @@ describe("limit report through upstream's delegated completion delivery", () => 
   it.layer(layerOf(false))("limitReportOnce off", (it) => {
     it.effect("wakes the parent with both stops, as upstream", () =>
       Effect.gen(function* () {
-        const { states, tasks, waking } = yield* twoTasksStop(true);
+        const { states, tasks, waking } = yield* twoTasksStop("always");
         assert.deepEqual(states, ["claimed", "claimed"]);
         assert.deepEqual(waking.toSorted(), tasks.map((task) => task!.id).toSorted());
       }),

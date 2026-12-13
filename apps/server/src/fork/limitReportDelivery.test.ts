@@ -339,6 +339,20 @@ describe("limitReportDelivery quietPlan", () => {
         const before = yield* recordsOnDisk;
         assert.isUndefined(yield* deliver(world, last));
         assert.deepEqual(yield* recordsOnDisk, before);
+        // Nor does a task whose end may not wake the parent: one queued behind a limit, one whose
+        // result goes to a blocking wait, or one whose delivery is already settled.
+        const unsure: ReadonlyArray<Partial<OrchestrationV2Subagent>> = [
+          { status: "pending" },
+          { status: "waiting" },
+          { completionWake: "settled_only" },
+          { completionDelivery: { state: "disposed", observedByRunId: null } },
+        ];
+        for (const [index, change] of unsure.entries()) {
+          const other = keepRunning(world, `y${index}`);
+          world.tasks.set(other.id, { ...other, ...change } as OrchestrationV2Subagent);
+          assert.isUndefined(yield* deliver(world, stopOf(world, `d${index}`)), `${index}`);
+          world.tasks.delete(other.id);
+        }
       }).pipe(Effect.provide(layerOf(world)));
     },
   );

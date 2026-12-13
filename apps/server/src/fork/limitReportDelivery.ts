@@ -47,8 +47,8 @@ const REPORT_LANDED: ReadonlySet<string> = new Set([
   "acknowledged",
 ]);
 
-/** A task in these states has not ended: its end still plans a delivery for the parent. */
-const STILL_RUNS: ReadonlySet<string> = new Set(["pending", "running"]);
+/** A running task's delivery states whose end still plans a wake: none yet, or held `pending`. */
+const WAKE_STILL_DUE: ReadonlySet<string> = new Set(["none", "pending"]);
 
 /** What upstream's `planDelegatedCompletionDelivery` gets; only these fields are read. */
 export interface LimitQuietInput {
@@ -240,9 +240,9 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
   });
 
   /**
-   * Whether another delegated task of the parent still runs, so its end wakes the parent. Without
-   * one, a quiet stop would leave a parent that waits for it asleep for good. `ended`: tasks the
-   * records list (kept quiet or reported), ended even while the store still shows them running.
+   * Whether another task of the parent runs whose end surely wakes it; else a quiet stop could
+   * leave a waiting parent asleep. Not counted: `pending` (may queue behind this very limit), a
+   * `settled_only` task, or one whose delivery is settled. `ended`: tasks the records list.
    */
   const anotherTaskRuns = Effect.fn("LimitReportDelivery.anotherTaskRuns")(function* (
     parentThreadId: ThreadId,
@@ -256,7 +256,9 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
         task.origin === "app_owned" &&
         task.threadId === parentThreadId &&
         !ended.has(task.id) &&
-        STILL_RUNS.has(task.status),
+        task.status === "running" &&
+        task.completionWake === "always" &&
+        WAKE_STILL_DUE.has(task.completionDelivery?.state ?? "none"),
     );
   });
 
