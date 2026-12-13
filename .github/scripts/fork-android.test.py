@@ -114,6 +114,12 @@ class Plan(unittest.TestCase):
         with self.assertRaisesRegex(fa.Refused, "full commit"):
             fa.plan("pull_request", "", SHA[:7], now=NOW)
 
+    def test_the_daily_run_builds_mains_commit_also_after_main_moved_on(self):
+        # Signed with a key thrown away with the run, so an old commit cannot reach a phone.
+        self.assertEqual(fa.plan("schedule", "refs/heads/main", SHA, main_tip="f" * 40, now=NOW)["sha"], SHA)
+        with self.assertRaisesRegex(fa.Refused, "main only"):
+            fa.plan("schedule", "refs/heads/x", SHA, main_tip=SHA, now=NOW)
+
     def test_a_dispatch_of_a_commit_that_is_not_the_tip_of_main_is_refused(self):
         # "Re-run all jobs" of an old dispatch: its old commit with a new, higher code would install as an
         # update over newer code.
@@ -492,21 +498,46 @@ class WorkflowShape(unittest.TestCase):
         cls.wf = yaml.safe_load(WORKFLOW.read_text())
         cls.jobs = cls.wf["jobs"]
 
-    def test_triggers_are_a_dispatch_and_pull_requests_changing_the_build(self):
+    def test_triggers_are_a_dispatch_a_daily_run_and_the_label_on_pull_requests_changing_the_build(self):
         on = self.wf[True]
-        self.assertEqual(set(on), {"workflow_dispatch", "pull_request"})
+        self.assertEqual(set(on), {"workflow_dispatch", "schedule", "pull_request"})
+        self.assertEqual(len(on["schedule"]), 1)
+        self.assertRegex(on["schedule"][0]["cron"], r"^\d+ \d+ \* \* \*$")
+        self.assertEqual(on["pull_request"]["types"], ["labeled"])
         self.assertEqual(set(on["pull_request"]["paths"]),
                          {".github/workflows/fork-mobile-android.yml", ".github/scripts/fork-android.*"})
 
+    def test_another_label_builds_nothing_and_stops_no_build(self):
+        # Every job that builds or signs needs the plan, which wants the label; the run has a group of its own.
+        self.assertTrue(self.jobs["plan"]["if"].strip().endswith(
+            "&& (github.event_name != 'pull_request' || github.event.label.name == 'fork:merge-ready') }}"))
+        for name in ("build", "sign", "sign_check"):
+            self.assertIn("plan", self.jobs[name]["needs"], name)
+            self.assertNotRegex(self.jobs[name]["if"], r"always\(|cancelled\(|failure\(", name)
+        self.assertIn("github.event.label.name == 'fork:merge-ready' && github.event.pull_request.number || github.run_id",
+                      self.wf["concurrency"]["group"])
+
+    def test_a_red_daily_build_opens_an_issue(self):
+        alert = self.jobs["alert"]
+        self.assertTrue(alert["if"].endswith("&& (always() && github.event_name == 'schedule') }}"))
+        self.assertEqual(alert["needs"], ["plan", "build", "sign_check"])
+        step = alert["steps"][-1]
+        self.assertEqual(step["env"]["RESULT"], "${{ needs.sign_check.result }}")
+        self.assertRegex(step["run"], r'^bash \.github/scripts/fork-run-alert\.sh --title "[^"]+" --result "\$RESULT" ')
+        self.assertNotIn("continue-on-error", {**alert, **step})
+
     def test_no_token_but_a_read_one_for_the_build(self):
-        # Plain-git checkouts and the artifact actions need no token; the key-holding jobs get none.
+        # Plain-git checkouts and the artifact actions need no token; the key-holding jobs get none (the alert's
+        # job, which holds no key, writes its issue).
         self.assertEqual(self.wf["permissions"], {})
         self.assertEqual({n: j["permissions"] for n, j in self.jobs.items() if "permissions" in j},
-                         {"outside_pr": {}, "build": {"contents": "read"}})
+                         {"outside_pr": {}, "build": {"contents": "read"},
+                          "alert": {"contents": "read", "issues": "write"}})
 
     def test_dispatches_run_one_at_a_time_and_pull_requests_cancel_older_runs(self):
         self.assertEqual(self.wf["concurrency"], {
-            "group": "fork-mobile-android-${{ github.event.pull_request.number || 'dispatch' }}",
+            "group": "fork-mobile-android-${{ github.event_name == 'workflow_dispatch' && 'dispatch' || "
+                     "github.event.label.name == 'fork:merge-ready' && github.event.pull_request.number || github.run_id }}",
             "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"})
 
     def test_the_plan_reads_mains_tip_when_it_runs(self):
@@ -533,7 +564,7 @@ class WorkflowShape(unittest.TestCase):
         self.assertEqual({n for n, j in self.jobs.items() if "environment" in j}, {"sign"})
         self.assertEqual(self.jobs["sign"]["environment"], "fork-android-release")
         self.assertTrue(self.jobs["sign"]["if"].strip().endswith("&& (github.event_name == 'workflow_dispatch') }}"))
-        self.assertTrue(self.jobs["sign_check"]["if"].strip().endswith("&& (github.event_name == 'pull_request') }}"))
+        self.assertTrue(self.jobs["sign_check"]["if"].strip().endswith("&& (github.event_name != 'workflow_dispatch') }}"))
 
     def test_the_signing_jobs_run_no_package_code(self):
         allowed_uses = re.compile(r"actions/(download|upload)-artifact@[0-9a-f]{40}")
