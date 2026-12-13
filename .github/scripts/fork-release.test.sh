@@ -520,8 +520,10 @@ bundle() { # bundle NAME SERVER_REPO CLIENT_REPO
 }
 bundle good me/t3code me/t3code
 bundle repro up/t3code me/t3code
+mkdir -p "$root/dist-backtick" && printf 'resolve(`me/t3code`);' > "$root/dist-backtick/bin.mjs"
 mkdir -p "$root/dist-clientonly/client" && printf '"me/t3code"' > "$root/dist-clientonly/client/x.js"
 if run "$root" check-bundle "$root/dist-good"; then pass "check-bundle: a server bundle naming this fork passes"; else fail "check-bundle: a server bundle naming this fork passes"; fi
+if run "$root" check-bundle "$root/dist-backtick"; then pass "check-bundle: a minified bundle naming this fork in backticks passes"; else fail "check-bundle: a minified bundle naming this fork in backticks passes"; fi
 expect_refused "check-bundle: server names upstream, client/ names the fork -> fails" "outside client/) does not name me/t3code" "$root" check-bundle "$root/dist-repro"
 expect_refused "check-bundle: only client/ files -> fails" "no files outside client/" "$root" check-bundle "$root/dist-clientonly"
 expect_refused "check-bundle: a missing bundle fails" "No server bundle" "$root" check-bundle "$root/dist-missing"

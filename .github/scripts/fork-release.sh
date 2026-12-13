@@ -271,6 +271,12 @@ cmd_on_main() {
   esac
 }
 
+# FILE holds REPOSITORY as a whole JS string literal. The minifier may write it in any quote: since
+# the catch-up to v0.1.17-nightly.20261213.6158 it writes the define as `owner/name`.
+names_repository() {
+  grep -qaF -e "\"$REPOSITORY\"" -e "'$REPOSITORY'" -e "\`$REPOSITORY\`" "$1"
+}
+
 # The web client (DIR/client) names this repository on every Actions build anyway: upstream's
 # apps/web/vite.config.ts bakes GITHUB_REPOSITORY into it. Only the server code counts here.
 cmd_check_bundle() {
@@ -279,7 +285,7 @@ cmd_check_bundle() {
   files="$(find "$dir" -path "$dir/client" -prune -o -type f -print)"
   [[ -n "$files" ]] || die "The server bundle $dir holds no files outside client/."
   while IFS= read -r file; do
-    if grep -qaF "\"$REPOSITORY\"" "$file"; then
+    if names_repository "$file"; then
       echo "The server bundle names $REPOSITORY (${file#"$dir"/})."
       return 0
     fi
@@ -314,7 +320,7 @@ cmd_check_archives() {
     [[ "$archive" != *.zip ]] || program="$work/$stem/t3.exe"
     [[ -f "$program" ]] \
       || die "$name has no ${program#"$work"/}, so the server program in it cannot be checked."
-    grep -qaF "\"$REPOSITORY\"" "$program" \
+    names_repository "$program" \
       || die "${program#"$work"/} in $name does not name $REPOSITORY as its release repository, so it would update from elsewhere."
     rm -rf "$work"
     echo "${program#"$work"/} in $name names $REPOSITORY."
