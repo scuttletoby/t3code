@@ -53,8 +53,9 @@ const usage = {
 const frame = (value: object) =>
   ({ uuid: nextUuid(), session_id: NATIVE_THREAD, ...value }) as unknown as SDKMessage;
 
-const reply = (model: string, stopReason: string | null = "end_turn") =>
+const reply = (model: string, stopReason: string | null = "end_turn", wrapper: object = {}) =>
   frame({
+    ...wrapper,
     type: "assistant",
     message: {
       model,
@@ -315,11 +316,19 @@ describe("Claude model downgrade refusal", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("fails the run when a reply after a refusal comes from another model", () =>
+  it.effect.each([
+    {
+      name: "after a refusal",
+      frames: [reply("claude-sonnet-4-6", "refusal"), reply("claude-opus-4-8")],
+    },
+    // Claude Code's silent fallback: no refusal frame, only the reply that replaces the refused one.
+    {
+      name: "that supersedes the refused one",
+      frames: [reply("claude-opus-4-8", "end_turn", { supersedes: [nextUuid()] })],
+    },
+  ])("fails the run when a reply $name comes from another model", ({ frames }) =>
     Effect.gen(function* () {
-      const run = yield* runTurns([
-        { frames: [reply("claude-sonnet-4-6", "refusal"), reply("claude-opus-4-8")] },
-      ]);
+      const run = yield* runTurns([{ frames }]);
       const failure = failureOf(run.settled[0]);
       assert.equal(failure?.code, "model_downgrade_refused");
       assert.include(failure?.message, "claude-opus-4-8");
@@ -360,6 +369,24 @@ describe("Claude model downgrade refusal", () => {
       assert.equal(failure?.code, "model_refused");
       assert.include(failure?.message, "claude-sonnet-4-6");
       if (category !== undefined) assert.include(failure?.message, category);
+    }),
+  );
+
+  // Claude Code retries a reply whose tool call could not be parsed on the same model, and the
+  // retry supersedes the dropped reply: that is no refusal, so later turns on the process may still
+  // answer with another model, as a skill with its own `model:` does.
+  it.effect("completes a run whose same-model reply supersedes a dropped one, and later ones", () =>
+    Effect.gen(function* () {
+      const run = yield* runTurns([
+        { frames: [reply("claude-sonnet-4-6", "end_turn", { supersedes: [nextUuid()] })] },
+        { frames: [reply("claude-haiku-4-5")] },
+        { frames: [reply("claude-haiku-4-5")] },
+      ]);
+      assert.equal(run.processes, 1);
+      assert.deepEqual(
+        run.settled.map((terminal) => terminal.status),
+        ["completed", "completed", "completed"],
+      );
     }),
   );
 });
