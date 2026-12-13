@@ -17,8 +17,19 @@ const FAMILIES = [
   { prefix: "playwright-chromium-shell-", kind: "download" },
   { prefix: "windows-tests-packages-v1-", kind: "download" },
   { prefix: "vp-tasks-v1-", kind: "output", lockfiles: ["pnpm-lock.yaml"] },
-  { prefix: "vitest-modules-", kind: "output", lockfiles: ["pnpm-lock.yaml"], events: ["push", "schedule", "pull_request"] },
-  { prefix: "cargo-", kind: "output", lockfiles: ["Cargo.lock"], events: ["push", "schedule"], exact: true },
+  {
+    prefix: "vitest-modules-",
+    kind: "output",
+    lockfiles: ["pnpm-lock.yaml"],
+    events: ["push", "schedule", "pull_request"],
+  },
+  {
+    prefix: "cargo-",
+    kind: "output",
+    lockfiles: ["Cargo.lock"],
+    events: ["push", "schedule"],
+    exact: true,
+  },
 ];
 
 const CACHE_USES = /^actions\/cache(\/restore|\/save)?@/;
@@ -362,9 +373,7 @@ function check(text, file = "workflow") {
 
     if (family.events) {
       if (step.kind === "both")
-        say(
-          "this cache restores with actions/cache/restore and saves with actions/cache/save",
-        );
+        say("this cache restores with actions/cache/restore and saves with actions/cache/save");
       if (step.kind === "save") {
         const named = [...step.if.matchAll(/github\.event_name\s*(==|!=)\s*'([^']*)'/g)];
         if (!named.length || named.some(([, op, on]) => op !== "==" || !family.events.includes(on)))

@@ -241,7 +241,10 @@ test("cargo's cache is exact: its inputs only, no restore keys, saved on a push 
   assert.deepEqual(check(cargo()), []);
   expectProblem(cargo({ restoreKey: "cargo-v1-${{ runner.os }}-" }), /has no restore keys/);
   expectProblem(cargo({ saveIf: "github.event_name == 'push'" }), /only when its restore missed/);
-  expectProblem(cargo({ saveIf: "steps.cargo.outputs.cache-hit != 'true'" }), /must name its events/);
+  expectProblem(
+    cargo({ saveIf: "steps.cargo.outputs.cache-hit != 'true'" }),
+    /must name its events/,
+  );
   expectProblem(
     cargo({ saveIf: pushMiss.replace("'push'", "'pull_request'") }),
     /must name its events/,

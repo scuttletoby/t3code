@@ -117,6 +117,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2243,6 +2244,12 @@ case "$*" in
       fi
     done ;;
   *actions/runs*)
+    # FAKE_HICCUP: GitHub answers the first Actions call with a server error, then works.
+    if [[ -n "${FAKE_HICCUP:-}" && ! -e "$GH_LOG.hiccup" ]]; then
+      : > "$GH_LOG.hiccup"
+      echo "gh stub: HTTP 502: Bad Gateway" >&2
+      exit 1
+    fi
     # FAKE_BUDGET: the token's lookups left; past them every Actions call fails, as at a rate limit.
     if [[ -n "${FAKE_BUDGET:-}" ]]; then
       used=$(( $(cat "$GH_LOG.used" 2> /dev/null || echo 0) + 1 ))
@@ -2308,7 +2315,7 @@ def sweep_lookup(dest, old_heads, label, code=None, temp=None, gone=None, scanne
                             "GH_LOG": str(gh_log), "FAKE_GONE": " ".join([sweep_gone, sweep_gone2]) if gone is None else gone,
                             "FAKE_SCANNED": sweep_gone if scanned is None else scanned,
                             "GIT_TRACE": str(trace), "GIT_CEILING_DIRECTORIES": str(sweep_work),
-                            "RECORD_READ": read, **env},
+                            "RECORD_READ": read, "LOOKUP_WAITS": "0 0 0", **env},
                        capture_output=True, text=True)
 
     def listed(name):
@@ -2413,6 +2420,30 @@ s = sweep_lookup(s.temp.parent / "cut", all_heads, "cut-again", temp=cut)
 check("secret-scan e2e: and run again: passes, and the record holds this run's deleted tips only (the old one dropped)",
       s.r.returncode == 0 and s.gone == [sweep_gone] and s.record == first_record and s.output == "record=written\n",
       sweep_detail(s))
+s = sweep_lookup(sweep_clone("hiccup"), all_heads, "hiccup", FAKE_HICCUP="1")
+check("secret-scan e2e: one server error on a lookup is tried again: the sweep passes with the same record",
+      s.r.returncode == 0 and s.gone == [sweep_gone] and s.record == first_record
+      and s.calls.count(f"head_sha={sweep_gone}") == 2, sweep_detail(s))
+
+
+def keep_read_tips(tips, deleted):
+    """The record after a scan of `tips` that passed (the scan step's last part, run alone)."""
+    run = scan_step(real)["run"]
+    start = run.find("# The scan passed, so it read every listed tip")
+    code = run[start:run.find("\nfi\n", start) + 4]
+    record = sweep_work / "keep-record"
+    record.write_text(first_record)
+    words = lambda xs: " ".join(shlex.quote(x) for x in xs)
+    subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                    f"record={shlex.quote(str(record))}; tips=({words(tips)}); deleted=({words(deleted)})\n{code}"],
+                   check=True, capture_output=True, text=True)
+    return record.read_text()
+
+
+check("secret-scan e2e: after a scan that passed, the record also keeps every tip it read, so one GitHub deletes "
+      "later needs no lookup",
+      keep_read_tips([sweep_main, sweep_gone, sweep_vanished[0]], [sweep_gone])
+      == first_record + f"{sweep_main} scanned\n{sweep_vanished[0]} scanned\n")
 s = sweep_lookup(sweep_clone("net"), all_heads, "net", FAKE_NET_FAIL=sweep_gone)
 check("secret-scan e2e (#691): git's fetch of a tip GitHub has no commit for fails for another reason (a network "
       "error): the job fails, the tip is not taken as deleted, no record",

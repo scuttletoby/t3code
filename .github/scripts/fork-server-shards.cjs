@@ -96,8 +96,7 @@ async function discover() {
   return files.map(serverPath);
 }
 
-const serverPath = (file) =>
-  path.relative(path.join(root, SERVER), file).replaceAll("\\", "/");
+const serverPath = (file) => path.relative(path.join(root, SERVER), file).replaceAll("\\", "/");
 
 // The server's test files the change since a commit can reach, as `vitest --changed=<commit>` picks them in the Test
 // jobs: by imports, every file when a package.json or a vite config changed.

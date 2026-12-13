@@ -524,7 +524,10 @@ test("the tooling tests: one job, no shard matrix, its expected time well under 
   const job = rest.slice(0, rest.slice(1).search(/\n {2}[a-z_]+:\n/) + 1);
   assert.doesNotMatch(job, /\n {6}matrix:\n/);
   assert.doesNotMatch(job, /FORK_CI_TEST_SHARD/);
-  assert.match(job, /\n {8}run: node \.github\/scripts\/fork-ci-tests\.cjs fork-kit\/ fork-ci\/ \.github\/scripts\/fork-fleet-walls\n/);
+  assert.match(
+    job,
+    /\n {8}run: node \.github\/scripts\/fork-ci-tests\.cjs fork-kit\/ fork-ci\/ \.github\/scripts\/fork-fleet-walls\n/,
+  );
   const limit = Number(job.match(/\n {4}timeout-minutes: (\d+)\n/)[1]) * 60;
 
   const entries = readEntries(root);
@@ -539,7 +542,10 @@ test("the tooling tests: one job, no shard matrix, its expected time well under 
     files.reduce((total, file) => total + weight(file), 0) / 4,
     ...files.map(weight),
   );
-  assert.ok(wall <= limit / 2, `the tooling tests' expected seconds ${Math.round(wall)}, limit ${limit}`);
+  assert.ok(
+    wall <= limit / 2,
+    `the tooling tests' expected seconds ${Math.round(wall)}, limit ${limit}`,
+  );
 });
 
 test("FORK_CI_TEST_SHARD is <index>/<count>; unset or empty is the whole part; anything else throws", () => {
