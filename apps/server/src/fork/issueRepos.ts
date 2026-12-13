@@ -194,8 +194,7 @@ const logged = new Map<string, string>();
 
 /**
  * Projects whose file could not be read at their last read, with the git hosts it hid. Read by
- * the seam lines that explain why such a project serves no issue there (announced in
- * .github/fork-seams.json; see `unreadableFileFailure`).
+ * `unreadableFileFailure`, which explains why such a project serves no issue there.
  */
 const unreadable = new Map<
   ProjectId,
