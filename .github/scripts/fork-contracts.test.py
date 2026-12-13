@@ -59,7 +59,8 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                tests another `ref`, it skips under a name that is an expression and renders as another name,
                never fork-full-result (#1858).
   required     every check in .github/fork-pr-queue.json's required_checks (the ruleset's list) but the
-               gate App's head_check is the name of a job a pull request starts in a fork workflow (#1769).
+               gate App's head_check is the name of a job a pull request starts in a fork workflow (#1769), as a
+               push or the fork:merge-ready label's full run renders it (fork-full-result: only the full run).
   quiet       nothing in fork-tests.yml may fail quietly: no continue-on-error on a job or a step. A step whose
                run's code lines (not its comment lines) name a fork test, fork-kit, fork-ci or a test file is a
                test step, held to an allowlist, so its exit status is its tests': its run is only lines of the
@@ -3935,15 +3936,20 @@ PR_TRIGGERS = {"pull_request", "pull_request_target"}
 queue_config = json.loads((root / ".github/fork-pr-queue.json").read_text())
 
 
-# A job name with ${{ }} (fork_ci_result's, #1858) counts by what a pull request push renders it to.
+# A job name with ${{ }} (fork_ci_result's, #1858) counts by what a pull request run renders it to: a push (the cheap
+# tier) or the fork:merge-ready label's full run. fork_full_result is named plainly only in that full run (#1858), so a
+# name rendered with no `needs` context (`fork-full-result (no full run)`) would not count.
 PUSH_CTX = {"github": {"event_name": "pull_request", "event": {"action": "synchronize", "pull_request": {"number": 1}}}}
+PR_RUN_CTXS = [{**PUSH_CTX, "needs": {"changes": {"outputs": {"tier": tier}}}} for tier in ("cheap", "full")]
+PR_RUN_CTXS[1]["github"] = {"event_name": "pull_request", "event": {
+    "action": "labeled", "label": {"name": "fork:merge-ready"}, "pull_request": {"number": 1}}}
 
 
 def required_problems(wfs, config):
-    def shown(name):
-        return re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(gh_eval(m.group(1), PUSH_CTX, raw=True) or ""), str(name))
-    names = {shown(job.get("name", job_id)) for wf in wfs.values() if triggers(wf) & PR_TRIGGERS
-             for job_id, job in (wf.get("jobs") or {}).items()}
+    def shown(name, ctx):
+        return re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(gh_eval(m.group(1), ctx, raw=True) or ""), str(name))
+    names = {shown(job.get("name", job_id), ctx) for wf in wfs.values() if triggers(wf) & PR_TRIGGERS
+             for job_id, job in (wf.get("jobs") or {}).items() for ctx in PR_RUN_CTXS}
     return [f"{name}: no job a pull request starts in a fork workflow has this name"
             for name in config["required_checks"] if name != config["head_check"] and name not in names]
 

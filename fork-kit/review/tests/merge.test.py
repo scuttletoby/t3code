@@ -73,8 +73,11 @@ PULL = f'repos/{REPO}/pulls/7'
 RESULT = 'fork-ci-result'   # the fork's required check, which the conveyor reads itself (a bypass merges past GitHub's)
 
 
-def ci_run(n, conclusion='success', app='github-actions'):
-    return {'id': n, 'name': RESULT, 'status': 'completed' if conclusion else 'in_progress', 'conclusion': conclusion,
+FULL = 'fork-full-result'   # the config's label_run_checks: only the label's full run posts it (#1858, #2024)
+
+
+def ci_run(n, conclusion='success', app='github-actions', name=RESULT):
+    return {'id': n, 'name': name, 'status': 'completed' if conclusion else 'in_progress', 'conclusion': conclusion,
             'app': {'slug': app}}
 
 
@@ -88,6 +91,13 @@ def ci(head, *runs, notes=FULL_RUN):
     return {f'repos/{REPO}/commits/{head}/check-runs?check_name={RESULT}&filter=all&per_page=100':
             {'total_count': len(runs), 'check_runs': list(runs)},
             **{f'repos/{REPO}/check-runs/{r["id"]}/annotations?per_page=100': notes for r in runs}}
+
+
+def full(head, *runs):
+    """The route of `head`'s fork-full-result check runs."""
+    return {f'repos/{REPO}/commits/{head}/check-runs?check_name={FULL}&filter=all&per_page=100':
+            {'total_count': len(runs), 'check_runs': list(runs)}}
+
 def pull(head, state='open', merged=False, auto=None):
     """Pull request #7 as the REST API gives it: what a hold reads to turn auto-merge off, or to find it merged."""
     return {'state': state, 'merged': merged, 'auto_merge': auto, 'head': {'sha': head},
@@ -105,7 +115,8 @@ class Gh:
         self.routes = {f'repos/{REPO}': {'default_branch': 'main'},
                        f'repos/{REPO}/git/ref/heads/main': {'object': {'sha': tip}},
                        PULL: pull(view.get('headRefOid', '')),
-                       **ci(view.get('headRefOid', ''), ci_run(1)), **(routes or {})}
+                       **ci(view.get('headRefOid', ''), ci_run(1)),
+                       **full(view.get('headRefOid', ''), ci_run(9, name=FULL)), **(routes or {})}
         self.listing, self.merge, self.disarm = listing, merge or answer(), disarm or answer()
 
     def next(self, key, v):
@@ -256,7 +267,8 @@ class Merge(unittest.TestCase):
             with self.subTest(bad=bad):
                 code, out, gh = self.run_merge(head, ['code'], routes={path: bad})
                 self.assertHeld(code, out, gh, 'could not read')
-        own = json.dumps({**json.loads(FORK_CONFIG), 'required_checks': ['build', 'head_check']})
+        own = json.dumps({**json.loads(FORK_CONFIG), 'required_checks': ['build', 'head_check'],
+                          'label_run_checks': []})
         self.tip = self.w.commit(base_files(own))   # a project with its own CI: no such check required, none read
         head = self.w.commit(base_files(own, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
         code, out, gh = self.run_merge(head, ['code'], routes=ci(head, ci_run(1, 'failure')))
@@ -280,6 +292,38 @@ class Merge(unittest.TestCase):
                     self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
                 else:
                     self.assertHeld(code, out, gh, says)
+
+    def test_a_check_only_the_full_run_posts_must_be_green_too(self):
+        # #2024: the config's label_run_checks (fork-full-result) finish after fork-ci-result; GitHub's ruleset needs
+        # them, so a merge called before (or with none at all: a full run from before the check) is refused every pass.
+        # The repo's own config names it only from the follow-up PR (#2024 split): this test commits its own.
+        cfg = json.loads(FORK_CONFIG)
+        labelled = json.dumps({**cfg, 'required_checks': [*dict.fromkeys([*cfg['required_checks'], FULL])],
+                               'label_run_checks': [FULL]})
+        self.tip = self.w.commit(base_files(labelled))
+        head = self.w.commit(base_files(labelled, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
+        rows = [
+            ('none yet, or a full run from before the check', [], 'put it back'),
+            ('still going', [ci_run(9, None, name=FULL)], 'is in_progress: wait'),
+            ('cancelled', [ci_run(9, 'cancelled', name=FULL)], 'Re-run'),
+            ('a red run after a green one', [ci_run(8, name=FULL), ci_run(9, 'failure', name=FULL)], 'is failure'),
+            ("another App's green", [ci_run(9, app='other', name=FULL)], 'not by GitHub Actions'),
+            ('a green re-run after a cancelled one', [ci_run(8, 'cancelled', name=FULL), ci_run(9, name=FULL)], None),
+        ]
+        for name, runs, says in rows:
+            with self.subTest(name):
+                code, out, gh = self.run_merge(head, ['code'], routes=full(head, *runs))
+                if says is None:
+                    self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+                else:
+                    self.assertHeld(code, out, gh, says)
+        code, out, gh = self.run_merge(head, ['code'], routes={next(iter(full(head))): answer(1, '', 'HTTP 502')})
+        self.assertHeld(code, out, gh, f'could not read the {FULL} runs')
+        own = json.dumps({**json.loads(FORK_CONFIG), 'label_run_checks': []})
+        self.tip = self.w.commit(base_files(own))   # a config with none reads none
+        head = self.w.commit(base_files(own, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
+        code, out, gh = self.run_merge(head, ['code'], routes=full(head))
+        self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
     # --- a missing or unreadable tier holds ---------------------------------------------------------------------------
     def test_a_base_tip_without_the_config_holds(self):   # no review rules: no tier, so no merge
