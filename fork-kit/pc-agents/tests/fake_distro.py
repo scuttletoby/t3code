@@ -42,7 +42,11 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                           'case "$1" in _SYSTEMD_INVOCATION_ID=*) cat "$R/log/journal.${1#*=}";; '
                           'INVOCATION_ID=*) cat "$R/log/journal.${1#*=}.start";; *) cat "$R/log/journal";; '
                           'esac 2>/dev/null; :\n',
-    'usr/bin/systemctl': 'R="${0%/usr/bin/systemctl}"; echo "$*" >>"$R/log/systemctl"; S="$R/log/units"; mkdir -p "$S"\n'
+    'usr/bin/systemctl': 'R="${0%/usr/bin/systemctl}"; echo "$*" >>"$R/log/systemctl"; S="$R/log/units"\n'
+                         '[ -d "$S" ] || mkdir -p "$S"\n'
+                         # one VALUE_FILE DEFAULT: val= the file's one line, or DEFAULT when there is no file. The
+                         # shell's own read, not a cat per value: setup runs show thousands of times in a test file
+                         'one() { val=$2; [ -e "$1" ] && { val=; IFS= read -r val <"$1" || :; }; }\n'
                          '[ -e "$R/log/systemctl-fail" ] && { echo "systemctl: failed (test)" >&2; exit 1; }\n'
                          # what a started unit runs with: its ExecStart and T3's policy
                          # a start: refused while the start limit is hit ($S/U.limit, until reset-failed); with
@@ -69,7 +73,7 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          '    elif ! of t3-silent; then printf "Listening\\nT3 Code server is ready.\\n" '
                          '>"$R/log/journal.$i"; fi; fi; fi\n'
                          'echo $$ >"$S/$1.pid"; g="$R/sys/fs/cgroup/system.slice/$1"; rm -rf "$g"; mkdir -p "$g"; '
-                         'echo $$ >"$g/cgroup.procs"; python3 -I -c "import time; print(time.monotonic_ns() // 1000)" '
+                         'echo $$ >"$g/cgroup.procs"; python3 -I -S -c "import time; print(time.monotonic_ns() // 1000)" '
                          '>"$S/$1.start"; }\n'
                          'case "$1" in\n'
                          'enable|disable) v=$1; shift; now=; [ "$1" = --now ] && { now=1; shift; }\n'
@@ -87,14 +91,16 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          '  st=disabled; [ -e "$S/$u.enabled" ] && st=enabled\n'
                          '  case "$u" in pc-agents-walls.service|pc-agents-update.service) st=static;; esac\n'
                          '  echo "LoadState=${f:+loaded}"; echo "FragmentPath=$f"\n'
-                         '  echo "DropInPaths=$(cat "$S/$u.dropins" 2>/dev/null)"; echo "UnitFileState=$st"\n'
+                         '  one "$S/$u.dropins"; echo "DropInPaths=$val"; echo "UnitFileState=$st"\n'
                          '  [ -e "$S/reload" ] && echo NeedDaemonReload=yes || echo NeedDaemonReload=no\n'
-                         '  if [ -e "$S/$u.active" ]; then echo ActiveState=active; echo "MainPID=$(cat "$S/$u.pid")"\n'
+                         '  if [ -e "$S/$u.active" ]; then echo ActiveState=active; one "$S/$u.pid"; '
+                         'echo "MainPID=$val"\n'
                          '  echo "ControlGroup=/system.slice/$u"\n'
                          '  else echo ActiveState=inactive; echo MainPID=0; echo ControlGroup=; fi; echo NRestarts=0\n'
-                         '  echo "InvocationID=$(cat "$S/$u.invocation" 2>/dev/null)"\n'
-                         '  [ -e "$S/$u.status" ] && { echo "ExecMainCode=$(cat "$S/$u.code")"; echo "ExecMainStatus=$(cat "$S/$u.status")"; }\n'
-                         '  echo "ExecMainStartTimestampMonotonic=$(cat "$S/$u.start" 2>/dev/null || echo 0)";;\n'
+                         '  one "$S/$u.invocation"; echo "InvocationID=$val"\n'
+                         '  [ -e "$S/$u.status" ] && { one "$S/$u.code"; echo "ExecMainCode=$val"; one "$S/$u.status"; '
+                         'echo "ExecMainStatus=$val"; }\n'
+                         '  one "$S/$u.start" 0; echo "ExecMainStartTimestampMonotonic=$val";;\n'
                          'esac\n',
     # apt-get [-o OPTION]... update|install -y PKG...: logs the rest (and the options, in /log/apt-get-options);
     # installs each package in /log/packages (nftables brings the fake nft kept in /log/nft-package). As real apt-get:
@@ -162,7 +168,7 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                     'for f in "$R"/log/packages/*; do [ ! -e "$f" ] || sed -i "s/unpacked/installed/" "$f"; done\n'
                     'for f in "$R"/var/lib/dpkg/updates/[0-9]*; do [ ! -e "$f" ] || rm "$f"; done\n',
     # curl: fake_curl.py (GitHub's latest release, T3's release files and their attestations, T3's answer)
-    'usr/bin/curl': f'exec python3 -I {os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_curl.py")} '
+    'usr/bin/curl': f'exec python3 -I -S {os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_curl.py")} '
                     '"${0%/usr/bin/curl}" "$@"\n',
     'usr/sbin/nft': 'R="${0%/usr/sbin/nft}"\ncase "$1" in -f) cp "$R$2" "$R/log/nft-loaded";;\n'
                     'list) cat "$R/log/nft-loaded" 2>/dev/null || exit 1;; esac\n',
