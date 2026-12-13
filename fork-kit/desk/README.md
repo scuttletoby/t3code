@@ -64,6 +64,9 @@ sh bootstrap.sh --repo OWNER/REPO --sha RELEASE_SHA --release-fleet-config   # b
 /opt/fork-fleet/desk-install uninstall
 ```
 
+The jobs need `python3-yaml` on the desktop (workflow reads in `job-changed` and the fork's tests); the Windows
+starter installs it, on a plain Linux desktop install it yourself. `check` has a `pyyaml` line for it.
+
 `--fleet-config` is the project's fleet config (its pools); without it the release's own is used. It must be in a
 folder only root (or you) can write; a link is followed, and the folders of both the link and the file it names are
 checked. The project's is kept in `/etc/fork-fleet/fleet-config.json` and the choice is

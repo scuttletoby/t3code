@@ -43,9 +43,12 @@ Each run (one at a time: a flock; a second run exits at once):
     moved to the cancelled folder (marked as ours); one dropped by hand (moved there, or deleted) is not queued
     again for that head;
  7. counts idle machines: free agent slots that no ready queue or backlog item fits, while a usage meter would
-    let an account start there. After idleAlarm.passes such runs in a row (3) it sends each parent of idleAlarm.to
-    (default: the config's parentThreadId; a settled or gone one is skipped) ONE message
-    (POST /api/fork/delegate/notify), at most every idleAlarm.everyMinutes (15), and logs every alarm.
+    let an account start there. An item that waits (readyWhen, a stopped marker) is work too: no alarm for the
+    machines it may run on, unless it can never start (its PR closed, or its head moved). After idleAlarm.passes such
+    runs in a row (3) it sends each parent of idleAlarm.to (default: the config's parentThreadId; a settled
+    or gone one is skipped) ONE message (POST /api/fork/delegate/notify) per idle streak, two alarms at least idleAlarm.everyMinutes (15) apart;
+ 8. tells the parent once, in the run that sees it, about each new stopped marker, each red head of a PR past
+    fixRed.maxRuns and each item that can never start.
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
 `slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
 the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
@@ -57,7 +60,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -67,10 +70,12 @@ import t3_api, t3_codex_usage  # noqa: E402
 KINDS = ('writer', 'lens', 'other')
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
+RESULT_RULE = ('\n\nYour final result goes to your parent thread: at most five short lines (what, PR and SHA, state, '
+               'anything the parent must do). Details go in the pull request or a comment, not in the result.')
 DEFAULT_TASK = ('Act as the {kind} sub-agent for this task.\n\n'
-                'Read {brief} fully and do what it says. It is your whole brief.')
+                'Read {brief} fully and do what it says. It is your whole brief.' + RESULT_RULE)
 INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief follows (from {brief}, a file on the '
-               'machine that queued this task).\n\n{preamble}{text}')
+               'machine that queued this task).\n\n{preamble}{text}' + RESULT_RULE)
 # A path in an inlined brief: absolute (two parts or more), or under the home folder (~/, $HOME/, ${HOME}/, one part
 # or more). When it is a file on this machine, the other machine cannot read it. A shell-quoted "$HOME"/x is read as
 # $HOME/x, and a path is also tried with each next word after a space (`$HOME/my notes.md`), up to PATH_SPACES words.
@@ -99,10 +104,10 @@ KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its n
 # with its tests. One place for both numbers; config "memory.costMb" may set them, and an item's capacityMb asks
 # more, never less.
 COLD_COST_MB = {'writer': 1536, 'light': 322}
-# This machine's learned cost per start (#882 D5): the host kit's `heavy facts --kind K` memory.costMb, what that
-# kind's last runs used (the start cost until it has runs, never more than 4x it). It may only raise the cost above
-# the fallback, never lower it: the kit's agent-writer cost is the agent alone (its tests are separate heavy jobs),
-# while the 1536 MB here is a writer with its tests. The kit's own path, as the server slot gate asks it; 5 s at most
+# A machine's learned cost per start (#882 D5; a linked machine's comes in its memory reading, S8): the host kit's
+# `heavy facts --kind K` memory.costMb, what that kind's last runs used (the start cost until it has runs, never more
+# than 4x it). It may only raise the cost above the fallback, never lower it: the kit's agent-writer cost is the agent
+# alone (its tests are separate heavy jobs), while the 1536 MB here is a writer with its tests. The kit's own path, as the server slot gate asks it; 5 s at most
 # per kind, read once per run.
 HEAVY_PATH = '/usr/local/libexec/heavy/current/bin/heavy'
 HEAVY_KINDS = {'writer': 'agent-writer', 'light': 'agent-light'}
@@ -169,6 +174,14 @@ ITEM_REPO_RE = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
 FIX_RED_KEYS = re.compile(r'\{(pr|head|head7|repo|check|conclusion|waiting|runs)\}')
 FIX_RED_RUNS = 2       # fix-red runs on red heads of one PR before it is listed in status instead
 FIX_RED_BY = 'slot-filler'   # `cancelled.by` in a fix-red item the filler itself moved to the cancelled folder
+
+
+def lens_format_tail(fmt, text):
+    """What goes after a lens task: the project's post format, unless `text` (the brief, or the task) holds it
+    already, as a lens-watch brief whose rules carry it does (blanks and line breaks aside). Never twice."""
+    if not fmt or ' '.join(fmt.split()) in ' '.join(text.split()):
+        return ''
+    return '\n\nPost your report in this format; the merge gate counts no other:\n\n' + fmt + '\n'
 
 
 def names_pr(item, iid, n, brief_text=''):
@@ -800,12 +813,31 @@ def load_config(path):
         if 'repo' in p and not (isinstance(p['repo'], str) and ITEM_REPO_RE.match(p['repo'])):
             raise ConfigError(f'config {path}: "parents" entry {p["id"]}: "repo" must be owner/name (the '
                               'repository of that thread\'s project)')
+    checks = {str(c.get('repo', '')).lower(): c.get('ciCheck', 'fork-ci-result')}
+    for p in parents or []:
+        if 'ciCheck' not in p:
+            continue
+        if not (isinstance(p['ciCheck'], str) and p['ciCheck'].strip() and p.get('repo')):
+            raise ConfigError(f'config {path}: "parents" entry {p["id"]}: "ciCheck" must be the CI check name of '
+                              'its "repo" (set both)')
+        if checks.setdefault(p['repo'].lower(), p['ciCheck']) != p['ciCheck']:
+            raise ConfigError(f'config {path}: "parents" entry {p["id"]}: {p["repo"]} has two CI check names '
+                              f'({checks[p["repo"].lower()]!r} and {p["ciCheck"]!r}); one repository has one')
     to = (c.get('idleAlarm') or {}).get('to') if isinstance(c.get('idleAlarm'), dict) else None
     if to is not None and not (isinstance(to, list) and all(isinstance(x, str) and x for x in to)):
         raise ConfigError(f'config {path}: "idleAlarm.to" must list the parent threads the idle alarm goes to')
     for k in ('queueDir', 'stateDir', 'log', 'lensRules', 'backlogDir'):
         if k in c:
             c[k] = expand(c[k])
+    lpf = c.get('lensPostFormat')
+    if isinstance(lpf, str) and lpf:
+        c['lensPostFormat'] = expand(lpf)
+    elif isinstance(lpf, dict) and lpf and all(isinstance(k, str) and ITEM_REPO_RE.match(k) and isinstance(v, str)
+                                               and v for k, v in lpf.items()):
+        c['lensPostFormat'] = {k: expand(v) for k, v in lpf.items()}
+    elif lpf is not None:
+        raise ConfigError(f'config {path}: "lensPostFormat" must be a file, or map repositories (owner/name) to '
+                          'files')
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
     c.setdefault('backlogDir', os.path.join(os.path.dirname(c['queueDir'].rstrip('/')) or '.', 'backlog'))
     c.setdefault('defaults', {})
@@ -907,6 +939,10 @@ def run_as(amap, account):
 
 class BriefTooLong(Exception):
     """The brief cannot go to that machine (too long, or it names files only this machine has)."""
+
+
+class LensFormatMissing(BriefTooLong):
+    """The lens post format file the config names for a lens item's repository is missing, unreadable or empty."""
 
 
 # T3's route client (token file, one JSON call, notify) is shared with unit-watch: fork-kit/common/t3_api.py.
@@ -1134,7 +1170,7 @@ def restore(repo_dir, iid, out=None):
     git = ['git', '-C', repo_dir]
 
     def run(*args):
-        return subprocess.run(git + list(args), capture_output=True, text=True, timeout=600)
+        return subprocess.run(git + list(args), capture_output=True, text=True)    # no limit: the work is only here
 
     def why(r):
         return ((r.stderr or '').strip() or (r.stdout or '').strip() or f'exit {r.returncode}')[:300]
@@ -1171,8 +1207,7 @@ def restore(repo_dir, iid, out=None):
         for n in names:
             path = os.path.join(d, n)
             with open(path, 'wb') as fh:
-                fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True,
-                                        timeout=600).stdout)
+                fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True).stdout)
             r = run('bundle', 'verify', '-q', path)
             if r.returncode:
                 print(f'restore {iid}: {n}: git bundle verify failed: {why(r)}', file=out)
@@ -1302,6 +1337,7 @@ class Filler:
         self.requests_dir = os.path.join(self.state, 'requests')
         self.notes_path = os.path.join(self.state, 'notes.json')
         self.autostep_path = os.path.join(self.state, 'autostep.json')
+        self.told_path = os.path.join(self.state, 'told.json')
         try:
             self.notes = read_json(self.notes_path)
             if not isinstance(self.notes, dict):
@@ -1321,7 +1357,7 @@ class Filler:
         self.offline_path = os.path.join(self.state, 'offline.json')
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
-        self.pending = []       # (machine, MB, item id): starts whose own memory may not show in a reading yet
+        self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
         self.recs = None        # the started/ records, read once per pass (count)
         self.learned = None     # this machine's learned cost per start class (heavy facts; the World reads it once)
         self.caps_path = os.path.join(self.state, 'capabilities.json')
@@ -1348,6 +1384,31 @@ class Filler:
             self.notes[key] = line
             self.notes_changed = True
             self.log(line)
+
+    def tell(self, rid, parent, text):
+        """One message to `parent` per request id: told.json keeps the ids T3 took, so it is never sent again. One T3
+        did not take is tried again on the next run. For a settled or gone parent the config's gets it."""
+        try:
+            told = read_json(self.told_path)
+        except (OSError, ValueError):
+            told = {}
+        told = told if isinstance(told, dict) else {}
+        if rid in told:
+            return
+        if self.parent_hold(parent):
+            parent = self.cfg['parentThreadId']
+        why = self.parent_hold(parent)
+        if not why:
+            try:
+                ans = self.w.api.notify(parent, rid, text[:NOTIFY_MAX])
+                if isinstance(ans, dict) and ans.get('state') == 'sent':
+                    write_json(self.told_path, dict(told, **{rid: iso(self.w.now())}))
+                    self.log(f'told {parent}: {text}')
+                    return
+                why = str(ans)[:160]
+            except ApiError as e:
+                why = str(e)
+        self.note(f'tell/{rid}', f'NOT delivered to {parent} ({why}), tried again each run: {text}')
 
     def save_notes(self):
         for k in [k for k in self.notes if k not in self.notes_seen]:
@@ -1616,6 +1677,21 @@ class Filler:
                 return p['repo']
         return self.cfg.get('repo')
 
+    def ci_check(self, repo=None):
+        """The name of the CI check a repository's PRs go green on: the `ciCheck` of a "parents" entry with that
+        `repo`, else the config's `ciCheck` (default fork-ci-result). The loader refuses two names for one repo."""
+        if repo is not None and not same_repo(repo, self.cfg.get('repo')):
+            for p in self.cfg.get('parents') or []:
+                if isinstance(p, dict) and p.get('ciCheck') and same_repo(p.get('repo'), repo):
+                    return p['ciCheck']
+        return self.cfg.get('ciCheck', 'fork-ci-result')
+
+    def check_runs(self, repo, head, name):
+        """The latest runs of check `name` on commit `head` of repo, as [{id, status, conclusion}]."""
+        q = urllib.request.quote(name, safe='')
+        return self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={q}&filter=latest&per_page=20',
+                          '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+
     def pr_label(self, n, repo=None):
         """`#41` for a PR of the config's repo (the log's words as before), `owner/name#41` for another's."""
         return f'#{n}' if repo is None or same_repo(repo, self.cfg.get('repo')) else f'{repo}#{n}'
@@ -1725,9 +1801,7 @@ class Filler:
     def ci_green(self, n, repo=None):
         p = self.pr(n, repo)
         if p['green'] is None:
-            name = self.cfg.get('ciCheck', 'fork-ci-result')
-            runs = self.w.gh(['api', f'repos/{p["repo"]}/commits/{p["head"]}/check-runs?check_name={name}'
-                              '&filter=latest&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+            runs = self.check_runs(p['repo'], p['head'], self.ci_check(p['repo']))
             newest = max(runs, key=lambda r: r.get('id') or 0) if runs else None
             p['newest'] = newest
             p['green'] = bool(newest and newest.get('status') == 'completed' and newest.get('conclusion') == 'success')
@@ -1753,7 +1827,7 @@ class Filler:
         if rw['type'] == 'none':
             return None
         n, repo = rw['pr'], self.item_repo(it)
-        pr, check = f'PR {self.pr_label(n, repo)}', self.cfg.get('ciCheck', 'fork-ci-result')
+        pr, check = f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
         try:
             p = self.pr(n, repo)
             if rw['type'] == 'pr-merged':
@@ -1766,10 +1840,49 @@ class Filler:
                 return f'{pr} head moved from {rw["head"][:7]} to {str(p["head"])[:7]}'
             if rw['type'] == 'pr-red':
                 return None if self.ci_failed(n, repo) else f'{pr} {check} not failed on {str(p["head"])[:7]}'
-            return None if self.ci_green(n, repo) else f'{pr} {check} not green on {str(p["head"])[:7]}'
+            if self.ci_green(n, repo):
+                return None
+            if p.get('newest') is None:   # no run of that name: a check that runs later, or another name
+                where = ('the config\'s "ciCheck"' if same_repo(p['repo'], self.cfg.get('repo')) else
+                         f'"ciCheck" on the "parents" entry with "repo": "{p["repo"]}"')
+                return f'{pr} has no {check} run on {str(p["head"])[:7]} yet (another name? set {where})'
+            return f'{pr} {check} not green on {str(p["head"])[:7]}'
         except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: wait, log it
             hint = '' if pr == f'PR #{n}' else f'; can gh\'s token here read {repo}?'
             return f'{pr} unreadable ({str(e)[:120]}){hint}'
+
+    def dead(self, it):
+        """True when a not ready item waits for what cannot come any more: its PR is closed (or merged, when it waits
+        for CI), or its head moved. A PR that cannot be read is not known to be dead."""
+        waits, mark = [(it['readyWhen'], self.item_repo(it))], it.get('autostep')
+        if isinstance(mark, dict) and isinstance(mark.get('pr'), int):
+            waits.append((dict(mark, type='autostep'), self.mark_repo(it)))
+        for rw, repo in waits:
+            if rw['type'] == 'none':
+                continue
+            try:
+                p = self.pr(rw['pr'], repo)
+            except Exception:  # noqa: BLE001 - GitHub down: nothing is known
+                continue
+            if p['state'] == 'CLOSED' or rw['type'] != 'pr-merged' and (
+                    p['state'] != 'OPEN' or rw.get('head') and rw['head'] != p['head']):
+                return True
+        return False
+
+    def tell_dead(self, it, why, path):
+        """One message per item that can never start, to its parent. Not for an autostep item while autostep is on:
+        its next sweep cancels it."""
+        if it.get('autostep') and self.autostep_cfg()[0]:
+            return
+        rw = it['readyWhen']
+        # Without the reason: a PR whose head moves again, or closes later, is no news for this item.
+        self.tell(f'dead:{it["id"]}:{rw.get("pr", 0)}:{str(rw.get("head") or "any")[:7]}', self.parent_of(it),
+                  f'[slot filler] {it["id"]} can not start any more: {why}. Delete {path}, or queue it again with '
+                  'another readyWhen.')
+
+    def mark_repo(self, it):
+        """The repository of an autostep item's pull request."""
+        return self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')
 
     def still_wanted(self, mark, it):
         """None when an autostep item's pull request is still open, not a draft, hands-off or moved from the item's
@@ -1777,7 +1890,7 @@ class Filler:
         cancels it). The item's own `repo` when it has one (autostep writes it, and it holds when autostep is off
         later), else autostep's repository, as the sweep read it."""
         n = mark['pr']
-        repo = self.item_repo(it) if it.get('repo') else (self.autostep_cfg()[0] or {}).get('repository')
+        repo = self.mark_repo(it)
         try:
             p = self.pr(n, repo)
         except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state
@@ -2026,14 +2139,13 @@ class Filler:
         fr = self.fix_red_cfg()
         if fr is None:
             return
-        check = self.cfg.get('ciCheck', 'fork-ci-result')
         pinned = self.pinned()
         for iid, it, path in self.raw_items(self.q):
             ref, fx = fix_red_pr(iid, self.cfg.get('repo')), it.get('fixRed')
             if not ref or not isinstance(fx, dict) or iid in pinned:
                 continue                  # not ours, or being started: left alone
             repo, n = ref
-            pr = f'PR {self.pr_label(n, repo)}'
+            pr, check = f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
             try:
                 p = self.pr(n, repo)
                 why = (f'{pr} is {str(p["state"]).lower()}' if p['state'] != 'OPEN' else
@@ -2065,7 +2177,7 @@ class Filler:
             other = repo != self.cfg.get('repo')
             # state keys: the PR number for the config's repo (as before), owner/name#n for another repo's
             sk = f'{repo}#{n}' if other else str(n)
-            key, pr = f'fix-red/{sk}', f'PR {self.pr_label(n, repo)}'
+            key, pr, check = f'fix-red/{sk}', f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
             try:
                 p = self.pr(n, repo)
                 ws = sorted(w for w in waiters[(repo, n)] if not w[3] or w[3] == p['head'])
@@ -2097,6 +2209,14 @@ class Filler:
             if why:
                 stuck[sk] = {'head': head, 'why': why}
                 self.note(key, f'not queueing a fix-red writer for {pr}: {why}')
+                if len(runs) >= max_runs:
+                    parents = {w[4][0] for w in ws}    # as the writer's: fixRed's own, else the waiters' shared one
+                    own = fr if fr.get('parentThreadId') else {
+                        'parentThreadId': parents.pop() if len(parents) == 1 else None}
+                    self.tell(f'fix-red-max:{repo.replace("/", ".", 1) + "-" if other else ""}{n}:'
+                              f'{len(runs)}:{head[:7]}', self.parent_of(own),
+                              f'[slot filler] {pr}: {check} failed on {head[:7]} after {len(runs)} fix-red runs (the '
+                              'most, fixRed.maxRuns), so no other is queued. Look at it by hand.')
                 continue
             template = expand(fr.get('brief'))
             if not isinstance(template, str) or not os.path.isabs(template) or not os.path.isfile(template):
@@ -2307,6 +2427,8 @@ class Filler:
                         f.write(text)
                     os.replace(path + '.tmp', path)
                     it['brief'] = path
+                    with contextlib.suppress(FileNotFoundError):   # wanted again: no longer cancelled
+                        os.remove(os.path.join(a['cancelledDir'], it['id'] + '.json'))
                     write_json(os.path.join(self.q, it['id'] + '.json'), it)
                 self.log(f'autostep #{n}: queued {", ".join(it["id"] for it, _ in missing)} '
                          f'({t} on {head[:7]})')
@@ -2342,10 +2464,9 @@ class Filler:
             return f'labelled {hands[0]}'
         if a['labels']['ready'] in names:
             return 'already labelled'
-        name = self.cfg.get('ciCheck', 'fork-ci-result')
+        name = self.ci_check(repo)
         try:
-            runs = self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={name}&filter=latest'
-                              '&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+            runs = self.check_runs(repo, head, name)
         except Exception as e:  # noqa: BLE001
             return f'its checks could not be read ({str(e)[:120]})'
         newest = max(runs, key=lambda r: r.get('id') or 0) if isinstance(runs, list) and runs else None
@@ -2813,14 +2934,20 @@ class Filler:
     def cost_mb(self, it, name):
         """What one start of the item on machine `name` costs: its kind's cost (writer, or light for every other
         kind), or its capacityMb when that is more. The kind's cost is config memory.costMb, else the cold constant;
-        on this machine the kit's learned one (heavy facts) when that is more. A learned cost only raises it: the
-        kit's agent-writer cost leaves out the writer's tests, which the 1536 MB counts."""
+        or that machine's learned one when that is more: this machine's kit (heavy facts), a linked machine's from
+        its memory reading (its kit's, sent by its T3). A learned cost only raises it: the kit's agent-writer cost
+        leaves out the writer's tests, which the 1536 MB counts."""
         cls = 'writer' if it.get('kind') == 'writer' else 'light'
         learned = None
         if not (self.cfg['machines'].get(name) or {}).get('environmentId'):
             if self.learned is None:
                 self.learned = self.w.learned_costs()
             learned = self.learned.get(cls)
+        else:
+            r = self.readings.get(name)
+            costs = r.get('learnedCostMb') if isinstance(r, dict) else None
+            mb = costs.get(HEAVY_KINDS[cls]) if isinstance(costs, dict) else None
+            learned = mb if type(mb) is int and mb > 0 else None
         base = max(learned or 0,
                    int(((self.cfg.get('memory') or {}).get('costMb') or {}).get(cls) or COLD_COST_MB[cls]))
         return max(base, whole_mb(it.get('capacityMb')) or 0)
@@ -2909,7 +3036,7 @@ class Filler:
         for rec in (self.recs if self.recs is not None else self.started_records()).values():
             if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
                     and (young(rec.get('startedAt')) or (sane(rec.get('startedAt')) and live(rec)))):
-                out.append((rec['machine'], self.cost_mb(rec, rec['machine']), rec.get('id')))
+                out.append((rec['machine'], rec, rec.get('id')))
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -2917,16 +3044,17 @@ class Filler:
                 continue
             if (isinstance(intent, dict) and not intent.get('stopped') and intent.get('machine') in self.cfg['machines']
                     and isinstance(intent.get('item'), dict) and young(intent.get('at'))):
-                out.append((intent['machine'], self.cost_mb(intent['item'], intent['machine']),
-                            intent['item'].get('id')))
+                out.append((intent['machine'], intent['item'], intent['item'].get('id')))
         self.pending = out
 
     def pending_mb(self, name):
-        return sum(mb for m, mb, _ in self.pending if m == name)
+        """The pending starts' cost there, priced when asked: after the machine's reading, which may carry its
+        learned costs."""
+        return sum(self.cost_mb(it, m) for m, it, _ in self.pending if m == name)
 
     def add_pending(self, name, it):
         """After a start: its cost counts there now, and this machine is read again before the next start here."""
-        self.pending.append((name, self.cost_mb(it, name), it.get('id')))
+        self.pending.append((name, it, it.get('id')))
         if not self.cfg['machines'][name].get('environmentId'):
             self.readings.pop(name, None)
 
@@ -3079,24 +3207,33 @@ class Filler:
         parent's project), and no allowed linked machine has a project for it. Said on a line of its own per
         repository, parent and machine, once while it lasts, not only inside each item's "no machine has room".
         Read from the config for every queued item each sweep, whatever else holds the item or the machine (offline,
-        full, not ready), so the line is not logged again when it did not change."""
-        for it, *_ in items:
-            if not isinstance(it.get('autostep'), dict):
-                continue
-            parent, repo = self.parent_of(it), self.item_repo(it)
-            own = self.parent_repo(parent)
-            if same_repo(repo, own):
-                continue
-            allowed = [n for n in it.get('machines') or self.cfg['machines'] if n in self.cfg['machines']]
-            if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):
-                continue     # a linked machine with a project for the repo takes it
-            for name in allowed:
-                if not self.cfg['machines'][name].get('environmentId'):
-                    self.note(f'autostep/in-thread/{repo}/{parent}/{name}',
-                              f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in '
-                              f'the {own} project, and a child on {name} runs in its parent\'s project; set '
-                              f'"autostep.parentThreadId" to a "parents" entry with "repo": "{repo}", or give a '
-                              f'linked machine a project for {repo}')
+        full, not ready), so the line is not logged again when it did not change. An item it cannot read (a field of
+        a type the item check let through) is skipped with a line of its own: the sweep goes on."""
+        for it, _, key, *_ in items:
+            try:
+                self.warn_in_thread_item(it)
+            except Exception as e:  # noqa: BLE001 - a malformed item: skipped, the sweep goes on
+                self.note(f'autostep/in-thread-unread/{key}',
+                          f'autostep: the in-thread check skipped {key}: it could not be read '
+                          f'({type(e).__name__}: {str(e)[:120]})')
+
+    def warn_in_thread_item(self, it):
+        if not isinstance(it.get('autostep'), dict):
+            return
+        parent, repo = self.parent_of(it), self.item_repo(it)
+        own = self.parent_repo(parent)
+        if same_repo(repo, own):
+            return
+        allowed = [n for n in it.get('machines') or self.cfg['machines'] if n in self.cfg['machines']]
+        if any(self.cfg['machines'][n].get('environmentId') and not self.project_on(n, it)[1] for n in allowed):
+            return     # a linked machine with a project for the repo takes it
+        for name in allowed:
+            if not self.cfg['machines'][name].get('environmentId'):
+                self.note(f'autostep/in-thread/{repo}/{parent}/{name}',
+                          f'autostep: {name} starts none of the {repo} items: their parent thread {parent} is in '
+                          f'the {own} project, and a child on {name} runs in its parent\'s project; set '
+                          f'"autostep.parentThreadId" to a "parents" entry with "repo": "{repo}", or give a '
+                          f'linked machine a project for {repo}')
 
     def lacks(self, name, it):
         """Why the machine cannot finish the item (what it needs of the machine), or None. A workflow push: the
@@ -3674,31 +3811,40 @@ class Filler:
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
                     'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
         m = self.cfg['machines'][name]
+        # A kept prompt already holds the format (never appended twice); a new one gets it here, after the brief.
+        fmt = self.lens_post_format(it) if prompt is None else ''
         if prompt is not None:
             pass
         elif m.get('inlineBrief', bool(m.get('environmentId'))):
             # another machine cannot read this machine's files: the brief goes in the task text
             with open(it['brief'], encoding='utf-8') as f:
                 text = f.read(MAX_INLINE + 1)
+            fmt = lens_format_tail(fmt, text)
             pre = (m.get('inlinePreamble') or {})
             pre = pre.get(it['kind'], pre.get('default'))
             preamble = ''
             if pre:
                 with open(pre, encoding='utf-8') as f:
                     preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
-            if len(preamble) + len(text) > MAX_INLINE:
+            if len(preamble) + len(text) + len(fmt) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            local = self.local_files(preamble + text)
+            local = self.local_files(preamble + text + fmt)
             if local:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
-            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
+            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + fmt
             if it['kind'] == 'writer':
                 prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
                 kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id'])
+            if fmt:
+                text = ''
+                with contextlib.suppress(OSError, UnicodeError):   # the lens reads the brief itself
+                    with open(it['brief'], encoding='utf-8') as f:
+                        text = f.read(MAX_INLINE + 1)
+                prompt += lens_format_tail(fmt, text + prompt)
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         for k in ('role', 'isolation'):
             if it.get(k):
@@ -3713,6 +3859,28 @@ class Filler:
         if pr_number_ok(tie) and same_repo(self.item_repo(it), self.parent_repo(parent)):
             body['issue'] = tie     # the gate reads the parent's project's repository: never another repo's number
         return body
+
+    def lens_post_format(self, it):
+        """The text of the lens post format file the config names for a lens item's repository (`lensPostFormat`: one
+        file, or one per repository), '' for other kinds or a repository it names none for. The merge gate counts a
+        lens report only in the project's format, so a lens queued by hand gets it too (fork issue #1852). Raises
+        LensFormatMissing when that file is missing, unreadable or empty: the item then waits."""
+        conf = self.cfg.get('lensPostFormat')
+        if it.get('kind') != 'lens' or not conf:
+            return ''
+        repo = self.item_repo(it)
+        path = next((v for k, v in conf.items() if same_repo(k, repo)), None) if isinstance(conf, dict) else conf
+        if not path:
+            return ''
+        try:
+            with open(path, encoding='utf-8') as f:
+                text = f.read(MAX_INLINE + 1).strip()
+        except (OSError, UnicodeError) as e:
+            raise LensFormatMissing(f'the lens post format file {path} (config "lensPostFormat") cannot be read '
+                                    f'({getattr(e, "strerror", None) or e})') from e
+        if not text:
+            raise LensFormatMissing(f'the lens post format file {path} (config "lensPostFormat") is empty')
+        return text
 
     def local_files(self, text):
         """The paths in `text` (PATH_RE) that are files in this machine's own folders, in order: as written or with
@@ -4143,6 +4311,19 @@ class Filler:
                 out[iid] = (machine, st, path) if stopped else machine
         return out
 
+    def tell_stopped(self):
+        """One message per stopped marker, to its item's parent: only a person can clear it."""
+        for iid, (machine, st, path) in sorted(self.stopped.items()):
+            at = parse_time(st.get('at'))
+            try:
+                item = read_json(path)['item']
+            except (OSError, ValueError, KeyError):
+                continue                  # deleted just now
+            self.tell(f'stopped:{iid}:{int(at.timestamp()) if at else 0}', self.parent_of(item),
+                      f'[slot filler] {iid} on {machine}: its retry was refused {st.get("code")}: '
+                      f'{str(st.get("message"))[:200]}. Its first try may have started it, so it is not asked again: '
+                      f'check {machine}\'s children, then delete {path} (it then starts again with the same request id).')
+
     def markers(self):
         """The intent markers: inflight/<id>.json only. A write a stop cut short leaves <id>.json.tmp-<pid>
         (whole JSON, never renamed, no start asked yet): never a marker, removed by clean_tmp once old."""
@@ -4259,6 +4440,13 @@ class Filler:
             if os.path.exists(os.path.join(self.started_dir, name)):
                 self.note(f'item/{name}', f'refused {name}: started/{name} exists (already started); use a new id; kept')
                 continue
+            # Never one being started; the filler's own marked fix-red cancels may be queued again.
+            cancelled = None if os.path.exists(os.path.join(self.inflight_dir, name)) else \
+                self.dropped_by_hand(name[:-5])
+            if cancelled:
+                shutil.move(path, cancelled)
+                self.log(f'not starting {name[:-5]}: it was cancelled; moved to {cancelled}')
+                continue
             try:
                 mtime = os.path.getmtime(path)
             except OSError:
@@ -4358,19 +4546,25 @@ class Filler:
 
     def fill(self, items, counts, pinned, full, wanted):
         """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
-        per machine, the kinds of the ready items that could run there (the idle alarm reads it). Returns the
-        items that did not start because a machine backs off for them (or refused them just now): [(item, the
-        first such machine)], so the queue pass can keep that slot from the backlog."""
+        per machine, the kinds of the items that could run there, ready or still waiting (the idle alarm reads
+        it). Returns the items that did not start because a machine backs off for them (or refused them just now):
+        [(item, the first such machine)], so the queue pass can keep that slot from the backlog."""
         items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
         backing = []
         machines = set(self.cfg['machines'])
+
+        def waits(it):      # queued but not ready: work for each machine it may run on, so no idle alarm there
+            for name in it.get('machines') or machines:
+                if self.takes(name, it['kind']):
+                    wanted.setdefault(name, set()).add(it['kind'])
         for it, _, key, src, keep in items:
             if machines <= full | set(self.offline):
                 break
             if it['id'] in self.stopped:
                 m, _, p = self.stopped[it['id']]
                 self.note(key, f'waiting {it["id"]}: its start on {m} is stopped until someone deletes {p}')
-                continue      # never starts by itself: it is no work waiting for an idle machine
+                waits(it)
+                continue      # never starts by itself: tell_stopped told its parent
             if it['id'] in pinned:
                 self.note(key, f'waiting {it["id"]}: its start on {pinned[it["id"]]} has no clear answer yet; asked '
                           'again only there')
@@ -4382,8 +4576,18 @@ class Filler:
                 self.note(key, f'waiting {it["id"]}: {hold}; kept')
                 continue      # only this parent's items wait: the others start as before
             why = self.ready(it)
+            if not why and it['kind'] == 'lens':
+                try:
+                    self.lens_post_format(it)
+                except LensFormatMissing as e:
+                    self.note(key, f'waiting {it["id"]}: {e}; kept')
+                    continue      # a lens told no format would post a report the gate never counts
             if why:
                 self.note(key, f'waiting {it["id"]}: {why}')
+                if self.dead(it):
+                    self.tell_dead(it, why, src or os.path.join(self.q, it['id'] + '.json'))
+                else:
+                    waits(it)
                 continue
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
@@ -4654,8 +4858,8 @@ class Filler:
 
     def idle_check(self, counts, wanted):
         """Machines with free slots that no ready item fits, while an account could start there: after `passes`
-        such runs in a row, one message to the parent, at most every `everyMinutes`. Writes idle.json only when
-        it changes (the run-of-idle-passes counter stops at `passes`)."""
+        such runs in a row, one message to the parent per idle streak (`told`), two alarms at least `everyMinutes`
+        apart. Writes idle.json only when it changes (the run-of-idle-passes counter stops at `passes`)."""
         enabled, passes, every = self.alarm_cfg()
         old = self.read_idle()
         prev = old.get('machines') if isinstance(old.get('machines'), dict) else {}
@@ -4669,7 +4873,7 @@ class Filler:
                 continue
             kinds = wanted.get(name, set())
             if kinds - {'writer'} or ('writer' in kinds and free_w > 0):
-                continue                                    # a ready item fits there: not idle, just waiting
+                continue                                    # a ready item fits there, or one waits: not idle
             if self.capacity(name, 'other') or self.startable(name):
                 continue                                    # low memory or no usage left: nothing could start
             p = prev.get(name) if isinstance(prev.get(name), dict) else {}
@@ -4677,11 +4881,13 @@ class Filler:
                           'since': p.get('since') or iso(now),
                           'free': (f'{free_a}/{max_a} agents ({free_w}/{max_w} writers)' if self.capped(name) else
                                    f'room for {free_a} agents ({free_w} writers) by memory')}
+            if p.get('told'):
+                idle[name]['told'] = True
         st = {'machines': idle}
         for k in ('lastAlarmAt', 'lastAlarm'):
             if k in old:
                 st[k] = old[k]
-        ripe = [n for n, v in idle.items() if v['passes'] >= passes]
+        ripe = [n for n, v in idle.items() if v['passes'] >= passes and not v.get('told')]
         last = old.get('lastAlarmAt')
         if enabled and ripe and not (isinstance(last, (int, float)) and 0 <= now.timestamp() - last < every):
             # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
@@ -4706,9 +4912,14 @@ class Filler:
                              f'{"item waits" if one else "items wait"}, cut here: the slot filler log names '
                              f'{"it" if one else "them"})')[:NOTIFY_MAX]
             st['lastAlarmAt'], st['lastAlarm'] = now.timestamp(), iso(now)
-            rid = f'idle-alarm:{int(now.timestamp())}'
+            # Named by its machines and their streaks: a retry is the same message only while it names the same ones
+            # (T3 may have taken the first try, so under its id a machine idle since then would never be told).
+            streaks = json.dumps([[n, idle[n]['since']] for n in sorted(ripe)])
+            rid = f'idle-alarm:{hashlib.sha256(streaks.encode()).hexdigest()[:16]}'
+            for n in ripe:
+                idle[n]['told'] = True
             write_json(self.idle_path, st)                  # first: a stop after it never sends a second one
-            old = st
+            old, sent = st, False
             # To each parent named in idleAlarm.to (default: the config's), one message; a settled or gone one is
             # skipped (it runs nothing that could queue work).
             for to in (self.cfg.get('idleAlarm') or {}).get('to') or [self.cfg['parentThreadId']]:
@@ -4719,6 +4930,7 @@ class Filler:
                         continue
                     ans = self.w.api.notify(to, rid, text)
                     ok = isinstance(ans, dict) and ans.get('state') == 'sent'
+                    sent = sent or ok
                     self.log(f'idle alarm sent to {to}: {text}' if ok else
                              f'idle alarm NOT delivered ({ans.get("code") if isinstance(ans, dict) else ans}: '
                              f'{str((ans or {}).get("message"))[:120] if isinstance(ans, dict) else ""}) to {to}: '
@@ -4726,6 +4938,10 @@ class Filler:
                 except ApiError as e:
                     self.log(f'idle alarm NOT delivered ({e}; a T3 without /api/fork/delegate/notify?) to {to}: '
                              f'{text}')
+            if not sent:                                    # nobody got it: tried again after everyMinutes
+                for n in ripe:
+                    del idle[n]['told']
+                write_json(self.idle_path, st)
         if st != old:
             write_json(self.idle_path, st)
 
@@ -4761,6 +4977,7 @@ class Filler:
         self.read_pending(children)
         pinned = self.pinned()
         self.stopped = self.pinned(stopped=True)
+        self.tell_stopped()
         # An unclear start may hold a slot there that T3 does not show yet. A stopped one holds none: the server
         # has answered it, so a task its first try made is a live child in T3 and is counted there.
         for name in self.pinned(stopped=False).values():
@@ -4784,7 +5001,8 @@ class Filler:
 
 
 def run_once(cfg, world=None):
-    """One locked run: 0 done (or another run holds the lock), 1 stopped because T3 did not answer. A queue or
+    """One locked run: 0 done (or another run holds the lock, or T3 did not answer once: a skipped
+    tick), 1 stopped because T3 did not answer on two runs in a row. A queue or
     backlog item written while it runs (a trigger then finds the lock taken) gets one more pass at once, at most
     RERUNS more."""
     os.makedirs(cfg['stateDir'], exist_ok=True)
@@ -4800,10 +5018,14 @@ def run_once(cfg, world=None):
             try:
                 f.run()
             except ApiError as e:
+                again = 'api' in f.notes       # the run before stopped the same way
                 f.notes_seen.update(f.notes)   # nothing was looked at: keep every note, log only the stop
-                f.note('api', f'stopped this run: {e}')
+                if again:
+                    f.log(f'stopped this run too, it exits 1: {e}')   # each failed run says why itself
+                else:
+                    f.note('api', f'stopped this run: {e}')
                 f.save_notes()
-                return 1
+                return 1 if again else 0
             if 'api' in f.notes:
                 f.log('T3 answers again')
             f.save_notes()
@@ -5153,7 +5375,7 @@ def record_finding(cfg, run_id=None, task_id=None, pr=None, severity='confirmed'
 
 
 ADD_MAX_BYTES = 1_000_000
-ADD_LOCK_WAIT_S = 120
+ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, and says so this often
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines', 'account', 'model', 'effort', 'role',
@@ -5283,10 +5505,11 @@ def same_started(path, it):
     return it.get('account') is None or rec.get('account') in account_list(it['account'])
 
 
-def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, wait_s=ADD_LOCK_WAIT_S):
+def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
-    be), 3 refused (nothing written), 4 a filler run held the lock for wait_s seconds (nothing written).
+    be), 3 refused (nothing written). While a filler run holds the lock it waits, however long (#1891): a run's calls
+    all have a limit and the lock goes with its process, so the wait ends, and giving up would lose the item.
 
     It holds the timer's run lock from the check to the write, so no run starts or moves an item of that id
     in between (a run that finds the lock held exits and the next one goes on). --check takes no lock and creates
@@ -5297,16 +5520,17 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, w
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        end = time.monotonic() + wait_s
+        start = said = time.monotonic()
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
-                if time.monotonic() >= end:
-                    print(f'slot-filler add: a filler run held its lock for {wait_s:g} s; nothing written, try again',
-                          file=err)
-                    return 4
+                now = time.monotonic()
+                if now - said >= say_every_s:
+                    print(f'slot-filler add: waiting for the filler run that holds the lock ({now - start:.0f} s so '
+                          'far); the item is not written yet', file=err, flush=True)
+                    said = now
                 time.sleep(0.2)
         return add_locked(cfg, text, backlog, check, world, out, err)
     finally:

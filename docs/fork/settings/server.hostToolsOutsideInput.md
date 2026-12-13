@@ -6,8 +6,25 @@ Threads marked **outside input** ([#885](https://github.com/scuttletoby/t3code/i
 [host-tools.md](../host-tools.md) §4.3 rule 9): threads that mostly read outside text (outside
 contributions, public issues, web research). Such a thread gets the host tools that only read
 (`host_status`, `host_list`, `host_stat`, `host_read`, `host_search`, `host_observe`) and no tool that
-writes or acts. No host tool exists yet, so nothing checks a call against it yet; the thread-menu pick
-and marks set by a launcher for outside work come later.
+writes or acts. No host tool exists yet, so nothing checks a call against it yet.
+
+**In the thread menu:** right-click a thread in the sidebar → **Outside input** marks that one thread,
+or removes its own mark (a one-thread save, as below). The click does what the item said as the menu
+opened, even when the mark changed meanwhile. It sits after the MCP profile entry and shows
+once a project may use host tools (Settings → Fork → Host tools) or any thread is marked. It is
+checked while the thread counts as marked; a mark that comes from a thread above it, or from `"*"`,
+is named there and can only be removed where it is set. Above an archived or deleted parent the menu
+knows only that parent's own mark and the top thread's; for a mark between them it says "May be
+marked above". Past the 500 marks it cannot add one. A
+client that may not change settings only shows it.
+
+**By a launcher:** an agent that starts a thread for outside work passes `outsideInput: true` to
+`t3_thread_launch` or to a `create_threads` request. The new thread is marked before it is made,
+whatever the launcher's own marks; when the mark cannot be saved (past the 500 marks, or a settings
+file that cannot be written), the thread is not started. A retry of an accepted launch saves
+nothing again. The field only adds a mark: removing one stays yours (here or in the thread menu). A
+`t3_thread_launch` with `outsideInput` to another machine is refused (that machine reads its own
+settings); `delegate_task` does not take the field yet.
 
 The mark follows the threads a marked thread starts, at any depth:
 

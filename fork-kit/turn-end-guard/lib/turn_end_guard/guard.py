@@ -25,20 +25,24 @@ WATCH_REF = re.compile(r'^(?:([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100
 LOOP_LIMIT = 3              # blocks in a row for the same open items, then the stop goes through (escalated)
 STREAK_LIMIT = 5            # blocks in a row whatever the reason, then the stop goes through (escalated)
 LOOP_STALE = 3600           # a block streak older than this starts again at one (a new turn also does)
-HOOK_BUDGET = 4.0           # seconds for every wait of one run together (the settings entry's timeout is 5 s);
+# An entry of this kit names its timeout, HOOK_SECONDS, in SECONDS_ENV: every check then gets the time a slow machine
+# needs (#1891). Without it (a session from before that entry, whose timeout is 5 s) the old limits hold.
+SECONDS_ENV, HOOK_SECONDS = 'TURN_END_GUARD_SECONDS', 60
+ROOMY = os.environ.get(SECONDS_ENV) == str(HOOK_SECONDS)
+HOOK_BUDGET = 50.0 if ROOMY else 4.0    # seconds for every wait of one run together, inside the entry's timeout;
                             # each limit below is also cut to what is left of it, so they never add up past it
-GH_TIMEOUT = 1.2
-WAIT_LIST_TIMEOUT = 1.0
-LOCK_WAIT = 1.3             # longest wait for a state lock; then the stale cache (or no lock) and a warning
+GH_TIMEOUT = 15.0 if ROOMY else 1.2
+WAIT_LIST_TIMEOUT = 15.0 if ROOMY else 1.0
+LOCK_WAIT = 15.0 if ROOMY else 1.3      # longest wait for a state lock; then the stale cache (or no lock) and a warning
 PR_CACHE_MIN = 30           # prCacheSeconds floor: one gh call per 30 s at most, whatever the config says
 PR_CACHE_FALLBACK = 600     # a held cache lock: an earlier answer older than this is not used (PRs "not checked")
 CLOCK_STEP = 5              # a cache answer dated this far in the future is used: the clock stepped back (NTP, a VM)
 CONFIG_GONE_WAIT = 0.2      # a config missing for a moment (an editor's save) is read again before it counts as gone
-BG_SCAN_BUDGET = 0.8        # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
-BG_CACHE_SECONDS = 10       # a bg: verdict is reused this long by the next stops
+BG_SCAN_BUDGET = 10.0 if ROOMY else 0.8  # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
+BG_CACHE_SECONDS = 10       # a /proc verdict on a bg: ref is reused this long by the next stops
+TRANSCRIPT_BUDGET = 10.0 if ROOMY else 0.8  # longest read of the transcript for end notices; past it a ref not found is unknown
 CLIP = 160                  # longest outside text (ledger item, wait spec) quoted in a reason
 LEDGER_MAX = 256 << 10
-TRANSCRIPT_TAIL = 4 << 20
 CONFIG_MAX = 1 << 20
 PROJECT_KEYS = {'repo', 'author', 'waitListCommand', 'armPattern', 'prCacheSeconds', 'silentEndHours',
                 'ownerHeadings'}
@@ -258,8 +262,12 @@ def read_ledger(path):
 
 # -- outside sources -------------------------------------------------------------------------------------------------
 
+class Slow(str):
+    """Why a command gave no answer, when it ran out of time (every other reason is a plain str)."""
+
+
 def run_json(argv, timeout):
-    """(parsed JSON, None) or (None, why not)."""
+    """(parsed JSON, None) or (None, why not: a Slow when it ran out of time)."""
     timeout = budget(timeout)
     if timeout <= 0:
         return None, f'no time left in the hook\'s {HOOK_BUDGET} s to run {os.path.basename(argv[0])}'
@@ -268,7 +276,7 @@ def run_json(argv, timeout):
     except FileNotFoundError:
         return None, f'{argv[0]} not found'
     except subprocess.TimeoutExpired:
-        return None, f'{argv[0]} took over {timeout:.1f} s'
+        return None, Slow(f'{argv[0]} took over {timeout:.1f} s')
     except OSError as e:
         return None, f'{argv[0]}: {e}'
     if r.returncode != 0:
@@ -299,7 +307,8 @@ def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=Fal
     """([wait record], [why a source could not be read]): the records of every source that answered (each command
     of `waitListCommand`), merged, the first record of an id kept; `first_error`: no source run after a failing one.
     Takes T3's wait store shape ({"waits": [...]}) or a plain list, each record made the guard's shape (normal_wait).
-    A command that fails while a file it names does not exist lists no waits (said in `notes`)."""
+    A command that fails while a file it names does not exist lists no waits (said in `notes`). The reason of a
+    command that ran out of time is a Slow."""
     cmds = project.get('waitListCommand') or []
     out, seen, errs = [], set(), []
     for cmd in cmds:
@@ -310,7 +319,8 @@ def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=Fal
             if notes is not None:
                 notes.append(f'no wait store yet ({missing_store(cmd)}): no waits')
         elif err or not isinstance(waits, list):
-            errs.append(f'{which} failed ({err})' if err else f'{which} printed no list of waits')
+            kind = Slow if isinstance(err, Slow) else str
+            errs.append(kind(f'{which} failed ({err})' if err else f'{which} printed no list of waits'))
             if first_error:
                 break
         else:
@@ -488,18 +498,89 @@ def write_bg_cache(paths, verdicts, now):
     write_json(paths.bg_cache(), c)
 
 
-def result_posted(transcript, ref):
-    """Whether Claude Code's notice that background task `ref` ended is in the session's transcript."""
-    if not transcript:
-        return False
+class Notices:
+    """The end notices (`<task-notification>`) of background tasks in the session's transcript, read at most once per
+    run and as a whole: a long session's notice can be far back."""
+
+    def __init__(self, transcript):
+        self.transcript, self._ids, self._whole = transcript, None, False
+
+    def posted(self, ref):
+        """Whether the notice that `ref` ended is there. None: not known (no transcript, one that cannot be read, or
+        the read ran out of time before it found the ref)."""
+        if self._ids is None:
+            self._ids = set()
+            if isinstance(self.transcript, str) and self.transcript:
+                try:
+                    self._read(time.monotonic() + budget(TRANSCRIPT_BUDGET))
+                except OSError:
+                    pass
+        return True if ref.encode() in self._ids else False if self._whole else None
+
+    def _read(self, deadline):
+        with open(self.transcript, 'rb') as f:
+            for line in f:
+                if b'<task-id>' in line:
+                    self._ids.update(re.findall(rb'<task-id>([^<]{1,200})</task-id>', line))
+                if time.monotonic() > deadline:
+                    return
+        self._whole = True
+
+
+AGENT_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
+# what Claude Code writes in an agent's meta file when its run ends, the user stops it, or a stop of its parent does
+AGENT_ENDED = ('finished', 'stoppedByUser', 'sweptByStop')
+
+
+def subagent_meta(transcript, ref):
+    """The meta file of in-process subagent `ref` of this session (a native `Agent` child: Claude Code keeps
+    …/<session>/subagents/agent-<id>.meta.json beside the session's transcript), or None."""
+    if not isinstance(transcript, str) or not transcript.endswith('.jsonl') or not AGENT_ID.fullmatch(ref):
+        return None
+    meta = os.path.join(transcript[:-len('.jsonl')], 'subagents', f'agent-{ref}.meta.json')
+    return meta if os.path.isfile(meta) else None
+
+
+def claude_started(paths):
+    """When the nearest Claude Code process above the hook started (seconds since the epoch), or None. Never too early:
+    btime is cut to whole seconds, so a second is added."""
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f'{paths.proc}/{pid}/stat') as f:
+                fields = f.read().rsplit(')', 1)[1].split()
+            if is_claude(paths, pid):
+                with open(f'{paths.proc}/stat') as f:
+                    btime = next(int(line.split()[1]) for line in f if line.startswith('btime '))
+                return btime + 1 + int(fields[19]) / os.sysconf('SC_CLK_TCK')
+            pid = int(fields[1])
+        except (OSError, IndexError, ValueError, StopIteration):
+            return None
+    return None
+
+
+def subagent_alive(paths, notices, ref):
+    """In-process subagent `ref` of this session: False when anything says it ended (its meta file, or the notice in
+    the transcript), however lately it wrote. True when nothing does and it wrote after this Claude Code process
+    started (an agent of an earlier process, before a restart or reboot, ended with it). None: no such agent, or not
+    known (a file or the start time that cannot be read); the caller then judges it as any other `bg:` ref."""
+    meta = subagent_meta(notices.transcript, ref)
+    if not meta:
+        return None
     try:
-        with open(transcript, 'rb') as f:
-            f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - TRANSCRIPT_TAIL))
-            tail = f.read()
-    except OSError:
-        return False
-    return f'<task-id>{ref}</task-id>'.encode() in tail
+        with open(meta, encoding='utf-8') as f:
+            entries = json.load(f)
+        if any(entries.get(k) for k in AGENT_ENDED):
+            return False
+        written = max(os.stat(p).st_mtime for p in (meta, meta[:-len('.meta.json')] + '.jsonl') if os.path.exists(p))
+    except (OSError, ValueError, AttributeError):
+        return None
+    posted = notices.posted(ref)
+    if posted is not False:
+        return False if posted else None
+    started = claude_started(paths)
+    return True if started is not None and written >= started else None
 
 
 def my_chain(paths):
@@ -639,10 +720,15 @@ def judge(thread, project, paths, event, now, check_owed=True):
             ledger_changed is not None and at < ledger_changed and not watched <= set(known)))
     procs = Procs(paths)
     bg_cached, bg_new, bg_unknown = read_bg_cache(paths, now), {}, []
+    notices, agents = Notices(event.get('transcript_path')), {}
 
     def bg_verdict(ref):
         if ref.isdigit():
             return running(paths, int(ref))
+        if ref not in agents:
+            agents[ref] = subagent_alive(paths, notices, ref)
+        if agents[ref] is not None:
+            return agents[ref]                  # never cached: an agent can be stopped right after this stop
         if ref in bg_cached:
             return bg_cached[ref]
         if ref not in bg_new:
@@ -687,8 +773,10 @@ def judge(thread, project, paths, event, now, check_owed=True):
                     bg_unknown.append(ref)
                 if alive is not False:
                     break                       # running, or not known in time: never blocks (warned below)
-                dead.append(f'bg {clip(ref, 60)} has ended and its result is in this conversation' if result_posted(
-                    event.get('transcript_path'), ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
+                dead.append(f'bg {clip(ref, 60)} has ended and its result is in this conversation' if notices.posted(
+                    ref) else f'bg {clip(ref, 60)} is an in-process agent of this session that no longer '
+                    'runs (it ended, or this session restarted) and no result reached you' if subagent_meta(
+                    notices.transcript, ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
             else:
                 break                           # owner, agent:, thread:, an open watch: are taken on trust (README)
         else:
@@ -1074,7 +1162,7 @@ def watchdog_status(paths, environ, now):
     except OSError:
         last = None
     if enabled and (last is None or now - last > WATCHDOG_LATE):
-        warns.append('the watchdog has not run in the last 10 minutes: see `journalctl --user -u '
+        warns.append('the watchdog has not run in the last 10 minutes: see `journalctl --user -t '
                      'turn-end-guard-watchdog`')
     try:
         with open(paths.watchdog(), encoding='utf-8') as f:
@@ -1086,7 +1174,7 @@ def watchdog_status(paths, environ, now):
     if late:
         warns.append(f'a watchdog wake for {", ".join(clip(t, 60) for t in late[:3])} has not been delivered for '
                      f'over {SENDING_ALARM // 60} min (no agent slot free, or T3 refuses or is down): see '
-                     f'{paths.escalations()} and `journalctl --user -u turn-end-guard-watchdog`')
+                     f'{paths.escalations()} and `journalctl --user -t turn-end-guard-watchdog`')
     return {'lastRun': datetime.datetime.fromtimestamp(last, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
             if last is not None else None, 'warnings': warns}
 

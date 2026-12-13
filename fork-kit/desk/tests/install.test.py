@@ -5,7 +5,7 @@ holds stubs of the fleet files. No root, no systemd, no network, no real user.
   python3 -I -B fork-kit/desk/tests/install.test.py
 """
 import ast, contextlib, datetime, fcntl, importlib.machinery, importlib.util, io, json, os, re, shutil, stat, subprocess
-import sys, tempfile, types, unittest, unittest.mock
+import sys, tempfile, types, unittest, unittest.mock, warnings
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(os.path.dirname(KIT))
@@ -81,6 +81,37 @@ if name == 'ip' and args[:2] == ['-o', 'link']:
 if name == 'ip' and args[:2] == ['link', 'delete']:
     put('links', [n for n in lines('links') if n != args[2]])
 '''
+FAKE_CODE = compile(FAKE, 'fake.py', 'exec')
+
+
+class Commands:
+    """The kit's subprocess module, but a command whose argv starts the fake runs FAKE in this process, as the
+    process would (same argv, files, output and exit code) without starting a Python: one file run makes ~5000 of
+    these calls, ~10 ms each as processes. Every other command (python3, bash) still runs as a process."""
+
+    def __init__(self, fake):
+        self.argv = [sys.executable, '-I', fake]
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    def run(self, argv, **kw):
+        if list(argv[:3]) != self.argv:
+            return subprocess.run(argv, **kw)
+        out, err, saved, code = io.StringIO(), io.StringIO(), sys.argv, 0
+        sys.argv = [self.argv[2], *argv[3:]]
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), warnings.catch_warnings():
+                warnings.simplefilter('ignore', ResourceWarning)   # as a process: its unclosed files say nothing
+                exec(FAKE_CODE, {'__name__': '__main__', '__file__': self.argv[2]})
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 0 if e.code is None else 1
+            if not isinstance(e.code, (int, type(None))):
+                print(e.code, file=err)
+        finally:
+            sys.argv = saved
+        return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+
 
 STUBS = {
     '.github/scripts/fork-fleet-launch.sh': '#!/bin/bash\necho "launch $*" >> {log}\n'
@@ -145,6 +176,7 @@ class Desk(unittest.TestCase):
         fake = os.path.join(self.fakes, 'fake.py')
         self.m.CMD = {k: [sys.executable, '-I', fake, k] for k in self.m.CMD}
         self.m.CMD.update(python3=[sys.executable, '-I', '-B'], bash=['bash'])
+        self.m.subprocess = Commands(fake)
         self.machine(MACHINE)
         self.write(self.path('/proc/sys/net/ipv4/ip_forward'), '1\n')
 
@@ -265,6 +297,7 @@ class Desk(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(out.endswith('ALL PASS\n'), out)
         self.assertIn('PASS  vsock  closed', out)
+        self.assertIn('PASS  pyyaml', out)
 
     def test_runs_again_and_changes_nothing(self):
         self.assertEqual(self.install()[0], 0)
@@ -1194,6 +1227,7 @@ class Desk(unittest.TestCase):
         self.write(os.path.join(self.fakes, 'result'), 'exit-code\n')   # the seed service failed its last run
         self.write(self.path('/opt/fork-fleet/hook.sh'), '#!/bin/bash\nevil\n', 0o755)
         self.write(self.path('/proc/sys/net/ipv4/ip_forward'), '0\n')
+        self.write(os.path.join(self.fakes, 'fail'), 'pyyaml\n')   # import yaml fails
         os.unlink(os.path.join(self.fakes, 'users'))
         code, out, _ = self.run_main('check')
         self.assertEqual(code, 1)
@@ -1201,9 +1235,10 @@ class Desk(unittest.TestCase):
                      'FAIL  agent-settings  bad settings', 'FAIL  unit  fork-fleet-desk-agent.service',
                      'PASS  unit  t3code-fleet-refresh.timer', 'PASS  unit  t3code-fleet-seed.timer',
                      'FAIL  unit  t3code-fleet-seed.service last run: exit-code', 'FAIL  template',
-                     'FAIL  runner-user  fork-runner-1', 'FAIL  ip-forward'):
+                     'FAIL  runner-user  fork-runner-1', 'FAIL  ip-forward',
+                     'FAIL  pyyaml  PyYAML is missing: apt-get install python3-yaml'):
             self.assertIn(line, out)
-        self.assertTrue(out.endswith('9 FAIL\n'), out)
+        self.assertTrue(out.endswith('10 FAIL\n'), out)
 
     def test_check_fails_on_a_drop_in_and_on_settings_the_machine_file_no_longer_gives(self):
         self.assertEqual(self.install()[0], 0)
@@ -1435,6 +1470,36 @@ def installed_walls(opt):
     m.HERE, m.WALLS = opt, os.path.join(opt, 'fork-fleet-walls')
     m.LAUNCHER, m.MANIFEST = os.path.join(opt, 'fork-fleet-launch.sh'), os.path.join(opt, 'MANIFEST.sha256')
     return m
+
+
+class FakeInThisProcess(unittest.TestCase):
+    def test_the_fake_answers_in_this_process_as_it_does_as_a_process(self):
+        """Commands runs the fake without a process; each call's exit code, output and log line, and the state files
+        it leaves, are the process's. A run that is not the fake still starts a process."""
+        calls = [['id', '-u', 'runner'], ['useradd', '-g', 'runner', 'runner'], ['id', '-u', 'runner'],
+                 ['getent', 'passwd', 'runner'], ['getent', 'group', 'runner'], ['getent', 'shadow', 'nobody'],
+                 ['systemctl', 'is-active', 'x'], ['useradd', 'other'], ['id', '-G', 'other'],
+                 ['ip', '-o', 'link', 'show'], ['userdel', 'runner'], ['id', '-g', 'runner']]
+
+        def replay(inprocess):
+            tmp = tempfile.mkdtemp(prefix='desk-fake-test-')
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+            fake = os.path.join(tmp, 'fake.py')
+            with open(fake, 'w') as f:
+                f.write(FAKE)
+            for name, text in (('fail', 'systemctl\n'), ('fail-after', 'useradd\n'), ('groups-other', '1001 27\n')):
+                with open(os.path.join(tmp, name), 'w') as f:
+                    f.write(text)
+            run = Commands(fake).run if inprocess else subprocess.run
+            got = [(r.returncode, r.stdout, r.stderr) for r in
+                   (run([sys.executable, '-I', fake, *c], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                        timeout=60) for c in calls)]
+            return got, {n: slurp(os.path.join(tmp, n)) for n in sorted(os.listdir(tmp)) if n != 'fake.py'}
+
+        self.assertEqual(replay(True), replay(False))
+        other = Commands('/nonexistent').run([sys.executable, '-c', 'import os; print(os.getpid())'],
+                                             capture_output=True, text=True)
+        self.assertNotEqual(other.stdout.strip(), str(os.getpid()))
 
 
 class Release(unittest.TestCase):
