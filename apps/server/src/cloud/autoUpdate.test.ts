@@ -247,13 +247,20 @@ describe("busyThread", () => {
     nativeItemRef: { nativeId: "bg-1" },
     input: "npm run build",
   } as never;
-  const entry = (runs: ReadonlyArray<string>) =>
+  const entry = (
+    runs: ReadonlyArray<string>,
+    options: {
+      readonly activeProviderThreadId?: string;
+      readonly providerThreads?: ReadonlyArray<never>;
+      readonly turnItems?: ReadonlyArray<never>;
+    } = {},
+  ) =>
     busyThread("thread-a", {
-      thread: { activeProviderThreadId: null } as never,
+      thread: { activeProviderThreadId: options.activeProviderThreadId ?? null } as never,
       runs: runs.map((status, ordinal) => ({ id: `run-${ordinal}`, ordinal, status })) as never,
       runtimeRequests: [],
-      providerThreads: roster,
-      turnItems: [build],
+      providerThreads: options.providerThreads ?? roster,
+      turnItems: options.turnItems ?? [build],
     });
 
   it("reports open background work while a turn runs or is queued, where the pending count waits", () => {
@@ -272,6 +279,15 @@ describe("busyThread", () => {
       openBackgroundTasks: 1,
     });
     expect(entry(["completed"])).toMatchObject({ backgroundTasks: 1, openBackgroundTasks: 1 });
+    // After a provider hand-off or a scheduled fresh run the old provider thread keeps its session and
+    // its build running while a new provider thread is active: the build still counts.
+    expect(
+      entry(["running"], {
+        activeProviderThreadId: "pt-2",
+        providerThreads: [...roster, { id: "pt-2", pendingBackgroundTasks: [] }] as never,
+        turnItems: [],
+      }),
+    ).toMatchObject({ activeRuns: 1, openBackgroundTasks: 1 });
   });
 });
 

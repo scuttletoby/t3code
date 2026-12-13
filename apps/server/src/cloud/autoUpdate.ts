@@ -204,13 +204,10 @@ type ThreadProjection = Parameters<typeof threadActivity>[0];
  * a command the running turn waits on counts too (a stop would kill it as well).
  */
 function openBackgroundWork(projection: ThreadProjection): number {
-  const activeProviderThreadId = projection.thread.activeProviderThreadId;
-  const providerThreads =
-    activeProviderThreadId === undefined || activeProviderThreadId === null
-      ? projection.providerThreads
-      : projection.providerThreads.filter((thread) => thread.id === activeProviderThreadId);
   const open = new Set<string>();
-  for (const providerThread of providerThreads) {
+  // Every provider thread's roster, not only the active one: after a provider hand-off or a scheduled
+  // fresh run the old session stays up with its build still running, and a stop would kill it.
+  for (const providerThread of projection.providerThreads) {
     for (const task of providerThread.pendingBackgroundTasks ?? []) {
       if (task.taskId.length > 0) open.add(task.taskId);
     }
