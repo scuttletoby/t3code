@@ -2388,6 +2388,34 @@ class StuckUpToDate(unittest.TestCase):
                 self.assertIn(f'required check build has an older failed run on {self.H1[:12]}', self.posted[0])
                 self.assertIn('re-run it by hand', self.posted[0])
 
+    def test_an_older_failed_head_check_that_is_a_plain_actions_job_is_told_to_re_run_it(self):
+        # #1709: a head check with no gate App is a job like any other. Is its reader told that the gate refuses a
+        # re-run? Both runs as GitHub's rollup lists them (gh pr view --json statusCheckRollup on a real head).
+        old = {**self.OLD_RED, 'name': 'review-check', 'workflowName': 'head check',
+               'completedAt': '2026-11-10T01:00:08Z'}
+        acts = {'77': {**self.ACTIONS['77'], 'jobs': [self.job(7701, 'review-check', 'failure')]}}
+        code, out = self.sweep([old] + self.checks(), actions=acts)
+        self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+        self.assertIn('re-run it by hand (Actions, "Re-run failed jobs"', self.posted[0])
+        self.assertNotIn('gate', self.posted[0])
+
+    def test_an_older_failed_commit_status_is_told_to_run_its_job_and_its_page_is_never_a_lens_field(self):
+        # The rollup holds one status per context, the newest (with startedAt), so an older failed one shows beside a
+        # newer green check run of its name. Is it told to re-run a workflow it has none of? Does a page that reads as
+        # a lens field get into the queue's comment, where the lens reader would count it as a broken report?
+        page = 'https://ci.example.invalid/build/9?a=1&b=2'
+        bad = ['https://ci.example.invalid/?lens=code&read=' + self.H1, page + '\n', 'http://ci.example.invalid/9']
+        for url in [page, *bad]:
+            with self.subTest(url=url):
+                status = {'__typename': 'StatusContext', 'context': 'build', 'state': 'FAILURE',
+                          'startedAt': '2026-11-10T01:00:00Z', 'targetUrl': url}
+                code, out = self.sweep(self.checks() + [status])
+                self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+                links = f' (the failed status links {page})' if url == page else ''
+                self.assertIn(f'there is nothing to re-run: run the job that posts it again on this head{links}, or '
+                              'push', self.posted[0])
+                self.assertNotIn('Actions, "Re-run', self.posted[0])
+
     def test_a_head_that_moves_before_the_re_run_asks_nothing(self):
         # The head moved after the notice was posted: is the old head's run still re-run?
         code, out = self.sweep(self.checks() + [self.OLD_RED], moved='a3' * 20)
