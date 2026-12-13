@@ -23,8 +23,8 @@ const forkWorkPanelAtom = createEnvironmentRpcQueryAtomFamily(connectionAtomRunt
 
 /**
  * Every machine the client knows, with its capacity and slot filler queue read (`fork.workPanel`
- * without a thread). A machine that is not connected is not asked; it reads offline only once it
- * is known unreachable, and waiting while it still connects.
+ * without a thread). A machine that is not connected is not asked; it reads offline when it is
+ * switched off here or known unreachable, and waiting while it still connects.
  */
 export const forkFleetAtom = Atom.make((get): ReadonlyArray<FleetMachine> => {
   const machines: Array<FleetMachine> = [];
@@ -32,7 +32,7 @@ export const forkFleetAtom = Atom.make((get): ReadonlyArray<FleetMachine> => {
     machines.push({
       environmentId,
       label: presentation.entry.target.label,
-      status: fleetMachineStatus(presentation.connection.phase, () =>
+      status: fleetMachineStatus(presentation, () =>
         machineAnswerOf(get(forkWorkPanelAtom({ environmentId, input: {} }))),
       ),
     });
