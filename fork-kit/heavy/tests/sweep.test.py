@@ -163,7 +163,7 @@ class SweepTests(unittest.TestCase):
     def shim(self, tool):
         path = os.path.join(self.root, tool)
         with open(path, 'w') as f:
-            f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{FAKE_TOOLS}" "{self.host.state_path}" {tool} "$@"\n')
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -B -S "{FAKE_TOOLS}" "{self.host.state_path}" {tool} "$@"\n')
         os.chmod(path, 0o755)
         return path
 
@@ -1896,18 +1896,21 @@ MUTATIONS = {
 
 class RedCheck(unittest.TestCase):
     def test_each_rule_has_a_test_that_fails_without_it(self):
+        """Each rule's test runs once, on the broken code. That it passes on the real code is SweepTests' own run in
+        this file: running it here again doubled this check's time (~19 of the file's ~25 s)."""
         with open(SWEEP) as f:
             source = f.read()
         for rule, (text, broken, test) in MUTATIONS.items():
             with self.subTest(rule=rule):
                 self.assertEqual(source.count(text), 1, f'the red check for {rule!r} no longer matches the code')
+                self.assertTrue(callable(getattr(SweepTests, test, None)), f'the red check for {rule!r} names '
+                                f'{test}, which SweepTests does not have')
                 cls = type('Broken', (SweepTests,), {'mod': load_sweep(source.replace(text, broken))})
                 result = unittest.TestResult()
                 cls(test).run(result)
+                self.assertEqual(result.testsRun, 1, f'{test} did not run with the rule {rule!r} broken')
+                self.assertEqual(result.skipped, [], f'{test} was skipped with the rule {rule!r} broken')
                 self.assertFalse(result.wasSuccessful(), f'{test} still passes with the rule {rule!r} broken')
-                ok = unittest.TestResult()
-                SweepTests(test).run(ok)
-                self.assertTrue(ok.wasSuccessful(), f'{test} fails on the real code')
 
 
 if __name__ == '__main__':
