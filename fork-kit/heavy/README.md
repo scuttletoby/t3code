@@ -189,8 +189,12 @@ its scope as a job).
   `memory.high`/`memory.max` still stop a real overrun.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
   not under memory pressure, and swap free is at least `swapFreeMinMb` or, short of that, MemAvailable -
-  `vmReserveMb` - owed still holds the reservation plus `swapFreeMinMb` (low swap beside plenty of free memory is
-  cold pages of idle processes, not a reason to wait; skipped on a machine without swap). budget
+  `vmReserveMb` - owed still holds the reservation plus `swapFreeMinMb` and the whole machine is not under memory
+  pressure (`/proc/pressure/memory`, same `pressureFull10`/`pressureSome60` limits; low swap beside plenty of free
+  memory is cold pages of idle processes, not a reason to wait). Swap is a machine-wide state, so with low swap the
+  machine's pressure counts, not only the slice's; low swap with that file missing or garbled, or a meminfo without
+  a SwapFree or MemAvailable figure, waits (a wrong admit is the worst outcome). Skipped on a machine without
+  swap. budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
   that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
   the part of its reservation its scope has not used yet (so a job that has not grown yet still holds its room, and
