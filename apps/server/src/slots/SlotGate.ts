@@ -87,6 +87,12 @@ const ENFORCE_SAMPLE_INTERVAL = Duration.seconds(30);
 const PEAKS_SAVE_ON_STOP_TIMEOUT = Duration.seconds(2);
 
 /**
+ * Now on the monotonic clock (ms, arbitrary origin): run ages and spans subtract two of these, so a
+ * wall-clock step (a VM or laptop resume, an NTP step) never ages a run.
+ */
+const monotonicMs = Effect.map(Clock.monotonicTimeNanos, (nanos) => Number(nanos / 1_000_000n));
+
+/**
  * Settings that cannot be read: the gate keeps the fixed limit of agents on this machine (the
  * capacity rule's fixed ceiling, `fixed` mode), never no limit.
  */
@@ -229,6 +235,11 @@ export const askedEvery = (everyMs: number) => ({
  * the same way). The window starts when the failed ask ends.
  */
 export const KIT_RETRY_AFTER = Duration.seconds(30);
+/**
+ * Fork: the kit's learned agent costs (`kitCosts`) are asked again at most this often. A
+ * filler on another machine reads them each pass; they change only when an agent run ends.
+ */
+export const KIT_COSTS_FRESH = Duration.seconds(60);
 
 export interface SlotAcquireInput {
   readonly callerThreadId: ThreadId | null;
@@ -321,6 +332,12 @@ export class SlotGate extends Context.Service<
      * gate asks it now, and its last answer. A gate with no kit service: absent, `path` null.
      */
     readonly kitStatus: Effect.Effect<ForkHostKit>;
+    /**
+     * Fork: the host kit's learned cost per start of each agent kind (`heavy facts`), as
+     * last read; `{}` with no kit or before its first answer. Never waits on the kit: a read older
+     * than `KIT_COSTS_FRESH` wakes a read in the background, which the next call gets.
+     */
+    readonly kitCosts: Effect.Effect<Readonly<Record<string, number>>>;
   }
 >()("t3/slots/SlotGate") {}
 
@@ -715,11 +732,20 @@ const make = Effect.gen(function* () {
     agentScope?.markKind?.(threadId, kind) ?? Effect.void;
   /**
    * The highest memory demand read of each of those children while it runs (MB, by thread), and
-   * when its demand was first and last read (ms).
+   * when its demand was first and last read (`monotonicMs`).
    */
   const runPeaks = new Map<
     string,
     { readonly mb: number; readonly firstMs: number; readonly lastMs: number }
+  >();
+  /**
+   * When each running agent's demand was first read in its current run (`monotonicMs`, by thread;
+   * any agent, not only the gate's children): the run's age the rule's settled test reads. A new run
+   * of the thread, or the thread no longer shown running, starts it over.
+   */
+  const runFirstReads = new Map<
+    string,
+    { readonly runId: string | undefined; readonly firstMs: number }
   >();
   /**
    * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
@@ -785,6 +811,31 @@ const make = Effect.gen(function* () {
     );
   }
 
+  /** The kit's learned agent costs as last read, and when (`kitCosts`); null: not read yet. */
+  let kitCostsLast: {
+    readonly atMs: number;
+    readonly costs: Readonly<Record<string, number>>;
+  } | null = null;
+  const wakeKitCosts = yield* Queue.sliding<void>(1);
+  if (kit !== undefined) {
+    const agentKinds = Object.keys(CAPACITY_RULE.kinds).filter(
+      (kind) => CAPACITY_RULE.kinds[kind]?.group === "agent",
+    );
+    // One read at a time; wakes while it runs fold into one, and a fresh answer is not read again.
+    const readKitCosts = Effect.gen(function* () {
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (kitCostsLast !== null && nowMs - kitCostsLast.atMs < Duration.toMillis(KIT_COSTS_FRESH))
+        return;
+      const costs = yield* kit.costs(agentKinds);
+      kitCostsLast = { atMs: yield* Clock.currentTimeMillis, costs };
+    }).pipe(Effect.ignoreCause);
+    yield* Queue.take(wakeKitCosts).pipe(
+      Effect.andThen(readKitCosts),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+  }
+
   /**
    * A child the gate started is no longer running or starting: its run's peak teaches its kind. A
    * run whose readings span less than `ENFORCE_SAMPLE_INTERVAL` (a failed start) counts only when it
@@ -835,10 +886,27 @@ const make = Effect.gen(function* () {
    * `OBSERVE_READ_TIMEOUT`; unread: `null`), stepped into the rule state. Under the semaphore.
    */
   const readAndStep = Effect.fn("SlotGate.readAndStep")(function* (
-    threadIds: ReadonlyArray<string>,
+    running: ReadonlyArray<RunningAgent> | undefined,
     nowMs: number,
   ) {
-    const read = yield* observer.enforceRead(threadIds, Object.keys(ruleState.fallback.agentKills));
+    const readMs = yield* monotonicMs;
+    const read = yield* observer.enforceRead(
+      (running ?? []).map((agent) => agent.threadId),
+      Object.keys(ruleState.fallback.agentKills),
+    );
+    // A count read that failed (`running` undefined) shows no runs: no run is taken for ended on it.
+    if (running !== undefined) {
+      const runs = new Map(running.map((agent) => [agent.threadId, agent.runId]));
+      for (const [threadId, first] of runFirstReads) {
+        if (!runs.has(threadId) || runs.get(threadId) !== first.runId) {
+          runFirstReads.delete(threadId);
+        }
+      }
+      for (const [threadId, demandMb] of read?.demand ?? []) {
+        if (demandMb === null || !runs.has(threadId) || runFirstReads.has(threadId)) continue;
+        runFirstReads.set(threadId, { runId: runs.get(threadId), firstMs: readMs });
+      }
+    }
     if (read !== null) {
       tier = read.tier;
       for (const [threadId, demandMb] of read.demand) {
@@ -846,8 +914,8 @@ const make = Effect.gen(function* () {
         const run = runPeaks.get(threadId);
         runPeaks.set(threadId, {
           mb: Math.max(run?.mb ?? 0, demandMb),
-          firstMs: run?.firstMs ?? nowMs,
-          lastMs: nowMs,
+          firstMs: run?.firstMs ?? readMs,
+          lastMs: readMs,
         });
       }
     }
@@ -880,7 +948,7 @@ const make = Effect.gen(function* () {
     } else if (ruleState.unreadSinceMs === null) {
       unreadWarned = false;
     }
-    return { read, step };
+    return { read, step, readMs };
   });
 
   /**
@@ -894,10 +962,7 @@ const make = Effect.gen(function* () {
     read: { readonly running: ReadonlyArray<RunningAgent>; readonly visible: ReadonlySet<string> },
     nowMs: number,
   ) {
-    const { read: facts, step } = yield* readAndStep(
-      read.running.map((agent) => agent.threadId),
-      nowMs,
-    );
+    const { read: facts, step, readMs } = yield* readAndStep(read.running, nowMs);
     yield* endFinishedRuns(read.visible);
     const state = ruleState;
     const peaks = agentPeaks;
@@ -909,10 +974,14 @@ const make = Effect.gen(function* () {
         const running = ask.running.map((agent) => {
           const kind = kinds.get(agent.threadId) ?? WRITER_KIND;
           const demandMb = facts?.demand.get(agent.threadId) ?? null;
-          const run = runPeaks.get(agent.threadId);
-          return demandMb === null || run === undefined
+          const first = runFirstReads.get(agent.threadId);
+          return demandMb === null || first === undefined
             ? { kind, demandMb }
-            : { kind, demandMb, runSeconds: Math.max(0, Math.floor((nowMs - run.firstMs) / 1000)) };
+            : {
+                kind,
+                demandMb,
+                runSeconds: Math.max(0, Math.floor((readMs - first.firstMs) / 1000)),
+              };
         });
         const starting = [
           ...ask.starting.map((entry) => entry.kind ?? WRITER_KIND),
@@ -1766,7 +1835,7 @@ const make = Effect.gen(function* () {
     if (Option.isNone(settings) || agentSlotsMode(settings.value.agentSlots) !== "enforce") return;
     const running = yield* readRunning;
     const nowMs = yield* Clock.currentTimeMillis;
-    yield* readAndStep(running?.running.map((agent) => agent.threadId) ?? [], nowMs);
+    yield* readAndStep(running?.running, nowMs);
     // A count read that failed shows no runs: none is taken for ended on it.
     if (running !== undefined) yield* endFinishedRuns(running.visible);
     // A write that failed is tried again (nothing is written when the peaks are on disk).
@@ -1802,6 +1871,13 @@ const make = Effect.gen(function* () {
             ),
       ),
     ),
+    kitCosts: Effect.gen(function* () {
+      if (kit === undefined) return {};
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (kitCostsLast === null || nowMs - kitCostsLast.atMs >= Duration.toMillis(KIT_COSTS_FRESH))
+        yield* Queue.offer(wakeKitCosts, undefined);
+      return kitCostsLast?.costs ?? {};
+    }),
     kitStatus: Effect.gen(function* () {
       const found: KitFacts.KitLocation =
         kit === undefined ? { type: "absent", path: null } : yield* kit.locate;

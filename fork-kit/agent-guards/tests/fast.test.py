@@ -81,7 +81,7 @@ def slow_event(hook):
     if hook == 'memory-index-guard':
         return json.dumps({'hook_event_name': 'PreToolUse', 'tool_name': 'Write',
                            'tool_input': {'file_path': '/x/MEMORY.md'}}).encode()
-    return event({'capacity-pipe-guard': 't3-capacity 1 && x', 'leak-guard': 'gh pr view 1'}.get(hook, 'pnpm test'))
+    return event({'capacity-pipe-guard': 't3-capacity 1 && x', 'leak-guard': 'gh api x'}.get(hook, 'pnpm test'))
 
 
 class QuickCopyTest(unittest.TestCase):

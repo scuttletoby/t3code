@@ -1,8 +1,7 @@
 /**
- * Fork: a remote `delegate_task` with no active parent run goes under the settled latest run while a
- * live background subagent of the caller's instance runs, as a local one does (not archived or
- * deleted, the caller's instance owns it); else `parent_not_active`, also for a record refused after
- * the launch under a run that no longer qualifies (refusedRecord, remoteParentRunRecord.ts).
+ * Fork: a remote `delegate_task` with no active parent run goes under the settled latest run while a live background
+ * subagent of the caller's instance runs, as a local one does, or, for a slot filler start, under the last ended run
+ * (fillerParentRun.ts). Else, and for a record refused under a run that no longer qualifies, `parent_not_active`.
  */
 import {
   OrchestratorMcpFailure,
@@ -15,11 +14,16 @@ import * as Effect from "effect/Effect";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { isLiveCallerShell } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ForkFillerParentRun from "./fillerParentRun.ts";
 import * as ForkRemoteParentRunRecord from "./remoteParentRunRecord.ts";
 
-/** The settled latest run a live background subagent of the caller's instance still acts under: [] or [run]. */
+/** The settled latest run a live background subagent of the caller's instance still acts under, or the ended run
+ * the slot filler's start goes under: [] or [run]. */
 export const settledRun = (
-  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">,
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "getThreadRecords"
+  >,
   scope: McpInvocationContext.McpThreadInvocationScope,
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): Effect.Effect<ReadonlyArray<OrchestrationV2Run>> => {
@@ -27,18 +31,22 @@ export const settledRun = (
     return Effect.succeed([]);
   }
   return threads.getThreadShell(scope.thread.threadId).pipe(
-    Effect.map((shell) => {
+    Effect.flatMap((shell) => {
       if (
         shell === null ||
         shell.deletedAt !== null ||
-        shell.activeRunId !== null ||
-        shell.latestRunId === null ||
-        !isLiveCallerShell(shell, scope.thread.providerInstanceId)
+        shell.archivedAt !== null ||
+        shell.activeRunId !== null
       ) {
-        return [];
+        return Effect.succeed([]);
       }
-      const latest = runs.find((run) => run.id === shell.latestRunId);
-      return latest === undefined ? [] : [latest];
+      const { providerInstanceId } = scope.thread;
+      const latest = isLiveCallerShell(shell, providerInstanceId)
+        ? runs.find((run) => run.id === shell.latestRunId)
+        : undefined;
+      return latest === undefined
+        ? ForkFillerParentRun.endedRun(threads, runs, providerInstanceId)
+        : Effect.succeed([latest]);
     }),
     Effect.orElseSucceed(() => []),
   );

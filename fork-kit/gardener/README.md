@@ -234,9 +234,43 @@ All report only, and none needs root. Options as in each script's header.
   next run goes on. A GitHub error fails the check and writes nothing; an old, broken or other-repository cache (one
   holding a time that is not a valid time, too) is read as empty and rewritten, a newer one is not used and not
   overwritten. Never fixes.
+- **queue-wait**: how long the project's own repository's pull requests waited in the merge queue: the ones merged
+  in the last `days` (7, from today's UTC date; `branch`: only those into one base branch) and the open ones waiting
+  now. A pull request waits while it carries the queue's `label` (default `fork:merge-ready`, the merge conveyor's);
+  its wait is the time it carried it, added up over every time it was put on and taken off, until its merge (an open
+  one: until now). One merged without the label went around the queue: counted, not timed. `queue-wait.summary`
+  (info) gives the merged ones that waited (median, longest), the ones merged around the queue and the open ones
+  waiting now (longest). With `maxMinutes` (off by default) a merged one that waited longer is a warning
+  (`queue-wait.pr-over`, `#N`), and so is an open one that has (`queue-wait.waiting`, `#N`), each with the command
+  that shows the conveyor's notices on it. GitHub: `gh api rate_limit` (free), then GraphQL searches of 100 pull
+  requests a call, each with its label events (a week of the fork's 130 merges is 3 calls, about 12 s); none below
+  `minRemaining` (200) GraphQL points left this hour (`queue-wait.partial`, warn). Nothing is kept between runs, so
+  a run that stops half-way leaves nothing and the next one reads again. What GitHub does not give (over 1000
+  search results, over 100 label events on one pull request) is left out and reported (`queue-wait.partial`). A
+  GitHub error fails the check. Never fixes.
+- **flakes**: tests that failed and then passed on a re-run of the same commit, in the project's own repository's
+  GitHub Actions runs of the last `days` (2, today included, from today's UTC date; `workflows`: only these workflow
+  files, e.g. `["fork-tests.yml"]`). A run whose last attempt passed after an earlier one failed was red on its commit
+  by chance: each job that failed and then passed under the same name has its failure annotations read. One on a file
+  names a failed test file, and its test when the annotation says it (a Vitest annotation's title; the fork test
+  runner's "`<file>` failed (exit N): `Class.test_a`, ..."). `flakes.test` (warn, where: the test file) gives each such
+  test with its runs, jobs and first failure line, and the `gh run view ... --log-failed` of the failed attempt; a
+  test the known-flake list (`knownFlakes`, default `.github/fork-known-flakes.json`, whole files) or a live entry
+  of the quarantine folder (`quarantine`, default `.github/fork-quarantine`, one test each) holds is info instead.
+  A failed job with no test named (a setup step, a runner fault) is `flakes.job` by its failed step: a warning when
+  seen in 2 runs or more, else info. `ignoreJobs` names jobs that fail only because others did (a result job).
+  `flakes.summary` (info) counts what was found; `flakes.list-unreadable` (warn) names a list that cannot be read
+  (it counts as empty). GitHub REST: `gh api rate_limit` (free), per day (and workflow) the passed runs, per run with
+  more than one attempt its jobs, per flaky job its annotations; at most `maxCalls` (300), none below `minRemaining`
+  (1000) left this hour; give the check about a second a call in its `timeoutSeconds`. No cache. GitHub lists at
+  most 1000 runs per day and filter, and a call budget can run out: either is `flakes.partial` (warn), with what
+  was read. A GitHub error fails the check. Never fixes: it writes no list entry and files no issue.
 - **install-drift**: each fork kit's install record (`/etc/<kit>/installed.tsv`) against the files and links on
   the machine, as the user that runs it (paths it cannot read are one note, not drift). With `release` (a commit),
-  kits on another release.
+  kits on another release. The claude-settings kit has no installer: with `claudeSettings` (`{config, files,
+  command}`, the same config and `--file`s the machine's `claude-settings apply` uses) it runs `claude-settings
+  check`, and a settings file not in step is an error (`install-drift.claude-settings`, key names only, never
+  values); a missing command or config is a warning.
 - **machine-tools**: the tools the machine needs and the ones it runs without a source. Each of `tools`
   (`{path, source}`, a path absolute or `~/...`) that is not there is an error (`machine-tools.missing`) that names
   where it comes from. A machine that is set up again or moved is told what it still lacks. Each entry of the
@@ -303,7 +337,11 @@ All report only, and none needs root. Options as in each script's header.
   (git-lfs, a decrypting filter) would write files for is left by hand (`behind` says so; git before 2.40 judges by
   the checkout's committed attributes, never a hand edit hidden by skip-worktree, and by any configured filter when
   the update adds, changes or deletes a `.gitattributes`; any other failure to read them is `unreadable`, not
-  fast-forwarded); one the run's time cuts half-way is `fix-stopped`, naming the checkout and its `index.lock`.
+  fast-forwarded; an ignored `.gitattributes` in the working tree, in the top folder or above a file the update
+  writes, also counts every configured filter, since the checkout reads it where the new index has none). The
+  attributes are read from the checkout's top folder (an entry may name a folder inside it), never from a
+  configured `attr.tree`, and the merge goes to the very commit they were checked for. A fast-forward the run's
+  time cuts half-way is `fix-stopped`, naming the checkout and its `index.lock`.
   A caller's `GIT_ALLOW_PROTOCOL` stays a limit, without `ext`. Running twice is safe: the second run fetches again
   and finds only what is left. `where` is the checkout folder, a machine path, so the issue only counts them.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
@@ -362,8 +400,11 @@ All report only, and none needs root. Options as in each script's header.
   gate code (a kit upgrade), is read as empty, a broken resume point is dropped, and a newer cache is never
   overwritten. Its findings name the pull request (`#N`). Never fixes: a review is done by people.
   The project files (queue config, tiers registry) are read at `base` after a fetch of the root's `origin` and
-  `git remote set-head origin --auto`, each run (`fetch`, default true; `fetchTimeoutSeconds`, 60: add it to the
-  check's `timeoutSeconds`). A failed fetch (network, login, a root that is missing or not a git repository) is one
+  `git remote set-head origin --auto`, each run (`fetch`, default true; `fetchTimeoutSeconds`, 60, one deadline
+  for both: add it to the check's `timeoutSeconds`; at it git gets TERM, then KILL, and a lock file left is named in
+  the finding). The root must be a full clone (no `--depth`, `--single-branch` or `--filter`): a single-branch clone
+  never fetches a new default branch, and a partial one fetches file contents later, outside that deadline.
+  A failed fetch (network, login, a root that is missing or not a git repository) is one
   `review-tiers.fetch-failed` error and nothing is judged: never verdicts by stale rules. A root without an `origin`
   is read as it is; a dry run does not fetch. With verdicts, `review-tiers.rules` (info) names the commit they were
   judged at and whether it was fetched this run.

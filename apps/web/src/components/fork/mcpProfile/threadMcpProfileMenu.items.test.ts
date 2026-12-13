@@ -1,4 +1,5 @@
-// Fork (MCP profiles, fork issue 875): the thread menu's builder takes the MCP profile entry.
+// Fork (MCP profiles, fork issue 875): the thread menu's builder takes the MCP profile entry (and
+// the host tools' Outside input item it carries, issue 885).
 import { ServerSettings } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
@@ -53,6 +54,24 @@ describe("the thread menu's MCP profile entry", () => {
     const ids = buildThreadActionMenuItems({ ...baseState, forkMcpProfile }).map((item) => item.id);
     expect(ids).toContain("mcp-profile");
     expect(ids[ids.indexOf("mcp-profile") + 1]).toBe("copy");
+    // The host tools' Outside input item (issue 885) rides on it, right after it.
+    const outsideInput = {
+      threadId: "t1",
+      marked: false,
+      through: null,
+      full: false,
+      canWrite: true,
+    };
+    const withItem = buildThreadActionMenuItems({
+      ...baseState,
+      forkMcpProfile: { ...forkMcpProfile, outsideInput },
+    }).map((item) => item.id);
+    const at = withItem.indexOf("mcp-profile");
+    expect(withItem.slice(at, at + 3)).toEqual([
+      "mcp-profile",
+      "host-tools:outside-input:mark",
+      "copy",
+    ]);
   });
 
   it("is not in the menu when its caller leaves it out", () => {

@@ -1,7 +1,7 @@
 // Fork only: may the merge conveyor merge a green PR without retesting it on main's tip? Settings: fork-merge-skip.json.
-// CI, gate and config files always rerun by fail-safe rules: all of .github/, root files but Markdown, NEVER, the review
-// rules' critical paths and every path a workflow or action names. Usage: --git-dir --base --head --tip [--config]
-// [--root]; one JSON line, exit 0 (anything unreadable is row 2: rerun), 2 on a usage error. Reads only.
+// CI, gate and config files always rerun (.github/, root files but Markdown, NEVER, critical paths, workflow-named
+// paths); a ledger entry only when it or its file changed on both sides. Usage: --git-dir --base --head --tip
+// [--config] [--root]; one JSON line, exit 0 (anything unreadable is row 2: rerun), 2 on a usage error. Reads only.
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -94,8 +94,9 @@ function readRan(root = ROOT) {
   return ran;
 }
 
-/** The settings, checked: { mode, maxMergesOld, maxFiles, rules, critical, ran } (rules in fork-owned-paths.txt's
- * syntax, with no `!` exceptions: nothing may take a file out of always-rerun). */
+/** The settings, checked: { mode, maxMergesOld, maxFiles, rules, ledgers, critical, ran } (rules in
+ * fork-owned-paths.txt's syntax, with no `!` exceptions: nothing may take a file out of always-rerun; ledgers as
+ * [folder, entry ending] pairs). */
 function readConfig(file = CONFIG, root = ROOT) {
   const raw = JSON.parse(fs.readFileSync(file, "utf8"));
   const int = (key) => {
@@ -113,21 +114,58 @@ function readConfig(file = CONFIG, root = ROOT) {
   }
   const rules = parseList(raw.always_rerun.join("\n"));
   if (rules.some((rule) => !rule.owned)) throw new Error("always_rerun takes no ! exceptions");
+  const shape = "ledgers" in raw ? raw.ledgers : {};
+  const isFolder = (folder) =>
+    folder.endsWith("/") &&
+    folder
+      .split("/")
+      .slice(0, -1)
+      .every((part) => part !== "" && part !== "." && part !== "..");
+  if (
+    shape === null ||
+    typeof shape !== "object" ||
+    Array.isArray(shape) ||
+    !Object.entries(shape).every(
+      ([folder, suffix]) =>
+        isFolder(folder) && typeof suffix === "string" && /^\.[^/]+$/.test(suffix),
+    )
+  ) {
+    throw new Error('ledgers must map a folder ("docs/x/") to its entry files\' ending (".json")');
+  }
+  const ledgers = Object.entries(shape);
   return {
     mode: raw.mode,
     maxMergesOld: int("max_merges_old"),
     maxFiles: int("max_files"),
     rules,
+    ledgers,
     critical: readCritical(root),
     ran: readRan(root),
   };
 }
 
+/** The path a ledger entry file describes (docs/fork/seams/apps/x.ts.json -> apps/x.ts), or null for any other file. */
+function ledgerEntry(file, config) {
+  for (const [folder, suffix] of config.ledgers || []) {
+    if (
+      file.startsWith(folder) &&
+      file.endsWith(suffix) &&
+      file.length > folder.length + suffix.length
+    ) {
+      return file.slice(folder.length, -suffix.length);
+    }
+  }
+  return null;
+}
+
 /** Is a change to `file` one that always reruns? Anything under .github/, a root file but Markdown, the detector's
- * NEVER list, a critical review path, a file a workflow or action names, or a settings pattern. */
+ * NEVER list, a critical review path, a file a workflow or action names, a settings pattern, or a file in a ledger's
+ * folder that is no entry (its README). A ledger entry itself does not: see `touched`. */
 function alwaysRerun(file, config) {
   return (
     file.startsWith(".github/") ||
+    ((config.ledgers || []).some(([folder]) => file.startsWith(folder)) &&
+      ledgerEntry(file, config) === null) ||
     (!file.includes("/") && !/\.md$/i.test(file)) ||
     NEVER.some((re) => re.test(file)) ||
     (config.critical || []).some((glob) => globMatches(glob, file)) ||
@@ -184,8 +222,12 @@ function decide(facts, config) {
       `the pull request changes ${prFiles.length} files (more than ${config.maxFiles})`,
     );
   }
-  const onMain = new Set(mainFiles);
-  const overlap = prFiles.filter((f) => onMain.has(f)).sort();
+  // A ledger entry stands for itself and the file it describes: an entry on one side and its file (or the same
+  // entry) on the other is a file changed on both sides, so the pair was never tested together.
+  const touched = (files) =>
+    new Set(files.flatMap((f) => [f, ledgerEntry(f, config)].filter((x) => x !== null)));
+  const onMain = touched(mainFiles);
+  const overlap = [...touched(prFiles)].filter((f) => onMain.has(f)).sort();
   if (facts.k <= config.maxMergesOld && overlap.length === 0) {
     return out(
       4,

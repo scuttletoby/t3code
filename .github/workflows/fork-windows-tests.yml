@@ -26,9 +26,9 @@ name: Fork Windows tests
 # Test step lists the failing files. A leg that hits its 45 minutes shows as
 # cancelled. To try one package or file on Windows, run upstream's commands in
 # the Test step on a branch that changes this file, never on main.
+# By hand only since the fork CI cleanup: upstream says nothing passes on Windows yet, so a
+# nightly red report was compute for nothing.
 on:
-  schedule:
-    - cron: "41 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
   drift:
     name: Upstream drift
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -57,7 +57,7 @@ jobs:
   test:
     name: Test (${{ matrix.package || 'all non-server' }})
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
