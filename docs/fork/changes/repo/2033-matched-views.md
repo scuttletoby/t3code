@@ -2,4 +2,4 @@
 - Why: Agents judging visual work see missing or misaligned evidence before anyone judges it, at low cost: CPU only, no model or GPU calls.
 - Setting: none
 - Default: only when run
-- PR: [#2033](https://github.com/scuttletoby/t3code/issues/2033)
+- PR: [#2035](https://github.com/scuttletoby/t3code/pull/2035)
