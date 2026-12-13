@@ -1830,6 +1830,22 @@ class ForkConfigRules(unittest.TestCase):
                 code, out = self.check(base, head, [self.said('merge-path', head)])   # one review is not enough
                 self.assertEqual(code, 1, out)
 
+    def test_a_guard_file_is_judged_by_the_gate_lenses(self):
+        # fork-schema-check.cjs passes an edit of its own files or of a .gitattributes (main's copy judges every pull
+        # request): the gate holds such an edit until the gate rule's lenses read its head, and then lets it merge.
+        # The scripts come from the rule, not by name: the test map's trace follows every path a test names.
+        scripts = [p for p in FORK_RAW['review']['rules'][0]['paths'] if p.endswith('.cjs')]
+        self.assertEqual(len(scripts), 4)
+        for changed in (*scripts, '.gitattributes'):
+            with self.subTest(changed):
+                base, head = self.pair(changed)
+                code, out = self.check(base, head, [self.said('code', head)])
+                self.assertEqual(code, 1, out)
+                self.assertIn('required lens without a read: merge-path, state', out)
+                self.assertIn(f'gate (critical): {changed}', out)
+                code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
+                self.assertEqual(code, 0, out)
+
     def test_an_app_change_plus_a_gate_file_needs_the_code_lens_too(self):   # #82: one EXTRA review, not instead
         for gate in ('.github/workflows/ci.yml', 'fork-ci/actions/x.py'):
             with self.subTest(gate):
