@@ -206,6 +206,7 @@ per workstream, that each queue their own work and get their own children's resu
 slot-filler add ITEM.json        # or - for stdin
 slot-filler add --backlog ITEM.json
 slot-filler add --check ITEM.json
+slot-filler add --json ITEM.json # one JSON receipt or refusal on stdout
 ```
 
 Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
@@ -238,6 +239,14 @@ item, apart from the `account`, `provider`, `model` and `effort` the start recor
 `effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
 asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 2 a bad config, command line or unreadable file. While a
 filler run holds the lock, `add` waits for it, however long, and says so once a minute.
+
+With `--json` the one answer is an object on stdout, with the same exit codes: `{"id", "state"}`, where `state` is
+`queued`, `inFlight`, `started` (with `taskId`, `childThreadId`, `machine` and `requestId`), `ok` (`--check`) or
+`refused` (with `why`). A script that queues work keeps that instead of reading the log; asking again with the same
+item gives the state it has by then.
+
+A file written into the folder by hand gets no such answer. When the timer refuses it, its parent is told once per
+content, once the file is a minute old (it may still be being written), and the log says why as before.
 
 ## Red PRs
 
@@ -511,6 +520,26 @@ parent, unless autostep queued it and is on (its next sweep cancels it). The ite
 settled or gone, the config's `parentThreadId` gets it. The request ids T3 took are in `stateDir/told.json`, so a
 message is never sent again; one T3 did not take is logged once ("NOT delivered to ...") and tried again each run.
 
+## Wake (`run --if-due`)
+
+`slot-filler run --if-due` is the form for the timer and the path unit. It ends at once, asking neither T3 nor GitHub
+and writing nothing, unless one of these holds:
+
+- **Something changed** since its last finished run: a queue, backlog or lens-watch file, a hold file (made, changed or
+  removed), a start marker (a person deletes a stopped one), the config, or a file in `wake.files`. Name T3's
+  `<T3 home>/userdata/agent-ended.json` there, so a freed slot is a change.
+- **A known time came:** a hold ends, a backoff ends, a repeating backlog item is due, the claim of a cancelled item
+  ends, autostep's next sweep.
+- **The gap is over:** `wake.waitSeconds` (60) while something waits (a queue item, a start without an answer, an item
+  the backlog could start, an idle streak still being counted), since GitHub's checks and freed memory send no event;
+  `wake.reconcileSeconds` (300) while nothing does, which finds whatever an event missed.
+
+The last finished run is in `stateDir/wake.json`, and `slot-filler status` prints the next time. A run that stopped
+half-way, or that T3 did not answer, records nothing, so the next tick runs. So does a missing or broken file, one
+from the future (the clock was set back), and a change made while the run was going. Plain `slot-filler run` always
+runs, as before, and leaves the file alone. With `idleAlarm.passes` 3 an idle alarm comes after about three minutes
+instead of 45 seconds.
+
 ## Config
 
 `--config` (default `~/.config/slot-filler/config.json`, or `$SLOT_FILLER_CONFIG`):
@@ -569,7 +598,8 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
       "maxAgents": 2
     }
   },
-  "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } }
+  "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } },
+  "wake": { "files": ["<T3 home>/userdata/agent-ended.json"], "waitSeconds": 60, "reconcileSeconds": 300 }
 }
 ```
 
@@ -592,6 +622,11 @@ checkout:
   none and memory decides ([Placement by memory](#placement-by-memory)). With `maxAgents`, a start also needs a free
   count slot (`maxWriters`, default `maxAgents`, for writers); memory is still checked when it can be read.
 - `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
+- `host` (optional): a name for the computer this machine runs on, the same for each machine of the config on it (two
+  WSL systems, a VM and its host). They read the same memory, so a start on one counts as pending on all of them.
+  `hosts` (optional, top level) `{"<host>": {"maxAgents": N, "maxWriters": N}}` caps them together, beside each
+  machine's own caps. The linked machine's T3 checks its own model policy, usage pacing and slot gate again when the
+  start arrives; it does not know `hosts`, which only this filler applies.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projects` (a linked machine only): `{"owner/name": "<that machine's project id>"}`, the project with each
@@ -832,6 +867,10 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   same id, and T3 looks it up before any refusal: it answers with the task it already started (even if the parent
   is idle or the slots are full by now), or starts it now. So a start is never lost and never doubled. Only `request_rejected` (T3 refused that id for good) gets a new id;
   its backoff count stays.
+- **An item cancelled or deleted while its start has no answer:** T3 may have made its task, so the marker stays and
+  the request is only looked up (`lookupOnly`), never started. A task found is recorded in `started/` as any other. When
+  none shows up within 15 minutes of the start, the marker is dropped (not while its machine is offline). Until then
+  `add` refuses that id as in flight, so the same work never gets a second request id.
 - **An unclear answer:** a refusal T3 gives before it dispatches (`slots_full`, `parent_not_active`,
   `usage_pacing_hold`, `provider_unavailable`, ...) means nothing started. Any other answer (`orchestration_error`,
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not
@@ -1073,11 +1112,12 @@ Install this filler before a config without `maxAgents`: an older filler reads a
 starts nothing. A linked machine without `maxAgents` also waits until this machine's T3 has the memory route.
 
 The units belong to the machine's private config: a user service running
-`/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), a path unit that starts it
+`/usr/bin/python3 -I -B <path>/bin/slot-filler run --if-due --config <config>` (`Type=oneshot`), a path unit that starts it
 when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
 child ends (`PathChanged=<T3 home>/userdata/agent-ended.json`: T3 writes that file beside its
 `server-runtime.json` each time one ends, so the freed slot fills at once), and a timer with
-`OnUnitInactiveSec=15s` as the fallback. The timer still covers what has no event: a child that ends while a run
+`OnUnitInactiveSec=15s` as the fallback ([`--if-due`](#wake-run---if-due) makes most of those ticks a few file reads;
+list the same `agent-ended.json` in `wake.files`, or its event finds nothing due). The timer still covers what has no event: a child that ends while a run
 is going (the run holds the lock), memory a finished child frees later when its session stops, and a T3 older
 than the file. Enable with
 `systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing to start reads, counts and
