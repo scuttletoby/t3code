@@ -150,12 +150,12 @@ describe("the review round step: what comes after the lenses of a head", () => {
     );
   });
 
-  it("past the cap: the owner decides, even while a lens has not read the head", () => {
+  it("past the cap a held head wakes the owner (no round starts by itself), even while a lens has not read it", () => {
     const s = step({
       posts: [post("code", C, MAJOR("x")), post("code r2", B, MAJOR("y")), post("code r3", B)],
     });
     kindOf(s, "owner");
-    if (s.kind === "owner") assert.match(s.reason, /past the cap of 2/u);
+    if (s.kind === "owner") assert.match(s.key, /:cap$/u);
   });
 
   it("a clean head arms only on green CI; pending, red or unread CI waits for it", () => {

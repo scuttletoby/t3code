@@ -80,7 +80,7 @@ export interface Rounds {
   readonly reads: number;
   /** The approach lens is required (round >= rounds.approach_at, not null, and no person decided). */
   readonly approach: boolean;
-  /** round > rounds.max and no person decided. */
+  /** round > rounds.max and no person decided: planning only, it holds nothing (owner 12-13). */
   readonly overCap: boolean;
   /** [lens key, kind, line] of every blocker or major no later round or person cleared. */
   readonly findings: ReadonlyArray<[string, FindingKind, string]>;
@@ -116,21 +116,9 @@ export function judgeRounds(
 ): Rounds {
   const [n, reads] = fixRounds(history, changeOf);
   const cap = review.rounds.max;
-  const overCap = n > cap && !decided;
+  const overCap = n > cap && !decided; // planning only: it holds nothing (owner 12-13)
   const way = personWay(review, prefix);
   const problems: string[] = [];
-  if (overCap) {
-    problems.push(
-      `review round ${n} is past the cap of ${cap} rounds (issue #100): no more rounds; a person decides: close the ` +
-        `pull request, or ${way}` +
-        ((review.override_authors ?? []).length === 0
-          ? ""
-          : ". A person's override alone is enough" +
-            (review.rounds.approach_at === null
-              ? ""
-              : ", also for a required approach lens that never posted")),
-    );
-  }
   const found: Array<[string, FindingKind, string]> = [];
   if (review.findings) {
     for (const key of Object.keys(reports).sort(byCodePoint)) {
@@ -156,10 +144,7 @@ export function judgeRounds(
       }
     }
     for (const [key, kind, line] of found) {
-      const again =
-        n >= cap
-          ? `this is round ${n} of ${cap}: no more rounds; a person decides: close the pull request, or ${way}`
-          : `fix it, and lens ${key} posts a new report on the fixed head with no blocker or major (\`major: none\`); or ${way}`;
+      const again = `fix it, and lens ${key} posts a new report on the fixed head with no blocker or major (\`major: none\`); or ${way}`;
       problems.push(
         `lens ${key} reported a ${kind} that no later round cleared (issue #99): ${repr(line)}; ${again}`,
       );
@@ -176,14 +161,11 @@ export function judgeRounds(
 }
 
 /**
- * The problems of `rounds` that are neither the cap nor an open finding: a lens report the gate cannot judge (it reads
- * nothing, or has no findings section). judgeRounds lists the cap first and the findings last.
+ * The problems of `rounds` that are not an open finding: a lens report the gate cannot judge (it reads nothing, or has
+ * no findings section). judgeRounds lists the findings last.
  */
 export function unjudgedProblems(rounds: Rounds): ReadonlyArray<string> {
-  return rounds.problems.slice(
-    rounds.overCap ? 1 : 0,
-    rounds.problems.length - rounds.findings.length,
-  );
+  return rounds.problems.slice(0, rounds.problems.length - rounds.findings.length);
 }
 
 /**

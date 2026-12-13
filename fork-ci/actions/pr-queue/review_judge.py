@@ -29,10 +29,12 @@ into a failure.
 judge_rounds judges the review itself, from the lens comments (README.md, "Review rules", Findings and rounds):
   - Findings (`findings: true`): a lens whose newest entry has a blocker or major finding (read_findings: labels,
     headings, bold, tables, folded Unicode; never inside a fenced code block) fails the head, until that lens posts a
-    new report on a fixed head without one (a later round clears it) or a person's override newer than the report
-    covers it (every older report, blockers too, of any lens and round). A person is a login listed in `override_authors`; none listed (the default) means no override clears
-    anything. A report with no findings section (a blocker label and a major label, `none` allowed) cannot be judged
-    and fails that lens.
+    new report on a fixed head without one (a later round clears it), a later read of the head (any lens, a confirm
+    read too) has neither (head_check.review_rounds: it clears every report of another change older than it; owner
+    12-13: the latest reads decide), or a person's override newer than the report covers it (every older report,
+    blockers too, of any lens and round). A person is a login listed in `override_authors`; none listed (the default)
+    means no override clears anything. A report with no findings section (a blocker label and a major label, `none`
+    allowed) cannot be judged and fails that lens.
     Owner decision: issue #99.
   - Rounds: a round is a lens read of a different change, not of a different sha (head_check.own_change: the diff from
     the merge base, so a head that only merges the base in is the same round), old, edited and hidden headers too. The
@@ -41,10 +43,11 @@ judge_rounds judges the review itself, from the lens comments (README.md, "Revie
     body given). A confirm read after a round with no blocker or major is no round, a read of a merge-in after it too; a
     merge that resolves a conflict after a round with a major is a fix round (git cannot tell a resolution from a fix).
     A round marker (`r3`) higher than the reads seen says a read was deleted: its findings are unknown, so then every
-    read counts, the marker too. From round `rounds.approach_at` the approach lens is required; a round past
-    `rounds.max` fails the head until a person's override for the head, newer than every lens comment, lets it through
-    (it alone is enough: it also waives the approach lens). Owner decisions: issue #100 (cap), 2026-11-16 (one fix
-    round; round 3+ never by default; the cap stops fix loops, not reads).
+    read counts, the marker too. From round `rounds.approach_at` the approach lens is required. `rounds.max` only plans
+    how many fix rounds start (T3's lens_start); a round past it never fails the head by itself (owner 12-13: the latest
+    reads decide, issue #100 as amended). A person's override for the head, newer than every lens comment, waives the
+    approach lens. Owner decisions: issue #100 (cap), 2026-11-16 (one fix round; round 3+ never by default; the cap
+    stops fix loops, not reads).
 Pure as judge is: the lens comments come in (lens.Review.lens_scan), the verdict goes out.
 
 has_state_line says what counts as a report's `state:` line (the answer to the state question). The `state_line`
@@ -1129,7 +1132,8 @@ LOOSE = 'loose'         # a comment that looks like a report but reads nothing, 
 #                         person's: its finding lines block, it needs no section (it may be a fix-round note)
 UNREAD = 'unread'       # a lens report that reads nothing (edited, hidden, a short sha), covered by such an override:
 #                         its findings cannot be read, so it blocks
-CLEARED = 'cleared'     # a person's override is newer: nothing of it is judged
+CLEARED = 'cleared'     # a person's override is newer, or a later read of the head with no blocker or major
+#                         (head_check.review_rounds): nothing of it is judged
 NOT_JUDGED = 'skip'     # it reads nothing and nothing covers it: the head fails for it already
 
 
@@ -1137,7 +1141,7 @@ NOT_JUDGED = 'skip'     # it reads nothing and nothing covers it: the head fails
 class Rounds:
     round: int          # review_round of the lens headers: the fix rounds
     approach: bool      # the approach lens is required (round >= rounds.approach_at, not null, and no person decided)
-    over_cap: bool      # round > rounds.max and no person decided
+    over_cap: bool      # round > rounds.max and no person decided: no more lens rounds start; never a problem itself
     findings: tuple     # (lens key, kind, line) of every blocker or major no later round or person cleared
     problems: tuple     # why the head fails, plain text; empty: findings and rounds pass
     reads: int = 0      # how many different changes the lens headers read (fix_rounds); more than round: some are no
@@ -1174,15 +1178,9 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
     than every lens comment; change_of: fix_rounds'. prefix: the config's override prefix, for the
     reasons."""
     (n, reads), cap = fix_rounds(history, change_of), review.rounds.max
-    over = n > cap and not decided
+    over = n > cap and not decided   # planning only (owner 12-13): the cap never holds a head by itself
     way = person_way(review, prefix)
     problems = []
-    if over:
-        problems.append(f'review round {n} is past the cap of {cap} rounds (issue #100): no more rounds; a person '
-                        f'decides: close the pull request, or {way}'
-                        + ('' if not review.override_authors else '. A person\'s override alone is enough'
-                           + ('' if review.rounds.approach_at is None else
-                              ', also for a required approach lens that never posted')))
     found = []
     if review.findings:
         for key in sorted(reports):
@@ -1204,9 +1202,7 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
                                 f'(issue #99): write `blocker: none` and `major: none`, or the findings, as lines of '
                                 f'the report body (findings in inline review comments are not read)')
         for key, kind, line in found:
-            again = (f'this is round {n} of {cap}: no more rounds; a person decides: close the pull request, or {way}'
-                     if n >= cap else
-                     f'fix it, and lens {key} posts a new report on the fixed head with no blocker or major '
+            again = (f'fix it, and lens {key} posts a new report on the fixed head with no blocker or major '
                      f'(`major: none`); or {way}')
             problems.append(f'lens {key} reported a {kind} that no later round cleared (issue #99): {lens.py_repr(line)}; {again}')
     approach = review.rounds.approach_at is not None and n >= review.rounds.approach_at and not decided

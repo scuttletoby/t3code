@@ -1602,7 +1602,7 @@ describe("lens_start plans what the gate reads (fix round A+B)", () => {
     );
     assert.deepStrictEqual(shadow.refused, []);
     assert.deepStrictEqual(shadow.starts, []);
-    // In enforce the gate fails the head past the cap: a person decides.
+    // In enforce no lens round starts past the cap (planning only; the gate never holds for it): a person decides.
     const enforce = planLensStart(input({ pullList: [pull(1, { posts })] }));
     assert.deepStrictEqual(enforce.starts, []);
     assert.include(enforce.refused[0]!.reason, "review round 5, past the cap of 4");
