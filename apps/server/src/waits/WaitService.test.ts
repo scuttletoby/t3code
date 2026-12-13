@@ -20,7 +20,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import type { WaitDelivery, WaitDeliveryResult, WaitReceiver } from "./WaitDelivery.ts";
 import type { WaitJudge, WaitJudges } from "./WaitJudges.ts";
 import * as WaitService from "./WaitService.ts";
-import { memoryFileSystem } from "./WaitService.testkit.ts";
+import { MEMORY_ROOT, memoryFileSystem } from "./WaitService.testkit.ts";
 import { MAX_STORE_BYTES, WAIT_STORE_FILE } from "./WaitStore.ts";
 
 const NOW = Date.parse("2026-11-14T12:00:00.000Z");
@@ -34,6 +34,8 @@ const OTHER_PROJECT = ProjectId.make("project-b");
 
 const ON = { waitFor: { enabled: true } } as const;
 const OFF = { waitFor: { enabled: false } } as const;
+/** Whether a watched path is in the test's `dead` folder, whichever separator this host joins with. */
+const isDead = (path: string) => /[\\/]dead[\\/]/u.test(path);
 /** A wait check with every field, as the settings hold it. */
 const check = {
   argv: ["true"],
@@ -1433,7 +1435,7 @@ it.layer(NodeServices.layer)("WaitService: lens findings on #90", (it) => {
         const judges: WaitJudges = {
           file: (target, context) => {
             if (context.waitId === null) return Effect.succeed<Judgement>({ type: "notYet" });
-            const name = target.spec.path.slice(target.spec.path.lastIndexOf("/") + 1);
+            const name = target.spec.path.split(/[\\/]/u).at(-1)!;
             starts.set(name, (starts.get(name) ?? 0) + 1);
             return name.startsWith("hung")
               ? Deferred.await(release).pipe(Effect.as<Judgement>({ type: "notYet" }))
@@ -1454,9 +1456,10 @@ it.layer(NodeServices.layer)("WaitService: lens findings on #90", (it) => {
         assert.deepStrictEqual(yield* service.judgeDue(), { judged: 3, ended: 0 });
         assert.deepStrictEqual(Object.fromEntries(starts), { "hung-a": 1, "hung-b": 1 });
         const byName = (waits: ReadonlyArray<WaitRecord>, name: string) =>
-          waits.find(
-            (wait) => wait.kind === "file" && wait.spec.path.endsWith(`/${name}`),
-          ) as Extract<WaitRecord, { kind: "file" }>;
+          waits.find((wait) => wait.kind === "file" && wait.spec.path === watched(name)) as Extract<
+            WaitRecord,
+            { kind: "file" }
+          >;
         let stored = yield* storedWaits(filePath);
         assert.strictEqual(
           byName(stored, "hung-a").lastError,
@@ -1728,7 +1731,7 @@ it.layer(NodeServices.layer)("WaitService: lens round 2 on #90", (it) => {
         let mostLive = 0;
         const judges: WaitJudges = {
           file: (target, context) =>
-            context.waitId !== null && target.spec.path.includes("/dead/")
+            context.waitId !== null && isDead(target.spec.path)
               ? Effect.sync(() => {
                   live += 1;
                   mostLive = Math.max(mostLive, live);
@@ -1768,7 +1771,7 @@ it.layer(NodeServices.layer)("WaitService: lens round 2 on #90", (it) => {
         assert.include(other?.result?.detail ?? "", "Checks are paused");
         const blocked = logs.errors.filter((line) => line.includes("checks have not answered"));
         assert.strictEqual(blocked.length, 1);
-        assert.include(blocked[0] ?? "", "dead/a");
+        assert.match(blocked[0] ?? "", /dead[\\/]a/u);
         assert.strictEqual(mostLive, 2);
       }).pipe(Effect.provide(Layer.merge(logs.layer, ServerSettingsService.layerTest(ON))));
     },
@@ -1821,9 +1824,23 @@ it.layer(NodeServices.layer)("WaitService: lens round 2 on #90", (it) => {
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
       const { filePath, watched } = yield* workspace;
-      const service = yield* makeService({ filePath });
-      // One path part longer than any file system allows: stat fails with ENAMETOOLONG.
+      const fs = yield* FileSystem.FileSystem;
+      // One path part longer than any file system allows. Windows calls such a path missing, so the
+      // error Node gives elsewhere comes from here.
       const long = watched(`${"n".repeat(300)}/x`);
+      const nameTooLong = PlatformError.systemError({
+        _tag: "Unknown",
+        module: "FileSystem",
+        method: "stat",
+        pathOrDescriptor: long,
+        cause: Object.assign(new Error(`ENAMETOOLONG: name too long, stat '${long}'`), {
+          code: "ENAMETOOLONG",
+        }),
+      });
+      const service = yield* makeService({
+        filePath,
+        fs: { ...fs, stat: (path) => (path === long ? Effect.fail(nameTooLong) : fs.stat(path)) },
+      });
       yield* register(service, fileWait(long));
       yield* TestClock.adjust(5_000);
       yield* service.judgeDue();
@@ -2300,8 +2317,8 @@ it.layer(NodeServices.layer)("WaitService: carry from #90 (fix round 2 on #91)",
     `w_${Array.from({ length: 10 }, (_, index) => ALPHABET[Math.floor(n / 32 ** (9 - index)) % 32]).join("")}`;
   // The store lives in memory (see `memoryFileSystem`), so every write answers at once and a
   // few turns let the forked passes catch up with the test clock.
-  const filePath = `/waits/state/${WAIT_STORE_FILE}`;
-  const watched = (name: string) => `/waits/${name}`;
+  const filePath = `${MEMORY_ROOT}/state/${WAIT_STORE_FILE}`;
+  const watched = (name: string) => `${MEMORY_ROOT}/${name}`;
   const letFibersRun = Effect.gen(function* () {
     for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
   });
@@ -2404,7 +2421,7 @@ it.layer(NodeServices.layer)("WaitService: carry from #90 (fix round 2 on #91)",
           );
         const judges: WaitJudges = {
           file: (target, context) =>
-            context.waitId !== null && target.spec.path.includes("/dead/")
+            context.waitId !== null && isDead(target.spec.path)
               ? Effect.never
               : exists(target.spec.path),
         };
@@ -2550,8 +2567,8 @@ it.layer(NodeServices.layer)("WaitService: monotonic clock and early messages (#
   const idOf = (n: number) =>
     `w_${Array.from({ length: 10 }, (_, index) => ALPHABET[Math.floor(n / 32 ** (9 - index)) % 32]).join("")}`;
   // In memory (see `memoryFileSystem`), so every write answers at once while the test clock moves.
-  const filePath = `/waits/state/${WAIT_STORE_FILE}`;
-  const watched = (name: string) => `/waits/${name}`;
+  const filePath = `${MEMORY_ROOT}/state/${WAIT_STORE_FILE}`;
+  const watched = (name: string) => `${MEMORY_ROOT}/${name}`;
   const letFibersRun = Effect.gen(function* () {
     for (let turn = 0; turn < 20; turn += 1) yield* Effect.yieldNow;
   });
@@ -2604,7 +2621,7 @@ it.layer(NodeServices.layer)("WaitService: monotonic clock and early messages (#
       filePath,
       judges: {
         file: (target) =>
-          target.spec.path.includes("/dead/")
+          isDead(target.spec.path)
             ? (Effect.never as Effect.Effect<Judgement>)
             : exists(target.spec.path),
       },
@@ -2790,7 +2807,7 @@ it.layer(NodeServices.layer)("WaitService: monotonic clock and early messages (#
               filePath,
               judges: {
                 file: (target) =>
-                  target.spec.path.includes("/dead/")
+                  isDead(target.spec.path)
                     ? (Effect.never as Effect.Effect<Judgement>)
                     : exists(target.spec.path),
               },

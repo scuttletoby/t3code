@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - the marker is named as the server names it, on each system.
+import * as NodePath from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -12,8 +15,11 @@ import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as HoldWorkConnect from "./holdWorkConnect.ts";
+import { denyAccess, withAccessDenied } from "../testUtils/forkFileAccess.ts";
 
 const ORIGIN = "http://127.0.0.1:1";
+
+const markerIn = (baseDir: string) => NodePath.join(baseDir, HoldWorkConnect.HELD_COPY_MARKER_FILE);
 
 /** A CloudLink whose every method records its call and succeeds with "ran". */
 const recordingCloudLink = () => {
@@ -158,7 +164,7 @@ describe("holdWorkConnect held-copy marker", () => {
   const buildOn = (baseDir: string, heldFromBoot: boolean, markerAtBuild: Array<boolean> = []) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const marker = `${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`;
+      const marker = markerIn(baseDir);
       const gate = yield* WorkAdmission.makeWorkAdmissionGate({ heldFromBoot });
       const fake = Layer.effect(
         CloudLink.CloudLink,
@@ -204,16 +210,16 @@ describe("holdWorkConnect held-copy marker", () => {
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hold-work-mark-" });
       // A normal boot first lays out the home, so only the marker write meets the read-only home.
       yield* buildOn(baseDir, false);
-      yield* fs.chmod(baseDir, 0o500);
       const built: Array<boolean> = [];
-      const exit = yield* buildOn(baseDir, true, built).pipe(Effect.exit);
-      yield* fs.chmod(baseDir, 0o700);
+      const exit = yield* withAccessDenied(baseDir, "write", buildOn(baseDir, true, built)).pipe(
+        Effect.exit,
+      );
       // A held copy that booted unmarked would be unguarded once it stops.
       expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : null).toMatchObject({
         reason: { _tag: "PermissionDenied" },
       });
       expect(built).toEqual([]);
-      expect(yield* fs.exists(`${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`)).toBe(false);
+      expect(yield* fs.exists(markerIn(baseDir))).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -222,15 +228,15 @@ describe("holdWorkConnect held-copy marker", () => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        for (const mode of [0o644, 0o000]) {
+        for (const readable of [true, false]) {
           const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hold-work-mark-" });
-          const marker = `${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`;
+          const marker = markerIn(baseDir);
           // What a start stopped right after creating the file leaves behind.
           yield* fs.writeFileString(marker, "");
-          yield* fs.chmod(marker, mode);
+          const restore = readable ? () => {} : denyAccess(marker, "read");
           const again = yield* buildOn(baseDir, true);
           expect(again.markerAtBuild).toEqual([true]);
-          yield* fs.chmod(marker, 0o644);
+          restore();
           expect(yield* fs.readFileString(marker)).toBe("");
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -246,7 +252,7 @@ describe("holdWorkConnect normal boot of a marked copy", () => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hold-work-marked-" });
-      const markerPath = `${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`;
+      const markerPath = markerIn(baseDir);
       if (marker === "dangling") yield* fs.symlink(`${baseDir}/gone`, markerPath);
       else yield* fs.writeFileString(markerPath, marker === "empty" ? "" : "marked");
 
@@ -287,7 +293,7 @@ describe("holdWorkConnect CLI refusal on a held copy's home", () => {
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hold-work-cli-" });
       const baseDir = home.missing ? `${root}/never-made` : root;
       const serverRuntimeStatePath = `${baseDir}/userdata/server-runtime.json`;
-      const marker = `${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`;
+      const marker = markerIn(baseDir);
       if (!home.missing) yield* fs.makeDirectory(`${baseDir}/userdata`, { recursive: true });
       if (home.state) yield* fs.writeFileString(serverRuntimeStatePath, JSON.stringify(home.state));
       if (home.secrets) {
@@ -302,14 +308,14 @@ describe("holdWorkConnect CLI refusal on a held copy's home", () => {
       else if (home.marker === "dangling") yield* fs.symlink(`${baseDir}/gone`, marker);
       else if (home.marker !== undefined) {
         yield* fs.writeFileString(marker, home.marker === "empty" ? "" : "{not json");
-        if (home.marker === "unreadable") yield* fs.chmod(marker, 0o000);
+        if (home.marker === "unreadable") denyAccess(marker, "read");
       }
-      if (home.unsearchable) yield* fs.chmod(baseDir, 0o600);
+      const restore = home.unsearchable ? denyAccess(baseDir, "search") : () => {};
       const exit = yield* HoldWorkConnect.refuseCliOnHeldCopy({
         baseDir,
         serverRuntimeStatePath,
       }).pipe(Effect.exit);
-      if (home.unsearchable) yield* fs.chmod(baseDir, 0o700);
+      restore();
       return { marker, exit };
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
   const running = {
@@ -378,7 +384,7 @@ describe("holdWorkConnect one marker read per boot", () => {
   /** Both held layers built together, as one server builds them, on a FileSystem that counts marker checks. */
   const bootBoth = (baseDir: string, deleteMarkerWhileCloudLinkBuilds: boolean) =>
     Effect.gen(function* () {
-      const markerPath = `${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`;
+      const markerPath = markerIn(baseDir);
       const checks: Array<string> = [];
       const countingFs = Layer.effect(
         FileSystem.FileSystem,
@@ -446,7 +452,7 @@ describe("holdWorkConnect one marker read per boot", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hold-work-once-" });
-        yield* fs.writeFileString(`${baseDir}/${HoldWorkConnect.HELD_COPY_MARKER_FILE}`, "marked");
+        yield* fs.writeFileString(markerIn(baseDir), "marked");
         const boot = yield* bootBoth(baseDir, deleteMarkerWhileCloudLinkBuilds);
         expect(boot.checks).toEqual(["exists"]);
         expect(yield* boot.cloudLink.startManagedTunnelIfOriginConfirmed(ORIGIN)).toBe(true);

@@ -4,6 +4,9 @@
  * runs in a sub-agent, and failing closed. The adapter test (claudeMcpProfile.adapter.test.ts) shows
  * every Claude query carries the hook once.
  */
+// @effect-diagnostics nodeBuiltinImport:off - file names as the policy writes them on each system.
+import * as NodePath from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
@@ -578,7 +581,10 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
       assert.isUndefined(decision(yield* skill(ENFORCE, "fenced", session)));
       // Each copy is named, so a person can tell which one to fix.
       const diff = reason(yield* skill(ENFORCE, "twice-diff", session));
-      assert.include(diff, "skills/twice-diff/SKILL.md (context: fork, model opus, effort high)");
+      assert.include(
+        diff,
+        `${NodePath.join("skills", "twice-diff", "SKILL.md")} (context: fork, model opus, effort high)`,
+      );
       assert.include(diff, "(context: fork, model sonnet, effort high)");
       // A copy T3 lists first that it cannot read still says so, as before.
       assert.include(
@@ -648,11 +654,17 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         }
         // Each copy is named.
         const both = reason(yield* skill(ENFORCE, "both-diff", session));
-        assert.include(both, "skills/both-diff/SKILL.md (context: fork, model opus, effort high)");
-        assert.include(both, "commands/both-diff.md (context: fork, model sonnet, effort high)");
+        assert.include(
+          both,
+          `${NodePath.join("skills", "both-diff", "SKILL.md")} (context: fork, model opus, effort high)`,
+        );
+        assert.include(
+          both,
+          `${NodePath.join("commands", "both-diff.md")} (context: fork, model sonnet, effort high)`,
+        );
         assert.include(
           reason(yield* skill(ENFORCE, "cmd-folder-diff", session)),
-          "commands/cmd-folder-diff/SKILL.md (context: fork, model sonnet, effort high)",
+          `${NodePath.join("commands", "cmd-folder-diff", "SKILL.md")} (context: fork, model sonnet, effort high)`,
         );
         // The refusal names where commands are read.
         assert.include(
