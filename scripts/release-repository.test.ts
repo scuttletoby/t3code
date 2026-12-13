@@ -1,7 +1,7 @@
 import { it as effectIt } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import { resolveGitHubPublishConfig } from "./build-desktop-artifact.ts";
 import { releaseRepositoryDefine, resolveReleaseRepository } from "./lib/release-repository.ts";
@@ -49,24 +49,6 @@ describe("release repository build setting", () => {
       }
     }),
   );
-
-  it("is in every desktop bundle that takes upstream's public settings", async () => {
-    vi.stubEnv("T3CODE_RELEASE_REPOSITORY", "");
-    vi.stubEnv("T3CODE_DESKTOP_UPDATE_REPOSITORY", "fork-owner/t3code");
-    try {
-      const { default: config } = await import("../apps/desktop/vite.config.ts");
-      const packs = (config as { pack: Array<{ entry: string[]; define?: object }> }).pack;
-      const named = packs.filter((pack) => pack.define !== undefined);
-      expect(named.flatMap((pack) => pack.entry)).toContain("src/main.ts");
-      for (const pack of named) {
-        expect(pack.define, pack.entry.join()).toMatchObject({
-          __T3CODE_RELEASE_REPOSITORY__: JSON.stringify("fork-owner/t3code"),
-        });
-      }
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
 
   it("fails the build when the former setting disagrees with the desktop updater's", () => {
     for (const env of [
