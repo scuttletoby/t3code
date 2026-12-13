@@ -1080,7 +1080,7 @@ def watchdog_status(paths, environ, now):
     except OSError:
         last = None
     if enabled and (last is None or now - last > WATCHDOG_LATE):
-        warns.append('the watchdog has not run in the last 10 minutes: see `journalctl --user -u '
+        warns.append('the watchdog has not run in the last 10 minutes: see `journalctl --user -t '
                      'turn-end-guard-watchdog`')
     try:
         with open(paths.watchdog(), encoding='utf-8') as f:
@@ -1092,7 +1092,7 @@ def watchdog_status(paths, environ, now):
     if late:
         warns.append(f'a watchdog wake for {", ".join(clip(t, 60) for t in late[:3])} has not been delivered for '
                      f'over {SENDING_ALARM // 60} min (no agent slot free, or T3 refuses or is down): see '
-                     f'{paths.escalations()} and `journalctl --user -u turn-end-guard-watchdog`')
+                     f'{paths.escalations()} and `journalctl --user -t turn-end-guard-watchdog`')
     return {'lastRun': datetime.datetime.fromtimestamp(last, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
             if last is not None else None, 'warnings': warns}
 
