@@ -394,8 +394,8 @@ def stale_body(part, old, error, t):
             keep.append(x)
     mark = inert(f'{STALE}{error}; this part is its last good text, since {since or stamp(t)} UTC\n')
     if not keep:
-        return (part['heading'] + '\n' if part.get('heading') else '') + mark + '- (no data yet)\n'
-    at = 1 if part.get('heading') and keep[0].rstrip('\n') == part['heading'] else 0
+        return (inert(part['heading'] + '\n') if part.get('heading') else '') + mark + '- (no data yet)\n'
+    at = 1 if part.get('heading') and keep[0].rstrip('\n') == inert(part['heading']) else 0
     return ''.join(keep[:at] + [mark] + keep[at:])
 
 
@@ -414,7 +414,7 @@ def generate_one(entry, state_dir, t, log):
         st = load_state(state_dir, entry['name'])
         last, prev = st.get('parts') or {}, st.get('prevParts') or {}
         configured = [p['name'] for p in entry['parts']]
-        copied = None
+        copied, copied_text = None, None
         for _try in range(3):
             try:
                 text, sig = read(path)
@@ -452,18 +452,21 @@ def generate_one(entry, state_dir, t, log):
                 new_text, bodies = build()
             # text in a part that this generator did not write (edited by hand, or put between marker lines with
             # no state yet), or a part the config dropped: the file is kept as it was, once per run
-            hand = [p for p in configured if p in old and old[p].strip() and old[p] != bodies[p]
-                    and digest(old[p]) not in (last.get(p), prev.get(p))]   # a failed source too: its stale text
-                                                                           # is saved as the generator's from now on
+            # a part whose source is down keeps its text as it is (body == old), so only the digests can tell an
+            # edit made after its stale line was written; its stale text is saved as the generator's from now on
+            hand = [p for p in configured if p in old and old[p].strip()
+                    and (old[p] != bodies[p] or isinstance(rendered[p], SourceError))
+                    and digest(old[p]) not in (last.get(p), prev.get(p))]
             lost = [p for p in dropped if old[p].strip()]
-            if (hand or lost) and copied is None:
-                copied = os.path.join(state_dir, 'hand-edits',
-                                      f'{entry["name"]}-{time.strftime("%Y%m%dT%H%M%S", time.gmtime(t))}.md')
+            if (hand or lost) and text != copied_text:   # a retry after another edit: that text is copied too
+                when = time.strftime('%Y%m%dT%H%M%S', time.gmtime(t)) + (f'-{_try}' if _try else '')
+                copied = os.path.join(state_dir, 'hand-edits', f'{entry["name"]}-{when}.md')
                 try:
                     write(copied, text, mode=0o600)
                 except OSError as e:   # no copy: nothing is written, and the state stays, so the next run sees it too
                     return (f'error: cannot keep the file as it was at {copied} ({e.strerror or e}); the file is left '
                             'as it is')
+                copied_text = text
                 down = [p for p in hand if isinstance(rendered[p], SourceError)]
                 if len(down) < len(hand):
                     log(f'{entry["name"]}: part(s) {", ".join(p for p in hand if p not in down)} hold text the '

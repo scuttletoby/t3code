@@ -225,6 +225,22 @@ class Generate(Base):
         self.run_lib(budgeted.generate, ['orch'])
         self.assertNotIn('owner note while gh is down', self.text(self.state_file))
         self.assertEqual(self.text(os.path.join(self.state, 'hand-edits', 'orch-20270115T084000.md')), noted)
+        # a hand edit made after the stale line is already there (the stale text is kept as it is): still copied
+        os.environ['BUDGETED_FILES_NOW'] = str(T0 + 3000)
+        self.gh_answer('pr', [], code=1)
+        self.run_lib(budgeted.generate, ['orch'])
+        self.assertIn('> stale:', budgeted.parts_of(self.text(self.state_file))[0]['waiting'])
+        os.environ['BUDGETED_FILES_NOW'] = str(T0 + 3600)
+        noted = self.text(self.state_file).replace('- (none)', '- an owner note after the stale line')
+        self.put(self.state_file, noted)
+        code, log = self.run_lib(budgeted.generate, ['orch'])
+        self.assertIn('part(s) waiting hold text the generator did not write; kept as its last good text', log)
+        self.assertIn('owner note after the stale line', self.text(self.state_file))
+        self.assertEqual(self.run_lib(budgeted.generate, ['orch']), (0, 'orch: unchanged'))   # once, not every run
+        self.gh_answer('pr', [])
+        self.run_lib(budgeted.generate, ['orch'])
+        self.assertNotIn('owner note after the stale line', self.text(self.state_file))
+        self.assertEqual(self.text(os.path.join(self.state, 'hand-edits', 'orch-20270115T090000.md')), noted)
         # broken marker lines: left as they are, exit 1
         broken = self.text(self.state_file).replace(budgeted.end_line('running') + '\n', '')
         self.put(self.state_file, broken)
@@ -415,11 +431,16 @@ class Guard(Base):
     def test_after_a_call_a_broken_budget_blocks_only_that_call(self):
         self.put(self.notes, '## old\n' + 'x' * 600 + '\n')          # over before the calls
         edited = self.text(self.state_file).replace('- w-1: one (pc)', '- w-1: by hand')
+        whole = self.text(self.state_file)
+        end = budgeted.end_line('running') + '\n'
+        cut = whole[:whole.index(budgeted.begin_line('running'))] + whole[whole.index(end) + len(end):]
         cases = [
             # (label, tool, change during the call, change before it (another session), want, reason)
             ('a file over its cap that this call did not change', 'Bash', None, None, 'passed', ''),
             ('a generated part edited through the shell', 'Bash', lambda: self.put(self.state_file, edited), None,
              'blocked', 'This call changed a budgeted file: ' + self.state_file + ': part(s) running are written by'),
+            ('a whole generated part taken out through the shell', 'Bash', lambda: self.put(self.state_file, cut),
+             None, 'blocked', 'This call changed a budgeted file: ' + self.state_file + ': part(s) running are'),
             ('another session changed it before this call', 'Bash', None,
              lambda: self.put(self.notes, '## new\n' + 'y' * 600 + '\n'), 'passed', ''),
             ('notes grown over the cap by an Edit the Pre check missed', 'Edit',

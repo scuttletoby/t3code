@@ -202,8 +202,9 @@ def post(b, c, data):
             else:
                 configured = {p['name'] for p in f['parts']}
                 had = was.get('parts') or {}
-                hand = {p for p, body in parts.items() if p in configured and p in had
-                        and b.digest(body) not in (had[p], last.get(p), prev.get(p))}
+                # a part taken out whole (both marker lines) counts too: the generator would only put it back
+                hand = {p for p in configured & set(had)
+                        if p not in parts or b.digest(parts[p]) not in (had[p], last.get(p), prev.get(p))}
                 if hand:
                     msgs.append(generated_msg(f, hand))
         if b.size(text) > f['maxBytes']:
