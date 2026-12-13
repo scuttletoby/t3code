@@ -35,7 +35,8 @@ crashes frees its place, and nothing in the folder can keep the queue stuck. A l
 (garbled, or written by another version) counts as admitted at 3072 MB, with a note.
 
 Waiting polls the real figures every pollSeconds (default 2) and prints the reason and the position when they
-change and once a minute. After --wait seconds (default 7200) heavy gives up with exit 76. The queue lock is never
+change and once a minute. With --wait, heavy gives up after that many seconds with exit 76; without it, it waits, and a wait
+that has not fitted after STUCK_ALERT (2 h) is sent once to the machine's alert channel (#1892). The queue lock is never
 waited for blocking: a waiter gives up on it with the rest of --wait (at least 5 s), the verbs and peaks after 30 s
 (+ admitTimeoutSeconds with an admit command), after a stop signal after 2 s; a finished job needs no lock. INT,
 TERM and HUP are blocked while waiting and taken with sigtimedwait, so a stop never cuts a lock take in half.
@@ -44,8 +45,9 @@ Wait log: every admission, give-up and stop is one JSON line in ~/.local/state/h
 few thousand lines); `heavy waits` sums it per day. Peaks: while an admitted job runs, its scope's `used` is
 sampled every few seconds and once more when it ends; the highest sample of every run (failed and killed runs too)
 goes into ~/.local/state/heavy/peaks.json (the last 20 per kind). The reservation is the highest of those x 1.15,
-rounded up to 128 MB, never below the start value, at most 4x it, and a learned value at most the budget minus
-vmReserveMb (one leaky run must not learn a value that is never admitted while other jobs use the slice). Each
+rounded up to 128 MB, never below the start value, at most the capacity rule's learnedBounds.maxPercent of it
+(400: 4x), and a learned value at most the budget minus vmReserveMb (one leaky run must not learn a value that is
+never admitted while other jobs use the slice). Each
 job's step (--step, else its command line) has its own last 20 runs too (the Measurer's memory.peak-based need):
 once one of them exited 0 with that figure, that step reserves its own highest x 1.15, below the start value too; a
 new step gets the kind's value. Sampling can miss a spike shorter than the
@@ -54,7 +56,7 @@ interval, so a kind with short spikes should get a start value above its spikes.
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
 the file or the key, the defaults below hold. Standard library only.
 """
-import datetime, errno, fcntl, hashlib, json, math, os, re, signal, stat, sys, time
+import datetime, errno, fcntl, hashlib, json, math, os, re, signal, stat, subprocess, sys, time
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 VERSION = 1
@@ -63,6 +65,11 @@ LOCK_RETRY = 0.05           # seconds between two tries of the queue lock
 LOCK_TIMEOUT = 30           # the verbs, logging and peaks wait this long for the queue lock (+ admitTimeoutSeconds)
 STOP_LOCK_WAIT = 2          # after a stop signal: a short try for the lock (the log line, the peak), never 30 s
 HOOK_OUTPUT_GRACE = 1       # seconds an admit command's output may stay open after it exited
+LOCK_STUCK = 7200           # a queue lock nobody lets go of this long is stuck: the wait ends and names it (held for
+                            # seconds in normal use), also where the wait for memory or capacity has no end
+STUCK_ALERT = 7200          # a wait with no end (no --wait) that has not fitted this long goes to the machine's alert
+                            # channel once and keeps waiting: a busy machine is no reason to refuse a job, but one
+                            # that can never fit (or a check that never answers) must not wait unseen (#1892)
 LOCK_MIN = 5                # a waiter waits at least this long for the lock, even with --wait 0
 STOP_SIGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DEFAULT_MB = 3072
@@ -77,6 +84,7 @@ HELD = 'the capacity check says not now (held: '    # ask_capacity's words for h
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
 LEARN_ROUND_MB = 128
+LEARN_MAX_PERCENT = 400     # learnedBounds.maxPercent when the capacity rule cannot be read (its shipped value)
 MAX_PEAK_MB = 1 << 30       # discard impossible/corrupt peak samples in peaks.json before float conversion
 STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recently run go first)
 WAITS_KEEP_LINES = 5000
@@ -693,25 +701,28 @@ class Queue:
         """reservation() for this queue's slice: a learned value stays at most the budget minus vmReserveMb."""
         cap = self.box.facts(self.cfg)['budget'] // MB - self.cfg['vmReserveMb']
         start_mb = (class_of(self.cfg, kind)[1] or {}).get('mb') or start_mb     # the machine's figure first
-        return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step)
+        return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step,
+                           max_percent=learned_max_percent())
 
     # ----- waiting -----
 
-    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None):
+    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None):
         """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s (or after stall_s without
         improvement in queue position or available room by at least STALL_ROOM_MB), Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
         taking a lock and keeping its fd. keep_blocked: once admitted they stay blocked (heavy takes them itself,
-        so a Ctrl-C just after the admission is no traceback); every other end restores the mask."""
+        so a Ctrl-C just after the admission is no traceback); every other end restores the mask. alert: as in
+        capacity_wait, a wait with no end sends one alert after STUCK_ALERT seconds (outside the lock) and goes on."""
         sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
         old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
         self.sigs = sigs
         start = self.monotonic()
         wait_limit = min(wait_s, stall_s) if stall_s is not None else wait_s
-        lock_deadline = max(start + wait_limit, start + LOCK_MIN)
+        lock_deadline = max(start + min(wait_limit, LOCK_STUCK), start + LOCK_MIN)
         t = None
         admitted = False
         progress_at = start
+        stuck = StuckAlert(wait_s if stall_s is None else min(wait_s, stall_s), self.out, alert)
         try:
             with _Locked(self, lock_deadline):
                 t = self.create(kind, mb, scope, cmd, step)
@@ -719,9 +730,10 @@ class Queue:
             best_pos = best_room = None
             while True:
                 self.box.refresh()                      # may ask systemd: outside the lock
-                step_deadline = max(start + wait_s, start + LOCK_MIN)
+                until = min(start + wait_s, self.monotonic() + LOCK_STUCK)
+                step_deadline = max(until, start + LOCK_MIN)
                 if stall_s is not None:
-                    step_deadline = max(min(start + wait_s, progress_at + stall_s), start + LOCK_MIN)
+                    step_deadline = max(min(until, progress_at + stall_s), start + LOCK_MIN)
                 with _Locked(self, step_deadline):
                     ok, why, fig = self.look(t)
                     now = self.monotonic()
@@ -766,6 +778,8 @@ class Queue:
                              f'{fig["availMb"]}); position {fig["position"]} of {fig["waiting"]}, waited '
                              f'{_dur(waited)}')
                     last, last_print = key, self.monotonic()
+                stuck.check(waited, f'waiting for memory for {_dur(waited)}, not admitted yet: {kind} {why} '
+                                    f'(reservation {mb} MB, budget {fig["budgetMb"]} MB)')
                 rem = wait_s - waited
                 if stall_s is not None:
                     rem = min(rem, stall_s - stalled)
@@ -905,7 +919,46 @@ def run_hook(argv, timeout):
     return p.returncode, (lines[-1][:200] if lines else '')
 
 
-def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep=None, lock=None):
+class StuckAlert:
+    """One alert for a wait with no end that lasts STUCK_ALERT seconds (#1892). A wait with an end (--wait, --stall)
+    ends by itself with exit 76 and sends nothing."""
+
+    def __init__(self, limit, out, alert=None):
+        self.out, self.alert, self.armed = out, alert, limit == math.inf
+
+    def check(self, waited, text):
+        if not self.armed or waited < STUCK_ALERT:
+            return
+        self.armed = False
+        sent, why = (self.alert or channel_alert)(f'heavy on {os.uname().nodename}: {text}; it keeps waiting')
+        self.out('sent an alert: this wait has lasted ' + _dur(waited) if sent
+                 else f'could not send an alert about this {_dur(waited)} wait ({why})')
+
+
+def channel_alert(text, event='wait-stuck', run=subprocess.run):
+    """Send `text` through the machine file's alert channel (fork-kit/common/alert.py, installed beside the kit):
+    (sent, why). Never raises: an alert that cannot be sent is a line on stderr."""
+    try:
+        saved = sys.modules.get('machine_file')
+        sys.modules['machine_file'] = machine_file      # alert.py imports it by that name
+        try:
+            alert = kit_load.load('fork_kit_alert', 'common/alert.py', __file__)
+        finally:
+            if saved is None:
+                sys.modules.pop('machine_file', None)
+            else:
+                sys.modules['machine_file'] = saved
+        section = alert.from_file(machine_file.read_file(optional=True))
+        if section is None:
+            return False, 'no alert channel in the machine file'
+        done = run(section['command'], input=alert.redact(text), capture_output=True, text=True,
+                   env=alert.environment('heavy', event), timeout=section['timeoutSeconds'])
+        return (True, '') if done.returncode == 0 else (False, f'the alert command exited {done.returncode}')
+    except Exception as e:      # noqa: BLE001 - an alert that cannot be sent never ends the wait
+        return False, f'{type(e).__name__}: {e}'
+
+
+def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep=None, lock=None, alert=None):
     """#866: a heavy job without --kind waits here until the machine's capacity rule says free (check() ->
     (free?, why); an error or anything but True is not free), asking every poll_s seconds and saying why when that
     changes and once a minute. Raises GaveUp after limit seconds, Stopped on INT/TERM/HUP (blocked meanwhile and taken
@@ -914,18 +967,22 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
     lock: the user's Queue: every ask is made under its queue lock, and a "free" returns with the lock still held, so
     two waiters (plain or queued) are admitted one at a time; the caller drops it once its job can be counted (its
     scope is there). The lock is tried until the wait ends (at least LOCK_MIN s), never blocking in flock; a waiter
-    that is killed holding it loses it with its fd."""
+    that is killed holding it loses it with its fd.
+
+    alert: a wait with no end (limit inf) that has not fitted for STUCK_ALERT seconds is sent there once (alert(text)
+    -> (sent, why); default channel_alert), and the wait goes on."""
     sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
     before = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
     start = monotonic()
     last = last_print = None
     held = False
+    stuck = StuckAlert(limit, out, alert)
     try:
         while True:
             if lock is not None:
                 lock.sigs = sigs                # a stop while trying for the lock ends the wait (Stopped)
                 try:
-                    lock.take(start + max(limit, LOCK_MIN))
+                    lock.take(max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN))
                 except LockBusy as e:
                     raise GaveUp(f'gave up after waiting {_dur(monotonic() - start)} for capacity: {e}') from None
                 finally:
@@ -945,9 +1002,10 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
             if waited >= limit:
                 raise GaveUp(f'gave up after waiting {_dur(waited)} for capacity: {why}')
             if why != last or last_print is None or monotonic() - last_print >= PRINT_EVERY:
-                out(f'waiting for capacity: {why}; waited {_dur(waited)} (of {_dur(limit)}, then exit '
-                    f'{EXIT_GAVE_UP})')
+                end = f' (of {_dur(limit)}, then exit {EXIT_GAVE_UP})' if limit < math.inf else ''
+                out(f'waiting for capacity: {why}; waited {_dur(waited)}{end}')
                 last, last_print = why, monotonic()
+            stuck.check(waited, f'waiting for capacity for {_dur(waited)}, not free yet: {why}')
             seconds = max(0.0, min(poll_s, limit - waited + 0.01))
             if sleep is None:
                 info = signal.sigtimedwait(sigs, seconds) if sigs else time.sleep(seconds)
@@ -1123,10 +1181,21 @@ def _learned(top):
     return int(math.ceil(top * LEARN_MARGIN / LEARN_ROUND_MB)) * LEARN_ROUND_MB
 
 
-def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None):
+def learned_max_percent():
+    """The capacity rule's learnedBounds.maxPercent, the bound heavy facts and t3-capacity put on a learned cost
+    (#1816), or LEARN_MAX_PERCENT when this kit's rule cannot be read."""
+    try:
+        rule = kit_load.load('capacity_rule', 'lib/capacity_rule.py', __file__).shipped_rule()
+        return rule['learnedBounds']['maxPercent']
+    except Exception:       # a missing, older or broken rule: the shipped bound, never a traceback before the job
+        return LEARN_MAX_PERCENT
+
+
+def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_percent=LEARN_MAX_PERCENT):
     """(MB to reserve, how it was chosen): the highest peak of the kind's recent runs x 1.15, rounded up to 128 MB;
-    never below the start value (learning only ever raises it), at most 4x it, and at most cap_mb (Queue.reservation:
-    the budget minus vmReserveMb), so one run that leaked cannot learn a value that is never admitted.
+    never below the start value (learning only ever raises it), at most max_percent of it (the capacity rule's
+    learnedBounds.maxPercent: Queue.reservation), and at most cap_mb (Queue.reservation: the budget minus
+    vmReserveMb), so one run that leaked cannot learn a value that is never admitted. A clipped value says so in how.
 
     step: the job's step (one command of a kind that runs many). Once one of the step's last 20 runs exited 0 by
     itself, the step's own highest peak x 1.15 decides, below the start value too (a light kind's start value is a
@@ -1147,7 +1216,10 @@ def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None):
         if mb <= start_mb:
             return start_mb, f'start value (highest of the last {len(runs)} runs: {top} MB)'
         how = f'learned (highest of the last {len(runs)} runs: {top} MB, x {LEARN_MARGIN})'
-    mb = min(start_mb * 4, mb)
+    top_mb = max(start_mb, start_mb * max_percent // 100)
+    if mb > top_mb:
+        mb = top_mb
+        how += f', capped at {max_percent} % of the start value ({mb} MB; pass --mb if the job needs more)'
     if cap_mb is not None and mb > cap_mb:
         mb = max(min(start_mb, mb), cap_mb // LEARN_ROUND_MB * LEARN_ROUND_MB)
         how += f', capped at the budget minus vmReserveMb ({mb} MB)'

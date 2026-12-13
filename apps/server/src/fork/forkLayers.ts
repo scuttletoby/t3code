@@ -37,12 +37,14 @@ import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
+import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
@@ -88,6 +90,10 @@ export const layerRuntimeServices = Layer.mergeAll(
   Layer.mergeAll(WorkPanel.layer, AgentSlotsCountFile.layer).pipe(
     Layer.provideMerge(SlotGate.layer),
   ),
+  // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
+  AgentSlotsCountFile.endedLayer,
+  // Shadow of a notice digest (one wake per decision): counts, holds nothing.
+  NoticeDigestShadow.layer,
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
   // A thread stopped at its account's limit, its resume armed, resumes now on the next account
@@ -100,6 +106,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   // A person's steer parked for an earlier run joins the thread's next steerable turn (issue 1499).
   SteerIn.layer,
+  // A queue that only the restart held, on a thread with nothing cut, starts once the server is ready.
+  QueuedRunsAtReady.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.

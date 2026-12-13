@@ -177,6 +177,12 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
   );
   // An outside MCP client of this machine: no thread, so no profile.
   scopes.set("outside", { ...scopeFor("outside"), thread: undefined });
+  // Another environment over its link: the only caller offered t3_thread_import.
+  scopes.set("linked", {
+    ...scopeFor("linked"),
+    thread: undefined,
+    client: { sessionId: "link-1", label: "Workstation", access: "full-access", linked: true },
+  });
   return McpHttpServer.layerMcpTransport(
     Layer.mergeAll(
       McpHttpServer.layerPullRequestsToolkit,
@@ -406,6 +412,30 @@ describe("the T3 tool filter on /mcp", () => {
         expect(listed).toBe(1);
       }),
     ),
+  );
+
+  it.effect(
+    "tools/call: an import whose handoff id is unsafe for a folder or git ref is refused",
+    () =>
+      withServer(
+        ({ call, list }) =>
+          Effect.gen(function* () {
+            expect(yield* list("linked")).toContain("t3_thread_import");
+            const importing = (handoffId: string) =>
+              call("linked", "t3_thread_import", {
+                source: { environmentId: "there", threadId: "thread-there", handoffId },
+              });
+            const refused = yield* importing("../../outside");
+            expect(refused.result).toBeUndefined();
+            expect(refused.error?.code).toBe(-32602);
+            expect(refused.error?.message).toContain("source.handoffId may hold only letters");
+            // A safe id reaches the tool (which refuses this call's missing fields itself).
+            const reached = yield* importing("0f1e2d3c4b5a69788796a5b4c3d2e1f0");
+            expect(JSON.stringify(reached)).not.toContain("source.handoffId may hold only");
+            expect(JSON.stringify(reached)).not.toContain("not found");
+          }),
+        { ...SETTINGS, linkedEnvironmentsEnabled: true },
+      ),
   );
 
   it.effect("tools/call: no other name, and no batch, reaches a tool outside the groups", () =>

@@ -176,6 +176,14 @@ FIX_RED_RUNS = 2       # fix-red runs on red heads of one PR before it is listed
 FIX_RED_BY = 'slot-filler'   # `cancelled.by` in a fix-red item the filler itself moved to the cancelled folder
 
 
+def lens_format_tail(fmt, text):
+    """What goes after a lens task: the project's post format, unless `text` (the brief, or the task) holds it
+    already, as a lens-watch brief whose rules carry it does (blanks and line breaks aside). Never twice."""
+    if not fmt or ' '.join(fmt.split()) in ' '.join(text.split()):
+        return ''
+    return '\n\nPost your report in this format; the merge gate counts no other:\n\n' + fmt + '\n'
+
+
 def names_pr(item, iid, n, brief_text=''):
     """Whether a queue item or started record names PR n: its `pr` field, an id like `w-fix-<n>`, `#<n>` in its
     title, or `#<n>`, `PR <n>` or `pull/<n>` in its brief (the same test as catch-up-rebase)."""
@@ -242,6 +250,13 @@ DEFAULT_REVIEWERS = {
                  {'tag': 'neon', 'account': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}],
 }
 SUPPORTED_PROVIDERS = ('claude', 'codex', 'antigravity')
+# An item that names only an account with no usage left anywhere it may run starts as this account and model instead
+# of waiting for the week to end (owner 12-13: Opus 5.5 high replaces Neon at once for reviews; work Claude refused
+# still waits). A config's "usageFallback" replaces this map ({} turns it off); each value: {"account", "model",
+# "effort", "kinds" (the item kinds it applies to), optional "machines"}.
+DEFAULT_USAGE_FALLBACK = {
+    'antigravity': {'account': 'claudeAgent', 'model': 'claude-opus-5-5', 'effort': 'high', 'kinds': ['lens']},
+}
 DRIVER_KIND_BY_PROVIDER = {'claude': 'claudeAgent', 'codex': 'codex', 'antigravity': 'antigravity'}
 PROVIDER_BY_DRIVER_KIND = {v: k for k, v in DRIVER_KIND_BY_PROVIDER.items()}
 CANONICAL_FAMILIES = ('claude', 'openai', 'google')
@@ -805,12 +820,46 @@ def load_config(path):
         if 'repo' in p and not (isinstance(p['repo'], str) and ITEM_REPO_RE.match(p['repo'])):
             raise ConfigError(f'config {path}: "parents" entry {p["id"]}: "repo" must be owner/name (the '
                               'repository of that thread\'s project)')
+    checks = {str(c.get('repo', '')).lower(): c.get('ciCheck', 'fork-ci-result')}
+    for p in parents or []:
+        if 'ciCheck' not in p:
+            continue
+        if not (isinstance(p['ciCheck'], str) and p['ciCheck'].strip() and p.get('repo')):
+            raise ConfigError(f'config {path}: "parents" entry {p["id"]}: "ciCheck" must be the CI check name of '
+                              'its "repo" (set both)')
+        if checks.setdefault(p['repo'].lower(), p['ciCheck']) != p['ciCheck']:
+            raise ConfigError(f'config {path}: "parents" entry {p["id"]}: {p["repo"]} has two CI check names '
+                              f'({checks[p["repo"].lower()]!r} and {p["ciCheck"]!r}); one repository has one')
     to = (c.get('idleAlarm') or {}).get('to') if isinstance(c.get('idleAlarm'), dict) else None
     if to is not None and not (isinstance(to, list) and all(isinstance(x, str) and x for x in to)):
         raise ConfigError(f'config {path}: "idleAlarm.to" must list the parent threads the idle alarm goes to')
     for k in ('queueDir', 'stateDir', 'log', 'lensRules', 'backlogDir'):
         if k in c:
             c[k] = expand(c[k])
+    lpf = c.get('lensPostFormat')
+    if isinstance(lpf, str) and lpf:
+        c['lensPostFormat'] = expand(lpf)
+    elif isinstance(lpf, dict) and lpf and all(isinstance(k, str) and ITEM_REPO_RE.match(k) and isinstance(v, str)
+                                               and v for k, v in lpf.items()):
+        c['lensPostFormat'] = {k: expand(v) for k, v in lpf.items()}
+    elif lpf is not None:
+        raise ConfigError(f'config {path}: "lensPostFormat" must be a file, or map repositories (owner/name) to '
+                          'files')
+    ufb = c.get('usageFallback', DEFAULT_USAGE_FALLBACK)
+    if not isinstance(ufb, dict):
+        raise ConfigError(f'config {path}: "usageFallback" must map an account to {{"account", "model", "effort"}}')
+    for k, v in ufb.items():
+        if not (isinstance(v, dict) and isinstance(v.get('account'), str) and v['account'] and v['account'] != k
+                and isinstance(v.get('model'), str) and v['model'] and isinstance(v.get('effort'), str)
+                and v['effort'] and set(v) <= {'account', 'model', 'effort', 'kinds', 'machines'}
+                and isinstance(v.get('kinds'), list) and v['kinds'] and all(x in KINDS for x in v['kinds'])
+                and (v.get('machines') is None or (isinstance(v['machines'], list) and v['machines']
+                                                   and all(isinstance(x, str) and x in c['machines']
+                                                           for x in v['machines'])))):
+            raise ConfigError(f'config {path}: "usageFallback.{k}" must be {{"account", "model", "effort", "kinds"}} '
+                              '(another account; kinds from ' + ', '.join(KINDS) + '; "machines", if given, names '
+                              'machines of this config)')
+    c['usageFallback'] = ufb
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
     c.setdefault('backlogDir', os.path.join(os.path.dirname(c['queueDir'].rstrip('/')) or '.', 'backlog'))
     c.setdefault('defaults', {})
@@ -912,6 +961,10 @@ def run_as(amap, account):
 
 class BriefTooLong(Exception):
     """The brief cannot go to that machine (too long, or it names files only this machine has)."""
+
+
+class LensFormatMissing(BriefTooLong):
+    """The lens post format file the config names for a lens item's repository is missing, unreadable or empty."""
 
 
 # T3's route client (token file, one JSON call, notify) is shared with unit-watch: fork-kit/common/t3_api.py.
@@ -1139,7 +1192,7 @@ def restore(repo_dir, iid, out=None):
     git = ['git', '-C', repo_dir]
 
     def run(*args):
-        return subprocess.run(git + list(args), capture_output=True, text=True, timeout=600)
+        return subprocess.run(git + list(args), capture_output=True, text=True)    # no limit: the work is only here
 
     def why(r):
         return ((r.stderr or '').strip() or (r.stdout or '').strip() or f'exit {r.returncode}')[:300]
@@ -1176,8 +1229,7 @@ def restore(repo_dir, iid, out=None):
         for n in names:
             path = os.path.join(d, n)
             with open(path, 'wb') as fh:
-                fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True,
-                                        timeout=600).stdout)
+                fh.write(subprocess.run(git + ['cat-file', 'blob', f'{tip}:recovery/{n}'], capture_output=True).stdout)
             r = run('bundle', 'verify', '-q', path)
             if r.returncode:
                 print(f'restore {iid}: {n}: git bundle verify failed: {why(r)}', file=out)
@@ -1647,6 +1699,21 @@ class Filler:
                 return p['repo']
         return self.cfg.get('repo')
 
+    def ci_check(self, repo=None):
+        """The name of the CI check a repository's PRs go green on: the `ciCheck` of a "parents" entry with that
+        `repo`, else the config's `ciCheck` (default fork-ci-result). The loader refuses two names for one repo."""
+        if repo is not None and not same_repo(repo, self.cfg.get('repo')):
+            for p in self.cfg.get('parents') or []:
+                if isinstance(p, dict) and p.get('ciCheck') and same_repo(p.get('repo'), repo):
+                    return p['ciCheck']
+        return self.cfg.get('ciCheck', 'fork-ci-result')
+
+    def check_runs(self, repo, head, name):
+        """The latest runs of check `name` on commit `head` of repo, as [{id, status, conclusion}]."""
+        q = urllib.request.quote(name, safe='')
+        return self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={q}&filter=latest&per_page=20',
+                          '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+
     def pr_label(self, n, repo=None):
         """`#41` for a PR of the config's repo (the log's words as before), `owner/name#41` for another's."""
         return f'#{n}' if repo is None or same_repo(repo, self.cfg.get('repo')) else f'{repo}#{n}'
@@ -1756,9 +1823,7 @@ class Filler:
     def ci_green(self, n, repo=None):
         p = self.pr(n, repo)
         if p['green'] is None:
-            name = self.cfg.get('ciCheck', 'fork-ci-result')
-            runs = self.w.gh(['api', f'repos/{p["repo"]}/commits/{p["head"]}/check-runs?check_name={name}'
-                              '&filter=latest&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+            runs = self.check_runs(p['repo'], p['head'], self.ci_check(p['repo']))
             newest = max(runs, key=lambda r: r.get('id') or 0) if runs else None
             p['newest'] = newest
             p['green'] = bool(newest and newest.get('status') == 'completed' and newest.get('conclusion') == 'success')
@@ -1784,7 +1849,7 @@ class Filler:
         if rw['type'] == 'none':
             return None
         n, repo = rw['pr'], self.item_repo(it)
-        pr, check = f'PR {self.pr_label(n, repo)}', self.cfg.get('ciCheck', 'fork-ci-result')
+        pr, check = f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
         try:
             p = self.pr(n, repo)
             if rw['type'] == 'pr-merged':
@@ -1797,7 +1862,13 @@ class Filler:
                 return f'{pr} head moved from {rw["head"][:7]} to {str(p["head"])[:7]}'
             if rw['type'] == 'pr-red':
                 return None if self.ci_failed(n, repo) else f'{pr} {check} not failed on {str(p["head"])[:7]}'
-            return None if self.ci_green(n, repo) else f'{pr} {check} not green on {str(p["head"])[:7]}'
+            if self.ci_green(n, repo):
+                return None
+            if p.get('newest') is None:   # no run of that name: a check that runs later, or another name
+                where = ('the config\'s "ciCheck"' if same_repo(p['repo'], self.cfg.get('repo')) else
+                         f'"ciCheck" on the "parents" entry with "repo": "{p["repo"]}"')
+                return f'{pr} has no {check} run on {str(p["head"])[:7]} yet (another name? set {where})'
+            return f'{pr} {check} not green on {str(p["head"])[:7]}'
         except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: wait, log it
             hint = '' if pr == f'PR #{n}' else f'; can gh\'s token here read {repo}?'
             return f'{pr} unreadable ({str(e)[:120]}){hint}'
@@ -2090,14 +2161,13 @@ class Filler:
         fr = self.fix_red_cfg()
         if fr is None:
             return
-        check = self.cfg.get('ciCheck', 'fork-ci-result')
         pinned = self.pinned()
         for iid, it, path in self.raw_items(self.q):
             ref, fx = fix_red_pr(iid, self.cfg.get('repo')), it.get('fixRed')
             if not ref or not isinstance(fx, dict) or iid in pinned:
                 continue                  # not ours, or being started: left alone
             repo, n = ref
-            pr = f'PR {self.pr_label(n, repo)}'
+            pr, check = f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
             try:
                 p = self.pr(n, repo)
                 why = (f'{pr} is {str(p["state"]).lower()}' if p['state'] != 'OPEN' else
@@ -2129,7 +2199,7 @@ class Filler:
             other = repo != self.cfg.get('repo')
             # state keys: the PR number for the config's repo (as before), owner/name#n for another repo's
             sk = f'{repo}#{n}' if other else str(n)
-            key, pr = f'fix-red/{sk}', f'PR {self.pr_label(n, repo)}'
+            key, pr, check = f'fix-red/{sk}', f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
             try:
                 p = self.pr(n, repo)
                 ws = sorted(w for w in waiters[(repo, n)] if not w[3] or w[3] == p['head'])
@@ -2416,10 +2486,9 @@ class Filler:
             return f'labelled {hands[0]}'
         if a['labels']['ready'] in names:
             return 'already labelled'
-        name = self.cfg.get('ciCheck', 'fork-ci-result')
+        name = self.ci_check(repo)
         try:
-            runs = self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={name}&filter=latest'
-                              '&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+            runs = self.check_runs(repo, head, name)
         except Exception as e:  # noqa: BLE001
             return f'its checks could not be read ({str(e)[:120]})'
         newest = max(runs, key=lambda r: r.get('id') or 0) if isinstance(runs, list) and runs else None
@@ -3478,10 +3547,10 @@ class Filler:
             return f'usage reading for {meter} is {age:.0f} min old'
         return None
 
-    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
-        """None when the account has usage left on that machine, else why not (as usage-guard decides). A hold file
-        `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds the account on every machine until then, also
-        for accounts no meter covers (an unreadable one holds too: fail closed)."""
+    def hold_file(self, account):
+        """Why the account's hold file `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds it now, or None.
+        It holds the account on every machine until then, also for accounts no meter covers (an unreadable one holds
+        too: fail closed)."""
         hold = os.path.join(self.state, 'holds', account + '.json')
         if os.path.exists(hold):
             try:
@@ -3491,6 +3560,14 @@ class Filler:
                 return f'{account} hold file {hold} unreadable'
             if active:
                 return f'{account} out of usage until {iso(until)} (hold file)'
+        return None
+
+    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
+        """None when the account has usage left on that machine, else why not (its hold file, then as usage-guard
+        decides)."""
+        hold = self.hold_file(account)
+        if hold:
+            return hold
         eff_provider = provider or ('codex' if codex_target is not None else None)
         if eff_provider is None and not account.startswith('claude'):
             if account == 'antigravity' or account.startswith('antigravity_'):
@@ -3764,45 +3841,74 @@ class Filler:
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
                     'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
         m = self.cfg['machines'][name]
+        # A kept prompt already holds the format (never appended twice); a new one gets it here, after the brief.
+        fmt = self.lens_post_format(it) if prompt is None else ''
         if prompt is not None:
             pass
         elif m.get('inlineBrief', bool(m.get('environmentId'))):
             # another machine cannot read this machine's files: the brief goes in the task text
             with open(it['brief'], encoding='utf-8') as f:
                 text = f.read(MAX_INLINE + 1)
+            fmt = lens_format_tail(fmt, text)
             pre = (m.get('inlinePreamble') or {})
             pre = pre.get(it['kind'], pre.get('default'))
             preamble = ''
             if pre:
                 with open(pre, encoding='utf-8') as f:
                     preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
-            if len(preamble) + len(text) > MAX_INLINE:
+            if len(preamble) + len(text) + len(fmt) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            local = self.local_files(preamble + text)
+            local = self.local_files(preamble + text + fmt)
             if local:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
-            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
+            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + fmt
             if it['kind'] == 'writer':
                 prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
                 kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id'])
+            if fmt:
+                text = ''
+                with contextlib.suppress(OSError, UnicodeError):   # the lens reads the brief itself
+                    with open(it['brief'], encoding='utf-8') as f:
+                        text = f.read(MAX_INLINE + 1)
+                prompt += lens_format_tail(fmt, text + prompt)
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         for k in ('role', 'isolation'):
             if it.get(k):
                 task[k] = it[k]
-        body = {'parentThreadId': parent, 'requestId': request_id,
-                'wake': f'[slot filler] About to start "{it["title"][:80]}" ({it["id"]}) on {name} as your child; '
-                        'its result will follow. Nothing to do now.',
-                'task': task}
+        # No `wake` text: a start has nothing for the parent to read. filler.log says what started where.
+        body = {'parentThreadId': parent, 'requestId': request_id, 'task': task}
         # The issue or PR the item is for (its `issue`, else its `pr`): T3's pacing gate reads its labels
         # (usagePacingExempt.issueLabels, fork issue #1638). Never guessed from the brief.
         tie = it.get('issue') if pr_number_ok(it.get('issue')) else it.get('pr')
         if pr_number_ok(tie) and same_repo(self.item_repo(it), self.parent_repo(parent)):
             body['issue'] = tie     # the gate reads the parent's project's repository: never another repo's number
         return body
+
+    def lens_post_format(self, it):
+        """The text of the lens post format file the config names for a lens item's repository (`lensPostFormat`: one
+        file, or one per repository), '' for other kinds or a repository it names none for. The merge gate counts a
+        lens report only in the project's format, so a lens queued by hand gets it too (fork issue #1852). Raises
+        LensFormatMissing when that file is missing, unreadable or empty: the item then waits."""
+        conf = self.cfg.get('lensPostFormat')
+        if it.get('kind') != 'lens' or not conf:
+            return ''
+        repo = self.item_repo(it)
+        path = next((v for k, v in conf.items() if same_repo(k, repo)), None) if isinstance(conf, dict) else conf
+        if not path:
+            return ''
+        try:
+            with open(path, encoding='utf-8') as f:
+                text = f.read(MAX_INLINE + 1).strip()
+        except (OSError, UnicodeError) as e:
+            raise LensFormatMissing(f'the lens post format file {path} (config "lensPostFormat") cannot be read '
+                                    f'({getattr(e, "strerror", None) or e})') from e
+        if not text:
+            raise LensFormatMissing(f'the lens post format file {path} (config "lensPostFormat") is empty')
+        return text
 
     def local_files(self, text):
         """The paths in `text` (PATH_RE) that are files in this machine's own folders, in order: as written or with
@@ -3941,11 +4047,12 @@ class Filler:
         return intent.get('from') or os.path.join(self.q, intent['item']['id'] + '.json')
 
     def start(self, it, name, account=None, skipped=None, src=None, keep=False, hold=None, target=None,
-              tier_choice=None):
+              tier_choice=None, asked=None):
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
-        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up."""
+        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up. `asked`:
+        the item as it was queued when `it` is its usage fallback; the marker keeps it for the started record."""
         mk = self.marker(it['id'])
         current = self.parent_of(it)
         retry = os.path.exists(mk)
@@ -3973,6 +4080,8 @@ class Filler:
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
                       'machine': name, 'at': iso(self.w.now()),
                       'item': dict(it, account=account) if account else it}
+            if asked is not None:
+                intent['askedItem'] = asked
             if skipped:
                 intent['skipped'] = skipped
             if src:
@@ -4171,6 +4280,12 @@ class Filler:
         # What the item itself asked for (before the picks below may replace it): `add` tells a retry of the same
         # item from another one under that id by these (same_started).
         rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}
+        asked = intent.get('askedItem')      # a usage fallback ran as another account and model: the item as queued
+        if isinstance(asked, dict):
+            rec[ITEM_ASKED] = {k: asked[k] for k in ITEM_ASKED_FIELDS + ('account',) if k in asked}
+            rec.pop('machines', None)
+            if 'machines' in asked:
+                rec['machines'] = asked['machines']
         if tc is not None or ans_inst is not None or ans_model is not None or ans_options is not None:
             rec['account'] = instance
             rec['provider'] = provider
@@ -4498,6 +4613,12 @@ class Filler:
                 self.note(key, f'waiting {it["id"]}: {hold}; kept')
                 continue      # only this parent's items wait: the others start as before
             why = self.ready(it)
+            if not why and it['kind'] == 'lens':
+                try:
+                    self.lens_post_format(it)
+                except LensFormatMissing as e:
+                    self.note(key, f'waiting {it["id"]}: {e}; kept')
+                    continue      # a lens told no format would post a report the gate never counts
             if why:
                 self.note(key, f'waiting {it["id"]}: {why}')
                 if self.dead(it):
@@ -4505,6 +4626,7 @@ class Filler:
                 else:
                     waits(it)
                 continue
+            asked, it = it, self.usage_fallback(it)
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
                 if name not in self.offline and self.takes(name, it['kind']) and not (
@@ -4561,7 +4683,7 @@ class Filler:
                 if r:
                     reasons.append(r)
                     continue
-                got = self.start(it, name, account, skipped, src, keep)
+                got = self.start(it, name, account, skipped, src, keep, asked=asked if asked is not it else None)
                 if got == 'started':
                     counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
                     if it['kind'] == 'writer':
@@ -4586,6 +4708,51 @@ class Filler:
                 if backed:
                     backing.append((it, backed))
         return backing
+
+    def usage_fallback(self, it):
+        """The item as it starts: itself, or, when it names one account of `usageFallback` (by "account" or
+        "provider"), its kind is one of the fallback's, and that account has no usage left on any online machine that
+        could run the item (or no machine has the account at all), a copy that runs as the fallback's account, model
+        and effort, on the fallback's machines when it lists some, else on the item's own. An offline machine says
+        nothing about usage, except that a hold file holds there too: when only offline machines have the account and
+        it is not held, the item waits for them. Never for a tiered item (its tier lists its models) or one whose
+        start is already asked (its marker keeps the account it asked with)."""
+        fbs = self.cfg.get('usageFallback', DEFAULT_USAGE_FALLBACK)
+        if not fbs or job_kind_of(it) is not None or os.path.exists(self.marker(it['id'])):
+            return it
+        prov = it.get('provider')
+        accts = [prov] if prov in SUPPORTED_PROVIDERS else (account_list(it['account']) if it.get('account') else [])
+        if len(accts or []) != 1 or accts[0] not in fbs or it['kind'] not in fbs[accts[0]]['kinds']:
+            return it
+        fb = fbs[accts[0]]
+        out_of_usage, no_account, offline = [], [], False
+        for name in it.get('machines') or list(self.cfg['machines']):
+            if not self.takes(name, it['kind']) or self.project_on(name, it)[1]:
+                continue                  # it could not run there anyway
+            runs = self.accounts_on(name, it)
+            if name in self.offline:
+                holds = [self.hold_file(a) for a in runs]      # holds there too; a meter says nothing while offline
+                if holds and all(holds):
+                    out_of_usage.extend(holds)
+                elif holds:
+                    offline = True
+                continue
+            if self.lacks(name, it):
+                continue
+            account, why = self.pick_account(name, it)
+            if account is not None:
+                return it
+            (out_of_usage if runs else no_account).append(why)
+        whys = out_of_usage or ([] if offline else no_account)
+        if not whys:
+            return it
+        out = {k: v for k, v in it.items() if k != 'provider'}
+        out.update(account=fb['account'], model=fb['model'], effort=fb['effort'], fellBackFrom=accts[0])
+        if fb.get('machines'):
+            out['machines'] = list(fb['machines'])
+        self.note(f'fallback/{it["id"]}', f'{it["id"]} runs as {fb["account"]} {fb["model"]}/{fb["effort"]}: '
+                  f'{accts[0]} has no usage left ({"; ".join(dict.fromkeys(whys))})')
+        return out
 
     def fill_tiered(self, it, key, src, keep, ranked, counts, full, reasons, backing, backed):
         """Route a tiered item (`jobKind`/`tier`) best-first through its allowed models. Never downgrades to an
@@ -5291,7 +5458,7 @@ def record_finding(cfg, run_id=None, task_id=None, pr=None, severity='confirmed'
 
 
 ADD_MAX_BYTES = 1_000_000
-ADD_LOCK_WAIT_S = 120
+ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, and says so this often
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'machines', 'account', 'model', 'effort', 'role',
@@ -5404,7 +5571,8 @@ def same_started(path, it):
     it (defaults filled in), except those the start may have picked (START_PICKS: `account` must still be one of the
     item's, or a default) and `parentThreadId` when the item gives none (the start records the config's). Of those
     picks, `provider`, `model` and `effort` are compared with what the item asked for, which a start records
-    (ITEM_ASKED); only a record from before that skips them."""
+    (ITEM_ASKED); only a record from before that skips them. A start as a usage fallback (`fellBackFrom`) ran as
+    another account than the item's, so there the account the item asked for is compared too."""
     try:
         rec = read_json(path)
     except (OSError, ValueError):
@@ -5418,13 +5586,16 @@ def same_started(path, it):
     asked = rec.get(ITEM_ASKED)
     if isinstance(asked, dict) and any(asked.get(k, gone) != it.get(k, gone) for k in ITEM_ASKED_FIELDS):
         return False
+    if rec.get('fellBackFrom') is not None and isinstance(asked, dict):
+        return asked.get('account') == it.get('account')
     return it.get('account') is None or rec.get('account') in account_list(it['account'])
 
 
-def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, wait_s=ADD_LOCK_WAIT_S):
+def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
-    be), 3 refused (nothing written), 4 a filler run held the lock for wait_s seconds (nothing written).
+    be), 3 refused (nothing written). While a filler run holds the lock it waits, however long (#1891): a run's calls
+    all have a limit and the lock goes with its process, so the wait ends, and giving up would lose the item.
 
     It holds the timer's run lock from the check to the write, so no run starts or moves an item of that id
     in between (a run that finds the lock held exits and the next one goes on). --check takes no lock and creates
@@ -5435,16 +5606,17 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, w
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        end = time.monotonic() + wait_s
+        start = said = time.monotonic()
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
-                if time.monotonic() >= end:
-                    print(f'slot-filler add: a filler run held its lock for {wait_s:g} s; nothing written, try again',
-                          file=err)
-                    return 4
+                now = time.monotonic()
+                if now - said >= say_every_s:
+                    print(f'slot-filler add: waiting for the filler run that holds the lock ({now - start:.0f} s so '
+                          'far); the item is not written yet', file=err, flush=True)
+                    said = now
                 time.sleep(0.2)
         return add_locked(cfg, text, backlog, check, world, out, err)
     finally:

@@ -19,21 +19,22 @@ be a thread with an active run (the parent). The fork adds one small route that 
 `delegate_task` as the parent thread (`apps/server/src/fork/fillerDelegate.ts`, the same path the lens starter
 uses):
 
-- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, issue?, task}` where `task` is `delegate_task`'s input
+- `POST /api/fork/delegate` `{parentThreadId, requestId, issue?, task}` where `task` is `delegate_task`'s input
   (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). `issue`: the
   issue or pull request number the task is for, which T3's pacing gate reads labels of
   ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
-  `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. When the parent has no run,
-  the route sends it one short queued message (once per parent, request id and half hour) so it gets one, then
-  starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
+  `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. A start sends
+  the parent no message of its own: what started where is in `filler.log`, and the parent is woken by the child's
+  result. On a linked machine it needs no parent run: while the parent is idle the task goes under its last ended
+  run. A start on the parent's own machine still needs a run, so there (and for a parent with no ended run that
+  can take a child) T3 gives an idle parent one short message and starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
-  A remote start also needs a parent run, so an idle parent takes one short wake turn per start (this uses usage).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
   `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
   its children, so their slots stay counted until each ends.
-- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message the way the
-  wake is sent (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
+- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message
+  (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
 - `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
   `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
@@ -75,9 +76,10 @@ without printing it).
   `cancelled/` next to the queue folder). An id in there never starts: a queue file with the same id is moved there too
   and logged. To queue it again, delete the cancelled file first or use a new id.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
-  `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
-  field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
-  items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
+  `ciCheck` (the repo's own, see `parents`) on the PR's current head succeeded; the PR is open), or
+  `{"type": "pr-merged", "pr": n}`. A `head` field pins `pr-green` to one head. `{"type": "pr-red", "pr": n,
+  "head": "<sha>"}` (the filler's own fix-red items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on
+  that head failed; a rerun makes it wait.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -141,6 +143,12 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
 lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
 `review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+
+Every `lens` item's task, a rendered or a hand-queued one, ends with the project's lens post format when the config
+names one for the item's repository (`lensPostFormat`, below): the merge gate counts a lens report only in that
+format, so a lens whose brief left it out, or holds an old copy, would post a report that counts for nothing. A
+brief that already holds the format's text (blanks and line breaks aside), as a rendered brief whose `lensRules`
+carry it does, gets nothing added: the format is in the task once.
 A watch file's `parentThreadId` (and `parentEnvironmentId`) goes into each lens item it queues.
 
 ## Several parent threads
@@ -169,6 +177,10 @@ per workstream, that each queue their own work and get their own children's resu
   on the server's own machine runs in its parent thread's project, so it starts there only when the item's `repo`
   is its parent's (`parents[].repo`, else the config's `repo`); a linked machine needs that repository in its
   `projects`.
+  When that repository's CI check has another name than the config's `ciCheck`, the entry names it too
+  (`"ciCheck": "CI / test"`): green, red (fix-red) and the `label` step then read that check for its PRs. One
+  repository has one check name (the loader refuses two, or a `ciCheck` without `repo`). An item that waits on a PR
+  with no run of its check on the head says so in the log (`has no <check> run on <head7> yet (another name? ...)`).
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
@@ -224,8 +236,8 @@ file (not `stateDir` nor `filler.lock`), so a run at the same moment can make it
 item, apart from the `account`, `provider`, `model` and `effort` the start recorded from T3's answer and the config's
 `parentThreadId` for an item without one, so a retry after a timeout is not a refusal; the `provider`, `model` and
 `effort` the item itself asked for, which a start keeps in the record's `itemAsked`, must be the same, so an item that
-asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 4 a filler run
-held the lock for 120 s (nothing written: try again), 2 a bad config, command line or unreadable file.
+asks for another model under that id is refused: use a new id; with `--check`: it would be added), 3 refused (the reason on stderr; nothing written), 2 a bad config, command line or unreadable file. While a
+filler run holds the lock, `add` waits for it, however long, and says so once a minute.
 
 ## Red PRs
 
@@ -517,6 +529,7 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
   "lensRules": "/abs/path/lens-rules.md",
+  "lensPostFormat": { "owner/repo": "/abs/path/to/the/project/lens-post-format.md" },
   "defaults": {
     "account": "claudeAgent",
     "model": "claude-opus-5-5",
@@ -649,6 +662,25 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `usageFallback` (optional): `{account: {"account", "model", "effort", "kinds", "machines"?}}`. An item of one of
+  those `kinds` that names only that account (by `account` or `provider`) and finds no usage left for it on any
+  online machine that could run it starts as the fallback's account, model and effort instead of waiting, on the
+  fallback's `machines` when it lists some, else on the item's own; the log says so once ("`<id>` runs as ...").
+  No usage left is what stops a start by usage everywhere else: meter full, hold file, a missing or stale reading, the
+  wait after a usage refusal. No machine having the account counts too, but an offline machine does not: when only
+  offline machines have the account, and no hold file holds it, the item waits for them. The `started/` record keeps
+  what the item asked for (`itemAsked`, and `fellBackFrom` names its account), so adding the same item again is still
+  "already started". Default:
+  `{"antigravity": {"account": "claudeAgent", "model": "claude-opus-5-5", "effort": "high", "kinds": ["lens"]}}`, so
+  a Neon review never waits for Neon's week to end, while other Neon work still waits. `{}` turns it off. Tiered
+  items (`jobKind`) never fall back here: their tier lists their models.
+- `lensPostFormat` (optional): the project's lens post format, a file whose text goes at the end of every `lens`
+  item's task (see Lenses above; inline, so a lens on a linked machine needs no file of this one). Either one file
+  for every repository, or `{"owner/name": file}` for each project that has one (case ignored); a repository the
+  map does not name, and a config without the key, get nothing added, as before. A missing, unreadable or empty
+  file keeps the project's lens items queued ("waiting <id>: the lens post format file ... is empty; kept") instead
+  of starting a lens whose report would not count; its other items start as usual. The format and the lens names
+  are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
@@ -793,7 +825,7 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 ## The state question
 
 - **Runs again:** one run at a time (a lock in `stateDir`; a second run exits at once). `slot-filler add` takes the same lock from its
-  check to its write (waiting up to 120 s for a run), so no run starts or moves an item of that id in between; a run
+  check to its write (waiting for a run that holds it, without a limit), so no run starts or moves an item of that id in between; a run
   that finds the lock held by an add exits and the next one goes on. Adding the same item again prints that it is
   there (or its start is in flight, or it already started) and changes nothing; an item with other content under a taken id is refused, never written over. A run with nothing new
   writes nothing: a waiting or refused item is logged once and again only when its reason changes
@@ -870,6 +902,10 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Lens post format (`lensPostFormat`):** a lens started again (a new id) gets the same text added once, never
+  stacked; a start asked again from a left-over marker sends its kept task text unchanged, which already holds it.
+  Items already in `started/` are not changed. A config without the key adds nothing. A missing or empty file keeps
+  the project's lens items queued until it is back.
 - **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
   second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
   either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
@@ -1050,10 +1086,14 @@ starts nothing. A linked machine without `maxAgents` also waits until this machi
 
 The units belong to the machine's private config: a user service running
 `/usr/bin/python3 -I -B <path>/bin/slot-filler --config <config>` (`Type=oneshot`), a path unit that starts it
-when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once), and a timer with
-`OnUnitInactiveSec=15s` as the fallback: a child that ends shows only in T3's answer, so its freed memory is used
-within 15 s (a completion event from T3 is a follow-up). Enable with `systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing
-to start reads, counts and writes nothing new; it takes well under a second (its time is T3's answers).
+when the queue or backlog folder changes (`PathChanged=`, so a queued item runs it at once) and when a delegated
+child ends (`PathChanged=<T3 home>/userdata/agent-ended.json`: T3 writes that file beside its
+`server-runtime.json` each time one ends, so the freed slot fills at once), and a timer with
+`OnUnitInactiveSec=15s` as the fallback. The timer still covers what has no event: a child that ends while a run
+is going (the run holds the lock), memory a finished child frees later when its session stops, and a T3 older
+than the file. Enable with
+`systemctl --user enable --now slot-filler.timer slot-filler.path`. A run with nothing to start reads, counts and
+writes nothing new; it takes well under a second (its time is T3's answers).
 
 ## After an upstream catch-up: `catch-up-rebase`
 

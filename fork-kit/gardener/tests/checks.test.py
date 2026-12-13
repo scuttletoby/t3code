@@ -585,6 +585,23 @@ class InstallDrift(Check):
         self.env = {'GARDENER_TEST_PREFIX': self.prefix}
         self.assertEqual(self.run_check('install-drift', self.opts(kits=['kit-a'])), [])
 
+    def test_claude_settings_check_runs_when_set(self):
+        """The claude-settings kit has no install record: its own `check` is run, a file not in step is an error."""
+        tool = os.path.join(os.path.dirname(gf.KIT), 'claude-settings', 'bin', 'claude-settings')
+        config = self.write('cs.json', json.dumps({'version': 1, 'settings': {'disableClaudeAiConnectors': True}}))
+        settings = self.write('home/settings.json', json.dumps({'env': {'TOKEN': 'secret-value'}}))
+        opts = self.opts(claudeSettings={'command': tool, 'config': config, 'files': [settings]})
+        found = self.run_check('install-drift', opts)
+        self.assertEqual(self.ids(found), ['install-drift.claude-settings'])
+        self.assertEqual(found[0]['severity'], 'error')
+        self.assertIn('not in step: disableClaudeAiConnectors', found[0]['text'])
+        self.assertNotIn('secret-value', json.dumps(found))
+        self.write('home/settings.json', json.dumps({'disableClaudeAiConnectors': True}))
+        self.assertEqual(self.run_check('install-drift', opts), [])
+        found = self.run_check('install-drift', self.opts(claudeSettings={'command': '/nowhere/claude-settings',
+                                                                          'config': config}))
+        self.assertEqual(self.ids(found), ['install-drift.claude-settings-missing'])
+
     @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
     def test_unreadable_paths_are_a_note_not_drift(self):
         os.makedirs(self.prefix + '/opt/kit-a/private')
@@ -2466,6 +2483,10 @@ class Contract(unittest.TestCase):
 
 
 MUTATIONS = {
+    # first: its test waits 16 s for the run's time to run out, beside the rules after it (RED_CHECK_JOBS)
+    "checkouts: fix-stopped names the index.lock of the checkout's own git folder": (
+        'checks/checkouts', 'f\'{q(os.path.join(gitdir, "index.lock"))})\')', "'.git/index.lock)')",
+        'Checkouts.test_a_fast_forward_cut_by_the_run_time_says_it_was_stopped_half_way'),
     'units: a failed result counts outside the failed state too': (
         'checks/units', "    if p.get('ActiveState') == 'failed' or p.get('Result', 'success') != 'success':",
         "    if p.get('ActiveState') == 'failed':",
@@ -2765,9 +2786,6 @@ MUTATIONS = {
         'checks/checkouts', "_, out = git(top, 'check-attr', '-z', '--stdin', '--source',",
         "_, out = git(folder, 'check-attr', '-z', '--stdin', '--source',",
         'Checkouts.test_a_checkout_listed_by_a_folder_inside_it_reads_the_attributes_from_the_top'),
-    "checkouts: fix-stopped names the index.lock of the checkout's own git folder": (
-        'checks/checkouts', 'f\'{q(os.path.join(gitdir, "index.lock"))})\')', "'.git/index.lock)')",
-        'Checkouts.test_a_fast_forward_cut_by_the_run_time_says_it_was_stopped_half_way'),
     'install-drift: no prefix option': (
         'checks/install-drift', "prefix = os.environ.get('GARDENER_TEST_PREFIX', '')",
         "prefix = opt.get('prefix') or os.environ.get('GARDENER_TEST_PREFIX', '')",
@@ -2776,6 +2794,33 @@ MUTATIONS = {
 
 
 class RedCheck(unittest.TestCase):
+
+    def test_the_rules_run_at_once_and_each_is_judged_on_its_own(self):
+        """Most of a rule's run is its test waiting on a timeout (16 s for the cut fast-forward): one after another,
+        the rules took the file to ~100 s on CI. A rule whose test still passes, or that did not run, fails alone."""
+        import threading
+        both = threading.Barrier(2, timeout=10)    # the first two rules' runs: only rules run at once get through
+        fake = {'Units.test_a': (1, 'Ran 1 test'), 'Units.test_b': (0, 'Ran 1 test'),     # (exit code, stderr)
+                'Units.test_c': (1, 'Ran 0 tests')}
+
+        def run(cmd, **_):
+            test = cmd[-1]
+            if test != 'Units.test_c':
+                both.wait()
+            return subprocess.CompletedProcess(cmd, fake[test][0], '', fake[test][1])
+        text = "deadline = time.monotonic() + timeout   #"
+        rules = {name: ('checks/units', text, text + ' ', f'Units.{name}') for name in ('test_a', 'test_b', 'test_c')}
+        failed = []
+
+        class Case(unittest.TestCase):
+            def runTest(self):
+                gf.red_check(self, 'checks.test.py', rules)
+        result = unittest.TestResult()
+        result.addSubTest = lambda test, sub, err: err and failed.append(sub.params['rule'])
+        with mock.patch.object(gf.subprocess, 'run', run):
+            Case().run(result)
+        self.assertEqual((result.errors, result.failures), ([], []))
+        self.assertEqual(failed, ['test_b', 'test_c'])
 
     def test_each_guard_has_a_test_that_fails_without_it(self):
         gf.red_check(self, os.path.abspath(__file__), MUTATIONS)

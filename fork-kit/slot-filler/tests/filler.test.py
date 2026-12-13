@@ -5,8 +5,8 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
-import unittest
+import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import unittest, urllib.parse
 from unittest.mock import patch
 
 # RedCheck loads a copied filler outside its normal kit directory.
@@ -238,7 +238,8 @@ class FakeWorld:
                     'labels': [{'name': x} for x in p.get('labels', [])]}
         for n, p in prs.items():
             if f'/commits/{p["headRefOid"]}/' in args[1]:
-                return p.get('checks', [])
+                name = urllib.parse.parse_qs(urllib.parse.urlsplit(args[1]).query).get('check_name', [''])[0]
+                return [c for c in p.get('checks', []) if c.get('name', 'fork-ci-result') == name]
         return []
 
     def gh_text(self, args):
@@ -384,6 +385,16 @@ class Caps(Base):
         self.assertTrue(any(l.endswith('waiting w2: no machine has room (local has no writer slot (2/2 writers); '
                                        'north has no writer slot (1/1 writers))') for l in self.log_lines()))
 
+    def test_a_start_and_its_retries_have_no_message_for_the_parent(self):
+        self.item('w1', machines=['north'])
+        self.w.api.refuse_next = [('orchestration_error', 'Unable to record the delegated task.')]
+        for minutes in (0, 2):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual([b.get('wake') for b in self.w.api.starts], [None, None])
+        self.assertEqual(self.w.api.notified, [])
+        self.assertTrue(any('started w1 on north' in l for l in self.log_lines()), self.log_lines())
+
     def test_the_start_asks_for_the_model_effort_parent_and_machine(self):
         self.cfg['machines']['north']['worktreeIsolation'] = True     # opted in: its project is a git checkout
         self.item('w1', machines=['north'], role='worker', isolation='worktree')
@@ -460,7 +471,7 @@ class Caps(Base):
             self.run_filler()
         # tries at 0 s, 61 s (after 60 s) and 181 s (after 120 s); none between
         self.assertEqual(len(self.w.api.starts), 3)
-        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)   # so the wake goes once
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
         req = json.load(open(os.path.join(self.state, 'requests', 'w1.json')))['machines']['north']
         self.assertEqual((req['refusals'], req['lastCode']), (3, 'provider_unavailable'))
         self.assertTrue(any('north backing off after 1 refusal(s) (last: provider_unavailable) until '
@@ -785,6 +796,53 @@ class HoldFiles(Base):
         line = [l for l in self.log_lines() if 'waiting n1' in l][0]
         self.assertIn('antigravity out of usage until 2026-11-21T13:00:00Z (hold file)', line)
 
+    def test_a_held_neon_lens_runs_as_opus_high_and_other_kinds_still_wait(self):
+        # owner 12-13: a review never waits for Neon's week to end; work Claude refused (a writer) still waits
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z', 'why': 'quota reached'}))
+        self.item('l1', kind='lens', account='antigravity', model='gemini-4-neon', effort='high')
+        self.item('w1', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        target = self.w.api.starts[0]['task']['target']
+        self.assertEqual((target['providerInstanceId'], target['model'], target['options']),
+                         ('claudeAgent', 'claude-opus-5-5', [{'id': 'effort', 'value': 'high'}]))
+        self.assertTrue(any('l1 runs as claudeAgent claude-opus-5-5/high: antigravity has no usage left' in l
+                            for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.cfg['usageFallback'] = {}                  # turned off: a lens waits as before
+        self.item('l2', kind='lens', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+
+    def test_only_offline_machines_with_the_account_do_not_count_as_no_usage_left(self):
+        # Q: does a Neon lens wait for an offline machine that has Neon, and still fall back when Neon is held everywhere?
+        self.cfg['machines']['local']['accounts'] = {'antigravity': None}
+        self.cfg['machines']['north']['offline'] = True
+        self.item('l1', kind='lens', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertFalse([l for l in self.log_lines() if 'l1 runs as' in l])
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+
+    def test_a_fallback_keeps_the_items_machines_unless_it_lists_its_own(self):
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        envs = lambda: [b['task']['target'].get('environmentId') for b in self.w.api.starts]
+        self.item('l1', kind='lens', account='antigravity', model='gemini-4-neon', machines=['north'])
+        self.run_filler()
+        self.assertEqual(envs(), ['env-north'])
+        self.cfg['usageFallback'] = {'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=['local'])}
+        self.item('l2', kind='lens', account='antigravity', model='gemini-4-neon', machines=['north'])
+        self.run_filler()
+        self.assertEqual(envs(), ['env-north', None])
+
+    def test_a_fallback_with_a_machine_that_is_no_name_is_a_config_error(self):
+        for machines in ([['local']], ['south'], []):
+            with self.subTest(machines=machines), self.assertRaises(sf.ConfigError):
+                sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, usageFallback={
+                    'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=machines)}))))
+
     def test_a_hold_also_stops_a_metered_account(self):
         self.hold('claudeAgent', json.dumps({'until': '2026-11-21T13:00:00Z'}))
         self.item('w1')
@@ -1075,6 +1133,26 @@ class OtherRepos(Base):
         self.assertTrue(any('waiting app7: PR #7 fork-ci-result not green on a1b2c3d' in l for l in self.log_lines()))
         self.assertIn(['pr', 'view', '7', '-R', 'example/lib', '--json', 'state,headRefOid,isDraft,labels'],
                       self.w.gh_calls)
+
+    def test_a_parents_ci_check_is_its_repos_check_and_a_missing_run_says_so(self):
+        self.cfg['machines']['north']['maxAgents'] = 3
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib', 'ciCheck': 'CI / test'}]
+        named = lambda pr: dict(pr, checks=[dict(c, name='CI / test') for c in pr['checks']])  # noqa: E731
+        self.w.prs[7] = green()                                  # example/app#7: fork-ci-result green
+        self.w.repos['example/lib'] = {7: named(green(HEAD2))}
+        self.w.repos['example/doc'] = {7: named(green())}        # no "parents" entry: fork-ci-result, none ran
+        self.item('app7', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('lib7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='Example/Lib')
+        self.item('doc7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='example/doc')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['app7', 'lib7'])
+        asked = [a[1] for a in self.w.gh_calls if '/check-runs?' in a[1]]
+        self.assertIn(f'repos/example/lib/commits/{HEAD2}/check-runs?check_name=CI%20%2F%20test&filter=latest'
+                      '&per_page=20', asked)
+        self.assertTrue(any(a.startswith('repos/example/app/') and 'check_name=fork-ci-result' in a for a in asked))
+        self.assertTrue(any('waiting doc7: PR example/doc#7 has no fork-ci-result run on a1b2c3d yet (another name? '
+                            'set "ciCheck" on the "parents" entry with "repo": "example/doc")' in l
+                            for l in self.log_lines()))
 
     def test_a_repo_gh_cannot_read_holds_only_its_item_and_is_logged_once(self):
         self.w.unreadable.add('example/private')
@@ -1723,7 +1801,12 @@ class BrokenQueueFiles(Base):
         r = subprocess.run([sys.executable, '-I', '-B', BIN, '--config', cfg], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertIn('"stateDir" is required', r.stderr)
-        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}}):
+        lib = {'id': 'thread-lib', 'repo': 'example/lib', 'ciCheck': 'CI / test'}
+        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}},
+                    {'parents': [{'id': 'thread-lib', 'ciCheck': 'CI / test'}]},             # a name without its repo
+                    {'parents': [dict(lib, ciCheck=' ')]},
+                    {'parents': [lib, dict(lib, id='thread-lib2', ciCheck='build')]},         # one repo, two names
+                    {'parents': [dict(lib, repo='Example/App')]}):                     # not the config's own name
             with self.subTest(bad=bad):
                 with self.assertRaises(sf.ConfigError):
                     sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, **bad))))
@@ -1860,6 +1943,41 @@ class AddItem(Base):
         self.assertIn('a start of w9 is in flight', err)
         self.assertEqual(self.snapshot(), before)
 
+    def test_a_retry_after_a_usage_fallback_start_is_the_same_item(self):
+        # Q: is a retried add fine after its item started as the usage fallback (also when that start first had no
+        # clear answer and was asked again from its marker), and is other content under that id still refused?
+        self.write('state/holds/antigravity.json', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.cfg['usageFallback'] = {'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=['local'])}
+        self.cfg['machines']['north']['providers'] = {'antigravity': 'antigravity'}
+        cases = (('f1', {'account': 'antigravity'}, False), ('f2', {'account': ['antigravity']}, True),
+                 ('f3', {'provider': 'antigravity'}, False))
+        for iid, names, unclear in cases:
+            with self.subTest(iid=iid):
+                it = self.spec(iid, kind='lens', model='gemini-4-neon', effort='high', machines=['north'], **names)
+                self.assertEqual(self.add(it)[0], 0)
+                if unclear:
+                    self.w.api.refuse_next = [('orchestration_error', 'no answer')]
+                    self.run_filler()
+                    self.assertNotIn(iid, self.started_ids())
+                    self.assertTrue(os.path.exists(os.path.join(self.state, 'inflight', iid + '.json')))
+                    self.assertEqual(self.add(it)[0], 0)               # in flight: the same item
+                    self.w.now = lambda: NOW + datetime.timedelta(minutes=5)      # past its backoff
+                self.run_filler()
+                self.assertIn(iid, self.started_ids())
+                rec = sf.read_json(os.path.join(self.q, 'started', iid + '.json'))
+                self.assertEqual((rec['account'], rec['chosenModel']['model'], rec['machine'], rec['fellBackFrom']),
+                                 ('claudeAgent', 'claude-opus-5-5', 'local', 'antigravity'))    # what ran
+                before, starts = self.snapshot(), len(self.w.api.starts)
+                rc, out, err = self.add(it)
+                self.assertEqual((rc, err), (0, ''))
+                self.assertIn(f'{iid}: already started, the same item', out)
+                for changed in (dict(it, model='claude-opus-5-5'), dict(it, account='claudeAgent'),
+                                dict(it, machines=['local']), dict(it, title='Another task')):
+                    self.assertEqual(self.add(changed)[0], 3)
+                self.run_filler()
+                self.assertEqual(len(self.w.api.starts), starts)       # no second review
+                self.assertEqual(self.snapshot().keys(), before.keys())
+
     def test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort(self):
         # Q: after a start, is an add that asks for another model or effort under that id refused, while the same
         # item is still fine when T3 answered with a model and effort of its own?
@@ -1978,12 +2096,18 @@ class AddItem(Base):
         fd = os.open(os.path.join(self.state, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        rc, _, err = self.add(self.spec('w1'), wait_s=0.3)
-        self.assertEqual(rc, 4)
-        self.assertIn('held its lock', err)
-        self.assertEqual(self.queue_names(), [])
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        self.assertEqual(self.add(self.spec('w1'), wait_s=0.3)[0], 0)
+        seen = []
+
+        def end_the_run():
+            seen.append(self.queue_names())
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        run = threading.Timer(1.0, end_the_run)
+        run.start()
+        self.addCleanup(run.join)
+        rc, _, err = self.add(self.spec('w1'), say_every_s=0.3)     # #1891: it waits, it never gives the item up
+        self.assertEqual((rc, seen), (0, [[]]))
+        self.assertIn('waiting for the filler run that holds the lock', err)
+        self.assertEqual(self.queue_names(), ['w1.json'])
 
     def test_backlog_items_and_ids_shared_with_the_queue(self):
         rc, out, err = self.add(self.spec('daily', repeat=60, expires='2026-12-01T00:00:00Z'), backlog=True)
@@ -2302,6 +2426,45 @@ class Lenses(Base):
         self.assertTrue(any('refused lens-watch/bad.json' in l for l in lines))
         self.assertTrue(any('waiting lens-watch/pr7.json: the lens rules file' in l for l in lines))
         self.assertEqual(self.started_ids(), [])
+
+    def test_every_lens_task_ends_with_its_repositorys_post_format_once(self):
+        fmt = self.write('fmt/lens-post.md', 'lens: <name> · read at: <sha>\nblocker: none\nmajor: none\n')
+        self.cfg['lensPostFormat'] = {'Example/App': fmt, 'other/repo': self.write('fmt/other.md', 'OTHER\n')}
+        with open(self.rules, 'w') as f:        # the lens-watch brief carries the format in its rules, rewrapped
+            f.write('Lens rules.\nlens: <name> · read at: <sha>\n  blocker: none\nmajor: none\n')
+        self.item('hand', kind='lens', priority=9)
+        self.item('mine', kind='writer', priority=8)
+        self.w.prs[7] = green()
+        self.run_filler()
+        tasks = {s['task']['title']: s['task']['task'] for s in self.w.api.starts}
+        self.assertTrue(tasks['Task hand'].endswith('\n\nlens: <name> · read at: <sha>\nblocker: none\nmajor: none\n'),
+                        tasks['Task hand'])
+        for title in ('Task mine', 'lens code #7 a1b2c3d'):
+            self.assertNotIn('blocker: none', tasks[title])
+        self.assertNotIn('OTHER', ''.join(tasks.values()))
+        self.assertEqual(sf.Filler(self.cfg, self.w).lens_post_format({'kind': 'lens', 'repo': 'third/repo'}), '')
+
+    def test_a_missing_or_empty_post_format_keeps_lens_items_queued(self):
+        self.cfg['lensPostFormat'] = os.path.join(self.tmp, 'fmt/none.md')
+        self.item('hand', kind='lens')
+        self.item('mine', kind='writer')
+        self.w.prs[7] = green()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['mine'])
+        self.write('fmt/none.md', '\n  \n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['mine'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'hand.json')))
+        lines = self.log_lines()
+        self.assertTrue(any('waiting hand: the lens post format file' in l and 'cannot be read' in l for l in lines))
+        self.assertTrue(any('waiting hand: the lens post format file' in l and 'is empty' in l for l in lines))
+        for bad in (5, '', {}, {'not a repo': '/x'}, {'a/b': ''}):
+            self.cfg['lensPostFormat'] = bad
+            path = os.path.join(self.tmp, 'config.json')
+            with open(path, 'w') as fh:
+                json.dump(self.cfg, fh)
+            with self.subTest(bad=bad), self.assertRaises(sf.ConfigError):
+                sf.load_config(path)
 
 
 class Backlog(Base):
@@ -4179,8 +4342,11 @@ class FixRed(Base):
 
     def test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours(self):
         self.cfg['machines']['north'].update(maxAgents=2, projects={'example/lib': 'project-lib'})
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib', 'ciCheck': 'build'}]
         self.w.prs[7] = green()                                  # example/app#7: green
-        self.w.repos['example/lib'] = {7: red()}                 # example/lib#7: red
+        lib = red()
+        lib['checks'][0]['name'] = 'build'                       # example/lib's own check name
+        self.w.repos['example/lib'] = {7: lib}                   # example/lib#7: red
         self.item('lib7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='example/lib')
         self.item('w-fix-7')                                     # works on example/app#7, not on example/lib#7
         self.run_filler()
@@ -4189,7 +4355,7 @@ class FixRed(Base):
         rec = self.started(iid)
         self.assertEqual((rec['repo'], rec['pr'], rec['title']),
                          ('example/lib', 7, 'Fix the red CI of example/lib#7 (a1b2c3d)'))
-        self.assertIn(') in example/lib.', self.text(rec['brief']))
+        self.assertIn('a1b2c3d, build: failure) in example/lib.', self.text(rec['brief']))
         start = [b for b in self.w.api.starts if b['task']['title'] == rec['title']][0]
         self.assertEqual(start['task']['target']['projectId'], 'project-lib')
         self.assertNotIn('issue', start)                         # #7 of the parent's repo is another PR
@@ -4713,6 +4879,16 @@ MUTATIONS = {
     'a start records what the item asked for': (
         "        rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}\n", "",
         'AddItem.test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort'),
+    'a usage fallback start keeps the item as it was queued': (
+        "                intent['askedItem'] = asked\n", "                pass\n",
+        'AddItem.test_a_retry_after_a_usage_fallback_start_is_the_same_item'),
+    'an offline machine with the account is not one without usage': (
+        "                    offline = True\n", "                    pass\n",
+        'HoldFiles.test_only_offline_machines_with_the_account_do_not_count_as_no_usage_left'),
+    'a usage fallback keeps the machines of its item': (
+        "        out = {k: v for k, v in it.items() if k != 'provider'}\n",
+        "        out = {k: v for k, v in it.items() if k not in ('provider', 'machines')}\n",
+        'HoldFiles.test_a_fallback_keeps_the_items_machines_unless_it_lists_its_own'),
     'add refuses an item no allowed machine has an account for': (
         "    runs = [m for m in takers if f.accounts_on(m, it)]\n", "    runs = takers\n",
         'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),

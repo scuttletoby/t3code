@@ -13,8 +13,9 @@ inputs is recorded and not sent again; GitHub's block of Actions on the reposito
 failed send again an hour later), gives up no head and adds nothing to the doubling wait, and a block hit by any
 dispatch of a pass holds; heads waiting with no new run on the repository alert once a stretch). Old state has no
 `blocked` or `quiet` mark: read as none; heads it holds as refused because of the block are sent again. The run cap: an
-empty run list gives full room, a failed count sends nothing, an old config gets the default caps, and no head is held
-without end. Trust: a pull request from another fork is never dispatched.
+empty run list gives full room, a failed count sends nothing, an old config gets the default caps, no head is held
+without end, and with authByOwner the pass and its count go through the owner's login. Trust: a pull request from
+another fork is never dispatched.
 RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then fails.
 """
 import datetime, io, json, os, shutil, sys, tempfile, unittest, urllib.parse
@@ -67,9 +68,10 @@ class Heads(unittest.TestCase):
         self.alerts.append(text)
         return self.alert_ok, '' if self.alert_ok else 'no channel'
 
-    def tick(self, now, cfg=None):
+    def tick(self, now, cfg=None, api=None):
         out, err = io.StringIO(), io.StringIO()
-        code = kick.tick(cfg or self.cfg, self.state_dir, self.api, now=now, out=out, err=err, alert=self.alert)
+        code = kick.tick(cfg or self.cfg, self.state_dir, api or self.api, now=now, out=out, err=err,
+                         alert=self.alert)
         return code, out.getvalue() + err.getvalue()
 
     def sent(self):
@@ -235,6 +237,24 @@ class Heads(unittest.TestCase):
         self.busy(NOW + datetime.timedelta(minutes=12), 4)                  # room for one in the passes below
         self.tick(NOW + datetime.timedelta(minutes=16))
         self.assertEqual(self.sent(), [('feature-1', A)])
+
+    def test_the_pass_and_its_run_cap_go_through_the_owners_login_with_auth_by_owner(self):
+        # with authByOwner kick.py's api is a ByOwner, which has only the calls it routes: every call of the pass
+        # (the run count too) must be one of them, and reach the login of the repository's owner
+        self.capped()
+        self.cfg.auth_by_owner = {'example-owner': ('example-owner', 'ghAs', '/y')}
+        default = FakeApi(NOW)
+        logins = {('tokenFile', '/x'): default, ('ghAs', '/y'): self.api}
+        api = kick.ByOwner(self.cfg, lambda kind, path: logins[(kind, path)])
+        self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 6)])
+        self.tick(NOW, api=api)
+        t = NOW + datetime.timedelta(minutes=10)
+        self.busy(t, 4)
+        code, out = self.tick(t, api=api)
+        self.assertEqual((code, [s[0] for s in self.sent()]), (0, ['feature-1']), out)
+        self.assertIn('4 without a run held by the run cap', out)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 2)
+        self.assertEqual(default.calls, [])
 
     def test_two_entries_of_one_repository_share_one_count_a_tick(self):
         # GitHub's list may lag: the second entry counts the first one's dispatches itself, with no call of its own
@@ -756,6 +776,10 @@ class RedCheck(unittest.TestCase):
             'quiet alert once a stretch': ('heads', "    if not isinstance(mark, dict) or mark.get('last') != last:",
                                            '    if True:',
                                            'Heads.test_heads_waiting_with_no_new_run_on_the_repository_alert_once'),
+            'authByOwner routes the run count': (
+                'kick', "    graphql, runs_created = _routed('graphql'), _routed('runs_created')",
+                "    graphql = _routed('graphql')",
+                'Heads.test_the_pass_and_its_run_cap_go_through_the_owners_login_with_auth_by_owner'),
             'graphql errors': ('github', '    if errors:\n        text', '    if False:\n        text',
                                'Heads.test_a_graphql_error_answer_is_an_error_not_an_empty_list'),
         })

@@ -90,8 +90,13 @@ lenses; T3 does not read a gate caller's `required-lenses` input, so outside `en
 With `afterCi: true` the call returns at once: it registers a wait (`server.waitFor` must be on) on
 the config's `required_checks` other than its `head_check`, at that head. When they pass, the wake
 is sent to the thread and the server then starts the lenses in the run that wake starts (a
-delegated child needs its parent's run); a red check, a new head (`moved`) or the deadline starts
-nothing and the wake says why. A config whose only required check is its `head_check` has no CI to
+delegated child needs its parent's run); a new head (`moved`) or the deadline starts nothing
+and the wake says why. Red checks start nothing either, unless every red is a known flake
+(`.github/fork-known-flakes.json` at the base: the test is listed, its issue is open and the pull
+request does not change it): the lenses then start, and a second message names the tests read past.
+That message also comes when lenses run already, when the start was refused, or when the red could
+not be judged (a failed GitHub read, a refused list). Each check counts by its newest run at the
+head. Merging still needs green. A config whose only required check is its `head_check` has no CI to
 wait for, so the lenses start at once. A problem starting them comes as a second message. The action
 is part of the stored wait, so a restart before its delivery was written runs it again; the start is
 idempotent. It runs at most 90 s per delivery (the delivery is tried again after that), so a slow
@@ -117,6 +122,14 @@ send waiting for a slot tries it every 5 s and reads the head from GitHub once a
 server per state folder: this file and `lens-children.json` are each written by one process, so two
 servers on one folder would lose each other's records (each write is atomic, so a file is never
 torn, and the message ids keep a receiver from hearing one message twice).
+
+When the step is to arm (every lens read the head, nothing open, CI green or not named), T3 runs
+`lens_arm` for that head itself, as the orchestrator, under the tool's own rules: the orchestrator's
+thread must be in full access and default mode, and not started through a link below full access.
+When it arms, the orchestrator is told nothing (the record says `armed`). Otherwise the orchestrator
+gets one message with why (lens_arm's answer, or which rule kept T3 from running it) and decides.
+A restart during the arm leaves the step to send, and the orchestrator is then told to call
+`lens_arm` itself.
 
 **`lens_arm {pr, head?, why?}`** (T3 tool, in the same group, hidden and refused while review rules
 are off) turns on auto-merge for a pull request only if the gate would pass its head. It reads what
