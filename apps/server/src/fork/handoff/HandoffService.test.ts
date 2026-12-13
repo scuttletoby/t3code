@@ -26,6 +26,7 @@ import {
   type ServerProvider,
   type ScheduledTaskListResult,
   type ServerSettings as ServerSettingsValue,
+  TurnId,
 } from "@t3tools/contracts";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as DateTime from "effect/DateTime";
@@ -56,6 +57,8 @@ import * as UsagePacer from "../../usage/UsagePacer.ts";
 import * as HandoffService from "./HandoffService.ts";
 import type { AccountMove } from "./handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
+import * as CleanPauseWaits from "./cleanPauseWaits.ts";
+import type { CleanPauseHold } from "../cleanPause.ts";
 import * as HandoffCommand from "./handoffCommand.ts";
 import { HANDOFF_COMMAND_MAX_BYTES } from "./handoffCommand.ts";
 import {
@@ -184,6 +187,8 @@ const harness = (state: {
    * id; `ended` counts the sessions ended. `stuck`: refused whatever the session does.
    */
   session?: { busy: boolean; ended: number; stuck?: boolean };
+  /** The next `refuses` messages are refused, and so is every repeat of their command ids. */
+  refuses?: number;
   /** The full read (the runs) fails; the size guard's cheap read does not. */
   runsUnread?: boolean;
   /** The relay's view: read as the records show it (default), missing, or failing. */
@@ -221,6 +226,8 @@ const harness = (state: {
   moves?: Map<string, AccountMove>;
   /** The store cannot write: each keep fails. */
   movesUnwritable?: boolean;
+  /** The clean pause's kept `pause` waits by thread id, as the store keeps them (read at start). */
+  pauseWaits?: Map<string, CleanPauseHold>;
   /**
    * Upstream's effect outbox rows by id (the restart continuation's rows, by
    * `HandoffService.continuationEffectId`); read at each lookup. None: no row.
@@ -260,6 +267,7 @@ const harness = (state: {
     /** `text`: the reads that build a handoff's text (its transcript part); `thread`: `getThread`. */
     const reads = { count: 0, text: 0, thread: 0 };
     const moves = state.moves ?? new Map<string, AccountMove>();
+    const pauseWaits = state.pauseWaits ?? new Map<string, CleanPauseHold>();
     const ended = new Map<string, number>();
     const milestones: Array<{
       readonly name: string;
@@ -334,7 +342,7 @@ const harness = (state: {
     const refuseBesideWork = (command: OrchestrationV2ServerCommand) =>
       Effect.suspend((): Effect.Effect<void, Orchestrator.OrchestratorV2Error> => {
         const { session } = state;
-        if (session === undefined || command.type !== "message.dispatch") return Effect.void;
+        if (command.type !== "message.dispatch") return Effect.void;
         const { commandId, type: commandType } = command;
         if (rejected.has(commandId)) {
           return Effect.fail(
@@ -345,7 +353,12 @@ const harness = (state: {
             }),
           );
         }
-        if (command.freshContext !== true || !(session.busy || session.stuck === true)) {
+        if ((state.refuses ?? 0) > 0) state.refuses! -= 1;
+        else if (
+          session === undefined ||
+          command.freshContext !== true ||
+          !(session.busy || session.stuck === true)
+        ) {
           return Effect.void;
         }
         rejected.add(commandId);
@@ -627,6 +640,14 @@ const harness = (state: {
             ? Effect.fail("the state folder is read-only")
             : Effect.sync(() => void moves.set(id, move)),
       }),
+      Layer.mock(CleanPauseWaits.CleanPauseWaits)({
+        all: Effect.sync(() => [...pauseWaits.values()]),
+        keep: (hold) => Effect.sync(() => void pauseWaits.set(hold.threadId, hold)),
+        drop: (id, holdId) =>
+          Effect.sync(() => {
+            if (pauseWaits.get(id)?.id === holdId) pauseWaits.delete(id);
+          }),
+      }),
       state.lists === undefined
         ? Layer.empty
         : Layer.merge(
@@ -669,6 +690,7 @@ const harness = (state: {
       request,
       threadState,
       moves,
+      pauseWaits,
       /** The clean pause's answer for a Claude call of the thread, as its hook asks. */
       cleanPause: (tool: { readonly id: string; readonly name: string }) =>
         service.cleanPause(threadId, tool).pipe(Effect.withTracer(tracer)),
@@ -1200,6 +1222,289 @@ describe("HandoffService", () => {
           }),
       );
 
+      describe("the thread's rule is pause", () => {
+        const paused = {
+          ...spentThread,
+          // Under the handoff's smallest size: a pause needs no handoff.
+          data: projection({ usedTokens: 5_000 }),
+          accountThreadRules: { [threadId]: "pause" as const },
+        };
+        const why = `${thread} is at its limit (Weekly 100% used) and the thread's rule is pause (accountThreadRules)`;
+        const resumeId = `clean-pause-resume:${threadId}:${runId}`;
+        const look = TestClock.adjust(HandoffService.CLEAN_PAUSE_WAIT_CHECK);
+
+        it.effect(
+          "held with no handoff; its turn end waits on the account and resumes there once it has room",
+          () =>
+            Effect.gen(function* () {
+              const state = { ...paused, accounts: { ...paused.accounts } };
+              const { sent, emit, cleanPause, pauseWaits } = yield* harness(state);
+              const held = yield* cleanPause(bash);
+              expect(held.kind === "hold" ? held.refusal : held.kind).toContain(
+                `(clean pause): ${why}. It did not run. The thread waits until ${thread} has room`,
+              );
+              yield* emit(runUpdated(run()), "resumeIfDue", 1);
+              expect(pauseWaits.get(threadId)?.tool).toEqual(bash);
+              // Still at its limit at the next look: it waits on.
+              yield* look;
+              yield* emit(null, "resumeIfDue", 2);
+              expect(messages(sent)).toEqual([]);
+              state.accounts[thread] = 10;
+              yield* look;
+              yield* emit(null, "resumeIfDue", 3);
+              const [message, ...rest] = messages(sent);
+              expect(rest).toEqual([]);
+              expect(message).toMatchObject({ messageId: resumeId, threadId });
+              expect(message?.modelSelection).toBeUndefined();
+              expect(message?.text).toBe(
+                `Paused before tool Bash; it did not run. Why: ${why}. The thread waited, and runs on ${thread} again now that it has room. Check where the work stands and run the call again if it is still needed.`,
+              );
+              expect(pauseWaits.size).toBe(0);
+            }),
+        );
+
+        /** The thread after its held turn ended (`failed`: at the usage limit): it waits. */
+        const waiting = (patch: Partial<Parameters<typeof harness>[0]> = {}, failed = false) =>
+          Effect.gen(function* () {
+            const state: Parameters<typeof harness>[0] = {
+              ...paused,
+              accounts: { ...paused.accounts },
+              ...patch,
+            };
+            const service = yield* harness(state);
+            expect((yield* service.cleanPause(bash)).kind).toBe("hold");
+            if (failed) state.data = failedAt(state.data);
+            const ended = run(failed ? { status: "failed" } : {});
+            yield* service.emit(runUpdated(ended), "resumeIfDue", 1);
+            expect(service.pauseWaits.size).toBe(1);
+            expect(messages(service.sent)).toEqual([]);
+            return { ...service, state };
+          });
+        const patchThread = (
+          state: Parameters<typeof harness>[0],
+          patch: Partial<OrchestrationV2ThreadProjection["thread"]>,
+        ) => {
+          state.data = { ...state.data, thread: { ...state.data.thread, ...patch } };
+        };
+
+        it.effect(
+          "a held turn that failed at the usage limit waits too, and resumes once",
+          () =>
+            Effect.gen(function* () {
+              const { state, sent, emit, pauseWaits } = yield* waiting({}, true);
+              state.accounts![thread] = 10;
+              yield* look;
+              yield* emit(null, "resumeIfDue", 2);
+              yield* look;
+              expect(messages(sent).map((message) => message.messageId)).toEqual([resumeId]);
+              expect(pauseWaits.size).toBe(0);
+            }),
+          SHORT_TIMEOUT_MS,
+        );
+
+        it.effect(
+          "a failed held turn that upstream's auto-resume is armed for is left to it",
+          () =>
+            Effect.gen(function* () {
+              const { state, sent, emit, pauseWaits } = yield* waiting({}, true);
+              state.accounts![thread] = 10;
+              const limitRecovery = {
+                runId,
+                resetAt: LIMIT_RESET_AT,
+                autoResume: true,
+                snooze: false,
+              };
+              patchThread(state, { limitRecovery });
+              yield* look;
+              yield* emit(null, "resumeIfDue", 2);
+              expect(messages(sent)).toEqual([]);
+              // The person takes the auto-resume back: the pause's own wait resumes the thread.
+              patchThread(state, { limitRecovery: { ...limitRecovery, autoResume: false } });
+              yield* look;
+              yield* emit(null, "resumeIfDue", 3);
+              expect(messages(sent).map((message) => message.messageId)).toEqual([resumeId]);
+              expect(pauseWaits.size).toBe(0);
+            }),
+          SHORT_TIMEOUT_MS,
+        );
+
+        it.effect.each([
+          { name: "archived", patch: { archivedAt: at() } },
+          { name: "deleted", patch: { deletedAt: at() } },
+          { name: "settled", patch: { settledOverride: "settled" as const, settledAt: at() } },
+        ])("$name while it waits: the wait ends with no resume", ({ patch }) =>
+          Effect.gen(function* () {
+            const { state, sent, emit, pauseWaits } = yield* waiting();
+            state.accounts![thread] = 10;
+            patchThread(state, patch);
+            yield* look;
+            yield* emit(null, "resumeIfDue", 2);
+            expect(messages(sent)).toEqual([]);
+            expect(pauseWaits.size).toBe(0);
+          }),
+        );
+
+        it.effect("snoozed while it waits: it resumes only once the snooze is over", () =>
+          Effect.gen(function* () {
+            const { state, sent, emit, pauseWaits } = yield* waiting();
+            state.accounts![thread] = 10;
+            // Over between the second and the third look.
+            patchThread(state, { snoozedUntil: at(8 * MINUTE_MS), snoozedAt: at() });
+            yield* look;
+            yield* emit(null, "resumeIfDue", 2);
+            expect(messages(sent)).toEqual([]);
+            expect(pauseWaits.size).toBe(1);
+            yield* look;
+            yield* emit(null, "resumeIfDue", 3);
+            expect(messages(sent).map((message) => message.messageId)).toEqual([resumeId]);
+            expect(pauseWaits.size).toBe(0);
+          }),
+        );
+
+        it.effect("a refused resume goes at the next look, under a command id of its own", () =>
+          Effect.gen(function* () {
+            const { state, sent, emit, refused, pauseWaits } = yield* waiting();
+            state.accounts![thread] = 10;
+            state.refuses = 1;
+            yield* look;
+            yield* emit(null, "resumeIfDue", 2);
+            expect(messages(sent)).toEqual([]);
+            expect(refused.count).toBe(1);
+            expect(pauseWaits.size).toBe(1);
+            yield* look;
+            yield* emit(null, "resumeIfDue", 3);
+            const [message, ...rest] = messages(sent);
+            expect(rest).toEqual([]);
+            expect(message?.messageId).toBe(resumeId);
+            expect(message?.commandId).not.toBe(`server:${resumeId}`);
+            expect(pauseWaits.size).toBe(0);
+          }),
+        );
+
+        it.effect("switched to an account with room while it waits: it resumes there", () =>
+          Effect.gen(function* () {
+            const { state, sent, emit } = yield* waiting();
+            patchThread(state, {
+              modelSelection: { ...modelSelection, instanceId: otherInstanceId },
+            });
+            yield* look;
+            yield* emit(null, "resumeIfDue", 2);
+            const [message, ...rest] = messages(sent);
+            expect(rest).toEqual([]);
+            expect(message?.text).toContain(`The thread now runs on ${otherInstanceId}.`);
+          }),
+        );
+
+        it.effect("a message that lands just before the resume: the resume queues once", () =>
+          Effect.gen(function* () {
+            const { state, sent, emit, pauseWaits } = yield* waiting();
+            state.accounts![thread] = 10;
+            // Landed after the last read: upstream runs it and queues the resume behind it.
+            state.onDispatch = (command) =>
+              Effect.sync(() => {
+                if (command.type !== "message.dispatch") return;
+                const landed = run({ id: RunId.make("run-2"), ordinal: 2, status: "running" });
+                const behind = run({
+                  id: RunId.make("run-3"),
+                  ordinal: 3,
+                  status: "queued",
+                  userMessageId: command.messageId,
+                });
+                state.data = { ...state.data, runs: [...state.data.runs, landed, behind] };
+              });
+            yield* look;
+            yield* emit(null, "resumeIfDue", 2);
+            yield* look;
+            expect(messages(sent)).toMatchObject([
+              { messageId: resumeId, dispatchMode: { type: "start_immediately" } },
+            ]);
+            expect(pauseWaits.size).toBe(0);
+          }),
+        );
+
+        it.effect("a hold no handoff used does not stop a pause rule set later", () =>
+          Effect.gen(function* () {
+            const state: Parameters<typeof harness>[0] = { ...spentThread };
+            const { cleanPause } = yield* harness(state);
+            expect((yield* cleanPause(bash)).kind).toBe("hold");
+            // The held turn is stopped, so no handoff uses its hold: later turns run.
+            state.data = {
+              ...state.data,
+              runs: [
+                run({ status: "interrupted" }),
+                run({ id: RunId.make("run-2"), ordinal: 2, status: "running", completedAt: null }),
+              ],
+            };
+            expect((yield* cleanPause(read)).kind).toBe("run");
+            state.accountThreadRules = paused.accountThreadRules;
+            expect((yield* cleanPause(read)).kind).toBe("hold");
+          }),
+        );
+
+        it.effect("a newer turn ends the wait with no resume, and its own calls are held", () =>
+          Effect.gen(function* () {
+            const state: Parameters<typeof harness>[0] = {
+              ...paused,
+              accounts: { ...paused.accounts },
+            };
+            const { sent, emit, cleanPause, pauseWaits } = yield* harness(state);
+            expect((yield* cleanPause(bash)).kind).toBe("hold");
+            yield* emit(runUpdated(run()), "resumeIfDue", 1);
+            state.data = {
+              ...state.data,
+              runs: [
+                ...state.data.runs,
+                run({ id: RunId.make("run-2"), ordinal: 2, status: "running", completedAt: null }),
+              ],
+            };
+            expect((yield* cleanPause(read)).kind).toBe("hold");
+            expect(pauseWaits.size).toBe(0);
+            state.accounts![thread] = 10;
+            yield* look;
+            expect(messages(sent)).toEqual([]);
+          }),
+        );
+
+        it.effect.each([
+          { name: "with room now: the thread resumes", runs: [run()], resumes: true },
+          {
+            name: "a newer turn ran since: it ends with no resume",
+            runs: [run(), run({ id: RunId.make("run-2"), ordinal: 2 })],
+            resumes: false,
+          },
+        ])(
+          "a wait kept over a restart, $name",
+          ({ runs, resumes }) =>
+            Effect.gen(function* () {
+              const kept: CleanPauseHold = {
+                id: `clean-pause:${threadId}:${runId}`,
+                threadId,
+                turnId: TurnId.make(runId),
+                instanceId: thread,
+                tool: bash,
+                alsoHeld: [],
+                heldAt: DateTime.formatIso(at(-MINUTE_MS)),
+                next: "wait",
+                to: null,
+                until: null,
+                reason: why,
+              };
+              const { sent, emit, pauseWaits } = yield* harness({
+                ...paused,
+                data: { ...paused.data, runs },
+                accounts: { [thread]: 10, [otherInstanceId]: 10 },
+                pauseWaits: new Map([[threadId, kept]]),
+              });
+              yield* emit(null, "resumeIfDue", 1);
+              expect(messages(sent).map((message) => message.messageId)).toEqual(
+                resumes ? [resumeId] : [],
+              );
+              expect(pauseWaits.size).toBe(0);
+            }),
+          SHORT_TIMEOUT_MS,
+        );
+      });
+
       it.effect("handoff off for the thread: a call reads no runs, the order set or not", () =>
         Effect.gen(function* () {
           const { cleanPause, reads } = yield* harness({ ...spentThread, settings: {} });
@@ -1223,6 +1528,10 @@ describe("HandoffService", () => {
         },
         { name: "no account order", patch: { accountOrder: [] } },
         { name: "handoff is off for the thread", patch: { settings: {} } },
+        {
+          name: "the thread is pinned to its account",
+          patch: { accountThreadRules: { [threadId]: "pin" } },
+        },
         {
           name: "the order's other account is spent too",
           patch: { accounts: { [thread]: 100, [otherInstanceId]: 100 } },

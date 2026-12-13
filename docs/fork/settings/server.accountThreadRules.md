@@ -6,9 +6,10 @@ The person's rule per thread for the account order, by thread id. A thread witho
 the order (`follow`). `pin` keeps the thread on its own account: the order never moves it, so its
 handoff's new session runs where it would with no order, and nothing hands off early because its
 account is spent (the handoff message says so in its `Account order:` line). `pause` moves nothing
-either; holding the thread's next tool call until its account has room comes with the clean pause
-([#881](https://github.com/scuttletoby/t3code/issues/881)), and until then `pause` keeps the thread
-on its account as `pin` does. The rule is about the order only: a handoff's own `modelSelection`
+either: on a Claude handoff thread the clean pause holds its next tool call while its account is at
+its limit, and starts the thread again on that account once it has room
+([handoff.md](../handoff.md#on-the-account-order)); elsewhere it keeps the thread on its account as
+`pin` does. The rule is about the order only: a handoff's own `modelSelection`
 still names the new session's account.
 
 The rule is read by the moves that take an existing thread off its account: the thread handoff
