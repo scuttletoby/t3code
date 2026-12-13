@@ -2,14 +2,13 @@
 // Usage: fork-upstream-files-check.cjs [--config-ref <rev>] <base> <head> <files>; as a script it also
 // runs fork-test-names-check.cjs. Judged from the merge-base of <base> and <head> (upstream changes
 // reaching <base> through fork-follow's rebase are not the branch's), as git tree entries; nothing runs.
-// An edit of a listed file passes for the one pull request an entry of APPROVALS names, read at
-// <rev> (CI: the default branch, so a pull request cannot approve itself). The pull request's number
-// comes from the Actions event; without one (a run on a machine), no approval applies.
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const { parseRawDiff } = require("./fork-schema-check.cjs");
 
+// An edit passes for the one pull request (number from the Actions event) an entry names. Read at
+// <rev> only (CI: the default branch), so a pull request cannot approve itself.
 const APPROVALS = ".github/fork-upstream-files-approvals.json";
 
 function git(args) {
