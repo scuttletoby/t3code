@@ -7543,7 +7543,7 @@ class FocusAndAreas(Base):
         self.w.prs[5].update(state='MERGED', files=['src/a'])
         self.lens('l1', 1, priority=9)
         self.lens('l2', 2, readyWhen={'type': 'pr-merged', 'pr': 5})
-        self.lens('several', 2, prs=[2, 5])                          # names two: it runs alone
+        self.lens('several', 2, prs=[1, 2])                          # names two (open ones): it runs alone
         path = self.item('nameless', kind='lens', lens='code', readyWhen={'type': 'pr-merged', 'pr': 5}, area='ci')
         self.assertTrue(path)
         self.run_filler()
