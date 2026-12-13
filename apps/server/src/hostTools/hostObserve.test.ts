@@ -11,6 +11,8 @@ import {
 // Built at run time, so no secret scanner reads a key in this file.
 const TOKEN = ["gh", "p_", "abcdefghij0123456789"].join("");
 
+const KEY_BEGIN = ["-----BEGIN", " PRIVATE KEY-----"].join("");
+
 const win = (id: string, extra: Record<string, unknown> = {}) => ({
   id,
   app: "Notepad",
@@ -48,7 +50,7 @@ const check = (value: unknown, windows: ReadonlyArray<string> = ["w1"], since?: 
   });
 
 describe("checkHostObserveReply", () => {
-  it("redacts every title and line, drops a password value, and marks the result untrusted", () => {
+  it("redacts every title and line, drops what a password field holds, and marks the result untrusted", () => {
     const result = check(
       reply({
         windows: [win("w1", { title: `${TOKEN} - Notepad`, focused: true }), win("w2"), win("w3")],
@@ -58,6 +60,8 @@ describe("checkHostObserveReply", () => {
             '[e1] window "Login"',
             `  [e2] edit "Password" = "hunter22" {password,focused} @10,20,200,24`,
             `  [e3] text "token ${TOKEN}"`,
+            '  [e4] password-text "PIN" = "1234"',
+            '    [e5] text "1234"',
             "  … 12 more",
           ]),
           {
@@ -88,6 +92,8 @@ describe("checkHostObserveReply", () => {
           '[e1] window "Login"',
           '  [e2] edit "Password" {password,focused} @10,20,200,24',
           '  [e3] text "token [redacted]"',
+          '  [e4] password-text "PIN"',
+          "    [e5] text",
           "  … 12 more",
         ]),
         {
@@ -112,6 +118,27 @@ describe("checkHostObserveReply", () => {
       reply({ windows: [win("w1", { path: "C:/x" })] }),
       [],
       '"path"',
+    ],
+    [
+      "a field name holding a token",
+      reply({ [`obey ${TOKEN}`]: 1 }),
+      [],
+      'unknown field "obey [redacted]"',
+    ],
+    ["a very long field name", reply({ ["x".repeat(100_000)]: 1 }), [], "too long to show"],
+    [
+      "an element id that is a token",
+      reply({ snapshots: [tree("w1", [`[${TOKEN}] button "a"`])] }),
+      ["w1"],
+      "a token in its id",
+    ],
+    [
+      "a window list with too much text",
+      reply({
+        windows: Array.from({ length: 200 }, (_, n) => win(`w${n}`, { title: "x".repeat(1000) })),
+      }),
+      [],
+      "characters together",
     ],
     ["a window listed twice", reply({ windows: [win("w1"), win("w1")] }), [], "listed twice"],
     ["focus on an unlisted window", reply({ focus: { window: "w9" } }), [], "not listed"],
@@ -151,27 +178,72 @@ describe("checkHostObserveReply", () => {
     ],
   ])("refuses %s", (_name, value, windows, reason) => {
     const result = check(value, windows);
-    expect(result.ok).toBe(false);
-    expect(result.ok ? "" : result.reason).toContain(reason);
+    expect(result).toEqual({
+      ok: false,
+      reason: expect.stringContaining(reason),
+      note: HOST_OBSERVE_UNTRUSTED_NOTE,
+    });
+    expect(JSON.stringify(result).length).toBeLessThan(500);
   });
 
-  it("keeps only the refusal of a sensitive window, whatever content comes with it", () => {
+  it.each([
+    [
+      "the window list",
+      { refused: "credential-dialog" },
+      [tree("w1", ['[e2] edit "User" = "me@example"'])],
+    ],
+    ["its snapshot only", {}, [{ window: "w1", refused: "credential-dialog" }]],
+  ])("keeps only the refusal of a window refused in %s", (_name, extra, snapshots) => {
     const result = check(
       reply({
-        windows: [win("w1", { refused: "credential-dialog", title: "Sign in as me@example" })],
+        windows: [win("w1", { title: "Sign in as me@example", ...extra })],
         focus: { window: "w1", element: "e2" },
-        snapshots: [tree("w1", ['[e2] edit "User" = "me"'])],
+        snapshots,
       }),
     );
     const { title: _title, ...listed } = win("w1");
-    expect(result).toMatchObject({
+    expect(result).toEqual({
       ok: true,
+      id: "s2",
+      note: HOST_OBSERVE_UNTRUSTED_NOTE,
       windows: [{ ...listed, refused: "credential-dialog" }],
       focus: { window: "w1" },
       snapshots: [{ window: "w1", refused: "credential-dialog" }],
     });
-    expect(JSON.stringify(result)).not.toContain("me@example");
-    expect(JSON.stringify(result)).not.toContain("e2");
+  });
+
+  it("says which named windows the reply has no snapshot for", () => {
+    const result = check(
+      reply({ windows: [win("w1"), win("w2"), win("w3", { refused: "elevated" })] }),
+      ["w1", "w3", "w9"],
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      snapshots: [
+        { window: "w1", missing: "the computer sent no snapshot of this window" },
+        { window: "w3", refused: "elevated" },
+        { window: "w9", missing: "the computer does not list this window" },
+      ],
+    });
+  });
+
+  it("caps before it redacts, and still hides a key whose first line was left out", () => {
+    const long = "x".repeat(HOST_OBSERVE_SNAPSHOT_TOKENS * HOST_OBSERVE_CHARS_PER_TOKEN);
+    const result = check(
+      reply({
+        snapshots: [
+          tree("w1", [
+            '[e1] window "A"',
+            `  [e2] text "${TOKEN}${long}"`,
+            `  [e3] text "${long} ${KEY_BEGIN}"`,
+            '[e4] text "MIIEv"',
+          ]),
+        ],
+      }),
+    );
+    expect(result).toMatchObject({
+      snapshots: [{ lines: ['[e1] window "A"', '[e4] text "[redacted]"'], cut: true }],
+    });
   });
 
   it("fits a tree under the cap deepest lines first, and empties a diff over it", () => {
