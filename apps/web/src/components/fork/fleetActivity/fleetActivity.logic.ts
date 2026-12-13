@@ -9,6 +9,7 @@ import type {
   EnvironmentId,
   ForkGardenerRun,
   ForkSlotQueue,
+  ForkSupervisorDryRun,
   ProjectId,
   ProviderDriverKind,
   ThreadId,
@@ -39,6 +40,8 @@ export interface FleetMachineInput {
   readonly slotQueue?: ForkSlotQueue | undefined;
   /** The machine's gardener runs (machine file `gardener` section); absent where none is set up. */
   readonly gardeners?: ReadonlyArray<ForkGardenerRun> | undefined;
+  /** The machine's supervisor dry run (fork issue 1627); absent while it is off or unanswered. */
+  readonly supervisor?: ForkSupervisorDryRun | undefined;
 }
 
 /**
@@ -150,6 +153,21 @@ export interface FleetMachineView {
   readonly queued: ReadonlyArray<FleetQueued>;
   /** What the queue read left out (the server's read caps, items past the list's cap). */
   readonly queueNote?: string;
+  /** What the machine's supervisor would send about this project; it sends nothing yet. */
+  readonly supervisor?: FleetSupervisorView;
+}
+
+export interface FleetSupervisorView {
+  readonly wouldSend: number;
+  readonly rows: ReadonlyArray<{
+    readonly key: string;
+    readonly kind: string;
+    readonly evidence: string;
+    /** "would send", "held: <why>" or "seen on 1 tick". */
+    readonly status: string;
+  }>;
+  /** The dry run's own note: a stale tick, sources it could not read. */
+  readonly note?: string;
 }
 
 export interface FleetActivityView {
@@ -300,9 +318,11 @@ export function fleetActivityView(input: {
       groups,
       queued: queuedAll,
       ...queueNoteOf(machine.slotQueue),
+      ...supervisorOf(machine.supervisor, open.projectId),
     });
   }
-  const busy = (m: FleetMachineView) => m.running + m.queued.length;
+  const busy = (m: FleetMachineView) =>
+    m.running + m.queued.length + (m.supervisor?.rows.length ?? 0);
   machines.sort(
     (a, b) => Number(busy(b) > 0) - Number(busy(a) > 0) || a.label.localeCompare(b.label),
   );
@@ -328,6 +348,39 @@ function queueNoteOf(queue: ForkSlotQueue | undefined): { queueNote?: string } {
     ...(queue !== undefined && queue.more > 0 ? [`${queue.more} more queued, not listed.`] : []),
   ];
   return parts.length === 0 ? {} : { queueNote: parts.join(" ") };
+}
+
+/** The dry run's rows about the open thread's project, those it would send first. */
+function supervisorOf(
+  run: ForkSupervisorDryRun | undefined,
+  projectId: ProjectId,
+): { supervisor?: FleetSupervisorView } {
+  if (run === undefined) return {};
+  const rows = run.rows
+    .filter((row) => row.projects.includes(projectId))
+    .toSorted((a, b) => Number(b.wouldSend) - Number(a.wouldSend) || a.key.localeCompare(b.key))
+    .map((row) => ({
+      key: row.key,
+      kind: row.kind,
+      evidence: row.evidence,
+      status: row.wouldSend
+        ? "would send"
+        : row.held !== undefined
+          ? `held: ${row.held}`
+          : `seen on ${plural(row.ticks, "tick", "ticks")}`,
+    }));
+  const notes = [
+    ...(run.stale === true ? ["Its last tick is old: the supervisor is not running."] : []),
+    ...(run.unread.length > 0 ? [`Not read on its last tick: ${run.unread.join(", ")}.`] : []),
+  ];
+  if (rows.length === 0 && notes.length === 0) return {};
+  return {
+    supervisor: {
+      wouldSend: run.rows.filter((row) => row.wouldSend && row.projects.includes(projectId)).length,
+      rows,
+      ...(notes.length === 0 ? {} : { note: notes.join(" ") }),
+    },
+  };
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
