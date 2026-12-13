@@ -13,6 +13,7 @@ Options:
 import os, re, shutil, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
+from gardener.failures import steady  # noqa: E402
 
 ctx = read_context()
 cmd = ctx['options'].get('command') or 'facts'
@@ -37,4 +38,5 @@ for line in p.stdout.splitlines():
         where, rest = '', text
     stale = 'days old' in rest or 'in the future' in rest or 'no date' in rest
     emit('facts.stale' if stale else 'facts.table', 'warn', rest, where,
-         'check the thing, then edit its row (and its Updated date)' if stale else 'fix the table (facts --check)')
+         'check the thing, then edit its row (and its Updated date)' if stale else 'fix the table (facts --check)',
+         key=f'{where}: {steady(rest)}')
