@@ -51,7 +51,7 @@ const FIELDS: Record<string, ReadonlyArray<string> | null> = {
   override_prefix: null,
   configs: null,
   globs: null,
-  cases: ["name", "config", "changes", "weight", "lenses", "hits", "protected"],
+  cases: ["name", "config", "changes", "lines", "weight", "lenses", "hits", "protected"],
   findings: ["name", "group", "body", "unmarked", "findings", "section"],
   scans: ["name", "posts", "history", "entries", "not_lens"],
   linear: ["name", "fn", "parts", "expect", "ms"],
@@ -138,7 +138,7 @@ describe("the shared vectors", () => {
   it("every case", () => {
     assert.isAtLeast(V.cases.length, 28);
     for (const c of V.cases) {
-      const plan = planReview(configs[c.config]!, c.changes, V.config_path);
+      const plan = planReview(configs[c.config]!, c.changes, V.config_path, c.lines ?? null);
       assert.deepStrictEqual(
         {
           weight: plan.weight,

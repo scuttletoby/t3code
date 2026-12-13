@@ -242,6 +242,23 @@ class Plan(Project):
         self.assertEqual(self.run_plan('--base', 'main'), first)
         self.assertEqual(self.cli('plan', '--base', 'main'), first)
 
+    def test_base_reads_a_small_change_as_the_gate_does(self):   # #1966 A: the line count needs git, not names
+        self.config({**REVIEW, 'small_change': {'max_lines': 100}})
+        self.put('src/app.ts', 'a\n')
+        self.git('init', '-q')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'base')
+        self.git('checkout', '-q', '-b', 'topic')
+        self.put('src/app.ts', 'a\nb\n')
+        self.git('commit', '-q', '-am', 'one line')
+        code, out, err = self.run_plan('--base', 'main')
+        self.assertEqual(code, 0, err)
+        self.assertIn('lenses: none (small change, issue #1966): CI only', out)
+        self.assertIn('why: small, lenses none (1 changed lines', out)
+        code, out, err = self.plan(changes(('M', 'src/app.ts')))   # names only: no count, so judged by path
+        self.assertIn('lenses: code', out)
+        self.assertIn('not small: the changed lines could not be counted', out)
+
     def test_base_reads_a_pin_bump_as_the_gate_does(self):   # #1714: the pin-only class needs the files, not names
         self.config({**REVIEW, 'pin_only': {'lenses': ['code']}})
         pin = '      - uses: owner/ci/fork-ci/actions/docs-scope@{} # {}\n'

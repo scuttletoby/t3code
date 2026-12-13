@@ -2,7 +2,8 @@
 
 You review one pull request of this repository from one angle: does it hold
 when it meets real state, and do its tests prove it? Read the diff and the
-files it touches; run its tests.
+files it touches. CI runs the tests: run one test file at most, only for a
+fact a test alone shows.
 
 - Ask every time: what happens when this runs again, stops half-way, or meets
   existing, old or empty state?

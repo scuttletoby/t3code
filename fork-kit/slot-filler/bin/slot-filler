@@ -77,6 +77,19 @@ sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.d
 import t3_api, t3_codex_usage  # noqa: E402
 
 KINDS = ('writer', 'lens', 'other')
+# The check before a lens or writer starts and before the ready label (fork issue #888, review and context): the
+# pull request body's issue check, the gate's head check and the lens round cap (the merge gate's rounds.max).
+# Every lens task ends with this line (Filler.body): CI runs the tests, so a lens reads and never runs a test suite.
+LENS_NO_TESTS = ('Do not run test suites, builds or installs: CI runs them on this head and its results are on the '
+                 'pull request. Read the diff, the code around it and the CI results; a lens that needs one fact a '
+                 'test would show runs that one test file at most.')
+# Every part is off unless the config names it, for every repository or per repository ("repos"): check names and the
+# merge gate's rounds.max are project facts. A project whose merge command judges the head posts no head check run,
+# and waiting for one, or for an issue check it never posts, would stop every ready label; T3's step already caps the
+# rounds by each project's own rounds.max.
+DISPATCH_CHECK_DEFAULTS = {'issueCheck': None, 'headCheck': None, 'roundCap': None}
+# A check run that ended in one of these passed (as GitHub counts a required check): one rule for start and label.
+CHECK_PASSED = ('success', 'neutral', 'skipped')
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
 RESULT_RULE = ('\n\nYour final result goes to your parent thread: at most five short lines (what, PR and SHA, state, '
@@ -1097,6 +1110,12 @@ def load_config(path):
         if cost is not None and not (isinstance(cost, dict) and all(
                 k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
             raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
+    dispatch_check_cfg(c.get('dispatchCheck'), path)
+    roles = c.get('roleProfiles')
+    if roles is not None and not (isinstance(roles, dict) and all(
+            k in KINDS and isinstance(v, str) and v.strip() == v and v for k, v in roles.items())):
+        raise ConfigError(f'config {path}: "roleProfiles" must map item kinds ({", ".join(KINDS)}) to the name of an '
+                          'MCP profile from T3\'s Settings (each child of that kind starts with it: narrowMcpProfile)')
     rc = c.get('runCap')
     if rc is not None and not (isinstance(rc, dict) and all(
             k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k] for k, v in rc.items())):
@@ -1112,6 +1131,38 @@ def load_config(path):
             raise ConfigError(f'config {path}: "serverOnlyPaths" entry "{x}" is not an absolute path (start it with / '
                               'or ~/)')
     return c
+
+
+def dispatch_check_cfg(raw, path, repo=None):
+    """The dispatch check's settings (Filler.dispatch_problem, label_gate_problem) for repository `repo`: the
+    top-level values, then that repository's `repos` entry (case ignored) over them, every part not named off.
+    `issueCheck` and `headCheck` are check names (null: not checked), `roundCap` a whole number from 1 (null: none).
+    `false` turns the whole check off. ConfigError for a bad config, whatever `repo` is."""
+    if raw is False:
+        return dict(DISPATCH_CHECK_DEFAULTS)
+    if raw is None:
+        raw = {}
+    keys = ', '.join(DISPATCH_CHECK_DEFAULTS)
+    if not isinstance(raw, dict) or any(k not in DISPATCH_CHECK_DEFAULTS and k != 'repos' for k in raw):
+        raise ConfigError(f'config {path}: "dispatchCheck" must be false or an object with {keys} and "repos"')
+    repos = raw.get('repos', {})
+    if not (isinstance(repos, dict) and all(isinstance(k, str) and k.count('/') == 1 and isinstance(v, dict)
+                                            and all(x in DISPATCH_CHECK_DEFAULTS for x in v)
+                                            for k, v in repos.items())):
+        raise ConfigError(f'config {path}: "dispatchCheck.repos" must map repositories (owner/name) to objects with '
+                          f'{keys}')
+    out = dict(DISPATCH_CHECK_DEFAULTS, **{k: v for k, v in raw.items() if k != 'repos'})
+    for where, part in [('dispatchCheck', out), *((f'dispatchCheck.repos.{k}', v) for k, v in repos.items())]:
+        for k in ('issueCheck', 'headCheck'):
+            if part.get(k) is not None and not (isinstance(part[k], str) and part[k].strip()):
+                raise ConfigError(f'config {path}: "{where}.{k}" must be a check name, or null (not checked)')
+        cap = part.get('roundCap')
+        if cap is not None and not (isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1):
+            raise ConfigError(f'config {path}: "{where}.roundCap" must be a whole number from 1, or null (no cap)')
+    for k, v in repos.items():
+        if repo is not None and same_repo(k, repo):
+            out.update(v)
+    return out
 
 
 def run_as(amap, account):
@@ -1571,6 +1622,7 @@ class Filler:
         self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
+        self.run_cache = {}   # (repo, head, check name) -> the newest run, read once per run (newest_run)
         self.known_repos_cache = None   # known_repos(), read once per run
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
         self.antigravity_usage = {}   # (machine, instance, model) -> usage answer, read once per pass
@@ -1720,6 +1772,8 @@ class Filler:
             return None, '"repo" must be owner/name (the repository its PRs live in), or left out (the config\'s)'
         if 'autostep' in it and not autostep_mark_ok(it['autostep']):
             return None, '"autostep" must give a positive PR number and a non-empty head and key'
+        if 'round' in it and not small_int(it['round'], ROUND_MAX):
+            return None, f'"round" must be the lens round it is for, a whole number 1-{ROUND_MAX}'
         priority = it.get('priority', 0)
         if not finite_number(priority):
             return None, '"priority" must be a finite number'
@@ -1926,6 +1980,15 @@ class Filler:
                 if isinstance(p, dict) and p.get('ciCheck') and same_repo(p.get('repo'), repo):
                     return p['ciCheck']
         return self.cfg.get('ciCheck', 'fork-ci-result')
+
+    def newest_run(self, repo, head, name):
+        """The newest run of check `name` on `head` ({id, status, conclusion}) or None, read once per run."""
+        key = (str(repo).lower(), head, name)
+        if key not in self.run_cache:
+            runs = self.check_runs(repo, head, name)
+            self.run_cache[key] = max(runs, key=lambda r: r.get('id') or 0) if isinstance(runs, list) and runs \
+                else None
+        return self.run_cache[key]
 
     def check_runs(self, repo, head, name):
         """The latest runs of check `name` on commit `head` of repo, as [{id, status, conclusion}]."""
@@ -2320,6 +2383,94 @@ class Filler:
             return f'PR #{n} is labelled {hands[0]}'
         return None
 
+    # --- the dispatch check (fork issue #888: fewer, smaller, cheaper lens runs) ---------------------------------
+    def item_prs(self, it):
+        """The pull requests an item is for, each once: its `pr`, `prs`, readyWhen's and autostep mark's. A pull
+        request whose merge it waits for (readyWhen pr-merged) is not one it is for."""
+        rw = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
+        mark = it.get('autostep') if isinstance(it.get('autostep'), dict) else {}
+        prs = it.get('prs') if isinstance(it.get('prs'), list) else []
+        named = [it.get('pr'), *prs, None if rw.get('type') == 'pr-merged' else rw.get('pr'), mark.get('pr')]
+        return list(dict.fromkeys(n for n in named if pr_number_ok(n)))
+
+    def dispatch_problem(self, it):
+        """None when a ready item may start now, else why not, said once to its parent (never silently):
+          - a lens on a pull request that is merged or closed (a retro lens: nothing it finds can change the merge);
+          - a lens on a pull request whose body's issue check (dispatchCheck.issueCheck) failed on its head: the
+            gate refuses that head whatever the lens says, so the body is fixed first;
+          - a lens or writer whose `round` is past dispatchCheck.roundCap: no lens round can read its result, and
+            the gate fails the head (a person decides).
+        GitHub unreadable: the item waits, as for readyWhen."""
+        kind = it.get('kind')
+        if kind not in ('lens', 'writer'):
+            return None
+        repo = self.item_repo(it)
+        dc = dispatch_check_cfg(self.cfg.get('dispatchCheck'), 'the config', repo or self.cfg.get('repo'))
+        rnd, cap = it.get('round'), dc['roundCap']
+        if cap is not None and isinstance(rnd, int) and not isinstance(rnd, bool) and rnd > cap:
+            return self.refuse_start(it, f'round:{rnd}', f'it is round {rnd}, past the round cap {cap} '
+                                     '(dispatchCheck.roundCap, the merge gate\'s rounds.max): no lens round reads its '
+                                     'result; a person decides (an override, or close the pull request). Delete it')
+        if kind != 'lens':
+            return None
+        for n in self.item_prs(it):
+            try:
+                p = self.pr(n, repo)
+            except Exception as e:  # noqa: BLE001 - GitHub down: wait, never start on an unknown state
+                return f'PR {self.pr_label(n, repo)} unreadable ({str(e)[:120]})'
+            if p['state'] != 'OPEN':
+                state = str(p['state']).lower()
+                return self.refuse_start(it, f'state:{n}', f'PR {self.pr_label(n, repo)} is {state}: a lens never '
+                                         'reads a merged or closed pull request. Delete it')
+            name, head = dc['issueCheck'], p.get('head')
+            if not name or not isinstance(head, str):
+                continue
+            try:
+                newest = self.newest_run(repo, head, name)
+            except Exception as e:  # noqa: BLE001
+                return f'PR {self.pr_label(n, repo)}: its {name} check could not be read ({str(e)[:120]})'
+            if isinstance(newest, dict) and newest.get('status') == 'completed' \
+                    and newest.get('conclusion') not in CHECK_PASSED:
+                return self.refuse_start(it, f'issues:{n}:{head[:7]}', f'PR {self.pr_label(n, repo)}: {name} is '
+                                         f'{newest.get("conclusion")} on {head[:7]}: the gate refuses that head '
+                                         'whatever a lens says. Fix the body\'s Issues part first; the lens waits '
+                                         'and starts by itself once the check passes')
+        return None
+
+    def refuse_start(self, it, key, why):
+        """`why` the item does not start, told once per item and reason to its parent; returned for the log."""
+        self.tell(f'dispatch:{it["id"]}:{key}', self.parent_of(it), f'[slot filler] not starting {it["id"]}: {why}.')
+        return why
+
+    def label_gate_problem(self, n, head, repo):
+        """None when the ready label may go on now, else (why, told): the body's issue check and, when the config names
+        one, the gate's head check (every required lens read this head, the rounds within the cap) passed on `head`.
+        A failed one is told to the parent once per head, and so is one with no run at all: the lenses have read this
+        head by now, so a check that still never showed up is most likely one this project does not post. One still
+        running only waits."""
+        repo_name = repo or self.cfg.get('repo')
+        dc = dispatch_check_cfg(self.cfg.get('dispatchCheck'), 'the config', repo_name)
+        for name in (dc['issueCheck'], dc['headCheck']):
+            if not name:
+                continue
+            try:
+                newest = self.newest_run(repo, head, name)
+            except Exception as e:  # noqa: BLE001
+                return f'its {name} check could not be read ({str(e)[:120]})', False
+            if not isinstance(newest, dict):
+                key = 'issueCheck' if name == dc['issueCheck'] else 'headCheck'
+                return (f'{name} has no run on {head[:7]}. If this repository posts no check of that name, set '
+                        f'"dispatchCheck": {{"repos": {{"{repo_name}": {{"{key}": null}}}}}} (or its right name) in the '
+                        'slot filler\'s config; the label goes on by itself once the check passes or is off'), True
+            if newest.get('status') != 'completed':
+                return f'{name} has no finished run on {head[:7]} yet', False
+            if newest.get('conclusion') not in CHECK_PASSED:
+                return (f'{name} is {newest.get("conclusion")} on {head[:7]}'
+                        + (': fix the body\'s Issues part' if name == dc['issueCheck'] else
+                           ': a required lens has no read of this head, a finding is open or the rounds are past the '
+                           'cap')), True
+        return None
+
     # --- lens items ------------------------------------------------------------------------------------------
     def render_lenses(self):
         d = os.path.join(self.q, 'lens-watch')
@@ -2377,8 +2528,10 @@ class Filler:
             f.write(DEFAULT_LENS_BRIEF.format(pr=pr, head=head, lens=lens['lens'], focus=focus, text=text))
         os.replace(brief + '.tmp', brief)
         item = {'id': iid, 'title': f'lens {lens["lens"]} #{pr} {head[:7]}', 'kind': 'lens', 'role': 'review',
-                'brief': brief, 'priority': lw.get('priority', 0), 'lens': lens['lens'],
+                'brief': brief, 'priority': lw.get('priority', 0), 'pr': pr, 'lens': lens['lens'],
                 'readyWhen': {'type': 'pr-green', 'pr': pr, 'head': head}}
+        if 'maxRounds' not in lw:   # an entry's own maxRounds is its cap (above), not dispatchCheck.roundCap
+            item['round'] = len(rounds) + 1
         for k in ('account', 'model', 'effort', 'area') + PARENT_KEYS:   # never its machines: memory places a lens (#882)
             if k in lw:
                 item[k] = lw[k]
@@ -3240,6 +3393,12 @@ class Filler:
                 if why == 'already labelled':
                     st['done'][key] = iso(now)
                     continue
+                if not why:
+                    why, told = self.label_gate_problem(n, head, a['repository']) or (None, False)
+                    if told:
+                        self.tell(f'label:{n}:{head[:7]}:{why[:40]}',
+                                  a.get('parentThreadId') or self.cfg['parentThreadId'],
+                                  f'[slot filler] PR #{n} not labelled {label} on {head[:7]}: {why}.')
                 if why:
                     self.note(f'autostep/{n}', f'autostep #{n}: not labelled {label} on {head[:7]}: {why}')
                     continue
@@ -3540,7 +3699,7 @@ class Filler:
                         return None, f'lens {lens} ({r["tag"]}): {why}'
                     if not ID_RE.match(iid):
                         return None, f'an item id the filler cannot use ({iid[:60]})'
-                    it = {'id': iid, 'kind': 'lens', 'role': 'review',
+                    it = {'id': iid, 'kind': 'lens', 'role': 'review', 'round': step['round'],
                           'title': f'#{n} auto lens {lens} r{step["round"]} {r["tag"]} {h7}',
                           'priority': prio.get('lens', 0), 'readyWhen': {'type': 'none'}, 'autostep': mark,
                           'lens': lens}
@@ -3563,6 +3722,8 @@ class Filler:
             return None, f'an item id the filler cannot use ({iid[:60]})'
         it = {'id': iid, 'kind': 'writer', 'title': title, 'pr': n,
               'priority': prio.get(t, 0), 'readyWhen': {'type': 'none'}, 'autostep': mark}
+        if t == 'fixRound':
+            it['round'] = step['round']   # the dispatch check's round cap
         for k in ('account', 'model', 'effort'):         # no machine list: memory places it (#882)
             if (a.get('writer') or {}).get(k) is not None:
                 it[k] = a['writer'][k]
@@ -4854,6 +5015,8 @@ class Filler:
         m = self.cfg['machines'][name]
         # A kept prompt already holds the format (never appended twice); a new one gets it here, after the brief.
         fmt = self.lens_post_format(it) if prompt is None else ''
+        # A new lens task says, before its format, that CI runs the tests (a kept prompt already says it).
+        no_tests = f'\n\n{LENS_NO_TESTS}\n' if it['kind'] == 'lens' and prompt is None else ''
         if prompt is not None:
             pass
         elif m.get('inlineBrief', bool(m.get('environmentId'))):
@@ -4874,12 +5037,13 @@ class Filler:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
-            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + fmt
+            prompt = (INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
+                      + no_tests + fmt)
             if it['kind'] == 'writer':
                 prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
-                kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id'])
+                kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id']) + no_tests
             if fmt:
                 text = ''
                 with contextlib.suppress(OSError, UnicodeError):   # the lens reads the brief itself
@@ -4890,6 +5054,11 @@ class Filler:
         for k in ('role', 'isolation'):
             if it.get(k):
                 task[k] = it[k]
+        # Per-role tools: a child of this kind starts with the named MCP profile (T3 refuses one wider than the
+        # parent's). A lens reads; it needs read-only GitHub and the repository, not the writer's tools.
+        profile = (self.cfg.get('roleProfiles') or {}).get(it['kind'])
+        if profile:
+            task['narrowMcpProfile'] = profile
         # No `wake` text: a start has nothing for the parent to read. filler.log says what started where.
         body = {'parentThreadId': parent, 'requestId': request_id, 'task': task}
         # The issue or PR the item is for (its `issue`, else its `pr`): T3's pacing gate reads its labels
@@ -5705,7 +5874,7 @@ class Filler:
             if hold:
                 self.note(key, f'waiting {it["id"]}: {hold}; kept')
                 continue      # only this parent's items wait: the others start as before
-            why = self.ready(it)
+            why = self.ready(it) or self.dispatch_problem(it)
             if not why and it.get('pick'):
                 why = self.take_issues(it)
                 if why:
@@ -6733,7 +6902,7 @@ ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, a
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
               'isolation', 'capacityMb', 'pr', 'prs', 'issue', 'area', 'lens', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
-              'otherReviewerFamily', 'soleReviewer') + PARENT_KEYS
+              'otherReviewerFamily', 'soleReviewer', 'round') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
 # cannot tell these from the item's, so same_started does not compare them (account: only that it is one of the item's).
 START_PICKS = ('account', 'provider', 'model', 'effort')

@@ -1,5 +1,5 @@
 {
-  "about": "Shared test vectors of the review rules (README.md, \"Review rules\"). The Python tests (review_glob.test.py, review_judge.test.py) read this file, and the TypeScript side reads the same file: a change to the matching or the judge that updates one side only fails the other side's tests. Paths are made up. `globs`: [glob, path, matches]. `cases`: a config from `configs` (a whole `review` block, which must parse), the changed paths as `git diff --name-status -M` prints them ([status, path] or [R<score>|C<score>, old, new]), and the expected weight, required lenses (in order), rules hit (in rule order) and protected paths (in diff order). The config file is `config_path`. `findings`: a lens report body and what review_judge.read_findings reads in it (with `unmarked`: as it reads a comment without the lens marker) ([kind, line] of each blocker or major, and whether it has a findings section); `group` says which rule it shows. `scans`: counted posts (by the lens author association, in order, one second apart, `edited` and `hidden` as GitHub records them) and what lens.Review.lens_scan reads with `override_prefix` (the history of [name, sha] and each lens key's newest [sha, why]; a lens report, one with the lens marker, that is not one valid read is a `comment without a first-line lens header` entry that reads nothing, and so is a post without the marker that looks like a report and holds an open finding (a blocker or major, or NOT SAFE, as review_judge.read_findings reads it); `not_lens`, when there is one: [where, why] of each post that looks like a report but has no lens marker, so is no lens report, as lens.Review.not_lens_reports names them). `round_configs`: a `review.rounds` value put into the `basic` config, and whether the config then `reads` (review_config.parse_review takes it; T3's parseQueueConfig reads the same, with the same numbers) or is refused by both; JSON cannot tell 2.0 from 2 on the TypeScript side, so no vector writes a whole number with a fraction part. `rounds`: review_judge.judge_rounds on a history, each lens key's newest entry [how, body], `decided`, and `changes` (sha -> what the pull request changes at it; a sha not listed is its own change). `reads`: posts as in `scans` (each by its `author`, else `someone`; an override comment is `<override_prefix> <sha>: ...`), the `head`, the reads that are its change merged with the base (`same`) and `override_authors`, under the `basic` rules in enforce with findings judged: lens.Review.lens_reads (each lens key's sha), the keys head_check.review_rounds fails until that lens posts again (`again`: UNREAD, or a report with no findings section) and whether head_check.verdict with the `required` lenses and the rounds pass (`passes`); T3's lens_start reads the same (lensStart.ts), and its vectors hold no finding in a report that counts and stay under the round cap. `unicode`: `refused` is what T3 refuses on a runtime that assigns those code points (a letter, number, mark, format character or space there), as written or as an HTML number reference writes it (`&#x1C89;`; only the findings rules, which fold the text, read a reference): a new symbol reads alike on both sides. `written`: a report a lens child hands T3's lens_report (`body`, by `reviewer`, for lens `lens` at `head`), the `comment` T3 posts (its header line, a blank line, the report without leading blank lines or trailing space) and `refused` (null: posted; else part of why T3 refuses it), and `expect`: what the gate reads of that comment as the only post, as in `reads` with `required` the lens; a report T3 posts reads the head. Every section is run by both sides: a test fails if one side meets a section or a vector it does not run. How a vector is made: README.md, \"Review rules\".",
+  "about": "Shared test vectors of the review rules (README.md, \"Review rules\"). The Python tests (review_glob.test.py, review_judge.test.py) read this file, and the TypeScript side reads the same file: a change to the matching or the judge that updates one side only fails the other side's tests. Paths are made up. `globs`: [glob, path, matches]. `cases`: a config from `configs` (a whole `review` block, which must parse), the changed paths as `git diff --name-status -M` prints them ([status, path] or [R<score>|C<score>, old, new]), optionally `lines` (the change's added plus deleted lines, null when unknown: the small class, issue #1966), and the expected weight, required lenses (in order), rules hit (in rule order) and protected paths (in diff order). The config file is `config_path`. `findings`: a lens report body and what review_judge.read_findings reads in it (with `unmarked`: as it reads a comment without the lens marker) ([kind, line] of each blocker or major, and whether it has a findings section); `group` says which rule it shows. `scans`: counted posts (by the lens author association, in order, one second apart, `edited` and `hidden` as GitHub records them) and what lens.Review.lens_scan reads with `override_prefix` (the history of [name, sha] and each lens key's newest [sha, why]; a lens report, one with the lens marker, that is not one valid read is a `comment without a first-line lens header` entry that reads nothing, and so is a post without the marker that looks like a report and holds an open finding (a blocker or major, or NOT SAFE, as review_judge.read_findings reads it); `not_lens`, when there is one: [where, why] of each post that looks like a report but has no lens marker, so is no lens report, as lens.Review.not_lens_reports names them). `round_configs`: a `review.rounds` value put into the `basic` config, and whether the config then `reads` (review_config.parse_review takes it; T3's parseQueueConfig reads the same, with the same numbers) or is refused by both; JSON cannot tell 2.0 from 2 on the TypeScript side, so no vector writes a whole number with a fraction part. `rounds`: review_judge.judge_rounds on a history, each lens key's newest entry [how, body], `decided`, and `changes` (sha -> what the pull request changes at it; a sha not listed is its own change). `reads`: posts as in `scans` (each by its `author`, else `someone`; an override comment is `<override_prefix> <sha>: ...`), the `head`, the reads that are its change merged with the base (`same`) and `override_authors`, under the `basic` rules in enforce with findings judged: lens.Review.lens_reads (each lens key's sha), the keys head_check.review_rounds fails until that lens posts again (`again`: UNREAD, or a report with no findings section) and whether head_check.verdict with the `required` lenses and the rounds pass (`passes`); T3's lens_start reads the same (lensStart.ts), and its vectors hold no finding in a report that counts and stay under the round cap. `unicode`: `refused` is what T3 refuses on a runtime that assigns those code points (a letter, number, mark, format character or space there), as written or as an HTML number reference writes it (`&#x1C89;`; only the findings rules, which fold the text, read a reference): a new symbol reads alike on both sides. `written`: a report a lens child hands T3's lens_report (`body`, by `reviewer`, for lens `lens` at `head`), the `comment` T3 posts (its header line, a blank line, the report without leading blank lines or trailing space) and `refused` (null: posted; else part of why T3 refuses it), and `expect`: what the gate reads of that comment as the only post, as in `reads` with `required` the lens; a report T3 posts reads the head. Every section is run by both sides: a test fails if one side meets a section or a vector it does not run. How a vector is made: README.md, \"Review rules\".",
   "config_path": ".github/pr-queue.json",
   "override_prefix": "override for head",
   "globs": [
@@ -276,6 +276,59 @@
       },
       "findings": true,
       "state_line": true
+    },
+    "small": {
+      "version": 1,
+      "mode": "enforce",
+      "rules": [
+        {
+          "name": "data",
+          "weight": "critical",
+          "paths": ["src/storage/**", "migrations/**"],
+          "lenses": ["data-1", "data-2"]
+        },
+        {
+          "name": "docs",
+          "weight": "light",
+          "paths": ["docs/**", "**/*.md"],
+          "lenses": []
+        },
+        {
+          "name": "code",
+          "weight": "normal",
+          "paths": ["**"],
+          "lenses": ["code"]
+        }
+      ],
+      "lenses": {
+        "data-1": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "data-2": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "code": {
+          "prompt": ".github/lenses/code.md"
+        },
+        "approach": {
+          "prompt": ".github/lenses/approach.md"
+        }
+      },
+      "min_lenses": {
+        "critical": 2,
+        "normal": 1,
+        "light": 0
+      },
+      "rounds": {
+        "approach_at": 3,
+        "max": 4,
+        "approach_lens": "approach"
+      },
+      "findings": true,
+      "state_line": true,
+      "small_change": {
+        "max_lines": 100
+      }
     }
   },
   "cases": [
@@ -579,6 +632,89 @@
       "weight": "normal",
       "lenses": ["code"],
       "hits": ["light", "code"],
+      "protected": []
+    },
+    {
+      "name": "small: 100 changed lines of normal code need no lens",
+      "config": "small",
+      "changes": [
+        ["M", "src/app/main.py"],
+        ["A", "src/app/util.py"]
+      ],
+      "lines": 100,
+      "weight": "normal",
+      "lenses": [],
+      "hits": ["code"],
+      "protected": []
+    },
+    {
+      "name": "small: 101 changed lines keep the path lenses",
+      "config": "small",
+      "changes": [["M", "src/app/main.py"]],
+      "lines": 101,
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["code"],
+      "protected": []
+    },
+    {
+      "name": "small: a line count nobody read (a binary file) keeps the path lenses",
+      "config": "small",
+      "changes": [["M", "src/app/logo.png"]],
+      "lines": null,
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["code"],
+      "protected": []
+    },
+    {
+      "name": "small: one line in a critical rule's path keeps its lenses",
+      "config": "small",
+      "changes": [["M", "src/storage/db.py"]],
+      "lines": 1,
+      "weight": "critical",
+      "lenses": ["data-1", "data-2"],
+      "hits": ["data"],
+      "protected": []
+    },
+    {
+      "name": "small: one line of a workflow (protected) keeps the critical lenses",
+      "config": "small",
+      "changes": [["M", ".github/workflows/ci.yml"]],
+      "lines": 1,
+      "weight": "critical",
+      "lenses": ["data-1", "data-2", "code"],
+      "hits": ["data", "code"],
+      "protected": [".github/workflows/ci.yml"]
+    },
+    {
+      "name": "small: an empty change is never small",
+      "config": "small",
+      "changes": [],
+      "lines": 0,
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["code"],
+      "protected": []
+    },
+    {
+      "name": "small: one line of a fork CI pin file keeps the path lenses",
+      "config": "small",
+      "changes": [["M", ".t3code/project.json"]],
+      "lines": 1,
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["code"],
+      "protected": []
+    },
+    {
+      "name": "no small_change key: a one-line change keeps its lenses",
+      "config": "basic",
+      "changes": [["M", "src/app/main.py"]],
+      "lines": 1,
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["code"],
       "protected": []
     }
   ],
@@ -9899,6 +10035,345 @@
         }
       },
       "refused": false
+    },
+    {
+      "name": "small_change with max_lines parses",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "small_change": {
+          "max_lines": 100
+        }
+      },
+      "refused": false
+    },
+    {
+      "name": "small_change.max_lines 0 is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "small_change": {
+          "max_lines": 0
+        }
+      },
+      "refused": true
+    },
+    {
+      "name": "small_change.max_lines as a string is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "small_change": {
+          "max_lines": "100"
+        }
+      },
+      "refused": true
+    },
+    {
+      "name": "small_change without max_lines is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "small_change": {}
+      },
+      "refused": true
+    },
+    {
+      "name": "small_change with an unknown key is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "small_change": {
+          "max_lines": 100,
+          "paths": ["**"]
+        }
+      },
+      "refused": true
+    },
+    {
+      "name": "small_change as a number is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true,
+        "small_change": 100
+      },
+      "refused": true
     }
   ],
   "round_configs": [
