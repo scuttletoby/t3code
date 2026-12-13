@@ -73,6 +73,8 @@ for c in cases:
 text = json.dumps({'cases': out}, ensure_ascii=False)
 open(os.environ['BATCH_RESULT'], 'w', encoding='utf-8').write('{' if 'not json' in do.values() else text)
 '''
+# Another run that is alive: it holds argv[1] until its stdin is closed.
+HOLD = 'import fcntl, os, sys; fcntl.flock(os.open(sys.argv[1], 0), 2); print(flush=True); sys.stdin.read()'
 DO = {'p1/b': 'survived', 'p3/a': 'survived'}
 CASES = [f'p{n}/{c}' for n in (1, 2, 3) for c in 'ab']
 
@@ -268,12 +270,11 @@ class Resume(Batch):
         self.write(os.path.join('state', '.lock'), '')
         for held in (self.p('state', '.lock'), self.d):
             with self.subTest(held):
-                fd = os.open(held, os.O_RDONLY)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                with subprocess.Popen([sys.executable, '-c', HOLD, held], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      start_new_session=True) as other:
+                    other.stdout.readline()
                     self.assertEqual(self.tool()[:3], (75, None, []))
-                finally:
-                    os.close(fd)
+                    self.assertIsNone(other.poll(), 'a run that is alive is left alone')
         self.assertEqual(self.tool()[0], 0)
 
     def test_a_process_that_outlives_a_finished_run_holds_nothing_and_is_left_alone(self):
@@ -281,6 +282,12 @@ class Resume(Batch):
         self.assertEqual(self.tool()[0], 0)
         pid = int(self.read('left.pid'))
         self.addCleanup(os.kill, pid, signal.SIGKILL)
+        for held in (self.p('state', '.lock'), self.d):
+            fd = os.open(held, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
         self.write('source.txt', 'source 2')
         self.write('do.json', DO)
         self.assertEqual(self.tool()[::2], (0, CASES))
