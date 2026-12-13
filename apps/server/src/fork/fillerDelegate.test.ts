@@ -1520,9 +1520,9 @@ describe("a slot filler start on the real orchestrator", () => {
       Effect.map((records) => records.runs),
     );
   /** A thread whose first turn is over; `during` runs while it goes. */
-  const idleThread = Effect.fn("test.idleThread")(function* <A, E>(
+  const idleThread = Effect.fn("test.idleThread")(function* (
     threadId: ThreadId,
-    during?: (run: OrchestrationV2Run) => Effect.Effect<A, E>,
+    during?: (run: OrchestrationV2Run) => Effect.Effect<unknown, Orchestrator.OrchestratorV2Error>,
   ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
