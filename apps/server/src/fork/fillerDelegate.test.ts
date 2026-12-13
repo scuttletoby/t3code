@@ -54,6 +54,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import * as SlotGate from "../slots/SlotGate.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
@@ -72,7 +73,7 @@ const world = (
   answers: ReadonlyArray<FillerDelegate.StartAnswer>,
   options: {
     readonly parentGone?: boolean;
-    readonly wake?: "sent" | "no_slot";
+    readonly wake?: "sent" | "held" | "failed";
     /** The start's wakes in order (the last repeats); one held run by default. */
     readonly startWakes?: ReadonlyArray<FillerDelegate.StartWake>;
     readonly existing?: ReadonlyArray<FillerDelegate.Existing>;
@@ -288,11 +289,13 @@ describe("a slot filler message to its parent", () => {
     }),
   );
 
-  it.effect("no slot, a gone parent or no text: refused, nothing sent", () =>
+  it.effect("no slot: held; a failed send, a gone parent or no text: refused", () =>
     Effect.gen(function* () {
-      const full = world([started], { wake: "no_slot" });
-      const a = yield* FillerDelegate.runFillerNotify(full.value, note);
-      expect(a.type === "refused" && a.code).toBe("slots_full");
+      const full = world([started], { wake: "held" });
+      expect(yield* FillerDelegate.runFillerNotify(full.value, note)).toEqual({ type: "held" });
+      const failed = world([started], { wake: "failed" });
+      const f = yield* FillerDelegate.runFillerNotify(failed.value, note);
+      expect(f.type === "refused" && f.code).toBe("orchestration_error");
       const gone = world([started], { parentGone: true });
       const b = yield* FillerDelegate.runFillerNotify(gone.value, note);
       expect(b.type === "refused" && b.code).toBe("parent_missing");
@@ -355,6 +358,8 @@ interface Store {
   earlier?: ReadonlyArray<Record<string, unknown>>;
   /** T3 refuses to release a held run (the parent's account was switched off). */
   releaseRefused?: boolean;
+  /** This many dispatches fail before anything is stored. */
+  dispatchFails?: number;
   /** The next wake is stored, then its dispatch fails. */
   wakeFailsLate?: boolean;
   /** Runs inside each delegate_task call, before its answer. */
@@ -373,6 +378,8 @@ interface Store {
   memory?: Record<string, unknown>;
   /** The environment ids t3_environment_read was asked for, in order. */
   memoryAsked?: Array<string>;
+  /** The slot gate (only with `layerGate`) refuses every ask while true. */
+  slotsFull?: boolean;
   /** Optional resolved selection returned by delegate_task and stored on the subagent record. */
   resolved?: {
     readonly driver?: string;
@@ -445,6 +452,10 @@ const layerStore = (store: Store) =>
         } as never),
       dispatch: (command) =>
         Effect.suspend(() => {
+          if ((store.dispatchFails ?? 0) > 0) {
+            store.dispatchFails = store.dispatchFails! - 1;
+            return Effect.fail("store down" as never);
+          }
           store.dispatched.push(command);
           const runs = (store.runs ??= []);
           if (command.type === "prepared-run.release" || command.type === "prepared-run.fail") {
@@ -500,6 +511,24 @@ const layerStore = (store: Store) =>
         ),
     }),
   );
+
+/** A slot gate that refuses while `store.slotsFull`, else gives a slot. */
+const layerGate = (store: Store) =>
+  Layer.mock(SlotGate.SlotGate)({
+    acquire: () =>
+      Effect.sync(() =>
+        store.slotsFull === true
+          ? ({
+              type: "refuse",
+              message: "full",
+              refusal: { type: "unread", problem: "timeout" },
+            } as never)
+          : ({ type: "allow", token: "slot-token" } as never),
+      ),
+    started: () => Effect.void,
+    release: () => Effect.void,
+    leave: () => Effect.void,
+  });
 
 /**
  * The MCP server's delegate_task, in its real order: refused while the parent has no run (checked before its own
@@ -1268,6 +1297,156 @@ describe("the slot filler routes in the server's router", () => {
   );
 });
 
+describe("a message to the parent while every agent slot is taken", () => {
+  it.effect("is held on disk, answered sent, and sent once when a slot frees", () =>
+    provided(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          slotsFull: true,
+        };
+        const server = yield* serveWith(
+          Layer.merge(layerStore(store), layerGate(store)),
+          fakeMcp(store),
+        );
+        const note = { parentThreadId: parentId, requestId: "alert-1", text: "[kit] m: drift" };
+        const first = yield* server.notify(operate, note);
+        expect(first.status).toBe(200);
+        expect(JSON.parse(first.text)).toEqual({ state: "sent", held: true });
+        // Asked again (a client retry): still the one held message, nothing dispatched.
+        expect(JSON.parse((yield* server.notify(operate, note)).text)).toEqual({
+          state: "sent",
+          held: true,
+        });
+        expect(wakesOf(store)).toEqual([]);
+        expect(JSON.parse(yield* fs.readFileString(file)).wakes).toHaveLength(1);
+
+        store.slotsFull = false;
+        // Its send fails: still held, as the sender was told, and sent at a later pass.
+        store.dispatchFails = 1;
+        yield* TestClock.adjust("5 seconds");
+        expect(wakesOf(store)).toEqual([]);
+        expect(JSON.parse(yield* fs.readFileString(file)).wakes).toHaveLength(1);
+        yield* TestClock.adjust("5 seconds");
+        expect(wakesOf(store)).toHaveLength(1);
+        expect(wakesOf(store)[0]).toMatchObject({
+          threadId: parentId,
+          text: "[kit] m: drift",
+          dispatchMode: { type: "queue_after_active" },
+        });
+        // Sent: a retry of it now is answered from its receipt, never sent twice.
+        expect(JSON.parse((yield* server.notify(operate, note)).text)).toEqual({ state: "sent" });
+        yield* TestClock.adjust("5 seconds");
+        expect(wakesOf(store)).toHaveLength(1);
+      }),
+    ),
+  );
+
+  const fullStore = (): Store => ({
+    shell: { activeRunId: null },
+    dispatched: [],
+    calls: [],
+    slotsFull: true,
+  });
+  const serveFull = (store: Store) =>
+    serveWith(Layer.merge(layerStore(store), layerGate(store)), fakeMcp(store));
+  const noteOf = (requestId: string) => ({ parentThreadId: parentId, requestId, text: requestId });
+
+  it.effect.each([
+    { name: "written", broken: (file: string) => `${file}.tmp` },
+    { name: "read", broken: (file: string) => file },
+  ])("a held file that cannot be $name: 503, nothing kept or claimed", ({ broken }) =>
+    provided(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        // A folder in its place fails the write or the read on every system, for root too.
+        yield* fs.makeDirectory(broken(file), { recursive: true });
+        const store = fullStore();
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const server = yield* serveFull(store);
+            const answer = yield* server.notify(operate, noteOf("alert-1"));
+            expect(answer.status).toBe(503);
+            expect(JSON.parse(answer.text)).toMatchObject({
+              state: "refused",
+              code: "orchestration_error",
+            });
+          }),
+        );
+        yield* fs.remove(broken(file), { recursive: true });
+        // Asked again, as a 503 tells its sender to: held now, and sent once after a restart.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const server = yield* serveFull(store);
+            const answer = yield* server.notify(operate, noteOf("alert-1"));
+            expect(JSON.parse(answer.text)).toEqual({ state: "sent", held: true });
+          }),
+        );
+        store.slotsFull = false;
+        yield* serveFull(store);
+        yield* TestClock.adjust("0 seconds");
+        expect(wakesOf(store)).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("a restart sends what was held once, in order; an archived parent's is dropped", () =>
+    provided(
+      Effect.gen(function* () {
+        const store = fullStore();
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const server = yield* serveFull(store);
+            for (const id of ["alert-1", "alert-2"])
+              expect((yield* server.notify(operate, noteOf(id))).status).toBe(200);
+          }),
+        );
+        const archived: Store = { ...fullStore(), slotsFull: false };
+        archived.shell = { activeRunId: null, archived: true };
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const heldText = yield* fs.readFileString(file);
+
+        store.slotsFull = false;
+        yield* Effect.scoped(serveFull(store).pipe(Effect.andThen(TestClock.adjust("0 seconds"))));
+        const texts = () => wakesOf(store).map((wake) => (wake as { text: string }).text);
+        expect(texts()).toEqual(["alert-1", "alert-2"]);
+        yield* Effect.scoped(serveFull(store).pipe(Effect.andThen(TestClock.adjust("0 seconds"))));
+        expect(texts()).toEqual(["alert-1", "alert-2"]);
+
+        yield* fs.writeFileString(file, heldText);
+        yield* Effect.scoped(
+          serveFull(archived).pipe(Effect.andThen(TestClock.adjust("0 seconds"))),
+        );
+        expect(wakesOf(archived)).toEqual([]);
+        expect(JSON.parse(yield* fs.readFileString(file)).wakes).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("a request id T3 rejected for good: 503, never held for a later drop", () =>
+    provided(
+      Effect.gen(function* () {
+        const store = fullStore();
+        store.rejected = new Set([`slot-filler:wake:${parentId}:alert-1:0`]);
+        const server = yield* serveFull(store);
+        expect((yield* server.notify(operate, noteOf("alert-1"))).status).toBe(503);
+      }),
+    ),
+  );
+});
+
 // The held wake leans on T3's own deferred start: this pins it on the real orchestrator (no provider, no worker).
 describe("a slot filler start on the real orchestrator", () => {
   const instanceId = ProviderInstanceId.make("codex");
@@ -1279,17 +1458,24 @@ describe("a slot filler start on the real orchestrator", () => {
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("no provider process needed"),
   } as ProviderAdapter.ProviderAdapterV2["Service"];
-  const layerReal = Layer.mergeAll(
-    CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-    ProjectionStore.layer.pipe(
-      Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
-    ),
-    ProviderReplayHarness.layerWithRegistry(
-      { name: "filler-held-wake" },
-      ProviderAdapterRegistry.layerFromAdapters([adapter]),
-      { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
-    ),
-  );
+  type Projections = ProjectionStore.ProjectionStoreV2["Service"];
+  const layerRealWith = (wrapProjectionStore?: (store: Projections) => Projections) =>
+    Layer.mergeAll(
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      ProjectionStore.layer.pipe(
+        Layer.provide(Layer.merge(SqlitePersistence.layerMemory, NodeCrypto.layer)),
+      ),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "filler-held-wake" },
+        ProviderAdapterRegistry.layerFromAdapters([adapter]),
+        {
+          databaseLayer: SqlitePersistence.layerMemory,
+          runEffectWorker: false,
+          ...(wrapProjectionStore === undefined ? {} : { wrapProjectionStore }),
+        },
+      ),
+    );
+  const layerReal = layerRealWith();
 
   const creation = { createdBy: "user", creationSource: "web" } as const;
   const runsOf = (threadId: ThreadId) =>
@@ -1345,10 +1531,12 @@ describe("a slot filler start on the real orchestrator", () => {
   const serveReal = Effect.fn("test.serveReal")(function* (
     sent: Array<OrchestrationV2ServerCommand>,
     mcp: FillerDelegate.FillerMcp,
+    gate: Layer.Layer<never> = Layer.empty,
   ) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     return yield* serveWith(
       Layer.mergeAll(
+        gate,
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: orchestrator.getThreadShell,
           getThreadRecords: orchestrator.getThreadRecords,
@@ -1521,4 +1709,67 @@ describe("a slot filler start on the real orchestrator", () => {
         }).pipe(Effect.provide(layerReal)),
       ),
   );
+
+  it.effect("a held alert whose send meets one failed read is delivered exactly once", () => {
+    // Read only while T3 plans a message: T3 then stores a "rejected" receipt for the command.
+    const reads = { failNext: 0 };
+    const layerFailing = layerRealWith((store) => ({
+      ...store,
+      getNextTurnItemOrdinal: (threadId) =>
+        Effect.suspend(() => {
+          if (reads.failNext === 0) return store.getNextTurnItemOrdinal(threadId);
+          reads.failNext -= 1;
+          return Effect.fail(
+            new ProjectionStore.ProjectionStoreReadError({ threadId, cause: "database is locked" }),
+          );
+        }),
+    }));
+    return provided(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        yield* idleThread(parentId);
+        const slots: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          slotsFull: true,
+        };
+        const sent: Array<OrchestrationV2ServerCommand> = [];
+        const server = yield* serveReal(
+          sent,
+          { callTool: () => Effect.die("nothing is asked") },
+          layerGate(slots),
+        );
+        const note = { parentThreadId: parentId, requestId: "alert-1", text: "[kit] m: drift" };
+        const ask = server
+          .notify(operate, note)
+          .pipe(Effect.map((answer) => JSON.parse(answer.text)));
+        const delivered = orchestrator
+          .getThreadRecords(parentId, ["messages"])
+          .pipe(
+            Effect.map(({ messages }) => messages.filter((message) => message.text === note.text)),
+          );
+        expect(yield* ask).toEqual({ state: "sent", held: true });
+
+        slots.slotsFull = false;
+        reads.failNext = 1;
+        yield* TestClock.adjust("5 seconds");
+        expect(reads.failNext).toBe(0);
+        expect(sent).toHaveLength(1);
+        const receipt = yield* receipts.getByCommandId(sent[0]!.commandId);
+        expect(Option.getOrThrow(receipt).status).toBe("rejected");
+        expect(yield* delivered).toEqual([]);
+        const askedMeanwhile = yield* ask;
+
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* delivered).toHaveLength(1);
+        expect(askedMeanwhile).toEqual({ state: "sent", held: true });
+        // Later passes, and the same request again, send no second one.
+        yield* TestClock.adjust("1 minute");
+        expect(yield* ask).toEqual({ state: "sent" });
+        expect(yield* delivered).toHaveLength(1);
+      }).pipe(Effect.provide(layerFailing)),
+    );
+  });
 });
