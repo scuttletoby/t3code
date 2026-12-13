@@ -19,11 +19,11 @@ GitHub's merge commit), so a moved base changes only the digests of the parts wh
     check_record.py compare  --selected A --full B
     check_record.py affected --config C --base B [--head H] [--fast]
 
-write and plan never fail their step for a reason about the change: write prints why it wrote no record (a missing
-record later means "run"), plan answers "run every part" with the reason. Exit 2 is a usage error, compare exits 1
-when the selection missed a failure the full run found. Python standard library only.
+write and plan never fail their step for a reason about the change: write prints why it wrote no record and removes an
+older one at --out (a missing record later means "run"), plan answers "run every part" with the reason. Exit 2 is a
+usage error, compare exits 1 when the selection missed a failure the full run found. Python standard library only.
 """
-import argparse, calendar, hashlib, json, os, re, subprocess, sys, tempfile, time
+import argparse, calendar, hashlib, json, math, os, re, subprocess, sys, tempfile, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'git-clean'))
@@ -52,6 +52,12 @@ PART_KEYS = {'inputs', 'after', 'tools', 'always', 'fast', 'command', 'why'}
 
 class Unsure(Exception):
     """Something this run cannot prove: every part runs, with this reason."""
+
+
+def one_line(text):
+    """`text` for the log or a step output. A reason quotes the record, which a pull request may have written: a line
+    break in it would start a new line of $GITHUB_OUTPUT, so a `reuse=` of its own."""
+    return ' '.join(str(text).encode('utf-8', 'replace').decode().splitlines())
 
 
 def git(repo, *args):
@@ -103,7 +109,7 @@ def read_config(repo, base, path):
     try:
         blob = git(repo, 'rev-parse', '--verify', '-q', f'{base}:{path}').decode().strip()
         cfg = json.loads(git(repo, 'cat-file', 'blob', blob))
-    except (Unsure, ValueError) as e:
+    except (Unsure, ValueError, RecursionError) as e:
         raise Unsure(f'no readable config {path} on the base {base[:12]} ({e})')
     if not isinstance(cfg, dict) or cfg.get('version') != 1 or set(cfg) - CONFIG_KEYS:
         raise Unsure(f'config {path}: version is not 1, or unknown keys {sorted(set(cfg) - CONFIG_KEYS) if isinstance(cfg, dict) else ""}')
@@ -112,6 +118,12 @@ def read_config(repo, base, path):
             raise Unsure(f'config {path}: no {key}')
     if not isinstance(cfg.get('enabled', True), bool):
         raise Unsure(f'config {path}: enabled is {cfg["enabled"]!r}, not true or false')
+    max_age, fresh = cfg.get('max_age_hours', 24), cfg.get('fresh_events', ['schedule'])
+    # NaN and Infinity are no JSON, but Python reads them, and nothing is ever older than either
+    if type(max_age) not in (int, float) or (type(max_age) is float and not math.isfinite(max_age)):
+        raise Unsure(f'config {path}: max_age_hours is {max_age!r}, not a finite number')
+    if not isinstance(fresh, list) or not all(isinstance(s, str) for s in fresh):
+        raise Unsure(f'config {path}: fresh_events is {fresh!r}, not a list of event names')
     parts = cfg.get('parts')
     if not isinstance(parts, dict) or not parts:
         raise Unsure(f'config {path}: no parts')
@@ -208,7 +220,7 @@ def read_json(path, what):
         with open(path, 'rb') as f:
             raw = f.read()
         return raw, json.loads(raw)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         raise Unsure(f'{what} {path} is not readable JSON ({type(e).__name__})')
 
 
@@ -220,7 +232,7 @@ def run_facts(run):
                  'head_sha': str(run['head_sha']), 'repo': str(run['repository']['full_name']),
                  'head_repo': str(run['head_repository']['full_name']),
                  'created_at': str(run['created_at'])}
-    except (KeyError, TypeError, ValueError) as e:
+    except (KeyError, TypeError, ValueError, OverflowError) as e:
         raise Unsure(f'the run JSON lacks a field ({type(e).__name__}: {e})')
     if not SHA.fullmatch(facts['head_sha']):
         raise Unsure('the run JSON has no head_sha')
@@ -269,13 +281,14 @@ def build_record(a, repo):
     unknown = sorted((set(results) | set(coverage)) - set(cfg['parts']))
     if unknown:
         raise Unsure(f'parts the config does not name: {unknown}')
-    now = digests(cfg, a.config, files)
+    now, tools = digests(cfg, a.config, files), pairs(a.tool, '--tool')
     parts = {}
     for name, result in results.items():
         cov = coverage.get(name, 'full')
         if result not in RESULTS or cov not in COVERAGE:
             raise Unsure(f'part {name}: result {result!r} or coverage {cov!r} is not one this knows')
         parts[name] = {'digest': now[name], 'result': result, 'coverage': cov, 'artifacts': {},
+                       'tools': {t: tools[t] for t in cfg['parts'][name].get('tools', []) if t in tools},
                        'created_at': facts['created_at']}
     for name, rels in artifact_pairs(a.artifact).items():
         if name not in parts:
@@ -291,7 +304,7 @@ def build_record(a, repo):
     return {'kind': KIND, 'version': VERSION, 'repo': cfg['repo'], 'workflow': cfg['workflow'],
             'run_id': facts['id'], 'run_attempt': facts['attempt'], 'event': facts['event'],
             'head': head, 'base': base, 'tested': tested, 'tree': commit_tree(repo, tested),
-            'config_blob': cfg_blob, 'tools': dict(sorted(pairs(a.tool, '--tool').items())),
+            'config_blob': cfg_blob, 'tools': dict(sorted(tools.items())),
             'parts': dict(sorted(parts.items()))}, sorted(carried)
 
 
@@ -299,23 +312,45 @@ def commit_tree(repo, sha):
     return git(repo, 'rev-parse', '--verify', '-q', f'{sha}^{{tree}}').decode().strip()
 
 
+def malformed(entry):
+    """The field of a record's or a plan's entry that is not what `write` and `plan` put there, or None."""
+    if not isinstance(entry.get('artifacts', {}), dict):
+        return 'artifacts'
+    if not isinstance(entry.get('tools', {}), dict):
+        return 'tools'
+    if 'reused_from' in entry:
+        source = entry['reused_from']
+        if not isinstance(source, dict) or any(type(source.get(k)) is not int for k in ('run_id', 'run_attempt')):
+            return 'reused_from'
+    return None
+
+
 def carry(a, tested, now, results):
     """Parts this run reused (its plan) carry their earlier result into this record, so a result made on a pull
     request reaches the train, main and the release. Only when this run did not run the part itself and the digest
-    on this tested commit is still the one the plan reused. `created_at` stays the start of the run that really ran
-    the part, so carrying a result never makes it younger. A plan for another commit (a file left by an earlier run)
-    carries nothing."""
-    _, plan = read_json(a.plan, 'plan')
-    if not isinstance(plan, dict) or plan.get('candidate') != tested:
-        print(f'::warning title=check-record::the plan {a.plan} is not for {tested[:12]}: nothing is carried')
+    on this tested commit is still the one the plan reused. `created_at` and `tools` stay those of the run that really
+    ran the part, so carrying a result makes it neither younger nor a result of this run's tools. A plan that is
+    missing, broken or for another commit (a file left by an earlier run) carries nothing, and a malformed entry is left
+    out: the parts this run ran are recorded all the same."""
+    try:
+        _, plan = read_json(a.plan, 'plan')
+    except Unsure as e:
+        print(f'::warning title=check-record::{one_line(e)}: nothing is carried')
+        return {}
+    if not isinstance(plan, dict) or plan.get('candidate') != tested or not isinstance(plan.get('reuse'), dict):
+        print(f'::warning title=check-record::the plan {a.plan} is no plan for {tested[:12]}: nothing is carried')
         return {}
     out = {}
-    for name, entry in (plan.get('reuse') or {}).items():
+    for name, entry in plan['reuse'].items():
         if name in results or name not in now or not isinstance(entry, dict) or entry.get('digest') != now[name]:
             continue
+        odd = malformed(entry) or (None if 'reused_from' in entry else 'reused_from')
+        if odd:
+            print(f'::warning title=check-record::the plan has no readable {odd} for {name}: it is not carried')
+            continue
         out[name] = {'digest': now[name], 'result': 'success', 'coverage': 'full',
-                     'artifacts': dict(entry.get('artifacts') or {}),
-                     'created_at': entry.get('created_at'), 'reused_from': entry.get('reused_from')}
+                     'artifacts': entry.get('artifacts', {}), 'tools': entry.get('tools', {}),
+                     'created_at': entry.get('created_at'), 'reused_from': entry['reused_from']}
     return out
 
 
@@ -326,7 +361,14 @@ def cmd_write(a, repo):
     try:
         record, carried = build_record(a, repo)
     except Unsure as e:
-        print(f'::warning title=check-record::no record written: {e}')
+        print(f'::warning title=check-record::no record written: {one_line(e)}')
+        try:
+            os.unlink(a.out)   # an older run's record: a caller that uploads --out must not publish it as this run's
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            print(f'::error title=check-record::the older record {a.out} cannot be removed ({type(err).__name__})')
+            return 1
         return 0
     data = (json.dumps(record, indent=1, sort_keys=True) + '\n').encode()
     write_atomic(a.out, data)
@@ -344,7 +386,7 @@ def check_record_shape(rec):
     if rec.get('version') != VERSION:
         raise Unsure(f'the record is version {rec.get("version")!r}, this reads {VERSION}: an old record')
     for key in ('head', 'base', 'tested', 'tree'):
-        if not SHA.fullmatch(str(rec.get(key))):
+        if not isinstance(rec.get(key), str) or not SHA.fullmatch(rec[key]):
             raise Unsure(f'the record has no {key}')
     if not isinstance(rec.get('parts'), dict) or not isinstance(rec.get('tools'), dict):
         raise Unsure('the record has no parts or tools')
@@ -356,12 +398,22 @@ def age_problem(created_at, cfg, now_s):
         created = calendar.timegm(time.strptime(created_at, '%Y-%m-%dT%H:%M:%SZ'))
     except (TypeError, ValueError):
         return f'has no readable created_at ({created_at!r})'
-    max_age = cfg.get('max_age_hours', 24)
+    max_age = cfg.get('max_age_hours', 24)   # a finite number (read_config)
     if created > now_s + 300:
         return f'says it started at {created_at}, later than now'
-    if not isinstance(max_age, (int, float)) or isinstance(max_age, bool) or now_s - created > max_age * 3600:
+    if (now_s - created) / 3600 > max_age:
         return f'started {int((now_s - created) / 3600)} h ago, over max_age_hours {max_age}'
     return None
+
+
+def fork_point(repo, base, head):
+    """The newest commit of the base branch that `head` contains: the merge base while the pull request is open. Once it
+    has landed, the plain merge base is `head` itself, which would compare the head with itself; so only the base's
+    first parents count, what the branch was before and after each merge. None: `head` contains no such commit."""
+    newer = git(repo, 'rev-list', '--first-parent', '--topo-order', base, '--not', head).decode().split()
+    if not newer:
+        return base
+    return next(iter(parents(repo, newer[-1])), None)
 
 
 def check_producer(repo, rec, facts, cfg, config, cfg_blob, base, now_s, record_sha256, raw):
@@ -399,6 +451,17 @@ def check_producer(repo, rec, facts, cfg, config, cfg_blob, base, now_s, record_
         if producer_digest(cfg, config, tree_files(repo, sha)) != trusted:
             return (f'the workflow or the files that write records ({sha[:12]}, {what}) differ from the base '
                     f'{base[:12]}')
+    # `tested` is the record's own word, and a pull request that changes the record writer can make it name a clean
+    # commit. So its head (GitHub's head_sha) is compared with where it left the base: neither comes from the record.
+    if facts['event'] in MERGE_EVENTS:
+        head = facts['head_sha']
+        fork = fork_point(repo, base, head)
+        if fork is None:
+            return f'the pull request head {head[:12]} contains no commit of the base branch'
+        if producer_digest(cfg, config, tree_files(repo, head)) != producer_digest(cfg, config,
+                                                                                   tree_files(repo, fork)):
+            return (f'the pull request changes the workflow or the files that write records ({head[:12]} against '
+                    f'{fork[:12]}, where it left the base)')
     return None
 
 
@@ -429,11 +492,15 @@ def plan(a, repo):
     run, reuse, reasons = [], {}, {}
     for name in names:
         part, entry = cfg['parts'][name], rec['parts'].get(name)
-        changed = [t for t in part.get('tools', []) if not tools.get(t) or tools[t] != rec['tools'].get(t)]
+        odd = malformed(entry) if isinstance(entry, dict) else None
+        ran_with = entry.get('tools', {}) if isinstance(entry, dict) and not odd else {}   # its own run's versions
+        changed = [t for t in part.get('tools', []) if not tools.get(t) or tools[t] != ran_with.get(t)]
         if part.get('always'):
             why = 'always runs (config: always)'
         elif not isinstance(entry, dict):
             why = 'not in the record'
+        elif odd:
+            why = f'its {odd} is malformed in the record'
         elif entry.get('result') != 'success':
             why = f'was {entry.get("result")} in run {rec["run_id"]}'
         elif entry.get('coverage') != 'full':
@@ -442,7 +509,7 @@ def plan(a, repo):
             why = 'its inputs changed'
         elif changed:
             why = 'a tool it uses differs or has no version: ' + ', '.join(
-                f'{t} {rec["tools"].get(t) or "none"} -> {tools.get(t) or "none"}' for t in changed)
+                f'{t} {ran_with.get(t) or "none"} -> {tools.get(t) or "none"}' for t in changed)
         elif any(d in run for d in part.get('after', [])):
             why = 'runs after ' + ', '.join(d for d in part.get('after', []) if d in run) + ', which runs'
         else:
@@ -452,29 +519,28 @@ def plan(a, repo):
             run.append(name)
             reasons[name] = why
         else:
-            source = entry.get('reused_from') or {'run_id': rec['run_id'], 'run_attempt': rec['run_attempt']}
-            reuse[name] = {'digest': entry['digest'], 'artifacts': entry.get('artifacts') or {},
+            source = entry.get('reused_from', {'run_id': rec['run_id'], 'run_attempt': rec['run_attempt']})
+            reuse[name] = {'digest': entry['digest'], 'artifacts': entry.get('artifacts', {}), 'tools': ran_with,
                            'created_at': entry['created_at'], 'reused_from': source}
-            reasons[name] = f'reused from run {source.get("run_id")}'
+            reasons[name] = f'reused from run {source["run_id"]}'
     return run, reuse, reasons
 
 
 def artifacts_problem(entry, folder):
-    kept = entry.get('artifacts') or {}
-    if not isinstance(kept, dict):
-        return 'its artifacts are malformed in the record'
-    for rel, digest in sorted(kept.items()):
+    for rel, digest in sorted(entry.get('artifacts', {}).items()):
         if not folder:
             return f'its artifact {rel} was not downloaded (no --artifacts)'
-        full = os.path.realpath(os.path.join(folder, rel))
-        if not full.startswith(os.path.realpath(folder) + os.sep):
-            return f'its artifact {rel} is outside the artifacts folder'
         try:
+            full = os.path.realpath(os.path.join(folder, rel))
+            if not full.startswith(os.path.realpath(folder) + os.sep):
+                return f'its artifact {rel} is outside the artifacts folder'
             with open(full, 'rb') as f:
                 if sha256_of(f.read()) != digest:
                     return f'its artifact {rel} differs from the one recorded (sha256)'
         except OSError:
             return f'its artifact {rel} is missing'
+        except ValueError:   # a NUL or half a surrogate pair in the path
+            return f'its artifact path {rel!r} is no path'
     return None
 
 
@@ -493,17 +559,17 @@ def cmd_plan(a, repo):
     try:
         run, reuse, reasons = plan(a, repo)
     except Unsure as e:   # no readable config on the base: nothing to name, so the caller runs every job
-        print(f'::warning title=check-record::{e}: every part runs')
+        print(f'::warning title=check-record::{one_line(e)}: every part runs')
         write_plan(a, repo, 'all', {}, {})   # over an older plan at --out, which write would carry from
         out_file(run='"all"', reuse='[]', reason=f'all: {e}')
         return 0
     write_plan(a, repo, run, reuse, reasons)
     for name in sorted(reasons):
-        print(f'{name}: {"reuse" if name in reuse else "run"}: {reasons[name]}')
+        print(f'{name}: {"reuse" if name in reuse else "run"}: {one_line(reasons[name])}')
     summary = (f'reuse {len(reuse)} of {len(reasons)} parts' if reuse
                else f'all: {next(iter(set(reasons.values())))}' if len(set(reasons.values())) == 1
                else f'run all {len(run)} parts')
-    print(summary)
+    print(one_line(summary))
     out_file(run=json.dumps(run), reuse=json.dumps(sorted(reuse)), reason=summary)
     return 0
 
@@ -531,8 +597,8 @@ def cmd_compare(a, _repo):
         print('check_record compare: the full record is no full run (selected, reused, cancelled, skipped or missing '
               f'parts: {", ".join(partial) or "all"})', file=sys.stderr)
         return 2
-    missed = sorted(n for n, p in full['parts'].items()
-                    if p.get('result') == 'failure' and (sel['parts'].get(n) or {}).get('result') != 'failure')
+    failed = {n for n, p in sel['parts'].items() if isinstance(p, dict) and p.get('result') == 'failure'}
+    missed = sorted(n for n, p in full['parts'].items() if p.get('result') == 'failure' and n not in failed)
     print(json.dumps({'missed': missed, 'parts': len(full['parts'])}, sort_keys=True))
     return 1 if missed else 0
 
@@ -560,7 +626,7 @@ def out_file(**values):
     if path:
         with open(path, 'a', encoding='utf-8') as f:
             for k, v in values.items():
-                f.write(f'{k}={v}\n')
+                f.write(f'{k}={one_line(v)}\n')
 
 
 def main(argv=None):
@@ -603,6 +669,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.cmd == 'plan' and a.now is None:
         a.now = time.time()
+    if a.cmd == 'plan' and not math.isfinite(a.now):
+        p.error('--now is no finite number')
     return {'write': cmd_write, 'plan': cmd_plan, 'compare': cmd_compare, 'affected': cmd_affected}[a.cmd](a, a.repo)
 
 

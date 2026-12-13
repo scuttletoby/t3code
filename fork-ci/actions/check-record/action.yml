@@ -12,7 +12,9 @@ inputs:
     required: false
     default: .github/check-record.json
   base:
-    description: The trusted base (pull_request on GitHub's merge commit HEAD^1; push to main the pushed commit).
+    description: >-
+      plan: the trusted branch (origin/main), never the candidate itself (github.sha on merge_group or a dispatch).
+      write: what the tested commit was built on (HEAD^1 of a merge commit, else an ancestor of the head).
     required: true
   head:
     description: "write: the head the run tested (a pull request's head sha)."
@@ -65,11 +67,13 @@ inputs:
     required: false
     default: .
   plan:
-    description: "write: this run's plan file (plan's out); the parts it reused are carried into the record."
+    description: "write: this run's plan file (plan's out); the parts it reused are carried into the record. A missing or broken one carries nothing."
     required: false
     default: ""
   out:
-    description: "The file to write: the record (write) or the plan (plan, optional)."
+    description: >-
+      The file to write: the record (write) or the plan (plan, optional). A write that refuses removes an older record
+      here, and its sha256 output is empty.
     required: false
     default: ""
 outputs:

@@ -21,7 +21,9 @@ files on the base, the head, the inputs, tools, coverage, age and artifacts) and
 Anything unclear runs. `compare` finds failures a selected run missed against a full run of the same tree; `affected`
 lists the parts a local change reaches, for a pre-push hook.
 
-**Upgrade**: nothing. To use it, add the project's config and the two steps (README of the action).
+**Upgrade**: nothing. To use it, add the project's config and the two steps (README of the action). A workflow that
+records a dispatch (a merge train) must run `write` from a pinned release commit, in a job that runs nothing from the
+tested commit.
 
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 

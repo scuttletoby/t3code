@@ -25,9 +25,11 @@ request cannot loosen its own rules. Then, in this order, any "no" means every p
    record of any other event, or a run whose head repository GitHub no longer names, is refused.
 4. **The workflow and the files that write records** (`producer`, default `^\.github/`, the workflow and the config
    always) are the same as at the base in two commits: the one the run's workflow came from (the merge commit for a
-   pull request, `head_sha` for every other event) and the one it tested, whose scripts and local actions it ran. A
-   pull request that edits the workflow, a script it runs or the config cannot vouch for its own results on the base,
-   and a train that tested such a change cannot either.
+   pull request, `head_sha` for every other event) and the one it tested, whose scripts and local actions it ran. For a
+   pull request they must also be the same at the run's `head_sha` as where that head left the base branch. Those two
+   commits come from GitHub and git, not from the record, so a pull request that edits the workflow, a script it runs
+   or the config cannot vouch for its own results, not even with a record that names a clean commit as the tested one.
+   For a train, this needs [a writer of its own](#what-the-record-writer-needs).
 5. The config is the one the record was written with (the same blob).
 
 Then, part by part, a part runs when:
@@ -43,20 +45,43 @@ Then, part by part, a part runs when:
   commit, so a moved base reruns only the parts whose inputs the base changed;
 - the run that really ran it started over `max_age_hours` ago, or the record does not say when (a carried result ages
   from its own run, not from the run that carried it);
-- a tool it names (`tools`) has another version than the record's, or an empty one (both sides pass the same
-  `name=version` lines);
+- a tool it names (`tools`) has another version than in the run that really ran it, or an empty one (both sides pass the
+  same `name=version` lines);
 - a part it runs `after` runs;
 - an artifact it kept is not under `--artifacts` with the recorded sha256.
 
-Anything unreadable (no config on the base, a broken record, a git error) is "every part runs", with the reason.
+Anything unreadable (no config on the base, a broken record, a git error, a commit this checkout does not have) is
+"every part runs", with the reason. One malformed part in a record runs; the others are still checked on their own.
+
+## What the record writer needs
+
+Everything in a record but the run's own fields is the word of the code that wrote it. `plan` can check that word for a
+pull request, a push and a merge group, whose `head_sha` GitHub reports. It cannot for a **dispatch** (a merge train):
+the run JSON does not say what a dispatch tested, so a writer that ran from the tested commit could name any other one.
+So a workflow that writes records on `workflow_dispatch` **must**:
+
+- run `command: write` in a job of its own, which checks out the repository only for its git objects and runs nothing
+  from the tested commit: no script, no local action (`uses: ./…`), no install step;
+- pin this action there to a release commit by its full SHA, never a path of the checkout. Listing the action's folder
+  in `producer` does not replace that;
+- take the results from `needs.<job>.result` and the tested commit from the dispatch's own input or the trusted job
+  that made the merge, not from an output or file of a job that ran the tested commit;
+- publish the `sha256` from that same job.
+
+Without these, do not give a dispatch's record to `plan`.
+
+Known limit: the run JSON does not reliably say which branch a pull request run merged into. A pull request **into a
+branch other than the trusted one** takes its workflow from that branch, so the caller must not give such a run's
+record to `plan`.
 
 ## Carrying results forward
 
 A run that reused parts passes its plan file to `write` (`plan` input). The record then carries each reused part, with
-`reused_from` naming the run that really ran it and `created_at` the start of that run, as long as its digest on this
-run's tested commit is still the one the plan reused. So a result made on a pull request reaches the merge train, the
-push to main and the release, and each one checks it again against its own base, until the result is `max_age_hours`
-old. A plan names the commit it was made for: `write` carries nothing from a plan for another commit.
+`reused_from` naming the run that really ran it, `created_at` the start of that run and `tools` its tool versions, as
+long as its digest on this run's tested commit is still the one the plan reused. So a result made on a pull request
+reaches the merge train, the push to main and the release, and each one checks it again against its own base, until the
+result is `max_age_hours` old. A plan names the commit it was made for: `write` carries nothing from a plan for another
+commit, or from one that is missing or broken, and still records the parts this run ran.
 
 ## Selection against full runs
 
@@ -96,8 +121,9 @@ A pre-push hook can run those first. Its answer is advice for the machine: CI ne
 ```
 
 `inputs`, `shared` and `producer` are Python regular expressions (`re.search` on each repository path). Unknown keys,
-an `after` that names no part, an `enabled` that is not `true` or `false`, or a circle of `after`s are config errors:
-every part runs. Any change of the config makes the next run full.
+an `after` that names no part, an `enabled` that is not `true` or `false`, a `max_age_hours` that is no finite number, a
+`fresh_events` that is no list of names, or a circle of `after`s are config errors: every part runs. Any
+change of the config makes the next run full.
 
 ## Usage
 
@@ -111,13 +137,16 @@ jobs:
     steps:
       - uses: actions/checkout@<sha> # the default ref: on pull_request GitHub's merge commit
         with: { fetch-depth: 0 }
-      # The caller's half: find the newest record of this head or tree, download it with the run JSON, and read the
-      # sha256 its run published (for instance in the result job's last step name). Nothing found: leave them empty.
+      # The caller's half: find the newest record of this head or tree, download it with the run JSON, read the sha256
+      # its run published (for instance in the result job's last step name), and fetch the record's tested commit and
+      # the run's head_sha when the checkout lacks them. Nothing found: leave them empty.
       - id: plan
         uses: scuttletoby/t3code/fork-ci/actions/check-record@<release sha> # ci/vN
         with:
           command: plan
-          base: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.sha }}
+          # The trusted branch itself, on every event. Never github.sha: on merge_group, or a dispatch of a feature
+          # branch, that is the candidate, which would bring its own config and be compared with itself.
+          base: origin/main
           record: ${{ steps.find.outputs.record }}
           record-sha256: ${{ steps.find.outputs.sha256 }}
           run-json: ${{ steps.find.outputs.run_json }}
@@ -131,20 +160,28 @@ jobs:
 
 Always test "is it in `reuse`", never "is it in `run`": a failed or skipped plan leaves `reuse` empty, and empty means
 run. At the end, `command: write` with `head`, `base`, the run's own run JSON, one `part=<needs.<job>.result>` line
-per part that ran, and `plan: plan.json`, gives the record and its `sha256` output.
+per part that ran, and `plan: plan.json`, gives the record and its `sha256` output. Its `base` is the one the tested
+commit was built on: `HEAD^1` for a merge commit, else an ancestor of the head. Upload the record only when that output
+is not empty.
 
 ## State
 
 - **Run again:** the same inputs write the same bytes, and the same record plans the same way. A record reads no
   clock: its start times are the runs' `created_at`, from their run JSON.
 - **Stopped half-way:** the record and the plan are written to a temporary file and renamed, so a stop leaves the old
-  file or none. A record cut short on download is unreadable, so every part runs.
+  file or none. A record cut short on download is unreadable, so every part runs. `write` without a readable plan
+  records what this run ran and carries nothing.
+- **Refused:** a `write` that cannot prove its record removes an older one at `out`, so no caller uploads that as this
+  run's. When it cannot remove it, the step fails.
 - **Old or empty:** no record, an empty one, another version, a run over `max_age_hours`, or another config: every
-  part runs. So does a part whose record entry has no `created_at`.
+  part runs. So does a part whose record entry has no `created_at`, or that names a tool and has no `tools`.
+- **Forged or odd:** a record that is not the one its run published, or whose pull request changed the writer, reuses
+  nothing. A value of the wrong type is a reason to run, not a crash, and text from a record is put on one line, so it
+  cannot write a step output of its own.
 
 ## Tests
 
 [check_record.test.py](check_record.test.py) builds real commits (a base, a head, GitHub's merge commit) and replays a
 re-label, a cancelled run, a moved base, a dispatch whose `head_sha` is not what it tested, a partly green run, a
-changed script (in the candidate, and in what a train tested), the carry from a pull request to main and its age, and
-the state questions above.
+changed script (in the candidate, in what a train tested, and in a pull request whose record names another commit), the
+carry from a pull request to main with its age and tools, and the state questions above.
