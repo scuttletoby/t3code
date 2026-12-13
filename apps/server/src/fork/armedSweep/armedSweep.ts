@@ -331,9 +331,9 @@ export const makeSweep = (world: ArmedWorld) => {
         }
         if ((perHead.get(head) ?? 0) >= settings.maxWakesPerHead) {
           rows.push({ ...row, wake: "capped" });
-          // A last wake the cap holds is never sent: nothing more to follow.
-          finals.delete(pull.id);
-          delete tracked[pull.id];
+          // A last wake the cap holds is never sent: nothing more to follow. Any other is still
+          // followed as it was judged, so its pushed heads (the loop check's history) are kept.
+          if (finals.delete(pull.id)) delete tracked[pull.id];
           continue;
         }
         if (owner.type === "none") {
