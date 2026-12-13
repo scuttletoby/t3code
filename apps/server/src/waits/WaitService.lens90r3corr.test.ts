@@ -12,7 +12,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import type { WaitDelivery } from "./WaitDelivery.ts";
 import type { WaitJudges } from "./WaitJudges.ts";
 import * as WaitService from "./WaitService.ts";
-import { memoryFileSystem } from "./WaitService.testkit.ts";
+import { MEMORY_ROOT, memoryFileSystem } from "./WaitService.testkit.ts";
 import { WAIT_STORE_FILE } from "./WaitStore.ts";
 
 const NOW = Date.parse("2026-11-14T12:00:00.000Z");
@@ -21,8 +21,8 @@ const PROJECT = ProjectId.make("project-a");
 
 const ON = { waitFor: { enabled: true } } as const;
 // Adapted: the store lives in memory, so no real write is still running when the clock moves.
-const filePath = `/waits/state/${WAIT_STORE_FILE}`;
-const watched = (name: string) => `/waits/${name}`;
+const filePath = `${MEMORY_ROOT}/state/${WAIT_STORE_FILE}`;
+const watched = (name: string) => `${MEMORY_ROOT}/${name}`;
 
 /** A record as an earlier run wrote it. */
 const record = (overrides: Record<string, unknown> = {}) => ({

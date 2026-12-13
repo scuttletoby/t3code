@@ -34,7 +34,7 @@ import type { WaitDelivery } from "./WaitDelivery.ts";
 import type { WaitJudge } from "./WaitJudges.ts";
 import { makePrJudge } from "./WaitPrJudge.ts";
 import * as WaitService from "./WaitService.ts";
-import { memoryFileSystem } from "./WaitService.testkit.ts";
+import { MEMORY_ROOT, memoryFileSystem } from "./WaitService.testkit.ts";
 import { WAIT_STORE_FILE } from "./WaitStore.ts";
 
 const NOW = Date.parse("2026-11-15T12:00:00.000Z");
@@ -872,7 +872,7 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         yield* TestClock.setTime(NOW);
         host.prs.set("acme/widgets#7", { state: "open", headSha: HEAD_A });
         // In memory, so every write answers at once while the test clock moves.
-        const filePath = `/waits/${WAIT_STORE_FILE}`;
+        const filePath = `${MEMORY_ROOT}/${WAIT_STORE_FILE}`;
         const memoryFs = yield* FileSystem.FileSystem;
         const writing = yield* Deferred.make<void>();
         const pinned = yield* Deferred.make<void>();
@@ -881,7 +881,7 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         const fs: FileSystem.FileSystem = {
           ...memoryFs,
           rename: (from, to) =>
-            armed && to === filePath
+            armed && to.endsWith(WAIT_STORE_FILE)
               ? Effect.gen(function* () {
                   armed = false;
                   yield* Deferred.succeed(writing, undefined);

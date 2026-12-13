@@ -9,6 +9,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   type ServerSettings,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -77,7 +78,7 @@ const layout = Effect.gen(function* () {
 });
 
 const problemOf = (next: ServerSettings, current: ServerSettings = withCommand(undefined)) =>
-  handoffCommandSaveProblem(current, next, "linux");
+  handoffCommandSaveProblem(current, next, HostProcess.Platform.defaultValue());
 
 describe("handoff command save check (#785)", () => {
   it.effect("takes a program and script outside any checkout, and other arguments", () =>

@@ -126,7 +126,8 @@ describe("HandoffAccountMoves", () => {
           // The file's place is a folder: the rename onto it fails.
           yield* fs.makeDirectory(file, { recursive: true });
           const moves = yield* store();
-          const failed = yield* Effect.flip(moves.keep(one, move(NOW_MS)));
+          // Windows waits between tries at a rename that is refused, so this needs a clock that moves.
+          const failed = yield* Effect.flip(moves.keep(one, move(NOW_MS))).pipe(TestClock.withLive);
           expect(failed).toContain("could not be written");
         }),
       ),
