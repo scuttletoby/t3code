@@ -7,11 +7,10 @@ const path = require("node:path");
 
 const root = path.resolve(__dirname, "../..");
 
-// download: the key names the tool's version. output (built here): the key hashes the lockfiles, every restore key
-// keeps that hash, it ends with the commit (exact ones: names only their inputs, has no restore key and is saved only
-// on a miss), and it is saved under the key the job restored. `events`: it saves only with actions/cache/save, after
-// every earlier step passed (no failed run writes it), and its if: names the events it saves on, only these. A pull
-// request's save is safe: GitHub keeps it for that pull request's merge ref, so neither main nor another one reads it.
+// download: the key names the tool's version. output (built here): the key hashes the lockfiles, restore keys keep that
+// hash, it ends with the commit (exact: inputs only, no restore key) and is saved under the key the job restored.
+// events: saved only after every earlier step passed, on only these. A pull request's save is its own: GitHub keeps
+// it for that pull request's merge ref, so neither main nor another pull request reads it.
 const FAMILIES = [
   { prefix: "electron-", kind: "download" },
   { prefix: "playwright-chromium-shell-", kind: "download" },

@@ -833,7 +833,10 @@ class RealMap(unittest.TestCase):
         self.assertIsNone(self.pick(self.cfg, [entry]))
 
     def test_an_app_change_picks_no_tooling_test_but_the_grep_of_all_app_code(self):
-        self.assertEqual(self.pick(self.cfg, ['apps/web/src/main.tsx']), ['.github/scripts/fork-owned-reads.test.py'])
+        for changed in ('apps/web/src/main.tsx', 'apps/server/src/slots/SlotGate.ts', 'packages/contracts/src/index.ts'):
+            with self.subTest(changed=changed):
+                self.assertIn(changed, self.tracked)
+                self.assertEqual(self.pick(self.cfg, [changed]), ['.github/scripts/fork-owned-reads.test.py'])
 
     def test_the_agent_slots_count_file_picks_the_agent_slots_test(self):
         # Round 1 of #1401: agent-slots.test.py reads it; the map lacked it (now the trace check finds such a miss).

@@ -1017,7 +1017,6 @@
         ".github/fork-seams.json",
         ".gitignore",
         "README.md",
-        "apps/server/**",
         "docs/fork/**",
         "fork-ci/actions/head-check/**",
         "fork-ci/actions/pr-queue/**",
