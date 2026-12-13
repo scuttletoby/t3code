@@ -122,6 +122,12 @@ class Scorecard(unittest.TestCase):
         self.assertEqual([self.changes['1']['milestones'][k] for k in ('released', 'verified')], [t(10, 1), t(10, 4)])
         self.assertEqual(self.changes['1']['elapsed_s'], 52 * 3600)
 
+    def test_a_release_cancelled_after_two_released_rows_releases_nothing(self):
+        self.rows('events', [ev('accepted', t(8), 1), ev('merged', t(9), 1, revision='m1')])
+        self.rows('releases', [ev('released', t(10, 1), release='r1', changes=[1]), ev('released', t(10, 2), release='r1'),
+                               ev('release_cancelled', t(10, 3), release='r1')])
+        self.assertEqual(self.card()['states'], {'merged_not_released': 1})
+
     def test_agent_tokens_by_provider_and_a_silent_provider_is_a_gap(self):
         self.card_config['providers'] = ['codex', 'grok']
         self.rows('events', [ev('linked', t(10), 1, run='th-r1'), ev('linked', t(10), 1, run='r2'),
@@ -245,6 +251,18 @@ class Scorecard(unittest.TestCase):
         self.assertNotIn('runs_without_jobs', self.kinds(doc))
         self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['milestones']['green']), (120, t(10, 3)))
 
+    def test_a_run_re_run_after_its_day_has_no_result_on_it_and_says_so(self):
+        self.rows('events', [ev('pushed', t(10), 1, revision='a1')])
+        self.ci((12, 'a1', t(10, 2), [(1, 60)], 'success'))
+        self.assertEqual(self.card()['changes'][0]['milestones']['green'], t(10, 3))
+        self.ci((12, 'a1', t(10, 2), [(1, 60), (2, 3 * 24 * 60)], 'success'), day=10)   # re-run, over on day 13
+        doc = self.card()
+        self.assertIn('runs_rerun_later', self.kinds(doc))
+        self.assertEqual((self.changes['1']['milestones']['green'], self.changes['1']['runner_minutes']), (None, 60))
+        shutil.rmtree(self.cache)
+        self.ci((13, 'a1', t(10, 22), [(1, 180)], 'success'))   # still going at the end of its day: not re-run
+        self.assertNotIn('runs_rerun_later', self.kinds(self.card(10)))
+
     def test_a_busy_day_listed_in_halves_shows_a_half_that_was_not_saved(self):
         self.rows('events', [ev('accepted', t(10), 1)])
         runs = [{'id': 20 + h, 'head_sha': 'x', 'path': '.github/workflows/ci.yml', 'status': 'completed',
@@ -284,6 +302,45 @@ class Scorecard(unittest.TestCase):
         with open(path) as f:
             self.assertEqual((code, json.loads(out)['result'], f.read()), (3, 'kept', full))
         self.assertIn('coverage_lost', self.kinds(json.loads(out)))
+
+    def test_rows_lost_since_an_earlier_day_or_missing_ci_pages_freeze_no_baseline(self):
+        self.card_config.update(rollouts=[{'revision': 'wave-1', 'at': t(10)}])
+        full = self.delivered(range(3, 10), 1)
+        self.rows('events', full)
+        self.card(9)
+        self.rows('events', full[-2:])   # the archive shrank: day 10 is the first day it is read
+        doc = self.card(10)
+        self.assertLessEqual({'coverage_lost', 'baseline_not_frozen'}, self.kinds(doc))
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'widgets', 'baseline.json')))
+        self.rows('events', full)
+        self.ci((12, 'x', t(10, 2), [(1, None)], 'success'))   # a run whose jobs were not saved
+        doc = self.card(10)
+        self.assertEqual({g['kind'] for g in doc['gaps']} & {'coverage_lost', 'baseline_not_frozen', 'runs_without_jobs'},
+                         {'baseline_not_frozen', 'runs_without_jobs'})
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'widgets', 'baseline.json')))
+        self.ci((12, 'x', t(10, 2), [(1, 5)], 'success'))
+        self.assertNotIn('baseline_not_frozen', self.kinds(self.card(10)))
+        self.assertTrue(os.path.exists(os.path.join(self.state, 'widgets', 'baseline.json')))
+
+    def test_a_fuller_snapshot_under_another_rollout_is_the_one_kept(self):
+        self.rows('events', [ev('accepted', t(10), 1), ev('accepted', t(10), 2)])
+        old = self.card()['file']
+        self.card_config['rollouts'] = [{'revision': 'wave-1', 'at': t(5)}]
+        self.rows('events', [ev('accepted', t(10), 1)])
+        code, out, _ = self.run_main(10, '--json')
+        self.assertEqual((code, json.loads(out)['result'], json.loads(out)['file']), (3, 'kept', old))
+
+    def test_a_rollout_renamed_by_letter_case_keeps_its_snapshot(self):
+        # On a file system that ignores case, Wave-1 and wave-1 are one folder: shown here with a link.
+        self.card_config['rollouts'] = [{'revision': 'wave-1', 'at': t(5)}]
+        self.rows('events', [ev('accepted', t(10), 1)])
+        path = self.card()['file']
+        try:
+            os.symlink('wave-1', os.path.join(self.state, 'widgets', 'Wave-1'))
+        except (OSError, NotImplementedError):
+            self.skipTest('no symbolic links here')
+        self.card()
+        self.assertTrue(os.path.exists(path))
 
     def test_a_run_stopped_while_writing_is_made_good_by_the_next(self):
         self.rows('events', [ev('accepted', t(10), 1)])
@@ -344,6 +401,11 @@ class Scorecard(unittest.TestCase):
         code, _, err = self.run_main(10)
         self.assertEqual(code, 2)
         self.assertIn('move it away', err)
+        for state in (self.cache, os.path.join(self.archive, 'state'), self.d, os.path.join(self.d, 'repo', 'card')):
+            os.makedirs(os.path.join(self.d, 'repo', '.git'), exist_ok=True)
+            self.state = state
+            self.assertEqual(self.run_main(10)[0], 2, state)
+        self.assertFalse(os.path.exists(os.path.join(self.d, 'repo', 'card')), 'refused before it is made')
 
 
 if __name__ == '__main__':

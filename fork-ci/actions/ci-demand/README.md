@@ -98,10 +98,10 @@ python3 -I ci_demand.py --config .github/fleet.json --days 2 --cache "$CACHE"
 python3 -I scorecard.py --config .github/fleet.json --archive "$ARCHIVE" --cache "$CACHE" --state "$STATE" [--day DAY] [--json]
 ```
 
-`--day` is a finished UTC day (default yesterday). `--state` must be a private folder outside every repository: it is
-made 0700 and holds `<project>/<rollout>/<day>.json` and `<project>/baseline.json`. `--archive` and `--cache` are only
-read. Exit codes: 0 complete, 2 bad arguments or an unusable folder, 3 written but with `gaps` (or the saved snapshot
-was kept, see below).
+`--day` is a finished UTC day (default yesterday). `--state` must be a private folder outside every repository (one
+inside a git checkout, or equal to, inside or around `--archive` or `--cache`, is refused): it is made 0700 and holds
+`<project>/<rollout>/<day>.json` and `<project>/baseline.json`. `--archive` and `--cache` are only read. Exit codes: 0
+complete, 2 bad arguments or an unusable folder, 3 written but with `gaps` (or the saved snapshot was kept, see below).
 
 ### What it reads
 
@@ -136,8 +136,9 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
   is its list; a later row may name a part of it, never more. So a release exported as one `released` row per change
   (with `change`) keeps only its first change: export a release as one row with all its `changes`.
 - **Delivered means verified.** Merged or released is its own state, with its age. A cancelled release delivers nothing
-  (by time: an id that is cancelled and then released again counts from the new `released` row). A `verified` row
-  dated before `accepted` gives no elapsed time and a `time_order` gap.
+  (by time: every `released` row with a later cancel of its id is dropped, so an id that is cancelled and then released
+  again counts from the new `released` row). A `verified` row dated before `accepted` gives no elapsed time and a
+  `time_order` gap.
 - **Stages** run from the milestone before in time, so they add up to the whole. A stage after a missing milestone has no
   number. A project without some milestones names the ones it has in `stages`. `started` is also an agent run linked
   to the change; `green` is also a successful `greenWorkflow` run, the last one before the merge.
@@ -145,9 +146,10 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
 - **Tokens** are per provider, raw and weighted (input 1, cache write 1.25, cache read 0.1, output 5). A run whose
   provider reported nothing is a gap, not 0. Tokens of native subagents come without a cache split and weigh as plain input.
   Quota is not read.
-- **Null is not zero.** A source without rows gives null, and so do the runner minutes of a change with a run whose
-  newest attempt has not all its jobs saved (`runs_without_jobs`); such a run is never `green`. So does a `wake`,
-  `review` or quality event that was never seen, unless `recorded` says the project records it.
+- **Null is not zero.** A source without rows gives null, and so do the runner minutes of a change (and the day's
+  `ci.runner_minutes`) with a run whose newest attempt has not all its jobs saved, or whose saved jobs are of a newer
+  attempt than its saved list page (re-run in between; `runs_without_jobs`); such a run is never `green`. So does a
+  `wake`, `review` or quality event that was never seen, unless `recorded` says the project records it.
 - **Before and after a rollout:** the last 7 active days before it, and the first 7 after it up to the next rollout.
   A day is active when a change or a quality event has a row on it; a day with the rollout in its middle is on neither
   side. Only changes with the same area, risk and size are compared, with the earlier ones weighted to the later mix.
@@ -158,13 +160,16 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
 
 - The same files give the same bytes; an export made twice counts once.
 - A snapshot holds only rows dated up to its day, so an old day can be made again when rows arrive late. A CI run that
-  was not over by the end of that day has no result on it. If there are now fewer rows than a saved snapshot of the day
-  had (under any rollout folder), the saved one is kept (`coverage_lost`) and no baseline is frozen. There is one
-  snapshot per day: after a rollout is added to the config, the day's older snapshot in another folder is removed.
+  was not over by the end of that day has no result on it; one that was over and was re-run after it has lost its result
+  on that day (`runs_rerun_later`). If there are now fewer rows than a saved snapshot of the day had (under any rollout
+  folder), the saved one is kept (`coverage_lost`) and no baseline is frozen; fewer than the newest earlier day's
+  snapshot is `coverage_lost` too, and freezes no baseline. There is one snapshot per day: after a rollout is added to
+  the config, the day's older snapshot in another folder is removed.
 - Writes are a `.part-` file then a rename. A damaged or older snapshot is made again.
-- `baseline.json` (the window before the first rollout) is written once and never changed. Late rows that would change
-  its days, backlog, quality counts or a change's kind or elapsed time are reported (`baseline_differs`); a later
-  review of a delivered change is not. A damaged one stops the run: move it away to freeze a new one.
+- `baseline.json` (the window before the first rollout) is written once and never changed, and not while CI pages are
+  missing (`runs_without_jobs`, `runs_not_listed`: `baseline_not_frozen`). Late rows that would change its days,
+  backlog, quality counts or a change's kind or elapsed time are reported (`baseline_differs`); a later review of a
+  delivered change is not. A damaged one stops the run: move it away to freeze a new one.
 - Unread lines, missing sources, a silent provider, and CI runs `ci_demand.py` did not save are all `gaps`. When it
   stopped half-way, a run with only some of its jobs saved is `runs_without_jobs`, and a busy day (over 1000 runs, asked
   in halves) with a half not saved is `runs_not_listed`, counted from the whole day's total.
