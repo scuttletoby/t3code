@@ -1,4 +1,5 @@
-// Fork (issue 881): the parent hears once. upstream's delivery asks `quietPlan`; the records live on disk.
+// Fork (issue 881): the parent is told once. Upstream's delivery asks `withLimitNote`; the records
+// live on disk. Every stop still wakes the parent: only the task's result text changes.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -23,7 +24,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   LIMIT_REPORTS_FILE,
-  type LimitQuietPlan,
+  type LimitNoteInput,
   limitAccountKey,
   make,
 } from "./limitReportDelivery.ts";
@@ -35,6 +36,7 @@ const second = ProviderInstanceId.make("claude_second");
 const driver = ProviderDriverKind.make("claudeAgent");
 const now = DateTime.makeUnsafe("2026-11-29T10:00:05.000Z");
 const resetAt = "2026-11-29T15:00:00.000Z";
+const message = "Out of usage.";
 
 const providerOf = (instanceId: ProviderInstanceId, email: string): ServerProvider =>
   ({
@@ -58,34 +60,23 @@ const providers = [
   providerOf(second, "two@example.com"),
 ];
 
-/** What the projection store holds: the children's runs and errors, and the parent's stored tasks. */
+/** What the projection store holds: the children's runs and errors. */
 interface World {
   readonly runs: Map<ThreadId, Array<OrchestrationV2Run>>;
   readonly errors: Map<ThreadId, Array<unknown>>;
-  readonly tasks: Map<NodeId, OrchestrationV2Subagent>;
   reads: number;
 }
 
-const makeWorld = (): World => ({ runs: new Map(), errors: new Map(), tasks: new Map(), reads: 0 });
+const makeWorld = (): World => ({ runs: new Map(), errors: new Map(), reads: 0 });
 
 const projectionStoreOf = (world: World) =>
   Layer.mock(ProjectionStore.ProjectionStoreV2)({
-    getThreadRecords: ((
-      threadId: ThreadId,
-      _fields: unknown,
-      filter?: { subagentIds?: NodeId[] },
-    ) =>
+    getThreadRecords: ((threadId: ThreadId) =>
       Effect.sync(() => {
         world.reads += 1;
         return {
-          thread: {},
           runs: world.runs.get(threadId) ?? [],
           turnItems: world.errors.get(threadId) ?? [],
-          subagents: [...world.tasks.values()].filter(
-            (task) =>
-              task.threadId === threadId &&
-              (filter?.subagentIds === undefined || filter.subagentIds.includes(task.id)),
-          ),
         };
       })) as unknown as ProjectionStore.ProjectionStoreV2["Service"]["getThreadRecords"],
   });
@@ -103,6 +94,7 @@ interface StopOptions {
   readonly failureClass?: string;
   readonly status?: OrchestrationV2Subagent["status"];
   readonly runStatus?: OrchestrationV2Run["status"];
+  readonly result?: string;
 }
 
 /** A task of the parent whose child's last run ended (on a usage limit unless told otherwise). */
@@ -132,14 +124,14 @@ const stopOf = (world: World, name: string, options: StopOptions = {}) => {
       updatedAt: now,
       failure: {
         class: options.failureClass ?? "usage_limit",
-        message: "Out of usage.",
+        message,
         code: null,
         retryable: null,
         resetAt,
       },
     },
   ]);
-  const task = {
+  return {
     id: NodeId.make(`node:task-${name}`),
     threadId: parent,
     runId: RunId.make("run:parent"),
@@ -149,39 +141,35 @@ const stopOf = (world: World, name: string, options: StopOptions = {}) => {
     title: `Task ${name}`,
     completionWake: "always",
     status: options.status ?? "failed",
-    result: "Out of usage.",
+    result: options.result ?? message,
   } as unknown as OrchestrationV2Subagent;
-  return task;
 };
 
-/** Another task of the parent that still runs: its end wakes the parent, so stops may stay quiet. */
-const keepRunning = (world: World, name = "keeper") => {
-  const task = stopOf(world, name, { status: "running", runStatus: "running" });
-  world.tasks.set(task.id, task);
-  return task;
-};
-
-/** Asks as upstream's delivery does; stores what upstream would store (a wake claims the task). */
-const deliver = (
-  world: World,
+/** Asks as upstream's delivery does; the result the parent's wake and task_status then show. */
+const resultOf = (
   task: OrchestrationV2Subagent,
-  options?: { readonly storeFails?: boolean },
+  parent: { readonly archived?: boolean; readonly cohort?: "open" | "stopped" } = {},
 ) =>
   Effect.gen(function* () {
     const delivery = yield* make;
-    const plan = yield* delivery.quietPlan({
-      parentProjection: { thread: {} as never },
+    const input = {
+      parentProjection: {
+        thread: { archivedAt: parent.archived ? now : null, deletedAt: null },
+      } as unknown as LimitNoteInput["parentProjection"],
+      parentRun: {
+        delegatedCompletion:
+          parent.cohort === undefined ? undefined : { disposition: parent.cohort },
+      } as unknown as LimitNoteInput["parentRun"],
       task,
       updatedTask: task,
       now,
-    });
-    if (options?.storeFails !== true) {
-      world.tasks.set(
-        task.id,
-        plan?.task ?? { ...task, completionDelivery: { state: "claimed", observedByRunId: null } },
-      );
-    }
-    return plan;
+      other: "kept",
+    };
+    const out = yield* delivery.withLimitNote(input);
+    // Upstream's other fields go through untouched; an unchanged result gives the same input.
+    assert.equal(out.other, "kept");
+    if (out.updatedTask.result === task.result) assert.strictEqual(out, input);
+    return out.updatedTask.result;
   });
 
 const recordsOnDisk = Effect.gen(function* () {
@@ -190,49 +178,41 @@ const recordsOnDisk = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const file = path.join(config.stateDir, LIMIT_REPORTS_FILE);
   if (!(yield* fs.exists(file))) return undefined;
-  return JSON.parse(yield* fs.readFileString(file)) as {
-    readonly version: number;
-    readonly records: ReadonlyArray<{
-      readonly parentThreadId: string;
-      readonly accountKey: string;
-      readonly reportedTaskId: string;
-      readonly quietTaskIds: ReadonlyArray<string>;
-      readonly quietUntil: string;
-    }>;
-  };
+  return yield* fs.readFileString(file);
 });
 
-const assertQuiet = (plan: LimitQuietPlan | undefined, task: OrchestrationV2Subagent) => {
-  assert.isDefined(plan);
-  assert.deepEqual(plan, {
-    task: { ...task, completionDelivery: { state: "delivered", observedByRunId: null } },
-    parentRun: undefined,
-    message: undefined,
-    offer: false,
-  });
-};
+const recordsFile = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  return path.join((yield* ServerConfig.ServerConfig).stateDir, LIMIT_REPORTS_FILE);
+});
 
-describe("limitReportDelivery quietPlan", () => {
-  it.effect("is off by default: every stop is delivered as upstream, nothing is written", () => {
+const report =
+  `Limit report: account claude_main is out of usage until ${resetAt}. ` +
+  "Other tasks of this thread that stop on this account before then say so in one line.";
+const referenceTo = (taskId: string) =>
+  `Limit report: stopped on account claude_main, out of usage until ${resetAt} ` +
+  `(reported with task ${taskId}).`;
+
+describe("limitReportDelivery withLimitNote", () => {
+  it.effect("is off by default: every result stays upstream's, nothing is read or written", () => {
     const world = makeWorld();
     return Effect.gen(function* () {
-      assert.isUndefined(yield* deliver(world, stopOf(world, "a")));
-      assert.isUndefined(yield* deliver(world, stopOf(world, "b")));
+      assert.equal(yield* resultOf(stopOf(world, "a")), message);
+      assert.equal(yield* resultOf(stopOf(world, "b")), message);
       assert.isUndefined(yield* recordsOnDisk);
       assert.equal(world.reads, 0);
     }).pipe(Effect.provide(layerOf(world, { on: false })));
   });
 
-  it.effect("delivers the first limit stop, then keeps later stops on the account quiet", () => {
+  it.effect("reports the first limit stop, then later stops on the account refer to it", () => {
     const world = makeWorld();
     return Effect.gen(function* () {
-      keepRunning(world);
       const first = stopOf(world, "a");
-      assert.isUndefined(yield* deliver(world, first));
-      const afterReport = yield* recordsOnDisk;
-      assert.equal(afterReport?.version, 1);
+      assert.equal(yield* resultOf(first), `${message}\n\n${report}`);
+      const records = JSON.parse((yield* recordsOnDisk)!);
+      assert.equal(records.version, 1);
       assert.deepEqual(
-        afterReport?.records.map((record) => [
+        records.records.map((record: Record<string, unknown>) => [
           record.parentThreadId,
           record.accountKey,
           record.reportedTaskId,
@@ -241,164 +221,121 @@ describe("limitReportDelivery quietPlan", () => {
         ]),
         [[parent, "login:claudeAgent:one@example.com", first.id, [], resetAt]],
       );
-
-      const later = stopOf(world, "b");
-      assertQuiet(yield* deliver(world, later), later);
-      // Another instance of the same login shares its limits: quiet too.
-      const twin = stopOf(world, "c", { instanceId: mainTwin });
-      assertQuiet(yield* deliver(world, twin), twin);
-      assert.deepEqual((yield* recordsOnDisk)?.records[0]?.quietTaskIds, [later.id, twin.id]);
-    }).pipe(Effect.provide(layerOf(world)));
-  });
-
-  it.effect("runs again: a replayed quiet stop stays quiet and the record is unchanged", () => {
-    const world = makeWorld();
-    return Effect.gen(function* () {
-      keepRunning(world);
-      yield* deliver(world, stopOf(world, "a"));
-      const later = stopOf(world, "b");
-      assertQuiet(yield* deliver(world, later), later);
       const before = yield* recordsOnDisk;
-      assertQuiet(yield* deliver(world, later), later);
-      assert.deepEqual(yield* recordsOnDisk, before);
-    }).pipe(Effect.provide(layerOf(world)));
-  });
 
-  it.effect("never keeps the reported task itself quiet, however often it is planned", () => {
-    const world = makeWorld();
-    return Effect.gen(function* () {
-      const first = stopOf(world, "a");
-      assert.isUndefined(yield* deliver(world, first));
-      assert.isUndefined(yield* deliver(world, first));
-    }).pipe(Effect.provide(layerOf(world)));
-  });
-
-  it.effect(
-    "stops half-way: a report never stored, or whose wake was dropped, keeps nothing quiet",
-    () => {
-      const world = makeWorld();
-      return Effect.gen(function* () {
-        keepRunning(world);
-        // The record is written, then upstream's delivery fails (or the server stops) before the
-        // task's claim is stored: the parent never heard, so the next stop reports again.
-        const first = stopOf(world, "a");
-        assert.isUndefined(yield* deliver(world, first, { storeFails: true }));
-        // A follow-up task is stored `pending` from its start, before its stop is.
-        world.tasks.set(first.id, {
-          ...first,
-          status: "running",
-          completionDelivery: { state: "pending", observedByRunId: null },
-        });
-        const next = stopOf(world, "b");
-        assert.isUndefined(yield* deliver(world, next));
-        assert.deepEqual(
-          (yield* recordsOnDisk)?.records.map((record) => record.reportedTaskId),
-          [next.id],
-        );
-        // Its wake is dropped before it runs: upstream marks it disposed, the parent never read it.
-        world.tasks.set(next.id, {
-          ...next,
-          completionDelivery: { state: "disposed", observedByRunId: null },
-        });
-        assert.isUndefined(yield* deliver(world, stopOf(world, "d")));
-        const third = stopOf(world, "c");
-        assertQuiet(yield* deliver(world, third), third);
-      }).pipe(Effect.provide(layerOf(world)));
-    },
-  );
-
-  it.effect("delivers every stop that is not a usage limit, or a task that completed", () => {
-    const world = makeWorld();
-    return Effect.gen(function* () {
-      yield* deliver(world, stopOf(world, "a"));
-      assert.isUndefined(
-        yield* deliver(world, stopOf(world, "b", { failureClass: "provider_error" })),
+      // A later stop gets one line in place of the account's message; what it wrote stays.
+      const later = stopOf(world, "b", {
+        result: `${message}\n\nLast assistant message before the run failed:\n\nHalf done.`,
+      });
+      assert.equal(
+        yield* resultOf(later),
+        `${referenceTo(first.id)}\n\nLast assistant message before the run failed:\n\nHalf done.`,
       );
-      assert.isUndefined(yield* deliver(world, stopOf(world, "c", { status: "completed" })));
-      assert.isUndefined(yield* deliver(world, stopOf(world, "d", { runStatus: "completed" })));
-      assert.isUndefined(yield* deliver(world, stopOf(world, "e", { status: "cancelled" })));
-      // Another login reports again.
-      assert.isUndefined(yield* deliver(world, stopOf(world, "f", { instanceId: second })));
+      // Another instance of the same login shares its limits; another login is reported apart.
+      assert.equal(
+        yield* resultOf(stopOf(world, "c", { instanceId: mainTwin })),
+        referenceTo(first.id),
+      );
+      assert.include(yield* resultOf(stopOf(world, "d", { instanceId: second })), "claude_second");
+      // A reference writes nothing.
+      assert.equal(JSON.parse((yield* recordsOnDisk)!).records.length, 2);
+      assert.include(before!, first.id);
     }).pipe(Effect.provide(layerOf(world)));
   });
 
   it.effect(
-    "wakes the parent when no other task of it still runs: it may wait for this one",
+    "runs again or stopped half-way: a noted result stays as it is, a lost one is noted the same",
     () => {
       const world = makeWorld();
       return Effect.gen(function* () {
-        keepRunning(world, "x");
-        yield* deliver(world, stopOf(world, "a"));
-        const quiet = stopOf(world, "b");
-        assertQuiet(yield* deliver(world, quiet), quiet);
-        // The store still shows the quiet task running (its stop not committed yet): the records
-        // list it as ended, so it keeps no later stop quiet.
-        world.tasks.set(quiet.id, { ...quiet, status: "running" });
-        world.tasks.delete(NodeId.make("node:task-x"));
-        const last = stopOf(world, "c");
+        const first = stopOf(world, "a");
+        const reported = yield* resultOf(first);
+        const later = stopOf(world, "b");
+        const referred = yield* resultOf(later);
         const before = yield* recordsOnDisk;
-        assert.isUndefined(yield* deliver(world, last));
-        assert.deepEqual(yield* recordsOnDisk, before);
-        // Nor does a task whose end may not wake the parent: one queued behind a limit, one whose
-        // result goes to a blocking wait, or one whose delivery is already settled.
-        const unsure: ReadonlyArray<Partial<OrchestrationV2Subagent>> = [
-          { status: "pending" },
-          { status: "waiting" },
-          { completionWake: "settled_only" },
-          { completionDelivery: { state: "disposed", observedByRunId: null } },
-        ];
-        for (const [index, change] of unsure.entries()) {
-          const other = keepRunning(world, `y${index}`);
-          world.tasks.set(other.id, { ...other, ...change } as OrchestrationV2Subagent);
-          assert.isUndefined(yield* deliver(world, stopOf(world, `d${index}`)), `${index}`);
-          world.tasks.delete(other.id);
-        }
+        // Planned again with the stored result (a held wake, a recovery): unchanged.
+        assert.equal(yield* resultOf({ ...first, result: reported }), reported);
+        assert.equal(yield* resultOf({ ...later, result: referred }), referred);
+        // The server stopped after the record was written, before the result was stored: the
+        // task planned again with upstream's result gets the same report, and nothing is written.
+        assert.equal(yield* resultOf(first), reported);
+        assert.equal(yield* resultOf(later), referred);
+        assert.equal(yield* recordsOnDisk, before);
       }).pipe(Effect.provide(layerOf(world)));
     },
   );
 
+  it.effect("leaves a stop that is not a usage limit, or that upstream wakes no parent for", () => {
+    const world = makeWorld();
+    return Effect.gen(function* () {
+      yield* resultOf(stopOf(world, "a"));
+      for (const options of [
+        { failureClass: "provider_error" },
+        { status: "completed" as const },
+        { runStatus: "completed" as const },
+        { status: "cancelled" as const },
+      ]) {
+        assert.equal(yield* resultOf(stopOf(world, "b", options)), message);
+      }
+      // Handled already (an older build stored it delivered, say), or no parent to tell.
+      const delivered = {
+        ...stopOf(world, "d"),
+        completionDelivery: { state: "delivered", observedByRunId: null },
+      } as unknown as OrchestrationV2Subagent;
+      assert.equal(yield* resultOf(delivered), message);
+      assert.equal(yield* resultOf(stopOf(world, "e"), { archived: true }), message);
+      assert.equal(yield* resultOf(stopOf(world, "f"), { cohort: "stopped" }), message);
+      assert.include(yield* resultOf(stopOf(world, "g"), { cohort: "open" }), "(reported with");
+      // A message this does not know (another error came last, say) is kept as it is.
+      assert.equal(yield* resultOf(stopOf(world, "c", { result: "Other text." })), "Other text.");
+    }).pipe(Effect.provide(layerOf(world)));
+  });
+
   it.effect(
-    "old or empty state: no file, an unreadable file or bad entries report the stop",
+    "old or empty state: no file, a broken file, bad entries or an old build's records",
     () => {
       const world = makeWorld();
       return Effect.gen(function* () {
-        keepRunning(world);
         const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const file = path.join((yield* ServerConfig.ServerConfig).stateDir, LIMIT_REPORTS_FILE);
-        // A file that is not JSON (cut off by a crash, say) reads as no records.
+        const file = yield* recordsFile;
+        // A file that is not JSON (cut off by a crash, say) reads as no records and is replaced.
         yield* fs.writeFileString(file, "not json");
-        const first = stopOf(world, "a");
-        assert.isUndefined(yield* deliver(world, first));
-        // The unreadable file was replaced by one this version reads.
-        assert.equal((yield* recordsOnDisk)?.records.length, 1);
-        const later = stopOf(world, "b");
-        assertQuiet(yield* deliver(world, later), later);
+        assert.include(yield* resultOf(stopOf(world, "a")), report);
+        assert.equal(JSON.parse((yield* recordsOnDisk)!).records.length, 1);
 
-        // A newer version's file is not used and kept for that version; an entry this version
-        // cannot read is not used.
+        // An older build's record (tasks it kept quiet listed) still counts: the stop refers to it.
+        const old = {
+          id: "old",
+          parentThreadId: parent,
+          accountKey: "login:claudeAgent:one@example.com",
+          instanceId: main,
+          quietUntil: resetAt,
+          resetKnown: true,
+          reportedAt: DateTime.formatIso(now),
+          reportedTaskId: "node:task-old",
+          quietTaskIds: ["node:task-quiet"],
+        };
+        yield* fs.writeFileString(file, JSON.stringify({ version: 1, records: [old, { id: 1 }] }));
+        assert.equal(yield* resultOf(stopOf(world, "b")), referenceTo("node:task-old"));
+
+        // A newer version's file is not used and kept for that version.
         const newer = JSON.stringify({ version: 2, records: [] });
         yield* fs.writeFileString(file, newer);
-        assert.isUndefined(yield* deliver(world, stopOf(world, "c")));
+        assert.equal(yield* resultOf(stopOf(world, "c")), message);
         assert.equal(yield* fs.readFileString(file), newer);
-        yield* fs.writeFileString(file, JSON.stringify({ version: 1, records: [{ id: 1 }] }));
-        assert.isUndefined(yield* deliver(world, stopOf(world, "d")));
       }).pipe(Effect.provide(layerOf(world)));
     },
   );
 
   // live: on Windows the write is tried again for a while, which a test clock never ends.
-  it.live("a store that cannot be written delivers every stop as upstream", () => {
+  it.live("a store that cannot be written leaves every result as upstream's", () => {
     const world = makeWorld();
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
       // A folder where the file should be: it can be neither read nor written.
-      yield* fs.makeDirectory(
-        path.join((yield* ServerConfig.ServerConfig).stateDir, LIMIT_REPORTS_FILE),
-      );
-      assert.isUndefined(yield* deliver(world, stopOf(world, "a")));
-      assert.isUndefined(yield* deliver(world, stopOf(world, "b")));
+      yield* fs.makeDirectory(yield* recordsFile);
+      assert.equal(yield* resultOf(stopOf(world, "a")), message);
+      assert.equal(yield* resultOf(stopOf(world, "b")), message);
     }).pipe(Effect.provide(layerOf(world)));
   });
 });

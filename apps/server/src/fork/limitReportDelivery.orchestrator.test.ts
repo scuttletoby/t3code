@@ -1,8 +1,7 @@
 /**
- * Fork (issue 881): the parent hears once, through upstream's own orchestrator. Two delegated tasks of
- * one parent stop on a usage limit of one account: with `limitReportOnce` on, the first joins the
- * parent's completion wake and the second is marked delivered outside it; off, both join it, as
- * upstream. The orchestrator layer is upstream's, as DelegatedCompletionDelivery.test.ts builds it.
+ * Fork (issue 881), through upstream's orchestrator: two tasks stop on one account's limit while a
+ * third runs. Both wake the parent, on or off; on, the first result carries the account's report
+ * and the second a one-line reference to it.
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -380,36 +379,38 @@ const twoTasksStop = (keeper?: "always" | "settled_only") =>
     return { states, tasks, waking: delivery?.taskIds ?? [] };
   });
 
+const upstreamResult = (result: string | null | undefined) =>
+  assert.isTrue(result?.startsWith("Plan limit reached.") && !result.includes("Limit report:"));
+
 describe("limit report through upstream's delegated completion delivery", () => {
   it.layer(layerOf(true))("limitReportOnce on", (it) => {
-    it.effect("while another task runs, only the first limit stop wakes the parent", () =>
+    // Another task still runs (it may itself be stuck behind the limit, or being cancelled): no
+    // stop waits for it, and none is stored delivered on the promise of a later wake.
+    it.effect("every limit stop wakes the parent; only the first says the account's report", () =>
       Effect.gen(function* () {
         const { states, tasks, waking } = yield* twoTasksStop("always");
         for (const task of tasks) assert.equal(task?.status, "failed");
-        assert.deepEqual(states.toSorted(), ["claimed", "delivered"]);
-        assert.equal(waking.length, 1);
-        const claimed = tasks[states.indexOf("claimed")]!;
-        assert.deepEqual(waking, [claimed.id]);
-      }),
-    );
-  });
-
-  it.layer(layerOf(true))("limitReportOnce on, no other task that wakes the parent", (it) => {
-    it.effect("both stops wake the parent, which may be waiting for them", () =>
-      Effect.gen(function* () {
-        // The task still running hands its result to a blocking wait: its end wakes nobody.
-        const { states } = yield* twoTasksStop("settled_only");
         assert.deepEqual(states, ["claimed", "claimed"]);
+        assert.deepEqual(waking.toSorted(), tasks.map((task) => task!.id).toSorted());
+        // Recovery records them in turn: whichever came first carries the report.
+        const results = tasks.map((task) => task!.result ?? "");
+        const told = results.findIndex((result) => result.includes("Limit report: account "));
+        assert.isAtLeast(told, 0);
+        assert.isTrue(results[told]!.startsWith("Plan limit reached.\n\nLimit report: account "));
+        const other = results[1 - told]!;
+        assert.isTrue(other.startsWith("Limit report: stopped on account "));
+        assert.include(other, `(reported with task ${tasks[told]!.id}).`);
       }),
     );
   });
 
   it.layer(layerOf(false))("limitReportOnce off", (it) => {
-    it.effect("wakes the parent with both stops, as upstream", () =>
+    it.effect("wakes the parent with both stops and their results, as upstream", () =>
       Effect.gen(function* () {
         const { states, tasks, waking } = yield* twoTasksStop("always");
         assert.deepEqual(states, ["claimed", "claimed"]);
         assert.deepEqual(waking.toSorted(), tasks.map((task) => task!.id).toSorted());
+        for (const task of tasks) upstreamResult(task?.result);
       }),
     );
   });

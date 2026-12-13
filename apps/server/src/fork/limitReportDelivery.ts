@@ -1,11 +1,10 @@
 /**
- * Fork (issue 881), `limitReportOnce`: a delegated task that stops on a usage limit of an account its
- * parent was told of in that reset window is marked delivered with no wake (limitReport.ts decides),
- * while another task of the parent still runs, whose end wakes it. Asked by upstream's
- * planDelegatedCompletionDelivery; a missing service or a fault delivers as upstream.
+ * Fork (issue 881), `limitReportOnce`: a usage limit stop wakes its parent as upstream; only its
+ * result changes. The first stop on an account in a reset window gets the report line, later ones a
+ * one-line reference in place of the account's message. A missing service or a fault: upstream's.
  */
 import type {
-  NodeId,
+  OrchestrationV2Run,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   ProviderInstanceId,
@@ -29,52 +28,36 @@ import * as ServerConfig from "../config.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { type LimitReportRecord, openLimitReports, planLimitReport } from "./limitReport.ts";
+import {
+  LIMIT_NOTE_PREFIX,
+  type LimitReportRecord,
+  openLimitReports,
+  planLimitReport,
+} from "./limitReport.ts";
 
 /** The records' file name, in the server's state folder. */
 export const LIMIT_REPORTS_FILE = "limit-reports.json";
 
 const VERSION = 1;
 
-/**
- * A reported task's delivery states once upstream stored its plan: the parent hears it (a wake,
- * or its blocking wait). Any other state means the report never landed, so its record is ignored.
- */
-const REPORT_LANDED: ReadonlySet<string> = new Set([
-  "claimed",
-  "pending",
-  "delivered",
-  "acknowledged",
-]);
-
-/** A running task's delivery states whose end still plans a wake: none yet, or held `pending`. */
-const WAKE_STILL_DUE: ReadonlySet<string> = new Set(["none", "pending"]);
-
 /** What upstream's `planDelegatedCompletionDelivery` gets; only these fields are read. */
-export interface LimitQuietInput {
+export interface LimitNoteInput {
   readonly parentProjection: Pick<OrchestrationV2ThreadProjection, "thread">;
+  readonly parentRun: Pick<OrchestrationV2Run, "delegatedCompletion"> | undefined;
   readonly task: OrchestrationV2Subagent;
   readonly updatedTask: OrchestrationV2Subagent;
   readonly now: DateTime.Utc;
 }
 
-/** The plan upstream's early returns give: the task settled, no parent run, no message, no offer. */
-export interface LimitQuietPlan {
-  readonly task: OrchestrationV2Subagent;
-  readonly parentRun: undefined;
-  readonly message: undefined;
-  readonly offer: false;
-}
-
 export interface LimitReportDelivery {
   /**
-   * The plan for a task the parent was already told of (its account, in that window): marked
-   * delivered, no wake. `undefined` for every other stop, which upstream then delivers.
+   * `input` with the limit line in its updated task's result, or `input` itself: off, not a usage
+   * limit stop, a result that has the line already, or a fault.
    */
-  readonly quietPlan: (input: LimitQuietInput) => Effect.Effect<LimitQuietPlan | undefined>;
+  readonly withLimitNote: <I extends LimitNoteInput>(input: I) => Effect.Effect<I>;
 }
 
-const off: LimitReportDelivery = { quietPlan: () => Effect.undefined };
+const off: LimitReportDelivery = { withLimitNote: (input) => Effect.succeed(input) };
 
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -147,7 +130,7 @@ const lockFor = (filePath: string) => {
   return made;
 };
 
-/** Upstream's delivery asks this; off (every stop delivered as upstream) without its services. */
+/** Upstream's delivery asks this; off (every result as upstream's) without its services. */
 export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () {
   const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
@@ -193,7 +176,7 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
     return failure?.class === "usage_limit" ? { run, failure } : null;
   });
 
-  /** The records; undefined when the file must not be touched, so the stop goes as upstream. */
+  /** The records; undefined when the file must not be touched, so the result stays upstream's. */
   const readRecords: Effect.Effect<ReadonlyArray<LimitReportRecord> | undefined> = fs
     .readFileString(filePath)
     .pipe(
@@ -219,136 +202,87 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
       Effect.provideService(Path.Path, path),
     );
 
-  /** The parent's reported tasks whose delivery upstream stored. */
-  const landedReports = Effect.fn("LimitReportDelivery.landedReports")(function* (
-    parentThreadId: ThreadId,
-    taskIds: ReadonlyArray<NodeId>,
-  ) {
-    if (taskIds.length === 0) return new Set<NodeId>();
-    const { subagents } = yield* store.getThreadRecords(parentThreadId, ["subagents"], {
-      subagentIds: taskIds,
-    });
-    return new Set(
-      subagents
-        // A follow-up task is stored `pending` while it still runs: that is no report yet.
-        .filter(
-          (task) =>
-            task.status === "failed" && REPORT_LANDED.has(task.completionDelivery?.state ?? ""),
-        )
-        .map((task) => task.id),
-    );
-  });
+  /** The result with `line` in place of the account's own message, or after it. */
+  const noted = (result: string, message: string, line: string, replace: boolean) => {
+    if (!result.startsWith(message)) return replace ? result : `${result}\n\n${line}`;
+    const rest = result.slice(message.length);
+    return replace ? `${line}${rest}` : `${message}\n\n${line}${rest}`;
+  };
 
-  /**
-   * Whether another task of the parent runs whose end surely wakes it; else a quiet stop could
-   * leave a waiting parent asleep. Not counted: `pending` (may queue behind this very limit), a
-   * `settled_only` task, or one whose delivery is settled. `ended`: tasks the records list.
-   */
-  const anotherTaskRuns = Effect.fn("LimitReportDelivery.anotherTaskRuns")(function* (
-    parentThreadId: ThreadId,
-    ended: ReadonlySet<NodeId>,
-  ) {
-    const { subagents } = yield* store.getThreadRecords(parentThreadId, ["subagents"], {
-      omitSettledSubagents: true,
-    });
-    return subagents.some(
-      (task) =>
-        task.origin === "app_owned" &&
-        task.threadId === parentThreadId &&
-        !ended.has(task.id) &&
-        task.status === "running" &&
-        task.completionWake === "always" &&
-        WAKE_STILL_DUE.has(task.completionDelivery?.state ?? "none"),
-    );
-  });
-
-  const plan = Effect.fn("LimitReportDelivery.quietPlan")(function* (input: LimitQuietInput) {
+  /** The updated task, with the line in its result when it gets one. */
+  const note = Effect.fn("LimitReportDelivery.withLimitNote")(function* (input: LimitNoteInput) {
     const task = input.updatedTask;
-    // Only a task that ended failed: a completed task is news whatever its child's runs say.
-    if (task.origin !== "app_owned" || task.childThreadId === null || task.status !== "failed") {
-      return undefined;
+    const { thread } = input.parentProjection;
+    const state = task.completionDelivery?.state;
+    const disposition = input.parentRun?.delegatedCompletion?.disposition;
+    if (
+      // Upstream's plan stores no new result here (handled already, or no parent to tell).
+      state === "acknowledged" ||
+      state === "delivered" ||
+      state === "disposed" ||
+      input.parentRun === undefined ||
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      (disposition !== undefined && disposition !== "open") ||
+      // Only a task that ended failed: a completed task is news whatever its child's runs say.
+      task.origin !== "app_owned" ||
+      task.childThreadId === null ||
+      task.status !== "failed" ||
+      task.result === null ||
+      // Planned again (a held wake, a recovery): the line is in already.
+      task.result.includes(LIMIT_NOTE_PREFIX)
+    ) {
+      return task;
     }
-    if (!(yield* enabled)) return undefined;
+    if (!(yield* enabled)) return task;
     const limited = yield* limitStopOf(task.childThreadId);
-    if (limited === null) return undefined;
+    if (limited === null) return task;
     const providers = Option.isSome(registry) ? yield* registry.value.getProviders : [];
-    const parentThreadId = input.task.threadId;
-    const nowMs = DateTime.toEpochMillis(input.now);
     const stop = {
       task: input.task,
       accountKey: limitAccountKey(providers, limited.run.providerInstanceId),
       failure: { class: limited.failure.class, resetAt: limited.failure.resetAt ?? null },
       stoppedAt: DateTime.formatIso(limited.run.completedAt ?? input.now),
     };
-    return yield* lock.withPermits(1)(
+    const nowMs = DateTime.toEpochMillis(input.now);
+    const decision = yield* lock.withPermits(1)(
       Effect.gen(function* () {
         const read = yield* readRecords;
         if (read === undefined) return undefined;
         const kept = openLimitReports(read, nowMs);
-        const mine = kept.filter(
-          (record) =>
-            record.parentThreadId === parentThreadId && record.accountKey === stop.accountKey,
-        );
-        // A record whose report never landed (its delivery failed, or the server stopped before
-        // storing it) keeps nothing quiet: the next stop reports again.
-        const landed = yield* landedReports(
-          parentThreadId,
-          mine.map((record) => record.reportedTaskId),
-        );
-        const counted = mine.filter((record) => landed.has(record.reportedTaskId));
-        // The reported task itself is delivered as upstream delivers it, however often it is
-        // planned: its own delivery is the report.
-        if (counted.some((record) => record.reportedTaskId === stop.task.id)) return undefined;
-        const decision = planLimitReport({ stop, records: counted, nowMs });
-        const others = kept.filter((record) => !mine.includes(record));
-        if (decision.kind === "deliver") return undefined;
-        if (decision.kind === "report") {
-          const replaced = new Set([decision.record.id, ...decision.ended.map((r) => r.id)]);
+        const plan = planLimitReport({ stop, records: kept, nowMs });
+        // A report planned again keeps its record as it is: nothing to write.
+        if (plan.kind === "report" && !kept.includes(plan.record)) {
+          // Written before the result is stored: stopped half-way, the task planned again gets
+          // the same report, and a later stop's reference names the account and its reset.
+          const replaced = new Set([plan.record.id, ...plan.ended.map((record) => record.id)]);
           yield* writeRecords([
-            ...others,
-            ...counted.filter((record) => !replaced.has(record.id)),
-            ...decision.ended,
-            decision.record,
-          ]);
-          return undefined;
-        }
-        const ended = new Set<NodeId>([
-          stop.task.id,
-          ...kept.flatMap((record) =>
-            record.parentThreadId === parentThreadId
-              ? [record.reportedTaskId, ...record.quietTaskIds]
-              : [],
-          ),
-        ]);
-        if (!(yield* anotherTaskRuns(parentThreadId, ended))) return undefined;
-        if (decision.changed) {
-          yield* writeRecords([
-            ...others,
-            ...counted.map((record) =>
-              record.id === decision.record.id ? decision.record : record,
-            ),
+            ...kept.filter((record) => !replaced.has(record.id)),
+            ...plan.ended,
+            plan.record,
           ]);
         }
-        return {
-          task: {
-            ...input.updatedTask,
-            completionDelivery: { state: "delivered" as const, observedByRunId: null },
-          },
-          parentRun: undefined,
-          message: undefined,
-          offer: false as const,
-        } satisfies LimitQuietPlan;
+        return plan;
       }),
     );
+    if (decision === undefined || decision.kind === "deliver") return task;
+    const result = noted(
+      task.result,
+      limited.failure.message,
+      decision.text,
+      decision.kind === "told",
+    );
+    return result === task.result ? task : { ...task, result };
   });
 
   return {
-    quietPlan: (input) =>
-      plan(input).pipe(
+    withLimitNote: (input) =>
+      note(input).pipe(
+        Effect.map((updatedTask) =>
+          updatedTask === input.updatedTask ? input : { ...input, updatedTask },
+        ),
         Effect.catch((error) =>
-          Effect.logWarning("limit-report.delivered-as-upstream", { error }).pipe(
-            Effect.as(undefined),
-          ),
+          Effect.logWarning("limit-report.result-as-upstream", { error }).pipe(Effect.as(input)),
         ),
       ),
   };

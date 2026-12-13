@@ -16174,6 +16174,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly updatedTask: OrchestrationV2Subagent;
     readonly now: DateTime.Utc;
   }) {
+    input = yield* forkLimitReport.withLimitNote(input); // Fork: a usage limit stop's result names its account once
     const taskDelivery = input.updatedTask.completionDelivery;
     if (
       taskDelivery?.state === "acknowledged" ||
@@ -16220,8 +16221,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
     }
 
-    const forkLimitQuiet = yield* forkLimitReport.quietPlan(input); // Fork: a stop on an account the parent was told of
-    if (forkLimitQuiet !== undefined) return forkLimitQuiet; // Fork: marked delivered, no wake
     const delivery = cohort?.delivery ?? null;
     const deliveryRun = completionDeliveryRun(input.parentProjection, delivery);
     if (delivery !== null) {
