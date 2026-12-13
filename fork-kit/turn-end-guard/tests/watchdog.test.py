@@ -3,7 +3,8 @@ is common/t3_api.py's, tested in fork-kit/common/tests/t3_api.test.py). No netwo
 
   python3 -I -B fork-kit/turn-end-guard/tests/watchdog.test.py
 """
-import fcntl, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import fcntl, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(KIT, 'bin', 'turn-end-guard')
@@ -165,9 +166,10 @@ class Watchdog(unittest.TestCase):
     def test_t3_down_or_no_slot_is_tried_again_with_the_same_request_id(self):
         self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n')
         self.waits([self.wait('w_aaaaaaaaaa')])
-        self.client.answer = t3_api.ApiError('POST /api/fork/delegate/notify: connection refused')
+        self.client.answer = t3_api.ApiError('POST /api/fork/delegate/notify: connection refused', transient=True)
         code, log = self.run_once()
-        self.assertEqual(code, 1, log)
+        self.assertEqual(code, 0, 'T3 not reached is no fault of this unit: the next run sends it')
+        self.assertIn(f'{THREAD}: not sent (POST /api/fork/delegate/notify: connection refused)', ' '.join(log))
         with open(self.paths.watchdog()) as f:
             self.assertEqual([v['result'] for v in json.load(f)['woken'].values()], ['sending'])
         self.client.answer = {'state': 'refused', 'code': 'slots_full', 'message': 'no slot'}
@@ -201,6 +203,35 @@ class Watchdog(unittest.TestCase):
         warns = guard.watchdog_status(self.paths, self.env, NOW + 50 * 60)['warnings']
         self.assertFalse(any('has not been delivered' in w for w in warns), warns)
         self.assertEqual(len({rid for _t, rid, _x in self.client.sent}), 1, 'the same message every time')
+
+    def test_t3_not_reached_for_long_is_escalated_once_and_never_fails_the_run(self):
+        self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n')
+        self.waits([self.wait('w_aaaaaaaaaa')])
+        self.client.answer = t3_api.ApiError('HTTP 503', transient=True)
+        for mins in (0, 46, 48):
+            self.assertEqual(self.run_once(now=NOW + mins * 60)[0], 0)
+        with open(self.paths.escalations()) as f:
+            self.assertEqual(f.read().count('watchdog: a wake not delivered for 46 min'), 1)
+
+    def test_an_error_that_a_retry_does_not_mend_fails_the_run(self):
+        self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n')
+        self.waits([self.wait('w_aaaaaaaaaa')])
+        self.client.answer = t3_api.ApiError('token file /x is empty')
+        code, log = self.run_once()
+        self.assertEqual(code, 1)
+        self.assertIn('not sent (token file /x is empty)', ' '.join(log))
+
+    def test_an_error_nobody_foresaw_prints_the_lines_so_far_and_its_reason(self):
+        self.config(watchdog={'typo': 1})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(guard, 'check_project', side_effect=RuntimeError('first\nsecond')), \
+                mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
+            self.assertEqual(watchdog.main([], self.env), 1)
+        self.assertEqual(out.getvalue(), '')
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('unknown key(s) typo', lines[0])
+        self.assertRegex(lines[1], r'^turn-end-guard watchdog: failed \(RuntimeError: first second\) at \w+\.py:\d+')
 
     def test_a_deleted_thread_is_not_tried_again_and_is_logged(self):
         self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n')
@@ -247,6 +278,28 @@ class Watchdog(unittest.TestCase):
         with open(self.paths.watchdog()) as f:
             self.assertEqual(json.load(f)['version'], 2, 'left as it is')
 
+    def test_a_ledger_that_cannot_be_read_holds_back_only_its_own_thread(self):
+        os.makedirs(self.paths.ledger(THREAD))                               # a folder: open() fails on it
+        self.waits([self.wait('w_aaaaaaaaaa'), self.wait('w_bbbbbbbbbb', thread=OTHER)])
+        code, log = self.run_once()
+        self.assertEqual(code, 1)
+        self.assertIn(f'{THREAD}: its ledger or waits cannot be used (IsADirectoryError', ' '.join(log))
+        self.assertEqual([t for t, _r, _x in self.client.sent], [OTHER])
+
+    def test_a_kept_wake_without_a_time_is_dropped_and_sent_once_more(self):
+        self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n')
+        self.waits([self.wait('w_aaaaaaaaaa')])
+        self.run_once()
+        with open(self.paths.watchdog()) as f:
+            (key, _v), = json.load(f)['woken'].items()
+        for at in ({}, {'at': None}, {'at': 'yesterday'}):
+            self.client.sent = []
+            with open(self.paths.watchdog(), 'w') as f:
+                json.dump({'version': 1, 'woken': {key: dict(at, result='sending', rid='r', text='t')}}, f)
+            for n in (1, 2):
+                self.assertEqual(self.run_once(now=NOW + 120 * n)[0], 0)
+            self.assertEqual(len(self.client.sent), 1, 'a repeat, and then never again')
+
     def test_a_run_stopped_after_the_send_sends_the_same_message_again(self):
         self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n')
         self.waits([self.wait('w_aaaaaaaaaa')])
@@ -288,15 +341,40 @@ class Watchdog(unittest.TestCase):
         code, log = self.run_once()                 # one failed list (a timeout on a loaded disk) is no fault yet
         self.assertEqual(code, 0)
         self.assertIn('waits not read', log[0])
-        self.assertIn('run 1 of 3 in a row', ' '.join(log))
+        self.assertIn('failed (1 of 3 with no good read between', ' '.join(log))
         self.assertEqual([self.run_once()[0] for _ in range(2)], [0, 1])     # the third in a row is
         self.waits([])                               # a run that reads the list sets the count back
         self.config(projects={'proj': {'waitListCommand': ['cat', self.waits_file]}})
         self.run_once()
-        self.assertEqual(watchdog.read_strikes(self.paths), {})
+        self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
         with open(watchdog.strikes_path(self.paths), 'w') as f:
             f.write('{broken')                       # broken or old state: counts from 0
-        self.assertEqual(watchdog.read_strikes(self.paths), {})
+        self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
+
+    def test_a_source_that_hangs_is_a_warning_first_and_a_fault_after_the_stretch(self):
+        hangs = {'proj': {'waitListCommand': ['sleep', '30']}}
+        self.config(projects=hangs)
+        stretch = watchdog.LIST_UNREAD
+        with mock.patch.object(watchdog, 'WAIT_TIMEOUT', 0.05):
+            runs = [self.run_once(now=NOW + t) for t in range(0, stretch + 1, 300)]
+            self.assertEqual([code for code, _log in runs], [0] * (len(runs) - 1) + [1], runs[-1])
+            self.assertIn('its wait list is slow', ' '.join(runs[0][1]))
+            self.assertIn('not read for 45 min', ' '.join(runs[-1][1]))
+            self.config()                            # a good read ends the stretch: the next slow run only warns
+            self.assertEqual(self.run_once(now=NOW + stretch + 120)[0], 0)
+            self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
+            self.config(projects=hangs)
+            self.assertEqual(self.run_once(now=NOW + stretch + 240)[0], 0)
+
+    def test_a_slow_run_neither_counts_as_a_failure_nor_clears_the_count(self):
+        # "took over" in a failing command's own words is no slow run
+        fails, slow = ['sh', '-c', 'echo another server took over the port >&2; exit 1'], ['sleep', '30']
+        codes = []
+        for cmd in (fails, slow, fails, slow, fails):
+            self.config(projects={'proj': {'waitListCommand': cmd}})
+            with mock.patch.object(watchdog, 'WAIT_TIMEOUT', 0.05 if cmd is slow else 10):
+                codes.append(self.run_once()[0])
+        self.assertEqual(codes, [0, 0, 0, 0, 1])
 
     def test_a_failing_wait_source_holds_back_only_its_own_waits(self):
         self.ledger('- [ ] x | wake: wait:w_aaaaaaaaaa\n- [ ] y | wake: wait:w_bbbbbbbbbb\n')
@@ -308,9 +386,9 @@ class Watchdog(unittest.TestCase):
         (thread, rid, text), = self.client.sent
         self.assertIn('w_aaaaaaaaaa', text, "the other source's silent end still wakes its thread")
         # a message kept as sending goes out again even while no source answers
-        self.client.answer = t3_api.ApiError('connection refused')
+        self.client.answer = t3_api.ApiError('connection refused', transient=True)
         self.waits([self.wait('w_aaaaaaaaaa'), self.wait('w_bbbbbbbbbb', ended=NOW - 60)])
-        self.assertEqual(self.run_once(now=NOW + 120)[0], 1)
+        self.assertEqual(self.run_once(now=NOW + 120)[0], 0)
         self.config(projects={'proj': {'waitListCommand': [['false']]}})
         self.client.answer = {'state': 'sent'}
         self.assertEqual(self.run_once(now=NOW + 240)[0], 1)

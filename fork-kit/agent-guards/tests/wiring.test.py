@@ -50,12 +50,12 @@ class Entries(unittest.TestCase):
     def test_the_entries_are_the_ones_settings_had(self):
         self.assertEqual(sorted((e, x.get('matcher'), [h['timeout'] for h in x['hooks']])
                                 for e, xs in wiring.hooks().items() for x in xs),
-                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [10]),
+                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [60]),
                                  ('PreToolUse', 'Bash|Monitor', [10]),
                                  ('PreToolUse', 'Bash|Monitor', [60]),   # leak-guard: a big push is read whole
                                  ('PreToolUse', 'Bash|Monitor|Read|Grep', [10]),   # rule-guard (#1220, #870)
                                  ('PreToolUse', issuedup.TOOL_MATCHER, [10]),   # rule-guard (#1769)
-                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [10]),
+                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [60]),
                                  ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [5]),
@@ -171,14 +171,19 @@ class Entries(unittest.TestCase):
         self.assertIn('is missing', r.stderr)
 
     def test_a_failing_hook_fails_its_way(self):
-        """A crash, a hook cut half-way, an exit of its own: the closed one refuses, the others let it run."""
-        broken = {'crash': 'raise SystemExit(3)', 'cut half-way': 'import json\ndef main(:\n', 'empty': ''}
+        """A crash, a hook cut half-way, an exit of its own: the closed one refuses, the others let it run.
+        A refusal on purpose (exit 2) is no failure: every hook refuses with only its own message."""
+        refusal = 'import sys\nsys.stderr.write("Refused by the stand-in\\n")\nraise SystemExit(2)\n'
+        broken = {'refuses': refusal, 'crash': 'raise SystemExit(3)', 'cut half-way': 'import json\ndef main(:\n',
+                  'empty': ''}
         for name, text in broken.items():
             for hook in wiring.HOOKS:
                 with self.subTest(hook=hook, broken=name):
                     self.stand_in(hook, text)
                     r = self.sh(hook, BASH)
-                    if hook in wiring.CLOSED:
+                    if name == 'refuses':
+                        self.assertEqual((r.returncode, r.stderr), (2, 'Refused by the stand-in\n'))
+                    elif hook in wiring.CLOSED:
                         self.assertEqual(r.returncode, 2, r.stderr)   # lens A nit: empty refuses too
                         self.assertIn('is missing or empty' if name == 'empty'
                                       else f'{hook}: the guard failed (exit', r.stderr)

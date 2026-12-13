@@ -5,7 +5,7 @@ first checks that the hook file is there, so a missing hook fails the way its ki
 
   actions-disable-guard  fails CLOSED: exit 2 (every Bash and Monitor command is refused until the hook is back),
                          also when the hook process itself fails (`|| exit 2`) and when the file is empty (an
-                         empty Python file would answer nothing, which lets the call run). It answers itself within 5 s of
+                         empty Python file would answer nothing, which lets the call run). It answers itself within 30 s of
                          its start; should Claude Code still cut it off at its timeout, the entry's
                          "onFailure": "block" refuses the call (without it a timed-out hook lets the call run).
   leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
@@ -64,12 +64,12 @@ WHAT_IS_LOST = {
 # (event, matcher or None, [(hook, timeout)]): one settings entry each, in this order
 ENTRIES = (
     ('PreToolUse', 'Write|Edit|MultiEdit', [('memory-index-guard', 5)]),
-    ('PreToolUse', 'Bash|Monitor', [('actions-disable-guard', 10)]),
+    ('PreToolUse', 'Bash|Monitor', [('actions-disable-guard', 60)]),
     ('PreToolUse', 'Bash|Monitor', [('capacity-pipe-guard', 10)]),
     ('PreToolUse', 'Bash', [('poll-loop-guard', 5)]),
     ('PreToolUse', 'Read', [('read-size-guard', 5)]),
     ('PreToolUse', 'Bash|Monitor', [('leak-guard', 60)]),   # a big push is read whole (leak-guard BUDGET)
-    ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 10)]),   # the fork's GitHub post tools (MCP)
+    ('PreToolUse', POST_TOOLS_MATCHER, [('leak-guard', 60)]),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor|Read|Grep', [('rule-guard', 10)]),   # Read, Grep: secretRead (#870)
     ('PreToolUse', CREATE_ISSUE_MATCHER, [('rule-guard', 10)]),   # issueDuplicates (#1769)
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [('memory-index-guard', 5)]),
@@ -88,8 +88,9 @@ def command(hook, bin_dir=BIN, python='/usr/bin/python3'):
     fast, run = ((f'f={bin_dir}/{FAST}; [ -r "$f" ] && [ -s "$f" ] || f=; ', f'{python} -IBS ${{f:+"$f"}} "$g"')
                  if hook in FAST_HOOKS else ('', f'{python} -IB "$g"'))
     if hook in CLOSED:
+        # exit 2 is the guard's own refusal (its message says why); any other non-zero code is a failure, refused too
         return (f'g={path}; [ -r "$g" ] && [ -s "$g" ] || {{ echo "{hook}: $g is missing or empty: {WHAT_IS_LOST[hook]}" >&2; exit 2; }}; '
-                f'{fast}{run} || {{ echo "{hook}: the guard failed (exit $?): the command is refused" >&2; '
+                f'{fast}{run} || {{ c=$?; [ "$c" = 2 ] || echo "{hook}: the guard failed (exit $c): the command is refused" >&2; '
                 'exit 2; }')
     return (f'g={path}; [ -r "$g" ] || {{ echo "{hook}: $g is missing: {WHAT_IS_LOST[hook]}" >&2; exit 1; }}; '
             f'{fast}exec {run}')
