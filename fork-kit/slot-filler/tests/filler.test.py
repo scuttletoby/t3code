@@ -6970,6 +6970,23 @@ class FocusAndAreas(Base):
         self.assertTrue(self.lines(f'autostep: cancelled {iid}'))
         self.assertTrue(self.lines(f'autostep #7: labelled fork:merge-ready on {HEAD2[:7]}'))
 
+    def test_a_held_step_left_in_the_queue_too_by_a_stopped_release_is_cancelled_from_both(self):
+        self.cfg['autostep'] = {'enabled': True, 'writerRules': self.write('rules/w.md', 'Rules.\n')}
+        self.cfg['machines']['local']['maxAgents'] = self.cfg['machines']['north']['maxAgents'] = 0
+        self.w.prs = {7: dict(green(), files=['src/a'])}
+        self.w.api.steps = [row(7, LENS1)]
+        self.run_filler()
+        self.cfg['focus'] = ['ci']
+        self.run_filler()
+        iid = f'auto-7-{H7}-lens-r1-code-opus'
+        os.link(os.path.join(self.q, 'held', iid + '.json'), os.path.join(self.q, iid + '.json'))   # link, no remove
+        self.w.prs[7]['headRefOid'] = HEAD2
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'}, head=HEAD2)]
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)
+        self.run_filler()
+        self.assertEqual((self.held_ids(), os.path.exists(os.path.join(self.q, iid + '.json'))), ([], False))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, 'cancelled', iid + '.json')))
+
     def test_a_held_fix_red_item_is_cancelled_once_its_pull_request_is_green(self):
         self.cfg['fixRed'] = {'brief': self.write('rules/red.md', 'Fix {pr}.\n')}
         self.w.prs = {9: dict(green(), files=['src/b'])}

@@ -3114,6 +3114,8 @@ class Filler:
                         raise
                     shutil.copy2(path, target)   # another mount: copy, then the queue file goes
                     os.remove(path)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)   # a release stopped half-way: two names of one file, which a rename leaves both
             except OSError as e:
                 self.note(f'autostep/cancel/{iid}', f'autostep: could not cancel {iid} ({e.strerror})')
                 continue
