@@ -7,9 +7,7 @@ work machine can still do. How the gate works (caller, guard job, bare mode, the
 the head-check README, section [The gate](../../fork-ci/actions/head-check/README.md#the-gate); this
 page does not repeat it.
 
-The owner's commands live **only here**. Other pages link to this one. A test runs the commands'
-`jq` parts and the `gh` calls against a fake GitHub
-([`fork-gate-trust-docs.test.py`](../../.github/scripts/fork-gate-trust-docs.test.py)).
+The owner's commands live **only here**. Other pages link to this one.
 
 ## What the gate proves
 
