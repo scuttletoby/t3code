@@ -105,11 +105,13 @@ jobs:
         if: ${{ !cancelled() && env.ONLY_COPY != 'true' }}
         timeout-minutes: 5
         env:
+          # The approvals (.github/fork-upstream-files-approvals.json) are read here, never from the PR.
+          DEFAULT_SHA: ${{ github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           # The list, separated by spaces. To guard one more file, add its path here.
           UPSTREAM_FILES: apps/server/src/orchestration-v2/Orchestrator.ts apps/server/src/provider/agentContextBudget.json
-        run: node .github/scripts/fork-upstream-files-check.cjs "$BASE_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"
+        run: node .github/scripts/fork-upstream-files-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"
 
       - name: Fork lines in upstream files
         if: ${{ !cancelled() && env.ONLY_COPY != 'true' }}
