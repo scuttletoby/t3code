@@ -230,7 +230,7 @@ describe("hostNamedOutput", () => {
   };
 
   it("cuts a long output at a line start, so no half token or character shows", () => {
-    expect(cut("token ghp_", "ABCDEFGHIJ1234\nline 2\nline 3")).toBe("line 2\nline 3");
+    expect(cut("token ghp_", `${"A".repeat(14)}\nline 2\nline 3`)).toBe("line 2\nline 3");
     const long = bytes(`first\n${"x".repeat(HOST_NAMED_OUTPUT_BYTES)}\n`);
     expect(hostNamedOutput(long, long.length, [])).toEqual({
       output: "[the last line is longer than 64 KB: left out]\n",
@@ -270,7 +270,7 @@ describe("hostNamedOutput", () => {
       "postgres://app:p@ssw0rd-long@db/x?key=hunter2",
       "to [redacted] ok",
     ],
-    ["a token that holds a value", "key sk_live_abcdefghij0123", "sk_live_", "key [redacted]"],
+    ["a token that holds a value", `key sk_live_${"a1".repeat(8)}`, "sk_live_", "key [redacted]"],
     ["a percent-encoded value", "?t=p%40ss%2Fword%201 ok", "p@ss/word 1", "?t=[redacted] ok"],
     [
       "a value printed with other line ends",
