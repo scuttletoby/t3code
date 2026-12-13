@@ -411,6 +411,134 @@ class Ledger(Case):
         wide = -(-max(m['minMb'] * 100, 16384 * m['totalPercent']) * m['noSwapOrNoCapsPercent'] // 10000)
         self.assertEqual(d['memory']['marginMb'], wide, 'the caller\'s own work runs in no heavy scope: no piece caps')
 
+    def in_slices(self, path):
+        """The caller's process in a scope below the cgroup `path`, every level of it there with no limit."""
+        self.m.write('/proc/self/cgroup', f'0::{path[len("/sys/fs/cgroup"):]}/run-r1.scope\n')
+        at = path
+        while at != '/sys/fs/cgroup':
+            self.room(at)
+            at = os.path.dirname(at)
+
+    def room(self, folder, limit='max', used=0, cache=0, cpu=0.0):
+        """A cgroup's memory limit and use in MB (cache: clean cache that can go) and its CPU pressure in percent."""
+        for name, text in (('memory.max', limit if limit == 'max' else limit * MB), ('memory.high', 'max'),
+                           ('memory.current', used * MB), ('memory.stat', f'anon 1\ninactive_file {cache * MB}'),
+                           ('cpu.pressure', f'some avg10={cpu:.2f} avg60=0.00 avg300=0.00 total=0')):
+            self.m.write(f'{folder}/{name}', f'{text}\n')
+
+    LIGHT = {'T3_CAPACITY_BOX': 'ci-light.slice'}
+
+    def test_the_slice_a_job_names_is_its_room_and_its_cpu(self):
+        # #1711: a job in a slice of the user manager (full tier: the caps are the manager's and above it) was told OK
+        # for what fits the machine, not the slice it runs in. $T3_CAPACITY_BOX names that slice: its memory room and
+        # its CPU pressure count too, per call (the cache is the machine's)
+        box = MANAGER + '/ci.slice/ci-light.slice'
+        self.in_slices(box)
+        self.room(box, 4096, used=1536, cache=512, cpu=95)
+        self.assertEqual(self.facts('--kind', 'job-build')[0], 0, 'without the setting: the machine alone')
+        code, d = self.facts('--kind', 'job-build', env=self.LIGHT)
+        self.assertEqual((code, d['memory']['availableMb'], d['cpu']['pressureSome10']), (75, 3072, 95.0), d['notes'])
+        self.assertIn('job-build: cpu pressure 95%', d['reason'])
+        self.assertIn('T3_CAPACITY_BOX ci-light.slice', d['reason'], 'it says which check refused')
+        self.assertEqual(self.facts('--kind', WRITER, env=self.LIGHT)[0], 0, 'an agent is not braked, its room is 3 GB')
+        self.room(box, 4096, used=1536, cache=512, cpu=1)
+        self.assertEqual(self.facts('--mb', '2048', env=self.LIGHT)[0], 0)
+        self.assertEqual(self.facts('--mb', '3500', env=self.LIGHT)[0], 75, 'fits the machine, not the slice')
+        self.assertEqual(self.facts('--mb', '3500')[0], 0, 'a caller without it: never the slice\'s cached room')
+
+    def test_a_small_slice_never_makes_a_full_machine_ok(self):
+        # #1711: the margin was worked out from the slice's limit while the available memory was still the machine's,
+        # so a 64 GB machine at level severe said OK to a job that named its empty 8 GB slice
+        box = MANAGER + '/ci.slice/ci-light.slice'
+        self.in_slices(box)
+        self.room(box, 8192)
+        for avail, mb, want in ((8000, 3072, 75), (8000, 6000, 75), (3000, 1024, 75), (2100, 1024, 75),
+                                (30000, 3072, 0)):
+            with self.subTest(avail=avail, mb=mb):
+                self.m.write('/proc/meminfo', self.m.meminfo(65536, avail))
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self.m.cache)                         # a first reading: no level carried on
+                alone, d1 = self.facts('--mb', str(mb))
+                named, d2 = self.facts('--mb', str(mb), env=self.LIGHT)
+                self.assertEqual((alone, named), (want, want), (d1, d2))
+                self.assertEqual(d2['level'], d1['level'])
+                self.assertLessEqual(d2['memory']['freeMb'], d1['memory']['freeMb'])
+                self.assertTrue(all(d2['fits'][k] <= n for k, n in d1['fits'].items()), (d1['fits'], d2['fits']))
+
+    def test_a_calm_slice_does_not_lift_the_machines_load_brake(self):
+        # no CPU pressure reading on the machine: its load brakes a job, whatever the slice's own pressure says
+        box = MANAGER + '/ci.slice/ci-light.slice'
+        self.in_slices(box)
+        self.m.write('/proc/loadavg', '99.00 1.00 0.50 2/300 4000\n')
+        for env in ({}, self.LIGHT):
+            code, d = self.facts('--kind', 'job-build', env=env)
+            self.assertEqual(code, 75, d)
+            self.assertIn('cpu load 99', d['reason'])
+
+    def test_a_full_slice_above_the_named_one_is_busy(self):
+        # a limit on ci.slice binds everything in ci-light.slice; so does one on an outer slice of the same name
+        for top in (MANAGER, '/sys/fs/cgroup/system.slice'):
+            for above, box in (('/ci.slice', '/ci.slice/ci-light.slice'),
+                               ('/ci.slice/ci-light.slice', '/ci.slice/ci-light.slice/x.slice/ci-light.slice')):
+                with self.subTest(top=top, above=above):
+                    self.in_slices(top + box)
+                    self.assertEqual(self.facts('--mb', '1024', env=self.LIGHT)[0], 0)
+                    self.room(top + above, 4096, used=4096)
+                    code, d = self.facts('--mb', '1024', env=self.LIGHT)
+                    self.assertEqual((code, d['memory']['availableMb']), (75, 0), d)
+                    self.room(top + above, 4096, cpu=95)
+                    self.room(top + box, 8192, cpu=1)
+                    code, d = self.facts('--kind', 'job-build', env=self.LIGHT)
+                    self.assertEqual((code, d['cpu']['pressureSome10']), (75, 95.0), d)
+
+    def test_a_named_slice_that_cannot_be_checked_is_busy_for_every_kind(self):
+        box = MANAGER + '/ci.slice/ci-light.slice'
+
+        def busy(why, name='ci-light.slice'):
+            for ask in (('--mb', '64'), ('--kind', WRITER)):
+                code, d = self.facts(*ask, env={'T3_CAPACITY_BOX': name})
+                self.assertEqual((code, d['memory']['availableMb']), (75, None), d)
+                self.assertIn(why, d['reason'])
+                self.assertTrue(any(n.startswith('memory cap of ') and why in n for n in d['notes']), d['notes'])
+        self.in_slices(box)
+        for name, why in (('ci-heavy.slice', 'does not run in it'), ('../x.slice', 'not a slice name'),
+                          ('ci-light', 'not a slice name'), ('', 'not a slice name')):
+            with self.subTest(name=name):
+                busy(why, name)
+        for folder in (box, MANAGER + '/ci.slice'):                 # the named one, and one above it
+            for name, text in (('memory.max', None), ('memory.high', None), ('memory.max', 'garbage\n'),
+                               ('memory.current', None), ('cpu.pressure', 'garbage\n')):
+                with self.subTest(folder=folder, name=name, text=text):
+                    self.in_slices(box)
+                    self.room(folder, 8192)
+                    if text is None:
+                        os.unlink(f'{self.m.root}{folder}/{name}')
+                    else:
+                        self.m.write(f'{folder}/{name}', text)
+                    busy('its use cannot be read' if name == 'memory.current' else f'{name} cannot be read')
+        with self.subTest('a kernel without CPU pressure: the memory decides, with a note'):
+            self.in_slices(box)
+            os.unlink(f'{self.m.root}{box}/cpu.pressure')
+            code, d = self.facts('--kind', 'job-build', env=self.LIGHT)
+            self.assertEqual(code, 0, d)
+            self.assertTrue(any('no cpu pressure reading' in n for n in d['notes']), d['notes'])
+        with self.subTest('its folder is not there (a sandbox that shows part of the tree)'):
+            shutil.rmtree(self.m.root + box)
+            busy('cannot be seen')
+        with self.subTest('no /proc/self/cgroup'):
+            os.unlink(self.m.root + '/proc/self/cgroup')
+            busy('does not run in it')
+
+    def test_ready_refuses_a_slice_that_cannot_be_checked_at_once(self):
+        # heavy's own start reads the setting too, and no wait makes a wrong name right
+        box = MANAGER + '/ci.slice/ci-light.slice'
+        self.in_slices(box)
+        for name, why in (('ci-light.slice', None), ('ci-heavy.slice', 'does not run in it'), ('', 'not a slice name')):
+            with self.subTest(name=name), mock.patch.object(hf, 'ROOT', self.m.root), \
+                    mock.patch.dict(os.environ, self.m.env(T3_CAPACITY_BOX=name), clear=True):
+                got = hf.ready(hq, 'heavy.slice')
+                self.assertIsNone(got) if why is None else self.assertIn(why, got or '')
+
     def test_a_cgroup_path_outside_the_namespace_root_is_busy_not_uncapped(self):
         # #996 item 5: /proc/self/cgroup names a path above the cgroup namespace's root (`0::/..`) for a process
         # outside it. That path cannot be read, so its caps are unknown: busy for every kind, never "no cap" as for
@@ -2964,6 +3092,9 @@ class T3Capacity(Case):
     def test_a_caller_working_in_its_own_reservation_is_not_held_by_a_not_ok_outside_it(self):
         self.assertEqual(hf.question(None, 3072), ':3072', 'the key of a caller outside every reservation is as before')
         self.assertEqual(hf.question('job-build', None, ['kotoba', 'kotoba']), 'job-build::own=kotoba')
+        # #1711: a full slice ($T3_CAPACITY_BOX) holds its own callers only, the same way
+        self.assertEqual(hf.question(None, 3072, box='ci-light.slice'), ':3072:box=ci-light.slice')
+        self.assertEqual(hf.question(None, 3072, box=''), ':3072:box=', 'set but empty: busy, never the others\' hold')
         folder = os.path.join(self.tmp, 'hold')
         os.makedirs(folder, mode=0o700)
 
@@ -3399,6 +3530,144 @@ print(hf.hold('a:1', 'busy', {t}, {folder!r}))
         time.sleep(4)
         self.assertFalse(os.path.exists(mark), 'a child of the slow heavy facts kept running')
 
+
+
+class OneFile(Case):
+    """#1711: sbin/t3-capacity-pack makes t3-capacity one file that runs with no kit next to it (a fork-ci sandbox
+    binds it at a fixed path; a runner has no kit installed) and answers as the kit's own t3-capacity does."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache, self.temp = os.path.join(self.tmp, 'xdg'), os.path.join(self.tmp, 'tmpdir')
+        self.kits = os.path.join(self.cache, 't3-capacity-kit')
+        os.makedirs(self.temp, mode=0o700)
+        self.alone = os.path.join(self.tmp, 'alone', 't3-capacity')
+        os.makedirs(os.path.dirname(self.alone))
+        p = subprocess.run([os.path.join(KIT, 'sbin', 't3-capacity-pack'), self.alone], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual((p.returncode, os.listdir(os.path.dirname(self.alone))), (0, ['t3-capacity']), p.stderr)
+
+    def run_packed(self, *argv, **env):
+        return self.cli([self.alone, *argv], **dict({'XDG_CACHE_HOME': self.cache, 'TMPDIR': self.temp}, **env))
+
+    def kit(self):
+        """The one unpacked kit below the cache folder, with nothing beside it."""
+        names = os.listdir(self.kits)
+        self.assertEqual(len(names), 1, names)
+        return os.path.join(self.kits, names[0])
+
+    def test_the_packed_file_answers_as_the_kit_wherever_it_unpacks(self):
+        locked = os.path.join(self.tmp, 'locked')
+        os.makedirs(locked)
+        os.chmod(locked, 0o500)
+        for where in (self.cache, locked):               # a cache folder of its own; a home it cannot write
+            for argv in (['64'], ['--long', '99999']):
+                with self.subTest(where=where, argv=argv):
+                    self.assertEqual(self.run_packed(*argv, XDG_CACHE_HOME=where), self.cli([T3CAP] + argv))
+        made = os.stat(self.kit()).st_ino
+        self.run_packed('64')
+        self.assertEqual(os.stat(self.kit()).st_ino, made, 'unpacked once, then reused')
+        self.assertEqual(os.listdir(self.temp), [], 'a run without a cache folder leaves nothing behind')
+
+    def test_a_damaged_or_changed_unpacked_copy_is_never_run_and_is_made_again(self):
+        # an empty bin/t3-capacity printed nothing and exited 0, which a gate reads as OK, on every later run
+        def write(rel, text):
+            def change(kit):
+                with open(os.path.join(kit, rel), 'w') as f:
+                    f.write(text)
+            return change
+
+        def linked(kit):
+            os.rename(kit, os.path.join(self.tmp, 'moved'))
+            os.symlink(os.path.join(self.tmp, 'moved'), kit)
+        def refused():
+            code, out, err = self.run_packed('9999999')
+            self.assertEqual((code, out[:7]), (1, 'NOT OK:'), out + err)
+            self.assertIn('9999999', out, 'the kit itself answered')
+        for name, change in (
+                ('emptied', write('bin/t3-capacity', '')), ('swapped', write('bin/t3-capacity', 'print("OK: x")\n')),
+                ('a lib emptied', write('lib/heavy_facts.py', '')), ('a file too many', write('lib/json.py', '')),
+                ('one missing', lambda kit: os.unlink(kit + '/lib/kit_load.py')),
+                ('not executable', lambda kit: os.chmod(kit + '/bin/heavy', 0o600)),
+                ('others can write', lambda kit: os.chmod(kit + '/lib', 0o777)), ('a link in its place', linked)):
+            with self.subTest(name):
+                self.run_packed('64')
+                change(self.kit())
+                refused()
+                made = os.stat(self.kit()).st_ino
+                refused()
+                self.assertEqual(os.stat(self.kit()).st_ino, made, 'whole again: reused')
+
+    def test_what_a_killed_run_left_is_never_used_and_goes_with_the_next_unpack(self):
+        os.makedirs(os.path.join(self.kits, '.unpack-killed', 'new', 'bin'), mode=0o700)
+        os.chmod(self.cache, 0o700), os.chmod(self.kits, 0o700)
+        self.assertEqual(self.run_packed('64'), self.cli([T3CAP, '64']))
+        self.kit()
+
+    def test_callers_that_unpack_at_once_all_answer_and_leave_one_kit(self):
+        env = self.m.env(XDG_CACHE_HOME=self.cache, TMPDIR=self.temp)
+        want = self.cli([T3CAP, '--help'])[:2]
+        runs = [subprocess.Popen([self.alone, '--help'], stdout=subprocess.PIPE, text=True, env=env) for _ in range(8)]
+        for p in runs:
+            out = p.communicate(timeout=60)[0]
+            self.assertEqual((p.returncode, out), want)
+        self.kit()
+        shutil.rmtree(self.kits)
+        os.makedirs(self.kits, mode=0o700)
+        lock = os.open(self.kits, os.O_RDONLY)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)                 # another caller is unpacking: no wait, a temporary folder
+        self.assertEqual(self.run_packed('--help')[:2], want)
+        self.assertEqual((os.listdir(self.kits), os.listdir(self.temp)), ([], []))
+
+    def test_a_cache_folder_someone_else_could_swap_is_not_used(self):
+        self.cache = os.path.join(self.tmp, 'open', 'xdg')
+        os.makedirs(os.path.join(self.cache, 't3-capacity-kit'), mode=0o700)
+        os.chmod(self.cache, 0o700)
+        os.chmod(os.path.dirname(self.cache), 0o777)
+        want = self.cli([T3CAP, '64'])
+        self.assertEqual(self.run_packed('64'), want)
+        self.assertEqual(os.listdir(os.path.join(self.cache, 't3-capacity-kit')), [], 'a folder above it is open')
+        self.assertEqual(self.run_packed('64', XDG_CACHE_HOME='cc'), want)
+        self.assertFalse(os.path.exists(os.path.join(self.work, 'cc')), 'never one in the work folder')
+
+    def test_a_kit_it_cannot_unpack_or_start_is_not_ok(self):
+        one = load_module('one_file', self.alone)
+        for name, what, how in (('no folder', one.os, {'mkdir': mock.Mock(side_effect=OSError('full'))}),
+                                ('damaged', one, {'FILES': 'AAAA'}), ('not started', one, {})):
+            out = io.StringIO()
+            with self.subTest(name), mock.patch.multiple(what, **how) if how else contextlib.nullcontext(), \
+                    mock.patch.object(one.os, 'execv', side_effect=OSError('no')), contextlib.redirect_stdout(out), \
+                    mock.patch.object(tempfile, 'tempdir', None), \
+                    mock.patch.dict(os.environ, XDG_CACHE_HOME=self.cache, TMPDIR=self.temp):
+                self.assertEqual(one.main(['64']), 1)
+                self.assertRegex(out.getvalue(), r'\ANOT OK: .*\n\Z')
+
+    def test_a_stopped_run_removes_its_temporary_folder(self):
+        slow = os.path.join(self.tmp, 'slow-heavy')      # a `heavy facts` that is still reading when the stop comes
+        with open(slow, 'w') as f:
+            f.write(f'#!/bin/sh\n: > {self.tmp}/started\nexec sleep 5\n')
+        os.chmod(slow, 0o755)
+        p = subprocess.Popen([self.alone, '64'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.m.env(
+            XDG_CACHE_HOME='/dev/null', TMPDIR=self.temp, T3_CAPACITY_HEAVY=slow))
+        until = time.time() + 30
+        while not os.path.exists(os.path.join(self.tmp, 'started')) and time.time() < until:
+            time.sleep(0.02)
+        self.assertEqual(len(os.listdir(self.temp)), 1)
+        p.terminate()
+        self.assertNotEqual(p.wait(timeout=30), 0)
+        self.assertEqual(os.listdir(self.temp), [])
+
+    def test_the_packer_writes_through_no_link_planted_beside_its_output(self):
+        pack = load_module('t3_capacity_pack', os.path.join(KIT, 'sbin', 't3-capacity-pack'))
+        out, mine = os.path.join(self.tmp, 'alone', 'new'), os.path.join(self.tmp, 'mine')
+        with open(mine, 'w') as f:
+            f.write('kept')
+        os.symlink(mine, f'{out}.tmp-{os.getpid()}')
+        self.assertEqual(pack.main([out]), 0)
+        with open(mine) as f:
+            self.assertEqual(f.read(), 'kept')
+        self.assertEqual((os.path.islink(out), stat.S_IMODE(os.stat(out).st_mode)), (False, 0o755))
 
 
 class CpuBrake(Case):
