@@ -136,7 +136,8 @@
       "stateDir": "~/.local/state/actions-disable-guard",
       "refuseScripts": [
         { "name": "example_garden.py", "flag": "--fix", "why": "disables workflows in the forks" }
-      ]
+      ],
+      "strict": false
     },
     "capacityPipe": { "commands": ["t3-capacity"] },
     "ruleGuard": {
