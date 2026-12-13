@@ -49,7 +49,8 @@ start sample, a reboot in between, a file the runner cannot see.
 2. Never twice: if any attempt of the run was triggered by someone else (the
    re-run is triggered by `github-actions`), the run is left red.
 3. Each failed job (failure, cancelled, timed out) except the followers
-   (`fork-ci-result`, which needs every job) must show a sign. **Text is never
+   (`fork-ci-result`, which needs every job, and `fork-full-result`, which needs
+   `fork-ci-result`) must show a sign. **Text is never
    enough**: a step can print any annotation (`::error::` with GitHub's own
    words, `::notice title=fork-ci-pressure::`), with exactly the fields the
    runner's own have. So a message counts only in the runner's form (failure
@@ -99,6 +100,18 @@ start sample, a reboot in between, a file the runner cannot see.
    @..." on a failed job leaves it red too: a person's cancel stands, whatever
    the memory was doing. Fail closed.
 6. The branch must still be at the run's commit (a newer push tests it anyway).
+   A pull request run is also left red when a newer run of the workflow on the
+   same commit is queued, running, or ran a job (#1858): its re-run would join
+   the pull request's concurrency group and cancel that run (the
+   `fork:merge-ready` label's full run), or put a cheap-tier result over it. A
+   newer run whose jobs all skipped (a `labeled` run for another label) does
+   not count, nor does a cheap run that has ended after a full one (a run with
+   a `full_run_job` job): re-running the red full run cancels nothing and
+   reports the stronger result. The newer runs are read again right before the
+   re-run request, after the tracking comment, so a run started meanwhile
+   (the label added) is left too; only the moment between that read and
+   GitHub taking the request is left, and a full run cancelled there fails
+   closed (the head stays held until a re-label).
 7. With `CI_RUNNERS=fleet` (`skip_when`), a run that qualifies is reported, once
    (one comment, one error annotation), and not re-run: a re-run of failed jobs
    keeps its fleet labels and would wait for fleet runners that refuse the
