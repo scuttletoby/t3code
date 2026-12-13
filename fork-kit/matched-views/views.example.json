@@ -1,0 +1,7 @@
+{
+  "views": [
+    { "name": "home", "fullHeight": 5200, "note": "the whole page, top to bottom" },
+    { "name": "home@hover", "note": "the main button under the pointer" },
+    { "name": "settings" }
+  ]
+}
