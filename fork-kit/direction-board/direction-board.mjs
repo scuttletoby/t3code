@@ -678,6 +678,55 @@ ${body}
   return { html, images };
 }
 
+// The share folder gets board.html and board.json written over whatever is there, so it must not be the work folder,
+// the board's own folder (its board.json may be the board: the copy would delete every entry not cleared), or a folder
+// whose board.json is any other private board. Refused before anything is written.
+function checkShareDir(shareDir, out, boardFile) {
+  const real = (p) => {
+    try {
+      return NodeFS.realpathSync(p);
+    } catch {
+      return NodePath.resolve(p);
+    }
+  };
+  const dir = real(shareDir);
+  const boardReal = real(boardFile);
+  if (dir === real(out)) {
+    throw new InputError("the shareable copy needs its own folder, not the work folder");
+  }
+  if (
+    dir === NodePath.dirname(boardReal) ||
+    dir === NodePath.dirname(NodePath.resolve(boardFile))
+  ) {
+    throw new InputError(
+      "the shareable copy needs its own folder, not the board's folder (it would overwrite the board)",
+    );
+  }
+  for (const name of ["board.json", "board.html"]) {
+    if (real(NodePath.join(shareDir, name)) === boardReal) {
+      throw new InputError(
+        `the shareable copy would overwrite the board (${name} is the board file)`,
+      );
+    }
+  }
+  let existing;
+  try {
+    existing = JSON.parse(NodeFS.readFileSync(NodePath.join(shareDir, "board.json"), "utf8"));
+  } catch {
+    return; // nothing there, or not a board
+  }
+  if (
+    existing &&
+    typeof existing === "object" &&
+    "board" in existing &&
+    !("withheldEntries" in existing)
+  ) {
+    throw new InputError(
+      `the shareable copy would overwrite ${NodePath.join(shareDir, "board.json")}, a private board, not an earlier shareable copy`,
+    );
+  }
+}
+
 // Writes DIR/board.html and DIR/report.json (work files under DIR, reused by hash) and, with share, SHARE/board.html
 // and SHARE/board.json holding only entries cleared "yes". Outputs that would come out the same are not rewritten.
 export function render({ board: file, out, share, threshold = DEFAULT_THRESHOLD }) {
@@ -686,10 +735,8 @@ export function render({ board: file, out, share, threshold = DEFAULT_THRESHOLD 
     throw new InputError(`threshold must be a whole number from 0 to ${HASH_BITS}`);
   }
   out = NodePath.resolve(out);
-  if (share !== undefined && NodePath.resolve(share) === out) {
-    throw new InputError("the shareable copy needs its own folder, not the work folder");
-  }
   const board = loadBoard(file);
+  if (share !== undefined) checkShareDir(NodePath.resolve(share), out, file);
   for (const sub of [".cache", "thumbs", "target", "strips"])
     NodeFS.mkdirSync(NodePath.join(out, sub), { recursive: true });
   const stats = { bytesRead: 0, bytesWritten: 0, decoded: 0, reused: 0, boardImages: 0, ms: 0 };

@@ -218,6 +218,21 @@ NodeTest.test(
       JSON.parse(read(NodePath.join(w.share, "board.json"))).entries.map((e) => e.role),
       ["liked", "option", "neighbour"],
     );
+
+    // The board's own folder (where share/board.json would be the board itself) and another private board's folder are
+    // refused before anything is written: the board keeps every entry.
+    const boardBefore = read(w.board);
+    const other = workspace();
+    for (const dir of [w.dir, other.dir]) {
+      NodeAssert.throws(
+        () => render({ board: w.board, out: w.out, share: dir }),
+        /shareable copy/,
+        dir,
+      );
+    }
+    NodeAssert.equal(read(w.board), boardBefore);
+    NodeAssert.equal(loadBoard(other.board).entries.length, 0);
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(w.dir, "board.html")), false);
   },
 );
 
