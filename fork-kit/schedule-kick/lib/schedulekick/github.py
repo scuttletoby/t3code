@@ -7,7 +7,9 @@
 Neither reads GH_TOKEN, GITHUB_TOKEN or gh's own login: a person's login is never used.
 Each has runs_since(repo, workflow, ref, since) -> [{'created', 'event', 'branch'}, ...] (runs of that workflow
 created at or after `since`; the caller picks the ones that count), dispatch(repo, workflow, ref, inputs),
-graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), workflows(repo, etag=None) ->
+graphql(repo, query, variables) -> the answer's data (heads.py: one call a pass), runs_created(repo, since) ->
+a number (heads.py's run cap: the runs of every workflow of the repository created at or after `since`, any event; with
+gh-as at most LIST_LIMIT, which then means "at least that many"), workflows(repo, etag=None) ->
 (rows [{'id', 'path', 'state'}, ...] or None, etag) and enable(repo, workflow_id) (keepon.py). TokenApi alone also has
 actions_enabled(repo, etag=None) -> (True, False or None, etag, policy) and turn_actions_on(repo, policy=None): the
 repository's own Actions setting, which needs Administration: read and write. `policy` is the part of the setting that
@@ -253,6 +255,15 @@ class TokenApi(_Deadline):
         return [_row(r.get('created_at'), r.get('event'), r.get('head_branch'))
                 for r in got['workflow_runs'] if isinstance(r, dict)]
 
+    def runs_created(self, repo, since):
+        # GitHub's total_count, with the smallest page: one run's row is 12 to 16 KB, so about 80 pass MAX_REPLY
+        query = urllib.parse.urlencode({'created': f'>={iso(since)}', 'per_page': 1})
+        got = self._call('GET', f'/repos/{repo}/actions/runs?{query}')
+        total = got.get('total_count') if isinstance(got, dict) else None
+        if type(total) is not int or total < 0:
+            raise ApiError(f'runs of {repo}: an answer without total_count')
+        return total
+
     def run(self, repo, run_id):
         got = self._call('GET', f'/repos/{repo}/actions/runs/{int(run_id)}')
         if not isinstance(got, dict):
@@ -339,6 +350,18 @@ class GhAsApi(_Deadline):
         if not isinstance(got, list):
             raise ApiError(f'runs of {repo} {workflow}: gh run list did not print a list')
         return [_row(r.get('createdAt'), r.get('event'), r.get('headBranch')) for r in got if isinstance(r, dict)]
+
+    def runs_created(self, repo, since):
+        # gh run list gives no total: LIST_LIMIT rows read means at least that many (a run cap is at most that)
+        out = self._gh(repo, ['run', 'list', '--created', f'>={iso(since)}', '--limit', str(LIST_LIMIT),
+                              '--json', 'createdAt'])
+        try:
+            got = json.loads(out)
+        except ValueError:
+            raise ApiError(f'runs of {repo}: gh run list did not print JSON') from None
+        if not isinstance(got, list):
+            raise ApiError(f'runs of {repo}: gh run list did not print a list')
+        return len(got)
 
     def dispatch(self, repo, workflow, ref, inputs):
         args = ['workflow', 'run', workflow, '--ref', ref]

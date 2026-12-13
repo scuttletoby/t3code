@@ -48,6 +48,13 @@ class FakeApi:
         return [{'created': c, 'event': e, 'branch': b} for c, e, b in found
                 if (self.ignore_filter or c >= github.iso(since)) and event in (None, e)][:github.LIST_LIMIT]
 
+    def runs_created(self, repo, since):
+        """heads.py's run cap: how many runs of every workflow the repository has since then."""
+        self.calls.append(('count', repo, github.iso(since)))
+        if 'count' in self.fail:
+            raise self.fail['count']
+        return sum(c >= github.iso(since) for (r, _), runs in self.runs.items() if r == repo for c, _, _ in runs)
+
     def dispatch(self, repo, workflow, ref, inputs):
         self.calls.append(('dispatch', repo, workflow, ref, dict(inputs)))
         if 'dispatch' in self.fail:
