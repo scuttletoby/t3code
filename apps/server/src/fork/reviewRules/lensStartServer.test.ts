@@ -539,6 +539,229 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
     }),
   );
 
+  it.effect("a red head's failed checks: an Actions job's steps and errors; an issue's state", () =>
+    Effect.gen(function* () {
+      const asked: string[] = [];
+      const runs = {
+        total_count: 4,
+        check_runs: [
+          {
+            id: 11,
+            name: "Test Web 1",
+            status: "completed",
+            conclusion: "failure",
+            app: { slug: "github-actions" },
+          },
+          {
+            id: 12,
+            name: "Lint",
+            status: "completed",
+            conclusion: "success",
+            app: { slug: "github-actions" },
+          },
+          {
+            id: 13,
+            name: "Test 2",
+            status: "in_progress",
+            conclusion: null,
+            app: { slug: "github-actions" },
+          },
+          {
+            id: 14,
+            name: "outside",
+            status: "completed",
+            conclusion: "failure",
+            app: { slug: "other" },
+          },
+        ],
+      };
+      const { current, server } = make((_, args) => {
+        const url = args[1] ?? "";
+        asked.push(url);
+        if (url.includes("/check-runs?")) return { stdout: JSON.stringify(runs) };
+        if (url.endsWith("/actions/jobs/11")) {
+          return {
+            stdout: JSON.stringify({
+              steps: [{ conclusion: "success" }, { conclusion: "failure" }],
+            }),
+          };
+        }
+        if (url.includes("/check-runs/11/annotations")) {
+          return {
+            stdout: JSON.stringify([
+              {
+                annotation_level: "failure",
+                path: "a.test.ts",
+                title: "a.test.ts > t",
+                message: "x",
+              },
+            ]),
+          };
+        }
+        if (url.endsWith("/issues/5")) return { stdout: JSON.stringify({ state: "open" }) };
+        if (url.endsWith("/issues/6"))
+          return { stdout: JSON.stringify({ state: "open", pull_request: {} }) };
+        return { code: 1, stderr: "gh: Not Found (HTTP 404)" };
+      });
+      const world = yield* worldOf(yield* server);
+      assert.deepStrictEqual(yield* world.readRedChecks!(HEAD), [
+        {
+          name: "Test Web 1",
+          conclusion: "failure",
+          steps: ["success", "failure"],
+          annotations: [
+            { level: "failure", path: "a.test.ts", title: "a.test.ts > t", message: "x" },
+          ],
+        },
+        { name: "outside", conclusion: "failure", steps: null, annotations: [] },
+      ]);
+      assert.include(asked[0]!, `repos/owner/repo/commits/${HEAD}/check-runs?filter=latest`);
+      assert.strictEqual(yield* world.readIssue!(5), "open");
+      assert.strictEqual(yield* world.readIssue!(6), "pull");
+      assert.isNull(yield* world.readIssue!(7));
+      current.current = () => ({ stdout: JSON.stringify({ ...runs, total_count: 101 }) });
+      assert.include((yield* world.readRedChecks!(HEAD).pipe(Effect.flip)).message, "not all read");
+    }),
+  );
+
+  it.effect("each check counts by its newest run: an old red beside a newer green is no red", () =>
+    Effect.gen(function* () {
+      const run = (id: number, workflowRun: number, name: string, conclusion: string | null) => ({
+        id,
+        name,
+        status: conclusion === null ? "in_progress" : "completed",
+        conclusion,
+        app: { slug: "github-actions" },
+        details_url: `https://github.com/owner/repo/actions/runs/${workflowRun}/job/${id}`,
+      });
+      const check_runs = [
+        // Workflow 1 ran twice (the description was edited): the newer run is green.
+        run(21, 101, "Issues named", "failure"),
+        run(22, 102, "Issues named", "success"),
+        // Its newer run is still going: the older red stands.
+        run(23, 101, "Slow", "cancelled"),
+        run(24, 102, "Slow", null),
+        // Two workflows with one check name: the newer green one is another check.
+        run(25, 103, "Outside", "failure"),
+        run(26, 104, "Outside", "success"),
+        // Newer and red.
+        run(27, 101, "Turned red", "success"),
+        run(28, 102, "Turned red", "timed_out"),
+      ];
+      const workflow_runs = [
+        { id: 101, workflow_id: 1, status: "completed" },
+        { id: 102, workflow_id: 1, status: "in_progress" },
+        { id: 103, workflow_id: 2, status: "completed" },
+        { id: 104, workflow_id: 3, status: "completed" },
+      ];
+      let total = workflow_runs.length;
+      const { server } = make((_, args) => {
+        const url = args[1] ?? "";
+        if (url.includes("/annotations")) return { stdout: "[]" };
+        if (url.includes("/check-runs?"))
+          return { stdout: JSON.stringify({ total_count: check_runs.length, check_runs }) };
+        if (url.includes(`/actions/runs?head_sha=${HEAD}`))
+          return { stdout: JSON.stringify({ total_count: total, workflow_runs }) };
+        return { stdout: JSON.stringify({ steps: [] }) };
+      });
+      const world = yield* worldOf(yield* server);
+      assert.deepStrictEqual(
+        (yield* world.readRedChecks!(HEAD)).map(({ name, conclusion }) => [name, conclusion]),
+        [
+          ["Slow", "cancelled"],
+          ["Outside", "failure"],
+          ["Turned red", "timed_out"],
+        ],
+      );
+      total = 101;
+      assert.include((yield* world.readRedChecks!(HEAD).pipe(Effect.flip)).message, "whole page");
+    }),
+  );
+
+  it.effect(
+    "the wait's action starts the lenses on a green end, and on a really red one none",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const config = {
+            required_checks: ["test", "head_check"],
+            merge_method: "squash",
+            bot_logins: [],
+            lens_author_associations: ["OWNER"],
+            override: { prefix: "override for head", author_association: "OWNER" },
+            head_check: "head_check",
+            review: {
+              version: 1,
+              mode: "enforce",
+              rules: [
+                { name: "gate", weight: "critical", paths: [".github/**"], lenses: ["code"] },
+                { name: "code", weight: "normal", paths: ["**"], lenses: ["code"] },
+              ],
+              lenses: { code: { prompt: "lenses/code.md" } },
+              min_lenses: { critical: 1, normal: 1, light: 0 },
+              rounds: { approach_at: 3, max: 4, approach_lens: "code" },
+              findings: true,
+              override_authors: [],
+              state_line: false,
+            },
+          };
+          const { server } = make(
+            (_, args) => {
+              const url = args.find((arg) => arg.startsWith("repos/")) ?? "";
+              if (args.includes("graphql")) return { stdout: page(connectionOf(args), []) };
+              if (url.includes("fork-known-flakes.json")) {
+                const flakes = [{ test: "a.test.ts", issue: 5 }];
+                return { stdout: JSON.stringify({ version: 1, flakes }) };
+              }
+              if (url.includes("/contents/lenses/")) return { stdout: "Read the code." };
+              if (url.includes("/contents/")) return { stdout: JSON.stringify(config) };
+              if (url.includes("/compare/"))
+                return {
+                  stdout: JSON.stringify({ files: [{ filename: "x.ts", status: "modified" }] }),
+                };
+              if (url.includes("/check-runs?")) {
+                const lint = { id: 1, name: "Lint", status: "completed", conclusion: "failure" };
+                return { stdout: JSON.stringify({ total_count: 1, check_runs: [lint] }) };
+              }
+              return { code: 1, stderr: "gh: Not Found (HTTP 404)" };
+            },
+            new Map<string, unknown>([[THREAD, { providerInstanceId: "claude" }]]),
+          );
+          const built = yield* server;
+          let calls = 0;
+          yield* installLensStartServer(
+            {
+              callTool: () =>
+                Effect.sync(() => {
+                  calls += 1;
+                  return {
+                    content: [],
+                    structuredContent: { taskId: "t-1", childThreadId: "c-1" },
+                  };
+                }) as never,
+            },
+            undefined,
+          );
+          const ended = (outcome: string) =>
+            ({
+              id: "w_aaaaaaaaaa",
+              kind: "pr",
+              threadId: THREAD,
+              projectId: PROJECT,
+              spec: { number: 7, head: HEAD },
+              result: { outcome },
+            }) as unknown as WaitRecord;
+          assert.isNull(
+            yield* built.action.run(ended("failed")),
+            "a real red: the wake said it all",
+          );
+          assert.strictEqual(calls, 0, "no lens on a really red head");
+          assert.isNull(yield* built.action.run(ended("passed")));
+          assert.strictEqual(calls, 1);
+        }),
+      ),
+  );
+
   it.effect("a stored child runs while new, or while its thread has a run", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-22T12:00:00Z"));

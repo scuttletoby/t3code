@@ -100,7 +100,7 @@ describe("a wait that starts the lenses", () => {
     expect(wait.kind === "pr" && wait.spec.head).toBe(HEAD);
   });
 
-  it("says in its wake that the server starts the lenses, only when it passed", () => {
+  it("says in its wake that the server starts the lenses when it passed, red only past known flakes", () => {
     const passed = wakeMessage(
       decode({ ...base, result: { outcome: "passed", detail: "ok", at: base.createdAt } }),
     );
@@ -108,8 +108,13 @@ describe("a wait that starts the lenses", () => {
     const red = wakeMessage(
       decode({ ...base, result: { outcome: "failed", detail: "red", at: base.createdAt } }),
     );
-    expect(red).toContain("No review lens starts for this head");
+    expect(red).toContain("No review lens starts for this head, unless every red is a known flake");
     expect(red).not.toContain("The server starts the review lenses");
+    const moved = wakeMessage(
+      decode({ ...base, result: { outcome: "moved", detail: "moved", at: base.createdAt } }),
+    );
+    expect(moved).toContain("No review lens starts for this head.");
+    expect(moved).not.toContain("known flake");
   });
 
   it("is another wait than the plain pull request wait (another key)", () => {

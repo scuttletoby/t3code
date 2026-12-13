@@ -12,9 +12,11 @@ import * as Effect from "effect/Effect";
 
 import {
   afterCiReport,
+  afterRedCiReport,
   ciChecksOf,
   delegateInputOf,
   lensPosts,
+  LensReadError,
   lensStartNamespace,
   ownerLineMemory,
   pacingTieOf,
@@ -28,6 +30,7 @@ import {
   type StoredChild,
   type WaitForCiAnswer,
 } from "./lensStartRun.ts";
+import type { IssueState, RedCheck } from "./knownFlakes.ts";
 import { gateReads, type LensStartChild } from "./lensStart.ts";
 
 const ON = effectiveReviewRules({ preset: "recommended" });
@@ -94,6 +97,10 @@ interface Scene {
   running?: (child: StoredChild) => boolean;
   start?: (child: LensStartChild) => StartAnswer;
   waitForCi?: () => WaitForCiAnswer;
+  /** The head's failed checks (readRedChecks); absent: none. */
+  redChecks?: ReadonlyArray<RedCheck>;
+  /** Issue states readIssue answers; a missing number is unknown (null). */
+  issues?: Record<number, IssueState>;
   /** The head GitHub names at the second read (just before the start). */
   headLater?: string;
   /** The waits whose owner line an earlier answer gave (ownerLineGivenBefore), shared across calls of one test. */
@@ -142,6 +149,12 @@ function world(scene: Scene = {}) {
         return files[path] ?? null;
       }),
     readChanges: () => Effect.succeed(scene.changes ?? [["M", "src/x.ts"]]),
+    readRedChecks: (head) =>
+      Effect.sync(() => {
+        assert.strictEqual(head, HEAD, "the failed checks are read at the head");
+        return scene.redChecks ?? [];
+      }),
+    readIssue: (number) => Effect.succeed(scene.issues?.[number] ?? null),
     checkout: () => Effect.succeed(scene.checkout === undefined ? null : scene.checkout),
     children: {
       list: Effect.sync(() => [...children]),
@@ -444,6 +457,35 @@ describe("lens_start: refusals", () => {
   );
 });
 
+const FLAKY = "apps/web/src/x.browser.test.tsx";
+const FLAKE_LIST = {
+  ".github/fork-known-flakes.json": JSON.stringify({
+    version: 1,
+    rollups: ["ci-result"],
+    oneProcess: ["Test Web"],
+    flakes: [{ test: FLAKY, issue: 1678 }],
+  }),
+};
+const OPEN_FLAKE: Record<number, IssueState> = { 1678: "open" };
+/** A failed GitHub Actions job: one failed step, a Vitest error per named file. */
+const redCheck = (name: string, files: ReadonlyArray<string>): RedCheck => ({
+  name,
+  conclusion: "failure",
+  steps: ["success", "failure"],
+  annotations: files.map((path) => ({
+    level: "failure",
+    path,
+    title: `${path} > a test`,
+    message: "x",
+  })),
+});
+// The gate's own check is red until the lenses read: never a reason.
+const RED_ON_FLAKE = [
+  redCheck("Test Web 1", [FLAKY]),
+  redCheck("ci-result", []),
+  redCheck("head_check", []),
+];
+
 describe("lens_start afterCi", () => {
   it("waits on the config's required checks, the gate's own check left out", () => {
     const config = parseQueueConfig(JSON.stringify(CONFIG));
@@ -488,15 +530,139 @@ describe("lens_start afterCi", () => {
     }),
   );
 
-  it.effect("CI already red: nothing starts and the caller is told why", () =>
+  it.effect(
+    "CI already red: starts only when every red is a known flake, else the caller is told why",
+    () =>
+      Effect.gen(function* () {
+        const red = { type: "met", outcome: "failed", detail: "ci-result failed." } as const;
+        const cases: ReadonlyArray<[Scene, number]> = [
+          [{}, 0],
+          [{ files: FLAKE_LIST }, 0],
+          [{ files: FLAKE_LIST, redChecks: RED_ON_FLAKE }, 0],
+          [
+            {
+              files: FLAKE_LIST,
+              redChecks: [...RED_ON_FLAKE, redCheck("Lint", [])],
+              issues: OPEN_FLAKE,
+            },
+            0,
+          ],
+          [
+            {
+              files: FLAKE_LIST,
+              redChecks: RED_ON_FLAKE,
+              issues: OPEN_FLAKE,
+              changes: [["M", FLAKY]],
+            },
+            0,
+          ],
+          [{ files: FLAKE_LIST, redChecks: RED_ON_FLAKE, issues: OPEN_FLAKE }, 1],
+        ];
+        for (const [scene, starts] of cases) {
+          const { w, started } = world({ ...scene, waitForCi: () => red });
+          const result = yield* runLensStart(w, { pr: 7, afterCi: true });
+          assert.strictEqual(started.length, starts, JSON.stringify(scene));
+          if (starts === 0) {
+            assert.strictEqual(result.state, "nothing");
+            assert.include(result.next, "ci-result failed.");
+          } else {
+            assert.strictEqual(result.state, "started");
+            assert.isTrue(result.notes.some((note) => note.includes(`red only on known flakes`)));
+          }
+        }
+      }),
+  );
+
+  it.effect("the wait's red wake starts the lenses only past known flakes, and says so", () =>
     Effect.gen(function* () {
-      const { w, started } = world({
+      const flaky = world({ files: FLAKE_LIST, redChecks: RED_ON_FLAKE, issues: OPEN_FLAKE });
+      const result = yield* runLensStart(flaky.w, { pr: 7, head: HEAD, ciRed: true });
+      assert.strictEqual(flaky.started.length, 1);
+      assert.deepStrictEqual(flaky.waits, []);
+      const report = afterRedCiReport(7, HEAD, result) ?? "";
+      assert.include(report, `red only on known flakes`);
+      assert.include(report, `${FLAKY} > a test (#1678)`);
+      assert.include(report, "started code");
+
+      // That message is not delivered (a restart, a timeout, a failed send): WaitService runs the action again. The
+      // wake says no second message means fix and push, so the repeat must tell of the lens it finds.
+      const repeat = yield* runLensStart(flaky.w, { pr: 7, head: HEAD, ciRed: true });
+      assert.strictEqual(flaky.started.length, 1, "no lens starts twice");
+      const told = afterRedCiReport(7, HEAD, repeat) ?? "";
+      assert.include(told, "has code running already");
+      assert.include(told, "red only on known flakes");
+      // Also when GitHub does not answer the repeat's reads.
+      const blind = yield* runLensStart(
+        {
+          ...flaky.w,
+          readRedChecks: () => Effect.fail(new LensReadError({ message: "HTTP 502" })),
+        },
+        { pr: 7, head: HEAD, ciRed: true },
+      );
+      assert.include(afterRedCiReport(7, HEAD, blind) ?? "", "has code running already");
+
+      const real = world({
+        files: FLAKE_LIST,
+        redChecks: [redCheck("Lint", [])],
+        issues: OPEN_FLAKE,
+      });
+      const none = yield* runLensStart(real.w, { pr: 7, head: HEAD, ciRed: true });
+      assert.strictEqual(real.started.length, 0);
+      assert.strictEqual(none.state, "nothing");
+      assert.include(none.next, "Lint failed without naming a failed test");
+      assert.isNull(afterRedCiReport(7, HEAD, none));
+    }),
+  );
+
+  it.effect("a red wake that judged nothing says why: a refused start, list or GitHub read", () =>
+    Effect.gen(function* () {
+      const flaky: Scene = { files: FLAKE_LIST, redChecks: RED_ON_FLAKE, issues: OPEN_FLAKE };
+      const dirty = { branch: "feat/x", head: HEAD, dirty: true, ahead: false };
+      const badList = { ".github/fork-known-flakes.json": "{" };
+      const cases: ReadonlyArray<[Scene, Partial<LensStartWorld>, string]> = [
+        [{ ...flaky, checkout: dirty }, {}, "uncommitted changes"],
+        [{ ...flaky, pull: { head: NEWER } }, {}, "Not started:"],
+        [
+          { ...flaky, files: badList },
+          {},
+          "fork-known-flakes.json at main is refused: it is not JSON",
+        ],
+        [
+          flaky,
+          { readRedChecks: () => Effect.fail(new LensReadError({ message: "HTTP 502" })) },
+          "could not be told: HTTP 502",
+        ],
+        [
+          flaky,
+          { readIssue: () => Effect.fail(new LensReadError({ message: "HTTP 503" })) },
+          "could not be told: HTTP 503",
+        ],
+      ];
+      for (const [scene, over, says] of cases) {
+        const { w, started } = world(scene);
+        const result = yield* runLensStart({ ...w, ...over }, { pr: 7, head: HEAD, ciRed: true });
+        assert.strictEqual(started.length, 0, says);
+        const report = afterRedCiReport(7, HEAD, result) ?? "";
+        assert.include(report, "started nothing");
+        assert.include(report, says);
+      }
+      // The call that finds CI already red names the refused list too.
+      const { w } = world({
+        files: badList,
         waitForCi: () => ({ type: "met", outcome: "failed", detail: "ci-result failed." }),
       });
-      const result = yield* runLensStart(w, { pr: 7, afterCi: true });
-      assert.strictEqual(started.length, 0);
-      assert.strictEqual(result.state, "nothing");
-      assert.include(result.next, "ci-result failed.");
+      assert.include(
+        (yield* runLensStart(w, { pr: 7, afterCi: true })).next,
+        "is refused: it is not JSON",
+      );
+      // An empty list is no trouble: the red is real.
+      const empty = world({
+        files: { ".github/fork-known-flakes.json": JSON.stringify({ version: 1, flakes: [] }) },
+        redChecks: RED_ON_FLAKE,
+      });
+      const real = yield* runLensStart(empty.w, { pr: 7, head: HEAD, ciRed: true });
+      assert.strictEqual(empty.started.length, 0);
+      assert.isNull(afterRedCiReport(7, HEAD, real));
     }),
   );
 
