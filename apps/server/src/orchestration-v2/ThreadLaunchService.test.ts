@@ -44,6 +44,9 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { makeWorkAdmissionGate, WorkAdmission } from "../workAdmission.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator"; // Fork: held-at-stop test
+import * as CommandReceiptStore from "./CommandReceiptStore.ts"; // Fork: held-at-stop test
+import * as ProjectionStore from "./ProjectionStore.ts"; // Fork: held-at-stop test
 
 const projectId = ProjectId.make("project:launch-test");
 const modelSelection = {
@@ -910,8 +913,18 @@ it.live("keeps a preparation held when the server stops, and the next server pre
   withGitRepo("launch-held-at-stop-", ({ repo, git }) => {
     const fixture = makeLaunchFixture({ workspaceRoot: repo });
     return Effect.gen(function* () {
-      // One thread-launch service per server process, both on the fixture's services.
-      const launchLayer = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provide(fixture.layer));
+      // One thread-launch service per server process, both on the fixture's database and services.
+      const launchLayer = Layer.fresh(
+        ThreadLaunch.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              CommandReceiptStore.layer,
+              IdAllocator.layer,
+              ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer)),
+            ),
+          ),
+        ),
+      );
       const threads = yield* ThreadManagement.ThreadManagementService;
       const stopping = yield* makeWorkAdmissionGate();
       const firstProcess = yield* Scope.make();
