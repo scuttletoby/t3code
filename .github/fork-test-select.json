@@ -1001,6 +1001,7 @@
         ".github/fork-lens-approach.md",
         ".github/fork-lens-code.md",
         ".github/fork-lens-merge-path.md",
+        ".github/fork-lens-security.md",
         ".github/fork-lens-state.md",
         ".github/fork-pr-queue.json",
         ".github/fork-review-kit.json",

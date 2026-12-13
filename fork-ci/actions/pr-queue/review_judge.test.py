@@ -1261,7 +1261,9 @@ class ForkConfig(unittest.TestCase):
         with open(os.path.join(ROOT, FORK_CONFIG), encoding='utf-8') as f:
             self.cfg = config.parse(f.read(), FORK_CONFIG)
         self.review = self.cfg.review
-        self.critical = next(x for x in self.review.rules if x.weight == 'critical')
+        self.critical = next(x for x in self.review.rules if x.name == 'gate')
+        # The first critical rule: the protected paths take its lenses too (#82)
+        self.guard = next(x for x in self.review.rules if x.weight == 'critical')
 
     def judge(self, path):
         return rj.judge(self.review, [('M', (path,))], FORK_CONFIG)
@@ -1293,7 +1295,9 @@ class ForkConfig(unittest.TestCase):
                      '.github/fork-follow.json', '.github/fork-upstream.json'):
             with self.subTest(path):
                 j = self.judge(path)
-                self.assertEqual((j.weight, j.lenses), ('critical', self.critical.lenses))
+                # a protected path (a workflow, the config, a lens prompt) also takes the guard rule's lenses
+                want = self.guard.lenses if j.protected else self.critical.lenses
+                self.assertEqual((j.weight, j.lenses), ('critical', want))
                 self.assertGreaterEqual(len(j.lenses), 2)
         j = self.judge('apps/server/src/x.ts')
         self.assertEqual((j.weight, j.lenses), ('normal', ('code',)))
@@ -1329,13 +1333,13 @@ class ForkConfig(unittest.TestCase):
     def test_the_answer_rules_file_keeps_the_code_lens_and_gets_the_gate_lenses(self):   # #808
         # childPromptAnswer.ts decides which provider prompts an orchestrator may answer for the owner: a change to it
         # needs the code lens it had and the gate lenses. A path takes the FIRST rule that matches it, so the file has
-        # its own critical rule (after the gate rule, which stays the first critical rule protected paths take, and
-        # before the catch-all code rule); in the gate rule it would lose the code lens.
+        # its own critical rule (after the guard and gate rules, the guard rule staying the first critical rule
+        # protected paths take, and before the catch-all code rule); in the gate rule it would lose the code lens.
         path = 'apps/server/src/fork/childPromptAnswer.ts'
         j = self.judge(path)
         self.assertEqual(j.weight, 'critical')
         self.assertEqual(set(j.lenses), {'code', *self.critical.lenses})
-        self.assertIs(self.critical, self.review.rules[0])
+        self.assertEqual([r.name for r in self.review.rules[:2]], ['guard', 'gate'])
         # Every other path judges as it did before the rule (the rules without it, as on main), alone and with a gate
         # file.
         before = dataclasses.replace(self.review, rules=tuple(r for r in self.review.rules if r.name != 'answer-rules'))
@@ -1390,8 +1394,42 @@ class ForkConfig(unittest.TestCase):
             with self.subTest(gate):
                 j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('M', ('.github/fork-seams.json',)),
                                            ('M', (gate,))], FORK_CONFIG)
-                self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))
-        self.assertEqual(self.judge('.github/workflows/ci.yml').lenses, ('merge-path', 'state'))   # a gate change alone
+                # a workflow is a protected path: it takes the guard rule's security lens too
+                more = ('security',) if gate.startswith('.github/workflows/') else ()
+                self.assertEqual((j.weight, j.lenses), ('critical', (*more, 'merge-path', 'state', 'code')))
+        self.assertEqual(self.judge('fork-ci/actions/x.py').lenses, ('merge-path', 'state'))   # a gate change alone
+        self.assertEqual(self.judge('.github/workflows/ci.yml').lenses, ('security', 'merge-path', 'state'))
+
+    def test_the_schema_checks_own_files_and_gitattributes_need_the_security_lens(self):
+        # fork-schema-check.cjs passes an edit of its own files or of a .gitattributes (main's copy judges every pull
+        # request; it lists them as guard files): this rule is what keeps such an edit from merging without the
+        # security lens. The list is fork-schema-check.cjs's CHECK_FILES (its test pins the two together).
+        guard = ('.github/scripts/fork-schema-check.cjs', '.github/scripts/fork-schema-check.test.cjs',
+                 '.github/workflows/fork-checks.yml', '.github/scripts/fork-upstream-files-check.cjs',
+                 '.github/scripts/fork-upstream-files-check.test.cjs', '.gitattributes', '.github/.gitattributes',
+                 'apps/mobile/x/.gitattributes', '.github/scripts/x/.gitattributes')
+        self.assertIs(self.guard, self.review.rules[0])
+        self.assertEqual(self.guard.name, 'guard')
+        self.assertTrue(set(self.critical.lenses) <= set(self.guard.lenses))   # never fewer lenses than the gate rule
+        for path in guard:
+            with self.subTest(path):
+                j = self.judge(path)
+                self.assertEqual((j.weight, j.lenses, j.hits[0].rule),
+                                 ('critical', ('security', 'merge-path', 'state'), 'guard'))
+                j = rj.judge(self.review, [('M', ('apps/server/src/x.ts',)), ('D', (path,))], FORK_CONFIG)
+                self.assertEqual((j.weight, j.lenses), ('critical', ('security', 'merge-path', 'state', 'code')))
+        # Every other path judges as it did before the rule (the rules without it, as on main), but for the protected
+        # paths, which take the first critical rule's lenses: now the guard rule's, with the security lens.
+        before = dataclasses.replace(self.review, rules=tuple(r for r in self.review.rules if r.name != 'guard'))
+        out = subprocess.run(['git', '-C', ROOT, 'ls-files', '-z'], capture_output=True, check=True).stdout
+        paths = [p for p in os.fsdecode(out).split('\0') if p and not rj.review_glob.matches_any(self.guard.paths, p)]
+        self.assertGreater(len(paths), 100)
+        for p in paths:
+            now, then = (rj.judge(r, [('M', (p,))], FORK_CONFIG) for r in (self.review, before))
+            if now.protected:
+                self.assertEqual((now.weight, now.lenses), ('critical', ('security', *then.lenses)), p)
+            else:
+                self.assertEqual(now, then, p)
 
 
 class PublicText(unittest.TestCase):

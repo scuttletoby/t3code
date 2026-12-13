@@ -19,6 +19,19 @@
     "mode": "enforce",
     "rules": [
       {
+        "name": "guard",
+        "weight": "critical",
+        "paths": [
+          ".github/scripts/fork-schema-check.cjs",
+          ".github/scripts/fork-schema-check.test.cjs",
+          ".github/workflows/fork-checks.yml",
+          ".github/scripts/fork-upstream-files-check.cjs",
+          ".github/scripts/fork-upstream-files-check.test.cjs",
+          "**/.gitattributes"
+        ],
+        "lenses": ["security", "merge-path", "state"]
+      },
+      {
         "name": "gate",
         "weight": "critical",
         "paths": [
@@ -63,6 +76,7 @@
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],
     "lenses": {
+      "security": { "prompt": ".github/fork-lens-security.md" },
       "merge-path": { "prompt": ".github/fork-lens-merge-path.md" },
       "state": { "prompt": ".github/fork-lens-state.md" },
       "code": { "prompt": ".github/fork-lens-code.md" },
