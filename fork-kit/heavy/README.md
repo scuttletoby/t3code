@@ -132,11 +132,13 @@ its scope as a job).
   more when the command ends; the highest sample of every run (or, when higher, its need from the kernel's
   `memory.peak`) goes into the kind's history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they
   often peak highest). The reservation is the highest of those peaks x 1.15, rounded up to 128 MB, never below the
-  start value, at most 4x it, and a learned value at most the budget minus `vmReserveMb`. That last cap keeps one
-  run that leaked (and hit the slice's `memory.high`) from learning a value at or above the budget, which could then
-  only run while the slice is near empty and so never while plain `heavy` jobs run: the kind would give up with 76
-  again and again and never record a lower peak. It is the one case where the reservation can be below a real peak;
-  the slice's `memory.high`/`memory.max` still catch a real overrun. A start value above the budget stays as set.
+  start value, at most the capacity rule's `learnedBounds.maxPercent` of it (400 %: 4x; `heavy` says when this
+  clips a run's value, pass `--mb` then), and a learned value at most the budget minus `vmReserveMb`. That last cap
+  keeps one run that leaked (and hit the slice's `memory.high`) from learning a value at or above the budget, which
+  could then only run while the slice is near empty and so never while plain `heavy` jobs run: the kind would give
+  up with 76 again and again and never record a lower peak. It is the one case where the reservation can be below a
+  real peak; the slice's `memory.high`/`memory.max` still catch a real overrun. A start value above the budget stays
+  as set.
   Kinds and start values are project facts: they live in the project's config, which passes them as
   `--kind`/`--mb`; without `--mb` the shared rule's figure holds, so a light job does not hold 3072 MB (which
   `heavy facts` and `t3-capacity` count as its floor).
@@ -155,7 +157,7 @@ its scope as a job).
   to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
   kernel's `memory.peak` (its high-water mark, so a spike between two samples counts), at least the highest sample.
   Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
-  x 1.15, rounded up to 128 MB, **below the start value too**, with the same 4x and budget caps; a new step, or one
+  x 1.15, rounded up to 128 MB, **below the start value too**, with the same `maxPercent` and budget caps; a new step, or one
   with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
   older kernel, a `HEAVY_KEEP=1` job), gets the kind's reservation as its first-run default. Those runs still raise a
   step. A step that peaked at 300 MB then reserves 384 MB and starts at once in 970 MB of room, where the shared
@@ -166,7 +168,7 @@ its scope as a job).
   - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
     cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
     case its own `--step` (for example `build:cold`).
-  - A step that has learned a value ignores a later, higher `--mb` (that only moves its 4x cap). To start
+  - A step that has learned a value ignores a later, higher `--mb` (that only moves its `maxPercent` cap). To start
     one step over (after an out-of-memory kill, or a raised start value), give it a new `--step` key (`engine:2`):
     it starts from the kind's value again, and the old key ages out of the 200.
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
@@ -696,7 +698,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   that memory above the margin and the reservations' holds (#1683): heavy admitted the job with that room and its
   command could use it without asking, so when other pieces overdraw the free budget (agents a floor let in, say),
   the job is never told to wait for its own room while its unused debt refuses everyone else (`freeMb` is then that
-  room). One past it needs only the difference from the room the rule
+  room). Only those debts: the job ceiling, a kind's `maxAtOnce` and the job cores still refuse it (#1694), so a
+  second `job-typecheck` from inside a build job waits for the running one. One past it needs only the difference from the room the rule
   gives a job. A `job-*` kind asks the rule, its
   job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
   free budget, as one from outside may while no job runs (by the two largest debts too, so not always above the severe
@@ -920,6 +923,29 @@ broken CPU PSI or load brakes nothing (the memory rule still decides). The share
 `cpu`: it brakes the kit's callers (`heavy`, `t3-capacity`) only. A cache from an older
 kit is not read (cache version 5), so the first call after an update starts "elevated", as after any update.
 
+**A job's own slice (`T3_CAPACITY_BOX`, #1711).** With the user manager (full tier) the caps a caller works under
+are the manager's and the slices above it, so a job that runs in a slice of its own with a memory limit (a CI
+runner's `ci-light.slice`) was told OK for what fits the machine but not its slice. Such a job sets
+`T3_CAPACITY_BOX=<slice>` (the slice's unit name). `heavy facts` then finds that slice among the caller's own cgroups
+(`/proc/self/cgroup`, the deepest folder of that name, in a user manager or the machine's tree) and, per call like
+the caps (the cache is the machine's), judges twice: the machine exactly as without the setting (its own total, margin,
+level and CPU brake), and the slice. Only room in both is OK, so the setting can only make an answer stricter. The
+slice's judgement:
+
+- **Memory:** the available memory is held to the least room left under the `memory.max` / `memory.high` of the slice
+  and of every slice above it (a full `ci.slice` stops `ci-light.slice`; use less clean cache, as for the caps), with
+  the margin of the smallest of those limits.
+- **CPU:** a job is braked on the highest `cpu.pressure` (`some avg10`) of the same slices and the machine, by the CPU
+  brake's own limit (above). Agents are not.
+- **Cannot be checked: busy for every kind**, and the reason says why: a name that is not a slice's (`ci-light`,
+  `../x.slice`, set but empty), a slice the caller does not run in, no `/proc/self/cgroup`, a cgroup folder or memory
+  file that is missing or unreadable, a broken `cpu.pressure`. Only a kernel with no `cpu.pressure` files leaves the
+  CPU to the machine's reading (a note says so). `heavy` refuses a wrong name or a slice it cannot see at once
+  instead of waiting its `--wait`.
+
+The answer's numbers are those of the judgement that refuses, else of the one with less free memory. A NOT OK holds
+20 s for callers that name the same slice only (`:box=<slice>` in the hold's question).
+
 **Containers outside heavy.** Their memory is counted where it is used: the machine's available memory (and a
 container's own `memory.max`, read as the reader's container cap) already leaves out what every container holds
 now. What a container may still grow into is not: most have no limit, and their cgroups sit in places that differ
@@ -1131,6 +1157,30 @@ To retire it: keep a copy (`mv ~/.local/bin/t3-capacity ~/t3-capacity.wrapper.ba
 `command -v t3-capacity` is `/usr/local/bin/t3-capacity` and that `heavy --self-check` no longer warns, and point
 anything that names the wrapper's path (a slot filler's `command`, a script) at `/usr/local/bin/t3-capacity`. Its
 `reserve.d` stays where it is: lines without `until=` end 7 days after their file was written.
+
+## One file (`sbin/t3-capacity-pack`)
+
+`t3-capacity` needs the kit's other files next to it (`bin/heavy`, `lib/`, `common/`, the capacity rule). For a
+place without them, a fork-ci sandbox that binds one file at a fixed path or a runner machine where the kit is not
+installed, `fork-kit/heavy/sbin/t3-capacity-pack OUT` writes one Python file (0755) holding the files heavy-install
+copies (its `SOURCE_FILES` below `bin/`, `lib/`, `common/` and `capacity/`). It answers exactly as this source's
+installed `t3-capacity` (same arguments, output and exit codes; `--help` is t3-capacity's). Its first run unpacks the
+files into `$XDG_CACHE_HOME/t3-capacity-kit/<hash>` (an absolute path, else `~/.cache/...`; 0700, used only when it is
+this user's and no other user can write it or a folder above it, sticky ones like `/tmp` aside) and every run starts
+`bin/t3-capacity` there. Where that folder cannot be had (a read-only home in a sandbox) it unpacks into a new folder in
+`$TMPDIR` for that run and removes it after; where neither works, or the kit cannot be started, one line
+`NOT OK: t3-capacity cannot unpack and run its kit (...)` and exit 1. Which slice to check (`T3_CAPACITY_BOX`) and
+where a project binds the file stay in that project's own config.
+
+- **Runs again:** every run first compares the unpacked files with the packed bytes (a few ms), then starts them.
+- **Old, cut short, damaged or changed copy** (an empty file after a power loss, another file added, another mode):
+  never run; it is unpacked again beside it and swapped in. A pack of other files has another hash and folder; the
+  older folder stays (under 1 MB; delete `t3-capacity-kit` whenever you like).
+- **Stops half-way:** the files are unpacked under a temporary name and renamed, so a killed run leaves at most a
+  `.unpack-*` folder, which is never used and which the next run that unpacks removes. A run in `$TMPDIR` removes its
+  folder when stopped by SIGTERM or SIGHUP; SIGKILL leaves it to the system's cleaning of that folder.
+- **Two callers at once:** one unpacks (it holds a lock on the folder, which the kernel drops when it is killed); the
+  other does not wait but uses a folder in `$TMPDIR` for that run.
 
 ## Memory caps from the machine (`--memory-auto`)
 

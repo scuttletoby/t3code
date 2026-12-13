@@ -75,9 +75,10 @@ without printing it).
   `cancelled/` next to the queue folder). An id in there never starts: a queue file with the same id is moved there too
   and logged. To queue it again, delete the cancelled file first or use a new id.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
-  `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
-  field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
-  items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
+  `ciCheck` (the repo's own, see `parents`) on the PR's current head succeeded; the PR is open), or
+  `{"type": "pr-merged", "pr": n}`. A `head` field pins `pr-green` to one head. `{"type": "pr-red", "pr": n,
+  "head": "<sha>"}` (the filler's own fix-red items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on
+  that head failed; a rerun makes it wait.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -141,6 +142,12 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
 lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
 `review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+
+Every `lens` item's task, a rendered or a hand-queued one, ends with the project's lens post format when the config
+names one for the item's repository (`lensPostFormat`, below): the merge gate counts a lens report only in that
+format, so a lens whose brief left it out, or holds an old copy, would post a report that counts for nothing. A
+brief that already holds the format's text (blanks and line breaks aside), as a rendered brief whose `lensRules`
+carry it does, gets nothing added: the format is in the task once.
 A watch file's `parentThreadId` (and `parentEnvironmentId`) goes into each lens item it queues.
 
 ## Several parent threads
@@ -169,6 +176,10 @@ per workstream, that each queue their own work and get their own children's resu
   on the server's own machine runs in its parent thread's project, so it starts there only when the item's `repo`
   is its parent's (`parents[].repo`, else the config's `repo`); a linked machine needs that repository in its
   `projects`.
+  When that repository's CI check has another name than the config's `ciCheck`, the entry names it too
+  (`"ciCheck": "CI / test"`): green, red (fix-red) and the `label` step then read that check for its PRs. One
+  repository has one check name (the loader refuses two, or a `ciCheck` without `repo`). An item that waits on a PR
+  with no run of its check on the head says so in the log (`has no <check> run on <head7> yet (another name? ...)`).
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
@@ -517,6 +528,7 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
   "lensRules": "/abs/path/lens-rules.md",
+  "lensPostFormat": { "owner/repo": "/abs/path/to/the/project/lens-post-format.md" },
   "defaults": {
     "account": "claudeAgent",
     "model": "claude-opus-5-5",
@@ -649,6 +661,13 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `lensPostFormat` (optional): the project's lens post format, a file whose text goes at the end of every `lens`
+  item's task (see Lenses above; inline, so a lens on a linked machine needs no file of this one). Either one file
+  for every repository, or `{"owner/name": file}` for each project that has one (case ignored); a repository the
+  map does not name, and a config without the key, get nothing added, as before. A missing, unreadable or empty
+  file keeps the project's lens items queued ("waiting <id>: the lens post format file ... is empty; kept") instead
+  of starting a lens whose report would not count; its other items start as usual. The format and the lens names
+  are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
@@ -870,6 +889,10 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Lens post format (`lensPostFormat`):** a lens started again (a new id) gets the same text added once, never
+  stacked; a start asked again from a left-over marker sends its kept task text unchanged, which already holds it.
+  Items already in `started/` are not changed. A config without the key adds nothing. A missing or empty file keeps
+  the project's lens items queued until it is back.
 - **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
   second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
   either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
