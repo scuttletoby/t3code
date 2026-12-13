@@ -38,7 +38,8 @@ class Install(fx.FakeHost):
         hooks = self.drop_in()['hooks']
         self.assertEqual(list(hooks), ['Stop'])
         (entry,) = hooks['Stop'][0]['hooks']
-        self.assertEqual(entry['timeout'], 5)
+        self.assertEqual(entry['timeout'], 60)
+        self.assertIn('TURN_END_GUARD_SECONDS=60 ', entry['command'])     # #1891: the guard's limits follow it
         self.assertNotIn('onFailure', entry)                     # a failed hook never blocks a stop
         self.assertEqual(self.run_main('self-check')[0], 0)
         cmd = entry['command']

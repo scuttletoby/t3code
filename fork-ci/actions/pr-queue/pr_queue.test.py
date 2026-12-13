@@ -5065,13 +5065,15 @@ class GhProcesses(unittest.TestCase):
         self.log, self.mode = os.path.join(self.d, 'gh.log'), os.path.join(self.d, 'mode')
         fake = os.path.join(self.d, 'bin', 'gh')
         with open(fake, 'w') as f:   # GitHub's rules: the PAT cannot read checks; mode 'no-checks': nor can the run's
-            f.write(f'#!{sys.executable} -I\n' + '''import json, os, sys
+            f.write(f'#!{sys.executable} -I\n' + '''import json, os, sys, time
 a, env = sys.argv[1:], os.environ
 names = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'PR_QUEUE_READ_TOKEN',
          'PR_QUEUE_WRITE_TOKEN')
 with open(LOG, 'a') as log:
     log.write(json.dumps({'args': a, 'tokens': {k: env[k] for k in names if k in env}}) + '\\n')
 token, text, mode = env.get('GH_TOKEN'), ' '.join(a), open(MODE).read() if os.path.exists(MODE) else ''
+if mode == 'hang':
+    time.sleep(60)
 checks = 'statusCheckRollup' in text or 'check-runs' in text or a[:2] == ['run', 'list']
 if checks and (token == 'pat-token' or mode == 'no-checks'):
     sys.exit(print('GraphQL: Resource not accessible by ' + ('personal access token' if token == 'pat-token'
@@ -5112,6 +5114,14 @@ print('[]' if a[:2] == ['pr', 'list'] else '{}')
         self.assertIn('::warning::pr-queue: could not read', out)
         self.assertEqual([(c['args'][:2], c['tokens']) for c in self.logged()],
                          [(['api', 'graphql'], {'GH_TOKEN': 'run-token'})])
+
+    def test_a_stuck_gh_is_a_failed_call_not_a_held_queue(self):   # #1892: the next run asks again
+        with open(self.mode, 'w') as f:
+            f.write('hang')
+        with unittest.mock.patch.object(Q, 'GH_SECONDS', 1):
+            r = self.queue().gh('pr', 'list', '--repo', REPO)
+        self.assertEqual(r.returncode, 124)
+        self.assertIn('gave no answer in 1 s', r.stderr)
 
     def test_with_no_token_gh_is_not_started(self):   # never the machine's own gh login
         q = self.queue(None, None)

@@ -8,7 +8,7 @@
   heavy-install uninstall
   heavy-install self-check
 
-install copies bin/heavy, sbin/heavy-install, lib/, systemd/, README.md and fork-kit/common/machine_file.py of one
+install copies bin/heavy, sbin/heavy-install, lib/, systemd/, README.md and fork-kit/common/machine_file.py (and alert.py) of one
 release into /usr/local/libexec/heavy/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the link `current` to it,
 writes /etc/heavy/config.json and links /usr/local/bin/heavy, /usr/local/bin/t3-capacity and
 /usr/local/sbin/heavy-install to it. An old /usr/local/bin/heavy that is a plain file (a copy from before this kit) is
@@ -53,7 +53,8 @@ LINKS = {WRAPPER: CURRENT + '/bin/heavy', INSTALLER: CURRENT + '/sbin/heavy-inst
 KEPT = {WRAPPER: (REPLACED, 'heavy'), CAPACITY: (KEPT_CAPACITY, 't3-capacity')}   # where a plain old file goes
 
 SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'README.md', 'lib/heavy_sweep.py', 'lib/heavy_queue.py',
-                'lib/heavy_measure.py', 'lib/kit_load.py', 'common/machine_file.py', 'systemd/heavy-sweep.service',
+                'lib/heavy_measure.py', 'lib/kit_load.py', 'common/machine_file.py', 'common/alert.py',
+                'systemd/heavy-sweep.service',
                 'systemd/heavy-sweep.timer', 'lib/heavy_facts.py', 'lib/capacity_rule.py', 'lib/capacity_readings.py',
                 'bin/t3-capacity', 'bin/agent-slots', 'common/free_contract.py', 'common/t3_slot_count.py',
                 'capacity/capacity-rule.json',

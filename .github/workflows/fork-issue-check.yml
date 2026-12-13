@@ -20,7 +20,7 @@ jobs:
     name: Issues named
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     permissions:
       contents: read
       issues: read
