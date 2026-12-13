@@ -169,6 +169,15 @@ class Write(Base):
             self.assertEqual(f.read(), old)
         self.assertEqual([n for n in os.listdir(self.out) if n.endswith('.tmp')], [])
 
+    def test_a_write_and_a_plan_into_a_folder_nothing_made_yet_create_it(self):
+        path = self.write(name=os.path.join('new', 'deeper', 'record.json'))
+        self.assertTrue(os.path.isfile(path))
+        shutil.rmtree(os.path.join(self.out, 'new'))
+        plan = os.path.join(self.out, 'new', 'plan.json')
+        self.assertEqual(self.main('plan', '--config', CONFIG, '--candidate', self.M, '--base', self.B0, '--event',
+                                   'pull_request', '--now', str(NOW), '--out', plan), 0)
+        self.assertTrue(os.path.isfile(plan))
+
     def test_a_refused_write_removes_the_older_record(self):
         path = self.write()
         self.write(tested=self.commit({**BASE_FILES, 'src/a.js': 'x\n'}, self.B0, self.B0))

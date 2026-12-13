@@ -33,6 +33,13 @@ installed fork-kit copy on each machine that plans and merges reviews. Add it in
 pin move: the gate reads the key from the base only. Before a release without the key is pinned again, or an older app
 or kit comes back, take the key out.
 
+### check-record: `write` and `plan` create the folder of `--out`
+
+Before, an `--out` in a folder nothing had made yet (such as `$RUNNER_TEMP/check-record/record.json`) failed the step
+with `FileNotFoundError`. Both commands now create the folder first.
+
+**Upgrade**: nothing. A caller that made the folder itself for an older pin may drop that step.
+
 ### check-record: no reuse after a fast-forward landing; `compare` keeps a record's part names on one line
 
 `plan` no longer trusts a pull request record whose head reached the base branch by a fast-forward: that head is one of
