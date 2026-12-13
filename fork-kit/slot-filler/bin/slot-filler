@@ -813,6 +813,16 @@ def load_config(path):
         if 'repo' in p and not (isinstance(p['repo'], str) and ITEM_REPO_RE.match(p['repo'])):
             raise ConfigError(f'config {path}: "parents" entry {p["id"]}: "repo" must be owner/name (the '
                               'repository of that thread\'s project)')
+    checks = {str(c.get('repo', '')).lower(): c.get('ciCheck', 'fork-ci-result')}
+    for p in parents or []:
+        if 'ciCheck' not in p:
+            continue
+        if not (isinstance(p['ciCheck'], str) and p['ciCheck'].strip() and p.get('repo')):
+            raise ConfigError(f'config {path}: "parents" entry {p["id"]}: "ciCheck" must be the CI check name of '
+                              'its "repo" (set both)')
+        if checks.setdefault(p['repo'].lower(), p['ciCheck']) != p['ciCheck']:
+            raise ConfigError(f'config {path}: "parents" entry {p["id"]}: {p["repo"]} has two CI check names '
+                              f'({checks[p["repo"].lower()]!r} and {p["ciCheck"]!r}); one repository has one')
     to = (c.get('idleAlarm') or {}).get('to') if isinstance(c.get('idleAlarm'), dict) else None
     if to is not None and not (isinstance(to, list) and all(isinstance(x, str) and x for x in to)):
         raise ConfigError(f'config {path}: "idleAlarm.to" must list the parent threads the idle alarm goes to')
@@ -1668,6 +1678,21 @@ class Filler:
                 return p['repo']
         return self.cfg.get('repo')
 
+    def ci_check(self, repo=None):
+        """The name of the CI check a repository's PRs go green on: the `ciCheck` of a "parents" entry with that
+        `repo`, else the config's `ciCheck` (default fork-ci-result). The loader refuses two names for one repo."""
+        if repo is not None and not same_repo(repo, self.cfg.get('repo')):
+            for p in self.cfg.get('parents') or []:
+                if isinstance(p, dict) and p.get('ciCheck') and same_repo(p.get('repo'), repo):
+                    return p['ciCheck']
+        return self.cfg.get('ciCheck', 'fork-ci-result')
+
+    def check_runs(self, repo, head, name):
+        """The latest runs of check `name` on commit `head` of repo, as [{id, status, conclusion}]."""
+        q = urllib.request.quote(name, safe='')
+        return self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={q}&filter=latest&per_page=20',
+                          '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+
     def pr_label(self, n, repo=None):
         """`#41` for a PR of the config's repo (the log's words as before), `owner/name#41` for another's."""
         return f'#{n}' if repo is None or same_repo(repo, self.cfg.get('repo')) else f'{repo}#{n}'
@@ -1777,9 +1802,7 @@ class Filler:
     def ci_green(self, n, repo=None):
         p = self.pr(n, repo)
         if p['green'] is None:
-            name = self.cfg.get('ciCheck', 'fork-ci-result')
-            runs = self.w.gh(['api', f'repos/{p["repo"]}/commits/{p["head"]}/check-runs?check_name={name}'
-                              '&filter=latest&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+            runs = self.check_runs(p['repo'], p['head'], self.ci_check(p['repo']))
             newest = max(runs, key=lambda r: r.get('id') or 0) if runs else None
             p['newest'] = newest
             p['green'] = bool(newest and newest.get('status') == 'completed' and newest.get('conclusion') == 'success')
@@ -1805,7 +1828,7 @@ class Filler:
         if rw['type'] == 'none':
             return None
         n, repo = rw['pr'], self.item_repo(it)
-        pr, check = f'PR {self.pr_label(n, repo)}', self.cfg.get('ciCheck', 'fork-ci-result')
+        pr, check = f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
         try:
             p = self.pr(n, repo)
             if rw['type'] == 'pr-merged':
@@ -1818,7 +1841,13 @@ class Filler:
                 return f'{pr} head moved from {rw["head"][:7]} to {str(p["head"])[:7]}'
             if rw['type'] == 'pr-red':
                 return None if self.ci_failed(n, repo) else f'{pr} {check} not failed on {str(p["head"])[:7]}'
-            return None if self.ci_green(n, repo) else f'{pr} {check} not green on {str(p["head"])[:7]}'
+            if self.ci_green(n, repo):
+                return None
+            if p.get('newest') is None:   # no run of that name: a check that runs later, or another name
+                where = ('the config\'s "ciCheck"' if same_repo(p['repo'], self.cfg.get('repo')) else
+                         f'"ciCheck" on the "parents" entry with "repo": "{p["repo"]}"')
+                return f'{pr} has no {check} run on {str(p["head"])[:7]} yet (another name? set {where})'
+            return f'{pr} {check} not green on {str(p["head"])[:7]}'
         except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: wait, log it
             hint = '' if pr == f'PR #{n}' else f'; can gh\'s token here read {repo}?'
             return f'{pr} unreadable ({str(e)[:120]}){hint}'
@@ -2111,14 +2140,13 @@ class Filler:
         fr = self.fix_red_cfg()
         if fr is None:
             return
-        check = self.cfg.get('ciCheck', 'fork-ci-result')
         pinned = self.pinned()
         for iid, it, path in self.raw_items(self.q):
             ref, fx = fix_red_pr(iid, self.cfg.get('repo')), it.get('fixRed')
             if not ref or not isinstance(fx, dict) or iid in pinned:
                 continue                  # not ours, or being started: left alone
             repo, n = ref
-            pr = f'PR {self.pr_label(n, repo)}'
+            pr, check = f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
             try:
                 p = self.pr(n, repo)
                 why = (f'{pr} is {str(p["state"]).lower()}' if p['state'] != 'OPEN' else
@@ -2150,7 +2178,7 @@ class Filler:
             other = repo != self.cfg.get('repo')
             # state keys: the PR number for the config's repo (as before), owner/name#n for another repo's
             sk = f'{repo}#{n}' if other else str(n)
-            key, pr = f'fix-red/{sk}', f'PR {self.pr_label(n, repo)}'
+            key, pr, check = f'fix-red/{sk}', f'PR {self.pr_label(n, repo)}', self.ci_check(repo)
             try:
                 p = self.pr(n, repo)
                 ws = sorted(w for w in waiters[(repo, n)] if not w[3] or w[3] == p['head'])
@@ -2437,10 +2465,9 @@ class Filler:
             return f'labelled {hands[0]}'
         if a['labels']['ready'] in names:
             return 'already labelled'
-        name = self.cfg.get('ciCheck', 'fork-ci-result')
+        name = self.ci_check(repo)
         try:
-            runs = self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={name}&filter=latest'
-                              '&per_page=20', '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+            runs = self.check_runs(repo, head, name)
         except Exception as e:  # noqa: BLE001
             return f'its checks could not be read ({str(e)[:120]})'
         newest = max(runs, key=lambda r: r.get('id') or 0) if isinstance(runs, list) and runs else None
