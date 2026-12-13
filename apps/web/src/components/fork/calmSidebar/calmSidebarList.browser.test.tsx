@@ -305,7 +305,17 @@ describe("calm role rows in the sidebar's own order", () => {
         boringSidebarEnabled: true,
         boringSidebarMultilineRows: true,
       },
-      projects: [webProject, { ...webProject, id: scratch, title: "No project", isScratch: true }],
+      // Its own folder: in web's, it would be grouped with web and its rows named "web".
+      projects: [
+        webProject,
+        {
+          ...webProject,
+          id: scratch,
+          title: "No project",
+          workspaceRoot: "/scratch",
+          isScratch: true,
+        },
+      ],
     });
     const { container } = sidebar.screen;
     const rowOf = (shell: EnvironmentThreadShell) =>
