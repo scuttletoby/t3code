@@ -46,7 +46,7 @@ type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "m
 /** In the server's state folder. */
 export const HELD_WAKES_FILE = "fork-held-wakes.json";
 /** As a wait's wake-up. */
-export const HELD_WAKE_RETRY = Duration.seconds(5);
+const HELD_WAKE_RETRY = Duration.seconds(5);
 /** A held message whose send failed is tried again after `HELD_WAKE_RETRY`, doubled each time up to this. */
 const FAILED_SEND_RETRY_MAX = Duration.minutes(5);
 /**
