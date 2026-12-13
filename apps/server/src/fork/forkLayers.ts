@@ -43,6 +43,7 @@ import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as PromptMirror from "./promptMirror.ts";
+import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
 import * as RemoteTaskMachineLost from "./remoteTaskMachineLost.ts";
 import * as NeedsYouRoutes from "./needsYou/needsYouRoutes.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
@@ -100,6 +101,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   // A person's steer parked for an earlier run joins the thread's next steerable turn (issue 1499).
   SteerIn.layer,
+  // A queue that only the restart held, on a thread with nothing cut, starts once the server is ready.
+  QueuedRunsAtReady.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).
   OutsideInputMarks.layer,
   // A message the threadRoles.assistant thread sent says the user's assistant sent it.
