@@ -11,6 +11,7 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                when the jobs it needs did not (no needs, or always()/cancelled()/failure() in its
                if:) runs only in this repository (HOME), so a copy of the fork that turns Actions
                on runs nothing (#1858 item 5). The pull request guard and outside_pr's if: hold it.
+               One exception, HOME_EXEMPT: fork-checks.yml (owner-only edits, pull_request_target).
   checkout     no actions/checkout with persist-credentials: false (its cleanup fails on upstream's
                gitlinks); every plain-git checkout is the one shared step, run here end to end
                against a repository with a gitlink, no .gitmodules and a tag named like the branch.
@@ -202,11 +203,12 @@ def one_group(text):
     return depth == 0 and not quoted
 
 
-def guarded(condition):
+def guarded(condition, guards=(PR_GUARD,)):
     if condition is None:
         return False
     expr = expression(condition)
-    return expr == PR_GUARD or (expr.startswith(PR_GUARD + " && ") and one_group(expr[len(PR_GUARD) + 4 :]))
+    return any(expr == guard or (expr.startswith(guard + " && ") and one_group(expr[len(guard) + 4 :]))
+               for guard in guards)
 
 
 # The job a pull request from another fork gets instead: it fails and runs nothing else. A job
@@ -215,6 +217,14 @@ def guarded(condition):
 OUTSIDE_JOB = "outside_pr"
 OUTSIDE_IF = f"{HOME} && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository"
 RESULT_IF = f"{HOME} && always()"
+# The one workflow whose jobs may lack HOME (#1858 item 5). Its edits are owner-only (fork-schema-check.cjs fails
+# any pull request that touches it), so no conveyor pull request can add HOME there; it runs on pull_request_target,
+# so a copy of the fork runs it only against that copy's own pull requests. It keeps the plain pull request guard
+# and outside_pr's if: without HOME, and either form passes: add HOME (then drop it from here) when the owner next
+# edits that file.
+HOME_EXEMPT = {"fork-checks.yml"}
+OLD_GUARD = OWN_BRANCH
+OLD_OUTSIDE_IF = OUTSIDE_IF[len(HOME) + 4:]
 OUTSIDE_RUN = 'echo "::error::outside PR: not tested here; a maintainer must review"\nexit 1\n'
 # fork-tests.yml's result job (the check a ruleset requires) runs on outside pull requests too: it
 # needs outside_pr, checks nothing out and refuses first.
@@ -227,11 +237,12 @@ RESULT_REFUSAL = ('if [[ "$OUTSIDE_PR" == true ]]; then\n'
 
 def outside_job_problems(name, job):
     where = f"{name}: job {OUTSIDE_JOB}"
+    ifs = (OUTSIDE_IF, OLD_OUTSIDE_IF) if name in HOME_EXEMPT else (OUTSIDE_IF,)
     if job is None:
         return [f"{where} is missing (an outside pull request would skip every job and show green)"]
     problems = []
     job_steps = job.get("steps") or []
-    if expression(job.get("if")) != OUTSIDE_IF:
+    if expression(job.get("if")) not in ifs:
         problems.append(f"{where}: if is not exactly `{OUTSIDE_IF}`")
     if not set(job) <= {"name", "if", "runs-on", "timeout-minutes", "permissions", "steps"} \
             or job.get("permissions") != {}:
@@ -284,7 +295,8 @@ def pr_guard_problems(name, wf):
             problems += result_job_problems(name, jobs.get(RESULT_JOBS[name]), jobs)
         problems += [f"{name}: job {j} does not start with the pull request guard"
                      for j, job in jobs.items()
-                     if j not in {OUTSIDE_JOB, RESULT_JOBS.get(name)} and not guarded(job.get("if"))]
+                     if j not in {OUTSIDE_JOB, RESULT_JOBS.get(name)}
+                     and not guarded(job.get("if"), (PR_GUARD, OLD_GUARD) if name in HOME_EXEMPT else (PR_GUARD,))]
     return problems
 
 
@@ -429,8 +441,8 @@ def implies_home(expr):
 
 
 def home_problems(name, wf):
-    if not triggers(wf) - {"workflow_call"}:
-        return []  # only ever called: the caller's own jobs hold it
+    if not triggers(wf) - {"workflow_call"} or name in HOME_EXEMPT:
+        return []  # only ever called (the caller's own jobs hold it), or the one exception (HOME_EXEMPT)
     return [f"{name}: job {j} can start outside this repository (its if: does not require {HOME})"
             for j, job in (wf.get("jobs") or {}).items()
             if (not job.get("needs") or STATUS_CALL.search(str(job.get("if") or "")))
@@ -452,6 +464,12 @@ check("home: a condition holds it only when every || branch has this repository 
 jobs = {"first": {"if": "always()"}, "after": {"needs": "first"}, "after_anyway": {"needs": "first", "if": "always()"},
         "late": {"needs": "first", "if": "!cancelled() && a"}, "home_late": {"needs": "first", "if": f"{HOME} && always()"}}
 flagged = sorted(p.split()[2] for p in home_problems("x.yml", {True: ["schedule"], "jobs": jobs}))
+check("home: the one exception is fork-checks.yml (owner-only edits, pull_request_target only); any other "
+      "workflow with its old guard fails", HOME_EXEMPT == {"fork-checks.yml"}
+      and triggers(real["fork-checks.yml"]) <= {"pull_request_target"}
+      and bool(pr_guard_problems("fork-issue-check.yml", {True: ["pull_request_target"], "jobs": {
+          "a": {"if": "${{ " + OLD_GUARD + " }}"}, OUTSIDE_JOB: real["fork-checks.yml"]["jobs"][OUTSIDE_JOB]}}))
+      and bool(home_problems("x.yml", {True: ["pull_request_target"], "jobs": {"a": {"if": OLD_GUARD}}})))
 check("home: only jobs that can start without their needs are checked, and not in a workflow only ever called",
       flagged == ["after_anyway", "first", "late"] and not home_problems("x.yml", {True: ["workflow_call"], "jobs": jobs}),
       str(flagged))
