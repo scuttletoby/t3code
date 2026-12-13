@@ -24,6 +24,8 @@ export interface SendWaits {
   readonly preparingWorktree: boolean;
   readonly rewinding: boolean;
   readonly sendingFeedback: boolean;
+  /** The saved settings are still being read: upstream's send returns silently until then. */
+  readonly settingsLoading: boolean;
 }
 
 export type SendWait = keyof SendWaits;
@@ -33,6 +35,7 @@ const WAIT_ORDER: ReadonlyArray<SendWait> = [
   "preparingMachine",
   "rewinding",
   "sendingFeedback",
+  "settingsLoading",
   "messagesLoading",
   "syncing",
   "preparingWorktree",
@@ -89,6 +92,8 @@ export function sendWaitText(wait: SendWait, environmentLabel: string | null): s
       return "Sends once the rewind finishes";
     case "sendingFeedback":
       return "Sends once your feedback is sent";
+    case "settingsLoading":
+      return "Sends once your settings load";
     case "messagesLoading":
       return "Sends once the messages load";
     case "syncing":
