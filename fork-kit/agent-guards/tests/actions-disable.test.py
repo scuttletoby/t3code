@@ -8079,7 +8079,7 @@ class ClearOnlyTest(Case):
                     'claude --bare -p hi', 'python3 -c "import os; os.system(\'gh workflow disable 1\')"'):
             self.assertTrue(self.decide(cmd), cmd)
         self.write('clear.sh', '#!/bin/bash\nX=$(cat args.txt)\ngh $X\ngh workflow disable ci.yml -R o/r\n')
-        self.assertIn('gh workflow disable', self.decide('bash clear.sh') or '')   # after unreadable text
+        self.assertTrue(self.decide('bash clear.sh'))   # after unreadable text (it names a disable: read strictly)
 
     def test_unreadable_commands_pass_in_clear_only_and_not_in_strict(self):
         self.write('subs.sh', '#!/bin/bash\n' + 't="$(gh pr view 1 --json title)"\n' * 450)   # gh: no quick pass
@@ -8088,17 +8088,43 @@ class ClearOnlyTest(Case):
             self.assertIsNone(self.decide(cmd), cmd)
             self.assertTrue(self.strict.decide(cmd, self.dir, self.env), cmd)
 
-    def test_deleting_or_emptying_workflow_files_is_refused(self):
-        for cmd in ('rm -rf .github/workflows', 'git rm .github/workflows/ci.yml', 'git -C repo rm -r .github',
-                    'mv .github/workflows/ci.yml .github/workflows/ci.yml.off', ': > .github/workflows/ci.yml',
-                    'gh api -X DELETE repos/o/r/contents/.github/workflows/ci.yml'):
-            self.assertIn('workflow', self.decide(cmd) or '', cmd)
-            self.assertTrue(self.strict.decide(cmd, self.dir, self.env), cmd)
-        for cmd in ('rm -rf /tmp/some-clone', 'mv .github/workflows/ci.yml .github/workflows/main.yml',
-                    'rm -f .github/workflows-notes.txt'):
-            self.assertIsNone(self.decide(cmd), cmd)
-        self.write('sync.sh', '#!/bin/bash\ncd "$1" && git rm -q .github/workflows/old.yml\n')   # a script's: noted
-        self.assertIsNone(self.decide('bash sync.sh /tmp/clone'))
+    def test_a_script_that_names_a_disable_is_read_strictly(self):
+        # review round 2 major: a clear disable written in a file the agent runs (Python, Node, curl in a script, a
+        # sourced "$@" wrapper) is read as strictly as the same words in the command itself
+        self.write('x.py', 'import subprocess\nsubprocess.run(["gh", "workflow", "disable", "1"])\n')
+        self.write('p.py', f'import subprocess\nsubprocess.run(["gh", "api", "-X", "PUT", "{P}", "-F", "enabled=0"])\n')
+        self.write('x.js', "require('child_process').execSync('gh workflow disable 1')\n")
+        self.write('c.sh', '#!/bin/bash\ncurl -X DELETE https://api.github.com/repos/a/b/branches/main/protection\n')
+        self.write('lib.sh', 'run(){ gh "$@"; }\n')
+        self.write('m.sh', '#!/bin/bash\nsource ./lib.sh\nrun workflow disable 1\n')
+        for cmd in ('python3 x.py', 'python3 p.py', 'node x.js', 'bash c.sh', 'bash m.sh'):
+            self.assertTrue(self.decide(cmd), cmd)
+
+    def test_deleting_a_workflow_file_is_a_note_and_a_remote_delete_refused(self):
+        # review round 2: a local delete is easy to spell another way and normal PR work (`git rm` of an old
+        # workflow); it reaches main only through a reviewed PR. The contents API DELETE writes GitHub directly.
+        for g in (self.g, self.strict):
+            for cmd in ('rm -rf .github/workflows', 'git rm .github/workflows/ci.yml', ': > .github/workflows/ci.yml'):
+                self.assertIsNone(g.decide(cmd, self.dir, self.env), cmd)
+                self.assertIn('workflow', ' '.join(g.NOTED), cmd)
+            self.assertTrue(g.decide('gh api -X DELETE repos/o/r/contents/.github/workflows/ci.yml', self.dir,
+                                     self.env))
+
+    def test_a_broken_machine_file_reads_strictly(self):
+        with tempfile.TemporaryDirectory() as d:
+            for text in ('{"version": 1, "agent-guards": {', json.dumps(
+                    {'version': 1, 'agent-guards': {'actionsDisable': {'strict': 'true'}}})):
+                self.assertTrue(fx.load_hook('actions-disable-guard', fx.machine_file(d, text=text)).STRICT, text)
+
+    def test_the_log_moves_aside_when_full(self):
+        d = os.path.join(self.dir, '.local', 'state', 'actions-disable-guard')
+        os.makedirs(d)
+        with open(os.path.join(d, 'log'), 'w') as f:
+            f.write('x' * 1_000_000)
+        with mock.patch.object(self.g, 'process_age', lambda: 0.0):
+            self.g.note('bash subs.sh', 'more than 400 $(..)', {'HOME': self.dir})
+        self.assertEqual(os.path.getsize(os.path.join(d, 'log.1')), 1_000_000)
+        self.assertLess(os.path.getsize(os.path.join(d, 'log')), 1000)
 
     def test_the_hook_after_a_crash_refuses_only_a_named_disable(self):
         for cmd, deny in (('gh workflow disable 1', True), ('./run.sh', False), ('x=$(cat f)', False)):

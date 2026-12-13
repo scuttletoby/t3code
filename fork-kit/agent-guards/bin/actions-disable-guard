@@ -409,7 +409,9 @@ Facts from the machine file (fork-kit/agent-guards/README.md): actionsDisable.st
 refusals, default ~/.local/state/actions-disable-guard), actionsDisable.refuseScripts (default none) and
 actionsDisable.strict (default false: refuse only clear disables, and let a command the guard cannot read in full
 pass with a one-line note; true: also refuse those, as every "fail closed" above says). A missing machine file or
-section gives those defaults; a broken one too, with one line on stderr.
+section gives those defaults; a broken one (or a part of it this guard cannot use) gives them too, but strict, with
+one line on stderr: a broken file never makes the guard weaker. In clear-only mode a command that runs or feeds a
+program a file whose text names a guarded token is read strictly as a whole, as one whose own text names one.
 Tests: fork-kit/agent-guards/tests/actions-disable.test.py
 """
 import fnmatch, glob, hashlib, itertools, json, os, re, shlex, signal, sys, time
@@ -662,9 +664,27 @@ class Noted(str):
 # actionsDisable.strict (owner 2026-12-13): false (the default) refuses only clear disables (firm()); text the guard
 # cannot read fully passes with a note. A command whose own text names a guarded token is read strictly either way.
 # ACTIONS_DISABLE_GUARD_STRICT=1 makes it strict too (tests of the fail-closed reading); it can only make it stricter
-STRICT = SETTINGS.get('strict') is True or os.environ.get('ACTIONS_DISABLE_GUARD_STRICT') == '1'
+# A machine file that is there but cannot be used as written (bad JSON, `"strict": "true"`, a bad row) reads strictly
+# too: the guard never weakens because of a broken file (SETTINGS_PROBLEM; a missing file is no problem).
+STRICT = SETTINGS.get('strict') is True or bool(SETTINGS_PROBLEM) or \
+    os.environ.get('ACTIONS_DISABLE_GUARD_STRICT') == '1'
 MODE = [True]   # this command's reading: strict (True) or clear-only; decide() sets it
 NOTED = []      # clear-only mode: what the guard could not read in this command (the first one is logged)
+ESCALATED = [False]   # clear-only mode met a file that names a guarded token: this command is read strictly
+
+
+class Escalate(BaseException):
+    """Clear-only mode met a script or file this command runs or feeds to a program whose text names a guarded token
+    (`python3 x.py` with `gh workflow disable` in x.py, `bash x.sh` with a curl DELETE of branch protection, a sourced
+    `run(){ gh "$@"; }` called as `run workflow disable 1`): decide() reads the whole command again strictly, the same
+    rule as for a command whose own text names one (strict_reading). Not an Exception: no `except Exception` on the
+    way swallows it."""
+
+
+def escalate():
+    """In clear-only mode: read this command again strictly (Escalate). In strict mode: nothing."""
+    if not MODE[0]:
+        raise Escalate()
 
 
 def reason(what, hint=''):
@@ -3716,8 +3736,12 @@ SCRIPTS = ('scripts read',)   # in ctx 'memo': the files file_reason() read, one
 def file_reason(path, ctx, force_shell=False, source_at_limit=False):
     if not path or os.path.realpath(path) == SELF:
         return None   # the guard's own text is full of what it refuses
-    # One answer per file and setting: a script that calls its helpers fifty times is read once, not fifty times.
     memo = ctx.setdefault('memo', {})
+    if not MODE[0] and ('names', path) not in memo:   # once per file and reading (the text comes from facts' memo)
+        memo['names', path] = True
+        if file_names_token(path, ctx):
+            escalate()   # a script that names a disable is read as strictly as a command that does
+    # One answer per file and setting: a script that calls its helpers fifty times is read once, not fifty times.
     key = (path, force_shell, ctx['depth'], tuple(folders(ctx)), tuple(ctx.get('cfg', ())),
            bool(ctx.get('cfg_hidden')), repr(ctx.get('gh_set', ())), bool(ctx.get('built_args')),
            ctx.get('fn_texts', ()), bool(ctx.get('cwd_lost')), bool(ctx.get('sourcing')),
@@ -3916,6 +3940,22 @@ def runner_loop_dir(source, cwd):
     return None
 
 
+def file_names_token(path, ctx):
+    """Whether a file the command runs names a guarded token or disabling words (named, LOOSE_RE: what
+    strict_reading() asks of the command itself). The guard's own copies do not count; a file the guard cannot read
+    names one only when file_token() finds one in it (one too big to read at all is unread, not named)."""
+    f = facts(path, ctx)
+    if not f['text']:
+        t = file_token(path)
+        return bool(t) and t != TOO_BIG
+    if f['own']:
+        return False
+    if facts(path, ctx, ('named',)).get('named'):
+        return True
+    text = body(path, ctx)
+    return text is not None and strict_reading(text)
+
+
 def deep_reason(path, ctx):
     """A script too deep to read as shell: it and the scripts it names are read for tokens only; anything further
     counts as a program the guard does not know. A file it names that cannot be opened is no script here."""
@@ -3924,6 +3964,8 @@ def deep_reason(path, ctx):
     hit = next((q for q in sorted(near) if os.path.isfile(q) and os.path.realpath(q) != SELF and
                 script_like(q, unopened=False) and file_token(q)), None)
     what = 'a script that scripts run, too deep for the guard to read'
+    if hit:
+        escalate()
     return unread(path) or (hit and reason(f'{what} ({redact(os.path.basename(path))}) names the script '
                                            f'{redact(os.path.basename(hit))}, which names a guarded token',
                                            'Run the inner script as a command of its own.')) or \
@@ -4658,7 +4700,10 @@ MENTION_HINT = ('If the file only mentions the script (a message, notes), give i
 
 
 def unproven(label, what, hint=SEPARATE):
-    hint = f'{MENTION_HINT} {hint}' if REFUSE_TAG in label else hint
+    """A guarded token (label) found in text the command runs or feeds to a program: clear-only mode reads the whole
+    command strictly from here (escalate())."""
+    escalate()
+    hint =f'{MENTION_HINT} {hint}' if REFUSE_TAG in label else hint
     return (firm if label == AGENT_LABEL else reason)(f'a command that names {label} {what}, so the guard cannot prove it is harmless', hint)
 
 
@@ -7019,8 +7064,9 @@ def workflow_path(a):
 
 
 def workflow_file_reason(toks, h):
-    """Deleting, emptying or moving away a workflow file named in full (owner 2026-12-13: a clear disable, refused in
-    both modes): rm, unlink, shred, truncate, `git rm`, and mv or `git mv` of one to a name that is no workflow file
+    """Deleting, emptying or moving away a workflow file named in full: logged as a note in both modes, not refused
+    (review round 2: easy to spell another way, and `git rm` of an old workflow is normal PR work; a local delete
+    reaches main only through a reviewed PR; a remote contents DELETE is firm in api_reason): rm, unlink, shred, truncate, `git rm`, and mv or `git mv` of one to a name that is no workflow file
     (`mv ci.yml ci.yml.off`), `cp /dev/null` onto one. Removing a whole clone or worktree folder passes."""
     if h is None:
         return None
@@ -7064,7 +7110,7 @@ def segment_reason(toks, ctx, loose):
                            'owner.')
     why = not ctx.get('depth') and workflow_file_reason(toks, h)   # the agent's own command only: a script's
     if why:   # rm of .github/workflows is mostly a test clone or the fork's own sync (fork-workflows.sh)
-        return firm(why, WORKFLOW_HINT)
+        NOTED.append(why)   # a note, not a refusal (r2): main is protected, so a local delete lands only via review
     split = env_split(toks)
     if split:   # env -S 'A=1 cmd x': read the text env runs as a command
         r = decide_text(split, ctx)
@@ -10653,7 +10699,7 @@ def decide_text(text, ctx, scan_raw=True):
                                                         for t in toks[h + 1:]))   # the words a script it runs gets
         why = not ctx.get('depth') and emptied_workflow(cmd, variants[0] if variants else [], env)
         if why:
-            return firm(why, WORKFLOW_HINT)
+            NOTED.append(why)   # a note, as workflow_file_reason's
         for toks in variants:   # bash -n x.sh: a syntax check runs nothing (#1208)
             r = toks and not syntax_only(toks) and segment_reason(toks, cc, loose)
             if r:
@@ -10676,17 +10722,26 @@ def decide(cmd, cwd, env, budget=None, use_id=None, saves=None):
     # clear-only mode reads strictly a command whose own text names a guarded token (`python3 -c "..gh workflow
     # disable.."`, `X=$(..); gh api .../actions/permissions -X $X`): there the unread part is the disable itself
     MODE[0] = strict_reading(cmd)
-    del NOTED[:]
-    ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
-           'stop_at': None if budget is None else time.monotonic() + budget, 'cache': {}, 'late': [],
-           'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
-    try:   # late: built_reason's made program words, said only when nothing more exact refuses (see built_reason)
-        why = decide_text(cmd, ctx) or flow_reason(ctx['flow']) or next(iter(ctx['late']), None)
-    except Slow:
-        why = SLOW if MODE[0] else Noted(SLOW)
-        if not MODE[0]:
-            NOTED.append('the guard ran out of time before it read the whole command')
-        ctx['cache'] = {}   # a reading cut off half-way keeps nothing
+    ESCALATED[0] = False
+    stop_at = None if budget is None else time.monotonic() + budget   # a strict second reading gets no more time
+    while True:
+        del NOTED[:]
+        ctx = {'cwd': cwd or os.getcwd(), 'env': env, 'depth': 0, 'raw': cmd, 'all': cmd, 'memo': {}, 'flow': {},
+               'stop_at': stop_at, 'cache': {}, 'late': [],
+               'listings': {}, 'names': {}}   # folder listings and name_files answers, for this command only
+        try:   # late: built_reason's made program words, said only when nothing more exact refuses (see built_reason)
+            why = decide_text(cmd, ctx) or flow_reason(ctx['flow']) or next(iter(ctx['late']), None)
+        except Escalate:   # clear-only mode met a file that names a guarded token: read it all again, strictly
+            MODE[0] = ESCALATED[0] = True   # (escalate() raises only in clear-only mode: one second reading at most)
+            for marks in MARKS:   # the first reading's glob notes, as at the start
+                marks.clear()
+            continue
+        except Slow:
+            why = SLOW if MODE[0] else Noted(SLOW)
+            if not MODE[0]:
+                NOTED.append('the guard ran out of time before it read the whole command')
+            ctx['cache'] = {}   # a reading cut off half-way keeps nothing
+        break
     if not why:
         why = None   # a Noted reason (clear-only mode): the command passes, NOTED says why for the log
     if why:
@@ -10744,8 +10799,11 @@ def redact(s):
     return s[:300]
 
 
+LOG_MAX = 1_000_000   # bytes of the guard log before it moves to log.1 (lines are short: redact() cuts at 300)
+
+
 def log(cmd, why, env):
-    """One line per refusal. Written after the answer, and only until 2 s past the budget: a slow disk must not
+    """One line per refusal or note (the command cut to 300 characters). Written after the answer, and only until 2 s past the budget: a slow disk must not
     keep the hook past its limit (a hook that is cut off answers nothing)."""
     try:
         left = BUDGET + 2.0 - process_age()
@@ -10758,7 +10816,13 @@ def log(cmd, why, env):
         if not d:
             return
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, 'log'), 'a') as f:
+        path = os.path.join(d, 'log')
+        try:   # clear-only notes come often: keep the log and one older copy, each about LOG_MAX bytes at most
+            if os.stat(path).st_size >= LOG_MAX:
+                os.replace(path, path + '.1')   # atomic: two hooks at once lose at most the older copy
+        except OSError:
+            pass
+        with open(path, 'a') as f:
             f.write(time.strftime('%Y-%m-%dT%H:%M:%SZ ', time.gmtime()) + json.dumps(
                 {'cmd': redact(cmd), 'why': why[:160], 'cwd': os.getcwd()}) + '\n')
     except BaseException:   # also Slow: the answer is out already
@@ -10768,13 +10832,13 @@ def log(cmd, why, env):
 
 
 def note(cmd, what, env):
-    """Clear-only mode passed a command it could not read fully: one line on stderr (Claude Code shows it only in
-    verbose mode) and one in the log, marked as a pass."""
+    """A command passed with a note (clear-only mode could not read it fully, or it deletes a workflow file): one line
+    on stderr (Claude Code shows it only in verbose mode) and one in the log, marked as a pass."""
     try:
-        sys.stderr.write(f'actions-disable-guard: passed unread ({what[:120]})\n')
+        sys.stderr.write(f'actions-disable-guard: passed with a note ({what[:120]})\n')
     except Exception:   # noqa: BLE001
         pass
-    log(cmd, f'passed (clear-only mode), not read in full: {what}', env)
+    log(cmd, f'passed with a note: {what}', env)
 
 
 ANSWERED = []
@@ -10963,7 +11027,7 @@ def answer():
     except Slow:
         alarm_off()   # first: the handlers below must not be cut off by the alarm (that answers nothing)
         why, cmd = SLOW, raw
-        if raw and not strict_reading(raw):   # clear-only: no clear disable is in the text it could not finish
+        if raw and not STRICT and not ESCALATED[0] and not strict_reading(raw):   # clear-only: no clear disable seen
             note(raw, 'the guard ran out of time', env)
             return passed()
     except Exception as e:
@@ -10973,7 +11037,8 @@ def answer():
             tok = named(raw)
         except Exception:
             tok = True
-        if not STRICT and not tok and not strict_reading(raw):   # clear-only: no disable is named in the command
+        # clear-only: no disable is named in the command, nor in a file it runs that the guard read before the crash
+        if not STRICT and not ESCALATED[0] and not tok and not strict_reading(raw):
             note(raw, f'the guard itself failed ({type(e).__name__})', env)
             return passed()
         if tok or LOOSE_RE.search(raw) or LOOSE_RE.search(re.sub(r'["\'\\]', '', raw)) or CRASH_RE.search(raw):
