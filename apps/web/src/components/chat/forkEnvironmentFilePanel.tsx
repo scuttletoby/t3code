@@ -21,11 +21,8 @@ import {
 } from "./forkEnvironmentFileLink";
 import { useEnvironmentFileAccessReaders } from "./forkMarkdownFileLinkActions";
 
-const AttachmentFilePreview = lazy(() =>
-  import("../files/AttachmentFilePreview").then((module) => ({
-    default: module.AttachmentFilePreview,
-  })),
-);
+// Lazy: it brings FilePreviewPanel, which reveals the link's line.
+const ForkEnvironmentFilePreview = lazy(() => import("../files/forkEnvironmentFilePreview"));
 
 /**
  * Whether the files viewer surface holds a link path naming an environment. A plain boolean, not a
@@ -87,6 +84,9 @@ export function ForkEnvironmentFilePanel(props: { readonly surface: RightPanelSu
   return (
     <EnvironmentFileView
       key={`${content.environmentId}:${content.path}`}
+      linkPath={linkPath}
+      revealLine={props.surface.kind === "file" ? props.surface.revealLine : null}
+      revealRequestId={props.surface.kind === "file" ? props.surface.revealRequestId : 0}
       environmentId={content.environmentId}
       path={content.path}
       name={content.name}
@@ -97,19 +97,23 @@ export function ForkEnvironmentFilePanel(props: { readonly surface: RightPanelSu
 }
 
 function EnvironmentFileView(props: {
+  readonly linkPath: string;
+  readonly revealLine: number | null;
+  readonly revealRequestId: number;
   readonly environmentId: EnvironmentId;
   readonly path: string;
   readonly name: string;
   readonly inline: boolean;
   readonly origin: string;
 }) {
-  // A link's line (`app.log:42`) is kept on the tab (`revealLine`) but not revealed: upstream's
-  // AttachmentFilePreview and its source view take no line to reveal.
   // Built from primitives only: the preview keys its signed URL on this object.
   const resource = environmentFileResource(props.path, props.inline ? "inline" : "attachment");
   return (
     <Suspense fallback={null}>
-      <AttachmentFilePreview
+      <ForkEnvironmentFilePreview
+        linkPath={props.linkPath}
+        revealLine={props.revealLine}
+        revealRequestId={props.revealRequestId}
         name={props.name}
         mimeType="application/octet-stream"
         sizeBytes={0}

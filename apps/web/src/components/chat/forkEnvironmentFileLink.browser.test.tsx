@@ -10,7 +10,8 @@ import {
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
-import { act, render } from "../../../test/render";
+import "~/index.css";
+import { act, render, stubGlobal } from "../../../test/render";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { assetEnvironment } from "../../state/assets";
 import { filesystemEnvironment } from "../../state/filesystem";
@@ -109,6 +110,7 @@ vi.mock(import("../media/mediaContent"), async (original) => ({
 import ChatMarkdown from "../ChatMarkdown";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { ForkEnvironmentFilePanel } from "./forkEnvironmentFilePanel";
+import { FILE_LINK_REVEAL_ATTRIBUTE } from "../files/fileSurfaceChrome";
 import { toastManager } from "../ui/toast";
 
 const HERE = EnvironmentId.make("env-here");
@@ -323,18 +325,20 @@ it("opens any other file in the thread's files viewer under its link path", asyn
   expect(state.download).not.toHaveBeenCalled();
 });
 
-const renderPanel = (relativePath: string) =>
+const renderPanel = (relativePath: string, revealLine: number | null = null) =>
   render(
     <AppAtomRegistryProvider>
-      <ForkEnvironmentFilePanel
-        surface={{
-          id: `file:${relativePath}`,
-          kind: "file",
-          relativePath,
-          revealLine: null,
-          revealRequestId: 1,
-        }}
-      />
+      <div style={{ height: 400, width: 500, display: "flex", flexDirection: "column" }}>
+        <ForkEnvironmentFilePanel
+          surface={{
+            id: `file:${relativePath}`,
+            kind: "file",
+            relativePath,
+            revealLine,
+            revealRequestId: 1,
+          }}
+        />
+      </div>
     </AppAtomRegistryProvider>,
   );
 
@@ -358,6 +362,27 @@ it("the files viewer reads a normal file through its environment's connection", 
     state.createAssetUrl.mock.calls.every(([call]) => call.environmentId === "env-there"),
   ).toBe(true);
   expect(screen.container.textContent).toContain("File on Build box");
+});
+
+it("the files viewer opens a file at its link's line", async () => {
+  setup(["env-there"], [BUILD_BOX]);
+  const contents = Array.from({ length: 140 }, (_, index) => `Line ${index + 1}`).join("\n");
+  using _fetch = stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(contents)),
+  );
+  await using _screen = await renderPanel("/t3-environment/env-there/srv/app.log", 82);
+  const scroller = () => document.querySelector<HTMLElement>(".file-preview-virtualizer");
+  const row = (line: number) =>
+    document.querySelector("diffs-container")?.shadowRoot?.querySelector(`[data-line="${line}"]`);
+  const middle = (element: Element | null | undefined) => {
+    const rect = element?.getBoundingClientRect();
+    return rect ? (rect.top + rect.bottom) / 2 : Number.NaN;
+  };
+  await vi.waitFor(() => {
+    expect(row(82)?.hasAttribute(FILE_LINK_REVEAL_ATTRIBUTE)).toBe(true);
+    expect(Math.abs(middle(row(82)) - middle(scroller()))).toBeLessThan(2);
+  });
 });
 
 it("the files viewer reads nothing without file read on that environment", async () => {
