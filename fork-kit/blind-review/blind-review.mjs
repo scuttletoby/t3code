@@ -383,6 +383,8 @@ export function score({ key, answerFiles }) {
   };
 }
 
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
 export function scoreLines(result) {
   const lines = [];
   for (const [name, s] of Object.entries(result.sets)) {
@@ -394,9 +396,10 @@ export function scoreLines(result) {
     }
     for (const [kind, k] of kinds) {
       lines.push(
-        `${head}, ${kind} (${k.reviewers} reviewer${k.reviewers === 1 ? "" : "s"}): ${k.hits} hits, ${k.misses} misses, ` +
-          `${k.falseAlarms} false alarms, ${k.correctRejections} correct rejections, ${k.cannotTell} cannot tell, ` +
-          `${k.neither} neither, ${k.unanswered} unanswered; ${k.ties} tied cases`,
+        `${head}, ${kind} (${plural(k.reviewers, "reviewer")}): ${plural(k.hits, "hit")}, ` +
+          `${plural(k.misses, "miss", "misses")}, ${plural(k.falseAlarms, "false alarm")}, ` +
+          `${plural(k.correctRejections, "correct rejection")}, ${k.cannotTell} cannot tell, ` +
+          `${k.neither} neither, ${k.unanswered} unanswered; ${plural(k.ties, "tied case")}`,
       );
     }
   }
