@@ -98,6 +98,9 @@ interface Unread {
   readonly keep: boolean;
 }
 
+const isUnread = (read: ReadonlyArray<LimitReportRecord> | Unread): read is Unread =>
+  !Array.isArray(read);
+
 /** The file's records. A broken file is replaced; a newer version's file is kept for its server. */
 const decodeRecords = (text: string): ReadonlyArray<LimitReportRecord> | Unread => {
   let value: unknown;
@@ -196,18 +199,18 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
     .pipe(
       Effect.map(decodeRecords),
       Effect.catch((error) =>
-        Effect.succeed(
+        Effect.succeed<ReadonlyArray<LimitReportRecord> | Unread>(
           error._tag === "PlatformError" && error.reason._tag === "NotFound"
             ? []
             : { issue: `it cannot be read (${error.message})`, keep: true },
         ),
       ),
       Effect.tap((records) =>
-        Array.isArray(records)
-          ? Effect.void
-          : Effect.logWarning("limit-report.file-unreadable", { issue: records.issue }),
+        isUnread(records)
+          ? Effect.logWarning("limit-report.file-unreadable", { issue: records.issue })
+          : Effect.void,
       ),
-      Effect.map((records) => (Array.isArray(records) ? records : records.keep ? undefined : [])),
+      Effect.map((records) => (!isUnread(records) ? records : records.keep ? undefined : [])),
     );
 
   const writeRecords = (records: ReadonlyArray<LimitReportRecord>) =>
