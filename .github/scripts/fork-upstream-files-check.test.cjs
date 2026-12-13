@@ -307,7 +307,11 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
       const broken = repo.commit({ [APPROVALS]: text }, "broken");
       const result = repo.check(base, head, undefined, { configRef: broken, pr: 7 });
       assert.equal(result.code, 1, text);
-      assert.match(result.output, /fork-upstream-files-approvals\.json at \w+ cannot be read/, text);
+      assert.match(
+        result.output,
+        /fork-upstream-files-approvals\.json at \w+ cannot be read/,
+        text,
+      );
     }
   } finally {
     repo.done();
