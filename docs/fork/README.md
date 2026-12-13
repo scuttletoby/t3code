@@ -93,6 +93,73 @@ browser request (one with `Origin`) gets a plain `404`.
   It starts nothing and needs no parent run;
   `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
 
+## Pull request steps route (`/api/fork/pr-steps`)
+
+Tells a program (the slot filler) each open pull request's next step, so it starts that step itself
+(#862, fix 2). No setting: the route needs a session token with `orchestration:read`, and a browser
+request (one with `Origin`) gets a plain `404`. It stores nothing: the caller keeps its own
+once-per-head record.
+
+- `POST /api/fork/pr-steps` `{repository, configPath, rerunGraceMinutes?, labels?, reviewers?}`
+  (`configPath`: the queue config, repo-relative, read at the default branch; `rerunGraceMinutes`
+  defaults to the armed sweep's 12; `labels` to `{ready: "fork:merge-ready", blocked:
+  "fork:merge-blocked", skip: ["do-not-touch"]}`, and `do-not-touch` always stays in `skip`;
+  `reviewers` to `{critical: ["opus", "neon"], normal: ["opus"], light: ["opus"]}`, reviewer tags
+  in any case, compared and answered in lower case, two or more for `critical`) answers `200` `{state: "ok", contract: 2, sweptAt, cut, steps: [{number, url,
+  title, head, step}]}`, or `{state: "refused", code, message}` with `400` (a bad body), `403` (a
+  repository that is no project's of this T3 and no thread links a pull request of, as the armed
+  sweep reads them: the server's `gh` login never reads another) or `502` (a GraphQL read failed or
+  gave part of an answer: nothing is judged then). `cut`: more than 200 open pull
+  requests, or a node GitHub gave that is no pull request read whole: the list is not whole.
+- One sweep is two kinds of `gh api graphql` request: the list (50 per page, with each head's checks,
+  labels, label events, draft and cross-repository flags, and the queue config) and, for the green
+  and the `ready`-labelled heads only, their last 100 comments and reviews, their inline review
+  comments and their files (5 pull requests per request); then, per such pull request, GitHub's
+  compare of its base with its head and with each read commit (at most 8, taken only from the posts
+  the gate counts: an outsider's comment never names one), for its own change, 6 at a time; an
+  answer is kept an hour. A compare GitHub does not answer (a timeout, a rate limit, a 5xx) makes
+  that pull request `wait` (asked again next sweep), never `unlabel`. A 404 or 422 is never kept: on a
+  `ready`-labelled pull request it is a `wait` too (but a read commit's 404: that commit is gone),
+  else a change of its own, as is a change of 300 files or more or one with no common ancestor. The same request within two minutes gets the
+  kept answer, and one sweep runs at a time.
+- The rule throughout: anything unknown, missing, cut at a page or unreadable is a `skip` or a
+  `wait` that says why, never `label`. A page with more after it (labels, checks, comments, reviews,
+  inline threads) is a `skip`; a check run that finished without a passing conclusion is never green.
+- The steps, in order: closed, merged, a head in another repository (or GitHub did not say), a
+  read cut at a page, draft or a `skip` label: `skip`. Both the `ready` and the `blocked` label:
+  `unlabel` (blocked wins; the conveyor would merge on the ready one). The `blocked` label: `unblock` once the head
+  is newer than that label and GitHub says it merges (the filler takes the label off, and the pull
+  request goes on to CI and lenses), else `rebase` (`conflicting` says whether GitHub sees a
+  conflict). The `ready` label: its lenses are read again (below): a clean round on this head, or on
+  a commit with the same own change (the head only merged its base), is `wait` (the conveyor has
+  it); anything else is `unlabel` (the filler takes the label off), but past the round cap a
+  person's label stays only while a valid override comment (`<override prefix> <head sha>:`)
+  names this exact head (never by commit date: whoever commits sets it). A `ready`-labelled head
+  that is red or conflicts is `wait` too: the conveyor has it, and one it cannot merge gets the
+  `blocked` label from it, which then answers `rebase`. A conflict: `rebase`. Then the
+  config's required checks but its head check, judged by the armed sweep's judge: running or not
+  started, or red inside the re-run grace: `wait`; red after it: `fix` with the failed check runs
+  and their pages (and each red required check without such a run, with no page). A config that
+  requires no check but its head check has no CI to wait for: the lenses decide.
+- A green head goes to the review rules of the config (the gate's ports), when the gate is enforced
+  (`mode: "enforce"`, else `skip`): the lenses of its files. A report counts as the gate counts it
+  (a lens author, no bot) and is keyed by lens and reviewer (its `reviewer:` field naming one known
+  tag, matched whole: `opus-2` is never also `opus`): one reviewer's newer report never stands for another's. A post the gate reads as a broken
+  report (`NO_HEADER`: a prose first line, then a header) or a newest report that was edited or
+  hidden is a `skip` (a person reads it). The round counts each own change once: a head that only
+  merged its base (a rebase or catch-up merge) is no new round. Past `rounds.max` it is a `skip` (a
+  person decides), never `label`. A critical change needs each lens reported on this head by every
+  `critical` reviewer; a normal or light one by any reviewer. Findings of each (lens, reviewer) are
+  read from its newest report on this head; a report on another head (even a newer one, a slow
+  run of an older head) never clears or adds one here, but a newer edited or hidden report (its
+  head unread) is a `skip`. An earlier blocker or major stands
+  until the same reviewer reports that lens on this head (a reviewer no tag names: `skip`). Missing
+  reports: `lens` with the round, the lens names and `pairs` (`{lens, reviewer}`, reviewer null for
+  any of the weight's). All reported: any blocker or major on this head, of any lens, is a
+  `fixRound` with the findings, but at the last round a `skip` (a person decides); none is `label`
+  once GitHub says it merges. A report without a findings section, a file rename (GitHub names no
+  old path), more than 100 files or a config the gate refuses is a `skip` saying why.
+
 ## Machine facts on `t3_environment_read`
 
 Placement design row P3 ("facts out"). `t3_environment_read` returns two optional fields beside
