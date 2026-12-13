@@ -27,7 +27,13 @@ import {
   type PostAt,
 } from "./lensComment.ts";
 import { readFindings } from "./findings.ts";
-import { ReviewPlanError, planReview, type ReviewBlock, type ReviewPlan } from "./plan.ts";
+import {
+  ReviewPlanError,
+  planReview,
+  type PlanChanges,
+  type ReviewBlock,
+  type ReviewPlan,
+} from "./plan.ts";
 import { PyTextError } from "./pyText.ts";
 import { judgeRounds, personWay, type HistoryRead, type Rounds } from "./rounds.ts";
 
@@ -110,7 +116,7 @@ export interface LensStartPullRequest {
   /** The branch it merges into: its rules plan it (`LensStartInput.bases`). */
   readonly base: string;
   /** `git diff --name-status -M <merge-base> <head>`, one [status, path] or [R|C<score>, old, new] per line. */
-  readonly changes: ReadonlyArray<ReadonlyArray<string>>;
+  readonly changes: PlanChanges;
   /** The lens comments that count and the valid override comments, in the gate's order (lensComment.ts). */
   readonly posts: ReadonlyArray<LensStartPost>;
   /** A person's override for this head is newer than every lens comment (the gate's `decided`). */
@@ -753,6 +759,9 @@ function lensPrompt(
     `You are the \`${lens}\` review lens for ${batch ? "these pull requests" : "pull request"} of ${repo}. ` +
       "Read only: change no file, and never commit or push. Your report comment (below) is the only thing " +
       "you post; never edit or delete a comment.",
+    "Do not run test suites, builds or installs: CI runs them on this head and its results are on the pull " +
+      "request. Read the diff, the code around it and the CI results; run one test file at most, only for one " +
+      "fact a test alone shows.",
     "",
     ...reads.map((r) => {
       const said = `- #${r.number} at head ${r.head}: review round ${r.round}.`;

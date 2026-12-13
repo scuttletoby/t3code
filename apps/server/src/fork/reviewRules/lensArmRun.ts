@@ -31,6 +31,7 @@ import {
 } from "./lensArmRerun.ts";
 import { type NoLensRepo, noLensRepoMessage } from "./lensRepo.ts";
 import { sameLogin } from "./lensStart.ts";
+import type { PlanChanges } from "./plan.ts";
 import { planRoundStep, roundCiOf } from "./roundStep.ts";
 import {
   LensReadError,
@@ -63,10 +64,7 @@ export interface LensArmWorld extends HeadCheckWorld {
   readonly readPull: (number: number) => Effect.Effect<PullRead | null, LensReadError>;
   /** A file's text at a ref; null: there is no such file. */
   readonly readFile: (ref: string, path: string) => Effect.Effect<string | null, LensReadError>;
-  readonly readChanges: (
-    base: string,
-    head: string,
-  ) => Effect.Effect<ReadonlyArray<ReadonlyArray<string>>, LensReadError>;
+  readonly readChanges: (base: string, head: string) => Effect.Effect<PlanChanges, LensReadError>;
   /**
    * The calling thread is one another agent drives (a sub-agent, a lens, a task delegated from a linked environment,
    * a workflow step), read from that thread's own record: it never arms a pull request.
@@ -223,7 +221,7 @@ export function requiredCheckRulesets(rules: unknown): ReadonlyArray<number> {
 interface ArmRead {
   readonly pull: PullRead | null;
   readonly config: QueueConfig | null;
-  readonly changes: ReadonlyArray<ReadonlyArray<string>>;
+  readonly changes: PlanChanges;
   /** Why the base cannot be used; null: it can. */
   readonly baseProblem: string | null;
 }
