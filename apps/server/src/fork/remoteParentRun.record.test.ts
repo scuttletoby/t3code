@@ -58,6 +58,17 @@ const layerOffers = Layer.effect(
   Offers,
   Ref.make<ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>>([]),
 );
+/** Records what the orchestrator offers; nothing takes it. */
+const layerRecordedRequests = Layer.effect(
+  ProviderContinuationRequests.ProviderContinuationRequests,
+  Offers.pipe(
+    Effect.map((offers) => ({
+      offer: (request: ProviderContinuationRequests.ProviderContinuationRequest) =>
+        Ref.update(offers, (seen) => [...seen, request]),
+      take: Effect.never,
+    })),
+  ),
+).pipe(Layer.provide(layerOffers));
 /** Set by a test: the parent's shell cannot be read. */
 let shellFails = false;
 const layerDatabase = SqlitePersistence.layerMemory;
@@ -70,6 +81,7 @@ const layerTest = Layer.mergeAll(
     {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
+      continuationRequests: layerRecordedRequests,
       wrapProjectionStore: (store) => ({
         ...store,
         getThreadShell: (threadId) =>
@@ -79,21 +91,7 @@ const layerTest = Layer.mergeAll(
       }),
     },
   ),
-).pipe(
-  Layer.provide(
-    Layer.effect(
-      ProviderContinuationRequests.ProviderContinuationRequests,
-      Offers.pipe(
-        Effect.map((offers) => ({
-          offer: (request: ProviderContinuationRequests.ProviderContinuationRequest) =>
-            Ref.update(offers, (seen) => [...seen, request]),
-          take: Effect.never,
-        })),
-      ),
-    ),
-  ),
-  Layer.provideMerge(layerOffers),
-);
+).pipe(Layer.provideMerge(layerOffers));
 
 /** A parent thread whose run is live, as when its agent calls delegate_task. */
 const seedLiveParent = (name: string) =>

@@ -214,7 +214,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
 });
 
 const layerAdapter = Layer.mergeAll(
-  IdAllocator.layer,
+  IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
   McpProviderSessions.layer,
   NodeServices.layer,
   NodeCrypto.layer,
@@ -532,7 +532,15 @@ const withOrchestrator = <A, E, R>(
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         return ProviderAdapterRegistry.layerSingle(yield* makeClaude(seen, processes, requests));
       }),
-    ).pipe(Layer.provide(Layer.mergeAll(IdAllocator.layer, NodeServices.layer, NodeCrypto.layer)));
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    );
     return yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const ended = new Set<string>();
@@ -564,7 +572,7 @@ const withOrchestrator = <A, E, R>(
         ProviderReplayHarness.layerWithRegistry(
           { name, runtimePolicyOverride: { cwd } },
           registry,
-          { runContinuationWorker: true, ...options },
+          { ...options },
         ),
       ),
     );

@@ -5,6 +5,7 @@ import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
 import { cachedTestInclude, cachedTestTasks } from "./scripts/lib/cached-tests.ts";
 import { cliTestFiles } from "./scripts/lib/cli-test-files.ts";
 import legacyMockSoupAllowlist from "./oxlint-plugin-t3code/legacy-mock-soup-allowlist.json" with { type: "json" };
+import { forkMockSoup } from "./oxlint-plugin-t3code/fork-mock-soup.ts"; // Fork
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
@@ -672,6 +673,7 @@ export default defineConfig({
           ],
         },
       },
+      forkMockSoup, // Fork
       {
         files: ["apps/web/src/components/pullRequest/pullRequestIcons.tsx"],
         rules: { "eslint/no-restricted-imports": ["error", { paths: RESTRICTED_IMPORT_PATHS }] },

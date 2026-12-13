@@ -134,8 +134,7 @@ const liveDeps: FleetDeps = {
     Effect.flatMap(
       Option.match({
         onNone: () => Effect.succeed([]),
-        onSome: (links) =>
-          Effect.flatMap(links.enabled, (enabled) => (enabled ? links.names : Effect.succeed([]))),
+        onSome: (links) => (links.disabled === undefined ? links.names : Effect.succeed([])),
       }),
     ),
     Effect.orElseSucceed(() => []),

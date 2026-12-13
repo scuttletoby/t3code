@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: one lens_arm call (lensArmRun.ts, review rules T5 part 2) over a fake GitHub: what it reads, posts and arms,
 // and what a repeat, a lost answer, a moved head or an override the gate does not count do.
 import * as NodeFS from "node:fs";

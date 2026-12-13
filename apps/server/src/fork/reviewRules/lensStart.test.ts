@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: lens_start's plan, prompt, refusals and request ids (lensStart.ts). It replays the CI gate's own shared vectors
 // (one source, never copied), so its plan and rounds cannot drift from what the gate requires; a vector it does not
 // run fails the count checks below.

@@ -3,7 +3,7 @@
  * `completionDelivery.state`: `pending`/`claimed` = owed, `delivered`/`acknowledged`/`disposed` =
  * settled. No state (an old row, or a wait that never acknowledged it): nobody knows it was seen.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The reminder id must be a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- The reminder id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
 import {

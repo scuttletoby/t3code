@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - real scratch files, laid out as the gardener writes them.
+// oxlint-disable effecttsgo/node-builtin-import -- real scratch files, laid out as the gardener writes them.
 // Fork (fleet activity): each project's gardener and its last run, for the gardener row. Each test
 // names the question it answers.
 import * as NodeFS from "node:fs";
