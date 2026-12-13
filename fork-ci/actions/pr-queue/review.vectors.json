@@ -329,6 +329,63 @@
       "small_change": {
         "max_lines": 100
       }
+    },
+    "except": {
+      "version": 1,
+      "mode": "enforce",
+      "rules": [
+        {
+          "name": "data",
+          "weight": "critical",
+          "paths": ["src/storage/**", "migrations/**"],
+          "lenses": ["data-1", "data-2"],
+          "except_rules": ["agent-docs", "tests"]
+        },
+        {
+          "name": "agent-docs",
+          "weight": "normal",
+          "paths": ["**/AGENTS.md"],
+          "lenses": ["code"]
+        },
+        {
+          "name": "tests",
+          "weight": "light",
+          "paths": ["**/*.test.*", "**/*.md"],
+          "lenses": []
+        },
+        {
+          "name": "code",
+          "weight": "normal",
+          "paths": ["**"],
+          "lenses": ["code"]
+        }
+      ],
+      "lenses": {
+        "data-1": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "data-2": {
+          "prompt": ".github/lenses/data.md"
+        },
+        "code": {
+          "prompt": ".github/lenses/code.md"
+        },
+        "approach": {
+          "prompt": ".github/lenses/approach.md"
+        }
+      },
+      "min_lenses": {
+        "critical": 2,
+        "normal": 1,
+        "light": 0
+      },
+      "rounds": {
+        "approach_at": 3,
+        "max": 4,
+        "approach_lens": "approach"
+      },
+      "findings": true,
+      "state_line": true
     }
   },
   "cases": [
@@ -716,6 +773,72 @@
       "lenses": ["code"],
       "hits": ["code"],
       "protected": []
+    },
+    {
+      "name": "except_rules: a test under a critical rule needs no lens (owner 2026-12-12: tests and docs need none)",
+      "config": "except",
+      "changes": [["M", "src/storage/db.test.ts"]],
+      "weight": "light",
+      "lenses": [],
+      "hits": ["tests"],
+      "protected": []
+    },
+    {
+      "name": "except_rules: a doc under a critical rule needs no lens",
+      "config": "except",
+      "changes": [["A", "migrations/README.md"]],
+      "weight": "light",
+      "lenses": [],
+      "hits": ["tests"],
+      "protected": []
+    },
+    {
+      "name": "except_rules: an agent file under a critical rule keeps the code lens (#1878), not the light rule below it",
+      "config": "except",
+      "changes": [["M", "src/storage/AGENTS.md"]],
+      "weight": "normal",
+      "lenses": ["code"],
+      "hits": ["agent-docs"],
+      "protected": []
+    },
+    {
+      "name": "except_rules: code under the critical rule keeps the critical lenses",
+      "config": "except",
+      "changes": [["M", "src/storage/db.ts"]],
+      "weight": "critical",
+      "lenses": ["data-1", "data-2"],
+      "hits": ["data"],
+      "protected": []
+    },
+    {
+      "name": "except_rules: code and its test, each by its own rule",
+      "config": "except",
+      "changes": [
+        ["M", "src/storage/db.ts"],
+        ["M", "src/storage/db.test.ts"]
+      ],
+      "weight": "critical",
+      "lenses": ["data-1", "data-2"],
+      "hits": ["data", "tests"],
+      "protected": []
+    },
+    {
+      "name": "except_rules: a rename from code to a test counts under both paths",
+      "config": "except",
+      "changes": [["R100", "src/storage/a.ts", "src/storage/a.test.ts"]],
+      "weight": "critical",
+      "lenses": ["data-1", "data-2"],
+      "hits": ["data", "tests"],
+      "protected": []
+    },
+    {
+      "name": "except_rules: a protected path a left-out rule matches still takes the first critical rule",
+      "config": "except",
+      "changes": [["M", ".github/workflows/notes.md"]],
+      "weight": "critical",
+      "lenses": ["data-1", "data-2"],
+      "hits": ["data", "tests"],
+      "protected": [".github/workflows/notes.md"]
     }
   ],
   "findings": [
@@ -10525,6 +10648,924 @@
         "small_change": 100
       },
       "refused": true
+    },
+    {
+      "name": "except_rules naming rules further down parses",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["agent-docs", "tests"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": false
+    },
+    {
+      "name": "except_rules empty parses (leaves nothing out)",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": []
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": false
+    },
+    {
+      "name": "except_rules that is not a list is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": "tests"
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules null is refused (left out or [] means none)",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": null
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules with an entry that is no name is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["tests", 1]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming a rule that is not in rules is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["tests", "docs"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming a rule in another case is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["Tests"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming its own rule is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["data"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming a rule above is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["agent-docs", "tests"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": [],
+            "except_rules": ["agent-docs"]
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming the catch-all rule is refused: the rule would match nothing",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["tests", "code"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming a rule with except_rules of its own is refused (one level)",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["agent-docs", "tests"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"],
+            "except_rules": ["tests"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming one rule twice is refused",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["tests", "tests"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules with an object entry is refused, never a crash",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["tests", {}]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules with a list entry is refused, never a crash",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": [["tests"]]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"]
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
+    },
+    {
+      "name": "except_rules naming a rule whose except_rules is [] parses ([] is the same as left out)",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"],
+            "except_rules": ["agent-docs", "tests"]
+          },
+          {
+            "name": "agent-docs",
+            "weight": "normal",
+            "paths": ["**/AGENTS.md"],
+            "lenses": ["code"],
+            "except_rules": []
+          },
+          {
+            "name": "tests",
+            "weight": "light",
+            "paths": ["**/*.test.*", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": false
     }
   ],
   "round_configs": [

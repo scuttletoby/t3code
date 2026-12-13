@@ -13,7 +13,14 @@ default must be told not to.
 
 The catch-all rule is the first rule with a glob that matches every path (`**`, `**/*`, `*/**`, `**/?*` ...), however
 it is written; a rule after it can never match.
+
+A rule's optional `except_rules` names rules further down the list: a path one of their globs matches does not belong
+to this rule and goes on down the list (`except_rules: ["tests-and-docs"]` on a critical rule: its tests and docs need
+what they need elsewhere). It only leaves paths out, so the rule order check ignores it (it compares every glob, as if
+no rule had the key: never fewer refusals).
 """
+import contextlib
+import contextvars
 import json
 import re
 from collections import deque
@@ -65,7 +72,17 @@ PIN_ONLY_KEYS = ('lenses', 'links', 'replaces')
 MAX_PIN_LINKS = 20   # globs in pin_only.links
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
 MAX_OVERRIDE_AUTHORS = 20
-RULE_KEYS = ('name', 'weight', 'paths', 'lenses')
+RULE_KEYS = ('name', 'weight', 'paths', 'lenses', 'except_rules')
+# except_rules (optional, left out: []): names of rules further down whose paths this rule leaves to them (module doc).
+# A named rule must come after this one (above, it takes its paths first anyway), must not be the catch-all rule (this
+# rule would match nothing) and must not have except_rules of its own (one level: what a rule leaves out is read off
+# the named rules' globs alone).
+RULE_OPTIONAL = ('except_rules',)
+# The rule order check's search steps (states visited by glob_witness, cached segment searches counted again) that
+# head_check allows in a config a pull request writes (order_step_limit): over it, the config is refused. Counted,
+# never timed, so the same config gets the same answer on every machine.
+ORDER_STEPS_DEFAULT = None   # no limit: the base's own config and every other reader
+_ORDER_STEPS = contextvars.ContextVar('order_steps', default=ORDER_STEPS_DEFAULT)
 ROUND_KEYS = ('approach_at', 'max', 'approach_lens')
 # rounds.approach_at null: no round requires the approach lens, and approach_lens may be left out. A missing
 # approach_at is not null: it is refused.
@@ -85,6 +102,7 @@ class Rule:
     weight: str
     paths: tuple
     lenses: tuple
+    except_rules: tuple = ()   # names of rules further down whose paths this rule leaves to them
 
 
 @dataclass(frozen=True)
@@ -179,29 +197,73 @@ def matches_every_path(g):
     return len(rest) < len(segs) and len(rest) <= 1 and all(_matches_any_segment(s) for s in rest)
 
 
-def _search(start, end, steps):
+class OrderTooLong(Exception):
+    """The rule order check took more search steps than order_step_limit allows."""
+
+
+class OrderStepsError(ConfigError):
+    """parse_review's refusal when the rule order check ran out of steps: the order is then unknown, so a caller does
+    not pay the budget again to ask for it (head_check)."""
+
+
+class _Steps:
+    def __init__(self, limit):
+        self.limit, self.used = limit, 0
+
+    def spend(self, n):
+        self.used += n
+        if self.limit is not None and self.used > self.limit:
+            raise OrderTooLong(self.limit)
+
+
+@contextlib.contextmanager
+def order_step_limit(steps):
+    """Within it, a rule order check (_shadowed) that takes more than `steps` search steps refuses the config
+    (head_check: a config a pull request writes). Counted per check, so a config gets the same answer whatever was
+    parsed before it."""
+    token = _ORDER_STEPS.set(steps)
+    try:
+        yield
+    finally:
+        _ORDER_STEPS.reset(token)
+
+
+def _search(start, end, steps, count=None):
     """A shortest list of step labels from `start` to `end` over `steps(state)` -> [(label, next state)], or None.
-    Breadth-first over a finite product of positions: at most len(a) * len(b) states, never exponential."""
+    Breadth-first over a finite product of positions: at most len(a) * len(b) states, never exponential. count: a
+    one-item list that gets the states visited added."""
     seen, todo = {start: None}, deque([start])
-    while todo:
-        state = todo.popleft()
-        if state == end:
-            labels = []
-            while seen[state] is not None:
-                state, label = seen[state]
-                labels.append(label)
-            return labels[::-1]
-        for label, nxt in steps(state):
-            if nxt not in seen:
-                seen[nxt] = (state, label)
-                todo.append(nxt)
-    return None
+    visited = 0
+    try:
+        while todo:
+            state = todo.popleft()
+            visited += 1
+            if state == end:
+                labels = []
+                while seen[state] is not None:
+                    state, label = seen[state]
+                    labels.append(label)
+                return labels[::-1]
+            for label, nxt in steps(state):
+                if nxt not in seen:
+                    seen[nxt] = (state, label)
+                    todo.append(nxt)
+        return None
+    finally:
+        if count is not None:
+            count[0] += visited
 
 
-@lru_cache(maxsize=4096)
 def _segment_witness(a, b):
     """A path segment both glob segments `a` and `b` (no `**`) match, or None. Each segment is a small automaton (`*`
     any characters, `?` one, a letter itself); this walks both at once."""
+    return _segment_search(a, b)[0]
+
+
+@lru_cache(maxsize=4096)
+def _segment_search(a, b):
+    """(_segment_witness, the search states it visited): the count is cached with the answer, so a cached answer
+    costs the order step count what the search cost (the same count whatever was searched before)."""
     def steps(state):
         i, j = state
         out = []
@@ -216,16 +278,19 @@ def _segment_witness(a, b):
             if wild_a or wild_b or ca == cb:
                 out.append((cb if wild_a and not wild_b else ca if not wild_a else 'x', (na, nb)))
         return out
-    labels = _search((0, 0), (len(a), len(b)), steps)
+    count = [0]
+    labels = _search((0, 0), (len(a), len(b)), steps, count)
     if labels is None:
-        return None
+        return None, count[0]
     # Only two all-`*` segments meet on the empty text; they also meet on any letter (a segment is never empty).
-    return ''.join(labels) or 'x'
+    return ''.join(labels) or 'x', count[0]
 
 
-def glob_witness(a, b):
-    """A repo-relative path both valid globs `a` and `b` match, or None when no path matches both."""
+def glob_witness(a, b, spent=None):
+    """A repo-relative path both valid globs `a` and `b` match, or None when no path matches both. spent: a _Steps
+    that pays for every search state, the segment searches' too."""
     g, h = a.split('/'), b.split('/')
+    count = [0]
 
     def steps(state):
         i, j = state
@@ -236,11 +301,17 @@ def glob_witness(a, b):
             out.append(('', (i, j + 1)))
         if i < len(g) and j < len(h):
             sa, sb = g[i], h[j]
-            seg = _segment_witness('*' if sa == '**' else sa, '*' if sb == '**' else sb)
+            seg, cost = _segment_search('*' if sa == '**' else sa, '*' if sb == '**' else sb)
+            count[0] += cost
+            if spent is not None:
+                spent.spend(count[0])
+                count[0] = 0
             if seg is not None:
                 out.append((seg, (i if sa == '**' else i + 1, j if sb == '**' else j + 1)))
         return out
-    labels = _search((0, 0), (len(g), len(h)), steps)
+    labels = _search((0, 0), (len(g), len(h)), steps, count)
+    if spent is not None:
+        spent.spend(count[0])
     if labels is None:
         return None
     return '/'.join(x for x in labels if x) or 'x'
@@ -259,7 +330,7 @@ def _shadowed(rules):
     catch-all rule are exempt: it is the default for every path no rule above names, so a lighter rule above it is the
     normal case, but an explicit glob it also names (`[src/**, **]`) says what that folder needs like any other rule's.
     Lens names match exactly: two names the gate reads as one lens are refused in `lenses` already."""
-    out = []
+    out, spent = [], _Steps(_ORDER_STEPS.get())
     every = next((r for r in rules if any(matches_every_path(g) for g in r.paths)), None)
     for k, low in enumerate(rules):
         globs = [g for g in low.paths if not (low is every and matches_every_path(g))]
@@ -271,7 +342,7 @@ def _shadowed(rules):
             if same and not missing:
                 continue
             meet = next(((ga, gb, w) for ga in up.paths for gb in globs
-                         for w in [glob_witness(ga, gb)] if w is not None), None)
+                         for w in [glob_witness(ga, gb, spent)] if w is not None), None)
             if not meet:
                 continue
             ga, gb, w = meet
@@ -388,10 +459,10 @@ def _rules(raw, declared, mins, problems):
     if not isinstance(raw, list) or raw == []:
         problems.append(f'rules is {_show(raw)}: must be a non-empty list of rules')
         return ()
-    rules, names, catch_all = [], set(), None
+    rules, names, catch_all, targets = [], set(), None, None
     for i, r in enumerate(raw):
         where, before = f'rules[{i}]', len(problems)
-        if not _keys(r, RULE_KEYS, where, problems):
+        if not _keys(r, RULE_KEYS, where, problems, RULE_OPTIONAL):
             continue
         if 'name' in r:
             if not _text(r['name']):
@@ -446,8 +517,12 @@ def _rules(raw, declared, mins, problems):
                         problems.append(f'{where}: {weight} needs {need} different lens{"es" if need != 1 else ""}, '
                                         f'found {len(keys)} (names that differ only in case, blanks or a round '
                                         f'marker such as r2 are one lens)')
+        left = ()
+        if 'except_rules' in r:
+            targets = targets or _except_targets(raw)   # once per config, not once per rule that has the key
+            left = _except_rules(r['except_rules'], i, raw, targets, where, problems)
         if len(problems) == before:
-            rules.append(Rule(r['name'], weight, tuple(paths), tuple(names_)))
+            rules.append(Rule(r['name'], weight, tuple(paths), tuple(names_), left))
     if catch_all is None:
         problems.append(f'no rule has the catch-all path {CATCH_ALL!r} (or another glob that matches every path): a '
                         f'new folder must never fall to no rule')
@@ -455,6 +530,58 @@ def _rules(raw, declared, mins, problems):
         problems.append('no critical rule: the built-in protected paths (the config, every lens prompt, '
                         '.github/workflows/**) take the lenses of the first critical rule')
     return tuple(rules)
+
+
+def _catch_all_index(raw):
+    """The index of the first raw rule with a valid glob that matches every path, or None."""
+    return next((k for k, r in enumerate(raw) if isinstance(r, dict) and isinstance(r.get('paths'), list)
+                 and any(isinstance(g, str) and not glob_problem(g) and matches_every_path(g) for g in r['paths'])),
+                None)
+
+
+def _except_targets(raw):
+    """What _except_rules checks names against: each rule name's first index, and the catch-all rule's index."""
+    index = {}
+    for k, r in enumerate(raw):
+        if isinstance(r, dict) and isinstance(r.get('name'), str):
+            index.setdefault(r['name'], k)
+    return index, _catch_all_index(raw)
+
+
+def _leaves_out(r):
+    """Whether raw rule r leaves paths to other rules: a non-empty except_rules ([] is the same as left out)."""
+    return 'except_rules' in r and r['except_rules'] != []
+
+
+def _except_rules(names, i, raw, targets, where, problems):
+    """rules[i].except_rules (RULE_OPTIONAL): a list of rule names, each once, each of a rule after rule i that is not
+    the catch-all rule and leaves out no rules of its own. [] leaves nothing out, exactly as if left out. Anything
+    else (not a list, an entry that is no name: a number, a list, an object) is refused, never a crash."""
+    if not isinstance(names, list):
+        problems.append(f'{where}.except_rules is {_show(names)}: must be a list of rule names ([] = none)')
+        return ()
+    (index, every), seen = targets, set()
+    for n in names:
+        if not _text(n):   # first: an entry that is no string (maybe unhashable) goes no further
+            problems.append(f'{where}.except_rules: {_show(n)} must be a rule name')
+            continue
+        k = index.get(n)
+        if k is None:
+            problems.append(f'{where}.except_rules: {n!r} is no rule in rules')
+        elif k == i:
+            problems.append(f'{where}.except_rules: {n!r} is this rule itself')
+        elif k < i:
+            problems.append(f'{where}.except_rules: {n!r} comes before this rule, so it takes its paths first and '
+                            f'leaves this rule nothing to leave out: name only rules further down')
+        elif k == every:
+            problems.append(f'{where}.except_rules: {n!r} is the catch-all rule: this rule would match no path')
+        elif _leaves_out(raw[k]):
+            problems.append(f'{where}.except_rules: {n!r} has except_rules of its own: name the rules it leaves '
+                            f'paths to instead (one level)')
+        elif n in seen:
+            problems.append(f'{where}.except_rules: {n!r} is written twice')
+        seen.add(n)
+    return tuple(names)
 
 
 def _rounds(raw, declared, problems):
@@ -516,7 +643,11 @@ def parse_review(obj, where='review'):
             pin_replaces = _pin_replaces(obj['pin_only'].get('replaces', []), obj.get('rules'), rules, problems)
     small = _small_change(obj['small_change'], problems) if 'small_change' in obj else None
     # Rule order: refused in enforce (the rules decide), a warning in shadow (they only say what they would have said).
-    order = _shadowed(rules)
+    try:
+        order = _shadowed(rules)
+    except OrderTooLong as e:
+        raise OrderStepsError(f'{where}: the rule order check stopped after {e.args[0]} search steps, the most it takes '
+                          f'in a config a pull request writes: write fewer or plainer globs') from None
     warnings = tuple(f'{w}; {SWITCH}' for w in order) if obj.get('mode') == 'shadow' else ()
     if obj.get('mode') != 'shadow':
         problems.extend(order)

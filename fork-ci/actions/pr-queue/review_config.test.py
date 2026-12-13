@@ -561,5 +561,52 @@ class RuleOrder(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2)
 
 
+class OrderSteps(unittest.TestCase):
+    """#1966: the order check compares every pair of globs, so a bigger glob cap needs a bound on its work. Within
+    order_step_limit (head_check: a config a pull request writes) a check that takes more search steps is refused;
+    steps are counted, not timed, so the same config gets the same answer on any machine and after any other parse."""
+
+    @staticmethod
+    def block():
+        block = RuleOrder.block('enforce', *((f's{i}', 'normal', ['*a*a*a*a*a*a*a*a*' + f'e{i}']) for i in range(4)))
+        for i, r in enumerate(block['rules'][1:5]):   # other lenses each: every pair is searched (the globs never meet)
+            r['lenses'] = ['code'] if i % 2 else ['approach']
+        return block
+
+    def steps(self):
+        rc._segment_search.cache_clear()
+        for limit in range(1, 100000):
+            try:
+                with rc.order_step_limit(limit):
+                    rc.parse_review(self.block())
+                return limit
+            except config.ConfigError:
+                continue
+        raise AssertionError('no limit found')
+
+    def test_over_the_limit_is_refused_and_at_it_parses_whatever_was_parsed_before(self):
+        need = self.steps()
+        for warm in (False, True):   # a cold and a warm segment cache: the same count
+            with self.subTest(warm=warm):
+                if not warm:
+                    rc._segment_search.cache_clear()
+                with rc.order_step_limit(need - 1):
+                    why = refusal(self.block())
+                self.assertIn(f'the rule order check stopped after {need - 1} search steps', why)
+                self.assertIn('write fewer or plainer globs', why)
+                with rc.order_step_limit(need):
+                    self.assertEqual(rc.parse_review(self.block()).warnings, ())
+
+    def test_without_a_limit_and_after_one_the_check_runs_to_the_end(self):
+        with rc.order_step_limit(1):
+            refusal(self.block())
+        self.assertEqual(rc.parse_review(self.block()).warnings, ())   # the limit ends with its block
+
+    def test_except_rules_never_lifts_an_order_refusal(self):   # strict: never fewer refusals than before the key
+        block = RuleOrder.block('enforce', ('docs', 'light', ['**/*.md']), ('src', 'critical', ['src/**']))
+        block['rules'][1]['except_rules'] = ['src']   # src/notes.md would go on to src: the check still refuses
+        self.assertIn("rule 'docs' (light) comes before the heavier rule 'src' (critical)", refusal(block))
+
+
 if __name__ == '__main__':
     unittest.main()

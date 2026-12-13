@@ -4,8 +4,9 @@ Pure: the changed paths come in (parse_name_status reads `git diff --name-status
 git), the judgement goes out. Nothing here reads GitHub, a file or the clock, so the same input gives the same answer
 every time, and the TypeScript side can be tested on the same vectors (review.vectors.json).
 
-  - Every changed path belongs to the first rule with a glob that matches it. A rename or copy counts under its old
-    AND its new path; a delete, a mode change and a type change count under their path.
+  - Every changed path belongs to the first rule with a glob that matches it, unless a glob of a rule the rule's
+    `except_rules` names matches it too: then it goes on down the list (first_rule). A rename or copy counts under its
+    old AND its new path; a delete, a mode change and a type change count under their path.
   - Built-in protected paths, not configurable: the config file itself, every lens prompt file named in `lenses`, and
     `.github/workflows/**`. Such a path also counts for the first critical rule of the list, whatever rule it
     belongs to.
@@ -221,6 +222,19 @@ def protected_paths(review, config_path):
 
 def is_protected(path, exact):
     return path in exact or review_glob.matches(WORKFLOWS, path)
+
+
+def first_rule(rules, path, skip=()):
+    """The first rule (not named in `skip`) a glob of which matches `path` and no glob of any rule its except_rules
+    names does, or None. Each rule's globs are matched against the path once."""
+    by_name, hit = {r.name: r for r in rules}, {}
+
+    def matches(r):
+        if r.name not in hit:
+            hit[r.name] = review_glob.matches_any(r.paths, path)
+        return hit[r.name]
+    return next((r for r in rules if r.name not in skip and matches(r)
+                 and not any(matches(by_name[n]) for n in r.except_rules)), None)
 
 
 def catch_all(review):
@@ -720,8 +734,7 @@ def own_rules(review, changes, replaces=()):
     lenses, also when it lists `**` beside them (`[".github/workflows/deploy.yml", "**"]`).
     replaces: rule names left out of the search (pin_only.replaces). Each path then counts for the next rule that
     matches it, so a rule not named keeps its lenses also where a named rule stands above it."""
-    first = {next((r.name for r in review.rules if r.name not in replaces and review_glob.matches_any(r.paths, p)),
-                  None) for _, ps in changes for p in ps}
+    first = {getattr(first_rule(review.rules, p, replaces), 'name', None) for _, ps in changes for p in ps}
     return tuple(r for r in review.rules
                  if r.name in first and not all(review_config.matches_every_path(g) for g in r.paths))
 
@@ -789,7 +802,7 @@ def _by_path(review, changes, config_path):
             raise JudgeError('no changed path, and no catch-all rule to judge an empty change by')
         counted[rule.name] = None   # hit, with no path
     for p in paths:
-        rule = next((r for r in review.rules if review_glob.matches_any(r.paths, p)), None)
+        rule = first_rule(review.rules, p)
         if rule is None:
             raise JudgeError(f'no rule matches the changed path {p!r} (a rule set without a catch-all rule)')
         counted[rule.name].append(p)
