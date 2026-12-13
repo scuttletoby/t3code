@@ -8218,6 +8218,11 @@ class NotRead(Exception):
         self.what, self.word, self.full = what or f'`{redact(word)}`', word, full
 
 
+class NotReadFile(NotRead):
+    """NotRead for files the guard cannot read or put in order, or a limit: no text made at run time, so clear-only
+    mode answers as strict (fed_reason)."""
+
+
 def core_toks(toks):
     """The words without the keywords in front (`do eval "$l"`, `while read -r l`, `{ cat f`)."""
     i = 0
@@ -8912,7 +8917,7 @@ class Fed:
         """The files a shell text runs (as toks_runs), and when it feeds a shell the files it reads there (`sh -c
         'cat y.sh | sh'`, `sh -c 'sh < y.sh'`: each `cat` file and `<` file of that text counts as run by a shell)."""
         if depth >= MAX_NEST:
-            raise NotRead('shell text nested too deep for the guard to follow')
+            raise NotReadFile('shell text nested too deep for the guard to follow')
         cmds, _, taint, rest = parse(text)
         env = variables(cmds, taint)
         env['base'] = base_env('')
@@ -8993,7 +8998,7 @@ class Fed:
 
     def guard(self, key):
         if key in self.busy or len(self.busy) > 64:
-            raise NotRead('a file that the same command both reads and writes into a shell')
+            raise NotReadFile('a file that the same command both reads and writes into a shell')
         self.busy.add(key)
 
     def piped(self, j):
@@ -9106,13 +9111,13 @@ class Fed:
         if hidden(name):
             return
         if std_stream(name) and word == 'ln' and not null_file(name):
-            raise NotRead('a link to a stream (ln -s /dev/stdin q)')
+            raise NotReadFile('a link to a stream (ln -s /dev/stdin q)')
         for d in folders(self.ctx):
             p = resolve_path(name, d)
             if not std_stream(name) and (named_stream(p) or os.path.exists(p) and not os.path.isfile(p) and
                                          not os.path.isdir(p) and not null_file(p)):
-                raise NotRead(f'a copy or link of {redact(os.path.basename(p))}, which is no regular file (a named '
-                              'pipe, socket or device)')
+                raise NotReadFile(f'a copy or link of {redact(os.path.basename(p))}, which is no regular file (a named '
+                                  'pipe, socket or device)')
 
     def out(self, k):
         """The texts command k hands on (its stdout)."""
@@ -9175,7 +9180,7 @@ class Fed:
             # no file: the word stays (cat fails), or with nullglob it goes and cat reads its stdin
             parts.append([''.join(texts)] if texts else [''] + self.stdin(k))
         if unordered and not all(ends_whole(t) for p in parts for t in p):   # cat a.sh o*.sh: a.sh runs on too
-            raise NotRead(UNORDERED)
+            raise NotReadFile(UNORDERED)
         return fed_all(parts)
 
     def glob_written(self, name, k):
@@ -9213,8 +9218,8 @@ class Fed:
             if why:
                 raise NotRead(full=why)
         if self.glob_written(name, k):
-            raise NotRead('a glob that can name a file the same command writes (or a folder it makes, copies, '
-                          'moves or links on the way to one)')
+            raise NotReadFile('a glob that can name a file the same command writes (or a folder it makes, copies, '
+                              'moves or links on the way to one)')
         found, why = name_files(name, gctx, each=True)
         if why:
             raise NotRead(full=name_limit(name, why, 'a file it hands a shell'))
@@ -9225,11 +9230,11 @@ class Fed:
                 raise NotRead(full=why)
             # a copier's source (copied) that is a binary: its bytes run on into the next match
             if text is None and len(found) > 1 and os.path.isfile(p) and os.path.getsize(p):
-                raise NotRead(f'a file the glob {shown_name(name)} names that is no text the guard reads '
-                              f'({redact(shown)})')
+                raise NotReadFile(f'a file the glob {shown_name(name)} names that is no text the guard reads '
+                                  f'({redact(shown)})')
             texts.append(text or '')
         if len(texts) > 1 and not all(ends_whole(t) for t in texts):
-            raise NotRead(UNORDERED)
+            raise NotReadFile(UNORDERED)
         return texts
 
 
@@ -9274,15 +9279,16 @@ def fed_reason(e, how):
     'sub' (a $(..), `..` or <(..) whose output the command runs, sub_text_reason)."""
     if e.full:
         return e.full
+    refuse = reason if isinstance(e, NotReadFile) else run_time
     if how == 'sub':
-        return run_time(f'{e.what} prints text that the same command runs as shell or code through $(..), `..` or '
+        return refuse(f'{e.what} prints text that the same command runs as shell or code through $(..), `..` or '
                       '<(..) (eval "$(..)", `bash -c "$(..)"`, `source <(..)`, `bash <<< "$(..)"`), and the guard '
                       f'cannot work out that text before it runs ({FED_WHAT})',
                       SUB_HINT.format(make=redact(e.word) + ' ..' if e.word else '..'))
     into = 'hands a shell its script (down a pipe, or in a file the same command writes first)' if how == 'pipe' \
         else 'writes a file that a later part of the same command runs or feeds to a shell'
     make = f'`{redact(e.word.split()[0])} .. > out.sh`' if e.word else '`.. > out.sh`'
-    return run_time(f'{e.what} {into}, and the guard cannot work out that text before it runs ({FED_WHAT})',
+    return refuse(f'{e.what} {into}, and the guard cannot work out that text before it runs ({FED_WHAT})',
                   f'Write the text to a file in a Bash call of its own ({make}), then run that file in a separate Bash '
                   'call (`bash out.sh`): the guard reads the file there.')
 
@@ -10829,7 +10835,8 @@ def made_hides(cmd, ctx):
                       if os.path.isdir(q)][:16] if tails else []
         for g in list(dict.fromkeys(re.findall(r'[\w.~/+@%,:-]*[*?\[][\w.~/+@%,:*?\[\]!^-]*', text)))[:50]:
             for d in places:   # for f in *.sh; do $SH "$f"; done: the scripts among the first 500 files a glob names
-                words += [q for q in itertools.islice(glob.iglob(resolve_path(g, d)), 500) if script_like(q, False)]
+                words += [q for q in itertools.islice(glob.iglob(resolve_path(g, d)), 500)
+                          if os.path.isfile(q) and script_like(q, False)]   # isfile: a named pipe's open would hang
         for w, at in [(w, places) for w in list(dict.fromkeys(words))[:4000]] + [
                 (w, places + named_dirs) for w in list(dict.fromkeys(tails))[:2000]]:
             if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:

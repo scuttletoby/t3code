@@ -8243,8 +8243,10 @@ class ClearOnlyTest(Case):
     def test_only_words_made_at_run_time_become_a_note(self):
         """What the guard cannot read for another reason is read strictly, also where no token shows anywhere."""
         os.mkfifo(os.path.join(self.dir, 'p'))
+        self.write('a1.sh', 'if true; then\n')   # a1.sh runs on into a2.sh: no order is known
+        self.write('a2.sh', 'fi\n')
         self.write('gh/config.yml', 'aliases:\n    co: pr checkout\n')
-        self.refused_forms(['bash < p', 'bash p', 'cat body.json | gh api -X PUT repos/o/r/rulesets/1 --input -',
+        self.refused_forms(['bash < p', 'bash p', 'cp p y.sh; bash y.sh', 'ln -s p q; bash q', 'cat a*.sh | bash', 'cat body.json | gh api -X PUT repos/o/r/rulesets/1 --input -',
                             'cat q.json | gh api graphql --input -', 'export BASH_ENV=$X; bash -c true',
                             'GH_CONFIG_DIR=$(cat d) gh off o/r'])
         self.assertFalse(self.g.MADE[0])
@@ -8254,11 +8256,12 @@ class ClearOnlyTest(Case):
         self.write('lib.sh', 'G(){ timeout 30 env -u GH_TOKEN gh "$@"; }\n'
                    'check(){ local n=$1; shift; "$@" && echo "ok $n"; }\n')
         self.write('notes.md', 'text\n', 0o644)
+        os.mkfifo(os.path.join(self.dir, 'pipe'))   # the sweep for named files must not open it (it would hang)
         self.write('suite.sh', '#!/bin/bash\n# the guard must not disable anything here\nsource ./lib.sh\n'
                    'N=$(cat n.txt)\nG $N\ncheck one $(cat cmd.txt)\ngh pr merge 1 --disable-auto\n'
                    + 't="$(gh pr view 1 --json title)"\n' * 420)
         for cmd in ('bash suite.sh', './suite.sh', 'X=$(cat f); gh $X < notes.md', 'source ./lib.sh; G $N',
-                    'gh $X --disable-auto'):
+                    'gh $X --disable-auto', 'for f in *; do $SH "$f"; done', 'gh $X pipe'):
             self.assertIsNone(self.decide(cmd), cmd)
             self.assertTrue(self.g.MADE[0], cmd)
 
