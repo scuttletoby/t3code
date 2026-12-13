@@ -370,7 +370,7 @@ main "$@"
         r = subprocess.run([sys.executable, '-I', HOOK], capture_output=True, text=True, timeout=60, cwd=self.dir,
                            input=json.dumps({'session_id': 't', 'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
                                              'cwd': self.dir, 'tool_input': {'command': self.RUN}}),
-                           env={'PATH': '/usr/bin:/bin', 'HOME': self.dir})
+                           env={'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ACTIONS_DISABLE_GUARD_STRICT': '1'})
         self.assertEqual(r.returncode, 0, r.stderr)
         return (json.loads(r.stdout).get('hookSpecificOutput') or {}) if r.stdout else {}
 
