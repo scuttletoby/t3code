@@ -42,6 +42,7 @@ import { makeAssistantThreadMarks } from "./assistantThreadMarks.ts";
 import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import * as DelegateMcpProfile from "./delegateMcpProfile.ts";
 import * as LaunchMcpProfile from "./launchMcpProfile.ts";
+import { markAsked } from "./outsideInputMarks.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as PlacedWorktree from "./placedWorktree.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
@@ -157,7 +158,8 @@ export interface DelegateChecks {
     input: AfterWorkspaceInput,
   ) => Effect.Effect<DelegateHold, OrchestratorMcpFailure, Scope.Scope>;
   /**
-   * `create_threads`, per thread before its dispatch: the MCP profile check, the account order
+   * `create_threads`, per thread before its dispatch: the MCP profile check, the request's own
+   * outside input mark (`outsideInputMarks.ts`), the account order
    * (`usage/accountOrder.ts`) for a thread with no named instance, the model policy, and last the
    * agent slot on the final target, refused `slots_full` (`agentSlotRoutes.ts`).
    */
@@ -948,6 +950,12 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
             projectId: input.parent.thread.projectId,
             route: "create_threads",
           }).pipe(
+            // A request's own outsideInput mark, saved before the thread is made (host tools).
+            Effect.andThen(
+              input.child.batch[input.child.index]?.outsideInput === true
+                ? markAsked(input.child.threadId, "the new thread")
+                : Effect.void,
+            ),
             // One settings read serves the child's own options and the account order.
             Effect.andThen(serverSettings.getSettings.pipe(Effect.option)),
             Effect.flatMap((settings) =>

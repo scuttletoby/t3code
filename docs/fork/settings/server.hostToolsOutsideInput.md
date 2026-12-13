@@ -16,8 +16,15 @@ checked while the thread counts as marked; a mark that comes from a thread above
 is named there and can only be removed where it is set. Above an archived or deleted parent the menu
 knows only that parent's own mark and the top thread's; for a mark between them it says "May be
 marked above". Past the 500 marks it cannot add one. A
-client that may not change settings only shows it. Marks set by a launcher for outside work come
-later.
+client that may not change settings only shows it.
+
+**By a launcher:** an agent that starts a thread for outside work passes `outsideInput: true` to
+`t3_thread_launch` or to a `create_threads` request. The new thread is marked before it is made,
+whatever the launcher's own marks; when the mark cannot be saved (past the 500 marks, or a settings
+file that cannot be written), the thread is not started. A retry of an accepted launch saves
+nothing again. The field only adds a mark: removing one stays yours (here or in the thread menu). A
+`t3_thread_launch` with `outsideInput` to another machine is refused (that machine reads its own
+settings); `delegate_task` does not take the field yet.
 
 The mark follows the threads a marked thread starts, at any depth:
 

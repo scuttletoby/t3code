@@ -1,11 +1,7 @@
 {
   "why": "Host tools (#885): t3_thread_launch takes the fork's own input fields with one spread of fork/launchInputFields.ts's ForkThreadLaunchInputFields (first `outsideInput`: the launcher marks the new thread outside input before it is made, so it and what it starts get the read host tools at most; a mark is only added this way, never removed). Later fork fields on this input need no new line here. Their bytes are the fork's: fork/forkToolInputFields.ts lists them, so upstream's agentContextBudget.json measures the tool without them.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-12",
-    "added": [
-      "import * as ForkLaunchInput from \"../../../fork/launchInputFields.ts\"; // Fork: the fork's t3_thread_launch fields",
-      "...ForkLaunchInput.ForkThreadLaunchInputFields, // Fork: the fork's t3_thread_launch fields"
-    ]
-  }
+  "added": [
+    "import * as ForkLaunchInput from \"../../../fork/launchInputFields.ts\"; // Fork: the fork's t3_thread_launch fields",
+    "...ForkLaunchInput.ForkThreadLaunchInputFields, // Fork: the fork's t3_thread_launch fields"
+  ]
 }
