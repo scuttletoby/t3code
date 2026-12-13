@@ -214,8 +214,8 @@ const seedParent = Effect.gen(function* () {
   });
 });
 
-/** A running task whose child's run then fails on the account's usage limit. */
-const seedLimitedChild = (name: string) =>
+/** A running task whose child's run then fails on the account's usage limit (unless it keeps running). */
+const seedLimitedChild = (name: string, stops = true) =>
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
@@ -290,87 +290,95 @@ const seedLimitedChild = (name: string) =>
             updatedAt: now,
           },
         },
-        {
-          id: EventId.make(`event:${name}:run`),
-          type: "run.updated",
-          threadId: childThreadId,
-          runId: childRunId,
-          providerInstanceId: modelSelection.instanceId,
-          occurredAt: now,
-          payload: {
-            id: childRunId,
-            threadId: childThreadId,
-            ordinal: 1,
-            providerInstanceId: modelSelection.instanceId,
-            modelSelection,
-            providerThreadId: null,
-            userMessageId: MessageId.make(`message:${name}`),
-            rootNodeId: null,
-            activeAttemptId: null,
-            status: "failed",
-            requestedAt: now,
-            startedAt: now,
-            completedAt: now,
-            checkpointId: null,
-            contextHandoffId: null,
-          },
-        },
-        {
-          id: EventId.make(`event:${name}:error`),
-          type: "turn-item.updated",
-          threadId: childThreadId,
-          occurredAt: now,
-          payload: {
-            id: TurnItemId.make(`turn-item:${name}:error`),
-            type: "error",
-            threadId: childThreadId,
-            runId: childRunId,
-            nodeId: null,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 1,
-            status: "failed",
-            title: "Usage limit reached",
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            failure: {
-              class: "usage_limit",
-              message: "Plan limit reached.",
-              code: "usageLimitExceeded",
-              retryable: null,
-              resetAt: DateTime.formatIso(DateTime.add(now, { hours: 5 })),
-            },
-          },
-        },
+        ...(stops
+          ? [
+              {
+                id: EventId.make(`event:${name}:run`),
+                type: "run.updated",
+                threadId: childThreadId,
+                runId: childRunId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: childRunId,
+                  threadId: childThreadId,
+                  ordinal: 1,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`message:${name}`),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status: "failed",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make(`event:${name}:error`),
+                type: "turn-item.updated",
+                threadId: childThreadId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`turn-item:${name}:error`),
+                  type: "error",
+                  threadId: childThreadId,
+                  runId: childRunId,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  status: "failed",
+                  title: "Usage limit reached",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  failure: {
+                    class: "usage_limit",
+                    message: "Plan limit reached.",
+                    code: "usageLimitExceeded",
+                    retryable: null,
+                    resetAt: DateTime.formatIso(DateTime.add(now, { hours: 5 })),
+                  },
+                },
+              },
+            ]
+          : []),
       ],
     });
     return taskId;
   });
 
-/** Both tasks stop; upstream's recovery records each result under the parent's lock, in turn. */
-const twoTasksStop = Effect.gen(function* () {
-  const orchestrator = yield* Orchestrator.OrchestratorV2;
-  yield* seedParent;
-  const first = yield* seedLimitedChild("limit-report-child-a");
-  const second = yield* seedLimitedChild("limit-report-child-b");
-  yield* orchestrator.recoverDelegatedTasks;
-  const parent = yield* orchestrator.getThreadProjection(parentThreadId);
-  const states = [first, second].map(
-    (id) => parent.subagents.find((task) => task.id === id)?.completionDelivery?.state,
-  );
-  const tasks = [first, second].map((id) => parent.subagents.find((task) => task.id === id));
-  const delivery = parent.runs.find((run) => run.id === parentRunId)?.delegatedCompletion?.delivery;
-  return { states, tasks, waking: delivery?.taskIds ?? [] };
-});
+/** Both tasks stop (a third may still run); upstream's recovery records each result under the
+ * parent's lock, in turn. */
+const twoTasksStop = (keeper: boolean) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* seedParent;
+    if (keeper) yield* seedLimitedChild("limit-report-keeper", false);
+    const first = yield* seedLimitedChild("limit-report-child-a");
+    const second = yield* seedLimitedChild("limit-report-child-b");
+    yield* orchestrator.recoverDelegatedTasks;
+    const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+    const states = [first, second].map(
+      (id) => parent.subagents.find((task) => task.id === id)?.completionDelivery?.state,
+    );
+    const tasks = [first, second].map((id) => parent.subagents.find((task) => task.id === id));
+    const delivery = parent.runs.find((run) => run.id === parentRunId)?.delegatedCompletion
+      ?.delivery;
+    return { states, tasks, waking: delivery?.taskIds ?? [] };
+  });
 
 describe("limit report through upstream's delegated completion delivery", () => {
   it.layer(layerOf(true))("limitReportOnce on", (it) => {
-    it.effect("wakes the parent with the first limit stop only; the second is delivered", () =>
+    it.effect("while another task runs, only the first limit stop wakes the parent", () =>
       Effect.gen(function* () {
-        const { states, tasks, waking } = yield* twoTasksStop;
+        const { states, tasks, waking } = yield* twoTasksStop(true);
         for (const task of tasks) assert.equal(task?.status, "failed");
         assert.deepEqual(states.toSorted(), ["claimed", "delivered"]);
         assert.equal(waking.length, 1);
@@ -380,10 +388,19 @@ describe("limit report through upstream's delegated completion delivery", () => 
     );
   });
 
+  it.layer(layerOf(true))("limitReportOnce on, nothing else running", (it) => {
+    it.effect("both stops wake the parent, which may be waiting for them", () =>
+      Effect.gen(function* () {
+        const { states } = yield* twoTasksStop(false);
+        assert.deepEqual(states, ["claimed", "claimed"]);
+      }),
+    );
+  });
+
   it.layer(layerOf(false))("limitReportOnce off", (it) => {
     it.effect("wakes the parent with both stops, as upstream", () =>
       Effect.gen(function* () {
-        const { states, tasks, waking } = yield* twoTasksStop;
+        const { states, tasks, waking } = yield* twoTasksStop(true);
         assert.deepEqual(states, ["claimed", "claimed"]);
         assert.deepEqual(waking.toSorted(), tasks.map((task) => task!.id).toSorted());
       }),

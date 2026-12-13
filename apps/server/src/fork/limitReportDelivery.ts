@@ -1,7 +1,8 @@
 /**
  * Fork (issue 881), `limitReportOnce`: a delegated task that stops on a usage limit of an account its
- * parent was told of in that reset window is marked delivered with no wake (limitReport.ts decides).
- * Asked by upstream's planDelegatedCompletionDelivery; a missing service or a fault delivers as upstream.
+ * parent was told of in that reset window is marked delivered with no wake (limitReport.ts decides),
+ * while another task of the parent still runs, whose end wakes it. Asked by upstream's
+ * planDelegatedCompletionDelivery; a missing service or a fault delivers as upstream.
  */
 import type {
   NodeId,
@@ -45,6 +46,9 @@ const REPORT_LANDED: ReadonlySet<string> = new Set([
   "delivered",
   "acknowledged",
 ]);
+
+/** A task in these states has not ended: its end still plans a delivery for the parent. */
+const STILL_RUNS: ReadonlySet<string> = new Set(["pending", "running"]);
 
 /** What upstream's `planDelegatedCompletionDelivery` gets; only these fields are read. */
 export interface LimitQuietInput {
@@ -222,6 +226,27 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
     );
   });
 
+  /**
+   * Whether another delegated task of the parent still runs, so its end wakes the parent. Without
+   * one, a quiet stop would leave a parent that waits for it asleep for good. `ended`: tasks the
+   * records list (kept quiet or reported), ended even while the store still shows them running.
+   */
+  const anotherTaskRuns = Effect.fn("LimitReportDelivery.anotherTaskRuns")(function* (
+    parentThreadId: ThreadId,
+    ended: ReadonlySet<NodeId>,
+  ) {
+    const { subagents } = yield* store.getThreadRecords(parentThreadId, ["subagents"], {
+      omitSettledSubagents: true,
+    });
+    return subagents.some(
+      (task) =>
+        task.origin === "app_owned" &&
+        task.threadId === parentThreadId &&
+        !ended.has(task.id) &&
+        STILL_RUNS.has(task.status),
+    );
+  });
+
   const plan = Effect.fn("LimitReportDelivery.quietPlan")(function* (input: LimitQuietInput) {
     const task = input.updatedTask;
     // Only a task that ended failed: a completed task is news whatever its child's runs say.
@@ -270,6 +295,15 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
           ]);
           return undefined;
         }
+        const ended = new Set<NodeId>([
+          stop.task.id,
+          ...kept.flatMap((record) =>
+            record.parentThreadId === parentThreadId
+              ? [record.reportedTaskId, ...record.quietTaskIds]
+              : [],
+          ),
+        ]);
+        if (!(yield* anotherTaskRuns(parentThreadId, ended))) return undefined;
         if (decision.changed) {
           yield* writeRecords([
             ...others,

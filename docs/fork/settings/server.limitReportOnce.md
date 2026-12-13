@@ -9,8 +9,10 @@ parent with the same "out of usage" news.
 - The first task of a parent that stops on a usage limit of an account wakes the parent as upstream
   does. The parent's record for that account is kept until the account's reset time (with no
   usable reset time: for 60 minutes after the stop).
-- A later task of the same parent that stops on the same account before then is marked delivered
-  and does not wake the parent. Its result is still there: `task_status` and a blocking `wait`
+- A later task of the same parent that stops on the same account before then, while another task
+  of that parent still runs, is marked delivered and does not wake the parent (the running task's
+  end will). With no other task of the parent still running it wakes the parent as upstream does,
+  so a parent that waits for its tasks is never left waiting. Its result is still there: `task_status` and a blocking `wait`
   list it as before. A blocking `wait` that is still waiting gets it as upstream gives it.
 - The account is the login, not the instance: two instances signed in to one account share one
   report. An instance whose login is not known counts as its own account.
