@@ -200,11 +200,12 @@ export interface FillerParent {
 }
 
 /** What a start reads and does; the route's is below, tests give their own. */
-/** What a request id already has: its task, a refusal that holds for good, or nothing yet. */
+/** What a request id already has: its task, a refusal that holds for good, or nothing yet; "unread": the read failed. */
 export type Existing =
   | Extract<StartAnswer, { readonly type: "started" }>
   | { readonly type: "rejected" }
-  | { readonly type: "none" };
+  | { readonly type: "none" }
+  | { readonly type: "unread" };
 
 /**
  * A start's wake. "awake": its run is there or will be; `heldRunId` is that run when this call made it and it is held
@@ -276,6 +277,13 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
     );
   }
   if (input.lookupOnly === true) {
+    // Never not_found for a failed read: the caller drops its claim on that, and the item could start twice.
+    if (before.type === "unread") {
+      return refused(
+        "orchestration_error",
+        `the look-up of request ${input.requestId} failed; it may have a task`,
+      );
+    }
     return refused(
       "not_found",
       `request ${input.requestId} has no task under this parent yet (a remote start may still record)`,
@@ -834,12 +842,6 @@ const wakeIds = (parent: FillerParent, requestId: string, window: number, nth: n
 
 type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
 
-/** The ids a held message goes under when T3 rejected the ones before: its own, with which resend it is. */
-const resendIds = (ids: Pick<MessageDispatch, "commandId" | "messageId">, nth: number) => ({
-  commandId: CommandId.make(`${ids.commandId}:resend-${nth}`),
-  messageId: MessageId.make(`${ids.messageId}:resend-${nth}`),
-});
-
 /** One message to the parent through the slot gate; null: no slot, not sent. */
 const sendWake = Effect.fn("FillerDelegate.sendWake")(function* (
   threads: Pick<ThreadManagement.ThreadManagementService["Service"], "dispatch">,
@@ -967,7 +969,7 @@ const makeWorld = (
   inUse: InUse,
   notifies: Notifies,
 ): FillerWorld => ({
-  // A failed read is "none": the start then goes through delegate_task, whose own replay still holds.
+  // A start goes on after a failed read ("unread"): it goes through delegate_task, whose own replay still holds.
   existing: Effect.fn("FillerDelegate.existing")(
     function* (parentThreadId: ThreadId, requestId: string) {
       const commands = fillerCommands(parentThreadId, requestId);
@@ -991,7 +993,16 @@ const makeWorld = (
       }
       return { type: "none" } as const;
     },
-    Effect.orElseSucceed((): Existing => ({ type: "none" })),
+    // The records read fails for a thread that does not exist too, and that one has no task: its shell tells.
+    (effect, parentThreadId) =>
+      effect.pipe(
+        Effect.catch(() =>
+          threads.getThreadShell(parentThreadId).pipe(
+            Effect.map((shell): Existing => ({ type: shell === null ? "none" : "unread" })),
+            Effect.orElseSucceed((): Existing => ({ type: "unread" })),
+          ),
+        ),
+      ),
   ),
   parent: (threadId) =>
     threads.getThreadShell(threadId).pipe(
@@ -1054,19 +1065,15 @@ const makeWorld = (
     function* (parent: FillerParent, requestId: string, text: string) {
       const window = Math.floor((yield* Clock.currentTimeMillis) / WAKE_WINDOW_MS);
       const ids = wakeIds(parent, requestId, window, 0);
-      const sent = yield* receipts.getByCommandId(ids.commandId);
-      if (Option.isSome(sent)) {
+      // Sent already, under its own command id or a fresh one after T3 rejected those before?
+      let nth = 0;
+      for (; nth <= WorkerWakeSlots.RESENDS_MAX; nth++) {
+        const sent = yield* receipts.getByCommandId(WorkerWakeSlots.resendId(ids.commandId, nth));
+        if (Option.isNone(sent)) break;
         if (sent.value.status !== "rejected") return "sent";
-        // Rejected while held: it still waits, or went under a fresh id. Held first: it leaves only once sent.
-        if (notifies.held().some((one) => one.commandId === ids.commandId)) return "held";
-        for (let nth = 1; nth <= WorkerWakeSlots.RESENDS_MAX; nth++) {
-          const resent = yield* receipts.getByCommandId(resendIds(ids, nth).commandId);
-          if (Option.isNone(resent)) break;
-          if (resent.value.status !== "rejected") return "sent";
-        }
-        // Else that id never sent, and is not held now: its sender is told.
-        return "failed";
       }
+      // Every id rejected: it can never send, so its sender is told (one still held is dropped at its next try).
+      if (nth > WorkerWakeSlots.RESENDS_MAX) return "failed";
       // The holder asks the slot gate (keeping the run's slot), else keeps it in its file. Asked again: held once.
       const outcome = yield* notifies.send({
         type: "message.dispatch",
@@ -1237,7 +1244,6 @@ export const layerRoutes = Layer.unwrap(
       holds: (command) => command.commandId.startsWith("slot-filler:wake:"),
       kind: "notify message",
       refusesUnsaved: { max: HELD_NOTIFIES_MAX },
-      resendAs: (command, nth) => ({ ...command, ...resendIds(command, nth) }),
       store: yield* WorkerWakeSlots.fileStore(
         path.join(config.stateDir, HELD_NOTIFIES_FILE),
         "held notify messages",
@@ -1247,13 +1253,8 @@ export const layerRoutes = Layer.unwrap(
     // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
     // trial that can still roll back. `serve --hold-work` starts nothing.
     if (!(yield* WorkAdmission).heldFromBoot) {
-      // The held notify messages, every 5 s as the held question wakes (a stop waits for a send's file write).
-      yield* forkParked(
-        Effect.uninterruptible(notifies.retry).pipe(
-          Effect.andThen(Effect.sleep(WorkerWakeSlots.HELD_WAKE_RETRY)),
-          Effect.forever,
-        ),
-      );
+      // The held notify messages, every 5 s as the held question wakes.
+      yield* forkParked(notifies.keepRetrying);
       yield* forkParked(
         projections.getRecoveryThreadIds("runtime").pipe(
           Effect.tapError((cause) =>
