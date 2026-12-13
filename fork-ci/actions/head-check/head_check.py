@@ -688,12 +688,15 @@ def cli(argv=None, env=None, gh=gh_run, sleep=time.sleep, git=None, out=print):
 
 # Caps on a config a pull request writes, checked before it is parsed: the rule order check searches every pair of
 # globs (review_config._shadowed), so its work grows with the square of the glob characters. Measured: a 20 KB config
-# of two long globs took 2.9 GB, 100 rules took 15.6 s. Under these caps the worst shapes take about a second
-# (head_check.test.py, HostileConfig). The base's own config is never capped: a pull request that leaves it as it is
-# is not read again (merged_config_problem).
+# of two long globs took 2.9 GB, 100 rules took 15.6 s. The glob caps are a cheap first check; what bounds the work is
+# MAX_ORDER_STEPS, the search states the order check may visit (counted, never timed: the same config gets the same
+# answer on every machine). Under these caps the worst shapes take a few seconds or less (head_check.test.py,
+# HostileConfig). The base's own config is never capped: a pull request that leaves it as it is is not read again
+# (merged_config_problem).
 MAX_CONFIG_BYTES = 32 * 1024
 MAX_GLOB_LENGTH = 128   # characters of one glob in review.rules[].paths
-MAX_GLOB_TOTAL = 2048   # characters of all of them together
+MAX_GLOB_TOTAL = 16384   # characters of all of them together (#1966's critical rules: 11,467)
+MAX_ORDER_STEPS = 1_000_000   # rule order check search states (#1966's critical rules: about 162,000)
 # The queue reads the config only from a regular file's blob (pr_queue.committed_config). git keeps a symlink (120000)
 # as a blob of its target text, and a submodule (160000) can name any object, so the object alone says nothing.
 FILE_MODES = ('100644', '100755')
@@ -884,11 +887,14 @@ def config_text_problem(text, path):
         if why:
             return f'merged, this pull request leaves {path} with {why}: keep the rules shorter'
         try:
-            config.parse(text, f'{path} after the merge')
+            with review_config.order_step_limit(MAX_ORDER_STEPS):
+                config.parse(text, f'{path} after the merge')
         except config.ConfigError as e:
             block = raw.get('review') if isinstance(raw, dict) else None
-            order = (review_config.enforce_order_problems(block)
-                     if isinstance(block, dict) and block.get('mode') == 'enforce' else [])
+            with review_config.order_step_limit(MAX_ORDER_STEPS):   # not again after the budget ran out once
+                order = (review_config.enforce_order_problems(block)
+                         if isinstance(block, dict) and block.get('mode') == 'enforce'
+                         and not isinstance(e, review_config.OrderStepsError) else [])
             if order:
                 return (f'merged, this pull request leaves {path} in mode enforce with a rule order enforce refuses: '
                         f'{"; ".join(order)}. {LOCKS[0].upper()}{LOCKS[1:]}: fix the rule order first (or keep mode '
