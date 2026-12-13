@@ -12,6 +12,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import type { WaitCheck } from "@t3tools/contracts/waitFor";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -40,6 +41,15 @@ const check = (fields: Partial<WaitCheck> = {}): WaitCheck => ({
 
 /** Process ids whose command line holds `mark`. */
 const running = (mark: string) => {
+  if (HostProcess.Platform.defaultValue() === "win32") {
+    // Each command line that holds `mark` is read by PowerShell, whose own holds it too.
+    const query = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${mark}*' -and $_.ProcessId -ne $PID } | ForEach-Object ProcessId`;
+    return NodeChildProcess.execFileSync("powershell", ["-NoProfile", "-Command", query], {
+      windowsHide: true,
+    })
+      .toString()
+      .trim();
+  }
   try {
     return NodeChildProcess.execFileSync("pgrep", ["-f", mark]).toString().trim();
   } catch {
@@ -47,7 +57,13 @@ const running = (mark: string) => {
   }
 };
 const cleanUp = (mark: string) => {
-  if (running(mark) !== "") NodeChildProcess.execFileSync("pkill", ["-f", mark]);
+  const left = running(mark);
+  if (left === "") return;
+  if (HostProcess.Platform.defaultValue() !== "win32") {
+    NodeChildProcess.execFileSync("pkill", ["-f", mark]);
+    return;
+  }
+  for (const pid of left.split(/\s+/u)) process.kill(Number(pid), "SIGKILL");
 };
 /** Resolves when `child` exits, with its exit code and signal. */
 const exitOf = (child: NodeChildProcess.ChildProcess) =>
@@ -61,7 +77,8 @@ const delivery: WaitDelivery = {
 };
 
 it.live("a running check process is stopped when the wait service stops (server shutdown)", () => {
-  const mark = "41.731";
+  // Plain letters and digits: pgrep reads the mark as a regular expression.
+  const mark = "t3-slow-check-41731";
   return Effect.gen(function* () {
     const fs = memoryFileSystem();
     yield* Effect.scoped(
@@ -82,12 +99,12 @@ it.live("a running check process is stopped when the wait service stops (server 
           input: { kind: "check", check: { name: "slow" } },
         });
         assert.strictEqual(result.state, "waiting");
-        assert.notStrictEqual(running(`sleep ${mark}`), "", "the check is running");
+        assert.notStrictEqual(running(mark), "", "the check is running");
       }),
     );
     // The service's scope waits for the killed process group to exit before it closes.
-    const left = running(`sleep ${mark}`);
-    cleanUp(`sleep ${mark}`);
+    const left = running(mark);
+    cleanUp(mark);
     assert.strictEqual(left, "", "the check still runs after the service stopped");
   }).pipe(
     Effect.provide(
@@ -96,7 +113,13 @@ it.live("a running check process is stopped when the wait service stops (server 
         NodeServices.layer,
         ServerSettingsService.layerTest({
           waitFor: { enabled: true },
-          waitChecks: { slow: check({ argv: ["sleep", mark], timeoutSeconds: 300 }) },
+          waitChecks: {
+            // A program every host has: `sleep` is none of Windows' own.
+            slow: check({
+              argv: [process.execPath, "-e", "setTimeout(String, 300_000)", mark],
+              timeoutSeconds: 300,
+            }),
+          },
         }),
       ),
     ),

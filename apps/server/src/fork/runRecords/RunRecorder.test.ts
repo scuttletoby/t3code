@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
@@ -469,9 +470,11 @@ it.layer(NodeServices.layer)("RunRecorder", (it) => {
       yield* fs.makeDirectory(path.join(cursorFile, "blocked"), { recursive: true });
       endRun(world, run("child", "run-1"), { answer: "Done." });
       // The first try fails at the cursor; the follower's retries find the run already written.
-      assert.isTrue(Exit.isFailure(yield* Effect.exit(recorder.follow)));
-      yield* Effect.exit(recorder.follow);
-      yield* Effect.exit(recorder.follow);
+      // Windows waits between tries at a rename that is refused, so this needs a clock that moves.
+      const tryAgain = Effect.exit(recorder.follow).pipe(TestClock.withLive);
+      assert.isTrue(Exit.isFailure(yield* tryAgain));
+      yield* tryAgain;
+      yield* tryAgain;
       assert.strictEqual((yield* lines).length, 1);
       // Space again: the next run moves the cursor past both.
       yield* fs.remove(cursorFile, { recursive: true });
