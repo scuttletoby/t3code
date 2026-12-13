@@ -5,7 +5,7 @@ copy of lib/review_kit.py and shows its test then fails.
 
   python3 -I -B fork-kit/review/tests/comments.test.py
 """
-import inspect, json, os, re, subprocess, sys, tempfile, shutil, types, unittest
+import inspect, io, json, os, re, subprocess, sys, tempfile, shutil, types, unittest
 
 sys.dont_write_bytecode = True   # the CI runner has no -B; keep the kit folder free of __pycache__
 
@@ -156,6 +156,45 @@ class Check(unittest.TestCase):
         body = CLEAN.replace('major: none', 'major: x is cut')
         self.assertEqual(self.m.check(body, 'tool ready --head', SHA)[0], 1)
 
+    def test_a_recap_that_reads_as_a_major_under_major_none_is_named(self):   # a labelled recap counted as open
+        body = CLEAN.replace('state:', '(major 1) the explicit hole is FIXED\nstate:')
+        code, text = self.m.check(body, 'tool ready --head', SHA)
+        self.assertEqual(code, 1)
+        self.assertIn('contradiction: `(major 1) the explicit hole is FIXED` reads as an open major while '
+                      '`major: none` says there is none', text)
+        self.assertNotIn('contradiction', self.m.check(CLEAN.replace('major: none', 'major: x is cut'),
+                                                       'tool ready --head', SHA)[1])   # a real major is no contradiction
+
+    def test_finding_lines_of_different_kinds_are_no_contradiction(self):   # `finding:` says nothing of other kinds
+        head = f'lens: code · reviewer: a · read at: {SHA}\nstate: ok\n'
+        for lines in (('finding: blocker data is lost, a.py:1', 'finding: major retry runs twice, b.py:2'),
+                      ('finding: blocker data is lost, a.py:1', 'finding: minor the comment is stale')):
+            with self.subTest(lines=lines):
+                code, text = self.m.check(head + '\n'.join(lines) + '\n', 'tool ready --head', SHA)
+                self.assertEqual(code, 1)
+                self.assertNotIn('contradiction', text)
+
+    def test_a_none_for_one_area_is_no_contradiction(self):   # a table row or `major (a.py): none` is one part only
+        for none in ('| major | none |', 'major (a.py): none', 'blocker: none, major (a.py): none'):
+            body = CLEAN.replace('major: none', f'{none}\nmajor: b.py:2 retry runs twice')
+            with self.subTest(none=none):
+                code, text = self.m.check(body, 'tool ready --head', SHA)
+                self.assertEqual(code, 1)
+                self.assertNotIn('contradiction', text)
+
+    def test_a_not_safe_line_under_blocker_none_is_told_to_go(self):   # no recap advice: the line is a verdict
+        code, text = self.m.check(CLEAN.replace('state:', 'verdict: not safe to merge\nstate:'), 'tool ready --head',
+                                  SHA)
+        self.assertEqual(code, 1)
+        self.assertIn('says there is none; drop the NOT SAFE line', text)
+        self.assertNotIn('recap', text)
+
+    def test_the_none_line_named_is_cut(self):
+        body = CLEAN.replace('major: none', 'major: none, ' + 'x ' * 30000).replace('state:', '(major 1) FIXED\nstate:')
+        text = self.m.check(body, 'tool ready --head', SHA)[1]
+        self.assertIn('contradiction', text)
+        self.assertLess(len(text), 1000)
+
     def test_no_findings_section_fails(self):
         body = CLEAN.replace('blocker: none\n', '')
         self.assertEqual(self.verdict(body), 'lens code, read, no findings section, state')
@@ -188,6 +227,8 @@ class Check(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+    m = review_kit
+
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix='review-kit-test-')
         self.addCleanup(shutil.rmtree, self.dir)
@@ -233,6 +274,15 @@ class Cli(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertNotIn('Traceback', out + err)
 
+    def test_check_on_an_ascii_stdout_prints_what_it_cannot_encode_escaped(self):
+        path = self.put('c.md', CLEAN.replace('state:', '(major 1) the hole — FIXED 🎉\nstate:'))
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding='ascii', newline='\n')
+        self.assertEqual(self.m.main(['check', '--root', self.dir, path], out), 1)
+        out.flush()
+        self.assertIn(b'contradiction: `(major 1) the hole \\u2014 FIXED \\U0001f389` reads as an open major',
+                      raw.getvalue())
+
     def test_not_utf8_is_a_plain_message(self):
         path = os.path.join(self.dir, 'c.md')
         with open(path, 'wb') as f:
@@ -261,6 +311,11 @@ MUTATIONS = {
     'every example is compared': ('if got != said:', 'if False:', (Doc, 'test_a_broken_example_fails')),
     'the head is lowercased': ("sha != head.lower()", 'sha != head',
                                (Check, 'test_the_head_is_matched_whatever_its_case')),
+    'a NOT SAFE line gets its own advice': ('verdict_line if line.startswith(', 'recap if line.startswith(',
+                                            (Check, 'test_a_not_safe_line_under_blocker_none_is_told_to_go')),
+    'check prints what stdout can encode': (
+        'print(printable(text, out), file=out)', 'print(text, file=out)',
+        (Cli, 'test_check_on_an_ascii_stdout_prints_what_it_cannot_encode_escaped')),
 }
 
 # rule: (text in the gate's review_judge.py, the text that breaks it, the kit test that must then fail): the kit
@@ -272,6 +327,10 @@ GATE_MUTATIONS = {
                                      (Check, 'test_an_empty_state_line_is_no_state')),
     'a state line outside code and quotes': ('for raw in lens.plain_lines(body))', 'for raw in body.splitlines())',
                                              (Check, 'test_a_state_line_in_a_code_block_or_quote_is_no_state')),
+    'a finding line says no none': ('if FINDING_LINE_RE.match(line):', 'if False:',
+                                    (Check, 'test_finding_lines_of_different_kinds_are_no_contradiction')),
+    'a table row says none for one area': ('if fenced or TABLE_RE.match(raw):', 'if fenced:',
+                                           (Check, 'test_a_none_for_one_area_is_no_contradiction')),
 }
 
 
@@ -604,7 +663,7 @@ class RedCheck(unittest.TestCase):
                 judge.__file__ = JUDGE
                 exec(compile(source.replace(text, broken), JUDGE, 'exec'), judge.__dict__)
                 kit = load(inspect.getsource(review_kit))
-                kit.has_state_line = judge.has_state_line
+                kit.has_state_line, kit.review_judge = judge.has_state_line, judge
                 cls = type('Broken', (base,), {'m': kit})
                 result = unittest.TestResult()
                 cls(test).run(result)

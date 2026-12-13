@@ -260,6 +260,8 @@ minor: <file:line and what goes wrong, or none>
 `<who>` names the agent and a handle to its transcript. A blocker or major replaces `none` with the finding: file:line,
 the inputs or state leading to the wrong result, the lens's confidence, and the test that shows it as `[test: <name>]`.
 "Looks fine" is no result: `checks:` says what was traced or run. Style nits go on a separate `nit:` line.
+A recap of an earlier round never uses the words blocker or major: `round 1, fixed: <what>` (`(major 1) x is FIXED`
+reads as an open major, and `check` names it).
 `finding: <blocker|major|minor> <text>` lines and `findings: none` are read too (COMMENTS.md), but every report keeps
 the `state:` line. The sha is `git rev-parse HEAD` of the head read; a short sha reads nothing. Templates in briefs
 write `<sha>`, never a real one. Check before posting:

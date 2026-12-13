@@ -394,7 +394,29 @@ def check(body, override_prefix, head=None):
     state line."""
     words = verdict(body, override_prefix, head)
     ok = GOOD <= set(words) and 'not this head' not in words
-    return (0 if ok else 1), ', '.join(words)
+    return (0 if ok else 1), ', '.join(words) + ''.join(contradictions(body) if 'read' in words else [])
+
+
+def contradictions(body):
+    """A line of text for each blocker or major the gate reads (review_judge.read_findings) while another line of the
+    report says there is none of that kind (review_judge.said_none): usually a recap of an earlier round written with
+    the label (`(major 1) x is FIXED`), which the gate counts as an open finding."""
+    none = review_judge.said_none(body)
+    verdict_line = 'drop the NOT SAFE line, or name its blocker on a `blocker:` line'
+    recap = 'recap an earlier round without the words blocker or major (`round 1, fixed: <what>`)'
+    return [f'\ncontradiction: `{line}` reads as an open {kind} while `{none[kind]}` says there is none; '
+            + (verdict_line if line.startswith(review_judge.NOT_SAFE_FINDING) else recap)
+            for kind, line in review_judge.read_findings(body)[0] if kind in none]
+
+
+def printable(text, out):
+    """text as out can write it: a character its encoding lacks (a dash or emoji quoted from a report, on a latin-1 or
+    ASCII stdout) as a backslash escape, not a UnicodeEncodeError."""
+    enc = getattr(out, 'encoding', None) or 'utf-8'
+    try:
+        return text.encode(enc, 'backslashreplace').decode(enc)
+    except LookupError:
+        return text
 
 
 # --- COMMENTS.md: every example reads as it says -----------------------------------------------------------------
@@ -528,7 +550,7 @@ def main(argv, out=sys.stdout):
         if cfg is None:
             print(f'note: {cfg_note}; override comments are not recognised', file=out)
         code, text = check(body, cfg.override_prefix if cfg else '\0', opts.get('--head'))
-        print(text, file=out)
+        print(printable(text, out), file=out)
         return code
     changes, sides = changes_from(root, base, opts.get('--changes'), cfg.review if cfg else None)
     for line in plan(root, settings, cfg, '; '.join(x for x in (note, cfg_note) if x), changes, sides):
