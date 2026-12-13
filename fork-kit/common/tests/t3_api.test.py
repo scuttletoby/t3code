@@ -3,7 +3,7 @@ HTTP server in a thread answers as T3. RedCheck breaks each rule in a copy of t3
 
   python3 -I -B fork-kit/common/tests/t3_api.test.py
 """
-import http.server, json, os, shutil, sys, tempfile, threading, types, unittest
+import http.client, http.server, json, os, shutil, sys, tempfile, threading, types, unittest
 from unittest import mock
 
 COMMON = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -75,9 +75,26 @@ class Client(unittest.TestCase):
     def test_t3_down_is_an_api_error_never_an_answer(self):
         self.server.shutdown()
         self.server.server_close()
-        with self.assertRaises(self.t3_api.ApiError):
+        with self.assertRaises(self.t3_api.ApiError) as e:
             self.client.notify('thread-1', 'req-1', 'hello')
+        self.assertTrue(e.exception.transient)
 
+    def test_only_an_error_a_retry_can_mend_is_transient(self):
+        def error(client=self.client):
+            with self.assertRaises(self.t3_api.ApiError) as e:
+                client.notify('thread-1', 'req-1', 'hello')
+            return e.exception
+        for status, transient in ((500, True), (503, True), (401, False), (403, False), (404, False)):
+            FakeT3.answer = (status, {})
+            self.assertIs(error().transient, transient, status)
+        for raised, transient in ((TimeoutError('timed out'), True), (http.client.IncompleteRead(b'{'), True),
+                                  (http.client.BadStatusLine('x'), True), (ValueError('not JSON'), False)):
+            with mock.patch.object(self.client, 'open', side_effect=raised):
+                self.assertIs(error().transient, transient, raised)
+        for url in ('http://127.0.0.1:port', 'nonsense://127.0.0.1'):       # a URL no retry mends
+            self.assertIs(error(self.t3_api.Client(url, self.token, 5)).transient, False, url)
+        os.chmod(self.token, 0o644)
+        self.assertIs(error().transient, False, 'a token file that cannot be used')
 
     def test_a_proxy_in_the_environment_never_sees_a_call_to_loopback(self):
         proxy_seen = []
