@@ -2,8 +2,6 @@
  * Fork (issue 862, fix 2): the pull request steps, one row per rule. Each row asks: given this
  * pull request's state now, what does the slot filler start (once per head), if anything?
  */
-import * as NodeFS from "node:fs";
-
 import { describe, expect, it } from "@effect/vitest";
 
 import { parseQueueConfig, type QueueConfig, type RawPost } from "../reviewRules/lensStartRun.ts";
@@ -232,12 +230,22 @@ describe("pull request steps: CI", () => {
     );
   });
 
-  it("gives a cheap-tier head lenses under this repository's own queue config", () => {
+  it("gives a cheap-tier head lenses under a queue config shaped like the fork's own", () => {
+    // Inline copy of the fork queue's check shape (a test never reads the repo's real config).
     const own = parseQueueConfig(
-      NodeFS.readFileSync(
-        new URL("../../../../../.github/fork-pr-queue.json", import.meta.url),
-        "utf8",
-      ),
+      JSON.stringify({
+        ...CONFIG,
+        required_checks: [
+          "fork-ci-result",
+          "fork-full-result",
+          "No database schema changes",
+          "Outside pull request",
+          "Issues named",
+          "head_check",
+        ],
+        label_run_checks: ["fork-full-result"],
+        head_check: "head_check",
+      }),
     );
     if (typeof own === "string") throw new Error(own);
     // A pull request push posts these; fork-full-result comes only from the fork:merge-ready label's full run.
