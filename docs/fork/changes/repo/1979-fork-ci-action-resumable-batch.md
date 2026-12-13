@@ -1,0 +1,5 @@
+- Change: fork-ci action **resumable-batch**: runs a long list of checks part by part, stores each finished part under the hash of its source, tests, inputs, runtime, tool and rubric versions, and after a stop runs only what is missing; stale, unknown and surviving cases are reported separately and each part's scratch is bounded and removed.
+- Why: a mutation run or a content review that stopped near its end started again from nothing.
+- Setting: none
+- Default: when a project adds it
+- PR: [#1979](https://github.com/scuttletoby/t3code/pull/1979)
