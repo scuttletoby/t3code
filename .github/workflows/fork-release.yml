@@ -91,7 +91,7 @@ jobs:
     name: Preflight
     if: github.repository == 'scuttletoby/t3code'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 120
     outputs:
       ref: ${{ steps.meta.outputs.ref }}
       version: ${{ steps.meta.outputs.version }}
@@ -204,7 +204,7 @@ jobs:
     name: Build JS bundle
     needs: [preflight]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     steps:
       # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ and no
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
@@ -490,7 +490,7 @@ jobs:
     name: Verify macOS signatures
     needs: [desktop_mac_arm64, desktop_mac_x64]
     runs-on: ${{ vars.FORK_MACOS_RUNNER || 'macos-26' }}
-    timeout-minutes: 15
+    timeout-minutes: 120
     permissions: {}
     outputs:
       sums: ${{ steps.verify.outputs.sums }}
@@ -566,7 +566,7 @@ jobs:
         verify_mac_signature,
       ]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     steps:
       # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ and no
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
@@ -780,7 +780,7 @@ jobs:
     needs: [preflight, assemble]
     if: ${{ inputs.publish }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     # id-token and attestations: the build provenance below (a Sigstore certificate for this
     # workflow's identity, stored with GitHub). fork-follow.yml's release job grants the same.
     permissions:

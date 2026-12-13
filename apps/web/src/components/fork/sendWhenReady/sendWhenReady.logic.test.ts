@@ -25,6 +25,7 @@ const CLEAR: SendWaits = {
   preparingWorktree: false,
   rewinding: false,
   sendingFeedback: false,
+  settingsLoading: false,
 };
 
 const NO_OWNER: UpstreamOwners = {
@@ -95,7 +96,8 @@ function hold(
 }
 
 describe("a send the composer would refuse", () => {
-  // Each row is a block upstream's composer refuses today (button off, or a "not sent" toast).
+  // Each row is a block upstream's composer refuses today (button off, a "not sent" toast, or a
+  // silent return that leaves the draft unsent).
   // The two sync rows come from the thread's real sync phase, as ChatView passes it.
   it.each<[SendWait, SendWaits, string]>([
     ["disconnected", { ...CLEAR, disconnected: true }, "Sends when Laptop reconnects"],
@@ -120,6 +122,7 @@ describe("a send the composer would refuse", () => {
     ],
     ["rewinding", { ...CLEAR, rewinding: true }, "Sends once the rewind finishes"],
     ["sendingFeedback", { ...CLEAR, sendingFeedback: true }, "Sends once your feedback is sent"],
+    ["settingsLoading", { ...CLEAR, settingsLoading: true }, "Sends once your settings load"],
   ])("is held while %s and sent once when that ends", (wait, waits, waitText) => {
     const targetKey = `thread-${wait}`;
     expect(sendWaitOn(waits)).toBe(wait);

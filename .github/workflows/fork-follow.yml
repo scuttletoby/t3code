@@ -86,7 +86,7 @@ jobs:
     name: Guard the token
     if: github.repository == 'scuttletoby/t3code'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 120
     permissions:
       actions: read
       contents: read
@@ -194,7 +194,7 @@ jobs:
     if: needs.guard.outputs.attempt == github.run_attempt
     environment: fork-push
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -427,7 +427,7 @@ jobs:
        (needs.plan.outputs.action == 'rebase' && needs.release.result == 'success' &&
         needs.release.outputs.published == 'true'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read
@@ -569,7 +569,7 @@ jobs:
     needs: [guard, plan, release, advance]
     if: github.repository == 'scuttletoby/t3code' && always()
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
     permissions:
       actions: write
       contents: read

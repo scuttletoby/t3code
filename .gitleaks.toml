@@ -196,6 +196,19 @@ targetRules = ["private-key"]
 condition = "AND"
 paths = ['''^apps/server/src/hostTools/hostNamed\.test\.ts$''']
 regexes = ['''^\x2d----BEGIN OPENSSH PRIVATE KEY-----\\nb3Blbn\\n-----END OPENSSH PRIVATE KEY-----\\nok",\x0a      "\[redacted\]\\nok",\x0a    \],\x0a    \["\x2d----BEGIN PRIVATE KEY-----$''']
+
+# Two made-up tokens in the named-commands test (#885, PR #1907): the redaction tests check that a
+# token after `token ghp_` and a Stripe-shaped live key are redacted. generic-api-key reads the first
+# as a key, stripe-access-token the second. Commit 406740d6118 of that pull request held both whole (a
+# later commit builds them at run time); that commit stays public and scanned, so they are allowed by
+# value. Never credentials. Only those two rules, only that file, only these two exact values (\x41
+# is the first A, \x5f the first underscore, so this file does not match itself).
+[[allowlists]]
+description = "named commands test: two made-up tokens of PR #1907's commit 406740d6118 (#885)"
+targetRules = ["generic-api-key", "stripe-access-token"]
+condition = "AND"
+paths = ['''^apps/server/src/hostTools/hostNamed\.test\.ts$''']
+regexes = ['''^\x41BCDEFGHIJ1234$''', '''^sk\x5flive_abcdefghij0123$''']
 [[rules]]
 id = "1password-secret-key"
 description = "Uncovered a possible 1Password secret key, potentially compromising access to secrets in vaults."

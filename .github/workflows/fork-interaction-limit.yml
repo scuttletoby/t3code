@@ -35,7 +35,7 @@ jobs:
     name: Check the interaction limit
     if: github.repository == 'scuttletoby/t3code'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 120
     permissions:
       contents: read
       issues: write
