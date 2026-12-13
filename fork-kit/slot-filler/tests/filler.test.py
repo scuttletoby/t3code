@@ -227,8 +227,9 @@ class FakeWorld:
                         'labels': [{'name': x} for x in i.get('labels', [])]} for n, i in self.issues.items()}
             return list(rows.values()) if args[1] == 'list' else rows[int(args[2])]
         if args[:2] == ['pr', 'list']:
-            return [{'number': n, 'title': p.get('title', ''), 'body': p.get('body', '')} for n, p in prs.items()
-                    if p['state'] == 'OPEN']
+            want = {'open': ('OPEN',), 'closed': ('CLOSED', 'MERGED')}[args[args.index('--state') + 1]]
+            return [{'number': n, 'state': p['state'], 'title': p.get('title', ''), 'body': p.get('body', '')}
+                    for n, p in prs.items() if p['state'] in want]
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
                 raise RuntimeError('gh: HTTP 502')
@@ -2813,6 +2814,109 @@ class Backlog(Base):
         self.assertEqual(self.w.api.starts[-1]['requestId'], self.w.api.starts[0]['requestId'])
 
 
+class Retired(Base):
+    """A waiting item that can never start, or waited too long, moves to retired/ with its reason (fork-kit: stale
+    held lenses of merged PRs piled up for weeks)."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.retired = os.path.join(self.tmp, 'retired')
+        self.parked = os.path.join(self.tmp, 'parked')
+        self.cfg['retire'] = {'dirs': [self.parked]}
+
+    def gone(self, iid):
+        return sf.read_json(os.path.join(self.retired, iid + '.json'))
+
+    def test_a_closed_pr_retires_its_waiting_items_once(self):
+        self.w.prs[7] = dict(pending(), state='CLOSED')
+        q = self.item('g7', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('m7', readyWhen={'type': 'pr-merged', 'pr': 7})
+        p = self.item('p7', kind='lens', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 7})
+        self.run_filler()
+        self.assertEqual(sorted(os.listdir(self.retired)), ['g7.json', 'm7.json', 'p7.json'])
+        self.assertEqual({k: self.gone('g7')[k] for k in ('retiredReason', 'retiredAt', 'retiredFrom')},
+                         {'retiredReason': 'PR #7 is closed', 'retiredAt': '2026-11-21T12:00:00Z',
+                          'retiredFrom': self.q})
+        self.assertEqual(self.gone('m7')['retiredReason'], 'PR #7 is closed without a merge')
+        self.assertEqual(self.gone('p7')['retiredFrom'], self.parked)
+        self.assertFalse(os.path.exists(q) or os.path.exists(p))
+        self.assertEqual(sorted(n[1].split(':')[1] for n in self.w.api.notified if n[1].startswith('retired:')),
+                         ['g7', 'm7'])     # parked items were put there by hand: logged only
+        before = (sorted(os.listdir(self.retired)), len(self.w.api.notified))
+        self.run_filler()                  # runs again: nothing left to move, nobody told twice
+        self.assertEqual((sorted(os.listdir(self.retired)), len(self.w.api.notified)), before)
+
+    def test_a_merged_pr_retires_what_waits_for_its_ci_and_starts_what_waits_for_its_merge(self):
+        self.w.prs[7] = dict(pending(), state='MERGED')
+        self.item('g7', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('m7', readyWhen={'type': 'pr-merged', 'pr': 7})
+        self.item('p7', folder=self.parked, readyWhen={'type': 'pr-merged', 'pr': 7})     # held by hand: stays
+        self.item('w7', folder=self.parked, pr=7, lenses=[{'lens': 'code'}])               # a lens-watch file
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['m7'])
+        self.assertEqual(sorted(os.listdir(self.retired)), ['g7.json', 'w7.json'])
+        self.assertEqual(self.gone('w7')['retiredReason'], 'PR #7 is merged')
+        self.assertEqual(os.listdir(self.parked), ['p7.json'])
+
+    def test_an_open_pr_keeps_its_waiting_items_and_parked_folders_cost_one_gh_list_per_repo(self):
+        self.w.prs[7] = pending()
+        self.w.prs[8] = dict(pending(), state='MERGED')
+        for i in range(3):
+            self.item(f'p{i}', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('q7', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('p8', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 8})
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(sorted(os.listdir(self.parked)), ['p0.json', 'p1.json', 'p2.json'])
+        self.assertEqual(os.listdir(self.retired), ['p8.json'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'q7.json')))
+        self.assertEqual(len([c for c in self.w.gh_calls if c[:2] == ['pr', 'list']]), 1)   # kept between runs
+        self.w.gh_down = True                       # unreadable is not closed: kept, the log says why
+        shutil.rmtree(self.retired)
+        self.item('p9', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 9})
+        os.remove(os.path.join(self.state, 'closed-prs.json'))
+        self.run_filler()
+        self.assertFalse(os.path.exists(self.retired))
+        self.assertTrue(any('retire: closed PRs of example/app unreadable' in l for l in self.log_lines()))
+
+    def test_an_item_waiting_longer_than_after_days_is_retired(self):
+        self.w.prs[7] = pending()
+        old = (NOW - datetime.timedelta(days=8)).timestamp()
+        self.item('q-old', kind='lens', mtime=old, readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('q-new', kind='lens', mtime=(NOW - datetime.timedelta(days=6)).timestamp(),
+                  readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('p-old', folder=self.parked, mtime=old)
+        self.item('p-repeat', folder=self.parked, mtime=old, repeat=60)        # standing work: never
+        self.item('p-back', folder=self.parked, mtime=old, retiredReason='x',  # moved back from retired/ 2 days ago
+                  retiredAt=sf.iso(NOW - datetime.timedelta(days=2)))
+        self.run_filler()
+        self.assertEqual(sorted(os.listdir(self.retired)), ['p-old.json', 'q-old.json'])
+        self.assertEqual(self.gone('q-old')['retiredReason'],
+                         'waited over 7 days (PR #7 fork-ci-result not green on a1b2c3d)')
+        self.assertEqual(self.gone('p-old')['retiredReason'], 'parked over 7 days')
+        self.cfg['retire']['afterDays'] = 0         # off
+        self.item('p-old2', folder=self.parked, mtime=old)
+        self.run_filler()
+        self.assertIn('p-old2.json', os.listdir(self.parked))
+
+    def test_a_retire_stopped_half_way_finishes_once_and_never_writes_over_another_item(self):
+        self.w.prs[7] = dict(pending(), state='CLOSED')
+        p = self.item('p7', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 7})
+        same = dict(sf.read_json(p), retiredReason='older', retiredAt='2026-11-01T00:00:00Z')
+        sf.write_json(os.path.join(self.retired, 'p7.json'), same)     # copied, the source not yet removed
+        self.item('p8', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 7})
+        sf.write_json(os.path.join(self.retired, 'p8.json'), {'id': 'p8', 'title': 'another item'})
+        self.run_filler()
+        self.assertEqual(sorted(os.listdir(self.retired)), ['p7.json', 'p8.2.json', 'p8.json'])
+        self.assertEqual(self.gone('p7')['retiredReason'], 'PR #7 is closed')
+        self.assertEqual(self.gone('p8'), {'id': 'p8', 'title': 'another item'})
+        self.assertEqual(os.listdir(self.parked), [])
+        self.cfg['retire']['dirs'].append(self.retired)   # its own folder is never swept
+        self.run_filler()
+        self.assertEqual(sorted(os.listdir(self.retired)), ['p7.json', 'p8.2.json', 'p8.json'])
+
+
 class IdleAlarm(Base):
     """Free slots with nothing ready for them: one message to the parent after 3 runs in a row, at most every 15
     minutes; never when the slots are full or no account has usage left there."""
@@ -2899,21 +3003,24 @@ class IdleAlarm(Base):
                 self.runs(600)
                 texts = [t for _, _, t in self.w.api.notified]
                 self.assertEqual(len([t for t in texts if 'slots idle: local' in t]), alarms)
+                gone = pr['state'] != 'OPEN'      # closed or merged: retired, told once; a moved head: told, kept
+                dest = os.path.join(self.tmp, 'retired', name + '.json')
                 self.assertEqual([t for t in texts if 'slots idle' not in t], [
+                    f'[slot filler] {name} retired: {why}. Moved to {dest}; to queue it again, move it back with '
+                    'another readyWhen.' if gone else
                     f'[slot filler] {name} can not start any more: {why}. Delete {path}, or queue it again with '
                     'another readyWhen.'] if why else [])
-                self.assertTrue(os.path.exists(path))
-                os.remove(path)
+                self.assertEqual((os.path.exists(path), os.path.exists(dest)), (not gone, gone))
+                if os.path.exists(path):
+                    os.remove(path)
 
     def test_a_dead_item_is_told_once_to_its_parent_and_is_work_again_when_its_pr_reopens(self):
         self.w.api.own = {'thread-reviews': []}
         self.w.prs[7] = green(HEAD2)
         self.item('w1', parentThreadId='thread-reviews', readyWhen={'type': 'pr-green', 'pr': 7, 'head': HEAD})
         self.runs(1)
-        self.w.prs[7] = green(HEAD3)                        # moved again, then closed: no news
-        self.runs(1, start=1)
-        self.w.prs[7] = dict(green(HEAD3), state='CLOSED')
-        self.runs(1, start=2)
+        self.w.prs[7] = green(HEAD3)                        # moved again: no news
+        self.runs(2, start=1)
         self.assertEqual([n[:2] for n in self.w.api.notified if n[1].startswith('dead:')],
                          [('thread-reviews', 'dead:w1:7:a1b2c3d')])
         self.assertEqual(len(self.w.api.notified), 2)       # and the idle alarm
