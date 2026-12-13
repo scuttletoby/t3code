@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/direction-board`: one board per visual decision (liked and rejected references with reasons, rough options, neighbours, the final; images kept by content hash, each with a source and clearance), an HTML board (options at their final pixel size and beside their neighbours, options too alike flagged "similar layout", paid generation receipts with declared vs actual counts, generated images labelled until redrawn), and a shareable copy without uncleared entries.
+- Why: A visual direction is chosen from genuinely different options seen as they will be seen, with the evidence behind it and its cost on record, at low cost: CPU only, no model, GPU or provider calls.
+- Setting: none
+- Default: only when run
+- PR: [#2048](https://github.com/scuttletoby/t3code/pull/2048)
