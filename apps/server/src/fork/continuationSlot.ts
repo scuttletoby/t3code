@@ -134,7 +134,9 @@ export const layerOver = Layer.effect(
   Effect.gen(function* () {
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagement.ThreadManagementService;
-    const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+    const gate = (yield* SlotGate.Replay)
+      ? Option.none()
+      : yield* Effect.serviceOption(SlotGate.SlotGate);
     return yield* gateContinuations(
       requests,
       gate,

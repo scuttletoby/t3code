@@ -3,6 +3,7 @@
  * thread gets one visible notice, once until the effort is fixed. Never a repeat per turn or after
  * a restart, again after a fix is undone, none for other threads, and nothing refused or changed.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
   type ModelSelection,
@@ -143,7 +144,7 @@ const makeWorld = () => {
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: Effect.sync(() => state.providers),
       }),
-      IdAllocator.layer,
+      IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
     );
   /** A run starts on the thread: stored, then its `running` update checked. */
   const start = (

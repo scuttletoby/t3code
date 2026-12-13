@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: lens_arm's decision (lensArm.ts, review rules T5 part 1). Its round judging replays the gate's own shared
 // `reads` vectors (review_judge.test.py runs them through head_check.review_rounds), so it cannot drift from the gate.
 import * as NodeFS from "node:fs";

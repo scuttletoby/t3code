@@ -127,6 +127,13 @@ const spyLeaves = <E, R>(
     })),
   ).pipe(Layer.provide(layer));
 
+/** Lets forked work (a scheduled run, a webhook delivery) run until it waits on the clock again. */
+const settle = Effect.forEach(
+  Array.from({ length: 20 }),
+  () => Effect.yieldNow.pipe(Effect.andThen(Effect.promise(() => new Promise(setImmediate)))),
+  { discard: true },
+);
+
 /**
  * Upstream's scheduled task service, its scheduler's work run by hand, on the store the caller
  * provides (one store, booted twice, is a restart). With `slots`, the server's gate runs over that
@@ -220,7 +227,8 @@ const boot = <A, E>(body: (harness: Harness) => Effect.Effect<A, E>, options: Op
         sql,
         started,
         prompts,
-        poll: Effect.suspend(() => workers.get("scheduled-tasks")!),
+        // A poll starts its due runs and does not wait for them, so this lets them finish.
+        poll: Effect.suspend(() => workers.get("scheduled-tasks")!).pipe(Effect.andThen(settle)),
         webhookWorker: Effect.suspend(() => workers.get("webhook-coalescing")!),
         notesWorker: Effect.suspend(() => workers.get("agent-slot-notes")!),
       });
@@ -256,13 +264,6 @@ const dueTask = (service: Harness["service"], overrides: Record<string, unknown>
     yield* TestClock.setTime(Date.parse(task.nextRunAt!) + 1_000);
     return task;
   });
-
-/** Lets forked work (a webhook delivery) run until it waits on the clock again. */
-const settle = Effect.forEach(
-  Array.from({ length: 20 }),
-  () => Effect.yieldNow.pipe(Effect.andThen(Effect.promise(() => new Promise(setImmediate)))),
-  { discard: true },
-);
 
 /** Moves the clock one slot retry at a time until `done`, settling between. */
 const until = (done: () => boolean, label: string) =>
@@ -1028,6 +1029,7 @@ describe("scheduled runs through the agent slot gate (#706)", () => {
    * is not a save a run would see. A new task field must be added here or to `RunCopy`.
    */
   const NOT_COMPARED: Record<string, string> = {
+    gateScript: "only a timed run checks it, and this compares a webhook run's task",
     id: "the row is read by it",
     enabled: "`webhookGone` checks it (a pause ends the delivery)",
     createdAt: "`webhookGone` checks it (a replaced task ends the delivery)",

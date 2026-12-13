@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - a worker that fails, as a test double.
 /**
  * Fork (waits): a check's argument pattern is the owner's and runs on an agent's input; a
  * pattern that backtracks without end must not stall the server.

@@ -31,6 +31,7 @@ function copyHandler(input: Partial<Input>): (relativePath: string) => void {
       rightPanelMaximized: false,
       supportsPullRequests: false,
       pullRequestsSurfaceAvailable: false,
+      subagentsSurfaceAvailable: false,
       gitCwd: null,
       activeProjectCwd: null,
       onDiffPanelOpen: undefined,
@@ -64,6 +65,6 @@ describe("Copy path on a right panel files tab", () => {
   it("copies a workspace tab's path as upstream does", () => {
     const writeText = stubClipboard();
     copyHandler({ gitCwd: "/home/me/project" })("src/app.ts");
-    expect(writeText).toHaveBeenCalledWith("src/app.ts");
+    expect(writeText).toHaveBeenCalledWith("/home/me/project/src/app.ts");
   });
 });

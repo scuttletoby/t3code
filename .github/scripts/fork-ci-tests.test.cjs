@@ -2615,7 +2615,7 @@ function commitAll(root) {
 test("a part's and an own run's record name the commit the checkout tests; outside a repository, none", () => {
   const tests = {
     "fork-ci/a.test.sh": 'echo "ok a"\n' + END(1),
-    "fork-ci/own.test.sh": "# fork-ci: run\n" + 'echo "ok own"\n' + END(1),
+    "fork-ci/own.test.sh": '# fork-ci: run\necho "ok own"\n' + END(1),
   };
   const list = "fork-ci/a.test.sh\nfork-ci/own.test.sh run by .github/workflows/fork-tests.yml\n";
   // Outside a repository first (the same tree, before its commit): no commit, which fork-ci-result refuses.

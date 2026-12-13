@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test writes a broken file the way a hand edit would.
+// oxlint-disable effecttsgo/node-builtin-import -- the test writes a broken file the way a hand edit would.
 // The file that keeps the steps that need a person (#808 row 7): a missing file has none, an
 // unreadable one is never read as none and is not overwritten, and a change is written back.
 import * as NodeFS from "node:fs";

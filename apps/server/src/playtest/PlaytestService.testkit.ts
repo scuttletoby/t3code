@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - fake adapter steps are shell scripts that meet the test at named pipes.
+// oxlint-disable effecttsgo/node-builtin-import -- fake adapter steps are shell scripts that meet the test at named pipes.
 /**
  * Fork (playtest): shared test kit for the service with a fake adapter. Every step is one shell
  * script that logs the facts it was given, waits at a named pipe when the test made one, prints

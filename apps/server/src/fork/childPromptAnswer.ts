@@ -4,7 +4,7 @@
  * accepts only one request the asking adapter says an agent may accept, only what it could do
  * itself unasked, and never what the owner's rules keep for a person. Pure.
  */
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- the command id must be a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the command id must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
 import {

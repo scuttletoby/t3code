@@ -153,7 +153,7 @@ const link = {
 const remoteThrough = (http: HttpClient.HttpClient) =>
   Effect.gen(function* () {
     const links = Layer.mock(PeerLinks.PeerLinks)({
-      enabled: Effect.succeed(true),
+      disabled: undefined,
       get: () => Effect.succeedSome(link as never),
       resolve: () =>
         Effect.succeed({

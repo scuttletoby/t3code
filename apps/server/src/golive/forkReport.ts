@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - a synchronous, read-only look at a T3 home; it must
+// oxlint-disable effecttsgo/node-builtin-import -- a synchronous, read-only look at a T3 home; it must
 // not start the server runtime, which would migrate, take the ownership lock and write files.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -17,9 +17,11 @@ import * as Duration from "effect/Duration";
 import * as Exit from "effect/Exit";
 
 import packageJson from "../../package.json" with { type: "json" };
-import { BUILD_MIGRATION_HEAD } from "../persistence/databaseMigrationHead.ts";
-import { migrationManifest, skippedV2Migrations } from "../persistence/Migrations.ts";
-import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
+import {
+  BUILD_MIGRATION_HEAD,
+  checkMigrationHistory,
+  migrationManifest,
+} from "../persistence/Migrations.ts";
 import {
   decodePersistedSettings,
   parseSettingsFileText,
@@ -395,15 +397,11 @@ function readOnce(
       });
     } else {
       // The same history check as the service preflight.
-      const reconciled = reconciledV2PreviewHistory(applied);
-      const incompatible =
-        reconciled === null
-          ? ["an unexpected V2 preview history"]
-          : skippedV2Migrations(reconciled);
-      if (incompatible.length > 0) {
+      const { reason } = checkMigrationHistory(applied);
+      if (reason !== undefined) {
         problems.push({
           code: "database-incompatible",
-          message: `Incompatible migration history: ${incompatible.join(", ")}.`,
+          message: `Incompatible migration history: ${reason}`,
         });
       }
     }

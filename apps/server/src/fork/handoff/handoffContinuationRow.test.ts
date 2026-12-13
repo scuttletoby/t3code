@@ -3,6 +3,7 @@
  * writer (the recovery pass over a write turn a restart cut short) and checks the handoff's id is
  * the one it writes: a rename upstream fails here, not as a handoff that stops waiting.
  */
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
   MessageId,
@@ -117,7 +118,7 @@ describe("restart continuation row id (#973)", () => {
                 return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
               },
             }),
-            IdAllocator.layer,
+            IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
             Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
             Layer.mock(EffectOutbox.EffectOutboxV2)({
               get: () => Effect.succeedNone,

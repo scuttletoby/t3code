@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads the usage pacing gate's source to keep a list in step.
+// oxlint-disable effecttsgo/node-builtin-import -- reads the usage pacing gate's source to keep a list in step.
 /**
  * Fork: the server's check of an agent's model pick (`modelPolicyCheck.ts`): the answer for each
  * policy state, how a selection reads as a pick, and `t3_thread_configure` through upstream's real

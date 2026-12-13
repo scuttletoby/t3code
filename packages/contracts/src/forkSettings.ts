@@ -384,8 +384,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
 };
 
 /**
- * The client settings' fork fields (stored on each device, not on the server). Their patch fields
- * are {@link ForkClientSettingsPatchFields}, spread into upstream's `ClientSettingsPatch`.
+ * The client settings' fork fields (stored on each device, not on the server). A save may name any
+ * of them: upstream's `ClientSettingsPatch` is part of the settings these are spread into.
  */
 export const ForkClientSettingsFields = {
   /** Calm sidebar: role threads on top, every other thread folded into one group; off. */
@@ -399,14 +399,6 @@ export const ForkClientSettingsFields = {
   workPanelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Assistant chat view: the assistant's thread drawn as text bubbles with its face; on. */
   assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-};
-
-/** A client settings save's fork fields: left out keeps the stored value. */
-export const ForkClientSettingsPatchFields = {
-  calmSidebarEnabled: Schema.optionalKey(Schema.Boolean),
-  ownerQuestionsPage: Schema.optionalKey(Schema.Boolean),
-  workPanelEnabled: Schema.optionalKey(Schema.Boolean),
-  assistantChatView: Schema.optionalKey(Schema.Boolean),
 };
 
 /** Fork settings a project may override; listed in `PROJECT_SCOPED_SERVER_SETTING_KEYS`. */

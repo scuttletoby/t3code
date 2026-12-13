@@ -2,6 +2,7 @@
  * Fork: agent slots (issue 724) for upstream's idle compaction and a delegated task's question to
  * its parent, through upstream's own worker and reactor behind the fork's wrapper.
  */
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -813,9 +814,13 @@ const compaction = (
       Effect.provideService(Orchestrator.OrchestratorV2, slots.orchestrator),
       Effect.provide(
         Layer.mergeAll(
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+            findSettled: () => Effect.succeed(null),
+          }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThread: () => Effect.sync(() => thread.data.thread),
             getThreadRecords: () => Effect.sync(() => thread.data),
+            getMessagesById: () => Effect.succeed(new Map()),
           }),
           Layer.mock(ServerSettings.ServerSettingsService)({
             getSettings: Effect.succeed({

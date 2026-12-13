@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Reads the server sources to check how agent turns start.
+// oxlint-disable effecttsgo/node-builtin-import -- Reads the server sources to check how agent turns start.
 // Fork (go-live kit): `serve --hold-work` holds the work gate from boot. This contract keeps every
 // path that can start an agent turn behind that gate. An agent turn reaches a provider only
 // through the services frozen below; the outbox daemon is their only caller and it claims
@@ -22,7 +22,9 @@ import { WORK_ADMISSION_CONSUMERS } from "./workAdmission.ts";
 const SRC = import.meta.dirname;
 
 const isTestSupport = (file: string) =>
-  /\.test\.ts$|\.testkit\.ts$|(^|\/)testkit\/|(^|\/)testing\//.test(file);
+  /\.test\.ts$|\.testkit\.ts$|(^|\/)testkit\/|(^|\/)testing\/|^orchestration-v2\/story\//.test(
+    file,
+  );
 
 const sources: ReadonlyArray<{ readonly file: string; readonly text: string }> = (
   NodeFS.readdirSync(SRC, { recursive: true }) as string[]
@@ -94,6 +96,8 @@ describe("agent turn start paths stay behind the work gate", () => {
         "mcpApps/McpAppRequests.ts",
         // Signs an MCP server in through a live session; never starts one.
         "mcpApps/McpSignIn.ts",
+        // Compacts a copy of a live session while its admitted turn works; never starts a turn.
+        "orchestration-v2/BackgroundCompactionService.ts",
         // Opens a session only from an outbox effect (rollback).
         "orchestration-v2/CheckpointRollbackService.ts",
         "orchestration-v2/EffectWorker.ts",
@@ -162,22 +166,21 @@ describe("agent turn start paths stay behind the work gate", () => {
 
   it("the outbox daemon claims effects only inside admission.admit", () => {
     const worker = read("orchestration-v2/EffectWorker.ts");
-    const calls = [...worker.matchAll(/\bworker\.(runOnce|runRecoveryOnce|drain)\b/g)];
+    const calls = [...worker.matchAll(/\bworker\s*\.(runOnce|runRecoveryOnce|drain)\b/g)];
     expect(calls.map((call) => call[1])).toEqual(["runOnce"]);
-    const before = worker.slice(0, calls[0]!.index);
-    const admit = before.lastIndexOf(".admit(");
-    expect(admit).toBeGreaterThan(-1);
-    // Nothing closes the admit call between it and the claim.
-    expect(before.slice(admit)).toMatch(
-      /^\.admit\(\s*Deferred\.succeed\(admitted, undefined\)\.pipe\(\s*Effect\.andThen\($/,
+    // The claim's first step hands it to the gate, so nothing runs it outside.
+    expect(worker.slice(calls[0]!.index)).toMatch(
+      /^worker\s*\.runOnce\([^()]*(?:\([^()]*\)[^()]*)*\)\s*\.pipe\(\s*\(run\) => admission\.admit\(Effect\.andThen\(Deferred\.succeed\(admitted, undefined\), run\)\),/,
     );
     expect(worker).toMatch(/admission\.register\("outbox"\)/);
   });
 
   it("worktree preparation for a launch runs only inside admission.admit", () => {
     const launch = read("orchestration-v2/ThreadLaunchService.ts");
+    // Its only run, and its first step hands it to the gate.
+    expect(launch.match(/(yield\* |\()preparation\b/g)).toEqual(["yield* preparation"]);
     expect(launch).toMatch(
-      /admission\.admit\(Ref\.set\(admitted, true\)\.pipe\(Effect\.andThen\(preparation\)\)\)/,
+      /yield\* preparation\.pipe\(\s*\(prepare\) => admission\.admit\(Effect\.andThen\(Ref\.set\(admitted, true\), prepare\)\),/,
     );
     expect(launch).toMatch(/admission\.register\("thread-launch"\)/);
   });

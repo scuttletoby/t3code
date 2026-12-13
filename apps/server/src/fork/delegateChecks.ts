@@ -901,6 +901,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
             ? Effect.succeed(NO_HOLD)
             : acquireSlot(slotGate.value, input),
         ),
+        // oxlint-disable-next-line effecttsgo/flat-map-map-to-zip-with -- the pick is claimed only once the slot is held.
         Effect.flatMap((slot) =>
           Effect.map(delegateMcpProfile.claim(input), (pick): DelegateHold => ({
             started: (childThreadId) =>

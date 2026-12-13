@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the known-flake list (knownFlakes.ts): the file's rules, the repository's own list, and when a red
 // head still counts as readable for the lenses.
 import * as NodeFS from "node:fs";

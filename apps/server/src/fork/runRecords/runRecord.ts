@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDate:off - pure and free of the Effect runtime: summaryCli.ts runs it under plain node.
+// oxlint-disable effecttsgo/global-date -- pure and free of the Effect runtime: summaryCli.ts runs it under plain node.
 /**
  * Fork: one record per agent run that ended (issue 315). Pure: `buildRunRecord` turns the run and
  * the records the projection already keeps (its provider turns' token usage, its thread, the parent's

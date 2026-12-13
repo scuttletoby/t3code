@@ -74,7 +74,7 @@ const layerTest = Layer.mergeAll(
   ),
 ).pipe(
   Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provideMerge(IdAllocator.layer),
+  Layer.provideMerge(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom))),
   Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
 );
 
@@ -1077,7 +1077,7 @@ const layerClaudeThread = Layer.unwrap(
         ProviderAdapterRegistry.layerFromAdapters([claude]),
         { databaseLayer: layerDatabase, runEffectWorker: false },
       ),
-      IdAllocator.layer,
+      IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
     );
   }),
 );

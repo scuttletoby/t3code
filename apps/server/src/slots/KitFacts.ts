@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - lstat, readlink and owner ids, path by path, which FileSystem does not give.
+// oxlint-disable effecttsgo/node-builtin-import -- lstat, readlink and owner ids, path by path, which FileSystem does not give.
 /**
  * Fork (dynamic slots D8): the slot gate asks the host kit's `heavy facts` (free/v1, FREE.md), which
  * sees heavy's jobs, reservations and other users' work. Linux only; its path is judged part by part

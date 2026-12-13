@@ -173,6 +173,7 @@ export const make = Effect.fn("OwnerQuestionStore.make")(function* (options: {
       Effect.provideService(Path.Path, path),
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
           new OwnerQuestionStoreError({
             reason: "unwritable",
             detail: `The owner question ${record.id} cannot be written now (disk or permissions); nothing changed.`,
@@ -224,6 +225,7 @@ export const make = Effect.fn("OwnerQuestionStore.make")(function* (options: {
         ),
         Effect.mapError(
           () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
             new OwnerQuestionStoreError({
               reason: "unreadable",
               detail: "The owner questions folder cannot be read now.",

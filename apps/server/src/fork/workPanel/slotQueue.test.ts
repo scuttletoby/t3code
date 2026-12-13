@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - real scratch files, laid out as the slot filler writes them.
+// oxlint-disable effecttsgo/node-builtin-import -- real scratch files, laid out as the slot filler writes them.
 // Fork (work panel): the slot filler's queue for the fleet activity view. Each test names the
 // question it answers.
 import * as NodeFS from "node:fs";

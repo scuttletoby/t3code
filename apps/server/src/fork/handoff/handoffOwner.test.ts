@@ -3,6 +3,7 @@
  * behind the fork's orchestrator wrapper: a thread with handoff on is never compacted, any other
  * thread is compacted exactly as upstream does, and server.ts gives the wrapper to that worker.
  */
+import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -144,6 +145,9 @@ const compaction = (state: State, completions = 1) =>
         }),
     });
     const stores = Layer.mergeAll(
+      Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+        findSettled: () => Effect.succeed(null),
+      }),
       Layer.mock(ProjectionStore.ProjectionStoreV2)({
         getThread: () => Effect.sync(() => state.data.thread),
         findThread: () =>
@@ -151,6 +155,7 @@ const compaction = (state: State, completions = 1) =>
             ? Effect.fail(new Error("store unavailable") as never)
             : Effect.sync(() => (state.threadMissing === true ? null : state.data.thread)),
         getThreadRecords: () => Effect.sync(() => state.data),
+        getMessagesById: () => Effect.succeed(new Map()),
       }),
       Layer.mock(ServerSettings.ServerSettingsService)({
         getSettings: Effect.sync(() => settingsOf(state)),

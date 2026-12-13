@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the service's record reads are made synchronous here.
+// oxlint-disable effecttsgo/node-builtin-import -- the service's record reads are made synchronous here.
 /**
  * Fork: the MCP profile a scheduled task was saved with, through upstream's real service over a
  * real task table (SQLite in memory) and state folder: saves, scheduled runs, and missing, old,
@@ -402,7 +402,9 @@ const row = (id: string) =>
 const scheduledPass = (world: World) =>
   Effect.gen(function* () {
     yield* TestClock.adjust("2 minutes");
+    // A pass starts its due runs and does not wait for them, so this lets them finish.
     yield* world.job!;
+    yield* settle;
   });
 
 const messageOf = (error: unknown) => (error as { readonly message: string }).message;
@@ -728,6 +730,7 @@ const passAtNextRun = (world: World, id: string) =>
     const next = (yield* row(id))?.next_run_at ?? null;
     if (next !== null) yield* TestClock.setTime(Date.parse(next) + 1_000);
     yield* world.job!;
+    yield* settle;
   });
 
 it.effect.each(SCHEDULES)(
@@ -890,6 +893,7 @@ it.effect("a run refused by the slot gate, then by its MCP profile: one note, th
           } as never);
           yield* TestClock.adjust("5 seconds");
           yield* world.job!;
+          yield* settle;
           const refused = yield* row("task:gated");
           expect(refused).toMatchObject({ last_run_status: "failed", run_count: 0 });
           expect(refused?.last_run_error).toContain(

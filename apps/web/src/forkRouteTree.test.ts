@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - runs TanStack's route generator on the committed routes.
+// oxlint-disable effecttsgo/node-builtin-import -- runs TanStack's route generator on the committed routes.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - real check processes, found by their command lines.
+// oxlint-disable effecttsgo/node-builtin-import -- real check processes, found by their command lines.
 /**
  * Fork (waits): real check processes. A check still running when the server stops is
  * killed with its process group; one left behind by a server that crashed ends at its own time

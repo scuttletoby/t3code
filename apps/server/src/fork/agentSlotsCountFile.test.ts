@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the file is read back as the agent-slots hook reads it, from disk.
+// oxlint-disable effecttsgo/node-builtin-import -- the file is read back as the agent-slots hook reads it, from disk.
 /**
  * Fork: the slot gate's count beside server-runtime.json (agentSlotsCountFile.ts), which the
  * agent-slots hook reads instead of counting processes (fork issue 849). The hook's own tests

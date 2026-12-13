@@ -326,7 +326,7 @@ const world = Effect.fnUntraced(function* (usage: {
       getById: () => Effect.succeedSome(project),
     } as unknown as ProjectService.ProjectService["Service"]),
     Effect.provideService(FetchHttpClient.Fetch, fetch),
-    Effect.provide(NodeCrypto.layer),
+    Effect.provide(Layer.merge(NodeCrypto.layer, FetchHttpClient.layer)),
   );
 
   let eventCount = 0;

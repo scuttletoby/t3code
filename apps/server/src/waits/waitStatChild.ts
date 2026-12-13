@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- runs alone in the short-lived file-check process.
+// oxlint-disable effecttsgo/node-builtin-import -- runs alone in the short-lived file-check process.
 /**
  * Fork (waits): the file check that runs in its own short-lived process. It is used when the file
  * checks in the server are stuck (a dead network mount): a process can be killed, and its `stat`

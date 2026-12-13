@@ -9,7 +9,6 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -194,7 +193,7 @@ export const make = Effect.fn("RunRecorder.make")(function* (options: {
     yield* fs.makeDirectory(options.directory, { recursive: true });
     const separator = cleanEnd ? "" : "\n";
     cleanEnd = false;
-    // @effect-diagnostics-next-line globalJsonInEffect:off - a record is plain JSON data.
+    // oxlint-disable-next-line effecttsgo/global-json-in-effect -- a record is plain JSON data.
     yield* fs.writeFileString(runsFile, `${separator}${JSON.stringify(record)}\n`, { flag: "a" });
     cleanEnd = true;
   });
@@ -286,11 +285,8 @@ export const layer = Layer.effectDiscard(
     // A failed read or write stops only this follower: it logs and starts again from its cursor.
     yield* forkParked(
       recorder.follow.pipe(
-        Effect.onExit((exit) =>
-          Exit.isFailure(exit)
-            ? Effect.logWarning("run records follower stopped", { cause: exit.cause })
-            : Effect.void,
-        ),
+        Effect.onError((cause) => Effect.logWarning("run records follower stopped", { cause })),
+        // oxlint-disable-next-line t3code/no-unbounded-retry -- never gives up by design: it runs beside the server until the store answers.
         Effect.retry(
           Schedule.exponential("1 second").pipe(
             Schedule.modifyDelay(({ duration }) =>

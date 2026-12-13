@@ -94,7 +94,7 @@ export type HostObserveResult =
     }
   | { readonly ok: false; readonly reason: string; readonly note: string };
 
-// @effect-diagnostics-next-line extendsNativeError:off - a pure check with no Effect runtime; Malformed is a local throw sentinel.
+// oxlint-disable-next-line effecttsgo/extends-native-error -- a pure check with no Effect runtime; Malformed is a local throw sentinel.
 class Malformed extends Error {}
 const fail = (reason: string): never => {
   throw new Malformed(reason);

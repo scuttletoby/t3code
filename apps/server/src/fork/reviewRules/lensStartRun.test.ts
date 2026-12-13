@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 // Fork: the `lens_start` tool's run (lensStartRun.ts): what it reads, which children it starts through the
 // delegate_task path, its refusals, a repeat, and `afterCi` (a wait on the CI checks the config names).
 import * as NodeFS from "node:fs";

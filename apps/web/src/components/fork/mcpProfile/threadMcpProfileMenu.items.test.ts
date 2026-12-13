@@ -13,7 +13,6 @@ import { type McpProfileShell, mcpProfileMenuState } from "./threadMcpProfile.lo
 const baseState: ThreadActionMenuState = {
   canOperate: true,
   branch: null,
-  projectFilter: null,
   isPinned: false,
   isSettled: false,
   autoSettleEnabled: true,

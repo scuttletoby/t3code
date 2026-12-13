@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads the gardener's own files outside the server's state, as fork-kit/gardener writes them.
+// oxlint-disable effecttsgo/node-builtin-import -- reads the gardener's own files outside the server's state, as fork-kit/gardener writes them.
 /**
  * Fork (fleet activity, fork issue 1548): each gardener project's last run, read only from the
  * machine file's `gardener` section and each `<stateDir>/<name>/state.json` (fork-kit/gardener).
@@ -177,6 +177,7 @@ export const readGardenerRuns = (
       const machineFile = await readJson(file);
       const section = gardenerSection(machineFile, home);
       if (section === null || section.projects.length === 0) return undefined;
+      // oxlint-disable-next-line effecttsgo/promise-all-in-effect -- bounded by MAX_GARDENER_RUNS small local file reads.
       return Promise.all(
         section.projects
           .slice(0, MAX_GARDENER_RUNS)

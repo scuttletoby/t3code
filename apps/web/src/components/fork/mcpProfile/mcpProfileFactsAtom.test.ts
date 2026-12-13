@@ -66,9 +66,7 @@ vi.mock("../../../connection/runtime", async () => {
   });
   const registry = EnvironmentRegistry.EnvironmentRegistry.of({
     run: <A, E, R>(_id: unknown, effect: import("effect/Effect").Effect<A, E, R>) =>
-      EffectM.flatMap(supervisor, (it) =>
-        EffectM.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, it),
-      ),
+      EffectM.provideServiceEffect(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
     followStream: <A, E, R>(_id: unknown, stream: import("effect/Stream").Stream<A, E, R>) =>
       Stream.unwrap(
         EffectM.map(supervisor, (it) =>

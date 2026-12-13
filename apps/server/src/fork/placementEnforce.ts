@@ -382,7 +382,7 @@ const remoteBlocker = Effect.fn("PlacementEnforce.remoteBlocker")(function* (sco
   if (scope.linkedEnvironments === false) return WHY_LINKS_OFF;
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   if (Option.isNone(links)) return WHY_LINKS_OFF;
-  if (!(yield* links.value.enabled.pipe(Effect.orElseSucceed(() => false)))) return WHY_LINKS_OFF;
+  if (links.value.disabled !== undefined) return WHY_LINKS_OFF;
   const listed = yield* links.value.list.pipe(Effect.orElseSucceed(() => []));
   const now = yield* DateTime.now;
   const full = listed.some(

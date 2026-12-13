@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests the plain node prepare script against real git checkouts.
+// oxlint-disable effecttsgo/node-builtin-import -- tests the plain node prepare script against real git checkouts.
 /** Fork: the prepare before a delegated agent starts, on real git repositories. */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
