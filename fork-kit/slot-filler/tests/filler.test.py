@@ -4818,8 +4818,9 @@ MUTATIONS = {
     'recovery: a refused machine takes no workflow item while its token is the same': (
         "and c.get('refusedToken') == tok):", "and False):",
         'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
-    'recovery: the parent is told once per branch tip': (
-        "            if seen.get(iid) != sha:\n", "            if True:\n",
+    'recovery: a branch tip marks its machine refused once': (
+        "            if seen.get(iid) != sha and machine in self.cfg['machines']:\n",
+        "            if machine in self.cfg['machines']:\n",
         'Memory.test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine'),
     'workflowPush: a brief that names .github/workflows/ needs it': (
         "        if WORKFLOWS_PATH.rstrip('/') in text:\n", "        if False:\n",
@@ -5800,12 +5801,19 @@ class Memory(Base):
 
     def test_a_recovery_branch_tells_the_parent_once_and_keeps_workflow_items_off_that_machine(self):
         self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']
+        self.write('queue/started/odd.json', '[]')
+        self.run_filler()
+        self.assertTrue(any('started/odd.json is not a JSON object' in l for l in self.log_lines()))
         self.write('queue/started/w0.json', json.dumps({'id': 'w0', 'kind': 'writer', 'machine': 'north',
                                                         'taskId': 'task-0', 'parentThreadId': 'thread-sub',
                                                         'startedAt': '2026-11-21T11:00:00Z'}))
         self.w.refs = [{'ref': 'refs/heads/recovery/w0', 'object': {'sha': 'a' * 40}},
                        {'ref': 'refs/heads/recovery/not-ours', 'object': {'sha': 'b' * 40}}]
         self.item('w1', needs=['workflowPush'])
+        self.w.api.notify_refuse = 'slots_full'
+        self.run_filler()
+        self.assertEqual(self.w.api.notified, [])        # T3 did not take it: told on the next run
+        self.w.api.notify_refuse = None
         self.run_filler()
         self.assertEqual([(p, r) for p, r, _ in self.w.api.notified], [('thread-sub', 'recovery:w0:' + 'a' * 12)])
         self.assertIn('run `slot-filler restore w0`', self.w.api.notified[0][2])
@@ -6727,9 +6735,20 @@ class Recovery(unittest.TestCase):
         with open(os.path.join(root, rel), 'w') as f:
             f.write(text)
 
-    def save(self):
-        return subprocess.run(['sh', '-c', sf.recovery_script('w-fix-9')], cwd=self.writer, capture_output=True,
-                              text=True, env=GIT_ENV)
+    def save(self, script=None):
+        return subprocess.run(['sh', '-c', script or sf.recovery_script('w-fix-9')], cwd=self.writer,
+                              capture_output=True, text=True, env=GIT_ENV)
+
+    def restore(self):
+        """`restore` from another clone, on a machine whose token can push workflows: (exit, output)."""
+        if os.path.exists(self.hook):
+            os.remove(self.hook)
+        other = os.path.join(self.tmp, 'other')
+        if not os.path.isdir(other):
+            self.git(self.tmp, 'clone', '-q', self.origin, other)
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV):
+            return sf.restore(other, 'w-fix-9', out), out.getvalue()
 
     def test_a_refused_push_is_saved_as_a_recovery_branch_holding_only_a_valid_bundle(self):
         self.assertNotEqual(self.git(self.writer, 'push', '-q', 'origin', 'fix/ci', check=False).returncode, 0)
@@ -6746,15 +6765,11 @@ class Recovery(unittest.TestCase):
 
     def test_restore_pushes_the_work_from_a_machine_that_can_and_deletes_the_recovery_branch(self):
         self.assertEqual(self.save().returncode, 0)
-        os.remove(self.hook)                                  # the restoring machine's token can push workflows
-        other = os.path.join(self.tmp, 'other')
-        self.git(self.tmp, 'clone', '-q', self.origin, other)
-        out = io.StringIO()
-        with patch.dict(os.environ, GIT_ENV):
-            self.assertEqual(sf.restore(other, 'w-fix-9', out), 0, out.getvalue())
+        code, out = self.restore()
+        self.assertEqual(code, 0, out)
         self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
         self.assertEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
-        self.assertIn('pushed fix/ci', out.getvalue())
+        self.assertIn('pushed fix/ci', out)
 
     def test_restore_pushes_only_the_items_own_branch_never_another_one_in_the_bundle(self):
         self.git(self.writer, 'checkout', '-q', 'main')
@@ -6762,20 +6777,36 @@ class Recovery(unittest.TestCase):
         self.git(self.writer, 'commit', '-q', '-am', 'on main')
         self.git(self.writer, 'checkout', '-q', 'fix/ci')
         main = self.git(self.origin, 'rev-parse', 'refs/heads/main')
-        both = sf.recovery_script('w-fix-9').replace('"$f" "$b"', '"$f" "$b" main')   # a bundle with main too
-        r = subprocess.run(['sh', '-c', both], cwd=self.writer, capture_output=True, text=True, env=GIT_ENV)
+        r = self.save(sf.recovery_script('w-fix-9').replace('"$f" "$b"', '"$f" "$b" main'))   # main in it too
         self.assertEqual(r.returncode, 0, r.stderr)
-        os.remove(self.hook)
         other = os.path.join(self.tmp, 'other')
         self.git(self.tmp, 'clone', '-q', self.origin, other)
         self.git(other, 'update-ref', 'refs/recovered/fix/ci', main)   # left by an earlier restore
-        out = io.StringIO()
-        with patch.dict(os.environ, GIT_ENV):
-            self.assertEqual(sf.restore(other, 'w-fix-9', out), 1, out.getvalue())
+        code, out = self.restore()
+        self.assertEqual(code, 0, out)                       # the item's work is back
         self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
         self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/main'), main)
-        self.assertIn('refs/heads/main', out.getvalue())
+        self.assertIn('fix/ci pushed; not pushed, not the item\'s branch: refs/heads/main', out.splitlines()[-1])
         self.assertNotEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+
+    def test_restore_refuses_a_bad_bundle_a_branch_that_moved_on_and_the_default_branch(self):
+        def refused(why):
+            code, out = self.restore()
+            self.assertEqual(code, 1, out)
+            self.assertIn(why, out)
+            self.assertNotEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
+        self.assertEqual(self.save(sf.recovery_script('w-fix-9').replace('recovery of $b', 'recovery of main'))
+                         .returncode, 0)
+        refused('the repo\'s default branch')
+        self.assertEqual(self.save(sf.recovery_script('w-fix-9').replace(
+            'git bundle create "$f"', 'echo not-a-bundle > "$f"; true')).returncode, 0)
+        refused('git bundle verify failed')
+        self.assertEqual(self.save().returncode, 0)
+        moved = self.git(self.origin, 'commit-tree', self.git(self.origin, 'rev-parse', 'main^{tree}'), '-p', 'main',
+                         '-m', 'pushed meanwhile')
+        self.git(self.origin, 'update-ref', 'refs/heads/fix/ci', moved)
+        refused('push of fix/ci refused')
+        self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), moved)
 
     def test_saving_again_replaces_the_writers_own_stale_recovery_branch(self):
         self.assertEqual(self.save().returncode, 0)
