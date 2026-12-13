@@ -11,7 +11,8 @@ Shape: {"version": 1, "<kit folder name>": {...}, ...}, camelCase keys. Rules, a
 
 - root-owned and not writable by group or others (the file and its folder); every folder above is root-owned and
   not writable by group or others unless sticky (like /tmp); no folder on the way and not the file may be a symbolic
-  link, and the file must be a plain file of at most 1 MiB. These checks are POSIX only: on Windows the file is refused;
+  link, and the file must be a plain file of at most 1 MiB. These checks are POSIX only: on
+  Windows a file that is there is refused;
 - a JSON object with no key given twice whose "version" is a whole number this loader knows (1);
 - no secrets: a key whose name says secret, token, password or private key holds only "file:<path>";
 - a kit reads "version" and its own section only; a missing section, an unknown key in it or a value of the
@@ -77,6 +78,8 @@ def _read(path, owner_uid):
     as opened (not by path, which could be swapped in between): every folder on the way root-owned and safe, the
     file's own folder and the file owned by owner_uid and not writable by group or others."""
     if os.name == 'nt':
+        if not os.path.lexists(path):   # nothing to refuse: a kit that needs no settings runs on its defaults
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
         raise MachineFileError(f'{path}: not read on Windows, where its owner and permission checks do not exist yet')
     parts = path.split('/')
     if not os.path.isabs(path) or not parts[-1] or any(p in ('.', '..') for p in parts):

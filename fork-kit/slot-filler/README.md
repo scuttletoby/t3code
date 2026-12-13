@@ -1137,6 +1137,22 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   head, not on main or any tag) is in a tag's old series by patch-id or by author, date and subject (fork #43: a
   PR from a series older than every tag). A series' patch-ids are kept in `<stateDir>/catch-up-series/<tip>.json`
   (the first time fetches its blobs: a minute or two per tag).
+- **Run cap (#1858):** each push starts CI runs, and a catch-up can push most open PRs at once. Before the first push of
+  a run, two small runs-list calls count the runs the repository started in the last 10 minutes and the last hour, of
+  every workflow and every event (GitHub blocks a whole repository's Actions for its compute, not one workflow's). A
+  run pushes only while fewer than `maxRunsPer10Minutes` (1 to 100, default 20) were created in the last 10 minutes and
+  fewer than `maxRunsPerHour` (1 to 100, default 100) in the last hour. Each push of its own counts as 5 runs (a push
+  starts 4 to 5), so on a quiet repository a run pushes 4 PRs, not all of them. The other PRs are held for a later
+  run. The count includes runs this tool did not start, so set the caps above the repository's normal rate.
+- **A hold is never silent and never endless.** Each run logs one line, and `catch-up-rebase --status` prints it: how
+  many PRs are held and which, the counts and how long the oldest has waited. When room opens, the PR held longest goes
+  first. A PR held for `maxHoldMinutes` (1 to 1440, default 30) is pushed although the cap is reached, at most one a run
+  and only when the cap left the run no room at all, and the log says so. So on a repository that never drops under the
+  cap this adds at most 12 pushes an hour (a run every 5 minutes), and with several PRs held each next one waits 5
+  minutes more. A count that fails holds the PRs like a reached cap, says so in the same line, and has the same longest
+  hold. A held PR keeps its catch-up pending past `pendingHours`, so it is not dropped.
+- **`--pr` skips the run cap.** It is one PR, and a merge may wait for it, so it is pushed at once and the log says that
+  it did not ask the cap. Its runs count toward the totals the next timer run reads.
 - **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
   On a MERGEABLE PR it acts only when the head carries an old series (a writer merged the rewritten main into the
   old branch): with the current main in it, one commit on main with the same tree; after an older main (main moved
@@ -1146,9 +1162,12 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.
+  Exit 3 prints the last log line (why nothing was done) to stderr.
   `--dry-run` logs what it would do and changes nothing (it fetches no blobs for the content check either).
   A failing run (exit 1, "refused" or "stopped") prints its reason to stderr as well as to the log.
-- **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
+- **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off. The run cap's keys are in a
+  top-level `runCap` block beside it (`"runCap": { "maxRunsPer10Minutes": 20, "maxRunsPerHour": 100, "maxHoldMinutes": 30 }`),
+  each optional; another key or a value out of range is refused (exit 1, nothing pushed).
 
 ```json
 "catchUp": {
@@ -1172,6 +1191,17 @@ per head and main (a later catch-up looks at the same head again), the state wri
 while GitHub still calls it CONFLICTING (the comment's marker stops a second one),
 a queue item already in the queue or `started/` is not written again, an old tag on a first run or of a newly watched
 prefix is only noted, a
-broken state file is refused and kept. Pushing needs the user's git credentials for the repository (as a
+broken state file is refused and kept.
+
+| The run cap meets                    | What happens                                                                                        |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| A second run                         | it counts again from GitHub; only since when each PR is held is kept (`held` in `catch-up.json`)    |
+| A run stopped half-way               | each hold is written at once, so no waiting time is lost; pushed PRs are recorded as before         |
+| A config without the run cap's keys  | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                |
+| A state file from before the run cap | no PR is held yet: a hold starts now                                                                |
+| An empty run list                    | full room                                                                                           |
+| A GitHub error on the count          | the PRs are held, the line says why, the next run asks again; after `maxHoldMinutes` one a run goes |
+
+Pushing needs the user's git credentials for the repository (as a
 writer's push). Units: a user service `/usr/bin/python3 -I -B <path>/bin/catch-up-rebase --config <config>`
 (`Type=oneshot`) and a timer with `OnUnitActiveSec=5min`. Tests: `tests/catch-up.test.py`.
