@@ -12,7 +12,8 @@ was last saved off it.
   `complete` is `true` only when nothing is stale or unknown.
 - **An interrupted batch ends with the same report.** The report holds no times and nothing about which run did what.
   Resumed after any stop, it has the same bytes as a run that never stopped, as long as the checks give the same
-  outcomes.
+  outcomes and the checkout is as it was. An edit that a stopped command left is refused, not checked
+  ([The command](#the-command)).
 - **Bounded scratch.** Each part gets an empty folder with a size limit, removed when the part ends, also on a
   cancel. What a killed run left is removed by the next run on that machine.
 
@@ -76,8 +77,9 @@ folder that stays on the machine instead, if no untrusted job runs there.
 | `settled`, `surviving`, `stale`, `unknown` | the number of cases in each group; together they are all cases of the config |
 
 The step exits 0 when the batch is complete (a surviving case is a number to read, not a failure), 1 when cases are
-stale or unknown, 2 for a bad config or a state that cannot be written, 75 when another run, or the command a killed
-run left, holds the state, and 128+N when signal N stopped it. After a 2 or 75 the outputs are empty.
+stale or unknown, 2 for a bad config, a state that cannot be written or a checkout that a stopped command left changed,
+75 when another run holds the state folder or the checkout, and 128+N when signal N stopped it. After a 2 or 75 the
+outputs are empty and there is no report: a run removes the report of an earlier one when it starts.
 
 ## The config
 
@@ -128,21 +130,34 @@ It runs once per part, in the working directory, with these variables:
 
 The result is taken only when the command exits 0, names no case it was not asked for, and none of the six versions
 changed while it ran. A command that edits the checkout must put it back, or its part is refused and no later part
-starts. A case it leaves out, or gives a word `outcomes` does not name, is asked again by the next run; its other cases
+starts.
+
+**A command that edits the checkout must also put it back on SIGTERM.** A stop, a limit, or the next run after a SIGKILL
+ends it with SIGTERM and, 2 seconds later, SIGKILL. SIGTERM skips a Python `finally`, so handle the signal. When an edit
+is left all the same, every later run and `status` in that checkout exits 2 and names the files, until they are as they
+were or as in the commit that is checked out (`actions/checkout` does that by default). The tool restores nothing itself.
+It knows from `.resumable-batch-running.json`, at the root of the checkout from a run's first command to its end; if the
+files are right as they are, delete it.
+
+A case the command leaves out, or gives a word `outcomes` does not name, is asked again by the next run; its other cases
 are kept. Details of a surviving case are in the report.
 
 Processes the command leaves in its process group are ended with it. One that starts a session of its own is not found.
-After a SIGKILL of the tool its command goes on alone: the state and the scratch stay held until it has ended. A process
-the command started without handing on its open files (Python's `subprocess` does not) holds neither. Only scratch under
-`TMPDIR` is bounded and removed.
+After a SIGKILL of the tool its command goes on alone, and the state, the checkout and the scratch stay held until the
+next run ends it. A process the command started without handing on its open files (Python's `subprocess` does not) holds
+none of them. Only scratch under `TMPDIR` is bounded and removed.
 
 ## When it runs again, stops half-way, or meets old state
 
 - **Runs again:** a complete batch starts no command and writes the same report.
 - **Stops half-way:** SIGTERM and SIGINT end the running part, remove its scratch and still write the report (the rest
-  is unknown). After a SIGKILL the killed run's command may still be at work in the checkout: until it has ended, a new
-  run starts nothing and exits 75. The run after that removes the scratch. A finished part is written under a temporary
-  name and renamed, so it is whole or not there.
+  is unknown). After a SIGKILL the killed run's command may still be at work, or hang, in the checkout. The next run
+  finds it through `/proc`, sees that its run is dead, ends it, and goes on from the finished parts. It is never ended
+  while its run is alive: then the new run exits 75. It also exits 75 when it cannot see or end who holds the lock
+  (another user, another container). A finished part is written under a temporary name and renamed, so it is whole or
+  not there.
+- **Copied state:** a run holds the checkout too (the git checkout around the working directory, else that directory), so
+  state in another folder does not let two runs work in one checkout, and neither can two batches.
 - **Old or empty state:** no folder means every case is unknown. A stored file that is cut, empty or of another format
   costs only its own part. Results of parts the config no longer has are kept and not counted; delete the state folder
   to drop them, but not while a run or a killed run's command is at work. A `.lock` file that was left behind, also by
