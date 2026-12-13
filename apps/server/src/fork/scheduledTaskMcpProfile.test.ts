@@ -725,12 +725,31 @@ const SCHEDULES = [
 ] as const;
 
 /** Moves the clock to a second after the task's next run time and runs the scheduler's pass. */
+/** The task's whole stored row, to tell when a run wrote it. */
+const storedRow = (id: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return JSON.stringify(yield* sql`SELECT * FROM scheduled_tasks WHERE task_id = ${id}`);
+  }).pipe(Effect.orDie);
+
+/**
+ * A pass starts its due runs and does not wait for them; on a loaded runner a run takes more than
+ * one settle, so this waits until the run recorded itself in the task's row.
+ */
+const runRecorded = (id: string, before: string) =>
+  settleUntil(
+    storedRow(id).pipe(Effect.map((now) => now !== before)),
+    `a run of ${id} recorded`,
+  ).pipe(Effect.andThen(settle));
+
 const passAtNextRun = (world: World, id: string) =>
   Effect.gen(function* () {
+    const before = yield* storedRow(id);
     const next = (yield* row(id))?.next_run_at ?? null;
     if (next !== null) yield* TestClock.setTime(Date.parse(next) + 1_000);
     yield* world.job!;
-    yield* settle;
+    // With no next time nothing is due: there is no run to wait for.
+    yield* next === null ? settle : runRecorded(id, before);
   });
 
 it.effect.each(SCHEDULES)(
@@ -891,9 +910,10 @@ it.effect("a run refused by the slot gate, then by its MCP profile: one note, th
           yield* serverSettings.updateSettings({
             projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: "wider" } },
           } as never);
+          const beforeRefusal = yield* storedRow("task:gated");
           yield* TestClock.adjust("5 seconds");
           yield* world.job!;
-          yield* settle;
+          yield* runRecorded("task:gated", beforeRefusal);
           const refused = yield* row("task:gated");
           expect(refused).toMatchObject({ last_run_status: "failed", run_count: 0 });
           expect(refused?.last_run_error).toContain(
@@ -953,8 +973,8 @@ const settle = Effect.forEach(
  * Runs `step` (a settle by default) until `done` holds: forked work on a loaded machine can take
  * more than one settle, so a test waits for the state it needs instead of a fixed number of steps.
  */
-const settleUntil = (
-  done: Effect.Effect<boolean>,
+const settleUntil = <R = never>(
+  done: Effect.Effect<boolean, never, R>,
   label: string,
   step: Effect.Effect<void> = settle,
 ) =>
