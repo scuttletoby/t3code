@@ -17,6 +17,7 @@ Every kit follows the same pattern:
 | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [adopt](adopt/README.md)                       | `fork-adopt`: project index and starter CI, GitHub setup plans and apply, verified fork CI pin updates, and kickoff audit, no installer                                                                                                                                                                                           |
 | [agent-guards](agent-guards/README.md)         | Claude Code hooks that guard every agent on a machine: no disabling Actions, no piped capacity check, a memory index in budget, no stop with a background command, agent slots (Linux)                                                                                                                                            |
+| [blind-review](blind-review/README.md)         | `blind-review`: blind case packs from view folders (opaque ids, names, metadata and order stripped, clean controls, held-back cases apart), one HTML answer form per pack, scoring against a sealed key per reviewer kind; never calls a model; no installer, used from a checkout                                                |
 | [blindspot](blindspot/README.md)               | The blind-spot explorer's findings (repeated manual work, copies, waste, feedback loops) with evidence: `blindspot check` for their format, `blindspot file` files each new one once, within a budget, or notes a quiet run; no installer                                                                                         |
 | [checkout-cleanup](checkout-cleanup/README.md) | `checkout-cleanup`: delete agent worktrees and clones that are over, clean and pushed, once a day, and warn on low disk; no root (Linux, WSL, macOS, Windows)                                                                                                                                                                     |
 | [ci-lane](ci-lane/README.md)                   | `ci-lane`: the own CI lane in shadow: runs the fork's own tests of trusted heads on fleet machines from the shared plan file, posts one non-required check per head, compares with Actions (parity report); timer every 2 minutes, off until a user enables it (Linux, systemd)                                                   |
@@ -50,9 +51,9 @@ bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive,
 update-policy kits.
 
 [review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
-[placement-facts](placement-facts/README.md), [claude-settings](claude-settings/README.md) and
-[matched-views](matched-views/README.md) have no installer: review
+[placement-facts](placement-facts/README.md), [claude-settings](claude-settings/README.md),
+[matched-views](matched-views/README.md) and [blind-review](blind-review/README.md) have no installer: review
 is a skill, docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports;
 adopt is one command run from a checkout; toolfit is a skill and the checker of the report it writes, also used from a
-checkout; placement-facts holds example scripts a person copies and edits; claude-settings and matched-views are commands run from a
+checkout; placement-facts holds example scripts a person copies and edits; claude-settings, matched-views and blind-review are commands run from a
 checkout. [checkout-cleanup](checkout-cleanup/README.md) has its own installer for one user, without root.
