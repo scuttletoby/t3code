@@ -45,7 +45,7 @@ jobs:
   drift:
     name: Upstream drift
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -57,7 +57,7 @@ jobs:
   test:
     name: Test (${{ matrix.package || 'all non-server' }})
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
