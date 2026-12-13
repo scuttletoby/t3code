@@ -1,7 +1,14 @@
 {
-  "why": "t3_environment_read returns this machine's facts beside upstream's fields, for an agent choosing a machine (placement design row P3, facts out): hostResources (CPU, cores, memory; the result field of upstream PR #34293, closed there unmerged) and the fork's placement (declared labels, and running agents, slots free and the memory floor read from the agent slot gate's status, or available false with a reason when the gate cannot be read), all from fork/environmentFacts.ts. A linked machine's read is forwarded as before and returns that machine's facts.",
+  "why": "t3_environment_read returns this machine's facts beside upstream's fields, for an agent choosing a machine (placement design row P3, facts out): hostResources (CPU, cores, memory; the result field of upstream PR #34293, closed there unmerged) and the fork's placement (declared labels, and running agents, slots free and the memory floor read from the agent slot gate's status, or available false with a reason when the gate cannot be read), all from fork/environmentFacts.ts. A linked machine's read is forwarded as before and returns that machine's facts. Announced, stored secrets keep their destination (fork issue 1569, item 1): t3_mcp_server_update keeps a { stored: true } env, header or OAuth client secret only for the transport it was stored for, so an agent could point a server at another URL, or another command or args, and keep its secret. apps/server/src/fork/mcpSecretKeep.ts refuses a stored value when the update changes the http URL, or the stdio command or args, of the entry it was stored for (the environment's entry, or the project's own for a project update); a new secretRef or a plain value is fine, as is a stored value with the same destination. One import and one line in mcpServerConfig right after it reads the existing transport, before any secretRef is used, so it covers the environment and the project path.",
   "added": [
     "import * as EnvironmentFacts from \"../../../fork/environmentFacts.ts\"; // Fork (P3): facts out",
     "...(yield* EnvironmentFacts.read), // Fork (P3): facts out"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-13",
+    "added": [
+      "import * as McpSecretKeep from \"../../../fork/mcpSecretKeep.ts\"; // Fork: stored secrets keep their destination",
+      "yield* McpSecretKeep.refuseMoved(server, transport, invalid); // Fork: stored secrets keep their destination"
+    ]
+  }
 }
