@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "run": ["python3", "-B", "mutate.py"],
+  "key": {
+    "source": { "files": ["shop.py"] },
+    "tests": { "files": ["shop_checks.py"] },
+    "inputs": { "files": ["mutants.json"] },
+    "runtime": { "command": ["python3", "--version"] },
+    "tool": { "files": ["mutate.py"] },
+    "rubric": { "value": "none" }
+  },
+  "outcomes": { "killed": "settled", "survived": "surviving" },
+  "scratch_mb": 64,
+  "part_minutes": 5,
+  "parts": [
+    { "id": "clamp", "cases": ["low-flipped", "high-flipped"] },
+    { "id": "price", "cases": ["times-to-plus", "ten-left-out", "discount-added"] }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "run": ["python3", "review.py"],
+  "key": {
+    "source": { "value": "none" },
+    "tests": { "value": "none" },
+    "inputs": { "value": "each part names its own file" },
+    "runtime": { "value": "any" },
+    "tool": { "files": ["review.py"] },
+    "rubric": { "files": ["rubric.json"] }
+  },
+  "outcomes": { "accepted": "settled", "flagged": "surviving" },
+  "parts": [
+    {
+      "id": "a",
+      "cases": ["a1", "a2", "a3"],
+      "key": { "inputs": { "files": ["sentences-a.json"] } }
+    },
+    { "id": "b", "cases": ["b1", "b2"], "key": { "inputs": { "files": ["sentences-b.json"] } } }
+  ]
+}
