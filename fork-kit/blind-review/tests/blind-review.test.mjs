@@ -10,6 +10,7 @@ import * as NodeZlib from "node:zlib";
 
 import { encodePng } from "../../matched-views/lib/png.mjs";
 import { build, loadCases, score } from "../blind-review.mjs";
+import { openPage, Storage } from "./fake-page.mjs";
 
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const TOOL = NodePath.join(HERE, "..", "blind-review.mjs");
@@ -341,3 +342,141 @@ NodeTest.test("no answers gives an honest empty score; no cases is refused, not 
   NodeAssert.match(b.stderr, /no cases/);
   NodeAssert.equal(NodeFS.existsSync(empty.out), false);
 });
+
+// The form, run under fake-page.mjs: what a reviewer sees when the page opens in a browser another reviewer used.
+const formOf = (ws, set = "calibration") =>
+  NodeFS.readFileSync(NodePath.join(ws.out, set, "form.html"), "utf8");
+function startAs(page, kind, label) {
+  const k = page.all("input[name=kind]").find((r) => r.value === kind);
+  k.checked = true;
+  k.dispatch("change");
+  const l = page.byId("label");
+  l.value = label;
+  l.dispatch("input");
+  page.byId("start")?.dispatch("click");
+}
+const caseTexts = (page) => page.all("textarea").filter((t) => t.id !== "json");
+function answerFirst(page, verdict, text) {
+  const radios = page.all("input").filter((r) => r.attrs.name?.startsWith("v-"));
+  const r = radios.find((x) => x.value === verdict);
+  r.checked = true;
+  r.dispatch("change");
+  const t = caseTexts(page)[0];
+  t.value = text;
+  t.dispatch("input");
+}
+const shown = (page) => ({
+  kind: page.all("input[name=kind]").find((r) => r.checked)?.value ?? null,
+  label: page.byId("label").value,
+  verdicts: page.all("input").filter((r) => r.attrs.name?.startsWith("v-") && r.checked).length,
+  texts: caseTexts(page)
+    .map((t) => t.value)
+    .filter(Boolean),
+});
+const EMPTY = { kind: null, label: "", verdicts: 0, texts: [] };
+
+NodeTest.test(
+  "the form's draft is one reviewer's: a reload keeps it, the next reviewer starts empty",
+  () => {
+    const ws = workspace();
+    buildWs(ws);
+    const html = formOf(ws);
+    const localStorage = new Storage(); // one browser
+    const tabA = new Storage();
+    const a = openPage(html, { localStorage, sessionStorage: tabA });
+    startAs(a, "model", "A");
+    answerFirst(a, "defect", "a-secret-note");
+    const mine = { kind: "model", label: "A", verdicts: 1, texts: ["a-secret-note"] };
+    // Reload of the same tab: the same reviewer's draft is back.
+    NodeAssert.deepEqual(shown(openPage(html, { localStorage, sessionStorage: tabA })), mine);
+
+    // The next reviewer opens the same file in the same browser: nothing of A's is filled in or saved.
+    const b = openPage(html, { localStorage, sessionStorage: new Storage() });
+    NodeAssert.deepEqual(shown(b), EMPTY);
+    startAs(b, "person", "B");
+    NodeAssert.deepEqual(shown(b), { ...EMPTY, kind: "person", label: "B" });
+    b.byId("save").dispatch("click");
+    const [saved] = b.saved();
+    NodeAssert.ok(!saved.text.includes("a-secret-note"));
+    const doc = JSON.parse(saved.text);
+    NodeAssert.deepEqual(doc.reviewer, { kind: "person", label: "B" });
+    NodeAssert.ok(doc.answers.every((x) => x.verdict === null));
+
+    // A, back in a new tab, resumes by giving the same reviewer kind and label.
+    const a2 = openPage(html, { localStorage, sessionStorage: new Storage() });
+    NodeAssert.deepEqual(shown(a2), EMPTY);
+    startAs(a2, "model", "A");
+    NodeAssert.deepEqual(shown(a2), mine);
+    // "Start a new review" clears it: from then on nobody gets A's answers, not even under A's label.
+    a2.byId("new").dispatch("click");
+    NodeAssert.equal(a2.confirms.length, 1);
+    NodeAssert.deepEqual(shown(a2), EMPTY);
+    const a3 = openPage(html, { localStorage, sessionStorage: new Storage() });
+    startAs(a3, "model", "A");
+    NodeAssert.deepEqual(shown(a3), { ...mine, verdicts: 0, texts: [] });
+    NodeAssert.ok([...localStorage.map.values()].every((v) => !v.includes("a-secret-note")));
+  },
+);
+
+NodeTest.test(
+  "the form: a label is required, saving again is the same review, an old or broken draft starts empty",
+  () => {
+    const ws = workspace();
+    buildWs(ws);
+    const html = formOf(ws);
+    const pack = packOf(ws, "calibration");
+    const localStorage = new Storage();
+    // A draft from the first version of the form, shared by everyone who used this browser, is dropped unread.
+    const old = {
+      kind: "model",
+      label: "X",
+      answers: { [pack.cases[0].id]: { verdict: "defect", standsOut: "old-x" } },
+    };
+    localStorage.setItem(`blind-review:${pack.pack}`, JSON.stringify(old));
+    const p = openPage(html, { localStorage, sessionStorage: new Storage() });
+    NodeAssert.deepEqual(shown(p), EMPTY);
+    NodeAssert.equal(localStorage.getItem(`blind-review:${pack.pack}`), null);
+    // No label: not started, nothing saved.
+    startAs(p, "person", "  ");
+    p.byId("save").dispatch("click");
+    NodeAssert.equal(p.saved().length, 0);
+    NodeAssert.equal(caseTexts(p).length, 0);
+    // A broken draft under this reviewer's own name (another format, values out of range) starts clean, no crash.
+    localStorage.map.clear();
+    const q = openPage(html, { localStorage, sessionStorage: new Storage() });
+    startAs(q, "person", "R1");
+    answerFirst(q, "none", "first");
+    const draftKey = [...localStorage.map.keys()].find((k) => k.includes(":draft:"));
+    const broken = JSON.parse(localStorage.getItem(draftKey));
+    broken.answers[pack.cases[0].id] = {
+      verdict: "bogus",
+      standsOut: 7,
+      box: { x: -1, y: 0, w: 999, h: 1 },
+    };
+    localStorage.setItem(draftKey, JSON.stringify(broken));
+    const r = openPage(html, { localStorage, sessionStorage: new Storage() });
+    startAs(r, "person", "R1");
+    NodeAssert.deepEqual(shown(r), { ...EMPTY, kind: "person", label: "R1" });
+    r.byId("save").dispatch("click");
+    const first = JSON.parse(r.saved()[0].text);
+    NodeAssert.deepEqual(first.answers[0], {
+      case: pack.cases[0].id,
+      verdict: null,
+      standsOut: "",
+      next: "",
+      detail: "",
+      box: null,
+    });
+    // Saving again is the same review (same session), one save later.
+    answerFirst(r, "defect", "second");
+    r.byId("save").dispatch("click");
+    const second = JSON.parse(r.saved()[1].text);
+    NodeAssert.equal(second.session, first.session);
+    NodeAssert.deepEqual([first.saved, second.saved], [1, 2]);
+    NodeAssert.equal(r.saved()[1].name, r.saved()[0].name);
+    localStorage.setItem(draftKey, "{not json");
+    const s = openPage(html, { localStorage, sessionStorage: new Storage() });
+    startAs(s, "person", "R1");
+    NodeAssert.deepEqual(shown(s), { ...EMPTY, kind: "person", label: "R1" });
+  },
+);
