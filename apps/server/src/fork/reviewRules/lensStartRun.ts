@@ -161,6 +161,12 @@ export interface LensStartWorld {
     readonly number: number;
     readonly head: string;
     readonly checks: ReadonlyArray<string>;
+    /**
+     * The repo and its host when the project has no remote (`reviewRulesRepo`): the wait cannot read them from the
+     * project. Absent: the project's remote gives both.
+     */
+    readonly repository?: string;
+    readonly host?: string;
   }) => Effect.Effect<WaitForCiAnswer>;
   /**
    * Whether an earlier answer already gave the owner line of a waiting lens (key: repository, pull request, head,

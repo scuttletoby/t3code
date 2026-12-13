@@ -65,7 +65,12 @@ const scope: McpInvocationContext.McpInvocationScope = {
 };
 
 /** A lens_start server whose world reads a made-up pull request; records what it was asked. */
-const fakeServer = (started: Array<unknown>, scopes: Array<unknown>) =>
+const fakeServer = (
+  started: Array<unknown>,
+  scopes: Array<unknown>,
+  /** What the world adds to its CI wait (lensStartServer: a `reviewRulesRepo` with no remote). */
+  ciNamed: { repository: string; host: string } | {} = {},
+) =>
   ({
     waitForCiAction: "lens_start",
     startInRequest: (given: unknown) => {
@@ -95,7 +100,9 @@ const fakeServer = (started: Array<unknown>, scopes: Array<unknown>) =>
         children: { list: Effect.succeed([]), add: () => Effect.void },
         childRunning: () => Effect.succeed(false),
         start: args.start,
-        ...(args.waitForCi === undefined ? {} : { waitForCi: args.waitForCi }),
+        ...(args.waitForCi === undefined
+          ? {}
+          : { waitForCi: (ask) => args.waitForCi!({ ...ask, ...ciNamed }) }),
       } satisfies LensStartWorld),
   }) as unknown as LensStartServer;
 
@@ -130,29 +137,40 @@ const run = (
 
 it.effect("afterCi: the wait is registered as the caller, narrowed and carrying the action", () =>
   Effect.gen(function* () {
-    const asked: Array<unknown> = [];
-    const started: Array<unknown> = [];
-    const result = yield* run(
-      (request) =>
-        Effect.sync(() => {
-          asked.push(request);
-          return { state: "waiting", waitId: "w_aaaaaaaaaa", deadlineAt: "x", next: "" };
-        }),
-      fakeServer(started, []),
-      { pr: 7, afterCi: true },
-    );
-    assert.strictEqual(result.state, "waiting");
-    assert.strictEqual(result.waitId, "w_aaaaaaaaaa");
-    assert.deepStrictEqual(started, []);
-    assert.deepStrictEqual(asked, [
-      {
-        threadId: THREAD,
-        projectId: PROJECT,
-        input: { kind: "pr", pr: { number: 7 }, note: "lens_start #7 after CI" },
-        narrow: { checks: ["ci-result"], head: HEAD },
-        action: "lens_start",
-      },
-    ]);
+    const named = { repository: "code-owner/code", host: "github.com" };
+    // A remote gives the wait its repo; a `reviewRulesRepo` with no remote is named, with its host.
+    for (const [ciNamed, pr, narrow] of [
+      [{}, { number: 7 }, { checks: ["ci-result"], head: HEAD }],
+      [
+        named,
+        { number: 7, repository: named.repository },
+        { checks: ["ci-result"], head: HEAD, host: named.host },
+      ],
+    ] as const) {
+      const asked: Array<unknown> = [];
+      const started: Array<unknown> = [];
+      const result = yield* run(
+        (request) =>
+          Effect.sync(() => {
+            asked.push(request);
+            return { state: "waiting", waitId: "w_aaaaaaaaaa", deadlineAt: "x", next: "" };
+          }),
+        fakeServer(started, [], ciNamed),
+        { pr: 7, afterCi: true },
+      );
+      assert.strictEqual(result.state, "waiting");
+      assert.strictEqual(result.waitId, "w_aaaaaaaaaa");
+      assert.deepStrictEqual(started, []);
+      assert.deepStrictEqual(asked, [
+        {
+          threadId: THREAD,
+          projectId: PROJECT,
+          input: { kind: "pr", pr, note: "lens_start #7 after CI" },
+          narrow,
+          action: "lens_start",
+        },
+      ]);
+    }
   }),
 );
 
