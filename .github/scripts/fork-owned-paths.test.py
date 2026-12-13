@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 import yaml
 
@@ -314,13 +315,25 @@ def typecheck_gate(detect):
         out = pathlib.Path(tmp, "out")
         subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", steps["typecheck_gate"]["run"]],
                        check=True, env={"PATH": os.environ["PATH"], "DETECTED": json.dumps(detect), "GITHUB_OUTPUT": str(out)})
-        return dict(l.split("=", 1) for l in out.read_text().split())
+        return dict(l.split("=", 1) for l in out.read_text().splitlines())
 
 
 check("workflow: the typecheck gate is the detector's, else (upstream's detector after #53461) its build gate",
-      typecheck_gate({"typecheck": "false", "build": "true"}) == {"typecheck": "false"}
-      and typecheck_gate({"build": "true"}) == {"typecheck": "true"} and typecheck_gate({"build": "false"}) == {"typecheck": "false"},
-      steps["typecheck_gate"]["run"])
+      typecheck_gate({"typecheck": "false", "build": "true"})["typecheck"] == "false"
+      and typecheck_gate({"build": "true"})["typecheck"] == "true" and typecheck_gate({"build": "false"})["typecheck"] == "false"
+      and typecheck_gate({})["typecheck"] == "", steps["typecheck_gate"]["run"])
+# Its `gates` (the routing's and the cheap tier's fallback) are the detector's with that gate, as the script's gates().
+OLD_DETECT = {"typecheck": "false", "build": "true", "test": "true", "test_packages": "@t3tools/evals @t3tools/scripts"}
+NEW_DETECT = {k: v for k, v in OLD_DETECT.items() if k != "typecheck"}
+check("workflow: ... and its gates JSON: an old detector's outputs as they are, a new one's with typecheck = build",
+      json.loads(typecheck_gate(OLD_DETECT)["gates"]) == OLD_DETECT
+      and json.loads(typecheck_gate(NEW_DETECT)["gates"]) == {**NEW_DETECT, "typecheck": "true"}
+      and json.loads(typecheck_gate({**NEW_DETECT, "build": "false"})["gates"])["typecheck"] == "false"
+      and json.loads(typecheck_gate({})["gates"]) == {}, steps["typecheck_gate"]["run"])
+check("workflow: ... the same answer as the script's gates()",
+      all(json.loads(typecheck_gate(d)["gates"]) == node("console.log(JSON.stringify(require(process.argv[1]).gates(JSON.parse(process.argv[2]))))",
+                                                         json.dumps(d))
+          for d in (OLD_DETECT, NEW_DETECT, {})), "gates()")
 
 
 def fork_step(fork_only_out, detect, changed=""):
@@ -388,10 +401,19 @@ release = outputs(ctx("workflow_call", release=True, detect={}))
 check("workflow: a release run keeps every gate true", all(release.get(g) == "true" for g in UPSTREAM_GATES if g != "test_packages"),
       json.dumps(release))
 route_gates = steps.get("route", {}).get("env", {}).get("GATES", "")
-check("workflow: the runner routing gets the cheap tier's gates, else the fork_only step's, whenever they printed them",
+check("workflow: the runner routing gets the cheap tier's gates, else the fork_only step's, whenever they printed them, "
+      "else the detector's with the typecheck gate",
       route_gates == "${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || "
-                     "steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}",
+                     "steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}",
       route_gates)
+cheap_gates = steps.get("cheap", {}).get("env", {}).get("GATES", "")
+check("workflow: the cheap tier starts from the fork_only step's gates, whenever it printed them, else the same fallback",
+      cheap_gates == "${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}",
+      cheap_gates)
+check("workflow: ... both run whenever the typecheck gate step does (it holds their fallback)",
+      steps["typecheck_gate"].get("if") == "inputs.ref == ''"
+      and all(steps[s].get("if", "").startswith("inputs.ref == '' ") for s in ("cheap", "route"))
+      and order.index("detect") < order.index("typecheck_gate") < order.index("cheap") < order.index("route"), str(order))
 check("workflow: ... which it does exactly when it prints typecheck (with every other gate)",
       "typecheck" in UPSTREAM_GATES and runs_everything(["fork_only=false"]), route_gates)
 
@@ -586,6 +608,58 @@ check("result: ... but Test Server skipped while its gate is true fails", code !
 code, text = result_run({**NARROW_SERVER, "test_server": "false"}, narrow_skipped | {"test_server"})
 check("result: Test Server skipped by its job gate passes, with its reason",
       code == 0 and "affects nothing t3" in text, text[-600:])
+
+
+# --- Lint's Check and Build's Typecheck on trees from before and after upstream #53461 -------------------------------
+def step_named(job, name):
+    return next(s for s in jobs[job]["steps"] if s.get("name") == name)
+
+
+def run_check_steps(package_json, stub_exit=0):
+    """Lint's Check and Build's Start typecheck, run as Actions runs them in a tree with this package.json (text), with
+    vp, vpr and python3 stubbed. Returns (Lint's exit, the commands it ran, Build's typecheck status, the commands)."""
+    with tempfile.TemporaryDirectory(prefix="fork-owned-paths-check-") as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "bin").mkdir()
+        for name, body in (("vp", f'echo "vp $*" >> "$CALLS"; exit {stub_exit}'),
+                           ("vpr", f'echo "vpr $*" >> "$CALLS"; exit {stub_exit}'), ("python3", "exit 0")):
+            stub = tmp / "bin" / name   # python3: Build's failed-task report (fork-typecheck-failures.py), not read here
+            stub.write_text(f"#!/bin/bash\n{body}\n")
+            stub.chmod(0o755)
+        (tmp / "package.json").write_text(package_json)
+        env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "HOME": str(tmp)}
+        found = []
+        for job, name in (("lint", "Check"), ("build", "Start typecheck")):
+            calls = tmp / f"calls-{job}"
+            r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step_named(job, name)["run"]],
+                               cwd=tmp, env={**env, "CALLS": str(calls)}, capture_output=True, text=True, timeout=30)
+            if job == "build":
+                status = tmp / "typecheck-status"
+                for _ in range(300):
+                    if status.exists() and status.read_text().strip():
+                        break
+                    time.sleep(0.1)
+                code = int(status.read_text())
+            else:
+                code = r.returncode
+            found += [code, calls.read_text().splitlines() if calls.exists() else []]
+        return tuple(found)
+
+
+OLD_PACKAGE = json.dumps({"scripts": {"typecheck": "vp run -r typecheck", "check": "vp check"}})
+NEW_PACKAGE = json.dumps({"scripts": {"check": "effect-tsgo vp check"}})
+check("check: an old tree (a typecheck script) lints with `vp check` and type checks in Build with `vpr typecheck`",
+      run_check_steps(OLD_PACKAGE) == (0, ["vp check"], 0, ["vpr typecheck"]), str(run_check_steps(OLD_PACKAGE)))
+check("check: ... and Build fails when that type check fails",
+      run_check_steps(OLD_PACKAGE, 3)[2:] == (3, ["vpr typecheck"]), str(run_check_steps(OLD_PACKAGE, 3)))
+check("check: a new tree (no typecheck script) type checks in Lint with `vpr check`; Build's Typecheck passes",
+      run_check_steps(NEW_PACKAGE) == (0, ["vpr check"], 0, []), str(run_check_steps(NEW_PACKAGE)))
+check("check: ... and Lint fails when that check fails",
+      run_check_steps(NEW_PACKAGE, 3)[:2] == (3, ["vpr check"]), str(run_check_steps(NEW_PACKAGE, 3)))
+bad = run_check_steps("{ not json")
+check("check: a package.json jq cannot read fails both steps and runs neither check (not read as 'no script')",
+      bad[0] != 0 and bad[1] == [] and bad[2] != 0 and bad[3] == [],
+      str(bad))
 
 print(f"\n{len(failures)} failed" if failures else f"\nall passed: {len(oks)} ok, 0 skipped")
 sys.exit(1 if failures else 0)
