@@ -92,12 +92,103 @@ def read_text(path, what):
         raise Problem(f'{what} {path} is not UTF-8 text') from None
 
 
-def _runner_problem(v, where, forbidden):
-    if not isinstance(v, dict) or set(v) != {'model', 'effort'} or not all(isinstance(x, str) and x for x in v.values()):
+DRIVER_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
+EFFORT_OPTION_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_./-]{0,63}$')
+_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
+_RUNNER_BASE_KEYS = frozenset({'model', 'effort', 'driver', 'effort_option'})
+_RUNNER_KEYS = _RUNNER_BASE_KEYS | {'fallback'}
+
+
+def _is_trimmed_nonempty(v):
+    return isinstance(v, str) and bool(v) and v == v.strip() and not _CTRL_RE.search(v)
+
+
+def _runner_identity(r):
+    return (r.get('driver'), r['model'], r['effort'], r.get('effort_option', 'effort'))
+
+
+def _runner_problem(v, where, forbidden, allow_fallback=True):
+    allowed = _RUNNER_KEYS if allow_fallback else _RUNNER_BASE_KEYS
+    if not isinstance(v, dict) or not ({'model', 'effort'} <= set(v) <= allowed):
+        extra = ', optional "driver", "effort_option"' + (', "fallback"' if allow_fallback else '')
+        return f'{where} must be {{"model": "<model id>", "effort": "<effort>"}} ({extra.lstrip(", ")})'
+    if not _is_trimmed_nonempty(v['model']) or not _is_trimmed_nonempty(v['effort']):
         return f'{where} must be {{"model": "<model id>", "effort": "<effort>"}}'
+    if 'driver' in v and not (isinstance(v['driver'], str) and DRIVER_RE.fullmatch(v['driver'])):
+        return f'{where}.driver must be a provider driver id'
+    if 'effort_option' in v and not (isinstance(v['effort_option'], str)
+                                     and EFFORT_OPTION_RE.fullmatch(v['effort_option'])):
+        return f'{where}.effort_option must be a reasoning option id (for example "thought_level")'
     if v['effort'] in forbidden:
         return f'{where} has effort {v["effort"]!r}, which forbidden_efforts lists'
+    if 'fallback' in v:
+        fb = v['fallback']
+        fb_problem = _runner_problem(fb, f'{where}.fallback', forbidden, allow_fallback=False)
+        if fb_problem:
+            return fb_problem
+        if _runner_identity(fb) == _runner_identity(v):
+            return f'{where}.fallback must differ from {where}'
     return None
+
+
+def _weight_runner_problems(v, where, forbidden):
+    if isinstance(v, list):
+        if not v:
+            return [f'{where} must be a runner or a non-empty list of runners']
+        return [_runner_problem(item, f'{where}[{i}]', forbidden) for i, item in enumerate(v)]
+    return [_runner_problem(v, where, forbidden)]
+
+
+def parse_settings(text, rel=SETTINGS):
+    """Parse kit settings JSON text over DEFAULTS. Problem for empty, non-JSON, non-object, unknown version/key or
+    invalid value (every problem named at once)."""
+    if not text.strip():
+        raise Problem(f'the kit settings {rel} are empty: write {{"version": {SETTINGS_VERSION}}} for the defaults, '
+                      f'or delete the file')
+    try:
+        raw = json.loads(text)
+    except ValueError as e:
+        raise Problem(f'the kit settings {rel} are not JSON: {e}') from None
+    if not isinstance(raw, dict):
+        raise Problem(f'the kit settings {rel} must be a JSON object')
+    ver = raw.get('version')
+    if isinstance(ver, bool) or ver != SETTINGS_VERSION:
+        newer = isinstance(ver, int) and not isinstance(ver, bool) and ver > SETTINGS_VERSION
+        raise Problem(f'the kit settings {rel} have version {json.dumps(ver)}; this kit reads version '
+                      f'{SETTINGS_VERSION}' + (': update the kit' if newer else ''))
+    problems = [f'unknown key {k!r} (known: {", ".join(DEFAULTS)})' for k in raw if k not in DEFAULTS]
+    s = {**DEFAULTS, **{k: v for k, v in raw.items() if k in DEFAULTS}}
+    forbidden = s['forbidden_efforts']
+    if not isinstance(forbidden, list) or not all(isinstance(x, str) for x in forbidden):
+        problems.append('forbidden_efforts must be a list of effort names')
+        forbidden = []
+    for key in ('runner', 'audit_runner'):
+        problems.append(_runner_problem(s[key], key, forbidden))
+    if not isinstance(s['lens_runners'], dict):
+        problems.append('lens_runners must be an object {"<lens name>": {"model", "effort"}}')
+    else:
+        problems += [_runner_problem(v, f'lens_runners.{k}', forbidden) for k, v in s['lens_runners'].items()]
+    if not isinstance(s['weight_runners'], dict):
+        problems.append('weight_runners must be an object {"<weight>": <runner or non-empty list of runners>}')
+    else:
+        # Per weight over the default, so a file that names only `light` keeps critical on high.
+        s['weight_runners'] = {**DEFAULTS['weight_runners'], **s['weight_runners']}
+        problems += [f'weight_runners has {k!r}, which is no weight ({", ".join(review_config.WEIGHTS)})'
+                     for k in s['weight_runners'] if k not in review_config.WEIGHTS]
+        problems += [p for k, v in s['weight_runners'].items()
+                     for p in _weight_runner_problems(v, f'weight_runners.{k}', forbidden)]
+    if not isinstance(s['queue_config'], str) or not s['queue_config']:
+        problems.append('queue_config must be the repo-relative path of the queue config')
+    if not (isinstance(s['lens_rounds'], int) and not isinstance(s['lens_rounds'], bool) and 1 <= s['lens_rounds'] <= 20):
+        problems.append('lens_rounds must be a whole number 1-20')
+    if not isinstance(s['minors'], str) or s['minors'] not in MINORS:
+        problems.append(f'minors must be one of {", ".join(MINORS)}')
+    if not isinstance(s['state_question'], str) or not 20 <= len(s['state_question'].strip()) <= 600:
+        problems.append('state_question must be text of 20-600 characters (it cannot be emptied)')
+    problems = [p for p in problems if p]
+    if problems:
+        raise Problem(f'the kit settings {rel}: ' + '; '.join(problems))
+    return s
 
 
 def load_settings(root, path=None, base=None):
@@ -118,51 +209,7 @@ def load_settings(root, path=None, base=None):
         if path:
             raise Problem(f'the kit settings {rel} do not exist (given with --settings)')
         return dict(DEFAULTS), f'no {rel}: the kit defaults apply (REVIEW.md, "Kit settings")'
-    if not text.strip():
-        raise Problem(f'the kit settings {rel} are empty: write {{"version": {SETTINGS_VERSION}}} for the defaults, '
-                      f'or delete the file')
-    try:
-        raw = json.loads(text)
-    except ValueError as e:
-        raise Problem(f'the kit settings {rel} are not JSON: {e}') from None
-    if not isinstance(raw, dict):
-        raise Problem(f'the kit settings {rel} must be a JSON object')
-    if raw.get('version') != SETTINGS_VERSION:
-        newer = isinstance(raw.get('version'), int) and raw['version'] > SETTINGS_VERSION
-        raise Problem(f'the kit settings {rel} have version {json.dumps(raw.get("version"))}; this kit reads version '
-                      f'{SETTINGS_VERSION}' + (': update the kit' if newer else ''))
-    problems = [f'unknown key {k!r} (known: {", ".join(DEFAULTS)})' for k in raw if k not in DEFAULTS]
-    s = {**DEFAULTS, **{k: v for k, v in raw.items() if k in DEFAULTS}}
-    forbidden = s['forbidden_efforts']
-    if not isinstance(forbidden, list) or not all(isinstance(x, str) for x in forbidden):
-        problems.append('forbidden_efforts must be a list of effort names')
-        forbidden = []
-    for key in ('runner', 'audit_runner'):
-        problems.append(_runner_problem(s[key], key, forbidden))
-    if not isinstance(s['lens_runners'], dict):
-        problems.append('lens_runners must be an object {"<lens name>": {"model", "effort"}}')
-    else:
-        problems += [_runner_problem(v, f'lens_runners.{k}', forbidden) for k, v in s['lens_runners'].items()]
-    if not isinstance(s['weight_runners'], dict):
-        problems.append('weight_runners must be an object {"<weight>": {"model", "effort"}}')
-    else:
-        # Per weight over the default, so a file that names only `light` keeps critical on high.
-        s['weight_runners'] = {**DEFAULTS['weight_runners'], **s['weight_runners']}
-        problems += [f'weight_runners has {k!r}, which is no weight ({", ".join(review_config.WEIGHTS)})'
-                     for k in s['weight_runners'] if k not in review_config.WEIGHTS]
-        problems += [_runner_problem(v, f'weight_runners.{k}', forbidden) for k, v in s['weight_runners'].items()]
-    if not isinstance(s['queue_config'], str) or not s['queue_config']:
-        problems.append('queue_config must be the repo-relative path of the queue config')
-    if not (isinstance(s['lens_rounds'], int) and not isinstance(s['lens_rounds'], bool) and 1 <= s['lens_rounds'] <= 20):
-        problems.append('lens_rounds must be a whole number 1-20')
-    if not isinstance(s['minors'], str) or s['minors'] not in MINORS:
-        problems.append(f'minors must be one of {", ".join(MINORS)}')
-    if not isinstance(s['state_question'], str) or not 20 <= len(s['state_question'].strip()) <= 600:
-        problems.append('state_question must be text of 20-600 characters (it cannot be emptied)')
-    problems = [p for p in problems if p]
-    if problems:
-        raise Problem(f'the kit settings {rel}: ' + '; '.join(problems))
-    return s, None
+    return parse_settings(text, rel), None
 
 
 def git(root, *a):
@@ -290,10 +337,45 @@ def changes_from(root, base=None, changes=None, review=None):
         raise Problem(str(e)) from None
 
 
-def runner_text(settings, name, weight):
-    """A lens's runner: its own (`lens_runners`), else its change's weight's (`weight_runners`), else `runner`."""
-    r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or settings['runner']
-    return f'{r["model"]} {r["effort"]}'
+def format_runner(r):
+    """One runner as text: `[<driver> ]<model> <effort>[ (<effort_option>=<effort>; fallback: ...)]`."""
+    head = f'{r["driver"]} {r["model"]} {r["effort"]}' if 'driver' in r else f'{r["model"]} {r["effort"]}'
+    extra = []
+    if 'effort_option' in r:
+        extra.append(f'{r["effort_option"]}={r["effort"]}')
+    if 'fallback' in r:
+        extra.append(f'fallback: {format_runner(r["fallback"])}')
+    return f'{head} ({"; ".join(extra)})' if extra else head
+
+
+def assign_runners(settings, lenses, weight):
+    """Assign each lens name in `lenses` (in order) to its runner dict. `lens_runners` wins for its own lens without
+    advancing the tier list; an ordered list in `weight_runners[weight]` cycles across the remaining lenses in order."""
+    tier = settings['weight_runners'].get(weight)
+    out = {}
+    slot = 0
+    for name in lenses:
+        if name in settings['lens_runners']:
+            out[name] = settings['lens_runners'][name]
+        elif isinstance(tier, list):
+            out[name] = tier[slot % len(tier)]
+            slot += 1
+        elif tier is not None:
+            out[name] = tier
+        else:
+            out[name] = settings['runner']
+    return out
+
+
+def runner_text(settings, name, weight, runner=None):
+    """A lens's runner as text: `runner` when already assigned, else its own (`lens_runners`), else its change's
+    weight's (`weight_runners`, first entry when a list), else `runner`."""
+    if runner is None:
+        tier = settings['weight_runners'].get(weight)
+        runner = (settings['lens_runners'].get(name)
+                  or (tier[0] if isinstance(tier, list) else tier)
+                  or settings['runner'])
+    return format_runner(runner)
 
 
 def plan(root, settings, cfg, note, changes, sides=None, lines=None):
@@ -323,9 +405,10 @@ def plan(root, settings, cfg, note, changes, sides=None, lines=None):
         how = ('independent: one new read-only agent each, no shared context, none sees another\'s report'
                if len(lenses) > 1 else 'one read-only agent')
         out.append(f'lenses: {", ".join(lenses)} ({how})')
+        assigned = assign_runners(settings, lenses, weight)
         for n in lenses:
             prompt = prompts.get(n, 'the kit\'s built-in lens text (SKILL.md, "Lens prompt")')
-            out.append(f'  {n}: prompt {prompt}; runner {runner_text(settings, n, weight)}')
+            out.append(f'  {n}: prompt {prompt}; runner {runner_text(settings, n, weight, assigned[n])}')
     out.append(f'why: {why}')
     out.append(f'state question (word for word in every lens prompt, answered on a `state:` line): '
                f'{settings["state_question"].strip()}')
