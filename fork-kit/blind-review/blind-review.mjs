@@ -181,6 +181,28 @@ function listTree(dir, prefix = "") {
 const sameTree = (a, b) =>
   a.size === b.size && [...a].every(([k, v]) => b.has(k) && b.get(k).equals(v));
 
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+};
+
+// A build that stopped after creating its temporary folder (`<out>.<pid>.tmp`) left it beside the pack folder; the next
+// build removes the ones whose process is gone (never mistaken for a pack, but litter beside what is handed out).
+function removeStaleTemps(out) {
+  const dir = NodePath.dirname(out);
+  const prefix = `${NodePath.basename(out)}.`;
+  if (!NodeFS.existsSync(dir)) return;
+  for (const name of NodeFS.readdirSync(dir)) {
+    const m = name.startsWith(prefix) ? /^(\d+)\.tmp$/.exec(name.slice(prefix.length)) : null;
+    if (!m || Number(m[1]) === process.pid || alive(Number(m[1]))) continue;
+    NodeFS.rmSync(NodePath.join(dir, name), { recursive: true, force: true });
+  }
+}
+
 // Writes the packs and the key. A rerun with the same cases and seed changes nothing. Packs already handed out are
 // never replaced by different ones (answers saved for them would be orphaned): that is refused. The packs are built
 // in a temporary folder and renamed into place, so a stopped build never leaves a half pack that looks finished.
@@ -189,6 +211,10 @@ export function build({ cases, seed, out, key: keyFile }) {
   keyFile = NodePath.resolve(keyFile);
   if (isInside(keyFile, out))
     throw new InputError(`--key ${keyFile} is inside the pack folder: keep the key outside it`);
+  if (NodeFS.existsSync(out) && !NodeFS.statSync(out).isDirectory())
+    throw new InputError(`--out ${out} is a file, not a folder`);
+  if (NodeFS.existsSync(keyFile) && NodeFS.statSync(keyFile).isDirectory())
+    throw new InputError(`--key ${keyFile} is a folder, not a file`);
   const plan = planBuild(cases, seed);
   const outExists = NodeFS.existsSync(out) && NodeFS.readdirSync(out).length > 0;
   const keyExists = NodeFS.existsSync(keyFile);
@@ -201,6 +227,7 @@ export function build({ cases, seed, out, key: keyFile }) {
   }
   if (keyExists && !keySame)
     throw new InputError(`${keyFile} already holds another key: remove it or choose another --key`);
+  removeStaleTemps(out);
   NodeFS.mkdirSync(NodePath.dirname(keyFile), { recursive: true });
   if (!keySame) writeAtomic(keyFile, plan.keyText);
   if (!packSame) {
@@ -216,11 +243,19 @@ export function build({ cases, seed, out, key: keyFile }) {
   return { ...plan, out, keyFile, unchanged: packSame && keySame };
 }
 
-// One answers file: {"tool": "blind-review", "kind": "answers", "pack", "reviewer": {"kind", "label"}, "answers": [
-// {"case", "verdict", "standsOut", "next", "detail", "box": {"x","y","w","h"} | null}]}. Anything that does not join
-// the key cleanly is refused with the file named, before anything is scored.
+const laterFormat = (what, v) =>
+  `${what}: version ${v} is not the version this tool reads (${VERSION}): use the blind-review that made it`;
+
+// One answers file: {"tool": "blind-review", "kind": "answers", "version": 1, "pack", "reviewer": {"kind", "label"},
+// "session", "saved", "answers": [{"case", "verdict", "standsOut", "next", "detail", "box": {"x","y","w","h"} | null}]}.
+// Anything that does not join the key cleanly is refused with the file named, before anything is scored.
 function loadAnswers(file, packs) {
-  const text = NodeFS.readFileSync(file);
+  let text;
+  try {
+    text = NodeFS.readFileSync(file);
+  } catch (e) {
+    throw new InputError(`answers ${file}: cannot be read (${e.code ?? e.message})`);
+  }
   let doc;
   try {
     doc = JSON.parse(text.toString("utf8"));
@@ -229,6 +264,7 @@ function loadAnswers(file, packs) {
   }
   if (doc?.tool !== "blind-review" || doc.kind !== "answers")
     throw new InputError(`answers ${file}: not a blind-review answers file`);
+  if (doc.version !== VERSION) throw new InputError(laterFormat(`answers ${file}`, doc.version));
   const set = packs.get(doc.pack);
   if (!set) throw new InputError(`answers ${file}: pack ${doc.pack} is not in the key`);
   const kind = doc.reviewer?.kind;
@@ -269,7 +305,13 @@ function loadAnswers(file, packs) {
       box,
     });
   }
-  const label = typeof doc.reviewer.label === "string" ? doc.reviewer.label : "";
+  // The label tells reviewers of one kind apart, so one reviewer's several saves can be counted once.
+  const label = typeof doc.reviewer.label === "string" ? doc.reviewer.label.trim() : "";
+  if (!label) throw new InputError(`answers ${file}: reviewer label must not be empty`);
+  if (doc.session !== undefined && (typeof doc.session !== "string" || !doc.session))
+    throw new InputError(`answers ${file}: "session" must be a non-empty string`);
+  if (doc.saved !== undefined && !(Number.isInteger(doc.saved) && doc.saved >= 0))
+    throw new InputError(`answers ${file}: "saved" must be a whole number`);
   return {
     sha256: sha256(text),
     file: NodePath.basename(file),
@@ -277,6 +319,8 @@ function loadAnswers(file, packs) {
     set: set.name,
     kind,
     label,
+    session: doc.session ?? null,
+    saved: doc.saved ?? 0,
     byCase,
   };
 }
@@ -314,6 +358,7 @@ const COUNT_OF = {
 export function score({ key, answerFiles }) {
   if (key?.tool !== "blind-review" || key.kind !== "key" || !key.sets)
     throw new InputError("--key is not a blind-review key");
+  if (key.version !== VERSION) throw new InputError(laterFormat("--key", key.version));
   const packs = new Map();
   for (const [name, s] of Object.entries(key.sets)) {
     packs.set(s.pack, { name, byId: new Map(s.cases.map((c) => [c.id, c])) });
@@ -323,7 +368,37 @@ export function score({ key, answerFiles }) {
     const a = loadAnswers(f, packs);
     if (!loaded.has(a.sha256)) loaded.set(a.sha256, a); // the same file given twice counts once
   }
-  const answers = [...loaded.values()].sort((a, b) => a.sha256.localeCompare(b.sha256));
+  // One reviewer (pack, kind and label) counts once. Several files of one review (the same session: the form saved
+  // again, e.g. a partial and a complete answers file) keep the latest save; the others are listed as superseded.
+  // Files under one label from different sessions (two reviewers, or a review started again) are refused.
+  const byReviewer = new Map();
+  for (const a of [...loaded.values()].sort((x, y) => x.sha256.localeCompare(y.sha256))) {
+    const id = `${a.pack}\0${a.kind}\0${a.label.toLowerCase()}`;
+    if (!byReviewer.has(id)) byReviewer.set(id, []);
+    byReviewer.get(id).push(a);
+  }
+  const answers = [];
+  const superseded = [];
+  for (const group of byReviewer.values()) {
+    const [x, y] = group;
+    if (
+      y &&
+      (!x.session ||
+        group.some((a) => a.session !== x.session) ||
+        new Set(group.map((a) => a.saved)).size !== group.length)
+    ) {
+      throw new InputError(
+        `answers ${x.file} and ${y.file} are both from ${x.kind} "${x.label}" for pack ${x.pack} but are not ` +
+          `saves of one review: give each reviewer their own label, or pass only the file to score`,
+      );
+    }
+    group.sort((a, b) => b.saved - a.saved);
+    answers.push(group[0]);
+    for (const a of group.slice(1))
+      superseded.push({ sha256: a.sha256, file: a.file, by: group[0].sha256 });
+  }
+  answers.sort((a, b) => a.sha256.localeCompare(b.sha256));
+  superseded.sort((a, b) => a.sha256.localeCompare(b.sha256));
   const sets = {};
   for (const [name, s] of Object.entries(key.sets)) {
     const mine = answers.filter((a) => a.set === name);
@@ -379,6 +454,7 @@ export function score({ key, answerFiles }) {
       set: a.set,
       reviewer: { kind: a.kind, label: a.label },
     })),
+    superseded,
     sets,
   };
 }
@@ -468,6 +544,11 @@ if (
     if (e instanceof InputError || e?.code?.startsWith?.("ERR_PARSE_ARGS")) {
       console.error(`blind-review: ${e.message}`);
       process.exit(2);
+    }
+    if (e?.syscall) {
+      // A file-system refusal the checks above did not foresee: its message, not a stack.
+      console.error(`blind-review: ${e.message}`);
+      process.exit(1);
     }
     throw e;
   }

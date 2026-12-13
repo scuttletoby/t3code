@@ -91,7 +91,7 @@ function answers(ws, set, kind, verdictFor, file) {
     kind: "answers",
     version: 1,
     pack: key.sets[set].pack,
-    reviewer: { kind, label: `${kind}-1` },
+    reviewer: { kind, label: `${kind}-${file}` },
     answers: key.sets[set].cases.map((c) => ({ case: c.id, verdict: verdictFor(c) })),
   };
   const f = NodePath.join(ws.dir, file);
@@ -478,5 +478,130 @@ NodeTest.test(
     const s = openPage(html, { localStorage, sessionStorage: new Storage() });
     startAs(s, "person", "R1");
     NodeAssert.deepEqual(shown(s), { ...EMPTY, kind: "person", label: "R1" });
+  },
+);
+
+NodeTest.test(
+  "one reviewer who saves twice counts once (the later save); two reviews under one label are refused",
+  () => {
+    const ws = workspace();
+    buildWs(ws);
+    const key = keyOf(ws);
+    const write = (file, reviewer, extra, verdictFor) => {
+      const doc = {
+        tool: "blind-review",
+        kind: "answers",
+        version: 1,
+        pack: key.sets.calibration.pack,
+        reviewer,
+        ...extra,
+        answers: key.sets.calibration.cases.map((c) => ({ case: c.id, verdict: verdictFor(c) })),
+      };
+      const f = NodePath.join(ws.dir, file);
+      NodeFS.writeFileSync(f, JSON.stringify(doc));
+      return f;
+    };
+    const me = { kind: "model", label: "M1" };
+    const partial = write("a.json", me, { session: "00112233aabbccdd", saved: 1 }, () => "defect");
+    const final = write(
+      "a (1).json",
+      me,
+      { session: "00112233aabbccdd", saved: 2 },
+      (c) => c.truth,
+    );
+    for (const order of [
+      [partial, final],
+      [final, partial],
+    ]) {
+      const r = score({ key, answerFiles: order });
+      const m = r.sets.calibration.byKind.model;
+      NodeAssert.deepEqual([m.reviewers, m.hits, m.falseAlarms, m.ties], [1, 2, 0, 0]);
+      NodeAssert.deepEqual(
+        r.superseded.map((s) => s.file),
+        ["a.json"],
+      );
+    }
+    // The same label in another session (another reviewer, or a draft cleared in between): refused, not merged.
+    const other = write(
+      "b.json",
+      { kind: "model", label: " m1 " },
+      { session: "ffeeddccbbaa9988", saved: 1 },
+      (c) => c.truth,
+    );
+    const out = NodePath.join(ws.dir, "score.json");
+    const r = run(["score", "--key", ws.key, "--out", out, final, other]);
+    NodeAssert.equal(r.status, 2);
+    NodeAssert.match(r.stderr, /both from model "m1"/i);
+    NodeAssert.equal(NodeFS.existsSync(out), false);
+    // A file without a label cannot be told apart from another: refused.
+    const nolabel = write("c.json", { kind: "person", label: "  " }, {}, (c) => c.truth);
+    NodeAssert.throws(() => score({ key, answerFiles: [nolabel] }), /label must not be empty/);
+  },
+);
+
+NodeTest.test(
+  "later formats, missing files and a file in place of a folder give a short message",
+  () => {
+    const ws = workspace();
+    buildWs(ws);
+    const out = NodePath.join(ws.dir, "score.json");
+    const f = answers(ws, "calibration", "person", (c) => c.truth, "a.json");
+    const later = JSON.parse(NodeFS.readFileSync(f, "utf8"));
+    later.version = 2;
+    NodeFS.writeFileSync(f, JSON.stringify(later));
+    const short = (r, re) => {
+      NodeAssert.equal(r.status, 2, r.stderr);
+      NodeAssert.match(r.stderr, re);
+      NodeAssert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
+    };
+    short(run(["score", "--key", ws.key, "--out", out, f]), /version 2/);
+    const laterKey = NodePath.join(ws.dir, "later-key.json");
+    NodeFS.writeFileSync(laterKey, JSON.stringify({ ...keyOf(ws), version: 2 }));
+    short(run(["score", "--key", laterKey, "--out", out]), /version 2/);
+    short(
+      run(["score", "--key", ws.key, "--out", out, NodePath.join(ws.dir, "nope.json")]),
+      /nope\.json/,
+    );
+    const fileOut = NodePath.join(ws.dir, "a-file");
+    NodeFS.writeFileSync(fileOut, "x");
+    const other = workspace();
+    short(
+      run([
+        "build",
+        "--cases",
+        other.casesFile,
+        "--seed",
+        "s",
+        "--out",
+        fileOut,
+        "--key",
+        other.key,
+      ]),
+      /not a folder/,
+    );
+    NodeAssert.equal(NodeFS.existsSync(out), false);
+  },
+);
+
+NodeTest.test(
+  "a build stopped half-way leaves no temporary pack behind after the next build",
+  () => {
+    const ws = workspace();
+    // A temporary folder of a build that stopped (its process is gone), and one of a build still running.
+    const gone = NodeChildProcess.spawnSync(
+      process.execPath,
+      ["-e", "process.stdout.write(String(process.pid))"],
+      {
+        encoding: "utf8",
+      },
+    ).stdout;
+    const stale = `${ws.out}.${gone}.tmp`;
+    const live = `${ws.out}.${process.ppid}.tmp`;
+    for (const d of [stale, live])
+      NodeFS.mkdirSync(NodePath.join(d, "calibration"), { recursive: true });
+    buildWs(ws);
+    NodeAssert.equal(NodeFS.existsSync(stale), false);
+    NodeAssert.equal(NodeFS.existsSync(live), true);
+    NodeAssert.ok(NodeFS.existsSync(NodePath.join(ws.out, "calibration", "form.html")));
   },
 );

@@ -63,9 +63,14 @@ truth, control flag and note. Keep it away from reviewers; never put it in the p
 
 `form.html` is one self-contained page for T3's HTML preview or any browser. For each case it asks what stands out,
 what happens next and which detail supports it (drag over the image to mark the region; a click marks a small square;
-the box is recorded in the image's own pixels), and a verdict: defect, no defect, cannot tell or neither. The reviewer
-picks person or model and a label. Typing is kept as a draft in the browser; "Save answers file" downloads
-`answers-<pack>.json` and "Copy JSON" is the fallback where downloads do not work.
+the box is recorded in the image's own pixels), and a verdict: defect, no defect, cannot tell or neither.
+
+The reviewer first picks person or model and gives a label (both required), then starts. Typing is kept as a draft in
+the browser under that reviewer only (pack, kind and label), so the next reviewer who opens the same file in the same
+browser starts empty. A reload of the tab resumes the review; in a new tab a reviewer gets their draft back by starting
+with the same kind and label. "Start a new review" removes the draft from the browser and empties the form for the next
+reviewer. "Save answers file" downloads `answers-<pack>-<label>.json`; "Copy JSON" is the fallback where downloads do
+not work.
 
 Answers file (a model harness writes the same):
 
@@ -76,6 +81,8 @@ Answers file (a model harness writes the same):
   "version": 1,
   "pack": "<pack id>",
   "reviewer": { "kind": "person", "label": "R1" },
+  "session": "3f9c0a1b2c3d4e5f",
+  "saved": 2,
   "answers": [
     {
       "case": "<id>",
@@ -90,7 +97,8 @@ Answers file (a model harness writes the same):
 ```
 
 `verdict` is `defect`, `none`, `cannot-tell`, `neither` or `null` (unanswered); `box` is `null` or lies inside the
-image.
+image. `label` must not be empty. `session` (one per started review) and `saved` (counts up with each save or copy)
+are optional; a model harness that saves once can leave them out.
 
 ## Scoring
 
@@ -105,16 +113,28 @@ Per set (`calibration`; `holdout` scored apart) and per reviewer kind (person, m
 the consensus is `defect`, `none`, `no verdict` or `tie` (defect and none verdicts split evenly): a tie is kept, never
 broken. `score.json` holds every answer joined with its case (name, truth, note, outcome, text and box).
 
+One reviewer (pack, kind and label, the label compared without case or outer spaces) counts once. Several files of
+one review (the same `session`: the form saved again) keep the one with the highest `saved`; the others are listed under
+`superseded` in `score.json`.
+
 Refused before anything is written (exit 2): an answers file for a pack not in the key, a case id not in its pack, a
-case answered twice in one file, an unknown verdict or reviewer kind, a box outside the image.
+case answered twice in one file, an unknown verdict or reviewer kind, an empty label, a box outside the image, two
+files under one label that are not saves of one review (two reviewers: give each their own label), and a key or
+answers file of another format version. A missing file or a file where a folder belongs is a one-line message.
 
 ## Running again, stopping, old state
 
 - `build` again with the same cases and seed changes nothing ("unchanged"). A pack folder or key that already holds
   something else is refused, not replaced: a pack may already be with reviewers. Packs are built in a temporary
-  folder and renamed into place, so a stopped build never leaves a half pack that looks finished.
+  folder and renamed into place, so a stopped build never leaves a half pack that looks finished; the next build
+  removes a temporary folder left by a build whose process is gone.
 - `score` again with the same inputs writes the same bytes (no times in the output; "unchanged"); the same answers
-  file given twice counts once. With no answers files it writes an honest empty score.
+  file given twice counts once, and one reviewer's several saves count once (the latest). With no answers files it
+  writes an honest empty score.
+- The form's draft is one reviewer's, never shown to the next one. The first version of the form kept one draft per
+  pack for everyone; the form drops it unread. A draft that cannot be read, or holds values the scorer would refuse,
+  starts those answers empty instead. A save that stops half-way leaves the draft as it was; saving again is the same
+  review, one save later.
 - An empty cases file is refused with a message, not a crash.
 
 ## Not yet
