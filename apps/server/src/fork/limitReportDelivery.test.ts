@@ -273,30 +273,39 @@ describe("limitReportDelivery quietPlan", () => {
     }).pipe(Effect.provide(layerOf(world)));
   });
 
-  it.effect("stops half-way: a report whose delivery was never stored keeps nothing quiet", () => {
-    const world = makeWorld();
-    return Effect.gen(function* () {
-      keepRunning(world);
-      // The record is written, then upstream's delivery fails (or the server stops) before the
-      // task's claim is stored: the parent never heard, so the next stop reports again.
-      const first = stopOf(world, "a");
-      assert.isUndefined(yield* deliver(world, first, { storeFails: true }));
-      // A follow-up task is stored `pending` from its start, before its stop is.
-      world.tasks.set(first.id, {
-        ...first,
-        status: "running",
-        completionDelivery: { state: "pending", observedByRunId: null },
-      });
-      const next = stopOf(world, "b");
-      assert.isUndefined(yield* deliver(world, next));
-      assert.deepEqual(
-        (yield* recordsOnDisk)?.records.map((record) => record.reportedTaskId),
-        [next.id],
-      );
-      const third = stopOf(world, "c");
-      assertQuiet(yield* deliver(world, third), third);
-    }).pipe(Effect.provide(layerOf(world)));
-  });
+  it.effect(
+    "stops half-way: a report never stored, or whose wake was dropped, keeps nothing quiet",
+    () => {
+      const world = makeWorld();
+      return Effect.gen(function* () {
+        keepRunning(world);
+        // The record is written, then upstream's delivery fails (or the server stops) before the
+        // task's claim is stored: the parent never heard, so the next stop reports again.
+        const first = stopOf(world, "a");
+        assert.isUndefined(yield* deliver(world, first, { storeFails: true }));
+        // A follow-up task is stored `pending` from its start, before its stop is.
+        world.tasks.set(first.id, {
+          ...first,
+          status: "running",
+          completionDelivery: { state: "pending", observedByRunId: null },
+        });
+        const next = stopOf(world, "b");
+        assert.isUndefined(yield* deliver(world, next));
+        assert.deepEqual(
+          (yield* recordsOnDisk)?.records.map((record) => record.reportedTaskId),
+          [next.id],
+        );
+        // Its wake is dropped before it runs: upstream marks it disposed, the parent never read it.
+        world.tasks.set(next.id, {
+          ...next,
+          completionDelivery: { state: "disposed", observedByRunId: null },
+        });
+        assert.isUndefined(yield* deliver(world, stopOf(world, "d")));
+        const third = stopOf(world, "c");
+        assertQuiet(yield* deliver(world, third), third);
+      }).pipe(Effect.provide(layerOf(world)));
+    },
+  );
 
   it.effect("delivers every stop that is not a usage limit, or a task that completed", () => {
     const world = makeWorld();
@@ -352,9 +361,12 @@ describe("limitReportDelivery quietPlan", () => {
         const later = stopOf(world, "b");
         assertQuiet(yield* deliver(world, later), later);
 
-        // A newer version's file, or an entry this version cannot read, is not used.
-        yield* fs.writeFileString(file, JSON.stringify({ version: 2, records: [] }));
+        // A newer version's file is not used and kept for that version; an entry this version
+        // cannot read is not used.
+        const newer = JSON.stringify({ version: 2, records: [] });
+        yield* fs.writeFileString(file, newer);
         assert.isUndefined(yield* deliver(world, stopOf(world, "c")));
+        assert.equal(yield* fs.readFileString(file), newer);
         yield* fs.writeFileString(file, JSON.stringify({ version: 1, records: [{ id: 1 }] }));
         assert.isUndefined(yield* deliver(world, stopOf(world, "d")));
       }).pipe(Effect.provide(layerOf(world)));

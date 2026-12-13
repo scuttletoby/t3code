@@ -21,7 +21,7 @@ parent with the same "out of usage" news.
   delivered as upstream delivers it.
 - The records are kept in `limit-reports.json` in the server's state folder. A record counts only
   once the reported task's delivery is stored, so a delivery that failed or a restart before it
-  never keeps the next stop quiet. A file that cannot be read, or a write that fails, reports the
-  stop as upstream would.
+  never keeps the next stop quiet. A broken file is replaced. A file that cannot be read, a newer
+  version's file (kept as it is), or a write that fails reports the stop as upstream would.
 
 Switch on in `settings.json`: `"limitReportOnce": true` (read at each stop, no restart).

@@ -92,16 +92,25 @@ const isRecord = (value: unknown): value is LimitReportRecord =>
   Array.isArray(value.quietTaskIds) &&
   value.quietTaskIds.every((id) => typeof id === "string");
 
-/** The file's records; a file this version cannot read gives a reason (and none are used). */
-const decodeRecords = (text: string): ReadonlyArray<LimitReportRecord> | string => {
+/** Why the file's records are not used; `keep`: leave the file as it is (never overwrite it). */
+interface Unread {
+  readonly issue: string;
+  readonly keep: boolean;
+}
+
+/** The file's records. A broken file is replaced; a newer version's file is kept for its server. */
+const decodeRecords = (text: string): ReadonlyArray<LimitReportRecord> | Unread => {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
-    return "it is not JSON";
+    return { issue: "it is not JSON", keep: false };
+  }
+  if (isObject(value) && typeof value.version === "number" && value.version > VERSION) {
+    return { issue: `it is a version ${value.version} file`, keep: true };
   }
   if (!isObject(value) || value.version !== VERSION || !Array.isArray(value.records)) {
-    return `it is not a version ${VERSION} record`;
+    return { issue: `it is not a version ${VERSION} record`, keep: false };
   }
   // A bad entry drops alone: the next stop on its account reports again.
   return value.records.filter(isRecord);
@@ -181,7 +190,8 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
     return failure?.class === "usage_limit" ? { run, failure } : null;
   });
 
-  const readRecords: Effect.Effect<ReadonlyArray<LimitReportRecord>> = fs
+  /** The records; undefined when the file must not be touched, so the stop goes as upstream. */
+  const readRecords: Effect.Effect<ReadonlyArray<LimitReportRecord> | undefined> = fs
     .readFileString(filePath)
     .pipe(
       Effect.map(decodeRecords),
@@ -189,15 +199,15 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
         Effect.succeed(
           error._tag === "PlatformError" && error.reason._tag === "NotFound"
             ? []
-            : `it cannot be read (${error.message})`,
+            : { issue: `it cannot be read (${error.message})`, keep: true },
         ),
       ),
       Effect.tap((records) =>
-        typeof records === "string"
-          ? Effect.logWarning("limit-report.file-unreadable", { issue: records })
-          : Effect.void,
+        Array.isArray(records)
+          ? Effect.void
+          : Effect.logWarning("limit-report.file-unreadable", { issue: records.issue }),
       ),
-      Effect.map((records) => (typeof records === "string" ? [] : records)),
+      Effect.map((records) => (Array.isArray(records) ? records : records.keep ? undefined : [])),
     );
 
   const writeRecords = (records: ReadonlyArray<LimitReportRecord>) =>
@@ -267,7 +277,9 @@ export const make: Effect.Effect<LimitReportDelivery> = Effect.gen(function* () 
     };
     return yield* lock.withPermits(1)(
       Effect.gen(function* () {
-        const kept = openLimitReports(yield* readRecords, nowMs);
+        const read = yield* readRecords;
+        if (read === undefined) return undefined;
+        const kept = openLimitReports(read, nowMs);
         const mine = kept.filter(
           (record) =>
             record.parentThreadId === parentThreadId && record.accountKey === stop.accountKey,
