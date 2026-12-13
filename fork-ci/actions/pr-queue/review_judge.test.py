@@ -1246,10 +1246,11 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # claude-settings: merges one config's keys into each user's Claude Code settings.json; blindspot: checks the
 # blind-spot explorer's findings and files them as labelled issues; turn-end-guard: a Stop hook that keeps an
 # orchestrator from ending a turn with open work and nothing to wake it; unit-watch: tells a T3 thread of failed
-# systemd units), and the merge gate reads none of them.
+# systemd units; checkout-cleanup: deletes agent checkouts that are over, once a day), and the merge gate reads none of
+# them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blindspot', 'ci-lane', 'claude-login',
-              'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab',
+OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blindspot', 'checkout-cleanup', 'ci-lane',
+              'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab',
               'labels', 'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'schedule-kick', 'slot-filler',
               'toolfit', 'turn-end-guard', 'unit-watch', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks

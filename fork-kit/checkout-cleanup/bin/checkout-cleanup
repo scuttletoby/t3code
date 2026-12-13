@@ -1,0 +1,765 @@
+#!/usr/bin/env python3
+"""checkout-cleanup: delete agent checkouts (git worktrees and clones) that are over and hold nothing of their own
+(fork-kit/checkout-cleanup/README.md). Linux, WSL, macOS and Windows; Python 3.9 or later, standard library only.
+
+  checkout-cleanup run [--dry-run] [--config FILE]
+
+Settings: the "checkout-cleanup" section of the machine file (fork-kit/common/README.md), or of FILE in that shape.
+Anything it cannot read or tell is kept. A delete first renames the checkout to `.checkout-cleanup-deleting-<name>`
+beside it, so a delete that stops half-way can never be read as a checkout again: later runs name it and leave it.
+
+Exit 0 done; 1 something needs a person (a half-deleted checkout, a delete that failed, an answer that could not be
+read); 2 refused, nothing deleted (bad settings, run as root, another run is on).
+"""
+import argparse, datetime, fnmatch, glob, json, os, re, shutil, socket, sqlite3, stat, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+for _common in (os.path.join(KIT, 'common'), os.path.join(os.path.dirname(KIT), 'common')):   # installed, checkout
+    if os.path.isfile(os.path.join(_common, 'machine_file.py')):
+        sys.path.insert(0, _common)
+        break
+import alert, machine_file  # noqa: E401,E402
+from machine_file import REQUIRED, MachineFileError  # noqa: E402
+
+NAME = 'checkout-cleanup'
+DELETING = '.checkout-cleanup-deleting-'
+WINDOWS = os.name == 'nt'
+DAY, GB = 86400, 1 << 30
+GIT_SECONDS = 180
+LOG_BYTES = 1 << 20
+OID = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
+# Ignored files that a build or a tool makes again, by the name of one path part (or of several, with a slash). Any
+# other ignored file (.env, a local database) keeps its checkout.
+REGENERABLE = ['node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', 'out', 'target', 'coverage', '.turbo',
+               '.next', '.vite', '.cache', '.gradle', '.pytest_cache', '.mypy_cache', '.ruff_cache', '*.pyc',
+               '*.tsbuildinfo', '.husky/_', '.vite-hooks/_', '.DS_Store', 'Thumbs.db']
+UNFINISHED = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply',
+              'sequencer', 'index.lock')
+# Refs that hold no work of the checkout: what a fetch brought, T3's own snapshots of the files of each turn, and the
+# stash (asked on its own).
+NOT_WORK = ('refs/heads/', 'refs/tags/', 'refs/remotes/', 'refs/pull/', 'refs/prefetch/', 'refs/t3/', 'refs/t3code/')
+ENDED_RUNS = ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+
+
+class Keep(Exception):
+    """Why a checkout stays."""
+
+
+class Unreadable(Keep):
+    """It stays because something gave no answer: the run ends with exit 1."""
+
+
+class Refused(Exception):
+    """The run cannot start: nothing is deleted, exit 2."""
+
+
+# --- settings -------------------------------------------------------------------------------------------------------
+def _strings(value):
+    return None if all(isinstance(x, str) and x for x in value) else 'must be a list of strings'
+
+
+ROOT_SPEC = {'path': (str, REQUIRED, None),
+             'depth': (int, 2, lambda v: None if 1 <= v <= 5 else 'must be from 1 to 5')}
+SPEC = {
+    'roots': (list, REQUIRED, lambda v: None if v else 'must name at least one folder'),
+    'days': ((int, float), 2, lambda v: None if v >= 2 else 'must be 2 or more'),
+    't3Databases': (list, ['~/.t3/userdata/state*.sqlite'], _strings),
+    'regenerable': (list, REGENERABLE, _strings),
+    'minFreeGB': ((int, float), 50, lambda v: None if v >= 0 else 'must be 0 or more'),
+    'diskPaths': (list, None, _strings),
+    'stateDir': (str, '~/.local/state/fork-kit/checkout-cleanup', None),
+}
+
+
+def expand(path, where):
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        raise Refused(f'{where}: {path!r} must be an absolute path or start with ~/')
+    return os.path.normpath(path)
+
+
+def same(path):
+    """A path in the one form paths are compared in: links resolved, case folded where the OS does."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def within(path, folder):
+    """True when `path` is `folder` or in it (both from same())."""
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def mounts():
+    """[(mount point, filesystem type)] on Linux; [] elsewhere."""
+    if not sys.platform.startswith('linux'):
+        return []
+    found = []
+    with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as f:
+        for line in f:
+            fields = line.split()
+            point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4])
+            found.append((point, fields[fields.index('-') + 1]))
+    return found
+
+
+def windows_drive(path, listed):
+    """True for a folder of a Windows drive seen from WSL."""
+    if 'microsoft' not in os.uname().release.lower():
+        return False
+    points = [(point, kind) for point, kind in listed if within(path, point)]
+    return bool(points) and max(points, key=lambda p: len(p[0]))[1] in ('9p', 'drvfs', 'virtiofs')
+
+
+class Settings:
+    def __init__(self, path=None):
+        try:
+            if path is None:
+                machine = machine_file.read_file()
+            elif WINDOWS:   # machine_file refuses a file there: it has no owner check for Windows
+                with open(path, encoding='utf-8-sig') as f:
+                    data = json.load(f, object_pairs_hook=machine_file._no_duplicates)
+                if not isinstance(data, dict) or data.get('version') != machine_file.SUPPORTED_VERSION:
+                    raise Refused(f'{path}: must be a JSON object with "version": {machine_file.SUPPORTED_VERSION}')
+                machine = machine_file.MachineFile(path, data)
+            else:
+                machine = machine_file.read_file(os.path.abspath(path), owner_uid=os.getuid())
+            where = f'{machine.path}: {NAME}'
+            values = machine_file.fields(machine.section(NAME), SPEC, where)
+            roots = [machine_file.fields(r, ROOT_SPEC, f'{where}.roots[{i}]') for i, r in enumerate(values['roots'])]
+            self.alert = alert.from_file(machine)
+        except (MachineFileError, OSError, ValueError) as ex:
+            raise Refused(str(ex)) from None
+        home, listed = same(os.path.expanduser('~')), mounts()
+        self.roots, self.missing = [], []
+        for root in roots:
+            path = expand(root['path'], f'{where}.roots')
+            if not os.path.isdir(path):
+                self.missing.append(path)
+                continue
+            real = os.path.realpath(path)
+            if within(home, same(real)):
+                raise Refused(f'{where}.roots: {path} is or holds the home folder')
+            if not WINDOWS and windows_drive(real, listed):
+                raise Refused(f'{where}.roots: {path} is on a Windows drive: run this tool on Windows for it')
+            self.roots.append((real, root['depth']))
+        self.days, self.regenerable, self.min_free = values['days'], values['regenerable'], values['minFreeGB']
+        self.databases = [expand(p, f'{where}.t3Databases') for p in values['t3Databases']]
+        self.state = expand(values['stateDir'], f'{where}.stateDir')
+        if values['diskPaths'] is None:
+            # In WSL the distro's own disk is a file on the Windows drive: that drive is the one that fills up.
+            c = [p for p in ('/mnt/c',) if not WINDOWS and os.path.isdir(p) and windows_drive(p, listed)]
+            self.disks = [home, *c]
+        else:
+            self.disks = [expand(p, f'{where}.diskPaths') for p in values['diskPaths']]
+        # A checkout that holds one of these is never deleted.
+        self.protected = [home, same(self.state), same(KIT),
+                          *(same(p) for pattern in self.databases for p in glob.glob(pattern))]
+
+
+# --- git ------------------------------------------------------------------------------------------------------------
+def run_git(cwd, *args, stdin=None):
+    """Git with no optional lock, no prompt and no search above `cwd`; only ls-remote may reach another machine (a
+    partial clone never fetches what it lacks)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(GIT_CEILING_DIRECTORIES=os.path.dirname(cwd), GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0',
+               GCM_INTERACTIVE='never', LC_ALL='C')
+    options = ['-c', 'core.fsmonitor=false', '-c', 'core.longpaths=true']
+    if args[0] != 'ls-remote':
+        env['GIT_NO_LAZY_FETCH'] = '1'
+        options += ['-c', 'protocol.allow=never']
+    try:
+        return subprocess.run(['git', '--no-pager', *options, *args], cwd=cwd, env=env, capture_output=True,
+                              timeout=GIT_SECONDS, encoding='utf-8', errors='surrogateescape',
+                              **({'stdin': subprocess.DEVNULL} if stdin is None else {'input': stdin}))
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise Unreadable(f'git {args[0]}: {ex}') from None
+
+
+def git(cwd, *args, stdin=None):
+    done = run_git(cwd, *args, stdin=stdin)
+    if done.returncode:
+        raise Unreadable(f'git {args[0]}: {(done.stderr.strip().splitlines() or ["failed"])[0][:200]}')
+    return done.stdout
+
+
+def elsewhere(url):
+    """True for a URL on another machine. A folder or a host that is this machine may be deleted next."""
+    found = re.match(r'^([A-Za-z][A-Za-z0-9+.-]*)://(?:[^@/?#]*@)?(\[[^\]/]*\]|[^:/?#]*)', url)
+    if found:
+        host = found.group(2)
+        if found.group(1).lower() not in ('https', 'http', 'ssh', 'git'):
+            return False
+    else:
+        found = re.match(r'^(?:[^@/:\\]*@)?(\[[^\]/]*\]|[^:/\\\[]{2,}):(?!:)', url)   # one letter: a Windows drive
+        if not found:
+            return False
+        host = found.group(1)
+    host, me = host.strip('[]').lower(), socket.gethostname().lower()
+    return bool(host) and not (host in ('localhost', '::1', '0.0.0.0', me, me.split('.')[0]) or host.startswith('127.')
+                               or host.endswith('.localhost'))
+
+
+class Remotes:
+    """What each remote has right now, asked once per URL and run. GitHub's answer holds the head of every pull
+    request too, so a branch deleted after a squash merge still counts as pushed."""
+
+    def __init__(self):
+        self.answers = {}
+
+    def commits(self, cwd):
+        """({object ids}, [remotes that gave no answer])."""
+        found, silent = set(), []
+        for remote in git(cwd, 'remote').splitlines():
+            url = git(cwd, 'remote', 'get-url', remote).strip()
+            if not elsewhere(url):
+                silent.append(f'{remote} is on this machine')
+                continue
+            if url not in self.answers:
+                done = run_git(cwd, 'ls-remote', remote)
+                self.answers[url] = None if done.returncode else {
+                    line.partition('\t')[0] for line in done.stdout.splitlines() if OID.match(line.partition('\t')[0])}
+            if self.answers[url] is None:
+                silent.append(f'{remote} gave no answer')
+            else:
+                found |= self.answers[url]
+        return found, silent
+
+
+# --- the folder -----------------------------------------------------------------------------------------------------
+def is_link(st):
+    """A symbolic link, or a Windows junction or other reparse point: never entered."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_file_attributes', 0) & 0x400)
+
+
+def git_use(git_dir):
+    """The newest sign that a git command worked in the checkout. The reflog counts by the times written in it: `git
+    gc` in the repository rewrites that file, and packs, for every worktree."""
+    newest = 0.0
+    for name in ('HEAD', 'index', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_EDITMSG'):
+        if os.path.lexists(os.path.join(git_dir, name)):
+            st = os.lstat(os.path.join(git_dir, name))
+            newest = max(newest, st.st_mtime, st.st_ctime)
+    log = os.path.join(git_dir, 'logs', 'HEAD')
+    if os.path.exists(log):
+        with open(log, encoding='utf-8', errors='surrogateescape') as f:
+            for found in re.findall(r'> (\d+) [+-]\d{4}(?:\t|$)', f.read(), re.M):
+                newest = max(newest, float(found))
+    return newest
+
+
+def newest_change(top, recent, why):
+    """The newest change of anything in `top` but its `.git` (git_use). Keep (`why`) at the first one after `recent`,
+    and for another git folder or another disk inside.
+
+    A file with several names (pnpm's store) counts by its mtime only: linking it elsewhere changes its ctime."""
+    first = os.lstat(top)
+    newest, todo = max(first.st_mtime, first.st_ctime), [top]
+    while todo:
+        if newest > recent:
+            raise Keep(why)
+        folder = todo.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.name == '.git':
+                    if folder == top:
+                        continue
+                    raise Keep(f'another git folder inside ({os.path.relpath(folder, top)})')
+                st = os.lstat(entry.path)
+                newest = max(newest, st.st_mtime, st.st_ctime if st.st_nlink == 1 or stat.S_ISDIR(st.st_mode) else 0)
+                if stat.S_ISDIR(st.st_mode) and not is_link(st):
+                    if st.st_dev != first.st_dev:
+                        raise Keep(f'another disk is mounted inside ({entry.name})')
+                    todo.append(entry.path)
+    if newest > recent:
+        raise Keep(why)
+    return newest
+
+
+def first_line(path):
+    with open(path, encoding='utf-8', errors='surrogateescape') as f:
+        return f.readline().rstrip('\r\n')
+
+
+def worktree_admin(path):
+    """The git folder of a linked worktree, checked in both directions. A worktree whose repository is gone, or that
+    was copied or moved by hand, is named and kept: git can no longer say what in it is only there."""
+    line = first_line(os.path.join(path, '.git'))
+    if not line.startswith('gitdir: '):
+        raise Keep('broken worktree: its .git file names no git folder')
+    admin = os.path.normpath(os.path.join(path, line[len('gitdir: '):]))
+    if not os.path.isdir(admin):
+        raise Keep(f'broken worktree: its git folder {admin} is gone; look at it and delete it by hand')
+    if not os.path.isfile(os.path.join(admin, 'commondir')):
+        raise Keep('its .git file names no worktree (a submodule?)')
+    back = os.path.join(admin, first_line(os.path.join(admin, 'gitdir')))
+    if same(back) != same(os.path.join(path, '.git')):
+        raise Keep('broken worktree: its repository knows it at another place (copied or moved by hand)')
+    if os.path.exists(os.path.join(admin, 'locked')):
+        raise Keep('locked (git worktree lock)')
+    return admin
+
+
+def linked_worktrees(git_dir):
+    """Keep when a worktree still hangs off this clone. One whose folder is gone while its parent is there was
+    deleted; with the parent gone too it may be on a disk that is not mounted."""
+    top = os.path.join(git_dir, 'worktrees')
+    for name in sorted(os.listdir(top)) if os.path.isdir(top) else ():
+        admin = os.path.join(top, name)
+        folder = os.path.dirname(os.path.join(admin, first_line(os.path.join(admin, 'gitdir'))))
+        if os.path.lexists(folder) or os.path.exists(os.path.join(admin, 'locked')) \
+                or not os.path.isdir(os.path.dirname(folder)):
+            raise Keep(f'a worktree hangs off it ({folder})')
+
+
+def git_state(path, kind, git_dir):
+    """What the last check before the delete compares: HEAD, and for a clone every ref."""
+    head = git(path, 'rev-parse', '--verify', 'HEAD').strip()
+    return head, git(path, 'for-each-ref') if kind == 'clone' else ''
+
+
+def made_again(name, regenerable):
+    name = name.strip('/')
+    return any(f'/{pattern}/' in f'/{name}/' if '/' in pattern else
+               any(fnmatch.fnmatchcase(part, pattern) for part in name.split('/')) for pattern in regenerable)
+
+
+def no_changes(path, regenerable):
+    """Keep for an uncommitted, untracked, hidden or precious ignored file."""
+    changed, ignored = [], []
+    fields = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching',
+                 '--ignore-submodules=none').split('\0')
+    while fields:
+        field = fields.pop(0)
+        if len(field) > 3:
+            if field[0] in 'RC':
+                fields.pop(0)
+            (ignored if field[:2] == '!!' else changed).append(field[3:])
+    if changed:
+        raise Keep(f'uncommitted or untracked changes ({len(changed)}: {changed[0]}, ...)')
+    precious = [name for name in ignored if not made_again(name, regenerable)]
+    if precious:
+        raise Keep(f'ignored files that are only here ({len(precious)}: {precious[0]}, ...)')
+    for field in git(path, 'ls-files', '-v', '-z').split('\0'):
+        # Skip-worktree files of a sparse checkout are not there; one that is there may hide a change.
+        if field and (field[0].islower() or field[0] == 'S' and os.path.lexists(os.path.join(path, field[2:]))):
+            raise Keep(f'a file hidden from git status ({field[2:]})')
+
+
+def all_pushed(path, kind, remotes):
+    """Keep for a stash entry or a commit that no remote has. A worktree's removal leaves every branch, tag and stash
+    in its repository, so only its own HEAD and the stash entries made on its branch count."""
+    stash = git(path, 'for-each-ref', 'refs/stash') and \
+        git(path, 'log', '-g', '--format=%gs', 'refs/stash', '--').splitlines()
+    revisions = ['HEAD']
+    if kind == 'clone':
+        if stash:
+            raise Keep(f'stash entries ({len(stash)})')
+        revisions += ['--branches', '--tags']
+        for ref in git(path, 'for-each-ref', '--format=%(refname)').splitlines():
+            if not ref.startswith(NOT_WORK) and ref != 'refs/stash':
+                raise Keep(f'a ref of its own ({ref})')
+    else:
+        branch = git(path, 'rev-parse', '--abbrev-ref', 'HEAD').strip()
+        name = '(no branch)' if branch == 'HEAD' else branch
+        if any(line.startswith((f'WIP on {name}:', f'On {name}:')) for line in stash):
+            raise Keep(f'stash entries made on {name}')
+    pushed, silent = remotes.commits(path)
+    if not pushed:
+        raise (Unreadable if any('no answer' in s for s in silent) else Keep)(
+            f'no remote that can say what is pushed ({"; ".join(silent) or "no remote"})')
+    known = git(path, 'cat-file', '--batch-check=%(objectname) %(objecttype)', stdin='\n'.join(sorted(pushed)) + '\n')
+    here = [line.split()[0] for line in known.splitlines() if line.endswith((' commit', ' tag'))]
+    alone = git(path, 'rev-list', '--max-count=1', *revisions, '--stdin', stdin=''.join(f'^{oid}\n' for oid in here))
+    if alone.strip():
+        raise Keep(f'unpushed commits ({alone[:10]}{"; " + "; ".join(silent) if silent else ""})')
+    if kind == 'clone':
+        tags = git(path, 'for-each-ref', '--format=%(objectname) %(objecttype) %(refname)', 'refs/tags')
+        for line in tags.splitlines():
+            oid, what, ref = line.split(' ', 2)
+            if what == 'tag' and oid not in pushed:
+                raise Keep(f'a tag that is not pushed ({ref[len("refs/tags/"):]})')
+
+
+# --- who uses it ----------------------------------------------------------------------------------------------------
+def seconds(text):
+    return datetime.datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp() if text else 0.0
+
+
+class Threads:
+    """Which folders T3's threads and projects work in, read only from its databases. `folders`: [(folder, when its
+    thread ended or None while it has not, name)]; `projects`: [folder]."""
+
+    def __init__(self, patterns):
+        self.folders, self.projects = [], []
+        for pattern in patterns:
+            paths = sorted(glob.glob(pattern))
+            if not paths:
+                raise Unreadable(f'no T3 database at {pattern} (a machine without T3: "t3Databases": [])')
+            for path in paths:
+                try:
+                    db = sqlite3.connect(f'{_file_uri(path)}?mode=ro', uri=True, timeout=30)
+                    try:
+                        self._read(db)
+                    finally:
+                        db.close()
+                except (sqlite3.Error, ValueError, TypeError, KeyError) as ex:
+                    raise Unreadable(f'T3 database {path}: {ex}') from None
+
+    def _read(self, db):
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        rows = {}
+        if 'orchestration_v2_projection_threads' in tables:
+            for key, payload, archived, deleted in db.execute(
+                    'SELECT thread_id, payload_json, archived_at, deleted_at FROM orchestration_v2_projection_threads'):
+                row = json.loads(payload)
+                lineage = row.get('lineage') or {}
+                rows[key] = dict(folder=row.get('worktreePath'), marks=[archived, deleted], live=False, last=0.0,
+                                 settled=row.get('settledAt') if row.get('settledOverride') == 'settled' else None,
+                                 parent=lineage.get('parentThreadId')
+                                 if lineage.get('relationshipToParent') == 'subagent' else None)
+            for key, status, asked, done in db.execute(
+                    'SELECT thread_id, status, requested_at, completed_at FROM orchestration_v2_projection_runs'):
+                if key in rows:
+                    rows[key]['live'] |= status not in ENDED_RUNS
+                    rows[key]['last'] = max(rows[key]['last'], seconds(asked), seconds(done))
+        elif 'projection_threads' in tables:    # an older T3
+            columns = {row[1] for row in db.execute('PRAGMA table_info(projection_threads)')}
+            wanted = [c if c in columns else 'NULL' for c in ('archived_at', 'deleted_at', 'settled_at', 'updated_at')]
+            for key, folder, archived, deleted, settled, updated in db.execute(
+                    f'SELECT thread_id, worktree_path, {", ".join(wanted)} FROM projection_threads'):
+                rows[key] = dict(folder=folder, marks=[archived, deleted], live=False, last=seconds(updated),
+                                 settled=settled, parent=None)
+        else:
+            raise ValueError('no thread table this tool knows')
+        if 'scheduled_tasks' in tables:
+            for key, in db.execute('SELECT thread_id FROM scheduled_tasks WHERE enabled = 1 AND thread_id IS NOT NULL'):
+                if key in rows:
+                    rows[key]['live'] = True
+        for key, row in rows.items():
+            if row['folder']:
+                self.folders.append((same(row['folder']), self._ended(rows, key), key))
+        if 'projection_projects' in tables:
+            self.projects += [same(folder) for folder, in db.execute(
+                'SELECT workspace_root FROM projection_projects WHERE deleted_at IS NULL AND workspace_root IS NOT NULL')]
+
+    def _ended(self, rows, key):
+        """When the thread ended: deleted, archived or settled, with no run under way; its last run when that is
+        later. A subagent nobody settled ends with its parent."""
+        seen, last = set(), 0.0
+        while key in rows and key not in seen:
+            seen.add(key)
+            row = rows[key]
+            if row['live']:
+                return None
+            last = max(last, row['last'])
+            marks = [seconds(mark) for mark in (*row['marks'], row['settled']) if mark]
+            if marks:
+                return max(last, *marks)
+            key = row['parent']
+        return None
+
+    def ended(self, path, root):
+        """When the last thread that worked in `path` ended, None when no thread is known. A thread's folder counts
+        when it is the checkout, in it, or around it (a scratch folder with a clone in it, below the root). Keep
+        while one has not ended, or a project lives there."""
+        for folder in self.projects:
+            if within(folder, path):
+                raise Keep('a T3 project lives in it')
+        times = []
+        for folder, when, name in self.folders:
+            if within(folder, path) or (within(path, folder) and within(folder, root) and folder != root):
+                if when is None:
+                    raise Keep(f'its thread has not ended ({name})')
+                times.append(when)
+        return max(times, default=None)
+
+
+def _file_uri(path):
+    import pathlib
+    return pathlib.Path(path).absolute().as_uri()
+
+
+def working_folders():
+    """The working folder of every process this user can see. Windows needs none of it: there the rename before a
+    delete fails while a program has its working folder or an open file in the checkout."""
+    if WINDOWS:
+        return []
+    if sys.platform.startswith('linux'):
+        found = []
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                found.append(os.readlink(f'/proc/{pid}/cwd'))
+            except OSError:
+                continue
+        return found
+    try:
+        out = subprocess.run(['/usr/sbin/lsof', '-w', '-n', '-P', '-d', 'cwd', '-Fn'], capture_output=True, timeout=60,
+                             encoding='utf-8', errors='surrogateescape', stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        raise Unreadable(f'lsof: {ex}') from None
+    found = [line[1:] for line in out.splitlines() if line.startswith('n')]
+    if not found:
+        raise Unreadable('lsof named no process')
+    return found
+
+
+# --- one run --------------------------------------------------------------------------------------------------------
+class Checkout:
+    def __init__(self, path, root):
+        self.path, self.root, self.kind, self.git_dir, self.state, self.why = path, root, '', '', None, ''
+
+
+class Run:
+    def __init__(self, settings, really, say, now=None):
+        self.cfg, self.really, self.say, self.now = settings, really, say, now or time.time()
+        self.remotes, self.threads = Remotes(), None
+        self.trouble, self.unread = [], []      # for a person (also an alert); no answer this time (log only)
+        self.deleted = self.kept = 0
+
+    def checkouts(self):
+        """Every folder with a `.git` below the roots, to each root's depth; never through a link. Folders an
+        earlier run stopped deleting are named and left."""
+        found = {}
+        for root, depth in self.cfg.roots:
+            todo = [(root, 0)]
+            while todo:
+                folder, level = todo.pop()
+                try:
+                    entries = sorted(os.scandir(folder), key=lambda e: e.name)
+                except OSError as ex:
+                    self.trouble.append(f'could not read {folder}: {ex.strerror}')
+                    continue
+                for entry in entries:
+                    st = os.lstat(entry.path)
+                    if not stat.S_ISDIR(st.st_mode) or is_link(st):
+                        continue
+                    if entry.name.startswith(DELETING):
+                        self.trouble.append(f'half deleted: {entry.path} (an earlier run stopped in it; it passed every '
+                                            'check before, look at it and delete it by hand)')
+                    elif os.path.lexists(os.path.join(entry.path, '.git')):
+                        found.setdefault(same(entry.path), Checkout(entry.path, root))
+                    elif level + 1 < depth:
+                        todo.append((entry.path, level + 1))
+        return [found[key] for key in sorted(found)]
+
+    def guard(self, path):
+        """Keep unless `path` is a real folder of this user's strictly inside a configured root, reached through no
+        link, and holds nothing this tool or T3 runs on. Asked at the check and again right before the rename."""
+        real = os.path.realpath(path)
+        if os.path.normcase(real) != os.path.normcase(os.path.abspath(path)) or is_link(os.lstat(path)):
+            raise Keep('reached through a link')
+        if not any(within(same(real), same(root)) and same(real) != same(root) for root, _ in self.cfg.roots):
+            raise Keep('outside the configured roots')
+        if any(within(other, same(real)) for other in self.cfg.protected):
+            raise Keep('holds the home folder, T3 data or this tool')
+        if not WINDOWS and os.lstat(path).st_uid != os.getuid():
+            raise Keep('owned by another user')
+        for point, _ in mounts():
+            if within(point, real):
+                raise Keep(f'a mount point is in it ({point})')
+        for folder in working_folders():
+            if within(os.path.normcase(folder), same(real)):
+                raise Keep('a process works in it')
+
+    def borrowers(self, checkouts):
+        """{the object folder another clone borrows (git clone --shared or --reference): that clone}."""
+        borrowed = {}
+        for checkout in checkouts:
+            objects = os.path.join(checkout.path, '.git', 'objects')
+            listed = os.path.join(objects, 'info', 'alternates')
+            if os.path.isfile(listed):
+                with open(listed, encoding='utf-8', errors='surrogateescape') as f:
+                    for line in filter(None, map(str.strip, f)):
+                        borrowed[same(os.path.join(objects, line))] = checkout.path
+        return borrowed
+
+    def judge(self, checkout, borrowed):
+        """Raises Keep with the reason, or leaves in the checkout why it may go. Cheap answers come first."""
+        path = checkout.path
+        self.guard(path)
+        ended = self.threads.ended(same(path), same(checkout.root))
+        if ended is not None and self.now - ended < self.cfg.days * DAY:
+            raise Keep(f'its thread ended under {self.cfg.days} days ago')
+        if os.path.lexists(os.path.join(path, 'KEEP')):
+            raise Keep('a KEEP file')
+        dot = os.path.join(path, '.git')
+        if is_link(os.lstat(dot)):
+            raise Keep('its .git is a link')
+        checkout.kind = 'worktree' if os.path.isfile(dot) else 'clone'
+        checkout.git_dir = git_dir = worktree_admin(path) if checkout.kind == 'worktree' else dot
+        if same(git(path, 'rev-parse', '--show-toplevel').rstrip('\n')) != same(path):
+            raise Keep('git names another folder as its work tree')
+        for mark in UNFINISHED:
+            if os.path.lexists(os.path.join(git_dir, mark)):
+                raise Keep(f'an unfinished git operation ({mark})')
+        if os.path.isdir(os.path.join(git_dir, 'modules')):
+            raise Keep('it has submodules')
+        if checkout.kind == 'clone':
+            linked_worktrees(git_dir)
+            if same(os.path.join(git_dir, 'objects')) in borrowed:
+                raise Keep(f'a clone borrows its objects ({borrowed[same(os.path.join(git_dir, "objects"))]})')
+        recent, why = self.now - self.cfg.days * DAY, f'a file in it changed under {self.cfg.days} days ago'
+        newest = git_use(git_dir)
+        if newest > recent:
+            raise Keep(why)
+        newest = max(newest, newest_change(path, recent, why))
+        if run_git(path, 'rev-parse', '-q', '--verify', 'HEAD').returncode:
+            raise Keep('HEAD has no commit')
+        checkout.state = git_state(path, checkout.kind, git_dir)
+        no_changes(path, self.cfg.regenerable)
+        all_pushed(path, checkout.kind, self.remotes)
+        when = f'thread ended {int((self.now - ended) // DAY)} days ago' if ended is not None else \
+            f'no thread known, unchanged for {int((self.now - newest) // DAY)} days'
+        checkout.why = f'{checkout.kind}, {when}, clean, pushed'
+
+    def delete(self, checkout):
+        """Rename first, look once more where no path leads to it, then remove. A change seen there puts it back."""
+        path = checkout.path
+        gone = os.path.join(os.path.dirname(path), DELETING + os.path.basename(path))
+        if os.path.lexists(gone):
+            raise Keep(f'{gone} is in the way')
+        common = ''
+        if checkout.kind == 'worktree':
+            common = os.path.join(checkout.git_dir, first_line(os.path.join(checkout.git_dir, 'commondir')))
+        self.guard(path)
+        try:
+            os.rename(path, gone)
+        except OSError as ex:
+            raise Keep(f'in use: it cannot be renamed ({ex.strerror})') from None
+        try:
+            if git_state(gone, checkout.kind, checkout.git_dir) != checkout.state:
+                raise Keep('a commit or ref in it changed during the check')
+            no_changes(gone, self.cfg.regenerable)
+        except BaseException:
+            os.rename(gone, path)
+            raise
+        remove_tree(gone)
+        if common and not os.path.lexists(path):    # only git's own note of the worktree is left
+            run_git(common, 'worktree', 'remove', path)
+
+    def low_disks(self):
+        out = []
+        for path in self.cfg.disks:
+            try:
+                free = shutil.disk_usage(path).free / GB
+            except OSError as ex:
+                self.trouble.append(f'could not read the free space of {path}: {ex.strerror}')
+                continue
+            if free < self.cfg.min_free:
+                out.append(f'LOW DISK: {free:.1f} GB free on the disk of {path}, under {self.cfg.min_free} GB')
+        return out
+
+    def whole(self):
+        """The run. Returns the exit code."""
+        for root in self.cfg.missing:
+            self.say(f'root not there, skipped: {root}')
+        found = self.checkouts()
+        try:
+            self.threads, borrowed = Threads(self.cfg.databases), self.borrowers(found)
+        except (Unreadable, OSError) as ex:
+            self.trouble.append(f'could not read, every checkout kept: {ex}')
+            self.kept, found = len(found), []
+        for checkout in found:
+            try:
+                self.judge(checkout, borrowed)
+                self.say(f'{"deleting" if self.really else "would delete"} {checkout.path} ({checkout.why})')
+                if self.really:
+                    self.delete(checkout)
+                    self.say(f'deleted {checkout.path}')
+                self.deleted += 1
+            except Keep as ex:
+                self.kept += 1
+                self.say(f'kept {checkout.path}: {"could not read: " if isinstance(ex, Unreadable) else ""}{ex}')
+                if isinstance(ex, Unreadable):
+                    self.unread.append(checkout.path)
+            except (OSError, ValueError) as ex:
+                self.kept += 1
+                self.trouble.append(f'FAILED {checkout.path}: {ex}')
+        low = self.low_disks()
+        for line in (*self.trouble, *low):
+            self.say(line)
+        self.say(f'total: {"deleted" if self.really else "would delete"} {self.deleted}, kept {self.kept}')
+        if self.really:
+            for event, lines in (('low-disk', low), ('needs-a-person', self.trouble)):
+                if lines:
+                    self.send(event, lines)
+        return 1 if self.trouble or self.unread else 0
+
+    def send(self, event, lines):
+        """Through the machine file's alert channel; without one the log line is all."""
+        if self.cfg.alert is None:
+            return
+        env = alert.environment(NAME, event)
+        if WINDOWS:
+            env.update({k: os.environ[k] for k in ('PATH', 'SystemRoot') if k in os.environ})
+        try:
+            done = subprocess.run(self.cfg.alert['command'], input=alert.redact('\n'.join(lines[:20])), text=True,
+                                  env=env, capture_output=True, timeout=self.cfg.alert['timeoutSeconds'])
+            if done.returncode:
+                self.say(f'alert {event} not sent: the command exited {done.returncode}')
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            self.say(f'alert {event} not sent: {ex}')
+
+
+def remove_tree(path):
+    """shutil.rmtree, which enters no link or junction; what a read-only folder or file (git's objects on Windows, a
+    module cache) stops is made writable and tried once more."""
+    top = '\\\\?\\' + os.path.abspath(path) if WINDOWS else path
+
+    def again(function, name, _):
+        if not os.path.lexists(name):
+            return
+        for target in (os.path.dirname(name), name):
+            st = os.lstat(target)       # a file's own mode stops a delete on Windows only, and may be shared (pnpm)
+            if within(target, top) and not is_link(st) and (WINDOWS or stat.S_ISDIR(st.st_mode)):
+                os.chmod(target, stat.S_IRWXU)
+        (function if function in (os.unlink, os.remove, os.rmdir) else shutil.rmtree)(name)
+    shutil.rmtree(top, **({'onexc': again} if sys.version_info >= (3, 12) else {'onerror': again}))
+
+
+def lock(path):
+    """One run at a time. The lock goes with the process, so a killed run leaves none."""
+    f = open(path, 'a+')
+    try:
+        if WINDOWS:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise Refused('another run is on') from None
+    return f
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog=NAME)
+    parser.add_argument('command', choices=['run'])
+    parser.add_argument('--dry-run', action='store_true', help='print what a run would delete; change nothing')
+    parser.add_argument('--config', metavar='FILE', help='a file in the shape of the machine file (needed on Windows)')
+    args = parser.parse_args(argv)
+    try:
+        if not WINDOWS and os.geteuid() == 0:
+            raise Refused('run it as the user whose checkouts these are, not as root')
+        settings = Settings(args.config)
+        if args.dry_run:
+            return Run(settings, False, print).whole()
+        os.makedirs(settings.state, mode=0o700, exist_ok=True)
+        held = lock(os.path.join(settings.state, 'lock'))
+        name = os.path.join(settings.state, 'cleanup.log')
+        if os.path.exists(name) and os.path.getsize(name) > LOG_BYTES:
+            os.replace(name, name + '.1')
+        with held, open(name, 'a', encoding='utf-8', errors='backslashreplace') as log:
+            def say(line):
+                log.write(f'{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} {line}\n')
+                log.flush()
+                print(line.encode('utf-8', 'backslashreplace').decode(), flush=True)
+            return Run(settings, True, say).whole()
+    except (Refused, OSError) as ex:
+        print(f'{NAME}: {ex}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
