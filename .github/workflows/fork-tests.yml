@@ -164,7 +164,7 @@ jobs:
       # Release runs: the commit every job checks out. Empty on pull_request and
       # push, where each checkout already takes the run's own commit.
       sha: ${{ steps.resolve.outputs.sha }}
-      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.detect.outputs.typecheck }}
+      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.typecheck_gate.outputs.typecheck }}
       build: ${{ steps.release.outputs.build || steps.cheap.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
       desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.cheap.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
       test: ${{ steps.release.outputs.test || steps.cheap.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
@@ -239,6 +239,15 @@ jobs:
         id: detect
         if: inputs.ref == ''
         uses: ./.github/actions/ci-changes
+
+      # The typecheck gate (Build's Typecheck step): the detector's, else its build gate. Upstream's detector has none
+      # since its lint pass type checks (upstream #53461); on such a tree Build's Typecheck has no task to run.
+      - name: Typecheck gate
+        id: typecheck_gate
+        if: inputs.ref == ''
+        env:
+          DETECTED: ${{ toJSON(steps.detect.outputs) }}
+        run: jq -r '"typecheck=\(.typecheck // .build // "")"' <<< "$DETECTED" >> "$GITHUB_OUTPUT"
 
       # A pull request that changes only fork-owned paths (.github/fork-owned-paths.txt: fork-ci/, fork-kit/, the
       # fork's own .github scripts) skips the app jobs: its gates are upstream's detector's answer for a change with
@@ -997,8 +1006,9 @@ jobs:
         if: needs.changes.outputs.fork_only != 'true'
         run: vp run i18n:check
 
+      # A tree with no `typecheck` script type checks here (upstream #53461: `vpr check`); an older one in Build.
       - name: Check
-        run: vp check
+        run: if jq -e .scripts.typecheck package.json > /dev/null; then vp check; else vpr check; fi
 
       # Rust and Release Smoke, once jobs of their own (#1090): each took about 40-60 s, most of it runner start and
       # setup, so a full run started two runners for about a minute of checks. Each keeps its gate (`changes`' rust and
@@ -1187,7 +1197,11 @@ jobs:
         run: |
           (
             set +e
-            vpr typecheck
+            if jq -e .scripts.typecheck package.json > /dev/null; then
+              vpr typecheck
+            else
+              echo "No typecheck task: Lint's check type checks this tree (upstream #53461)."
+            fi
             status=$?
             # vp can drop the failed task's errors when it stops the others (#1149):
             # name the failed tasks and rerun each one that failed on its own.
