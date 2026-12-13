@@ -7,3 +7,4 @@
 #   <branch head, 40 hex> <main commit the branch is up to date with, 40 hex> <note>
 # Every main commit after the second one is added to the branch, never matched to a copy on it.
 # A line whose head has landed does nothing more; remove it whenever convenient.
+d7046921e07560e5eeac19d86e916923c773074f ff4c283c1beb145bc8fb1ae69b66f9d81c04d513 catch-up 20261213: main through #2037 on upstream v0.1.17-nightly.20261213.6158 (#1798)
