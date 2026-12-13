@@ -21,6 +21,7 @@ import { McpSchema } from "effect/ai";
 import type { Tool, Toolkit } from "effect/ai";
 
 import * as LaunchMcpProfile from "../fork/launchMcpProfile.ts"; // Fork: MCP profile launch
+import * as QueuedRunCaller from "../fork/queuedRunCaller.ts"; // Fork: a wake turn waits for its run
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -139,11 +140,13 @@ const refuseReadOnlyClient = McpInvocationContext.McpInvocationContext.pipe(
 
 const writingCaller = refuseReadOnlyClient.pipe(
   Effect.andThen(loadCaller()),
+  Effect.flatMap(QueuedRunCaller.afterQueuedRun(loadCaller())), // Fork: a wake turn waits
   Effect.tap(assertLiveCaller),
 );
 
 const orchestratingCaller = refuseReadOnlyClient.pipe(
   Effect.andThen(readCaller()),
+  Effect.flatMap(QueuedRunCaller.afterQueuedRun(readCaller())), // Fork: a wake turn waits
   Effect.tap(assertLiveCaller),
 );
 
