@@ -163,8 +163,8 @@ jobs:
       # secret scan's own among them (a pull request: only when the scanner's files change)?
       tooling: ${{ steps.tooling.outputs.tooling || 'all' }}
       tooling_tests: ${{ steps.tooling.outputs.tooling_tests || 'true' }}
-      # (a head run tests a pull request, whose own run had them if it changed the scanner)
-      secret_tests: ${{ steps.tooling.outputs.secret_tests || (inputs.head && 'false') || 'true' }}
+      # (a run without the `tooling` step, a head run among them, runs them: a pull request's own run may not have)
+      secret_tests: ${{ steps.tooling.outputs.secret_tests || 'true' }}
       # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
       tested_main: ${{ steps.tested.outputs.tested_main }}
       # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
