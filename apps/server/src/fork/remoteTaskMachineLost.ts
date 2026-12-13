@@ -46,7 +46,7 @@ const PLACE = "remote-task-machine:";
  * no second notice of a kind for one outage; the next outage, after a back notice, is told again.
  */
 const LOST_COMMAND = "server:remote-task-machine-lost:";
-const LOST_MESSAGE = "message:remote-task-machine-lost:";
+export const LOST_MESSAGE = "message:remote-task-machine-lost:";
 const BACK_COMMAND = "server:remote-task-machine-back:";
 const BACK_MESSAGE = "message:remote-task-machine-back:";
 
