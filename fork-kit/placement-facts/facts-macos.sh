@@ -45,4 +45,7 @@ for label in $EXTRA_LABELS; do printf '%s\n' "$label"; done
 # A GitHub Actions self-hosted runner running here.
 if pgrep -f 'Runner.Listener' >/dev/null 2>&1; then printf 'ci-runner\n'; fi
 
+# The system this script is for: work that needs one (slot-filler's `needs: ["os:macos"]`) goes only where it is said.
+printf 'os:macos\n'
+
 exit 0
