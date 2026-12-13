@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Check records: what a CI run tested, part by part, and which parts a later run may reuse (README.md here).
+
+A record names the run that wrote it (repository, workflow, run id and attempt, event), the commits it tested (head,
+base, the tested commit and its tree), the tools it ran with, and for each part (a job, or a group of checks) a digest
+of that part's inputs, its result, its coverage and the sha256 of each artifact it kept. A later run (a push, a
+re-label, a merge train, main, a release) plans with it: a part is reused only when every check below holds, and runs
+otherwise. Anything unreadable, unknown or unverified means "run": every part, or the one part it is about.
+
+The rules and the parts come from the project's config as the trusted base has it (`git show <base>:<config>`), never
+from the head under test. A part's digest covers the git blob of every file its inputs match, the config's shared
+inputs, the workflow file, its own definition and the digests of the parts it runs after: that is the dependency
+graph. It is computed on the tested commit (on a pull request, GitHub's merge commit), so a moved base changes only
+the digests of the parts whose inputs the base changed.
+
+    check_record.py write    --config C --head H --base B [--tested T] --run-json R --result part=success ...
+    check_record.py plan     --config C --record F --record-sha256 X --run-json R --candidate T --base B --event E
+    check_record.py compare  --selected A --full B
+    check_record.py affected --config C --base B [--head H] [--fast]
+
+write and plan never fail their step for a reason about the change: write prints why it wrote no record (a missing
+record later means "run"), plan answers "run every part" with the reason. Exit 2 is a usage error, compare exits 1
+when the selection missed a failure the full run found. Python standard library only.
+"""
+import argparse, calendar, hashlib, json, os, re, subprocess, sys, tempfile, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'git-clean'))
+from git_clean import GIT_ENV, GIT_SAFE  # noqa: E402  (one definition of the safe git settings)
+
+KIND, VERSION = 'check-record', 1
+SHA = re.compile(r'[0-9a-f]{40}')
+HEX64 = re.compile(r'[0-9a-f]{64}')
+PART = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}')
+RESULTS = ('success', 'failure', 'cancelled', 'skipped')
+COVERAGE = ('full', 'selected')
+# Where the workflow that wrote a record came from: GitHub runs a pull request's workflow from its merge commit (the
+# record's `tested`), every other event's from the run's head_sha. A dispatch's head_sha is the ref it was started on,
+# which may not be the commit it tested (a train or `inputs.ref`): its workflow still came from head_sha.
+MERGE_EVENTS = ('pull_request',)
+# Which of the record's commits the run's head_sha must be, by event. A dispatch (and a call from one) is not checked:
+# its head_sha says which ref started it, not what it tested, so it proves nothing either way.
+HEAD_OF_EVENT = {'pull_request': 'head', 'push': 'tested', 'merge_group': 'tested', 'schedule': 'tested'}
+GIT_TIMEOUT = 60
+CONFIG_KEYS = {'version', 'enabled', 'repo', 'workflow', 'max_age_hours', 'fresh_events', 'shared', 'producer',
+               'parts'}
+PART_KEYS = {'inputs', 'after', 'tools', 'always', 'fast', 'command', 'why'}
+
+
+class Unsure(Exception):
+    """Something this run cannot prove: every part runs, with this reason."""
+
+
+def git(repo, *args):
+    env = {**os.environ, **GIT_ENV, 'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0'}
+    try:
+        r = subprocess.run(['git', *GIT_SAFE, '-C', repo, *args], capture_output=True, env=env,
+                           stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unsure(f'git {args[0]} failed ({type(e).__name__})')
+    if r.returncode != 0:
+        raise Unsure(f'git {args[0]} {" ".join(args[1:3])} failed: {r.stderr.decode(errors="replace").strip()[:200]}')
+    return r.stdout
+
+
+def commit_of(repo, rev):
+    sha = git(repo, 'rev-parse', '--verify', '-q', f'{rev}^{{commit}}').decode().strip()
+    if not SHA.fullmatch(sha):
+        raise Unsure(f'{rev!r} is no commit')
+    return sha
+
+
+def parents(repo, sha):
+    head = git(repo, 'cat-file', 'commit', sha).decode(errors='replace').split('\n\n', 1)[0]
+    return re.findall(r'^parent ([0-9a-f]{40})$', head, re.M)
+
+
+def tree_files(repo, sha):
+    """{path: (mode, blob)} of every file at `sha`, from git objects, never the working tree."""
+    out = {}
+    for entry in git(repo, 'ls-tree', '-r', '-z', '--full-tree', sha).split(b'\0'):
+        if entry:
+            meta, path = entry.split(b'\t', 1)
+            mode, _, oid = meta.decode().split(' ')
+            out[path.decode('utf-8', 'surrogateescape')] = (mode, oid)
+    return out
+
+
+def regexes(where, items):
+    if not isinstance(items, list) or not all(isinstance(s, str) and s for s in items):
+        raise Unsure(f'config: {where} is not a list of regular expressions')
+    try:
+        return [re.compile(s) for s in items]
+    except re.error as e:
+        raise Unsure(f'config: {where}: {e}')
+
+
+def read_config(repo, base, path):
+    """The project's config as the trusted base has it: (config, the config file's blob id)."""
+    try:
+        blob = git(repo, 'rev-parse', '--verify', '-q', f'{base}:{path}').decode().strip()
+        cfg = json.loads(git(repo, 'cat-file', 'blob', blob))
+    except (Unsure, ValueError) as e:
+        raise Unsure(f'no readable config {path} on the base {base[:12]} ({e})')
+    if not isinstance(cfg, dict) or cfg.get('version') != 1 or set(cfg) - CONFIG_KEYS:
+        raise Unsure(f'config {path}: version is not 1, or unknown keys {sorted(set(cfg) - CONFIG_KEYS) if isinstance(cfg, dict) else ""}')
+    for key in ('repo', 'workflow'):
+        if not isinstance(cfg.get(key), str) or not cfg[key]:
+            raise Unsure(f'config {path}: no {key}')
+    parts = cfg.get('parts')
+    if not isinstance(parts, dict) or not parts:
+        raise Unsure(f'config {path}: no parts')
+    for name, part in parts.items():
+        if not PART.fullmatch(name) or not isinstance(part, dict) or set(part) - PART_KEYS:
+            raise Unsure(f'config {path}: part {name!r} is malformed')
+        regexes(f'parts.{name}.inputs', part.get('inputs'))
+        for key in ('after', 'tools'):
+            if not isinstance(part.get(key, []), list) or not all(isinstance(s, str) for s in part.get(key, [])):
+                raise Unsure(f'config {path}: parts.{name}.{key} is not a list of names')
+        for dep in part.get('after', []):
+            if dep not in parts:
+                raise Unsure(f'config {path}: parts.{name}.after names no part {dep!r}')
+    order(parts)
+    regexes('shared', cfg.get('shared', []))
+    regexes('producer', cfg.get('producer', [r'^\.github/']))
+    return cfg, blob
+
+
+def order(parts):
+    """The parts, each after the ones it runs after; a cycle is a config error."""
+    done, seen, out = set(), set(), []
+
+    def visit(name, path):
+        if name in done:
+            return
+        if name in seen:
+            raise Unsure(f'config: parts run after each other in a circle ({" -> ".join(path + [name])})')
+        seen.add(name)
+        for dep in parts[name].get('after', []):
+            visit(dep, path + [name])
+        done.add(name)
+        out.append(name)
+    for name in sorted(parts):
+        visit(name, [])
+    return out
+
+
+def sha256_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def digests(cfg, files):
+    """{part: digest} for one commit's files."""
+    shared = regexes('shared', cfg.get('shared', []))
+    workflow = cfg['workflow']
+    out = {}
+    for name in order(cfg['parts']):
+        part = cfg['parts'][name]
+        rx = regexes(f'parts.{name}.inputs', part['inputs']) + shared
+        picked = sorted((p, *files[p]) for p in files if p == workflow or any(r.search(p) for r in rx))
+        body = json.dumps({'part': name, 'definition': part, 'files': picked,
+                           'after': {d: out[d] for d in part.get('after', [])}}, sort_keys=True)
+        out[name] = sha256_of(body.encode())
+    return out
+
+
+def producer_digest(cfg, files):
+    rx = regexes('producer', cfg.get('producer', [r'^\.github/']))
+    picked = sorted((p, *files[p]) for p in files if p == cfg['workflow'] or any(r.search(p) for r in rx))
+    return sha256_of(json.dumps(picked).encode())
+
+
+def pairs(items, what):
+    out = {}
+    for item in items or []:
+        name, sep, value = item.partition('=')
+        if not sep or not name:
+            raise Unsure(f'{what} {item!r} is not name=value')
+        out[name] = value
+    return out
+
+
+def artifact_pairs(items):
+    out = {}
+    for item in items or []:
+        name, sep, rel = item.partition('=')
+        if not sep or not name or not rel:
+            raise Unsure(f'--artifact {item!r} is not part=path')
+        out.setdefault(name, []).append(rel)
+    return out
+
+
+def read_json(path, what):
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+        return raw, json.loads(raw)
+    except (OSError, ValueError) as e:
+        raise Unsure(f'{what} {path} is not readable JSON ({type(e).__name__})')
+
+
+def run_facts(run):
+    """The run as GitHub's API reports it (GET /repos/{repo}/actions/runs/{id}), checked for the fields used."""
+    try:
+        facts = {'id': int(run['id']), 'attempt': int(run['run_attempt']), 'event': str(run['event']),
+                 'path': str(run['path']).split('@', 1)[0], 'status': str(run['status']),
+                 'head_sha': str(run['head_sha']), 'repo': str(run['repository']['full_name']),
+                 'head_repo': str((run.get('head_repository') or run['repository'])['full_name']),
+                 'created_at': str(run['created_at'])}
+    except (KeyError, TypeError, ValueError) as e:
+        raise Unsure(f'the run JSON lacks a field ({type(e).__name__}: {e})')
+    if not SHA.fullmatch(facts['head_sha']):
+        raise Unsure('the run JSON has no head_sha')
+    return facts
+
+
+def write_atomic(path, data):
+    """The whole file or none: a run stopped half-way leaves the old record (or no record), never half of one."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix='.check-record-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+# ---------------------------------------------------------------------------------------------------------- write
+
+def tested_commits(repo, head, base, tested):
+    """(head, base, tested) when `tested` is `head` itself (a push, a dispatch of a branch) or GitHub's merge of
+    `head` into `base` (first parent the base, second the head); anything else is no record."""
+    head, base, tested = commit_of(repo, head), commit_of(repo, base), commit_of(repo, tested or head)
+    if tested == head:
+        if base != head and git(repo, 'merge-base', base, head).decode().strip() != base:
+            raise Unsure(f'the base {base[:12]} is not an ancestor of the head {head[:12]}')
+        return head, base, tested
+    if parents(repo, tested) != [base, head]:
+        raise Unsure(f'{tested[:12]} is not the merge of the head {head[:12]} into the base {base[:12]}')
+    return head, base, tested
+
+
+def build_record(a, repo):
+    head, base, tested = tested_commits(repo, a.head, a.base, a.tested)
+    cfg, cfg_blob = read_config(repo, base, a.config)
+    _, run = read_json(a.run_json, 'run JSON')
+    facts = run_facts(run)
+    files = tree_files(repo, tested)
+    if cfg['workflow'] not in files:
+        raise Unsure(f'{cfg["workflow"]} is not in the tested commit')
+    results, coverage = pairs(a.result, '--result'), pairs(a.coverage, '--coverage')
+    unknown = sorted((set(results) | set(coverage)) - set(cfg['parts']))
+    if unknown:
+        raise Unsure(f'parts the config does not name: {unknown}')
+    now = digests(cfg, files)
+    parts = {}
+    for name, result in results.items():
+        cov = coverage.get(name, 'full')
+        if result not in RESULTS or cov not in COVERAGE:
+            raise Unsure(f'part {name}: result {result!r} or coverage {cov!r} is not one this knows')
+        parts[name] = {'digest': now[name], 'result': result, 'coverage': cov, 'artifacts': {}}
+    for name, rels in artifact_pairs(a.artifact).items():
+        if name not in parts:
+            raise Unsure(f'--artifact names part {name} without a --result')
+        for rel in rels:
+            try:
+                with open(os.path.join(a.artifact_root, rel), 'rb') as f:
+                    parts[name]['artifacts'][rel] = sha256_of(f.read())
+            except OSError as e:
+                raise Unsure(f'artifact {rel} of {name} is not readable ({type(e).__name__})')
+    carried = carry(a, cfg, now, results) if a.plan else {}
+    parts.update(carried)
+    return {'kind': KIND, 'version': VERSION, 'repo': cfg['repo'], 'workflow': cfg['workflow'],
+            'run_id': facts['id'], 'run_attempt': facts['attempt'], 'event': facts['event'],
+            'head': head, 'base': base, 'tested': tested, 'tree': commit_tree(repo, tested),
+            'config_blob': cfg_blob, 'tools': dict(sorted(pairs(a.tool, '--tool').items())),
+            'parts': dict(sorted(parts.items()))}, sorted(carried)
+
+
+def commit_tree(repo, sha):
+    return git(repo, 'rev-parse', '--verify', '-q', f'{sha}^{{tree}}').decode().strip()
+
+
+def carry(a, cfg, now, results):
+    """Parts this run reused (its plan) carry their earlier result into this record, so a result made on a pull
+    request reaches the train, main and the release. Only when this run did not run the part itself and the digest
+    on this tested commit is still the one the plan reused."""
+    _, plan = read_json(a.plan, 'plan')
+    out = {}
+    for name, entry in (plan.get('reuse') or {}).items() if isinstance(plan, dict) else []:
+        if name in results or name not in now or not isinstance(entry, dict) or entry.get('digest') != now[name]:
+            continue
+        out[name] = {'digest': now[name], 'result': 'success', 'coverage': 'full',
+                     'artifacts': dict(entry.get('artifacts') or {}),
+                     'reused_from': entry.get('reused_from') or entry.get('from')}
+    return out
+
+
+def cmd_write(a, repo):
+    if not a.out:
+        print('check_record write: --out is empty', file=sys.stderr)
+        return 2
+    try:
+        record, carried = build_record(a, repo)
+    except Unsure as e:
+        print(f'::warning title=check-record::no record written: {e}')
+        return 0
+    data = (json.dumps(record, indent=1, sort_keys=True) + '\n').encode()
+    write_atomic(a.out, data)
+    digest = sha256_of(data)
+    print(f'record {a.out}: {len(record["parts"])} parts ({len(carried)} carried), sha256 {digest}')
+    out_file(sha256=digest, path=a.out)
+    return 0
+
+
+# ----------------------------------------------------------------------------------------------------------- plan
+
+def check_record_shape(rec):
+    if not isinstance(rec, dict) or rec.get('kind') != KIND:
+        raise Unsure('the record is no check record')
+    if rec.get('version') != VERSION:
+        raise Unsure(f'the record is version {rec.get("version")!r}, this reads {VERSION}: an old record')
+    for key in ('head', 'base', 'tested'):
+        if not SHA.fullmatch(str(rec.get(key))):
+            raise Unsure(f'the record has no {key}')
+    if not isinstance(rec.get('parts'), dict) or not isinstance(rec.get('tools'), dict):
+        raise Unsure('the record has no parts or tools')
+
+
+def check_producer(repo, rec, facts, cfg, cfg_blob, base, now_s, record_sha256, raw):
+    """Every reason not to trust the record as a whole, or None."""
+    if not HEX64.fullmatch(record_sha256 or ''):
+        return 'no --record-sha256: the record is not verified'
+    if sha256_of(raw) != record_sha256:
+        return 'the record is not the one its run published (sha256 differs)'
+    if (rec.get('repo'), rec.get('workflow')) != (cfg['repo'], cfg['workflow']):
+        return f'the record is from {rec.get("repo")} {rec.get("workflow")}, not {cfg["repo"]} {cfg["workflow"]}'
+    if (rec.get('run_id'), rec.get('run_attempt'), rec.get('event')) != (facts['id'], facts['attempt'],
+                                                                           facts['event']):
+        return 'the record names another run, attempt or event than the run that holds it'
+    if facts['repo'] != cfg['repo'] or facts['path'] != cfg['workflow']:
+        return f'the run is {facts["repo"]} {facts["path"]}, not this repository\'s {cfg["workflow"]}'
+    if facts['head_repo'] != cfg['repo']:
+        return f'the run is for a pull request from {facts["head_repo"]}'
+    if facts['status'] != 'completed':
+        return f'the run is {facts["status"]}, not completed'
+    field = HEAD_OF_EVENT.get(facts['event'])
+    if field and rec[field] != facts['head_sha']:
+        return f'the record says {field} {rec[field][:12]}, its {facts["event"]} run was for {facts["head_sha"][:12]}'
+    try:
+        created = calendar.timegm(time.strptime(facts['created_at'], '%Y-%m-%dT%H:%M:%SZ'))
+    except ValueError:
+        return f'the run has no readable created_at ({facts["created_at"]!r})'
+    max_age = cfg.get('max_age_hours', 24)
+    if created > now_s + 300:
+        return f'the run says it started at {facts["created_at"]}, later than now'
+    if not isinstance(max_age, (int, float)) or isinstance(max_age, bool) or now_s - created > max_age * 3600:
+        return f'the run started {int((now_s - created) / 3600)} h ago, over max_age_hours {max_age}'
+    if rec.get('config_blob') != cfg_blob:
+        return 'the config changed since the record was written'
+    source = rec['tested'] if facts['event'] in MERGE_EVENTS else facts['head_sha']
+    if producer_digest(cfg, tree_files(repo, source)) != producer_digest(cfg, tree_files(repo, base)):
+        return (f'the workflow or the files that write records ({source[:12]}, the commit the run\'s workflow came '
+                f'from) differ from the base {base[:12]}')
+    return None
+
+
+def plan(a, repo):
+    """(run, reuse, reasons): parts that run, parts reused with their entries, one reason per part."""
+    base = commit_of(repo, a.base)
+    cfg, cfg_blob = read_config(repo, base, a.config)
+    names = order(cfg['parts'])
+    everything = lambda why: (names, {}, {n: why for n in names})  # noqa: E731
+    if cfg.get('enabled') is False:
+        return everything('reuse is off in the config (enabled: false)')
+    if a.event in cfg.get('fresh_events', ['schedule']):
+        return everything(f'a {a.event} run never reuses: it is the cold run that finds what reuse could hide')
+    if not a.record:
+        return everything('no record to reuse')
+    try:
+        raw, rec = read_json(a.record, 'record')
+        check_record_shape(rec)
+        _, run = read_json(a.run_json, 'run JSON')
+        facts = run_facts(run)
+        why = check_producer(repo, rec, facts, cfg, cfg_blob, base, a.now, a.record_sha256, raw)
+        if why:
+            return everything(why)
+        now = digests(cfg, tree_files(repo, commit_of(repo, a.candidate)))
+        tools = pairs(a.tool, '--tool')
+    except Unsure as e:
+        return everything(str(e))
+    run, reuse, reasons = [], {}, {}
+    for name in names:
+        part, entry = cfg['parts'][name], rec['parts'].get(name)
+        why = None
+        if part.get('always'):
+            why = 'always runs (config: always)'
+        elif not isinstance(entry, dict):
+            why = 'not in the record'
+        elif entry.get('result') != 'success':
+            why = f'was {entry.get("result")} in run {rec["run_id"]}'
+        elif entry.get('coverage') != 'full':
+            why = f'ran {entry.get("coverage")} only in run {rec["run_id"]}'
+        elif entry.get('digest') != now[name]:
+            why = 'its inputs changed'
+        elif any(t not in tools or tools[t] != rec['tools'].get(t) for t in part.get('tools', [])):
+            why = 'a tool it uses differs: ' + ', '.join(
+                f'{t} {rec["tools"].get(t, "none")} -> {tools.get(t, "none")}' for t in part.get('tools', [])
+                if tools.get(t) != rec['tools'].get(t))
+        elif any(d in run for d in part.get('after', [])):
+            why = 'runs after ' + ', '.join(d for d in part.get('after', []) if d in run) + ', which runs'
+        else:
+            why = artifacts_problem(entry, a.artifacts)
+        if why:
+            run.append(name)
+            reasons[name] = why
+        else:
+            source = entry.get('reused_from') or {'run_id': rec['run_id'], 'run_attempt': rec['run_attempt']}
+            reuse[name] = {'digest': entry['digest'], 'artifacts': entry.get('artifacts') or {},
+                           'reused_from': source}
+            reasons[name] = f'reused from run {source.get("run_id")}'
+    return run, reuse, reasons
+
+
+def artifacts_problem(entry, folder):
+    kept = entry.get('artifacts') or {}
+    if not isinstance(kept, dict):
+        return 'its artifacts are malformed in the record'
+    for rel, digest in sorted(kept.items()):
+        if not folder:
+            return f'its artifact {rel} was not downloaded (no --artifacts)'
+        full = os.path.realpath(os.path.join(folder, rel))
+        if not full.startswith(os.path.realpath(folder) + os.sep):
+            return f'its artifact {rel} is outside the artifacts folder'
+        try:
+            with open(full, 'rb') as f:
+                if sha256_of(f.read()) != digest:
+                    return f'its artifact {rel} differs from the one recorded (sha256)'
+        except OSError:
+            return f'its artifact {rel} is missing'
+    return None
+
+
+def cmd_plan(a, repo):
+    try:
+        run, reuse, reasons = plan(a, repo)
+    except Unsure as e:   # no readable config on the base: nothing to name, so the caller runs every job
+        print(f'::warning title=check-record::{e}: every part runs')
+        out_file(run='"all"', reuse='[]', reason=f'all: {e}')
+        return 0
+    result = {'run': run, 'reuse': reuse, 'reasons': reasons}
+    if a.out:
+        write_atomic(a.out, (json.dumps(result, indent=1, sort_keys=True) + '\n').encode())
+    for name in sorted(reasons):
+        print(f'{name}: {"reuse" if name in reuse else "run"}: {reasons[name]}')
+    summary = (f'reuse {len(reuse)} of {len(reasons)} parts' if reuse
+               else f'all: {next(iter(set(reasons.values())))}' if len(set(reasons.values())) == 1
+               else f'run all {len(run)} parts')
+    print(summary)
+    out_file(run=json.dumps(run), reuse=json.dumps(sorted(reuse)), reason=summary)
+    return 0
+
+
+# -------------------------------------------------------------------------------------------- compare, affected
+
+def cmd_compare(a, _repo):
+    """A selected or reusing run beside a full run of the same tree: every part the full run failed that the other
+    counted as passed (or never ran) is a miss. Run it before narrowing further, and after any miss go back to full."""
+    try:
+        _, sel = read_json(a.selected, 'selected record')
+        _, full = read_json(a.full, 'full record')
+        check_record_shape(sel)
+        check_record_shape(full)
+    except Unsure as e:
+        print(f'check_record compare: {e}', file=sys.stderr)
+        return 2
+    if sel.get('tree') != full.get('tree'):
+        print('check_record compare: the two records tested different trees', file=sys.stderr)
+        return 2
+    if any(p.get('coverage') != 'full' or 'reused_from' in p for p in full['parts'].values()):
+        print('check_record compare: the full record has a selected or reused part', file=sys.stderr)
+        return 2
+    missed = sorted(n for n, p in full['parts'].items()
+                    if p.get('result') == 'failure' and (sel['parts'].get(n) or {}).get('result') != 'failure')
+    print(json.dumps({'missed': missed, 'parts': len(full['parts'])}, sort_keys=True))
+    return 1 if missed else 0
+
+
+def cmd_affected(a, repo):
+    """For a pre-push hook: the parts the change from the merge base with `--base` to `--head` reaches, by the same
+    digests CI uses, so the fast checks a push would trigger can run first on this machine."""
+    try:
+        head = commit_of(repo, a.head)
+        mb = git(repo, 'merge-base', commit_of(repo, a.base), head).decode().strip()
+        cfg, _ = read_config(repo, mb, a.config)
+        before, after = digests(cfg, tree_files(repo, mb)), digests(cfg, tree_files(repo, head))
+    except Unsure as e:
+        print(f'check_record affected: {e}', file=sys.stderr)
+        return 3
+    for name in order(cfg['parts']):
+        part = cfg['parts'][name]
+        if before[name] != after[name] and (part.get('fast') or not a.fast):
+            print(f'{name}\t{part.get("command", "")}'.rstrip('\t'))
+    return 0
+
+
+def out_file(**values):
+    path = os.environ.get('GITHUB_OUTPUT')
+    if path:
+        with open(path, 'a', encoding='utf-8') as f:
+            for k, v in values.items():
+                f.write(f'{k}={v}\n')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    p.add_argument('--repo', default='.', help='the git checkout (default: the current folder)')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    w = sub.add_parser('write')
+    w.add_argument('--config', required=True)
+    w.add_argument('--head', required=True)
+    w.add_argument('--base', required=True)
+    w.add_argument('--tested', default='')
+    w.add_argument('--run-json', required=True)
+    w.add_argument('--result', action='append', default=[], help='part=success|failure|cancelled|skipped')
+    w.add_argument('--coverage', action='append', default=[], help='part=full|selected (default full)')
+    w.add_argument('--artifact', action='append', default=[], help='part=path, relative to --artifact-root')
+    w.add_argument('--artifact-root', default='.')
+    w.add_argument('--tool', action='append', default=[], help='name=version')
+    w.add_argument('--plan', default='', help='this run\'s plan: the parts it reused are carried')
+    w.add_argument('--out', required=True)
+    pl = sub.add_parser('plan')
+    pl.add_argument('--config', required=True)
+    pl.add_argument('--record', default='')
+    pl.add_argument('--record-sha256', default='')
+    pl.add_argument('--run-json', default='')
+    pl.add_argument('--candidate', required=True)
+    pl.add_argument('--base', required=True)
+    pl.add_argument('--event', required=True)
+    pl.add_argument('--tool', action='append', default=[])
+    pl.add_argument('--artifacts', default='')
+    pl.add_argument('--now', type=float, default=None)
+    pl.add_argument('--out', default='')
+    c = sub.add_parser('compare')
+    c.add_argument('--selected', required=True)
+    c.add_argument('--full', required=True)
+    af = sub.add_parser('affected')
+    af.add_argument('--config', required=True)
+    af.add_argument('--base', required=True)
+    af.add_argument('--head', default='HEAD')
+    af.add_argument('--fast', action='store_true')
+    a = p.parse_args(argv)
+    if a.cmd == 'plan' and a.now is None:
+        a.now = time.time()
+    return {'write': cmd_write, 'plan': cmd_plan, 'compare': cmd_compare, 'affected': cmd_affected}[a.cmd](a, a.repo)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -13,6 +13,16 @@ nothing.
 
 ## After ci/v14
 
+### check-record: a record of what a run tested, and a plan that reuses only the parts it proves (#1858)
+
+A new action. `write` records, per part, a digest of its inputs, its result, its coverage, the tools and the sha256 of
+its artifacts; `plan` checks a later run against such a record (the producer run, its workflow and record-writing files
+on the base, the head, the inputs, tools, coverage and artifacts) and names the parts that may skip. Anything unclear
+runs. `compare` finds failures a selected run missed against a full run of the same tree; `affected` lists the parts a
+local change reaches, for a pre-push hook.
+
+**Upgrade**: nothing. To use it, add the project's config and the two steps (README of the action).
+
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
 A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
