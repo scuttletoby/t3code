@@ -19,6 +19,7 @@ import {
   resolveVisibleSelectionPlacement,
 } from "./FileSelectionToolbar";
 import { SourceSelection } from "./sourceSelection";
+import { useForkSourcePostRender } from "./forkSourceReveal"; // Fork
 
 export interface ReadOnlySourceQuoteSelection {
   readonly startLine: number;
@@ -65,6 +66,7 @@ export default function ReadOnlySourcePreview(props: {
   const defaultWordWrap = useClientSettings((settings) => settings.wordWrap);
   const wordWrap = props.wordWrap ?? defaultWordWrap;
   const { text, onPostRender, onQuoteSelection } = props;
+  const forkPostRender = useForkSourcePostRender(); // Fork
   const wrapper = useRef<HTMLDivElement>(null);
   const [scrollContainer, setScrollContainer] = useState<HTMLElement | null>(null);
   const [selection] = useState(() => new SourceSelection());
@@ -132,6 +134,7 @@ export default function ReadOnlySourcePreview(props: {
     phase: PostRenderPhase,
   ) => {
     if (phase !== "unmount" && node.shadowRoot) selection.render(node.shadowRoot, text);
+    if (forkPostRender && "file" in instance) forkPostRender(node, instance, phase); // Fork
     if (onPostRender && "file" in instance) return onPostRender(node, instance, phase);
   };
   const items: CodeViewItem<unknown>[] = [
