@@ -444,8 +444,8 @@ its push is refused. A writer's task text for a machine with an inlined brief en
 
 While a writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
 `recovery/*` branches (`gh api repos/<repo>/git/matching-refs/…`, one call). For one that
-belongs to an item in `started/`, it logs, tells the item's parent once per branch tip (the same message route as
-the idle alarm) and marks the machine's record `refusedAt`. This machine is then measured again before its next
+belongs to an item in `started/`, it marks the machine's record `refusedAt` and tells the item's parent once per
+branch tip (the same route as the filler's other messages: one T3 did not take is sent again on the next run). This machine is then measured again before its next
 workflow item. A linked machine takes no workflow item for 6 hours while its facts name the same token
 (`refusedToken`). Branches of no started item (another writer's, a person's) are left alone.
 
@@ -459,8 +459,9 @@ It fetches the branch, checks each bundle (`git bundle verify`), and pushes the 
 recovery commit names (`slot-filler recovery of <branch> (<item id>)`, written by the recovery lines). It never
 forces: a branch that moved on meanwhile is reported and left to a person. Any other branch a bundle holds is
 refused and not pushed, and so is the repo's default branch even when the commit names it (a writer that committed
-on `main` gets its work reviewed by a person, not fast-forwarded). Then it deletes the recovery branch. Exit 0 done,
-1 not (the reason printed, the recovery branch kept). `restore` needs no config. The work is also kept in the
+on `main` gets its work reviewed by a person, not fast-forwarded). Then it deletes the recovery branch. Exit 0 the
+item's branch pushed, 1 not (the reason printed, the recovery branch kept). A bundle that also held another branch:
+exit 0, and the last line names the branch pushed, the ones not pushed, and the recovery branch kept for a person. `restore` needs no config. The work is also kept in the
 checkout as `refs/recovered/<branch>`, replaced by a later restore of the same branch.
 
 ## Offline machines
@@ -915,11 +916,12 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   missing `capabilities.json` is measured again; nothing unknown counts as "can".
 - **Recovery branches:** a writer that saves again pushes to the same `recovery/<id>`, replacing its own stale one
   (lease on the value it just read). A bundle is complete or absent: it is written whole, then committed and pushed
-  in one push. The filler writes `stateDir/recovery.json` (the tip it told the parent about, per id) only when that
-  changes, and before it tells anyone, so a run with nothing new writes nothing, a stop after the write never tells
-  twice, and a stop before it tells again with the same request id (T3 sends one message per id). A missing or broken `recovery.json` is a first check: each started item's
-  branch is told once more. A `started/` record that is not a JSON object is skipped
-  with one log line; the others are still checked. `restore` run again after it finished finds no branch and changes
+  in one push. Each step is recorded after it is done: `stateDir/recovery.json` (the tip whose machine was marked
+  refused, per id) after the mark, only when it changes, and the parent's message in `told.json` once T3 took it
+  (request id `recovery:<id>:<tip>`, and T3 sends one message per id), so a run with nothing new writes nothing and
+  a stop or a refused message between the steps finishes them on the next run. A missing or broken `recovery.json`
+  marks each started item's machine once more. A `started/` record that is not a JSON object is skipped with one
+  log line (by the slot count too); the others are still checked. `restore` run again after it finished finds no branch and changes
   nothing; stopped half-way (or refused on another branch in the bundle), it kept the recovery branch, so running it
   again pushes the item's branch again (an unchanged push is a no-op) and replaces its own `refs/recovered/<branch>`
   from an earlier run.
