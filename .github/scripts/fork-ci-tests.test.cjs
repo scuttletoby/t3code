@@ -512,33 +512,40 @@ test("shards split the files by weight, heaviest first onto the lightest shard, 
   assert.deepEqual(shard(["a.test.sh"], entries, 2, 2), []);
 });
 
-// The kit tests in .github/workflows/fork-tests.yml: one job, so no shard matrix and no FORK_CI_TEST_SHARD (each
-// shard paid its own setup for a few minutes of tests). The whole kit must still fit
+// The tooling job in .github/workflows/fork-tests.yml: one job, so no shard matrix and no FORK_CI_TEST_SHARD (each
+// shard paid its own setup for a few minutes of tests). All its tests must still fit
 // well under the job's time limit.
-test("the kit tests: one job, no shard matrix, its expected time well under the job's time limit", () => {
+test("the tooling tests: one job, no shard matrix, its expected time well under the job's time limit", () => {
   const root = path.resolve(__dirname, "../..");
   const workflow = fs.readFileSync(path.join(root, ".github/workflows/fork-tests.yml"), "utf8");
-  const start = workflow.indexOf("\n  kit_tests:\n");
+  const start = workflow.indexOf("\n  tooling_tests:\n");
   assert.notEqual(start, -1);
   const rest = workflow.slice(start + 1);
   const job = rest.slice(0, rest.slice(1).search(/\n {2}[a-z_]+:\n/) + 1);
   assert.doesNotMatch(job, /\n {6}matrix:\n/);
   assert.doesNotMatch(job, /FORK_CI_TEST_SHARD/);
-  assert.match(job, /\n {8}run: node \.github\/scripts\/fork-ci-tests\.cjs fork-kit\/\n/);
+  assert.match(
+    job,
+    /\n {8}run: node \.github\/scripts\/fork-ci-tests\.cjs fork-kit\/ fork-ci\/ \.github\/scripts\/fork-fleet-walls\n/,
+  );
   const limit = Number(job.match(/\n {4}timeout-minutes: (\d+)\n/)[1]) * 60;
 
   const entries = readEntries(root);
-  const kit = entries.filter((entry) => !entry.runBy && entry.file.startsWith("fork-kit/"));
+  const parts = ["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"];
+  const kit = entries.filter((entry) => !entry.runBy && inPart(entry.file, parts));
   const files = kit.map((entry) => entry.file);
   assert.ok(files.length > 0);
   const weight = (file) => kit.find((e) => e.file === file).weight ?? 10;
   // A weight is a file's time with the others running beside it on a usual runner's 4 cores, so the job takes about
-  // the kit's load over 4, and never less than its heaviest file. Half the limit leaves room for a slow runner.
+  // the tests' load over 4, and never less than its heaviest file. Half the limit leaves room for a slow runner.
   const wall = Math.max(
     files.reduce((total, file) => total + weight(file), 0) / 4,
     ...files.map(weight),
   );
-  assert.ok(wall <= limit / 2, `the kit's expected seconds ${Math.round(wall)}, limit ${limit}`);
+  assert.ok(
+    wall <= limit / 2,
+    `the tooling tests' expected seconds ${Math.round(wall)}, limit ${limit}`,
+  );
 });
 
 test("FORK_CI_TEST_SHARD is <index>/<count>; unset or empty is the whole part; anything else throws", () => {
@@ -1624,10 +1631,8 @@ test("runKey and expectedKeys name one record per part run and one per own run",
     { file: "fork-ci/own.test.py", runBy: yml },
     // A test another runner runs: only as RUN_ELSEWHERE says; any other `run by` (a fork test or not) owes its record.
     { file: "fork-ci/other.test.py", runBy: ".github/workflows/fork-other.yml" },
-    {
-      file: ".github/scripts/fork-secret-scan.test.sh",
-      runBy: ".github/workflows/fork-secret-scan.yml",
-    },
+    // A plain step with a gate of its own runs this one (PLAIN_STEP): no record.
+    { file: ".github/scripts/fork-secret-scan.test.sh", runBy: yml },
     { file: "scripts/upstream.test.ts", runBy: "scripts/smoke.ts" },
     { file: ".github/scripts/relay-state-output.test.cjs", runBy: "scripts/release-smoke.ts" },
     { file: "fork-ci/pending.test.py", runBy: null },
@@ -2374,7 +2379,6 @@ test("an ok-lines test that stops before its end line, or prints a child's ok li
 
 test("a test `run by` a workflow other than fork-tests.yml (and not RUN_ELSEWHERE's) fails and still owes its record", () => {
   assert.deepEqual(RUN_ELSEWHERE, {
-    ".github/scripts/fork-secret-scan.test.sh": ".github/workflows/fork-secret-scan.yml",
     ".github/scripts/relay-state-output.test.cjs": "scripts/release-smoke.ts",
   });
   assert.equal(
@@ -2466,13 +2470,13 @@ test("FORK_CI_TEST_SELECT: unset, empty or all is every test; a JSON list the te
   assert.equal(keyFile("fork-ci/a.test.py"), "fork-ci/a.test.py");
 });
 
-test("the tooling tests: parts' tests, the fork's own runs and a called workflow's, never upstream's plain steps", () => {
+test("the tooling tests: parts' tests and the fork's own runs, never upstream's plain steps", () => {
   const entries = readList(
     [
       "fork-kit/a.test.sh",
       ".github/scripts/plain.test.cjs",
       "fork-ci/own.test.py run by .github/workflows/fork-tests.yml unittest",
-      ".github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml",
+      ".github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-tests.yml",
       ".github/scripts/check-nightly-release.test.ts run by .github/workflows/fork-tests.yml",
       ".github/scripts/relay-state-output.test.cjs run by scripts/release-smoke.ts",
       "fork-kit/pending.test.sh",

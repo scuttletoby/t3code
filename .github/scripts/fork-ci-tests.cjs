@@ -506,9 +506,11 @@ function quietGit(env) {
 // a fork test's own runs (recorded) or upstream's tests in its `test` job. This table, not a test's name, decides where
 // a test may run, so a fork test named like upstream's cannot leave the records either. fork-contracts.test.py pins it.
 const RUN_ELSEWHERE = {
-  ".github/scripts/fork-secret-scan.test.sh": ".github/workflows/fork-secret-scan.yml",
   ".github/scripts/relay-state-output.test.cjs": "scripts/release-smoke.ts",
 };
+// Fork tests fork-tests.yml runs by a plain step with a gate of its own, so they leave no record: the secret scan's, which
+// run only when the scanner's own files change and in the daily run. fork-contracts.test.py pins that step whole.
+const PLAIN_STEP = new Set([".github/scripts/fork-secret-scan.test.sh"]);
 const DECLARATION = /^\s*(?:#|\/\/)\s*fork-ci:(.*)$/;
 // Only a test's own switches: a declaration cannot set PATH, NODE_OPTIONS, PYTHON* or LD_*.
 const SWITCH = /^[A-Z][A-Z0-9_]*_TESTS=[\w./:-]*$/;
@@ -585,25 +587,21 @@ function declarations(text, file = "") {
 // does), one plain run.
 function ownRuns(entry, text) {
   const declared = declarations(text ?? "", entry.file);
+  if (PLAIN_STEP.has(entry.file)) return declared;
   if (declared.runs.length === 0 && entry.runBy === THIS_WORKFLOW && FORK_OWN.test(entry.file))
     declared.runs.push({ root: false, vars: [], only: null });
   return declared;
 }
 
-// The workflows fork-tests.yml calls that run listed fork tests (the secret scan's own test, in its `secrets` job).
-const CALLED_WORKFLOWS = new Set([".github/workflows/fork-secret-scan.yml"]);
-
 // The fork's tooling tests, in list order: every listed present test a part runs, a fork test fork-tests.yml runs on
-// its own (`--run`), and one a workflow it calls runs. Not upstream's tests run by a plain step: they test the app
+// its own (`--run`, or PLAIN_STEP). Not upstream's tests run by a plain step: they test the app
 // and run on every run. fork-tooling-select.py picks a pull request's tests from these (`--tooling-tests`).
 function toolingTests(entries, present) {
   return entries
     .filter(
       (entry) =>
         present.includes(entry.file) &&
-        (!entry.runBy ||
-          (entry.runBy === THIS_WORKFLOW && FORK_OWN.test(entry.file)) ||
-          CALLED_WORKFLOWS.has(entry.runBy)),
+        (!entry.runBy || (entry.runBy === THIS_WORKFLOW && FORK_OWN.test(entry.file))),
     )
     .map((entry) => entry.file);
 }

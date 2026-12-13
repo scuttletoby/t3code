@@ -20,7 +20,7 @@ const {
 const LOCK = "${{ hashFiles('pnpm-lock.yaml') }}";
 const SHA = "${{ github.sha }}";
 
-// One job with a restore, the test, and a push-only save of Vitest's module cache, as upstream's test_server.
+// One job with a restore, the test, and a save of Vitest's module cache on a push, as upstream's test_server.
 function workflow({
   restoreUses = "actions/cache/restore@abc # v6",
   key = `vitest-modules-web-\${{ matrix.shard }}-\${{ runner.os }}-${LOCK}-${SHA}`,
@@ -141,11 +141,23 @@ test("a key without the commit at its end fails: one entry per commit", () => {
   );
 });
 
-test("a push-only cache saved by pull requests, after a failure, or by actions/cache fails", () => {
-  for (const saveIf of ["always()", "github.event_name == 'pull_request'", "${{ !cancelled() }}"]) {
+test("a build output saves on a push, a schedule and, for the pull request alone, a pull request", () => {
+  for (const event of ["push", "schedule", "pull_request"])
+    assert.deepEqual(check(workflow({ saveIf: `github.event_name == '${event}'` })), [], event);
+});
+
+test("a build output saved on an event it does not name, after a failure, or by actions/cache fails", () => {
+  // pull_request_target and workflow_run run for a pull request but save into main's caches.
+  for (const saveIf of [
+    "always()",
+    "${{ !cancelled() }}",
+    "github.event_name == 'pull_request_target'",
+    "github.event_name == 'push' || github.event_name == 'workflow_run'",
+    "github.event_name != 'push'",
+  ]) {
     const problems = check(workflow({ saveIf }));
     assert.ok(
-      problems.some((problem) => /only on a push/.test(problem)),
+      problems.some((problem) => /must name its events/.test(problem)),
       `${saveIf}: ${problems.join("\n")}`,
     );
   }
@@ -229,7 +241,14 @@ test("cargo's cache is exact: its inputs only, no restore keys, saved on a push 
   assert.deepEqual(check(cargo()), []);
   expectProblem(cargo({ restoreKey: "cargo-v1-${{ runner.os }}-" }), /has no restore keys/);
   expectProblem(cargo({ saveIf: "github.event_name == 'push'" }), /only when its restore missed/);
-  expectProblem(cargo({ saveIf: "steps.cargo.outputs.cache-hit != 'true'" }), /only on a push/);
+  expectProblem(
+    cargo({ saveIf: "steps.cargo.outputs.cache-hit != 'true'" }),
+    /must name its events/,
+  );
+  expectProblem(
+    cargo({ saveIf: pushMiss.replace("'push'", "'pull_request'") }),
+    /must name its events/,
+  );
   expectProblem(cargo({ keyOf: `${key}-${SHA}` }), /names only its inputs/);
   expectProblem(cargo({ keyOf: `cargo-v1-${LOCK}` }), /does not hash Cargo\.lock/);
   // Any path to the lockfile counts.
@@ -273,7 +292,7 @@ test("the fork's own workflows keep the rules, and the reader still sees their c
   const files = forkWorkflows();
   assert.ok(files.some((file) => file.endsWith("fork-tests.yml")));
   const steps = files.flatMap((file) => cacheSteps(fs.readFileSync(file, "utf8")));
-  // Upstream's push-only Vitest module cache of the Test Server shards, at least.
+  // Upstream's Vitest module cache of the Test Server shards, at least.
   assert.ok(
     steps.some(
       (step) =>
@@ -311,7 +330,7 @@ test("main prints one ::error:: line per problem and returns 1", () => {
   }
 });
 
-test("Test, Test Web, Test Server and Lint (its Rust steps) restore their build output caches and save them only on a push", () => {
+test("Test, Test Web, Test Server and Lint (its Rust steps) restore their build output caches and save them; Cargo's never on a pull request", () => {
   const steps = cacheSteps(
     fs.readFileSync(path.join(__dirname, "../workflows/fork-tests.yml"), "utf8"),
   );
@@ -337,7 +356,8 @@ test("Test, Test Web, Test Server and Lint (its Rust steps) restore their build 
       `${job}: a restore of ${prefix} and a later save`,
     );
     assert.ok(restore.path.split("\n").includes(cachePath), `${job}: restores ${cachePath}`);
-    assert.match(save.if, /github\.event_name == 'push'/, `${job}: saves only on a push`);
+    assert.match(save.if, /github\.event_name == 'push'/, `${job}: saves on a push`);
+    assert.equal(/'pull_request'/.test(save.if), job !== "lint", `${job}: on a pull request`);
   }
 });
 
