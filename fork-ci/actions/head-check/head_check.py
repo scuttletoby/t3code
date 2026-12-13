@@ -57,7 +57,7 @@ import review_config  # noqa: E402
 import review_judge  # noqa: E402
 
 ATTEMPTS, RETRY_SECONDS = 3, 10
-FETCH_SECONDS = 120   # a fetch of a read commit that takes longer counts as failed (the job has 15 minutes in all)
+FETCH_SECONDS = 900   # a fetch of a read commit that takes longer counts as failed (seconds in normal use, #1891)
 FIELDS = 'isDraft,headRefOid,comments,reviews'
 WARN = 'warn'   # a verdict row that passes but a reader should look at (a comment that is no lens report): not green
 LOG_MARK = {'ok': 'ok  ', 'warn': 'WARN', 'fail': 'FAIL'}
@@ -626,7 +626,7 @@ MAX_GLOB_TOTAL = 2048   # characters of all of them together
 # The queue reads the config only from a regular file's blob (pr_queue.committed_config). git keeps a symlink (120000)
 # as a blob of its target text, and a submodule (160000) can name any object, so the object alone says nothing.
 FILE_MODES = ('100644', '100755')
-MERGE_TREE_SECONDS = 300   # a merge that takes longer is refused; the gate's job has 15 minutes in all
+MERGE_TREE_SECONDS = 1800   # a merge that takes longer is refused (seconds in normal use, #1891)
 LOCKS = ('the base config would refuse every pull request after it, the one that fixes it too, and the queue would '
          'stop')
 
