@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/review-notes`: keep and change notes on a captured view, bound to its content hash (region or time interval, author, time, private or shareable), and an HTML review page on a matched-views compare that carries each note to the next version as "on the previous version: check" with old and new crops at the same spot.
+- Why: A person can mark a detail, come back after a revision and check the same spot; a reused file name never inherits a note, and a private note never reaches a shareable export. CPU only, no model or GPU calls.
+- Setting: none
+- Default: only when run
+- PR: [#2046](https://github.com/scuttletoby/t3code/pull/2046)
