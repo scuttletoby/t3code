@@ -15,15 +15,17 @@ Every case is in exactly one group:
 - unknown: no usable result (not run yet, the command failed, or a word `outcomes` does not name).
 
 State: DIR/part-<hash of the id>.json, one file per part, written to a temporary name and renamed, so a file is whole
-or not there. Only this process writes there, and one at a time (DIR/.lock, a flock that a killed run's command keeps
-until it ends: Store.locked). An unreadable file, or one of another format, is no result. Scratch: each part gets an
+or not there. Only this process writes there. One run at a time holds the state folder and the checkout, with flocks
+that a killed run's command keeps (Store.locked); such a command is ended by the next run (take). While commands run,
+the checkout has a MARK of what its versions were, so an edit that a stopped command left is never taken for the source
+(left_changed). An unreadable file, or one of another format, is no result. Scratch: each part gets an
 empty folder that is removed when the part ends; what a killed run left is removed by the next run on the machine
 (make_scratch). The report holds no times and nothing about which run did what, so an interrupted batch that was
 resumed writes the same bytes as one that never stopped.
 
 Exit: 0 every case is settled or surviving (survivors are a number to read, not a failure); 1 some are stale or
-unknown; 2 bad config or use; 75 another run, or the command of a killed one, holds the state; 128+N stopped by
-signal N.
+unknown; 2 bad config or use, or a checkout that a stopped command left changed; 75 another run holds the state or the
+checkout; 128+N stopped by signal N. After a 2 or 75 there is no report file, also not an earlier one.
 """
 import argparse, contextlib, errno, fcntl, glob, hashlib, json, os, re, shutil, signal, stat, subprocess, sys
 import tempfile, time
@@ -35,6 +37,7 @@ CONFIG_KEYS = {'version', 'run', 'key', 'outcomes', 'parts', 'scratch_mb', 'part
 SCRATCH_MB = 2048         # the default bound of one part's scratch folder
 MAX_RESULT = 64 << 20     # bytes of a result read from the command
 TERM_GRACE_S = 2.0        # SIGTERM to SIGKILL: a cancelled GitHub job has 10 s in all
+MARK = '.resumable-batch-running.json'   # at the root of the checkout
 SUMMARY_ROWS = 50         # cases of one group listed in the job summary; the report has all
 BUSY = 75
 
@@ -153,18 +156,23 @@ class Versions:
             return digest(['value', v])
         if kind == 'command':
             return self.commands.get(tuple(v)) or self.commands.setdefault(tuple(v), self.command(v))
+        files = self.matched(v)
+        need(files, f'key: the ! patterns leave no file of {v}')
+        return digest(['files', [[p, files[p]] for p in sorted(files)]])
+
+    def matched(self, patterns, strict=True):
+        """{path: hash} of the files that the patterns name."""
         found = set()
-        for pattern in v:   # in order, as in .gitignore: a later pattern adds to or takes from the earlier ones
+        for pattern in patterns:   # in order, as in .gitignore: a later pattern adds to or takes from the earlier ones
             hits = {os.path.normpath(p) for p in glob.glob(pattern.removeprefix('!'), recursive=True, include_hidden=True)
-                    if os.path.isfile(p)}
+                    if os.path.isfile(p) and not os.path.basename(p).startswith(MARK)}
             if pattern.startswith('!'):
                 found -= hits
             else:
-                need(hits, f'key: no file matches {pattern!r}')   # a renamed folder must not become an empty version
+                need(hits or not strict, f'key: no file matches {pattern!r}')   # a renamed folder must not become an empty version
                 found |= hits
-        need(found, f'key: the ! patterns leave no file of {v}')
         try:
-            return digest(['files', [[p, self.file(p)] for p in sorted(found)]])
+            return {p: self.file(p) for p in found}
         except OSError as e:
             raise Bad(f'key: {e}')
 
@@ -189,11 +197,11 @@ def changed(old, new):
 
 # --- the stored results ---
 
-def write_atomic(path, text):
+def write_atomic(path, text, prefix='.tmp-'):
     """text at path, or what was there before: never a half-written file, also after a power cut."""
     folder = os.path.dirname(path) or '.'
     os.makedirs(folder, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix='.tmp-')
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=prefix)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             os.fchmod(f.fileno(), 0o644)
@@ -261,33 +269,213 @@ class Store:
         return len(set(glob.glob(os.path.join(glob.escape(self.folder), 'part-*.json'))) - mine)
 
     @contextlib.contextmanager
-    def locked(self):
-        """Holds the state; yields the lock's fd, for the commands of this run. A SIGKILL ends this process but not its
-        command, which may be half-way through an edit of the checkout: with the fd in the command's hands too, the
-        state stays held until the command has ended as well. The kernel drops the flock with its last holder, so a
-        .lock file that was left behind or came from another machine holds nothing."""
-        try:
-            os.makedirs(self.folder, exist_ok=True)
-            fd = os.open(os.path.join(self.folder, '.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-        except OSError as e:
-            raise Bad(f'state {self.folder}: {e}')
+    def locked(self, root, stop):
+        """Holds the state folder and the checkout at root; yields the locks' fds, for the commands of this run. The
+        checkout has its own lock because the state can be brought to another folder. A SIGKILL ends this process but
+        not its command, which may be half-way through an edit: with the fds in the command's hands too, both stay held
+        until it has ended as well. The kernel drops a flock with its last holder, so a .lock file that was left behind
+        or came from another machine holds nothing, and a folder's own flock leaves no file in the checkout."""
+        fds = []
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.makedirs(self.folder, exist_ok=True)
+                fds.append(os.open(os.path.join(self.folder, '.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644))
+                fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC))
             except OSError as e:
-                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
-                    raise
-                log(f'another run, or the command a killed run left, works on {self.folder}: nothing was started')
-                sys.exit(BUSY)
+                raise Bad(f'state {self.folder}, checkout {root}: {e}')
+            take(fds[0], self.folder, stop)
+            take(fds[1], root, stop)
             for tmp in glob.glob(os.path.join(glob.escape(self.folder), '.tmp-*')):   # a run killed inside a write
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
             try:
-                yield fd
+                yield fds
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)   # for every holder: this run ended its commands itself
+                for fd in fds:
+                    fcntl.flock(fd, fcntl.LOCK_UN)   # for every holder: this run ended its commands itself
         finally:
-            os.close(fd)
+            for fd in fds:
+                os.close(fd)
+
+
+# --- what a killed run left ---
+
+def holders(fd):
+    """(the pid that took the flock on fd's file, {the pids that have it open now}), or (None, set()) when none is
+    seen: no Linux /proc, or processes of another user or container."""
+    mine, taker, pids = os.fstat(fd), None, set()
+    for info in glob.iglob('/proc/[0-9]*/fdinfo/*'):
+        with contextlib.suppress(OSError):   # it ended, or was closed, while we look
+            with open(info, encoding='utf-8', errors='replace') as f:
+                lock = re.search(r'^lock:.* FLOCK .* WRITE +(\d+) ', f.read(), re.M)
+            _, _, pid, _, n = info.split('/')
+            if lock and os.path.samestat(os.stat(f'/proc/{pid}/fd/{n}'), mine):
+                taker = int(lock[1])
+                pids.add(int(pid))
+    return taker, pids
+
+
+def gone(pid):
+    """True when the process that took a lock has ended; pid is not among those that hold it. One we may not look into
+    counts as alive."""
+    try:
+        with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as f:
+            if f.read().rpartition(')')[2].split()[0] in 'ZX':
+                return True
+        os.listdir(f'/proc/{pid}/fdinfo')
+        return True   # another process that got the same pid
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+
+
+def signal_holder(pid, sig):
+    """Signals pid, and its whole group when pid leads one (a command of this tool does)."""
+    with contextlib.suppress(ProcessLookupError):
+        if os.getpgid(pid) == pid != os.getpgrp():
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+
+def take(fd, what, stop):
+    """Takes the flock on fd, or exits BUSY while another run holds it. When the run that took it is dead and only its
+    command is left, that command is ended as its own run would have done: nobody can use its result any more, and one
+    that hangs would hold the lock for ever. Who is alive decides this, never how long it took."""
+    asked, unseen = {}, 0
+    while True:
+        try:
+            return fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise
+        taker, pids = holders(fd)
+        unseen = 0 if pids else unseen + 1
+        why = None
+        if pids and (taker in pids or not gone(taker)):
+            why = f'another run (process {taker}) works on {what}'
+        elif unseen >= (20 if os.path.isdir('/proc/self/fdinfo') else 1):   # a process that is ending is unseen briefly
+            why = f'another run, or the command a killed run left, works on {what}'
+        if stop.signal:
+            log(f'stopped by signal {stop.signal} while {what} was held')
+            sys.exit(128 + stop.signal)
+        for pid in () if why else pids:
+            if pid not in asked:
+                log(f'ending process {pid}, which a killed run left at work on {what}')
+            elif time.monotonic() < asked[pid] + TERM_GRACE_S:
+                continue
+            try:
+                signal_holder(pid, signal.SIGKILL if pid in asked else signal.SIGTERM)
+            except PermissionError as e:
+                why = f'process {pid}, which a killed run left, works on {what} and cannot be ended ({e})'
+            asked.setdefault(pid, time.monotonic())
+        if why:
+            log(f'{why}: nothing was started')
+            sys.exit(BUSY)
+        time.sleep(0.05)
+
+
+def checkout():
+    """The root of the git checkout around the working directory, or the working directory when there is none."""
+    here = at = os.getcwd()
+    while not os.path.lexists(os.path.join(at, '.git')):
+        if at == os.path.dirname(at):
+            return here
+        at = os.path.dirname(at)
+    return at
+
+
+def specs_of(config):
+    """Every version of the config and of its parts once; a `value` is in no file."""
+    every = [s for own in [config['key']] + [p['key'] for p in config['parts']] for s in own.values() if 'value' not in s]
+    return list({json.dumps(s): s for s in every}.values())
+
+
+def mark_of(config, versions, root):
+    return {'format': FORMAT, 'folder': os.path.relpath(os.getcwd(), root), 'versions': [
+        {'spec': s, 'is': versions.of(s), 'files': versions.matched(s['files']) if 'files' in s else {}}
+        for s in specs_of(config)]}
+
+
+def not_committed(root, paths):
+    """Those of paths (from root) that are not as in the commit that is checked out; all of them without git."""
+    out = []
+    for i in range(0, len(paths), 500):
+        some = paths[i:i + 500]
+        try:
+            r = subprocess.run(['git', '--literal-pathspecs', '-C', root, 'status', '--porcelain=v1', '-z', '--ignored',
+                                '--untracked-files=all', '--no-renames', '--', *some], stdin=subprocess.DEVNULL,
+                               capture_output=True, env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'})
+        except OSError:
+            return paths
+        if r.returncode != 0:
+            return paths
+        out += [os.fsdecode(row[3:]) for row in r.stdout.split(b'\0') if row]
+    return out
+
+
+def left_changed(config, root):
+    """What a command that was stopped left changed in the checkout, as texts; [] when it put everything back, when the
+    files are those of the commit again, or when none was stopped."""
+    mark, why = read_json(os.path.join(root, MARK))
+    if why == 'no file':
+        return []
+    versions, files, rest = Versions(), set(), []
+    try:
+        need(why is None and mark['format'] == FORMAT, why or 'another format')
+        folder = os.path.join(root, mark['folder'])
+        ours = specs_of(config) if os.path.realpath(folder) == os.path.realpath(os.getcwd()) else []
+        for v in mark['versions']:
+            check_version('spec', v['spec'])
+            (kind, what), = v['spec'].items()
+            if kind == 'files':
+                now = {}
+                with contextlib.suppress(FileNotFoundError), contextlib.chdir(folder):
+                    now = versions.matched(what, strict=False)
+                files |= {os.path.normpath(os.path.join(mark['folder'], p)) for p in set(now) | set(v['files'])
+                          if now.get(p) != v['files'].get(p)}
+            elif v['spec'] in ours and versions.of(v['spec']) != v['is']:
+                rest.append(f'the output of {what}')
+    except (Bad, KeyError, TypeError, ValueError, AttributeError) as e:
+        return [f'{MARK} cannot be read ({line(e)})']
+    return sorted(not_committed(root, sorted(files))) + rest
+
+
+def need_unchanged(config, root):
+    if left := left_changed(config, root):
+        raise Bad(f'a command that was stopped, or still runs, left the checkout changed: {", ".join(left[:10])}'
+                  + (f' and {len(left) - 10} more' if len(left) > 10 else '')
+                  + f'. Restore it; if it is right as it is, delete {os.path.join(root, MARK)}')
+
+
+@contextlib.contextmanager
+def marked(config, versions, root):
+    """Yields what to call before a command starts. The mark stays when the checkout is not as it was, and after a
+    SIGKILL; the next run then looks at it (left_changed)."""
+    path, mark, there = os.path.join(root, MARK), mark_of(config, versions, root), []
+
+    def begin():
+        if there:
+            return
+        try:
+            write_atomic(path, json.dumps(mark), prefix=f'{MARK}.')
+        except OSError as e:
+            if e.errno != errno.EROFS:   # nothing can be left changed there
+                raise Bad(f'checkout {root}: {e}')
+        there.append(path)
+
+    for old in glob.glob(os.path.join(glob.escape(root), f'{MARK}*')):   # looked at by need_unchanged
+        os.unlink(old)
+    yield begin
+    if there:
+        versions.again()
+        with contextlib.suppress(Bad):
+            if mark_of(config, versions, root) == mark:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+                return
+        log(f'WARN: the checkout is not as it was when this run began: the next run needs it restored (see {path})')
 
 
 # --- scratch ---
@@ -444,7 +632,7 @@ def wanted(config, part, record, now):
     return kept, [c for c in part['cases'] if c not in kept or kept[c]['outcome'] not in config['outcomes']]
 
 
-def run_batch(config, store, versions, plan, args, stop, state_fd):
+def run_batch(config, store, versions, plan, args, stop, locks, begin):
     """Asks for every case without a current result, part by part. {part id: why it has none}."""
     whys, ran, kept_cases = {}, 0, 0
     deadline = time.monotonic() + args.stop_after * 60 if args.stop_after else None
@@ -477,9 +665,10 @@ def run_batch(config, store, versions, plan, args, stop, state_fd):
                 continue
             log(f'part {pid}: {len(ask)} of {len(part["cases"])} cases to run')
             ran += 1
-            cases, why = run_command(config, pid, ask, scratch, (lock_fd, state_fd), stop)
-            if why is None and (now_other := moved()):
-                why = f'{", ".join(now_other)} changed while it ran'
+            begin()
+            cases, why = run_command(config, pid, ask, scratch, (lock_fd, *locks), stop)
+            if now_other := moved():   # also after a stop or a limit: the command may not have put its edit back
+                why = (f'{why}; ' if why else '') + f'{", ".join(now_other)} changed while it ran'
             if why:
                 whys[pid] = why
                 log(f'part {pid}: no result: {why}')
@@ -577,19 +766,34 @@ def main(argv):
     ap.add_argument('--stop-after', type=amount)
     for name in ('--report', '--summary', '--github-output'):
         ap.add_argument(name)
+    # First of all: whatever ends this run early, a later step must not read the report of an earlier one.
+    early = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    early.add_argument('--report')
+    old = early.parse_known_args(argv)[0].report
+    try:
+        if old and (os.path.isfile(old) or os.path.islink(old)):
+            os.unlink(old)
+    except OSError as e:
+        log(f'ERROR: the earlier report: {e}')
+        return 2
     args = ap.parse_args(argv)
     stop = Stop() if args.mode == 'run' else None
     try:
+        root = checkout()
         config, store, versions = load_config(args.config), Store(args.state), Versions()
 
         def plan():
             return {p['id']: versions_of(config, p, versions) for p in config['parts']}
 
         if args.mode == 'run':
-            with store.locked() as state_fd:   # read the versions inside: a killed run's command may still edit them
+            with store.locked(root, stop) as locks:   # read the versions inside: a killed run's command may edit them
+                need_unchanged(config, root)
                 now = plan()
-                report = judge(config, store, now, run_batch(config, store, versions, now, args, stop, state_fd))
+                with marked(config, versions, root) as begin:
+                    whys = run_batch(config, store, versions, now, args, stop, locks, begin)
+                report = judge(config, store, now, whys)
         else:
+            need_unchanged(config, root)
             report = judge(config, store, plan(), {})
         if store.retired(config):
             log(f'{store.retired(config)} stored parts are not in the config: not counted, kept')

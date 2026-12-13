@@ -10,11 +10,12 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, 'resumable_batch.py')
 VERSIONS = ('source', 'tests', 'inputs', 'runtime', 'tool', 'rubric')
+LINUX = os.path.isdir('/proc/self/fdinfo')   # elsewhere the tool cannot see who holds a lock, and only waits
 
 # The batch's command. `do.json` (read by nothing but this) says how a case goes; a case it does not name is killed.
 # ran.log gets one line per case it was asked for.
 CHECK = r'''
-import json, os, signal, sys, time
+import json, os, signal, subprocess, sys
 part, do = os.environ['BATCH_PART'], json.load(open('do.json'))
 cases = json.load(open(os.environ['BATCH_CASES']))
 open('ran.log', 'a').write(''.join(f'{part}/{c}\n' for c in cases))
@@ -29,17 +30,27 @@ for c in cases:
         if how == 'SIGTERM':
             signal.pause()
         sys.exit(1)
-    if how == 'SIGKILL, and go on':        # the tool is killed while this command has the checkout edited
+    if how.startswith('plant a bug'):      # 'plant a bug[, SIGKILL or SIGTERM to the tool][, put it back when ended]'
         source = open('source.txt').read()
+        def put_back(*_):
+            open('source.txt', 'w').write(source)
+            sys.exit(1)
+        if 'put it back' in how:
+            signal.signal(signal.SIGTERM, put_back)
         open('source.txt', 'w').write('a planted bug')
+        open('left.pid', 'w').write(str(os.getpid()))
         for fd in (1, 2):
             os.dup2(os.open(os.devnull, os.O_WRONLY), fd)
-        os.kill(os.getppid(), signal.SIGKILL)
-        end = time.monotonic() + 60
-        while not os.path.exists('go') and time.monotonic() < end:
-            time.sleep(0.02)
-        open('source.txt', 'w').write(source)
-        sys.exit(1)
+        for name in ('SIGKILL', 'SIGTERM'):
+            if name in how:
+                os.kill(os.getppid(), getattr(signal, name))
+        while True:                        # it hangs: only a signal ends it
+            signal.pause()
+    if how == 'leave a process':
+        p = subprocess.Popen(['sleep', '60'], start_new_session=True, close_fds=False, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        open('left.pid', 'w').write(str(p.pid))
+        how = 'killed'
     if how == 'exit 3':
         sys.exit(3)
     if how == 'hang':
@@ -78,6 +89,7 @@ class Batch(unittest.TestCase):
         os.makedirs(self.d)
         for v in VERSIONS:
             self.write(f'{v}.txt', f'{v} 1\n')
+        self.state = 'state'
         self.write('check.py', CHECK)
         self.write('do.json', DO)
         self.config = {
@@ -98,13 +110,11 @@ class Batch(unittest.TestCase):
             return f.read()
 
     def tool(self, mode='run', *extra):
-        """(exit code, the report or None, the cases it ran, stderr)"""
+        """(exit code, the report or None, the cases it ran, stderr). An earlier run's report is always in its place."""
         self.write('batch.json', self.config)
         self.write('ran.log', '')
-        for name in ('report.json', 'out'):
-            if os.path.exists(self.p(name)):
-                os.unlink(self.p(name))
-        r = subprocess.run([sys.executable, '-I', TOOL, mode, '--config=batch.json', '--state=state',
+        self.write('report.json', {'complete': True, 'of': 'an earlier run'})
+        r = subprocess.run([sys.executable, '-I', TOOL, mode, '--config=batch.json', f'--state={self.state}',
                             '--report=report.json', '--github-output=out', *extra], cwd=self.d, text=True,
                            capture_output=True, env={**os.environ, 'RUNNER_TEMP': self.top})
         report = json.loads(self.read('report.json')) if os.path.exists(self.p('report.json')) else None
@@ -116,8 +126,11 @@ class Batch(unittest.TestCase):
         return sorted(n for n in os.listdir(base) if n.startswith('run-')) if os.path.isdir(base) else []
 
     def wait_for_the_killed_runs_command(self):
-        with open(self.p('state', '.lock')) as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        fd = os.open(self.d, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        finally:
+            os.close(fd)
 
     def group(self, report, name):
         return [f'{r["part"]}/{r["case"]}' for r in report[name]]
@@ -153,22 +166,68 @@ class Resume(Batch):
                     self.assertEqual(self.tool()[2], [], 'a third run has nothing left to do')
                     self.assertEqual(self.read('report.json'), whole)
 
-    def test_a_resume_starts_nothing_while_the_killed_runs_command_still_edits_the_checkout(self):
+    def test_a_resume_never_works_beside_a_killed_runs_hanging_command_also_with_the_state_in_a_new_folder(self):
         self.tool()
         whole, source = self.read('report.json'), self.read('source.txt')
-        shutil.rmtree(self.p('state'))
-        self.addCleanup(self.write, 'go', '')
-        self.write('do.json', {**DO, 'p2/a': 'SIGKILL, and go on'})
-        self.assertEqual(self.tool()[0], -signal.SIGKILL)
+        for state in ('state', 'brought'):
+            for end in ('', ', put it back when ended'):
+                with self.subTest(state=state, end=end):
+                    for name in ('state', 'brought'):
+                        shutil.rmtree(self.p(name), ignore_errors=True)
+                    self.state = 'state'
+                    self.write('do.json', {**DO, 'p2/a': f'plant a bug, SIGKILL{end}'})
+                    self.assertEqual(self.tool()[0], -signal.SIGKILL)
+                    self.write('do.json', DO)
+                    self.assertEqual(self.read('source.txt'), 'a planted bug')
+                    if state != 'state':
+                        shutil.copytree(self.p('state'), self.p(state))
+                        self.state = state
+                    if not LINUX:
+                        self.assertEqual(self.tool()[:3], (75, None, []))
+                        os.kill(int(self.read('left.pid')), signal.SIGTERM)
+                        self.wait_for_the_killed_runs_command()
+                    if not end:
+                        code, report, ran, err = self.tool()
+                        self.assertEqual((code, report, ran), (2, None, []), err)
+                        self.assertIn('source.txt', err)
+                        self.write('source.txt', source)
+                    code, _, ran, err = self.tool()
+                    self.assertEqual((code, ran), (0, CASES[2:]), err)
+                    self.assertEqual(self.read('report.json'), whole)
+
+    def test_an_edit_that_a_stopped_command_left_is_never_reported_complete(self):
+        self.tool()
+        whole, source = self.read('report.json'), self.read('source.txt')
+        self.config['part_minutes'] = 0.02
+        for how, stopped in (('plant a bug, SIGTERM', 128 + signal.SIGTERM), ('plant a bug', 1)):
+            with self.subTest(how):
+                shutil.rmtree(self.p('state'))
+                self.write('do.json', {**DO, 'p3/b': how})
+                code, report, _, _ = self.tool()
+                self.assertEqual((code, report['complete']), (stopped, False))
+                self.assertIn('source changed while it ran', report['unknown'][0]['why'])
+                self.write('do.json', DO)
+                for mode in ('run', 'status', 'run'):
+                    self.assertEqual(self.tool(mode)[:3], (2, None, []))
+                self.write('source.txt', source)
+                self.assertEqual(self.tool()[::2][0], 0)
+                self.assertEqual(self.read('report.json'), whole)
+
+    def test_a_checkout_that_is_at_a_commit_again_is_run_whatever_a_stopped_command_left(self):
+        def git(*args):
+            subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=self.d,
+                           check=True, capture_output=True)
+        git('init')
+        git('add', *(f'{v}.txt' for v in VERSIONS))
+        git('commit', '-m', 'one')
+        self.write('do.json', {**DO, 'p2/a': 'plant a bug, SIGTERM'})
+        self.tool()
         self.write('do.json', DO)
-        self.assertNotEqual(self.read('source.txt'), source)
-        code, report, ran, err = self.tool()
-        self.assertEqual((code, report, ran), (75, None, []), err)
-        self.write('go', '')
-        self.wait_for_the_killed_runs_command()
-        self.assertEqual(self.read('source.txt'), source)
-        self.assertEqual(self.tool()[::2], (0, CASES[2:]))
-        self.assertEqual(self.read('report.json'), whole)
+        self.assertEqual(self.tool()[:3], (2, None, []))
+        self.write('source.txt', 'source 2')
+        self.assertEqual(self.tool()[:3], (2, None, []), 'neither as it was nor as in the commit')
+        git('commit', '-am', 'two')
+        self.assertEqual(self.tool()[::2], (0, CASES))
 
     def test_a_result_that_is_stored_larger_than_the_limit_of_a_result_is_kept(self):
         self.config['scratch_mb'] = 100
@@ -204,12 +263,28 @@ class Resume(Batch):
         code, report, ran, _ = self.tool('run', '--stop-after=0.000001')
         self.assertEqual((code, ran, report['totals']['unknown']), (1, [], 6))
 
-    def test_a_second_run_on_the_same_state_starts_nothing(self):
+    def test_a_second_run_on_the_same_state_or_checkout_starts_nothing(self):
         os.mkdir(self.p('state'))
-        with open(self.p('state', '.lock'), 'w') as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            self.assertEqual(self.tool()[:3], (75, None, []))
+        self.write(os.path.join('state', '.lock'), '')
+        for held in (self.p('state', '.lock'), self.d):
+            with self.subTest(held):
+                fd = os.open(held, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    self.assertEqual(self.tool()[:3], (75, None, []))
+                finally:
+                    os.close(fd)
         self.assertEqual(self.tool()[0], 0)
+
+    def test_a_process_that_outlives_a_finished_run_holds_nothing_and_is_left_alone(self):
+        self.write('do.json', {**DO, 'p3/b': 'leave a process'})
+        self.assertEqual(self.tool()[0], 0)
+        pid = int(self.read('left.pid'))
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        self.write('source.txt', 'source 2')
+        self.write('do.json', DO)
+        self.assertEqual(self.tool()[::2], (0, CASES))
+        os.kill(pid, 0)
 
 
 class Keys(Batch):
@@ -255,6 +330,8 @@ class Keys(Batch):
                 self.assertEqual([r['why'] for r in report['unknown']],
                                  [f'{v} changed while it ran'] * 2 + [f'not run: {v} changed since this run began'] * 2)
                 self.assertFalse(os.path.exists(self.stored('p2')))
+                self.assertEqual(self.tool()[:3], (2, None, []), 'the next run needs it put back')
+                self.write(f'{v}.txt', f'{v} 1\n')
 
 
 class Refused(Batch):
@@ -292,6 +369,7 @@ class Refused(Batch):
                 self.assertEqual((code, report, ran), (2, None, []))
                 self.assertIn(word, err)
         self.config = json.loads(good)
+        self.assertEqual(self.tool('run', '--stop-after=soon')[:3], (2, None, []))
         shutil.rmtree(self.p('state'))
         self.write('state', 'a file where the folder should be')
         self.assertEqual(self.tool()[:3], (2, None, []))
