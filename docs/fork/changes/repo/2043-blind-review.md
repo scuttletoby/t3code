@@ -2,4 +2,4 @@
 - Why: A reviewer, person or model, is checked on whether it really finds problems, not on names, order or metadata; held-back cases check a reviewer on examples it was not tuned on. CPU only, never calls a model.
 - Setting: none
 - Default: only when run
-- PR: (this pull request)
+- PR: [#2045](https://github.com/scuttletoby/t3code/pull/2045)
