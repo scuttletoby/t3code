@@ -217,7 +217,7 @@ test("Fork tests' drift check (the merge path) never reads upstream's windows-te
   }
 });
 
-test("the Windows group tracks upstream's \`on:\` (its inputs say what the Test step runs)", () => {
+test("the Windows group tracks upstream's `on:` (its inputs say what the Test step runs)", () => {
   const top = (text) => ({ "w.yml": parseJobs(text, GROUPS.windows.topLevel) });
   assert.deepEqual(
     compare(top(windows), top(windows.replace('default: ""', "default: apps/web"))),

@@ -337,7 +337,7 @@ describe("a task that ends during the wait", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          IdAllocator.layer,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
           McpProviderSessions.layer,
           NodeServices.layer,
           NodeCrypto.layer,

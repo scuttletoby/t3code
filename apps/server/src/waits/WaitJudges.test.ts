@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - looks for a BusyBox on the test machine.
+// oxlint-disable effecttsgo/node-builtin-import -- looks for a BusyBox on the test machine.
 import * as NodeFS from "node:fs";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";

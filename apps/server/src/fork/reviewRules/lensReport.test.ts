@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- tests use real files and processes of this machine.
 /**
  * Fork: lens_report's rules (lensReport.ts). The shared `written` vectors hold the comment T3 posts for a report and
  * what the gate reads of it; review_judge.test.py replays the same comments through the gate.

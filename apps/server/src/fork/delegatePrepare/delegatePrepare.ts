@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off - a plain node script, outside the Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers -- a plain node script, outside the Effect runtime.
 /**
  * Fork: before a delegated agent starts, a script merges the project's base, installs and runs the
  * baseline tests of the touched files, by the project's `.t3code/prepare.json`. Plain node, node
@@ -780,7 +780,7 @@ function formatPrepareResult(result: PrepareResult, resultDir: string | null): s
         : result.status === "no-config"
           ? "Prepare: no project config, nothing prepared"
           : "Prepared before you started";
-  lines.push(`${title}`, "", `- Checkout: ${where}`);
+  lines.push(title, "", `- Checkout: ${where}`);
   const merge = result.merge;
   if (merge !== null) {
     lines.push(
