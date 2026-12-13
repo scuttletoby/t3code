@@ -7,8 +7,9 @@ something open has nothing that will wake it again (fork-kit/turn-end-guard/READ
   turn-end-guard watchdog [--dry-run]
                               what the user timer runs: wake each registered thread whose wait ended after its
                               turn without waking it, once per wait end, through T3 (--dry-run: print, send
-                              nothing); exit 0 done (or only no slot free / no wait store yet: logged), 1 a
-                              wake not sent yet (tried again), 2 config or state unusable
+                              nothing); exit 0 done (or only no slot free / T3 not reached / no wait store
+                              yet: logged, tried again), 1 a fault (its reason is printed), 2 config or state
+                              unusable
 
 Acts only for a thread its config (~/.config/turn-end-guard/config.json) registers; every other session stops as
 usual, and so does a Claude Code session started inside the thread's own one. Never traps a session: its own error
