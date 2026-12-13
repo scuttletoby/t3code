@@ -17,6 +17,7 @@ For each entry of the config:
 1. **Slot:** the latest time the entry's cron names (UTC, like GitHub) that is at least the grace ago
    (`graceMinutes`, 5 by default): GitHub's own run, when it comes on time, is then found and nothing is sent.
 2. **Done already?** If the state file says this slot was handled, nothing happens (no API call).
+   An entry with a declared [hold](#holds) stops here too, with the result `held`.
 3. **After an error** it waits 5 minutes before the next call for that entry, doubling up to an hour.
 4. **One runs-list call:** a `schedule` or `workflow_dispatch` run of the workflow on the entry's `ref`, created at
    or after the slot (GitHub's, one by hand, an earlier dispatch), means the slot is done. A `pull_request` or
@@ -49,7 +50,15 @@ with placeholder names:
       "inputs": { "mode": "quick" }
     }
   ],
-  "heads": [{ "repo": "OWNER/REPO", "workflow": "tests.yml", "graceMinutes": 10, "maxPerPass": 3 }],
+  "heads": [
+    {
+      "repo": "OWNER/REPO",
+      "workflow": "tests.yml",
+      "graceMinutes": 10,
+      "maxPerPass": 3,
+      "quietMinutes": 30
+    }
+  ],
   "keepOn": [
     { "repo": "OWNER/REPO", "workflows": ["tests.yml", "follow.yml"], "maxBackoffSeconds": 60 },
     {
@@ -80,6 +89,7 @@ and `keepOn` are described in [Heads](#heads-every-trusted-head-gets-a-run) and 
   apart is refused: its dispatch would land after the next slot and count for it, so only every other slot would
   run. `*/5` needs `graceMinutes: 0` (safe with the late check: GitHub's on-time run then finds the dispatch and
   ends); a line with slots under 5 minutes apart cannot be kicked.
+- `holds` (optional): names of [holds](#holds) that keep this entry from starting.
 - `ref` should be the default branch: GitHub's `schedule` runs are on it, and only runs on `ref` count.
 - `auth` is exactly one of:
   - `{"ghAs": "/usr/local/bin/gh-as"}`: the [gh-apps kit](../gh-apps/README.md)'s App login (`gh run list` and
@@ -130,6 +140,21 @@ A config the tool does not fully understand (bad JSON, an unknown key, a bad cro
 that is missing, `authByOwner`'s too, two entries for one workflow) is refused as a whole: nothing is sent, the
 reason goes to the journal and to the status file, and the exit code is 2. `schedule-kick check` reads the config
 and prints each entry's last slot and login, without the network.
+
+## Holds
+
+An entry whose target is away on purpose (a test server that is being moved) should wait, not fail every slot. Name a
+hold in its `holds` (several entries may share one) and write `<state dir>/holds/<name>.json` while it lasts:
+
+```json
+{ "why": "the test server is being moved", "until": "2026-12-20T08:00:00Z" }
+```
+
+While the file is there the entry makes no API call, and its status is `held` with the name and the reason; that is no
+error. Without `until` it holds until the file is removed. A file that cannot be read, or whose `until` is not a time
+with a zone, holds too. Nothing is recorded for the slots that pass, so the first tick after the hold sends one run for
+the latest slot (unless a run exists since), never one per missed slot. Holds are for `entries`; `heads` and `keepOn`
+do not read them.
 
 ## State and status
 
@@ -212,19 +237,37 @@ waits (5 minutes, doubling, at most an hour) and tries again. That wait goes on 
 call works and ends only after a tick with no such error. Fewer than 100 REST calls left stops the dispatches of
 the tick. With `ghAs` the App needs Actions write and read access to pull requests and contents.
 
-| Case                                                     | What happens                                                                                                                        |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Runs again                                               | a head is recorded as sent before the call and never sent twice, also when its run is slow to show                                  |
-| Stops half-way                                           | sent, state not written: the run's check suite shows next tick, nothing is sent again                                               |
-| Sent, but no run shows within 30 minutes                 | one ALERT line, an error exit and one alert-channel message (`lost`), not sent again                                                |
-| No runs at all, empty or broken state                    | first tick records the heads; the check suites are what stop a second dispatch, not the state file                                  |
-| A head force-pushed mid-pass                             | a pull request whose head moved while GitHub answered waits a tick; marks of heads gone stay 7 days                                 |
-| More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                 |
-| API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses |
-| A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                          |
-| Run cap reached (#1858)                                  | due heads held for a later tick, nothing recorded, the oldest first; after `maxHoldMinutes` one a tick goes anyway                  |
-| Counted, then stopped before a dispatch                  | nothing recorded, the next tick counts again; a failed count waits like an API error, an empty run list is full room                |
-| A config without the run cap's keys                      | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                                                |
+**GitHub blocks Actions on the repository.** GitHub can refuse every dispatch of a repository with HTTP 422 "Actions
+has been disabled for this repository" while its Actions setting still reads enabled (a block on GitHub's side; on
+12-12 it lasted hours). That is about the repository, not the commit: the entry pauses (`blocked` in the state), the
+head keeps its tries, **one** alert-channel message says so (marked told only once it went out; a failed send is tried
+again on a recheck an hour later), and the entry tries again every 15 minutes (one GraphQL call and one dispatch; the
+block does not add to the doubling wait of other errors). A tick in which a dispatch is answered otherwise and none
+gets the block ends it; the heads go on and none is given up. A tick in which no head is without a run lets the mark
+go too (a later block is alerted again). State from before this rule may hold heads refused (or waiting on a try)
+because of the block's 422: they are let go on load and sent again.
+
+**No run for a while.** A second net for any other stall: when a head has waited for a run for `quietMinutes`
+(above `graceMinutes`, at most 1440; default 30, or twice the grace when that is 30 or more; 0 is off) and the
+repository's newest run of any workflow is as old (or there is none), one ALERT line, an error exit and **one**
+alert-channel message for that stretch (`quiet` keeps the newest run's time; a new run ends it). It costs one REST call
+a tick, only while such a head waits; it also runs while the entry waits after errors, not while GitHub blocks it.
+
+| Case                                                     | What happens                                                                                                                                               |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runs again                                               | a head is recorded as sent before the call and never sent twice, also when its run is slow to show                                                         |
+| Stops half-way                                           | sent, state not written: the run's check suite shows next tick, nothing is sent again                                                                      |
+| Sent, but no run shows within 30 minutes                 | one ALERT line, an error exit and one alert-channel message (`lost`), not sent again                                                                       |
+| No runs at all, empty or broken state                    | first tick records the heads; the check suites are what stop a second dispatch, not the state file                                                         |
+| A head force-pushed mid-pass                             | a pull request whose head moved while GitHub answered waits a tick; marks of heads gone stay 7 days                                                        |
+| More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                                        |
+| API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses                        |
+| A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                                                 |
+| GitHub blocks Actions (422 "Actions has been disabled")  | the entry waits, one try every 15 minutes, one alert; no head uses a try; old state: no `blocked` mark is none, heads refused for the block are sent again |
+| Heads wait, no new run for `quietMinutes`                | one alert a stretch (marked before it is sent: never twice); a new run ends it; old state has no `quiet` mark: read as none                                |
+| Run cap reached (#1858)                                  | due heads held for a later tick, nothing recorded, the oldest first; after `maxHoldMinutes` one a tick goes anyway                                         |
+| Counted, then stopped before a dispatch                  | nothing recorded, the next tick counts again; a failed count waits like an API error, an empty run list is full room                                       |
+| A config without the run cap's keys                      | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                                                                       |
 
 Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour), two small runs-list calls a repository
 in a tick with a head due, plus at most `maxPerPass` dispatches.
@@ -316,6 +359,25 @@ ever did not, a list call goes without the ETag when the last full answer is 10 
 re-enable does too, so a switch-off never stays hidden longer than that. The ETag, the rows and the wait are in
 `keep-on.json` (`lists`, one record per repository); state from before this, or a record that is broken, is no
 record: one full list call, as before.
+
+**A block on GitHub's side.** GitHub can refuse every dispatch of a repository with HTTP 422 "Actions has been
+disabled for this repository" while each workflow reads `active` and the repository's Actions setting reads enabled,
+so the workflow list cannot show it. Every 15 minutes each entry's repository gets one probe: a `workflow_dispatch` of
+one of its active workflows (one the entry keeps on) on the branch `schedule-kick-probe-no-such-branch`, which does not
+exist, so no run starts. Only GitHub's usual answer to that (422 "No ref found for: ...") means Actions takes
+dispatches; GitHub answers the block before it looks for the branch (tested on a blocked repository). The block's 422
+makes the status target `OWNER/REPO#actions` read "Actions off (blocked by GitHub)": an error on every pass (exit 1)
+until a later probe gets "No ref found", and **one** alert-channel message (marked told only after a send works; a
+failed send is tried again an hour later). Nothing on the machine can lift such a block: the message
+points at the repository's Actions tab and the account's mail. The probe time and the block are in `keep-on.json`
+(`probes`); state from before it has none and the next pass probes. Any other answer (another 4xx, a 5xx, no
+network, a rate limit; a 404 may be a login that lost access) is a warning and keeps what the last probe found; a pass
+whose list call fails or that is paused (a low API budget included) makes no probe and shows the last one's status.
+So does a pass that finds the Actions setting of an `actionsSwitch` entry off, or turns it on: GitHub gives the same 422
+for that, and it is not a block on GitHub's side. A probe GitHub takes (a branch of that name
+exists and got a real run) is an error on every pass with **one** message to delete the branch, and that repository
+is not probed again: every 15 minutes one read asks whether the branch is still there, and the probe starts again
+once it is gone.
 
 Each re-enable line also says what GitHub's state tells about who switched it off: `disabled_manually` is a person or
 a token (the repository's API does not say which; the owner's security log does, `action:workflows.disable_workflow`),

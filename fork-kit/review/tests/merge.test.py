@@ -78,10 +78,16 @@ def ci_run(n, conclusion='success', app='github-actions'):
             'app': {'slug': app}}
 
 
-def ci(head, *runs):
-    """The route of `head`'s fork-ci-result check runs."""
+# A full run's notices (fork-tests.yml's fork_ci_result posts the main commit it tested; a cheap run posts none).
+FULL_RUN = [{'annotation_level': 'notice', 'title': 'tooling tests', 'message': 'chosen'},
+            {'annotation_level': 'notice', 'title': 'tested main', 'message': 'a' * 40}]
+
+
+def ci(head, *runs, notes=FULL_RUN):
+    """The routes of `head`'s fork-ci-result check runs, and of each run's notices (`notes`)."""
     return {f'repos/{REPO}/commits/{head}/check-runs?check_name={RESULT}&filter=all&per_page=100':
-            {'total_count': len(runs), 'check_runs': list(runs)}}
+            {'total_count': len(runs), 'check_runs': list(runs)},
+            **{f'repos/{REPO}/check-runs/{r["id"]}/annotations?per_page=100': notes for r in runs}}
 def pull(head, state='open', merged=False, auto=None):
     """Pull request #7 as the REST API gives it: what a hold reads to turn auto-merge off, or to find it merged."""
     return {'state': state, 'merged': merged, 'auto_merge': auto, 'head': {'sha': head},
@@ -143,7 +149,8 @@ class Merge(unittest.TestCase):
 
     def run_merge(self, head, lenses=(), *, tip=None, draft=False, listing=None, want=None, dry_run=False,
                   settings=SETTINGS, root=CODE_ROOT, **kw):
-        view = T.pr([self.p.lens(name, at or head) for name, at in
+        view = T.pr([self.p.post(f'{T.LENS}: {x[0]} · reviewer: x · read at: {x[1]}\n{x[2]}') if len(x) == 3
+                     else self.p.lens(x[0], x[1] or head) for x in
                      ((x, None) if isinstance(x, str) else x for x in lenses)], head=head, draft=draft)
         listing = [(7, draft, head, 'main')] if listing is None else listing
         gh, out = Gh(tip or self.tip, view, listing, **kw), []
@@ -255,6 +262,25 @@ class Merge(unittest.TestCase):
         code, out, gh = self.run_merge(head, ['code'], routes=ci(head, ci_run(1, 'failure')))
         self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
+    def test_a_green_check_that_is_no_full_run_holds(self):
+        # #1858: a push runs only the cheap tier, which posts no `tested main`; the label's full run posts it.
+        head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
+        rows = [
+            ('a cheap run', [{'annotation_level': 'notice', 'title': 'tooling tests', 'message': 'chosen'}],
+             'no full run'),
+            ('a warning, not a notice', [{**FULL_RUN[1], 'annotation_level': 'warning'}], 'no full run'),
+            ('no commit in it', [{**FULL_RUN[1], 'message': 'none'}], 'no full run'),
+            ('unreadable notices', answer(1, '', 'HTTP 502'), 'could not read the notices'),
+            ('a full run', FULL_RUN, None),
+        ]
+        for name, notes, says in rows:
+            with self.subTest(name):
+                code, out, gh = self.run_merge(head, ['code'], routes=ci(head, ci_run(1), notes=notes))
+                if says is None:
+                    self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+                else:
+                    self.assertHeld(code, out, gh, says)
+
     # --- a missing or unreadable tier holds ---------------------------------------------------------------------------
     def test_a_base_tip_without_the_config_holds(self):   # no review rules: no tier, so no merge
         def without_config(**changed):
@@ -344,6 +370,72 @@ class Merge(unittest.TestCase):
         self.assertEqual(first[0], review_merge.HELD)
         second = self.run_merge(head, ['merge-path', 'state'])
         self.assertEqual((second[0], len(second[2].merges())), (review_merge.MERGED, 1), second[1])
+
+    # --- owner 12-13: no hold for the round count or a rebased head -------------------------------------------------
+    CLEAN = 'blocker: none\nmajor: none'
+    MAJOR = 'blocker: none\nmajor: two writers race'
+
+    def three_rounds(self, last):
+        """A critical change read in three rounds (the fork's cap is 2): state found a major in rounds 1 and 2, and
+        `last` is what state's round-3 read of the head says."""
+        one = self.head(**{'fork-ci/actions/x.py': 'one\n'})
+        two = self.w.commit(base_files(**{'fork-ci/actions/x.py': 'two\n'}), [one])
+        head = self.w.commit(base_files(**{'fork-ci/actions/x.py': 'three\n'}), [two])
+        return head, [('merge-path', one, self.CLEAN), ('state', one, self.MAJOR),
+                      ('merge-path r2', two, self.CLEAN), ('state r2', two, self.MAJOR),
+                      ('merge-path r3', head, self.CLEAN), ('state r3', head, last)]
+
+    def test_round_three_with_a_clean_confirm_read_merges(self):   # #1976: the cap only plans rounds
+        head, lenses = self.three_rounds(self.CLEAN)
+        code, out, gh = self.run_merge(head, lenses)
+        self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+        self.assertNotIn('past the cap', out)
+
+    def test_round_three_with_an_open_major_in_the_latest_read_is_held(self):
+        head, lenses = self.three_rounds(self.MAJOR)
+        code, out, gh = self.run_merge(head, lenses)
+        self.assertHeld(code, out, gh, "round 3 of 2; lens state reported a major that no later round cleared")
+
+    def rebase_world(self):
+        """A pull request stacked on a parent: parent sets apps/server/src/x.ts to `p`, the read commit on it sets it
+        to `r` and changes fork-ci/actions/x.py. Then the parent squash-merged as `tip`: plain merging the read into
+        tip conflicts (both changed x.ts since the old base), so only the rebase rule can see it is the same change."""
+        parent = self.head(**{'apps/server/src/x.ts': 'p\n'})
+        read = self.w.commit(base_files(**{'apps/server/src/x.ts': 'r\n', 'fork-ci/actions/x.py': 'changed\n'}),
+                             [parent])
+        tip = self.w.commit(base_files(**{'apps/server/src/x.ts': 'p\n'}), [self.tip], 'squash')   # not the parent
+        return read, tip
+
+    def lenses_at(self, read):
+        return [('merge-path', read), ('state', read), ('code', read)]
+
+    def test_a_rebased_head_with_the_same_patch_merges(self):
+        read = self.head(**{'fork-ci/actions/x.py': 'changed\n'})
+        tip = self.w.commit(base_files(**{'docs/other.md': 'new\n'}), [self.tip])   # the base moved on elsewhere
+        head = self.w.commit(base_files(**{'docs/other.md': 'new\n', 'fork-ci/actions/x.py': 'changed\n'}), [tip])
+        code, out, gh = self.run_merge(head, [('merge-path', read), ('state', read)], tip=tip)
+        self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+
+    def test_a_rebased_stacked_head_after_the_parent_squash_merged_merges(self):   # #2008 after #2007
+        read, tip = self.rebase_world()
+        head = self.w.commit(base_files(**{'apps/server/src/x.ts': 'r\n', 'fork-ci/actions/x.py': 'changed\n'}),
+                             [tip])
+        self.assertNotEqual(head, read)
+        first = self.run_merge(head, self.lenses_at(read), tip=tip, dry_run=True)   # runs again: the same answer
+        self.assertEqual(first[0], review_merge.MERGED, first[1])
+        code, out, gh = self.run_merge(head, self.lenses_at(read), tip=tip)
+        self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+        self.assertIn('rebased', out)
+
+    def test_a_head_with_a_hunk_the_read_did_not_hold_is_held(self):
+        read, tip = self.rebase_world()
+        for case, files in (('a new hunk', {'fork-ci/actions/y.py': 'not read\n'}),
+                            ('a read hunk changed', {'fork-ci/actions/x.py': 'changed otherwise\n'})):
+            with self.subTest(case):
+                head = self.w.commit(base_files(**{'apps/server/src/x.ts': 'r\n', 'fork-ci/actions/x.py': 'changed\n',
+                                                   **files}), [tip])
+                code, out, gh = self.run_merge(head, self.lenses_at(read), tip=tip)
+                self.assertHeld(code, out, gh, 'is not the change read at')
 
     # --- fix round 1 of #1289 -----------------------------------------------------------------------------------------
     def test_a_hold_turns_an_armed_auto_merge_off(self):   # else GitHub merges the held head once CI is green

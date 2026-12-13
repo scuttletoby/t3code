@@ -66,7 +66,8 @@ EMBEDDED = 'holds a lens header line'   # lens_problem: `not a lens:` cannot cle
 # lens_problem: below a `not a lens:` first line, a hex `read at` outside a `>` quote (issue #77)
 OPT_OUT_READ = 'says on its first line that it is no lens report, but holds a hex read-at sha outside a `>` quote'
 # What a lens report looks like (ONE rule on normalised lines): on a plain line (outside code blocks and quotes) a
-# `lens:`, a `read at:` or `read at <hex>`, `safe to merge`, or in its first TOP_LINES plain lines a Markdown heading
+# `lens:`, a `read at:` or `read at <hex>`, `safe to merge` (also over the lines of one paragraph:
+# review_judge.reads_safe_to_merge), or in its first TOP_LINES plain lines a Markdown heading
 # naming a lens (looks_heading: the heading marks as GitHub reads them, on the raw line, then the lens word in NFKC;
 # normalising drops `#`; a full-width `＃` is no heading, issue #1005), or two `covered:`/`checks:` field lines;
 # on ANY line, fenced, indented or quoted too, a `read at` with a hex sha, a header line or a `lens:` field with any hex
@@ -409,13 +410,16 @@ def fence_step(fence, line):
     return (m.group(1) or m.group(2), True) if m else (None, False)
 
 
-def plain_lines(body):
-    """The comment's lines outside fenced blocks (fence_step), 4-space/tab indented blocks and quotes."""
+def plain_lines(body, blank=False):
+    """The comment's lines outside fenced blocks (fence_step), 4-space/tab indented blocks and quotes. blank: every
+    other line is an empty one in its place, so the lines keep their places and paragraphs."""
     out, fence = [], None
     for line in (body or '').splitlines():
         fence, fenced = fence_step(fence, line)
         if not fenced and line.strip() and not re.match(r' {4}|\t|[ ]{0,3}>', line):
             out.append(line)
+        elif blank:
+            out.append('')
     return out
 
 
@@ -687,6 +691,9 @@ class Review:
         if any(READ_AT_RE.search(line) for line in normed) or any(LOOKS_RE.search(norm(line)) for line in plain) \
                 or any(looks_heading(line) for line in plain[:TOP_LINES]):
             return start
+        import review_judge   # noqa: PLC0415 - review_judge imports this module
+        if review_judge.reads_safe_to_merge(body, narrow):   # `safe to merge` hard-wrapped in one paragraph (#888)
+            return start
         return None
 
     @staticmethod
@@ -751,10 +758,17 @@ class Review:
         (REPOST) first in its reason when there is one."""
         return self.scan_posts(pr)[3]
 
+    def round_history(self, pr):
+        """lens_scan's history with each post's body: [(lens name, sha or None, body or None)], body None when the post
+        reads nothing (edited, hidden, flags unread): its findings cannot be trusted. review_judge.fix_rounds counts the
+        fix rounds by it (a read counts when the round before it had a blocker or major)."""
+        return self.scan_posts(pr)[4]
+
     def scan_posts(self, pr):
-        """(entries, history, not lens reports, unmarked held): lens_scan, not_lens_reports and unmarked_held in one
-        pass. Each comment that is not a lens report is logged once per Review."""
-        found, history, notes, held = {}, [], [], []
+        """(entries, history, not lens reports, unmarked held, round history): lens_scan, not_lens_reports,
+        unmarked_held and round_history in one pass. Each comment that is not a lens report is logged once per
+        Review."""
+        found, history, notes, held, said = {}, [], [], [], []
         for when, i, post in self.lens_posts(pr):
             where = post.get('url') or f'by {(post.get("author") or {}).get("login") or "?"} at {when or "?"}'
             if not self.counts(post):   # the author first: a stranger's text is only ever read in part, for the log
@@ -790,11 +804,12 @@ class Review:
                 continue
             history.append(header)
             key = lens_key(header[0])
+            why = FLAGS_UNREAD if post.get(UNREAD) else HIDDEN if self.hidden(post) \
+                else EDITED if post.get('includesCreatedEdit') is not False else None
+            said.append((*header, None if why else post.get('body') or ''))
             if key not in found or (when, i) >= found[key][0]:
-                why = FLAGS_UNREAD if post.get(UNREAD) else HIDDEN if self.hidden(post) \
-                    else EDITED if post.get('includesCreatedEdit') is not False else None
                 found[key] = ((when, i), None, why, post) if why else ((when, i), header[1], None, post)
-        return found, history, notes, held
+        return found, history, notes, held, said
 
     def lens_reads(self, pr):
         """{lens key: (sha, gap, override)}: what each lens of lens_entries counts as reading, the one rule reviewed_head

@@ -8,6 +8,7 @@ import {
   type ForkHostKit,
   type ForkMachineCapacity,
   type ForkSlotQueue,
+  type ForkSupervisorDryRun,
   type ForkWorkPanelAnswer,
   type ForkWorkPanelInput,
   type OrchestrationV2ThreadShell,
@@ -17,9 +18,12 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 
+import { ServerConfig } from "../../config.ts";
 import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as HostResources from "../../resourceTelemetry/HostResources.ts";
@@ -40,6 +44,7 @@ import {
 import { capacityFromFacts } from "./capacity.ts";
 import { readGardenerRuns } from "./gardenerRuns.ts";
 import { readSlotQueue } from "./slotQueue.ts";
+import { DRY_RUN_FILE, readDryRun } from "../supervise/dryRun.ts";
 
 /** The most repositories one read shows: those with the most linked pull requests first. */
 const MAX_REPOSITORIES_PER_READ = 3;
@@ -87,21 +92,23 @@ export const makeRead = (
   readCapacity?: Effect.Effect<ForkMachineCapacity>,
   readQueue?: Effect.Effect<ForkSlotQueue | undefined>,
   readGardeners?: Effect.Effect<ReadonlyArray<ForkGardenerRun> | undefined>,
+  readSupervisor?: Effect.Effect<ForkSupervisorDryRun | undefined>,
 ) =>
   Effect.fn("ForkWorkPanel.read")(function* (input: ForkWorkPanelInput) {
     // CI with a thread, capacity without one: never both, so neither waits on the other.
     const family = input.threadId === undefined ? null : yield* readFamily(input.threadId);
-    const [capacity, slotQueue, gardeners] =
+    const [capacity, slotQueue, gardeners, supervisor] =
       input.threadId === undefined
         ? yield* Effect.all(
             [
               readCapacity ?? Effect.undefined,
               readQueue ?? Effect.undefined,
               readGardeners ?? Effect.undefined,
+              readSupervisor ?? Effect.undefined,
             ],
             { concurrency: "unbounded" },
           )
-        : [undefined, undefined, undefined];
+        : [undefined, undefined, undefined, undefined];
     const shells = family ?? [];
     const links = input.threadId === undefined ? [] : subtreeLinks(input.threadId, shells);
     const byRepo = new Map<string, { host: string; repository: string; count: number }>();
@@ -132,6 +139,7 @@ export const makeRead = (
       ...(capacity === undefined ? {} : { capacity }),
       ...(slotQueue === undefined ? {} : { slotQueue }),
       ...(gardeners === undefined ? {} : { gardeners }),
+      ...(supervisor === undefined ? {} : { supervisor }),
     } satisfies ForkWorkPanelAnswer;
   });
 
@@ -231,8 +239,27 @@ export const layer = Layer.effect(
         // The thread cannot be read: no lines, which the panel shows as unknown.
         Effect.orElseSucceed(() => null),
       );
+    // Fork (supervisor, issue 1627): the dry run's rows, while the supervisor runs (server.waitFor).
+    const config = yield* ServerConfig;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const readSupervisor = settings.getSettings.pipe(
+      Effect.map((current) => current.waitFor.enabled),
+      Effect.orElseSucceed(() => false),
+      Effect.flatMap((enabled) =>
+        enabled ? readDryRun(path.join(config.stateDir, DRY_RUN_FILE)) : Effect.undefined,
+      ),
+      Effect.provideService(FileSystem.FileSystem, fs),
+    );
     return ForkWorkPanel.of({
-      read: makeRead(readFamily, cache, readCapacity, readSlotQueue(), readGardenerRuns()),
+      read: makeRead(
+        readFamily,
+        cache,
+        readCapacity,
+        readSlotQueue(),
+        readGardenerRuns(),
+        readSupervisor,
+      ),
     });
   }),
 );

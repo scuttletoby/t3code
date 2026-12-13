@@ -49,10 +49,11 @@ OWNER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\Z')
 WORKFLOW_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml\Z')
 REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
+HOLD_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
-ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes'}
+ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes', 'holds'}
 HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass', 'maxRunsPer10Minutes', 'maxRunsPerHour',
-              'maxHoldMinutes'}
+              'maxHoldMinutes', 'quietMinutes'}
 KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass', 'maxBackoffSeconds', 'actionsSwitch'}
 MAX_HEADS = 10
 MAX_KEEP_ON = 10
@@ -97,8 +98,9 @@ class ConfigError(Exception):
 
 
 class Entry:
-    def __init__(self, repo, workflow, cron, ref, inputs, grace=GRACE_MINUTES):
+    def __init__(self, repo, workflow, cron, ref, inputs, grace=GRACE_MINUTES, holds=()):
         self.repo, self.workflow, self.cron, self.ref, self.inputs = repo, workflow, cron, ref, inputs
+        self.holds = holds
         self.grace = datetime.timedelta(minutes=grace)
         self.key = f'{repo.lower()} {workflow}'
 
@@ -109,11 +111,12 @@ class Entry:
 
 class HeadsEntry:
     def __init__(self, repo, workflow, grace, per_pass, runs_per_10=headsmod.RUNS_PER_10_MINUTES,
-                 runs_per_hour=headsmod.RUNS_PER_HOUR, max_hold=headsmod.HOLD_MINUTES):
+                 runs_per_hour=headsmod.RUNS_PER_HOUR, max_hold=headsmod.HOLD_MINUTES, quiet=headsmod.QUIET_MINUTES):
         self.repo, self.workflow, self.per_pass = repo, workflow, per_pass
         self.runs_per_10, self.runs_per_hour = runs_per_10, runs_per_hour
         self.grace = datetime.timedelta(minutes=grace)
         self.max_hold = datetime.timedelta(minutes=max_hold)
+        self.quiet = datetime.timedelta(minutes=quiet) if quiet else None     # 0: no quiet check
         self.key = f'heads {repo.lower()} {workflow}'
 
 
@@ -315,7 +318,10 @@ def _entry(raw, n, default_grace=GRACE_MINUTES):
                           f'for it, so only every other slot would run. Lower graceMinutes to '
                           f'{max(gap - TICK_MINUTES, 0)} (0 is safe with late-check); a line with slots under '
                           f'{TICK_MINUTES} minutes apart cannot be kicked at all')
-    return Entry(raw['repo'], raw['workflow'], line, raw['ref'], dict(inputs), wait)
+    holds = raw.get('holds', [])
+    if not isinstance(holds, list) or not all(isinstance(h, str) and HOLD_RE.match(h) for h in holds):
+        raise ConfigError(f'{where}.holds must list hold names (letters, digits, . _ and -)')
+    return Entry(raw['repo'], raw['workflow'], line, raw['ref'], dict(inputs), wait, tuple(holds))
 
 
 def _repo(raw, where):
@@ -348,6 +354,11 @@ def _heads_entry(raw, n):
     per_pass = raw.get('maxPerPass', headsmod.PER_PASS)
     if type(per_pass) is not int or not 1 <= per_pass <= headsmod.MAX_PER_PASS:
         raise ConfigError(f'{where}.maxPerPass must be a whole number, 1 to {headsmod.MAX_PER_PASS}')
+    # by default above the grace (a config from before quietMinutes with a long grace still loads)
+    quiet = raw.get('quietMinutes', headsmod.QUIET_MINUTES if headsmod.QUIET_MINUTES > wait else 2 * wait)
+    if type(quiet) is not int or not (quiet == 0 or wait < quiet <= headsmod.MAX_QUIET_MINUTES):
+        raise ConfigError(f'{where}.quietMinutes must be 0 (off) or a whole number of minutes above graceMinutes '
+                          f'({wait}), at most {headsmod.MAX_QUIET_MINUTES}')
     caps = []
     for key, default in (('maxRunsPer10Minutes', headsmod.RUNS_PER_10_MINUTES),
                          ('maxRunsPerHour', headsmod.RUNS_PER_HOUR)):
@@ -358,7 +369,7 @@ def _heads_entry(raw, n):
     hold = raw.get('maxHoldMinutes', headsmod.HOLD_MINUTES)
     if type(hold) is not int or not 1 <= hold <= headsmod.MAX_HOLD_MINUTES:
         raise ConfigError(f'{where}.maxHoldMinutes must be a whole number of minutes, 1 to {headsmod.MAX_HOLD_MINUTES}')
-    return HeadsEntry(repo, workflow, wait, per_pass, *caps, hold)
+    return HeadsEntry(repo, workflow, wait, per_pass, *caps, hold, quiet)
 
 
 def _keep_on_entry(raw, n):
@@ -503,7 +514,8 @@ class ByOwner:
     graphql_remaining, graphql_reset = _budget('graphql_remaining'), _budget('graphql_reset')
     runs_since, dispatch = _routed('runs_since'), _routed('dispatch')     # no `run`: nothing calls it here, and
     # routed to a gh-as login it would reach GhAsApi.run, the subprocess runner, with the repository as the program
-    graphql, workflows, enable = _routed('graphql'), _routed('workflows'), _routed('enable')
+    graphql, runs_created = _routed('graphql'), _routed('runs_created')     # heads.py's pass and its run cap
+    workflows, enable = _routed('workflows'), _routed('enable')
     actions_enabled, turn_actions_on = _routed('actions_enabled'), _routed('turn_actions_on')
 
     def __init__(self, cfg, login=_login):
@@ -648,12 +660,38 @@ def fail(state, key, now, message):
     state['entries'][key] = dict(old, failures=failures, retryAfter=iso(now + delay), error=message)
 
 
-def kick_one(entry, api, state, now):
+def held(entry, folder, now):
+    """Why a declared hold (<state dir>/holds/<name>.json) keeps this entry from starting, or None. A file without
+    `until` holds until it is removed; one that cannot be read holds too."""
+    for name in entry.holds:
+        try:
+            with open(os.path.join(folder, 'holds', name + '.json'), encoding='utf-8') as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            return f'{name}: unreadable hold file'
+        if not isinstance(raw, dict):
+            return f'{name}: unreadable hold file'
+        until = parse_time(raw.get('until'))
+        if raw.get('until') is not None and until is None:
+            return f'{name}: unreadable hold file ("until")'
+        if until is None or now < until:
+            why = raw.get('why')
+            return (f'{name}{f" until {iso(until)}" if until else ""}: '
+                    f'{why if isinstance(why, str) and plain(why) else "no reason given"}')
+    return None
+
+
+def kick_one(entry, api, state, now, folder):
     """(result, message) for one entry; state['entries'][key] updated in place."""
     slot = entry.slot(now)
     old = state['entries'].get(entry.key, {})
     if old.get('slot') == iso(slot) and old.get('cron') == entry.cron.line:
         return 'done', f'slot {iso(slot)} already {old.get("result", "handled")}'
+    hold = held(entry, folder, now)
+    if hold:        # nothing recorded: the first tick after it handles the latest slot, so one run, not one per slot
+        return 'held', hold
     wait = waiting_until(old.get('retryAfter'), now)
     if wait is not None:
         return 'waiting', f'after {old.get("failures", 1)} error(s), next try after {iso(wait)}'
@@ -721,11 +759,12 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
         sent, why = (alert or channel_alert)(text)
         if not sent:
             print(f'schedule-kick: alert not sent ({why}): {text}', file=err)
+        return sent
 
     def limited(e):
         pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after else epoch(e.reset))
 
-    jobs = [(e.key, f'{e.repo} {e.workflow}', lambda e=e: kick_one(e, api, state, now),
+    jobs = [(e.key, f'{e.repo} {e.workflow}', lambda e=e: kick_one(e, api, state, now, folder),
              lambda e, m: fail(state, e.key, now, m), e) for e in cfg.entries]
     jobs += [(h.key, f'{h.repo} {h.workflow} heads',
               lambda h=h: headsmod.reconcile(h, api, state, now, parse_time, waiting_until, BACKOFF, MAX_WAIT,
@@ -903,7 +942,9 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
             print(f'{h.repo} {h.workflow}: heads without a run get one dispatch after {h.grace.seconds // 60} min, '
                   f'at most {h.per_pass} a pass, while the repository started fewer than {h.runs_per_10} runs in '
                   f'10 minutes and {h.runs_per_hour} in an hour (held at most {h.max_hold.total_seconds() // 60:.0f} '
-                  f'min){login(h.repo)}', file=out)
+                  'min); '
+                  + (f'alert when one waits {int(h.quiet.total_seconds()) // 60} min and the repository has no new run'
+                     if h.quiet else 'no quiet alert') + login(h.repo), file=out)
         for k in cfg.keep_on:
             if k.every:
                 off = f'{len(k.off)} meant to be off: {", ".join(sorted(k.off))}' if k.off else 'none meant to be off'

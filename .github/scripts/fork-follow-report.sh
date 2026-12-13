@@ -5,15 +5,15 @@
 # What was pushed and published is read back from the repository (branches, tags, releases), not
 # inferred from job results, so the summary never claims a state it did not see. When the
 # repository has Issues enabled it also opens or comments on one issue, "Fork cannot follow
-# upstream", and closes it once a run succeeds; with Issues disabled it says so and opens none.
+# upstream", and closes it once a run succeeds; with Issues disabled it says so and opens none. A
+# rebase conflict makes that issue prio:high and replaces its text with the newest report; it gets a
+# comment only when other files conflict than in the last run.
 #
 # Environment (from the run): REPOSITORY, SERIES_BRANCH, RUN_URL, ACTION, GUARD_RESULT,
 # GUARD_ATTEMPT (the run attempt the guard passed in), RUN_ATTEMPT, PLAN_RESULT, RELEASE_RESULT,
 # ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
 # newer upstream tag the plan step stopped on; empty when it did not stop) and UPSTREAM_COMMIT (its
-# commit), QUARANTINED (the issue of the known conflict the plan stopped on: the run is not red, but
-# everything else is as after a failure: the reason, the issue opened or commented on, never closed),
-# DROPPED, DISABLED,
+# commit), DROPPED, SERIES_REF and SERIES_SHA (the prepared branch the plan took as the candidate, if any, and its approved head), DISABLED,
 # CANCELLED, FINISHED, UNREGISTERED, UNREGISTERED_OLD (from the workflow sweeps), SWEEP_RESULT,
 # REPORTS (directory of the jobs' reason files), ORIGIN (git URL of this fork, default GitHub).
 # Summary to $GITHUB_STEP_SUMMARY, else stdout.
@@ -39,8 +39,6 @@ done
 [[ "${PLAN_RESULT:-}" == success ]] || failed=true
 [[ "$ACTION" != stage ]] || failed=true
 [[ "${SWEEP_RESULT:-success}" != failure ]] || failed=true
-
-quarantined="${QUARANTINED:-}"
 
 # A re-run of failed jobs (or of one job) keeps the guard's result from an earlier attempt; the jobs
 # that get FORK_PUSH_TOKEN skip themselves then. Say so whenever one of them was skipped for it.
@@ -88,7 +86,7 @@ if refs="$(git ls-remote "$ORIGIN" "refs/heads/$SERIES_BRANCH" refs/heads/fork-f
   upstream_ref="refs/fork-follow/upstream/${UPSTREAM_TAG:-}"
   upstream_now="$(at "$upstream_ref")"
   # Only a plan that stopped (no action written) leaves a rebase by hand; a later failed step does not.
-  if [[ -n "${UPSTREAM_TAG:-}" && ( "${PLAN_RESULT:-}" != success || -n "$quarantined" ) && -z "$ACTION" ]]; then
+  if [[ -n "${UPSTREAM_TAG:-}" && "${PLAN_RESULT:-}" != success && -z "$ACTION" ]]; then
     if [[ -n "$upstream_now" && ( -z "${UPSTREAM_COMMIT:-}" || "$upstream_now" == "${UPSTREAM_COMMIT:-}" ) ]]; then
       row "Upstream commit of $UPSTREAM_TAG, kept for a rebase by hand" \
         "\`$upstream_ref\` at $(short "$upstream_now"): fetch it before pushing the rebased series"
@@ -157,18 +155,24 @@ if [[ -n "$REPORTS" && -d "$REPORTS" ]]; then
   done
 fi
 
+# The key of the conflicting files, when the plan stopped on a conflict (fork-follow.sh).
+conflicts="$(grep -oE '<!-- fork-follow-conflicts: [0-9a-f]+ -->' <<< "$reasons" | head -n1 || true)"
+
+series_sha="${SERIES_SHA:-?}"
 case "$ACTION" in
   none) what="Nothing to do: the series is released${RELEASED_TAG:+ as $RELEASED_TAG}." ;;
   release) what="Release the series on ${BASE_TAG:-?} as it is." ;;
-  rebase) what="Rebase the series from ${PREVIOUS_TAG:-?} onto ${BASE_TAG:-?}, release it, then move \`$SERIES_BRANCH\`." ;;
+  rebase) if [[ -n "${SERIES_REF:-}" ]]; then
+            what="Bring the prepared series \`$SERIES_REF\` up to date (approved head ${series_sha:0:12}), release it on ${BASE_TAG:-?}, then move \`$SERIES_BRANCH\` (on ${PREVIOUS_TAG:-?}) to it."
+          else
+            what="Rebase the series from ${PREVIOUS_TAG:-?} onto ${BASE_TAG:-?}, release it, then move \`$SERIES_BRANCH\`."
+          fi ;;
   advance) what="Move \`$SERIES_BRANCH\` onto ${BASE_TAG:-?}: ${RELEASED_TAG:-?} already has the rebased series." ;;
   stage) what="Push the candidate on ${BASE_TAG:-?}; its release needs its own workflow files." ;;
   *) if [[ "${GUARD_RESULT:-success}" != success ]]; then
        what="None: the guard refused, so no job got FORK_PUSH_TOKEN."
      elif [[ "$stale_guard" == true ]]; then
        what="None: the guard did not run in this attempt, so no job got FORK_PUSH_TOKEN."
-     elif [[ -n "$quarantined" ]]; then
-       what="None: the rebase stopped on a known conflict that needs a person (#$quarantined, quarantined, so this run is not red)."
      else
        what="The plan did not finish."
      fi ;;
@@ -180,11 +184,8 @@ body="$(mktemp "${TMPDIR:-/tmp}/fork-follow-report.XXXXXX")" \
   || { echo "::error::Could not make a temporary file in ${TMPDIR:-/tmp}, so nothing was reported." >&2; exit 1; }
 # Removed however the report ends (a cancelled run ends it while it waits for GitHub).
 trap 'rm -f "$body"' EXIT
-# A person has to act: the run failed, or it stopped on the quarantined conflict.
-trouble="$failed"
-[[ -z "$quarantined" ]] || trouble=true
 {
-  if [[ "$trouble" == true ]]; then
+  if [[ "$failed" == true ]]; then
     echo "## $title"
   else
     echo "## Fork follows upstream"
@@ -192,7 +193,7 @@ trouble="$failed"
   echo
   echo "Plan: $what Run: ${RUN_URL:-?}"
   echo
-  if [[ "$trouble" == true ]]; then
+  if [[ "$failed" == true ]]; then
     if [[ -n "$reasons" ]]; then
       printf '%s' "$reasons"
     else
@@ -224,14 +225,28 @@ elif ! issue="$(gh issue list --repo "$REPOSITORY" --state open --search "\"$tit
   --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n1)"; then
   note="Could not list the issues of $REPOSITORY, so no issue was opened or closed."
   failed=true
-elif [[ "$trouble" == true && -n "$issue" ]]; then
+elif [[ "$failed" == true && -n "$issue" && -n "$conflicts" ]]; then
+  # A stopped rebase: the issue's own text is always the newest report, and a comment (which
+  # notifies) is added only when the set of conflicting files changed, not every night.
+  known="$(gh issue view "$issue" --repo "$REPOSITORY" --json body --jq .body)" || known=""
+  if ! gh issue edit "$issue" --repo "$REPOSITORY" --body-file "$body" > /dev/null; then
+    note="Could not update issue #$issue."
+  elif [[ "$known" == *"$conflicts"* ]]; then
+    note="Updated issue #$issue: the same files conflict as in the last run."
+  else
+    gh issue comment "$issue" --repo "$REPOSITORY" --body-file "$body" > /dev/null \
+      && note="Updated issue #$issue and commented: other files conflict than in the last run." \
+      || note="Updated issue #$issue, but could not comment on it."
+  fi
+  gh issue edit "$issue" --repo "$REPOSITORY" --add-label "prio:high" > /dev/null || note+=" Could not label it."
+elif [[ "$failed" == true && -n "$issue" ]]; then
   gh issue comment "$issue" --repo "$REPOSITORY" --body-file "$body" > /dev/null \
     && note="Commented on issue #$issue." || { note="Could not comment on issue #$issue."; }
-elif [[ "$trouble" == true ]]; then
+elif [[ "$failed" == true ]]; then
   if url="$(gh issue create --repo "$REPOSITORY" --title "$title" --body-file "$body")"; then
     note="Opened $url."
     # After the create, not in it: a repository without these labels still gets its issue (#1255).
-    gh issue edit "$url" --repo "$REPOSITORY" --add-label "type:ops,size:medium,area:release" > /dev/null || note+=" Could not label it."
+    gh issue edit "$url" --repo "$REPOSITORY" --add-label "type:ops,size:medium,area:release${conflicts:+,prio:high}" > /dev/null || note+=" Could not label it."
   else
     note="Could not open an issue."
   fi

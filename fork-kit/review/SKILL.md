@@ -109,11 +109,20 @@ Each step is done by another agent than the author.
    those whose area the fix touches, and every lens that reported a blocker or major: the gate holds the head until
    that lens reads a fixed head). On a critical change, round 2 runs every critical lens when the fix changes code
    (not only tests or text). Stop early when a round finds no blocker and no major.
-   - **How the gate counts rounds:** the round is the number of different changes of the pull request the lenses read
-     (a head that only merges the base in is the same change) or the highest `r2`, `r3` marker in a lens name,
-     whichever is higher. From round `rounds.approach_at` of the review block (3 in review.recommended.json; `plan`
-     prints the project's) the gate requires one more lens, `rounds.approach_lens`, on the same head as the others;
-     past `rounds.max` it fails the head (in `enforce`; `shadow` only reports both).
+   - **How the gate counts rounds:** it counts fix rounds, not reads (issue #100). Each different change of the pull
+     request the lenses read is a read (a head that only merges the base in is the same change). The first read is
+     round 1; a later read is one more round only when the round before it had a blocker or major (or a report whose
+     findings cannot be read: no findings section, edited or hidden). So a confirm read after a round with only
+     minors, or a check of a merge-in after a clean round, is no round; a merge that resolves a conflict after a round
+     with a major is one. An `r2`, `r3` marker in a lens name higher than the reads says a read was deleted: then
+     every read counts and the marker if higher. From round `rounds.approach_at` of the review block (3 in review.recommended.json; `plan`
+     prints the project's) the gate requires one more lens, `rounds.approach_lens`, on the same head as the others
+     (in `enforce`; `shadow` only reports it). `rounds.max` only plans how many fix rounds to start: the gate never
+     holds a head for its round count (owner 12-13). A head passes when its latest reads leave no blocker or major
+     open: a later lens report reading the head with no blocker and no major (a confirm read counts) clears the majors
+     of earlier rounds' reports of other changes. A read names a head also when the head is the same change: the read
+     merged with the base, or the read change rebased onto the base, also after a stacked parent squash-merged; any
+     hunk the read change does not hold is a new change (owner 12-13).
    - **Which head passes:** the gate passes a head only when every lens's newest read names that head, or an override
      comment newer than a lens's read covers it (`<override prefix> <full sha>: <what was read, why no lens>`,
      COMMENTS.md; it counts only from the configured author association, the queue config's
@@ -135,13 +144,13 @@ Each step is done by another agent than the author.
      author is in the review block's `override_authors` (empty by default). An orchestrator's override never replaces
      the approach lens.
    - **A vouch is only a vouch.** The orchestrator's override vouches for a read and nothing more: it never clears a
-     finding and never passes the round cap. While agents post as the owner's login, the gate cannot tell such a vouch
+     finding. While agents post as the owner's login, the gate cannot tell such a vouch
      from a person's decision, so a project lists no login in `override_authors` until its agents post under their own
      GitHub App identity: a listed login's override clears every lens report older than it, blockers too. Until then a
      blocker or major is cleared only by a new lens round on a fixed head, or the owner decides (merges by hand or
      closes the pull request); the gate's held line says so and never asks an agent for an override.
    - A note between rounds that is no lens report starts with `not a lens:` (COMMENTS.md).
-   - **No round past the limit.** A fix after the last lens round (`lens_rounds` used up) that is not nit-only, for
+   - **No round started past the limit** (planning only: the gate never holds for the count). A fix after the last lens round (`lens_rounds` used up) that is not nit-only, for
      example a minor of the last round fixed in code with `minors: same-round`, gets no new lens round: the
      orchestrator checks that fix diff itself and posts the override for the fix head. A blocker or major left over
      counts as stuck. A pull request still stuck gets one audit by the `audit_runner` ("good enough to merge, or what
@@ -256,6 +265,8 @@ minor: <file:line and what goes wrong, or none>
 `<who>` names the agent and a handle to its transcript. A blocker or major replaces `none` with the finding: file:line,
 the inputs or state leading to the wrong result, the lens's confidence, and the test that shows it as `[test: <name>]`.
 "Looks fine" is no result: `checks:` says what was traced or run. Style nits go on a separate `nit:` line.
+A recap of an earlier round never uses the words blocker or major: `round 1, fixed: <what>` (`(major 1) x is FIXED`
+reads as an open major, and `check` names it).
 `finding: <blocker|major|minor> <text>` lines and `findings: none` are read too (COMMENTS.md), but every report keeps
 the `state:` line. The sha is `git rev-parse HEAD` of the head read; a short sha reads nothing. Templates in briefs
 write `<sha>`, never a real one. Check before posting:

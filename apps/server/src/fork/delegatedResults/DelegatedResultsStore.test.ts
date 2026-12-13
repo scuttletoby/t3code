@@ -36,11 +36,21 @@ const insert = (row: {
   readonly completedAt?: string | null;
   readonly updatedAt?: string;
   readonly childThreadId?: string | null;
-  readonly remote?: { readonly environmentId: string; readonly threadId: string };
+  readonly remote?: {
+    readonly environmentId: string;
+    readonly threadId: string;
+    readonly runId?: string;
+  };
+  readonly prompt?: string;
+  readonly result?: string;
 }) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const payload = row.remote === undefined ? {} : { remoteChild: { ...row.remote, label: "b" } };
+    const payload = {
+      ...(row.remote === undefined ? {} : { remoteChild: { ...row.remote, label: "b" } }),
+      ...(row.prompt === undefined ? {} : { prompt: row.prompt }),
+      ...(row.result === undefined ? {} : { result: row.result }),
+    };
     yield* sql`
       INSERT INTO orchestration_v2_projection_subagents (
         subagent_id, thread_id, run_id, parent_node_id, provider, driver, provider_instance_id,
@@ -197,6 +207,86 @@ it.layer(layer)("DelegatedResultsStore", (it) => {
         [reminderKey(NodeId.make("a")), reminderKey(NodeId.make("b"))],
       );
       assert.deepStrictEqual(yield* store.messageTexts(parent, []), new Map());
+    }),
+  );
+
+  it.effect("supervisedTasks: open and recent tasks, a linked one with its run there", () =>
+    Effect.gen(function* () {
+      const store = yield* DelegatedResultsStore.DelegatedResultsStore;
+      // The layer is shared with the tests above, so only this test's own rows ("s-") are checked.
+      const own = (rows: ReadonlyArray<DelegatedResultsStore.SupervisedTaskRow> | null) =>
+        (rows ?? []).filter((row) => row.id.startsWith("s-"));
+      assert.deepStrictEqual(own(yield* store.supervisedTasks(SINCE)), []);
+      yield* insert({
+        id: "s-open",
+        thread: "p",
+        status: "running",
+        delivery: null,
+        completedAt: null,
+        updatedAt: OLD,
+        prompt: "Act as the writer sub-agent for this task. Fix it.",
+      });
+      yield* insert({ id: "s-owed", thread: "p" });
+      // Ended before the window and never settled (owed, or from before delivery states): the thread
+      // was abandoned, and no tick would ever settle it.
+      yield* insert({ id: "s-old-owed", thread: "p", updatedAt: OLD, completedAt: OLD });
+      yield* insert({
+        id: "s-old-null",
+        thread: "p",
+        delivery: null,
+        updatedAt: OLD,
+        completedAt: OLD,
+      });
+      // An empty payload (migration 075 met such rows) fails neither the read nor its own columns.
+      yield* insert({ id: "s-broken", thread: "p" });
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents SET payload_json = ''
+        WHERE subagent_id = 's-broken'
+      `;
+      yield* insert({ id: "s-recent", thread: "p", delivery: "delivered" });
+      yield* insert({
+        id: "s-remote",
+        thread: "p",
+        childThreadId: null,
+        delivery: "delivered",
+        remote: { environmentId: "e1", threadId: "t-there", runId: "r-there" },
+        result: "done",
+      });
+      // Settled before the window, a provider's own subagent, and a row with no child anywhere.
+      yield* insert({
+        id: "s-old",
+        thread: "p",
+        delivery: "delivered",
+        completedAt: OLD,
+        updatedAt: OLD,
+      });
+      yield* insert({ id: "s-native", thread: "p", origin: "provider_native", delivery: null });
+      yield* insert({ id: "s-nochild", thread: "p", childThreadId: null, delivery: null });
+      const rows = own(yield* store.supervisedTasks(SINCE));
+      assert.deepStrictEqual(rows.map((row) => row.id).toSorted(), [
+        "s-broken",
+        "s-open",
+        "s-owed",
+        "s-recent",
+        "s-remote",
+      ]);
+      const open = rows.find((row) => row.id === "s-open")!;
+      assert.strictEqual(open.child, "child-s-open");
+      assert.include(open.prompt, "Act as the writer sub-agent");
+      assert.deepStrictEqual(
+        rows.find((row) => row.id === "s-remote"),
+        {
+          id: "s-remote",
+          parent: "p",
+          child: null,
+          remote: { environmentId: "e1", threadId: "t-there", runId: "r-there" },
+          status: "completed",
+          delivery: "delivered",
+          result: true,
+          prompt: null,
+        },
+      );
     }),
   );
 });

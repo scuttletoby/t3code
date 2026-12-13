@@ -98,7 +98,11 @@ class ScriptCase(unittest.TestCase):
         path = self.configured(**settings)
         env = {'PATH': getattr(self, 'path', f'{self.bin}:/usr/bin:/bin'), 'FAKE_DIR': self.dir, 'HOME': self.dir}
         done = subprocess.run([path], env=env, capture_output=True, text=True, timeout=10)
-        return done.returncode, done.stdout.splitlines(), done.stderr.strip().splitlines()[:1]
+        labels = done.stdout.splitlines()
+        if done.returncode == 0:   # every free answer ends with the script's system, checked here once for all
+            self.assertEqual(labels[-1:], [self.OS_LABEL])
+            labels = labels[:-1]
+        return done.returncode, labels, done.stderr.strip().splitlines()[:1]
 
 
 class CommonRules:
@@ -154,6 +158,7 @@ class CommonRules:
 
 class Linux(CommonRules, ScriptCase):
     SCRIPT = 'facts-linux.sh'
+    OS_LABEL = 'os:linux'
 
     def test_on_battery_is_not_available(self):
         self.supply('BAT0', 'Battery')
@@ -204,6 +209,7 @@ class Linux(CommonRules, ScriptCase):
 
 class MacOS(CommonRules, ScriptCase):
     SCRIPT = 'facts-macos.sh'
+    OS_LABEL = 'os:macos'
 
     def test_on_battery_is_not_available(self):
         self.write('pmset', "Now drawing from 'Battery Power'\n -InternalBattery-0 80%; discharging\n")
@@ -236,7 +242,7 @@ class Windows(unittest.TestCase):
 
     def test_same_labels_and_reasons_as_the_scripts(self):
         for text in ('"gpu"', '"cuda"', '"ci-runner"', '"busy: on battery"', '" is running"', '"t3-placement"',
-                     '"busy"', '"Runner.Listener"'):
+                     '"busy"', '"Runner.Listener"', '"os:windows"'):
             self.assertIn(text, self.source)
 
 

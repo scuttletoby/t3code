@@ -12,6 +12,8 @@ import yaml
 sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+from fork_workflow_expr import gh_eval  # noqa: E402
 WORKFLOW = ROOT / '.github/workflows/fork-tests.yml'
 DAILY = ROOT / '.github/workflows/fork-tests-daily.yml'
 spec = importlib.util.spec_from_file_location('fork_tested_tree', HERE / 'fork-tested-tree.py')
@@ -462,7 +464,7 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'test_packages': '', 'test_web': 'true', 'test_server': 'true', 'rust': 'true', 'release_smoke': 'true',
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'tested_by': '',
-         'tested_by_url': '', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}
+         'tested_by_url': '', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true', 'tier': 'full'}
 SUITE = ['workflows', 'tooling_tests', 'lint', 'build', 'test', 'test_web', 'test_server']
 
 
@@ -562,7 +564,7 @@ class PassRule(unittest.TestCase):
             with self.subTest(result=result):
                 self.assertNotEqual(self.run_step(self.skipping_push(secrets=result))[0], 0)
         # fork-checks is a step of this job (#1390): only the pull request guard skips it, never a tested tree.
-        guard = '${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}'
+        guard = "${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}"
         self.assertEqual(step('fork_ci_result', 'Require fork-checks to pass on the head commit')['if'], guard)
 
     def test_a_skipping_push_fails_on_a_job_that_ran_and_failed(self):
@@ -653,7 +655,10 @@ class Wiring(unittest.TestCase):
             self.assertNotIn('if', s)
         for name in ('Download the fork test records', 'Require a record of every listed fork test'):
             self.assertEqual(step('fork_ci_result', name)['if'], '${{ !needs.changes.outputs.tested_by }}')
-        self.assertEqual(self.jobs['fork_ci_result']['name'], ftt.RESULT_JOB)
+        # Its name is an expression (#1858: another name on a `labeled` run that runs nothing); a push renders it so.
+        push = {'github': {'event_name': 'push', 'event': {}}}
+        self.assertEqual(re.sub(r'\$\{\{(.*?)\}\}', lambda m: str(gh_eval(m[1], push, raw=True)),
+                                self.jobs['fork_ci_result']['name']), ftt.RESULT_JOB)
 
     def test_fork_tests_daily_runs_the_full_suite_on_main(self):
         d = yaml.safe_load(DAILY.read_text())

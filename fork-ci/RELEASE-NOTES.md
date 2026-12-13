@@ -13,6 +13,58 @@ nothing.
 
 ## After ci/v14
 
+### check-record: a record of what a run tested, and a plan that reuses only the parts it proves (#1858)
+
+A new action. `write` records, per part, a digest of its inputs, its result, its coverage, the tools and the sha256 of
+its artifacts; `plan` checks a later run against such a record (the producer run, its workflow and record-writing
+files on the base, the head, the inputs, tools, coverage, age and artifacts) and names the parts that may skip.
+Anything unclear runs. `compare` finds failures a selected run missed against a full run of the same tree; `affected`
+lists the parts a local change reaches, for a pre-push hook.
+
+**Upgrade**: nothing. To use it, add the project's config and the two steps (README of the action). A workflow that
+records a dispatch (a merge train) must run `write` from a pinned release commit, in a job that runs nothing from the
+tested commit.
+
+### head-check and pr-queue: no hold for the round count or a rebased head (owner 12-13)
+
+`rounds.max` no longer fails a head: it only plans how many lens rounds start. A head passes when its latest reads
+leave no blocker or major open; a later lens report that reads the head with no blocker and no major (a confirm read
+too) clears older reports of earlier changes. A read now also covers a head that is the read change rebased onto the
+base, also after a stacked parent squash-merged (exact `git merge-tree` trees); any hunk the read change does not hold
+is still a new change. The TypeScript port (lens_arm) and `review.vectors.json` follow.
+
+**Upgrade**: nothing.
+
+### lens comments: a hard-wrapped `not safe to merge` holds the head (#888)
+
+A comment without the lens marker that looks like a report already held the head when `not safe to merge` stood on one
+line outside a fenced code block. It now holds it too when the words are hard-wrapped over the lines of one paragraph
+("not safe" / "to merge"). A blank line, a heading, a table row, a thematic break, a fenced code block or a new list
+item ends a paragraph. The paragraph reads as GitHub renders it: a trailing backslash (a hard line break), a `<br>`, or
+a link or tag over a line end reads as the words it shows, and each line and paragraph is read both ways of reading
+tags and links (a tag one way hides `not safe`, the other way shows it). A wrapped `safe to merge` makes a comment look
+like a report too, so one whose only cue was wrapped is now read at all. An override that is no person's no longer
+clears such a comment's findings: `judge_rounds` reads a loose comment without the marker as the scan read it to hold
+the head. It can only hold a head that passed before, never pass one that was held.
+
+### ci-demand: `scorecard.py`, time and cost per delivered change
+
+A second command beside `ci_demand.py`, which is unchanged. It reads the pages `ci_demand.py` saved and exported rows
+(events, releases, agent runs), and writes a private snapshot per day. It needs a `ciDemand.scorecard` section in the
+project's config; without one nothing changes.
+
+### pr-queue: the right way out for an older failed head check or commit status (#1709)
+
+When GitHub kept an up-to-date pull request blocked on an older failed run of a required check, the queue's notice gave
+the wrong way out for two kinds of check. Nothing that merges, holds or is re-run changes:
+
+- A `head_check` that is a plain Actions job (no `head_check_app`) was told that the head gate refuses a re-run. The
+  notice now says to re-run it by hand in Actions or push.
+- A failed commit status with a newer green check run of the same name was told to re-run it in Actions, which has no
+  run for a status. The notice now says to run the project's job that posts it again on the head, or push, and names the
+  status's `https://` page. `notify_command` gets that page as its link only when it is a page of the repository on
+  github.com, else the pull request, as for every notice.
+
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
 A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
@@ -107,6 +159,14 @@ repository has no anonymous sync check to make). Otherwise the route step and th
 and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3):
 if your step 3 names a self-hosted label (the README example used to), drop the block before moving the pin, or those
 pushes, the upstream sync's code included, run self-hosted.
+
+### pressure-note: a new action for a job's memory pressure numbers (#880)
+
+`pressure-note` runs the release's `.github/scripts/fork-ci-pressure.py` (now in every release commit): `phase: start`
+after the checkout, `phase: end` as the job's last step with `if: always()` and `job-status`. A job that did not
+succeed leaves the numbers as the notice the one automatic re-run reads. It never fails the job: each failure is a
+warning that starts `fork-ci-pressure:`, so the re-run then reads no note of that job. `time-limit` (default 40) must
+be the re-run config's `probe_limit_seconds`. Nothing changes for a project that does not use it.
 
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 

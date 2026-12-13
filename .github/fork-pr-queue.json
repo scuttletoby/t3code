@@ -28,12 +28,13 @@
           ".github/*.yml",
           ".github/*.yaml",
           ".github/fork-actions-policies.json",
+          ".github/fork-areas.json",
           ".github/fork-ci-plan.json",
           ".github/fork-ci-release*.json",
           ".github/fork-ci-rerun.json",
           ".github/fork-fleet.json",
+          ".github/fork-follow-approved.txt",
           ".github/fork-follow.json",
-          ".github/fork-follow-quarantine.json",
           ".github/fork-issue-state.json",
           ".github/fork-known-flakes.json",
           ".github/fork-merge-skip.json",
@@ -47,6 +48,7 @@
           ".github/fork-test-select.json",
           ".github/fork-tests-upstream.json",
           ".github/fork-upstream.json",
+          ".github/fork-upstream-files-approvals.json",
           ".github/fork-windows-tests-upstream.json",
           ".github/scripts/fork-schema-check.cjs",
           ".github/scripts/fork-schema-check.test.cjs",
@@ -66,6 +68,39 @@
         "weight": "critical",
         "paths": ["apps/server/src/fork/childPromptAnswer.ts"],
         "lenses": ["code", "merge-path", "state"]
+      },
+      {
+        "name": "agent-instructions",
+        "weight": "normal",
+        "paths": [
+          "**/AGENTS.md",
+          "**/CLAUDE.md",
+          "**/SKILL.md",
+          ".agents/**",
+          ".macroscope/**",
+          "skills/**",
+          "docs/fork/**",
+          "fork-kit/agent-guards/COMMANDS.md"
+        ],
+        "lenses": ["code"]
+      },
+      {
+        "name": "tests-and-docs",
+        "weight": "light",
+        "paths": [
+          "**/*.test.*",
+          "**/*.spec.*",
+          "**/test/**",
+          "**/tests/**",
+          "**/__tests__/**",
+          "fork-kit/**/test_*.py",
+          "**/*.md",
+          "docs/**/*.mdx",
+          "docs/**/*.png",
+          "docs/**/*.svg",
+          "docs/**/*.webp"
+        ],
+        "lenses": []
       },
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],

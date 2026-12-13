@@ -152,6 +152,7 @@ describe("a child that closed its stdin", () => {
 
   it("is told by the closed pipe's code anywhere under the error", () => {
     assert.isTrue(isClosedStdin(stdinFailure("EPIPE")));
+    assert.isTrue(isClosedStdin(stdinFailure("EOF")));
     assert.isTrue(isClosedStdin(stdinFailure("ERR_STREAM_DESTROYED")));
     assert.isTrue(isClosedStdin(stdinFailure("ERR_STREAM_PREMATURE_CLOSE")));
     assert.isTrue(isClosedStdin({ code: "EPIPE" }));

@@ -41,6 +41,8 @@ const REPO = "owner/repo";
 const [A, B, C] = ["a", "b", "c"].map((x) => x.repeat(40)) as [string, string, string];
 const URL_OF = (id: number) => `https://github.com/${REPO}/pull/7#issuecomment-${id}`;
 const CLEAN = "state: fine\nblocker: none\nmajor: none";
+/** A report with a major: the read after it is a fix round (the cap counts fix rounds, not reads). */
+const MAJOR = "state: fine\nblocker: none\nmajor: fixed in the next round";
 /** The login T3 posts its override as. */
 const POSTER = "agent-login";
 
@@ -314,14 +316,19 @@ describe("lens_arm arms only a head the gate passes", () => {
   });
 
   it("from round 3 the approach lens is required: an override cannot stand in for it", () => {
-    const posts = [post("code", C), post("code r2", B), quick(A, "yes")];
+    const posts = [
+      post("code", C, MAJOR),
+      post("code r2", B, MAJOR),
+      post("code r3", A),
+      quick(A, "yes"),
+    ];
     refusedWith(
       arm({ posts, why: `quick check ${URL_OF(next - 1)}` }),
       "findings",
       /lens approach has no read an override can cover/u,
     );
     const withApproach = [...posts, post("approach", A)];
-    const plan = arm({ posts: withApproach, why: `quick check ${withApproach[2]!.where}` });
+    const plan = arm({ posts: withApproach, why: `quick check ${withApproach[3]!.where}` });
     assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
     if (plan.kind === "arm") assert.strictEqual(plan.round, 3);
   });
@@ -334,26 +341,40 @@ describe("lens_arm arms only a head the gate passes", () => {
     refusedWith(plan, "unread", /read different commits.*code reads a{12}.*other reads b{12}/u);
   });
 
-  it("under the fork's 2-round cap with no approach lens: round 2 arms, a third round is over the cap", () => {
+  it("under the fork's 2-round cap with no approach lens: round 2 arms, a clean third round arms too (owner 12-13)", () => {
     const review: ReviewBlock = { ...basic, rounds: { approach_at: null, max: 2 } };
     const two = arm({ posts: [post("code", B), post("code r2", A)], base: { review } });
     assert.strictEqual(two.kind, "arm", JSON.stringify(two));
-    const three = [post("code", C), post("code r2", B), quick(A, "yes")];
-    refusedWith(
-      arm({ posts: three, why: three[2]!.where, base: { review } }),
-      "findings",
-      /past the cap of 2/u,
-    );
-    refusedWith(
-      arm({ posts: [post("code", C), post("code r2", B), post("code r3", A)], base: { review } }),
-      "findings",
-      /past the cap of 2/u,
-    );
+    const three = arm({
+      posts: [post("code", C), post("code r2", B), post("code r3", A)],
+      base: { review },
+    });
+    assert.strictEqual(three.kind, "arm", JSON.stringify(three));
   });
 
-  it("a round past the cap is refused", () => {
-    const posts = [post("code", C), post("code r2", B), post("code r5", A)];
-    refusedWith(arm({ posts }), "findings", /past the cap of 4/u);
+  it("past the cap, an open major of the latest read still refuses; the cap alone never does", () => {
+    const posts = [
+      post("code", C),
+      post("code r2", B),
+      post("code r5", A, "state: fine\nblocker: none\nmajor: still racy"),
+    ];
+    refusedWith(arm({ posts }), "findings", /still racy/u);
+    const clean = arm({
+      posts: [post("code", C), post("code r2", B), post("code r5", A), post("approach", A)],
+    });
+    assert.strictEqual(clean.kind, "arm", JSON.stringify(clean));
+  });
+
+  it("a later clean read of the head clears an older major of another change", () => {
+    const posts = [
+      post("state", C, "state: fine\nblocker: none\nmajor: lost write"),
+      post("confirm r2", A),
+    ];
+    const plan = arm({
+      posts,
+      base: { review: { ...basic, rounds: { approach_at: null, max: 2 } } },
+    });
+    assert.notMatch(JSON.stringify(plan), /lost write/u);
   });
 });
 

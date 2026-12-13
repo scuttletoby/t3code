@@ -7,6 +7,13 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                fails there too (a job skipped by its if: counts as passed; a step of it that checks out
                or runs a script has the pull request guard as its if:); a fork workflow takes no
                trigger where that cannot be told.
+  home         every job a fork workflow starts on its own (not only when called) and that can run
+               when the jobs it needs did not (no needs, or always()/cancelled()/failure() in its
+               if:) runs only in this repository (HOME), so a copy of the fork that turns Actions
+               on runs nothing (#1858 item 5). The pull request guard and outside_pr's if: hold it.
+               It is told by the repository's id, not its name: a rename or transfer keeps the id, so
+               a required check is never skipped by one (a skipped required check counts as passed).
+               One exception, HOME_EXEMPT: fork-checks.yml (owner-only edits, pull_request_target).
   checkout     no actions/checkout with persist-credentials: false (its cleanup fails on upstream's
                gitlinks); every plain-git checkout is the one shared step, run here end to end
                against a repository with a gitlink, no .gitmodules and a tag named like the branch.
@@ -88,15 +95,20 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                minute to spare for the job's set-up and 5 for the job's other steps.
   tests-concurrency  fork-tests.yml: a newer run of a pull request cancels the older one; a push to
                main, a dispatch (merge train, release mode) and a call each have a group of their own (the
-               run id), so they never cancel, wait for or are cancelled by another run (#1090).
+               run id), so they never cancel, wait for or are cancelled by another run (#1090); so does a
+               `labeled` run for another label than fork:merge-ready (#1858).
+  label-run    fork-tests.yml starts on opened, synchronize, reopened and labeled; a `labeled` run for
+               another label than fork:merge-ready starts no job and its fork_ci_result skips under a name
+               that is an expression, never fork-ci-result (#1858).
   checks-edited  fork-checks.yml checks in full on opened, synchronize, reopened and a base change; on a
                title or body edit its check job runs only its first step, which copies the newest real
                check of the head (fork-checks-ran.py --copy), so a red check from a base change stays red
                (a skipped job would read as passed, #1134); outside_pr runs on every event (#1090).
   windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
                reads only, cancels an older run, hides no red result, keeps the recorded steps of
-               upstream's windows-tests.yml and its 45-minute limit on hosted Windows, and runs the Windows
-               drift check itself; fork-tests.yml and its record never read or name windows-tests.yml.
+               upstream's windows-tests.yml and its 45-minute limit on hosted Windows, has a leg for every part
+               of fork, web and server and one for packages, and runs the Windows drift check itself;
+               fork-tests.yml and its record never read or name windows-tests.yml.
 
   review-kit   the review kit (fork-kit/review) reads the fork's kit settings
                (.github/fork-review-kit.json, given with --settings) and through them the fork's queue
@@ -173,7 +185,13 @@ def expression(value):
 
 
 # --- pr-guard ----------------------------------------------------------------------------------
-PR_GUARD = "(!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)"
+HOME_REPO = "scuttletoby/t3code"
+# This repository's id (`gh api repos/scuttletoby/t3code --jq .id`). A rename or transfer keeps it and a copy of the
+# fork gets another one, so HOME holds here under any name and never in a copy. github.repository_id is a string.
+HOME_ID = "1455037189"
+HOME = f"github.repository_id == '{HOME_ID}'"
+OWN_BRANCH = "(!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)"
+PR_GUARD = f"({HOME} && {OWN_BRANCH})"
 PR_EVENTS = {"pull_request", "pull_request_target"}
 # Events whose payload has no pull_request for the guard to read, although a pull request from
 # another fork can cause them (issue_comment, workflow_run, pull_request_review ...), are refused.
@@ -195,22 +213,35 @@ def one_group(text):
     return depth == 0 and not quoted
 
 
-def guarded(condition):
+def guarded(condition, guards=(PR_GUARD,)):
     if condition is None:
         return False
     expr = expression(condition)
-    return expr == PR_GUARD or (expr.startswith(PR_GUARD + " && ") and one_group(expr[len(PR_GUARD) + 4 :]))
+    return any(expr == guard or (expr.startswith(guard + " && ") and one_group(expr[len(guard) + 4 :]))
+               for guard in guards)
 
 
 # The job a pull request from another fork gets instead: it fails and runs nothing else. A job
 # skipped by its if: counts as passed for a required check, so without it an untested outside pull
 # request would show green.
 OUTSIDE_JOB = "outside_pr"
-OUTSIDE_IF = "github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository"
+OUTSIDE_IF = f"{HOME} && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository"
+# The one workflow whose jobs may lack HOME (#1858 item 5). Its edits are owner-only (fork-schema-check.cjs fails
+# any pull request that touches it), so no conveyor pull request can add HOME there; it runs on pull_request_target,
+# so a copy of the fork runs it only against that copy's own pull requests. It keeps the plain pull request guard
+# and outside_pr's if: without HOME, and either form passes: add HOME (then drop it from here) when the owner next
+# edits that file.
+HOME_EXEMPT = {"fork-checks.yml"}
+OLD_GUARD = OWN_BRANCH
+OLD_OUTSIDE_IF = OUTSIDE_IF[len(HOME) + 4:]
 OUTSIDE_RUN = 'echo "::error::outside PR: not tested here; a maintainer must review"\nexit 1\n'
 # fork-tests.yml's result job (the check a ruleset requires) runs on outside pull requests too: it
 # needs outside_pr, checks nothing out and refuses first.
 RESULT_JOBS = {"fork-tests.yml": "fork_ci_result"}
+# Its if: always(), but not on a `labeled` run for another label than fork:merge-ready, which runs nothing (#1858; the
+# label-run check below).
+LABEL_RUN_OK = "(github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready')"
+RESULT_IF = f"{HOME} && always() && " + LABEL_RUN_OK
 RESULT_REFUSAL = ('if [[ "$OUTSIDE_PR" == true ]]; then\n'
                   '  echo "::error::outside PR: not tested here; a maintainer must review"\n'
                   '  exit 1\n'
@@ -219,11 +250,12 @@ RESULT_REFUSAL = ('if [[ "$OUTSIDE_PR" == true ]]; then\n'
 
 def outside_job_problems(name, job):
     where = f"{name}: job {OUTSIDE_JOB}"
+    ifs = (OUTSIDE_IF, OLD_OUTSIDE_IF) if name in HOME_EXEMPT else (OUTSIDE_IF,)
     if job is None:
         return [f"{where} is missing (an outside pull request would skip every job and show green)"]
     problems = []
     job_steps = job.get("steps") or []
-    if expression(job.get("if")) != OUTSIDE_IF:
+    if expression(job.get("if")) not in ifs:
         problems.append(f"{where}: if is not exactly `{OUTSIDE_IF}`")
     if not set(job) <= {"name", "if", "runs-on", "timeout-minutes", "permissions", "steps"} \
             or job.get("permissions") != {}:
@@ -240,8 +272,8 @@ def result_job_problems(name, job, jobs):
     problems = []
     needs = job.get("needs") or []
     needs = [needs] if isinstance(needs, str) else needs
-    if expression(job.get("if")) != "always()":
-        problems.append(f"{where}: if is not exactly always() (skipped on an outside pull request = green)")
+    if expression(job.get("if")) != RESULT_IF:
+        problems.append(f"{where}: if is not exactly `{RESULT_IF}` (skipped on an outside pull request = green)")
     if OUTSIDE_JOB not in needs:
         problems.append(f"{where}: does not need {OUTSIDE_JOB}")
     # The ruleset requires only this job: a job it does not need can fail, or be split off, and stay unseen.
@@ -276,7 +308,8 @@ def pr_guard_problems(name, wf):
             problems += result_job_problems(name, jobs.get(RESULT_JOBS[name]), jobs)
         problems += [f"{name}: job {j} does not start with the pull request guard"
                      for j, job in jobs.items()
-                     if j not in {OUTSIDE_JOB, RESULT_JOBS.get(name)} and not guarded(job.get("if"))]
+                     if j not in {OUTSIDE_JOB, RESULT_JOBS.get(name)}
+                     and not guarded(job.get("if"), (PR_GUARD, OLD_GUARD) if name in HOME_EXEMPT else (PR_GUARD,))]
     return problems
 
 
@@ -345,8 +378,8 @@ check("pr-guard: fork-checks.yml without the guard fails",
       mutant_flagged("fork-checks.yml", lambda wf: wf["jobs"]["no_schema_changes"].pop("if", None)))
 check("pr-guard: fork-checks.yml without outside_pr fails",
       mutant_flagged("fork-checks.yml", lambda wf: wf["jobs"].pop("outside_pr")))
-check("pr-guard: outside_pr's if is the guard's exact negation",
-      OUTSIDE_IF == PR_GUARD[2:-1].replace(" || ", " && ").replace("==", "!="))
+check("pr-guard: outside_pr's if is this repository and the branch test's exact negation",
+      OUTSIDE_IF == f"{HOME} && " + OWN_BRANCH[2:-1].replace(" || ", " && ").replace("==", "!="))
 
 # fork_ci_result's own script, run as Actions runs it, on the results of each kind of run.
 result_job = real["fork-tests.yml"]["jobs"].get("fork_ci_result", {})
@@ -388,6 +421,104 @@ check("pr-guard: fork-release.yml given a pull_request trigger fails (its jobs h
 check("pr-guard: the guard alone, and the guard && (one group), pass",
       guarded("${{ " + PR_GUARD + " }}") and guarded(PR_GUARD + " && (a == 'x)' || b)")
       and not guarded(PR_GUARD + " && (a) && (b)"))
+
+# --- home --------------------------------------------------------------------------------------
+STATUS_CALL = re.compile(r"\b(?:always|cancelled|failure)\(\)")
+
+
+def split_top(text, op):
+    """text split on op where op is outside parentheses and quotes."""
+    parts, depth, quoted, start, i = [], 0, False, 0, 0
+    while i < len(text):
+        c = text[i]
+        if c == "'":
+            quoted = not quoted
+        elif not quoted and c in "()":
+            depth += 1 if c == "(" else -1
+        elif not quoted and depth == 0 and text.startswith(op, i):
+            parts.append(text[start:i].strip())
+            i += len(op)
+            start = i
+            continue
+        i += 1
+    return parts + [text[start:].strip()]
+
+
+def implies_home(expr):
+    """True when the condition can hold only where HOME holds (&& binds tighter than ||)."""
+    expr = " ".join(expr.split())
+    alternatives = split_top(expr, "||")
+    if len(alternatives) > 1:
+        return all(implies_home(a) for a in alternatives)
+    return any(term == HOME or (one_group(term) and implies_home(term[1:-1])) for term in split_top(expr, "&&"))
+
+
+def home_problems(name, wf):
+    if not triggers(wf) - {"workflow_call"} or name in HOME_EXEMPT:
+        return []  # only ever called (the caller's own jobs hold it), or the one exception (HOME_EXEMPT)
+    return [f"{name}: job {j} can start outside this repository (its if: does not require {HOME})"
+            for j, job in (wf.get("jobs") or {}).items()
+            if (not job.get("needs") or STATUS_CALL.search(str(job.get("if") or "")))
+            and not implies_home(expression(job.get("if") or ""))]
+
+
+problems = [p for n, wf in real.items() for p in home_problems(n, wf)]
+check("home: every job a fork workflow starts on its own, or after its needs whatever they did, runs only in "
+      "this repository", not problems, "; ".join(problems))
+cases = {  # condition: holds only in this repository
+    HOME: True, f"{HOME} && x": True, f"x && !cancelled() && {HOME}": True, PR_GUARD + " && (a || b)": True,
+    OUTSIDE_IF: True, f"({HOME} || a) && (b && {HOME})": True, f"{HOME} && a || {HOME} && b": True,
+    "": False, "always()": False, f"{HOME} || a": False, f"{HOME} && a || b": False, f"!({HOME})": False,
+    f"({HOME} || a) && b": False, HOME.replace("==", "!="): False,
+}
+wrong = [c for c, want in cases.items() if implies_home(c) != want]
+check("home: a condition holds it only when every || branch has this repository as an && term", not wrong,
+      "; ".join(wrong))
+jobs = {"first": {"if": "always()"}, "after": {"needs": "first"}, "after_anyway": {"needs": "first", "if": "always()"},
+        "late": {"needs": "first", "if": "!cancelled() && a"}, "home_late": {"needs": "first", "if": f"{HOME} && always()"}}
+flagged = sorted(p.split()[2] for p in home_problems("x.yml", {True: ["schedule"], "jobs": jobs}))
+check("home: the one exception is fork-checks.yml (owner-only edits, pull_request_target only); any other "
+      "workflow with its old guard fails", HOME_EXEMPT == {"fork-checks.yml"}
+      and triggers(real["fork-checks.yml"]) <= {"pull_request_target"}
+      and bool(pr_guard_problems("fork-issue-check.yml", {True: ["pull_request_target"], "jobs": {
+          "a": {"if": "${{ " + OLD_GUARD + " }}"}, OUTSIDE_JOB: real["fork-checks.yml"]["jobs"][OUTSIDE_JOB]}}))
+      and bool(home_problems("x.yml", {True: ["pull_request_target"], "jobs": {"a": {"if": OLD_GUARD}}})))
+check("home: only jobs that can start without their needs are checked, and not in a workflow only ever called",
+      flagged == ["after_anyway", "first", "late"] and not home_problems("x.yml", {True: ["workflow_call"], "jobs": jobs}),
+      str(flagged))
+
+
+# A required check whose job is skipped counts as passed, so its if: must give the same answer under any name this
+# repository may take (a rename or a transfer keeps the id). That it skips in a copy (another id) is the rule above.
+def required_jobs(wfs):
+    names = set(json.loads((root / ".github/fork-pr-queue.json").read_text())["required_checks"])
+    return {f"{n}/{j}": job for n, wf in wfs.items() if triggers(wf) & {"pull_request", "pull_request_target"}
+            for j, job in (wf.get("jobs") or {}).items() if str(job.get("name", j)).split("${{")[0] in names}
+
+
+def rename_problems(wfs):
+    problems = []
+    for where, job in required_jobs(wfs).items():
+        for head in ("own", "other/repo"):
+            for status in ("success", "failure", "cancelled"):
+                def runs(repo, repo_id):
+                    pr = {"head": {"repo": {"full_name": repo if head == "own" else head}}}
+                    return gh_eval(expression(job.get("if") or "true"), {"status": status, "github": {
+                        "event_name": "pull_request", "repository": repo, "repository_id": repo_id,
+                        "event": {"pull_request": pr}}})
+                here = runs(HOME_REPO, HOME_ID)
+                if any(runs(repo, HOME_ID) != here for repo in ("scuttletoby/renamed", "new-owner/t3code")):
+                    problems.append(f"{where}: a rename or transfer changes whether it runs ({head} pull request, "
+                                    f"needs {status})")
+    return problems
+
+
+problems = rename_problems(real)
+check("home: no required check's job is skipped (= passed) or run differently after a rename or transfer",
+      len(required_jobs(real)) >= 2 and not problems, "; ".join(problems))
+by_name = copy.deepcopy(real)
+by_name["fork-tests.yml"]["jobs"]["fork_ci_result"]["if"] = f"github.repository == '{HOME_REPO}' && always()"
+check("home: a required job told by the repository's name fails", bool(rename_problems(by_name)))
 
 # --- checkout ----------------------------------------------------------------------------------
 # fork-checks.yml has its own step: it fetches the default branch, base and head by SHA.
@@ -1665,7 +1796,8 @@ def run_context(event_name, ref="refs/heads/main", deleted=False, pr_repo=None):
     event = {"repository": {"default_branch": "main"}, "deleted": deleted}
     if pr_repo:
         event["pull_request"] = {"head": {"repo": {"full_name": pr_repo}}}
-    return {"github": {"event_name": event_name, "ref": ref, "repository": "owner/repo", "event": event}, "inputs": {}}
+    return {"github": {"event_name": event_name, "ref": ref, "repository": HOME_REPO, "repository_id": HOME_ID,
+                       "event": event}, "inputs": {}}
 
 
 # Which kinds of run the scan job runs for: a push to the default branch, every pull request of this repository (its
@@ -1675,7 +1807,7 @@ SCAN_RUNS = {
     "a push to another branch": (run_context("push", "refs/heads/feature"), False),
     "a push of a tag": (run_context("push", "refs/tags/v1"), False),
     "the default branch's deletion": (run_context("push", deleted=True), False),
-    "a pull request from this repository": (run_context("pull_request", pr_repo="owner/repo"), True),
+    "a pull request from this repository": (run_context("pull_request", pr_repo=HOME_REPO), True),
     "a pull request from another fork": (run_context("pull_request", pr_repo="other/repo"), False),
     "the daily schedule": (run_context("schedule"), True),
     "a manual sweep (workflow_dispatch)": (run_context("workflow_dispatch", "refs/heads/feature"), True),
@@ -1773,8 +1905,9 @@ def sweep_problems(wfs):
         problems.append(f"{SWEEP_FILE}: not exactly one job calls {SCAN_CALL}")
         return problems
     caller = callers[0]
-    if not set(jobs[caller]) <= {"name", "uses", "with"} or jobs[caller].get("with") != SWEEP_WITH:
-        problems.append(f"{SWEEP_FILE}/{caller}: more than name, uses and the reset input (an if, other inputs "
+    if not set(jobs[caller]) <= {"name", "if", "uses", "with"} or jobs[caller].get("with") != SWEEP_WITH \
+            or jobs[caller].get("if", HOME) != HOME:
+        problems.append(f"{SWEEP_FILE}/{caller}: more than name, `if: {HOME}`, uses and the reset input (another if, other inputs "
                         "or permissions)")
     dispatch = (sweep.get(True) or sweep.get("on") or {}).get("workflow_dispatch") or {}
     if (dispatch.get("inputs") or {}).get("reset_record", {}).get("type") != "boolean" or (
@@ -1794,8 +1927,8 @@ def sweep_problems(wfs):
         needs = job.get("needs")
         if (needs if isinstance(needs, list) else [needs]) != [caller]:
             problems.append(f"{SWEEP_FILE}/{j}: does not need exactly the sweep job")
-        if not expression(job.get("if", "")).startswith("always() && "):
-            problems.append(f"{SWEEP_FILE}/{j}: does not run whatever the sweep's result (if: always() && ...)")
+        if not expression(job.get("if", "")).startswith(f"{HOME} && (always() && "):
+            problems.append(f"{SWEEP_FILE}/{j}: does not run whatever the sweep's result (if: HOME && (always() && ...))")
         if "continue-on-error" in job or any("continue-on-error" in s for s in job.get("steps") or []):
             problems.append(f"{SWEEP_FILE}/{j}: continue-on-error (a failed alert would pass)")
         if perms != {"contents": "read", "issues": "write"}:
@@ -3794,8 +3927,14 @@ PR_TRIGGERS = {"pull_request", "pull_request_target"}
 queue_config = json.loads((root / ".github/fork-pr-queue.json").read_text())
 
 
+# A job name with ${{ }} (fork_ci_result's, #1858) counts by what a pull request push renders it to.
+PUSH_CTX = {"github": {"event_name": "pull_request", "event": {"action": "synchronize", "pull_request": {"number": 1}}}}
+
+
 def required_problems(wfs, config):
-    names = {job.get("name", job_id) for wf in wfs.values() if triggers(wf) & PR_TRIGGERS
+    def shown(name):
+        return re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(gh_eval(m.group(1), PUSH_CTX, raw=True) or ""), str(name))
+    names = {shown(job.get("name", job_id)) for wf in wfs.values() if triggers(wf) & PR_TRIGGERS
              for job_id, job in (wf.get("jobs") or {}).items()}
     return [f"{name}: no job a pull request starts in a fork workflow has this name"
             for name in config["required_checks"] if name != config["head_check"] and name not in names]
@@ -3889,8 +4028,8 @@ JOB_KEYS = {"name", "if", "needs", "runs-on", "timeout-minutes", "strategy", "pe
 # Each skips only on a push to main whose tree a green full suite already tested (`tested_by`, #1390): fork_ci_result
 # then names that run (fork-tested-tree.test.py).
 JOB_IFS = {"${{ " + PR_GUARD + " && (!needs.changes.outputs.tested_by) }}",
-           "${{ " + PR_GUARD + " && (!cancelled() && needs.changes.outputs.test != 'false' && "
-           "!needs.changes.outputs.tested_by) }}"}
+           "${{ " + PR_GUARD + " && (!cancelled() && needs.changes.result != 'skipped' && "
+           "needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}"}
 # The jobs that run only tooling tests skip on a pull request none of whose affected tooling tests is theirs (#1390:
 # fork-tooling-select.py's gates, each named as its job), or on a push to main whose tree a green full suite already
 # tested (`tested_by`); each only by those gates.
@@ -5254,7 +5393,7 @@ POLICY_ENV = {
     "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
     "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
     "PR_NUMBER": "${{ github.event.pull_request.number }}",
-    "OUTSIDE_PR": "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}",
+    "OUTSIDE_PR": "${{ " + OUTSIDE_IF + " }}",
     "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
     "HEAD_RUN": "${{ inputs.head == true }}",
     "GITHUB_TOKEN": "${{ github.token }}",
@@ -5536,6 +5675,12 @@ def windows_problems(wf, recorded, tests_wf, tests_text, tests_record):
     mine = [s.get("name") or s.get("uses") for s in (jobs.get("test") or {}).get("steps") or []]
     if mine != up_steps:
         problems.append(f"{WINDOWS_FILE}/test: steps differ from the recorded upstream steps: {mine} != {up_steps}")
+    # A part left out of the matrix would drop its test files without a word (fork-windows-tests.cjs).
+    legs = (((jobs.get("test") or {}).get("strategy") or {}).get("matrix") or {}).get("leg") or []
+    parts = {k: [leg for leg in legs if leg.startswith(k + " ")] for k in ("fork", "web", "server")}
+    whole = ["packages"] + [f"{k} {i}/{len(p)}" for k, p in parts.items() for i in range(1, max(len(p), 1) + 1)]
+    if sorted(legs) != sorted(whole):
+        problems.append(f"{WINDOWS_FILE}/test: the legs are not packages and every part of fork, web and server: {legs}")
     # Fork tests (merge path, release) must not depend on upstream's Windows lane.
     if re.search(r"(?<!fork-)windows-tests\.yml", tests_text):
         problems.append("fork-tests.yml: names upstream's windows-tests.yml")
@@ -5570,6 +5715,10 @@ for label, mutate in {
     "a step renamed": lambda w, r, t, x, tr: w["jobs"]["test"]["steps"][0].__setitem__("name", "Clone"),
     "a recorded upstream step the copy lacks": lambda w, r, t, x, tr: r[WINDOWS_UPSTREAM]["test"]["steps"].append(
         {"name": "New"}),
+    "a part of the fork's own tests dropped": lambda w, r, t, x, tr: w["jobs"]["test"]["strategy"]["matrix"][
+        "leg"].remove("fork 2/3"),
+    "the packages leg dropped": lambda w, r, t, x, tr: w["jobs"]["test"]["strategy"]["matrix"]["leg"].remove(
+        "packages"),
     "no record": lambda w, r, t, x, tr: r.clear(),
     "continue-on-error": lambda w, r, t, x, tr: w["jobs"]["test"].__setitem__("continue-on-error", True),
     "no drift job": lambda w, r, t, x, tr: w["jobs"].pop("drift"),
@@ -5602,8 +5751,10 @@ def rendered(text, ctx):
     return re.sub(r"\$\{\{(.*?)\}\}", part, str(text), flags=re.S)
 
 
-def tests_run(event, run_id, pr=None, ref=None):
+def tests_run(event, run_id, pr=None, ref=None, label=None):
     payload = {"pull_request": {"number": pr}} if pr else {}
+    if label:
+        payload.update(action="labeled", label={"name": label})
     return {"github": {"event_name": event, "run_id": run_id, "sha": "a" * 40, "ref": "refs/heads/main",
                        "event": payload}, "inputs": {"ref": ref} if ref is not None else {}}
 
@@ -5614,6 +5765,10 @@ TESTS_RUNS = [
     ("pull request #7, first push", tests_run("pull_request", 100, pr=7), True),
     ("pull request #7, next push", tests_run("pull_request", 101, pr=7), True),
     ("pull request #8", tests_run("pull_request", 102, pr=8), True),
+    # #1858: fork:merge-ready starts the full run (it cancels the cheap one); another label's run runs nothing and must
+    # cancel nothing.
+    ("pull request #7, fork:merge-ready added", tests_run("pull_request", 103, pr=7, label="fork:merge-ready"), True),
+    ("pull request #7, another label added", tests_run("pull_request", 104, pr=7, label="size:L"), False),
     ("a push to main", tests_run("push", 200), False),
     ("a second push run of that commit", tests_run("push", 201), False),
     ("a dispatch with ref=main (merge train, release mode)", tests_run("workflow_dispatch", 300, ref="main"), False),
@@ -5638,8 +5793,9 @@ def tests_concurrency_problems(wf):
         if got != cancels:
             problems.append(f"fork-tests.yml: {label} {'cancels' if got else 'does not cancel'} an older run of its group")
     pr = [label for label, _, cancels in TESTS_RUNS if cancels]
-    if groups[pr[0]] != groups[pr[1]]:
-        problems.append("fork-tests.yml: two pushes of one pull request are in different groups (nothing cancels)")
+    if groups[pr[0]] != groups[pr[1]] or groups[pr[0]] != groups[pr[3]]:
+        problems.append("fork-tests.yml: two pushes (or a push and the merge-ready label) of one pull request are in "
+                        "different groups (nothing cancels)")
     if groups[pr[0]] == groups[pr[2]]:
         problems.append("fork-tests.yml: two pull requests share a group (one cancels the other)")
     for label, _, cancels in TESTS_RUNS:
@@ -5661,6 +5817,9 @@ for label, conc in {
         "group": "fork-tests-${{ github.event.pull_request.number || github.run_id }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"},
     "one group for every run": {"group": "fork-tests", "cancel-in-progress": False},
+    "the group before #1858 (another label's run cancels the pull request's run)": {
+        "group": "fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' && !inputs.ref }}"},
     "cancel-in-progress always": {
         "group": "fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
         "cancel-in-progress": True},
@@ -5675,6 +5834,96 @@ for label, conc in {
         wf["concurrency"] = conc
     check(f"tests-concurrency: {label} fails", bool(tests_concurrency_problems(wf)))
 
+# --- label-run (#1858) ---------------------------------------------------------------------------
+# fork-tests.yml also starts on `labeled`: adding fork:merge-ready starts the full run. A `labeled` run for any other
+# label must run nothing and report no fork-ci-result: a job skipped by its if: counts as passed for a required check,
+# and the newest check run of a name is the one that counts, so a skipped fork-ci-result would turn a red head green.
+# So `changes` skips, every job that needs it skips (one whose if: has a status function, which GitHub then does not
+# AND with success(), says so itself: needs.changes.result), and fork_ci_result skips under a name that is an expression
+# (GitHub lists a skipped job by the raw text) and renders as another name too. A push and the merge-ready label
+# start changes and fork_ci_result, under its own name.
+LABEL_TYPES = ["opened", "synchronize", "reopened", "labeled"]
+STATUS_FN = re.compile(r"\b(?:success|failure|cancelled|always)\(\s*\)")
+
+
+def label_ctx(action, label=None):
+    event = {"action": action, "pull_request": {"number": 7, "head": {"repo": {"full_name": "o/r"}}}}
+    if label:
+        event["label"] = {"name": label}
+    return {"github": {"event_name": "pull_request", "repository": "o/r", "repository_id": HOME_ID, "event": event}, "inputs": {}}
+
+
+def started(wf, ctx):
+    """{job: True when GitHub starts it}, every job counted as passing once it ran. ValueError: an if: that cannot be
+    evaluated, or a needs cycle."""
+    jobs, out = wf.get("jobs") or {}, {}
+    while len(out) < len(jobs):
+        ready = [j for j, job in jobs.items() if j not in out
+                 and all(n in out for n in ([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs") or []))]
+        if not ready:
+            raise ValueError("a needs cycle")
+        for j in ready:
+            needs = jobs[j].get("needs") or []
+            needs = [needs] if isinstance(needs, str) else needs
+            passed = all(out[n] for n in needs)
+            c = {**ctx, "status": "success" if passed else "skipped",
+                 "needs": {n: {"result": "success" if out[n] else "skipped", "outputs": {}} for n in needs}}
+            expr = expression(jobs[j].get("if", "true"))
+            out[j] = bool(gh_eval(expr, c)) and (passed or bool(STATUS_FN.search(expr)))
+    return out
+
+
+def label_run_problems(wf):
+    on = wf.get(True, wf.get("on")) or {}
+    problems = []
+    if ((on.get("pull_request") or {}) if isinstance(on, dict) else {}).get("types") != LABEL_TYPES:
+        problems.append(f"fork-tests.yml: pull_request types are not exactly {LABEL_TYPES}")
+    result = (wf.get("jobs") or {}).get("fork_ci_result") or {}
+    for label, ctx, quiet in (("another label added", label_ctx("labeled", "size:L"), True),
+                              ("fork:merge-ready added", label_ctx("labeled", "fork:merge-ready"), False),
+                              ("a push", label_ctx("synchronize"), False)):
+        try:
+            ran = sorted(j for j, yes in started(wf, ctx).items() if yes)
+            name = rendered(result.get("name", "fork_ci_result"), ctx)
+        except ValueError as e:
+            return problems + [f"fork-tests.yml: cannot be evaluated ({e})"]
+        if quiet and ran:
+            problems.append(f"fork-tests.yml: {label} starts {', '.join(ran)} (it must start nothing)")
+        if quiet and ("${{" not in str(result.get("name")) or name == "fork-ci-result"):
+            problems.append(f"fork-tests.yml: on {label}, fork_ci_result's name is no expression that renders as "
+                            "another name (skipped, it would report a passed fork-ci-result)")
+        if not quiet and ({"changes", "fork_ci_result"} - set(ran) or name != "fork-ci-result"):
+            problems.append(f"fork-tests.yml: {label} does not start changes and fork_ci_result named fork-ci-result")
+    return problems
+
+
+problems = label_run_problems(real.get("fork-tests.yml", {}))
+check("label-run: fork:merge-ready starts the full run; another label's run starts nothing and reports no "
+      "fork-ci-result", not problems, "; ".join(problems))
+
+
+def _set_if(job, text):
+    return lambda wf: wf["jobs"][job].__setitem__("if", text)
+
+
+for label, mutate in {
+    "no labeled trigger": lambda wf: wf[True].__setitem__("pull_request", None),
+    "changes without the label filter": _set_if("changes", "${{ " + PR_GUARD + " }}"),
+    "the test job without needs.changes.result": lambda wf: wf["jobs"]["test"].__setitem__(
+        "if", wf["jobs"]["test"]["if"].replace("needs.changes.result != 'skipped' && ", "")),
+    "fork_ci_result on always()": _set_if("fork_ci_result", "${{ always() }}"),
+    "fork_ci_result under a plain name": lambda wf: wf["jobs"]["fork_ci_result"].__setitem__("name", "fork-ci-result"),
+    "fork_ci_result's name an expression that renders as fork-ci-result": lambda wf: wf["jobs"]["fork_ci_result"]
+        .__setitem__("name", "${{ 'fork-ci-result' }}"),
+}.items():
+    wf = copy.deepcopy(real.get("fork-tests.yml", {}))
+    try:
+        mutate(wf)
+    except (KeyError, AttributeError):
+        check(f"label-run: {label} fails", False, "the mutant's shape is missing")
+        continue
+    check(f"label-run: {label} fails", bool(label_run_problems(wf)))
+
 # --- head-run (#1157) -----------------------------------------------------------------------------
 # A head run (workflow_dispatch with head=true, fork-kit/schedule-kick's heads) on a pull request's branch must never be
 # weaker than that pull request's own run, since its fork-ci-result lands on the same head: it tests the pull request's
@@ -5682,7 +5931,7 @@ for label, conc in {
 # the macOS lint, and checks the fork lines in upstream files on that merge commit (`workflows`, depth 2: its first
 # parent is the base). On main it is a release run of main's tip.
 HEAD_RUN_EXPR = "${{ inputs.head == true }}"
-SECRETS_IF = ("${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && "
+SECRETS_IF = ("${{ " + PR_GUARD + " && "
               "(inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}")
 # fork_ci_result lets `secrets` skip only in a release run: never in a head run on a pull request's branch, where
 # SECRETS_IF runs it (so a skip there is no reason to pass).
@@ -5799,9 +6048,10 @@ COPY_ENV = {"DEFAULT_SHA": "${{ github.sha }}", "HEAD_SHA": "${{ github.event.pu
 
 
 def checks_run(action, outside=False, changes=None):
-    pr = {"head": {"repo": {"full_name": "other/repo" if outside else "owner/repo"}}}
+    pr = {"head": {"repo": {"full_name": "other/repo" if outside else HOME_REPO}}}
     event = {"action": action, "pull_request": pr, **({"changes": changes} if changes is not None else {})}
-    return {"github": {"event_name": "pull_request_target", "repository": "owner/repo", "event": event}}
+    return {"github": {"event_name": "pull_request_target", "repository": HOME_REPO, "repository_id": HOME_ID,
+                       "event": event}}
 
 
 BASE_CHANGE = {"base": {"ref": {"from": "side"}, "sha": {"from": "c" * 40}}}

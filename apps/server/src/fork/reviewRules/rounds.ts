@@ -2,7 +2,7 @@
  * Port of review_judge.judge_rounds (fork-ci/actions/pr-queue), held to the shared vectors. The problem texts match
  * the gate's word for word, so T3 and the check summary say the same thing.
  */
-import { lensKey } from "./lensComment.ts";
+import { hasMarker, lensKey } from "./lensComment.ts";
 import { fold, readFindings, type FindingKind } from "./findings.ts";
 import { ReviewPlanError, type ReviewBlock, type ReviewPlan } from "./plan.ts";
 import { byCodePoint, digitValue, repr, split, stripChars } from "./pyText.ts";
@@ -33,22 +33,54 @@ export function roundMarker(name: string): number {
 }
 
 /**
- * The round the lens headers say. history: [lens name, sha or null] of every lens header that counts; changeOf(sha):
- * what the pull request changes at that commit (without it each different sha is one change).
+ * One read of the history: [lens name, sha or null], or with its body as a third item (null: not read, an edited,
+ * hidden or unread post). Without a body its findings are unknown.
  */
-function reviewRound(
-  history: ReadonlyArray<readonly [string, string | null]>,
+export type HistoryRead =
+  | readonly [string, string | null]
+  | readonly [string, string | null, string | null];
+
+/**
+ * review_judge.opens_round: the read makes the read after it a fix round. A blocker or major, or findings that cannot
+ * be read (no body, no findings section): unknown counts more rounds, never fewer.
+ */
+function opensRound(read: HistoryRead): boolean {
+  const body = read.length > 2 ? read[2] : null;
+  if (body === null || body === undefined) return true;
+  const [said, section] = readFindings(body);
+  return said.length > 0 || !section;
+}
+
+/**
+ * review_judge.fix_rounds: [fix rounds, reads]. A read counts only when the round before it had a blocker or major
+ * (or unknown findings); a round marker above the reads (a deleted read) makes every read count, and the marker.
+ * changeOf(sha): the pull request's own change at that commit; without it each different sha is one change.
+ */
+function fixRounds(
+  history: ReadonlyArray<HistoryRead>,
   changeOf: (sha: string) => string = (sha) => sha,
-): number {
-  const changes = new Set(history.flatMap(([, sha]) => (sha ? [changeOf(sha.toLowerCase())] : [])));
-  return history.reduce((most, [name]) => Math.max(most, roundMarker(name)), changes.size);
+): readonly [number, number] {
+  const opens = new Map<string, boolean>();
+  for (const read of history) {
+    const sha = read[1];
+    if (!sha) continue;
+    const change = changeOf(sha.toLowerCase());
+    opens.set(change, (opens.get(change) ?? false) || opensRound(read));
+  }
+  const marker = history.reduce((most, [name]) => Math.max(most, roundMarker(name)), 0);
+  if (marker > opens.size) return [marker, opens.size];
+  const before = [...opens.values()].slice(0, -1);
+  return [(opens.size > 0 ? 1 : 0) + before.filter(Boolean).length, opens.size];
 }
 
 export interface Rounds {
+  /** The fix rounds (fixRounds). */
   readonly round: number;
+  /** How many different changes the lens headers read; more than `round`: some reads are no fix round. */
+  readonly reads: number;
   /** The approach lens is required (round >= rounds.approach_at, not null, and no person decided). */
   readonly approach: boolean;
-  /** round > rounds.max and no person decided. */
+  /** round > rounds.max and no person decided: planning only, it holds nothing (owner 12-13). */
   readonly overCap: boolean;
   /** [lens key, kind, line] of every blocker or major no later round or person cleared. */
   readonly findings: ReadonlyArray<[string, FindingKind, string]>;
@@ -76,29 +108,17 @@ export function personWay(review: ReviewBlock, prefix = "override for head"): st
  */
 export function judgeRounds(
   review: ReviewBlock,
-  history: ReadonlyArray<readonly [string, string | null]>,
+  history: ReadonlyArray<HistoryRead>,
   reports: Readonly<Record<string, readonly [EntryHow, string]>>,
   decided = false,
   changeOf?: (sha: string) => string,
   prefix = "override for head",
 ): Rounds {
-  const n = reviewRound(history, changeOf);
+  const [n, reads] = fixRounds(history, changeOf);
   const cap = review.rounds.max;
-  const overCap = n > cap && !decided;
+  const overCap = n > cap && !decided; // planning only: it holds nothing (owner 12-13)
   const way = personWay(review, prefix);
   const problems: string[] = [];
-  if (overCap) {
-    problems.push(
-      `review round ${n} is past the cap of ${cap} rounds (issue #100): no more rounds; a person decides: close the ` +
-        `pull request, or ${way}` +
-        ((review.override_authors ?? []).length === 0
-          ? ""
-          : ". A person's override alone is enough" +
-            (review.rounds.approach_at === null
-              ? ""
-              : ", also for a required approach lens that never posted")),
-    );
-  }
   const found: Array<[string, FindingKind, string]> = [];
   if (review.findings) {
     for (const key of Object.keys(reports).sort(byCodePoint)) {
@@ -111,7 +131,9 @@ export function judgeRounds(
         );
         continue;
       }
-      const [said, section] = readFindings(body);
+      // a loose comment without the lens marker reads as reportProblem read it to hold the head (held): its title
+      // line and its `not safe to merge` prose are findings too, so an agent's override clears none of them
+      const [said, section] = readFindings(body, how === LOOSE && !hasMarker(body));
       for (const [kind, line] of said) found.push([key, kind, line]);
       if (how === REPORT && said.length === 0 && !section) {
         problems.push(
@@ -122,10 +144,7 @@ export function judgeRounds(
       }
     }
     for (const [key, kind, line] of found) {
-      const again =
-        n >= cap
-          ? `this is round ${n} of ${cap}: no more rounds; a person decides: close the pull request, or ${way}`
-          : `fix it, and lens ${key} posts a new report on the fixed head with no blocker or major (\`major: none\`); or ${way}`;
+      const again = `fix it, and lens ${key} posts a new report on the fixed head with no blocker or major (\`major: none\`); or ${way}`;
       problems.push(
         `lens ${key} reported a ${kind} that no later round cleared (issue #99): ${repr(line)}; ${again}`,
       );
@@ -133,6 +152,7 @@ export function judgeRounds(
   }
   return {
     round: n,
+    reads,
     approach: review.rounds.approach_at !== null && n >= review.rounds.approach_at && !decided,
     overCap,
     findings: found,
@@ -141,14 +161,11 @@ export function judgeRounds(
 }
 
 /**
- * The problems of `rounds` that are neither the cap nor an open finding: a lens report the gate cannot judge (it reads
- * nothing, or has no findings section). judgeRounds lists the cap first and the findings last.
+ * The problems of `rounds` that are not an open finding: a lens report the gate cannot judge (it reads nothing, or has
+ * no findings section). judgeRounds lists the findings last.
  */
 export function unjudgedProblems(rounds: Rounds): ReadonlyArray<string> {
-  return rounds.problems.slice(
-    rounds.overCap ? 1 : 0,
-    rounds.problems.length - rounds.findings.length,
-  );
+  return rounds.problems.slice(0, rounds.problems.length - rounds.findings.length);
 }
 
 /**
@@ -168,6 +185,9 @@ function approachLensOf(review: ReviewBlock): string {
 /** One line for the check summary. */
 export function roundsText(review: ReviewBlock, rounds: Rounds): string {
   let said = `round ${rounds.round} of ${review.rounds.max}`;
+  if (rounds.reads > rounds.round) {
+    said += ` (${rounds.reads} reads: a read after a round with no blocker or major is no round)`;
+  }
   if (rounds.approach) {
     said += `, approach lens ${approachLensOf(review)} required from round ${review.rounds.approach_at}`;
   }
