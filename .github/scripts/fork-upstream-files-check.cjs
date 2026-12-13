@@ -37,7 +37,8 @@ function findUpstreamFileChanges(listed, changed, { atBase, atHead }) {
     if (base === undefined) {
       reasons.push(
         `${file}: listed, but main does not have it (upstream moved or removed it?). Update the ` +
-          "list in .github/workflows/fork-checks.yml; only the owner may do that.",
+          "list in .github/workflows/fork-checks.yml (a guard file: the merge gate requires its " +
+          "critical review).",
       );
       continue;
     }
@@ -45,7 +46,8 @@ function findUpstreamFileChanges(listed, changed, { atBase, atHead }) {
     if (base.split(" ")[1] !== "blob") {
       reasons.push(
         `${file}: listed, but on main it is not a file. List files only, in ` +
-          ".github/workflows/fork-checks.yml; only the owner may do that.",
+          ".github/workflows/fork-checks.yml (a guard file: the merge gate requires its critical " +
+          "review).",
       );
       continue;
     }
@@ -92,8 +94,10 @@ function main(argv) {
   for (const reason of reasons) console.error(`- ${reason}`);
   console.error(
     "Put the change in a file of the fork's own (its own layer, toolkit or budget file). If this " +
-      "branch sits on an older main, rebase it onto main first. Only the owner may change these " +
-      "files: the check stays red, and the owner merges past it.",
+      "branch sits on an older main, rebase it onto main first. These files change only through " +
+      "fork-follow's rebase onto upstream; to let the fork edit one, first take it off the list in " +
+      ".github/workflows/fork-checks.yml, in a pull request of its own (a guard file: the merge " +
+      "gate requires its critical review).",
   );
   return 1;
 }

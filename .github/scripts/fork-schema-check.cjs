@@ -1,7 +1,7 @@
 // Refuses fork changes to the database schema: T3 has no down-migrations, so a fork migration
-// strands installs that return to upstream. Refused: schema code and anything that changes what its
-// imports resolve to, a PR copy of this check or .gitattributes, and branches holding commits
-// already on the base. Files are read as git blobs. Usage: fork-schema-check.cjs <base> <head>.
+// strands installs that return to upstream. Refused: schema code, anything that changes what its
+// imports resolve to, and branches holding commits already on the base. Guard file edits (CHECK_FILES,
+// .gitattributes) pass, listed for the merge gate's review. Usage: fork-schema-check.cjs <base> <head>.
 
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
@@ -14,10 +14,12 @@ const SCHEMA_ROOTS = [
   /^apps\/server\/src\/persistence\/reconcileV2PreviewMigration\.ts$/,
 ];
 
-// The check's own files. Changing them would let a PR judge itself, so it is never allowed.
-const CHECK_SCRIPT = ".github/scripts/fork-schema-check.cjs";
+// The check's own files. A PR's copy of them never judges that PR (fork-checks.yml runs main's copy,
+// on pull_request_target), so an edit of them passes here, listed as a guard file. The merge gate's
+// "gate" rule (.github/fork-pr-queue.json) then requires its lenses, so no edit weakens the check
+// unread. That rule's paths must list every file here (the test pins it).
 const CHECK_FILES = [
-  CHECK_SCRIPT,
+  ".github/scripts/fork-schema-check.cjs",
   ".github/scripts/fork-schema-check.test.cjs",
   ".github/workflows/fork-checks.yml",
   ".github/scripts/fork-upstream-files-check.cjs",
@@ -769,12 +771,26 @@ function resolveFile(tree, file) {
   return candidates.find((candidate) => tree.has(candidate));
 }
 
+const isGuardFile = (file) => CHECK_FILES.includes(file) || GITATTRIBUTES.test(file);
+
+/**
+ * The guard files the branch really changes: not main's copy, and not main's older copy that commits
+ * already on main left (those only need the rebase findSchemaChanges asks for).
+ */
+function guardFileChanges(changes, { staleCommits = 0 } = {}) {
+  return changes
+    .filter((change) => isGuardFile(change.path) && !change.sameAsBase)
+    .filter((change) => !(staleCommits > 0 && change.fromOldMain))
+    .map((change) => change.path);
+}
+
 /**
  * One reason per refused file. `changes`: one entry per path changed since the merge-base, with its
  * `before`/`after` texts (undefined when absent), `sameAsBase` (equals the base's copy) and
  * `fromOldMain` (a commit already on main left it). `staleCommits`: commits the base holds rebased.
+ * A guard file's own edit is not refused (guardFileChanges lists it).
  */
-function findSchemaChanges(changes, { closure, baseHasCheck, staleCommits = 0 }) {
+function findSchemaChanges(changes, { closure, staleCommits = 0 }) {
   const reasons = [];
   if (staleCommits > 0) {
     reasons.push(
@@ -782,33 +798,15 @@ function findSchemaChanges(changes, { closure, baseHasCheck, staleCommits = 0 })
         "or it copies main's commits), so rebase it onto main.",
     );
   }
-  const also = staleCommits > 0 ? " (also rebase onto main)" : "";
   for (const change of changes) {
     const file = change.path;
-    const guarded = CHECK_FILES.includes(file) || GITATTRIBUTES.test(file);
-    // The branch carries main's copy (e.g. it branched before main was rebased): nothing to judge.
-    if (guarded && change.sameAsBase) continue;
-    // Main's own older copy, carried by commits already on main: only the rebase is needed.
-    if (guarded && staleCommits > 0 && change.fromOldMain) {
-      reasons.push(
-        `${file}: differs from main's copy, because this branch needs a rebase onto main.`,
-      );
-      continue;
-    }
-    if (CHECK_FILES.includes(file)) {
-      if (baseHasCheck) {
+    if (isGuardFile(file)) {
+      // Main's own older copy, carried by commits already on main: only the rebase is needed.
+      if (!change.sameAsBase && staleCommits > 0 && change.fromOldMain) {
         reasons.push(
-          `${file}: changes the schema check itself. Only the owner may do that: the check stays ` +
-            `red, and the owner merges past it${also}.`,
+          `${file}: differs from main's copy, because this branch needs a rebase onto main.`,
         );
       }
-      continue;
-    }
-    if (GITATTRIBUTES.test(file)) {
-      reasons.push(
-        `${file}: changes how git treats files, which can hide changes from review. Only the ` +
-          `owner may do that${also}.`,
-      );
       continue;
     }
     if (SCHEMA_ROOTS.some((pattern) => pattern.test(file)) || closure.has(file)) {
@@ -878,10 +876,6 @@ const blobCache = new Map();
 function readBlob(sha) {
   if (!blobCache.has(sha)) blobCache.set(sha, git(["cat-file", "blob", sha]));
   return blobCache.get(sha);
-}
-
-function treeHas(rev, file) {
-  return blobAt(rev, file) !== undefined;
 }
 
 /** The blob id of `file` in `rev`, or undefined when absent. */
@@ -981,7 +975,6 @@ function main(argv) {
   );
   // Only shipped source is searched for statements, so only its texts are read.
   const text = (entry, sha) => (sha && isShippedSource(entry.path) ? readBlob(sha) : undefined);
-  const guarded = (file) => CHECK_FILES.includes(file) || GITATTRIBUTES.test(file);
   const stale = staleCommits(mergeBase, base, head);
   // A guarded file's copy that one of those commits left: main's older copy, not a branch edit.
   const fromOldMain = (entry) => stale.some((sha) => blobAt(sha, entry.path) === entry.newBlob);
@@ -989,19 +982,14 @@ function main(argv) {
     path: entry.path,
     before: text(entry, entry.oldBlob),
     after: text(entry, entry.newBlob),
-    sameAsBase: guarded(entry.path) ? blobAt(base, entry.path) === entry.newBlob : undefined,
-    fromOldMain: guarded(entry.path) && stale.length > 0 ? fromOldMain(entry) : undefined,
+    sameAsBase: isGuardFile(entry.path) ? blobAt(base, entry.path) === entry.newBlob : undefined,
+    fromOldMain: isGuardFile(entry.path) && stale.length > 0 ? fromOldMain(entry) : undefined,
   }));
   const judged = compareTrees(readTree(mergeBase), readTree(head));
   const { closure, outside } = judged;
   const reasons = [...judged.reasons];
-  reasons.push(
-    ...findSchemaChanges(changes, {
-      closure,
-      baseHasCheck: treeHas(base, CHECK_SCRIPT),
-      staleCommits: stale.length,
-    }),
-  );
+  reasons.push(...findSchemaChanges(changes, { closure, staleCommits: stale.length }));
+  const guardFiles = guardFileChanges(changes, { staleCommits: stale.length });
   console.log(
     `Schema code: ${closure.size} guarded files. Imports from outside this repository (their ` +
       `dependency specs are guarded, their code is not): ${outside.join(", ") || "none"}.`,
@@ -1012,6 +1000,13 @@ function main(argv) {
         "branch's doing; the check needs teaching, the branch needs no change):",
     );
     for (const reason of judged.known) console.log(`- ${reason}`);
+  }
+  if (guardFiles.length > 0) {
+    console.log(
+      "Guard files changed: the merge gate requires their critical review (the gate rule of " +
+        ".github/fork-pr-queue.json). This check ran main's copy, never this branch's:",
+    );
+    for (const file of guardFiles) console.log(`- ${file}`);
   }
   if (reasons.length === 0) {
     console.log(`No database schema changes (${changes.length} changed files checked).`);
@@ -1025,6 +1020,7 @@ function main(argv) {
 module.exports = {
   compareTrees,
   findSchemaChanges,
+  guardFileChanges,
   lex,
   parseRawDiff,
   schemaClosure,
