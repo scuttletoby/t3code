@@ -784,7 +784,8 @@ function lensPrompt(
     "If lens_report refuses, fix what it names and call it again; if it cannot be fixed, post nothing and say " +
       "why in your answer.",
     "Write one line per finding, starting `blocker:`, `major:` or `minor:`; write `blocker: none` and " +
-      "`major: none` when there is none.",
+      "`major: none` when there is none. Recap an earlier round without the words blocker or major " +
+      "(`round 2, fixed: <what>`): the gate reads `major 1: fixed` as an open major.",
     `Keep each report under ${rules.reportMaxChars} characters.`,
     "If a head is not the one above when you read it, report nothing for it and say so in your answer.",
   ];
