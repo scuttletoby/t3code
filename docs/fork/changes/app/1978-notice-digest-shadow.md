@@ -1,0 +1,5 @@
+- Change: The server counts, beside the wakes T3 starts for notices, the wakes a digest would start (routine watch, child and recovery notices held per orchestrator role or thread, grouped by project, task and revision; immediate ones at once), in `<stateDir>/notice-digest-shadow.json`; it holds and delivers nothing ([notice digest](../../notice-digest.md)).
+- Why: Each routine notice can wake an orchestrator for a whole turn; the shadow measures what one wake per decision would save before delivery switches.
+- Setting: none
+- Default: always (counting only)
+- PR: [#1978](https://github.com/scuttletoby/t3code/pull/1978)
