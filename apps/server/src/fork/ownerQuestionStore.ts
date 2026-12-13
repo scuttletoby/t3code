@@ -252,15 +252,32 @@ export const make = Effect.fn("OwnerQuestionStore.make")(function* (options: {
   });
 });
 
+/** One store per folder in this process: two stores over one folder would mean two locks. */
+const shared = new Map<string, OwnerQuestionStore["Service"]>();
+
 /**
- * Over `<stateDir>/owner-questions`. Build it once per server (provide this same layer value
- * everywhere it is needed): two stores over one folder would mean two locks.
+ * The one store over `<stateDir>/owner-questions` in this process. The providers' question seats
+ * (roleQuestionSeat.ts) and {@link layer} all get this store, so they share its lock.
  */
+export const forStateDir = Effect.fn("OwnerQuestionStore.forStateDir")(function* (
+  stateDir: string,
+) {
+  const path = yield* Path.Path;
+  const directory = path.join(stateDir, OWNER_QUESTIONS_DIRECTORY);
+  const known = shared.get(directory);
+  if (known !== undefined) return known;
+  const store = yield* make({ directory });
+  // Read again: another caller may have made the folder's store while this one was made.
+  const first = shared.get(directory) ?? store;
+  shared.set(directory, first);
+  return first;
+});
+
+/** Over `<stateDir>/owner-questions`: the process's one store there ({@link forStateDir}). */
 export const layer = Layer.effect(
   OwnerQuestionStore,
   Effect.gen(function* () {
     const config = yield* ServerConfig;
-    const path = yield* Path.Path;
-    return yield* make({ directory: path.join(config.stateDir, OWNER_QUESTIONS_DIRECTORY) });
+    return yield* forStateDir(config.stateDir);
   }),
 );

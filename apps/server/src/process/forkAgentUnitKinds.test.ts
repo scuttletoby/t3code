@@ -63,6 +63,9 @@ const withScope = <A, E>(
         }),
     });
     const fileSystem = yield* FileSystem.FileSystem;
+    // The scope names cgroup files with this system's separator, "\\" on Windows.
+    const inCgroupRoot = (path: string) =>
+      path.replaceAll("\\", "/").replace("/sys/fs/cgroup", cgroupRoot);
     const { stateDir } = yield* ServerConfig.ServerConfig;
     const scope = yield* make.pipe(
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: false }),
@@ -77,11 +80,10 @@ const withScope = <A, E>(
         readFileString: (path, encoding) =>
           path === "/proc/meminfo"
             ? Effect.succeed("MemTotal:       16384 kB\nSwapTotal:      2097152 kB\n")
-            : fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding),
-        readDirectory: (path, options) =>
-          fileSystem.readDirectory(path.replace("/sys/fs/cgroup", cgroupRoot), options),
+            : fileSystem.readFileString(inCgroupRoot(path), encoding),
+        readDirectory: (path, options) => fileSystem.readDirectory(inCgroupRoot(path), options),
         writeFileString: (path, data, options) =>
-          fileSystem.writeFileString(path.replace("/sys/fs/cgroup", cgroupRoot), data, options),
+          fileSystem.writeFileString(inCgroupRoot(path), data, options),
       }),
     );
     return yield* body({ scope, stateDir, cgroupRoot }).pipe(
