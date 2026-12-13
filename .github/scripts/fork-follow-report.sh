@@ -13,7 +13,7 @@
 # GUARD_ATTEMPT (the run attempt the guard passed in), RUN_ATTEMPT, PLAN_RESULT, RELEASE_RESULT,
 # ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
 # newer upstream tag the plan step stopped on; empty when it did not stop) and UPSTREAM_COMMIT (its
-# commit), DROPPED, DISABLED,
+# commit), DROPPED, SERIES_REF (the prepared branch the plan took as the candidate, if any), DISABLED,
 # CANCELLED, FINISHED, UNREGISTERED, UNREGISTERED_OLD (from the workflow sweeps), SWEEP_RESULT,
 # REPORTS (directory of the jobs' reason files), ORIGIN (git URL of this fork, default GitHub).
 # Summary to $GITHUB_STEP_SUMMARY, else stdout.
@@ -161,7 +161,11 @@ conflicts="$(grep -oE '<!-- fork-follow-conflicts: [0-9a-f]+ -->' <<< "$reasons"
 case "$ACTION" in
   none) what="Nothing to do: the series is released${RELEASED_TAG:+ as $RELEASED_TAG}." ;;
   release) what="Release the series on ${BASE_TAG:-?} as it is." ;;
-  rebase) what="Rebase the series from ${PREVIOUS_TAG:-?} onto ${BASE_TAG:-?}, release it, then move \`$SERIES_BRANCH\`." ;;
+  rebase) if [[ -n "${SERIES_REF:-}" ]]; then
+            what="Bring the prepared series \`$SERIES_REF\` up to date, release it on ${BASE_TAG:-?}, then move \`$SERIES_BRANCH\` (on ${PREVIOUS_TAG:-?}) to it."
+          else
+            what="Rebase the series from ${PREVIOUS_TAG:-?} onto ${BASE_TAG:-?}, release it, then move \`$SERIES_BRANCH\`."
+          fi ;;
   advance) what="Move \`$SERIES_BRANCH\` onto ${BASE_TAG:-?}: ${RELEASED_TAG:-?} already has the rebased series." ;;
   stage) what="Push the candidate on ${BASE_TAG:-?}; its release needs its own workflow files." ;;
   *) if [[ "${GUARD_RESULT:-success}" != success ]]; then

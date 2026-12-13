@@ -56,9 +56,16 @@ name: Fork follow upstream
 # fork-follow-push.sh; the release workflow gets the signing secrets by name and never this token.
 # If a rule protects the series branch, the token's user must be allowed to bypass it.
 #
-# A conflict is resolved by hand: rebase the series branch onto the new upstream tag, resolve, test,
-# push it with --force-with-lease, then start this workflow once: it releases the series and disables
-# the upstream workflows that push started (the plan's report has the commands). The stopped run
+# A conflict is resolved by hand, on a branch of its own; only this workflow moves the series branch.
+# Rebase a copy of the series onto the new upstream tag, resolve, test, push that branch, then start
+# this workflow once with it as the input series_ref (the plan's report has the commands). The plan
+# takes that branch as the candidate, adds the commits the series gained meanwhile (a conflict there
+# stops it, nothing moved), and the run goes on as after a rebase: test, build, publish, keep the old
+# series as a tag, move the series branch with a lease. A commit merged while it ran makes the move
+# fail; start it again with the same input, also after a run that stopped anywhere else: a prepared
+# series is tested and released anew each time, never moved to on the word of an existing release tag.
+# A branch that has landed is skipped, a missing one refused.
+# Nothing of the branch runs in the plan job, which holds the push token. The stopped run
 # keeps the upstream tag's commit as refs/fork-follow/upstream/<tag> (not a branch: no workflow or
 # pull request can use it) when its report says so: fetch it first, so the push sends only the
 # series' own commits.
@@ -66,6 +73,11 @@ on:
   schedule:
     - cron: "23 6 * * *"
   workflow_dispatch:
+    inputs:
+      series_ref:
+        description: A branch of this fork with the series rebased by hand, to bring up to date, test, release and land. Empty to follow upstream as usual.
+        type: string
+        default: ""
 
 concurrency:
   group: fork-follow
@@ -207,6 +219,7 @@ jobs:
       dropped: ${{ steps.plan.outputs.dropped }}
       own_workflows: ${{ steps.plan.outputs.own_workflows }}
       new_workflows: ${{ steps.plan.outputs.new_workflows }}
+      series_ref: ${{ steps.plan.outputs.series_ref }}
       # Only when the plan step stopped: a later failed step leaves no rebase by hand to report.
       upstream_tag: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_tag || '' }}
       upstream_commit: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_commit || '' }}
@@ -293,6 +306,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_SHA: ${{ github.sha }}
           FORK_FOLLOW_CHANNEL: ${{ vars.FORK_FOLLOW_CHANNEL || 'nightly' }}
+          SERIES_REF: ${{ inputs.series_ref }}
           REPORT: ${{ runner.temp }}/reports/plan.md
         run: |
           set -euo pipefail
@@ -522,8 +536,8 @@ jobs:
           REPORT: ${{ runner.temp }}/reports/advance-before.md
         run: bash .github/scripts/fork-workflows.sh
 
-      # Refuses if the branch moved since the plan (a fork PR merged meanwhile); the next run
-      # rebases again with that change. A re-run after a successful move finds it done.
+      # Refuses if the branch moved since the plan (a fork PR merged meanwhile); the next run, started
+      # the same way, brings that change in. A re-run after a successful move finds it done.
       - name: Move the series branch to the released commit
         env:
           FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}
@@ -679,6 +693,7 @@ jobs:
           UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
           UPSTREAM_COMMIT: ${{ needs.plan.outputs.upstream_commit }}
           DROPPED: ${{ needs.plan.outputs.dropped }}
+          SERIES_REF: ${{ needs.plan.outputs.series_ref }}
           DISABLED: ${{ needs.plan.outputs.disabled }},${{ needs.advance.outputs.disabled }},${{ steps.sweep.outputs.disabled }}
           CANCELLED: ${{ needs.plan.outputs.cancelled }},${{ needs.advance.outputs.cancelled }},${{ steps.sweep.outputs.cancelled }}
           FINISHED: ${{ steps.sweep.outputs.finished }}

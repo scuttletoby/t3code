@@ -392,7 +392,14 @@ ones of the first patch that stopped. Then:
    list (or, once pushed, with a list-only pull request to main).
 4. Run the pin tests before pushing:
    `vp test run packages/contracts/src/forkDefaults.test.ts packages/contracts/src/forkSettings.test.ts packages/shared/src/forkSettingsPatch.test.ts apps/server/src/serverSettings.forkDefaults.test.ts apps/server/src/serverSettings.forkSettings.test.ts apps/server/src/serverSettings.forkIntervals.test.ts apps/server/src/cloud/autoUpdateSettings.test.ts apps/server/src/cloud/autoUpdate.test.ts apps/web/src/forkRouteTree.test.ts`.
-5. Push with `--force-with-lease` and start fork-follow once, as its report says. When the report
+5. Push the rebased series as a branch of its own and start fork-follow once with it:
+   `gh workflow run fork-follow.yml -f series_ref=<branch>`. Never push it to main: the run does that.
+   It first adds every commit main has and the branch lacks (matched by author, date and subject; a
+   commit left out on purpose needs `git commit --allow-empty -C <commit>` on the branch), then
+   tests, releases, keeps the old main as the tag `fork-follow/pre-<upstream tag>-<old main>` and moves
+   main with a lease. On a conflict, a red test or a merge to main meanwhile, main stays where it was;
+   start it again with the same branch. The branch lands on the upstream tag it sits on; the next
+   daily run follows newer ones. When the report
    says the stopped run kept the new tag's commit as `refs/fork-follow/upstream/<tag>`, run
    `git fetch origin refs/fork-follow/upstream/<tag>` first: the push then sends only the series'
    own commits, not every upstream commit since the old base (one nightly can be too big for a
