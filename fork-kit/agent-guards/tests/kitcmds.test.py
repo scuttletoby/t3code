@@ -837,6 +837,63 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('FAILED: extra check (exit 1)', r.stdout)
 
+    # --push and the check record's fast parts (#1858) ------------------------------------------------------------
+
+    RECORD = {'version': 1, 'repo': 'o/r', 'workflow': '.github/workflows/fork-checks.yml', 'parts': {
+        'srcfast': {'inputs': ['^src/'], 'fast': True, 'command': 'fake-fast src'},
+        'toolsfast': {'inputs': ['^tools/'], 'fast': True, 'command': 'fake-fast tools'},
+        'slow': {'inputs': ['^src/'], 'command': 'fake-fast slow'}}}
+
+    def with_record(self, config=None, scripts=True, branch=True):
+        """main gets a check record config (and the action's scripts); with branch, a new branch off it changes src/."""
+        def add():
+            write(os.path.join(self.repo, kitcmds.CHECK_RECORD_CONFIG), json.dumps(config or self.RECORD))
+            for f in kitcmds.CHECK_RECORD_SCRIPTS if scripts else ():
+                write(os.path.join(self.repo, f), open(os.path.join(REPO_TOP, f)).read())
+            git('add', '-A', '.github', *(('fork-ci',) if scripts else ()), cwd=self.repo)
+            git('commit', '-q', '-m', 'check record', cwd=self.repo)
+        self.on_main(add)
+        if branch:
+            git('checkout', '-q', '-B', 'record-change', 'origin/main', cwd=self.repo)
+            self.commit({'src/b.ts': 'b2\n'})
+        self.fake('fake-fast', 'sys.exit(int(os.environ.get("FAKE_FAST", "0")))')
+        self.fake('vp', 'sys.exit(0)')
+
+    def test_push_runs_the_fast_parts_of_the_check_record_its_commits_reach(self):
+        self.with_record()
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.words('fake-fast'), [['src']], 'only the fast part the src/ change reaches')
+        self.assertTrue(all(c[1] == self.repo for c in self.calls('fake-fast')), 'run from the checkout\'s top')
+        self.assertIn('OK: fmt check, lint, fork checks, check record fast parts', r.stdout)
+        r = self.precheck('--push', env={'FAKE_FAST': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAILED: check record part srcfast (exit 1)', r.stdout)
+        self.assertNotIn('check record', self.precheck('--no-tests').stdout, 'only before a push')
+
+    def test_push_runs_every_fast_part_when_affected_cannot_answer(self):
+        # the branch still starts at the old main, which has no config: affected cannot read it, so nothing is skipped
+        self.with_record(branch=False)
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('note: check record: no answer from affected', r.stdout)
+        self.assertEqual(sorted(self.words('fake-fast')), [['src'], ['tools']])
+
+    def test_push_fails_when_the_base_has_the_config_but_not_the_action(self):
+        self.with_record(scripts=False)
+        r = self.precheck('--push')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('check_record.py is not in origin/main', r.stderr)
+        self.assertIn('FAILED: check record (not runnable)', r.stdout)
+        self.assertEqual(self.words('fake-fast'), [])
+
+    def test_this_repository_s_check_record_names_its_fast_parts_with_a_command(self):
+        with open(os.path.join(REPO_TOP, kitcmds.CHECK_RECORD_CONFIG)) as f:
+            parts = json.load(f)['parts']
+        self.assertTrue([n for n, p in parts.items() if p.get('fast') and p.get('command')])
+        for f in kitcmds.CHECK_RECORD_SCRIPTS:
+            self.assertTrue(os.path.isfile(os.path.join(REPO_TOP, f)), f)
+
     def test_the_agent_rules_name_the_push_check(self):
         with open(os.path.join(REPO_TOP, 'docs/fork/agent-rules.md')) as f:
             rules = f.read()

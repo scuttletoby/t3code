@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "enabled": true,
+  "repo": "scuttletoby/t3code",
+  "workflow": ".github/workflows/fork-tests.yml",
+  "max_age_hours": 24,
+  "fresh_events": ["schedule"],
+  "shared": [
+    "^package\\.json$",
+    "^pnpm-lock\\.yaml$",
+    "^pnpm-workspace\\.yaml$",
+    "^\\.npmrc$",
+    "^\\.node-version$",
+    "^\\.nvmrc$",
+    "^patches/"
+  ],
+  "producer": ["^\\.github/"],
+  "parts": {
+    "lint": {
+      "inputs": ["."],
+      "why": "vp check, knip and the generated-code checks read the whole tree, the fork's files too"
+    },
+    "tooling_map": {
+      "inputs": ["."],
+      "fast": true,
+      "command": "python3 -I .github/scripts/fork-tooling-select.py --check",
+      "why": "a step of Lint: the map is checked against every tracked file (git ls-files)"
+    },
+    "build": {
+      "inputs": [
+        "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
+        "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
+      ],
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
+    },
+    "test": {
+      "inputs": [
+        "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
+        "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
+      ],
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
+    },
+    "test_web": {
+      "inputs": [
+        "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
+        "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
+      ],
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
+    },
+    "test_server": {
+      "inputs": [
+        "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
+        "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
+      ],
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
+    },
+    "mobile_native": {
+      "inputs": [
+        "^(?!fork-ci/|fork-kit/|docs/fork/ci-tests/|docs/fork/seams/)",
+        "^fork-ci/actions/pr-queue/review\\.vectors\\.json$",
+        "^fork-ci/actions/pr-queue/testdata/lens-corpus\\.jsonl$",
+        "^fork-ci/actions/owner-questions/rule-cases\\.json$",
+        "(^|/)(package\\.json|pnpm-lock\\.yaml|pnpm-workspace\\.yaml|\\.npmrc|\\.nvmrc|\\.node-version)$",
+        "(^|/)(tsconfig[^/]*\\.json|vite\\.config\\.[^/]+|vitest\\.config\\.[^/]+|knip\\.jsonc?)$"
+      ],
+      "why": "every path but the fork-owned ones (.github/fork-owned-paths.txt and its NEVER list: no app job reads them)"
+    },
+    "workflows": {
+      "inputs": ["."],
+      "why": "the seam check reads every file the merge changes, and fork-ci-tests.cjs the change's file list"
+    },
+    "tooling_tests": {
+      "inputs": ["."],
+      "why": "fork-ci-tests.cjs reads the change's file list (the quarantine verdict); the kits' tests pin app files"
+    },
+    "secrets": {
+      "inputs": ["."],
+      "always": true,
+      "why": "every commit of the change, not only its tree"
+    }
+  }
+}
