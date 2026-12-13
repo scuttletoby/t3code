@@ -11,6 +11,7 @@ checkout of the fork.
 | [SKILL.md](SKILL.md)                               | the review skill: tiers, state question, order, rounds, minors, lenses, runners, posting     |
 | [REVIEW.md](REVIEW.md)                             | how a project adopts it: the review block, lens prompts, the gate, settings, adapter         |
 | [COMMENTS.md](COMMENTS.md)                         | the lens comment format, with examples checked against the gate's own parser                 |
+| [lens-post-format.md](lens-post-format.md)         | the short format the slot filler adds to every lens task (`lensPostFormat`)                  |
 | [review-kit.example.json](review-kit.example.json) | the kit settings (`.github/review-kit.json` in the project; optional)                        |
 | [lib/review_kit.py](lib/review_kit.py)             | `plan` (which lenses a change needs), `check` (how the gate reads a comment), `doc`, `merge` |
 | [lens-packet](lens-packet)                         | one Markdown file a lens reads first: PR, issues, diff, context, lens prompt, its rounds     |
