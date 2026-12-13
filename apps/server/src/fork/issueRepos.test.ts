@@ -12,6 +12,7 @@ import {
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 import type { IssueTrackerApi } from "@t3tools/source-control-core/server/IssueTracker";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -196,13 +197,16 @@ describe("readIssuesConfig", () => {
     }),
   );
 
-  it.effect("reads a FIFO as unreadable, without waiting for a writer", () =>
-    Effect.gen(function* () {
-      const root = yield* inPlaceOfFile(async (file) => {
-        NodeChildProcess.execFileSync("mkfifo", [file]);
-      });
-      expect(yield* readIssuesConfig(root)).toMatchObject({ kind: "unreadable" });
-    }),
+  // quarantine: #1838 Windows has no FIFOs among its files.
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "reads a FIFO as unreadable, without waiting for a writer",
+    () =>
+      Effect.gen(function* () {
+        const root = yield* inPlaceOfFile(async (file) => {
+          NodeChildProcess.execFileSync("mkfifo", [file]);
+        });
+        expect(yield* readIssuesConfig(root)).toMatchObject({ kind: "unreadable" });
+      }),
   );
 
   it.effect("reads a file over 64 KiB as unreadable, and one of exactly 64 KiB", () =>
@@ -445,7 +449,7 @@ describe("IssueService with .t3code/issues.json", () => {
       const reason = unreadableFileFailure(project.id, "GitHub.com");
       expect(reason).toMatchObject({ _tag: "IssueOperationError", operation: "issuesConfig" });
       expect(reason?.detail).toContain('"fork"');
-      expect(reason?.detail).toContain(".t3code/issues.json");
+      expect(reason?.detail).toContain(NodePath.join(".t3code", "issues.json"));
       expect(unreadableFileFailure(project.id)).not.toBeNull();
       // Only the git host the file hid, and only for this project.
       expect(unreadableFileFailure(project.id, "linear.app")).toBeNull();

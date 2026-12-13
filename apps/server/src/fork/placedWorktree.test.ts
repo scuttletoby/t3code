@@ -650,7 +650,11 @@ it.layer(layerTest)("fork placement P7: the receiving machine fetches the pinned
               '#!/bin/sh\ngit upload-pack "$@" | { dd bs=4096 count=12 status=none; sleep 3; }\n',
             );
             yield* fs.chmod(slow, 0o755);
-            yield* git(receiver, ["config", "remote.origin.uploadpack", slow]);
+            yield* git(receiver, [
+              "config",
+              "remote.origin.uploadpack",
+              slow.replaceAll("\\", "/"),
+            ]);
             const fetchHead = path.join(receiver, ".git", "FETCH_HEAD");
             yield* fs.writeFileString(fetchHead, "the user's own FETCH_HEAD\n");
             const refused = yield* Effect.flip(
