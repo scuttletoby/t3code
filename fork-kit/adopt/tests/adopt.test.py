@@ -624,6 +624,43 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(adopt.TemplateError, 'symbolic link'):
             project.setup_plan(self.root, index)
 
+    def test_pin_workflow_runs_on_the_index_runner_labels(self):
+        def runner(index):
+            return [line.strip() for line in project.setup_plan(self.root, index)[0][project.PIN_WORKFLOW].splitlines()
+                    if line.strip().startswith('runs-on:')]
+        self.assertEqual(runner(self.index), ["runs-on: ['ubuntu-latest']"])
+        light = project.parse_index({**self.index, 'pinRunsOn': ['self-hosted', 'light']})
+        self.assertEqual(runner(light), ["runs-on: ['self-hosted', 'light']"])
+        for bad in ('', [], ['light', 'light'], 'light runner', ['light', 1], "x'y", 'x\n'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(adopt.TemplateError, 'pinRunsOn'):
+                project.parse_index({**self.index, 'pinRunsOn': bad})
+
+    def test_pin_workflow_git_credentials_stay_in_its_step(self):
+        # A self-hosted runner keeps its git config between jobs: the step's git must get GH_TOKEN from gh, skip
+        # a helper the runner already has, and write nothing.
+        text = project.pin_workflow(self.index['forkCi'])
+        self.assertNotIn('setup-git', text)
+        env = {key: value.strip("'") for key, value in
+               (line.strip().split(': ', 1) for line in text.splitlines() if line.strip().startswith('GIT_CONFIG_'))}
+        bin_dir, home = self.root / 'bin', self.root / 'home'
+        bin_dir.mkdir()
+        home.mkdir()
+        gh = bin_dir / 'gh'
+        gh.write_text('#!/bin/sh\n[ "$*" = "auth git-credential get" ] && printf "username=x\\npassword=%s\\n" "$GH_TOKEN"\n')
+        gh.chmod(0o755)
+        runner_config = home / 'runner.gitconfig'
+        runner_config.write_text('[credential]\n\thelper = "!printf password=leftover\\\\n #"\n')
+        before = runner_config.read_text()
+        result = subprocess.run(['git', 'credential', 'fill'], input='protocol=https\nhost=github.com\n\n', text=True,
+                                capture_output=True, env={**env, 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
+                                                          'HOME': str(home), 'GIT_CONFIG_GLOBAL': str(runner_config),
+                                                          'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
+                                                          'GH_TOKEN': 'step-token'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('password=step-token\n', result.stdout)
+        self.assertEqual((runner_config.read_text(), sorted(path.name for path in home.iterdir())),
+                         (before, ['runner.gitconfig']))
+
     def test_pin_upgrade_preserves_unrelated_pins_and_updates_blob_ids(self):
         new = {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
         pin_file = self.root / project.PIN_FILE

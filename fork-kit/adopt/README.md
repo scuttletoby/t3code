@@ -113,8 +113,20 @@ workflow with a pin that contains this adopter, or bump an older pin manually wi
 
 `project pin` shows the update plan. `project pin --write` updates the index, matching fork workflow pins, and the blob
 IDs in `.github/fork-ci.json` if the project uses that file. `project pin --open-pr` is the scheduled workflow's entry
-point. It uses the project checkout's Git credentials, and expects a clean checkout at the current default branch tip.
-An interrupted run can reuse its own already-pushed branch if it contains the same changes. A PR does not merge itself.
+point. It expects a clean checkout at the current default branch tip. An interrupted run can reuse its own
+already-pushed branch if it contains the same changes. A PR does not merge itself.
+
+The scheduled workflow runs on `ubuntu-latest`. `"pinRunsOn"` in the index names another runner: one label, or a list
+of labels the runner must all carry (`"pinRunsOn": ["self-hosted", "light"]`). That runner needs `git`, `gh` and
+`python3` on its path. Git gets `FORK_ADOPT_TOKEN` from `gh` through the step's environment only (`GIT_CONFIG_*`,
+which also skips any credential helper the runner has); both checkouts keep no credentials. So nothing is written to
+the runner's git config, and a self-hosted runner keeps no token after the job. It is a top-level key, so a pinned
+release whose pin update keeps index keys it does not know (see the secret scan above) moves the pin with it set.
+
+A pin workflow generated before `pinRunsOn` ran `gh auth setup-git`, which writes a credential helper into the
+runner user's global git config. `plan` names that file `needs reconciliation`: delete it and run `apply` again. On a
+self-hosted runner that ran it, also remove the helper (`git config --global --unset-all
+credential.https://github.com.helper`).
 
 ## Simplify first
 
