@@ -107,8 +107,8 @@ COLD_COST_MB = {'writer': 1536, 'light': 322}
 # A machine's learned cost per start (#882 D5; a linked machine's comes in its memory reading, S8): the host kit's
 # `heavy facts --kind K` memory.costMb, what that kind's last runs used (the start cost until it has runs, never more
 # than 4x it). It may only raise the cost above the fallback, never lower it: the kit's agent-writer cost is the agent
-# alone (its tests are separate heavy jobs), while the 1536 MB here is a writer with its tests. The kit's own path, as the server slot gate asks it; 5 s at most
-# per kind, read once per run.
+# alone (its tests are separate heavy jobs), while the 1536 MB here is a writer with its tests. The kit's own path, as
+# the server slot gate asks it; 5 s at most per kind, read once per run.
 HEAVY_PATH = '/usr/local/libexec/heavy/current/bin/heavy'
 HEAVY_KINDS = {'writer': 'agent-writer', 'light': 'agent-light'}
 HEAVY_TIMEOUT_S = 5
