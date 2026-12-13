@@ -155,6 +155,7 @@
     "fork-kit/labels/tests/status.test.py",
     "fork-kit/matched-views/tests/matched-views.test.mjs",
     "fork-kit/direction-board/tests/direction-board.test.mjs",
+    "fork-kit/review-notes/tests/review-notes.test.mjs",
     "fork-kit/blind-review/tests/blind-review.test.mjs",
     "fork-kit/golive/tests/back.test.py",
     "fork-kit/golive/tests/check.test.py",
@@ -832,6 +833,11 @@
       "test": "fork-kit/direction-board/**",
       "reads": ["fork-kit/direction-board/**", "fork-kit/matched-views/**"],
       "why": "its own folder and matched-views, whose PNG code and helpers it imports (Node's standard library only)"
+    },
+    {
+      "test": "fork-kit/review-notes/**",
+      "reads": ["fork-kit/review-notes/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and matched-views, whose PNG reader, compare and helpers it imports (Node's standard library only)"
     },
     {
       "test": "fork-kit/blind-review/**",

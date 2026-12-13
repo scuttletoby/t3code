@@ -40,6 +40,7 @@ Every kit follows the same pattern:
 | [placement-facts](placement-facts/README.md)   | Example `factsCommand` programs for placement (Linux, macOS, Windows): busy file, busy programs, battery, `gpu`, `ci-runner`; no installer, copied by hand                                                                                                                                                                        |
 | [purpose-map](purpose-map/README.md)           | The purpose and outcome map: checks a project adapter's purpose entries per moment (drift, coverage, later checks, empty vs `unknown`) and writes one static HTML or Markdown table; no installer, used from a checkout                                                                                                           |
 | [review](review/README.md)                     | A review skill for the merge gate: lenses picked by changed paths, the state question, a comment format checked against the gate's parser, a model eval; no installer, used from a checkout                                                                                                                                       |
+| [review-notes](review-notes/README.md)         | `review-notes`: keep and change notes bound to the exact bytes of a captured view (content hash, region or time, private or shareable), carried to its next version as "on the previous version: check" with old and new crops at the same spot; on a matched-views compare; no installer                                         |
 | [schedule-kick](schedule-kick/README.md)       | `schedule-kick`: start scheduled GitHub workflows on time by `workflow_dispatch` when no run exists for the slot; timer every 5 minutes (Linux, systemd)                                                                                                                                                                          |
 | [slot-filler](slot-filler/README.md)           | `slot-filler`: start queued agent tasks (writers, lenses rendered when CI goes green) into free slots per machine, within caps, capacity (per kind or per item) and usage meters; timer every minute (Linux, systemd)                                                                                                             |
 | [toolfit](toolfit/README.md)                   | The tool-fit report: a skill that rates each feedback loop agents have (build, test, run, see, measure, reach) with evidence and proposes tools for the gaps; `toolfit check` for its format; no installer                                                                                                                        |
@@ -54,10 +55,10 @@ update-policy kits.
 
 [review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
 [placement-facts](placement-facts/README.md), [purpose-map](purpose-map/README.md), [claude-settings](claude-settings/README.md),
-[matched-views](matched-views/README.md), [blind-review](blind-review/README.md) and
-[direction-board](direction-board/README.md) have no installer: review is a skill, docs and tools an agent uses from a
-checkout of the fork, beside the merge gate whose parser it imports; adopt is one command run from a checkout; toolfit
-is a skill and the checker of the report it writes, also used from a checkout; purpose-map is one checker run from a
-checkout on a project adapter's output; placement-facts holds example scripts a person copies and edits;
-claude-settings, matched-views, blind-review and direction-board are commands run from a checkout.
+[matched-views](matched-views/README.md), [blind-review](blind-review/README.md),
+[direction-board](direction-board/README.md) and [review-notes](review-notes/README.md) have no installer: review is a
+skill, docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports; adopt is
+one command run from a checkout; toolfit is a skill and the checker of the report it writes, also used from a checkout;
+purpose-map is one checker run from a checkout on a project adapter's output; placement-facts holds example scripts a person copies and edits;
+claude-settings, matched-views, blind-review, direction-board and review-notes are commands run from a checkout.
 [checkout-cleanup](checkout-cleanup/README.md) has its own installer for one user, without root.
