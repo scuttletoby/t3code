@@ -1,0 +1,5 @@
+- Change: fork-ci `check-record` action: a run records, per part, the digest of what it read, its result, coverage, tools and artifact hashes; a later run reuses only the parts whose producer, workflow, head, inputs, tools, coverage and artifacts check out against the trusted base.
+- Why: carry a trusted result from a push to the train, main and release instead of testing the same inputs again (#1858, #1390).
+- Setting: none (a project config, `.github/check-record.json`, turns it on; `enabled: false` turns it off)
+- Default: off (no config, no caller in this repository yet)
+- PR: [#1977](https://github.com/scuttletoby/t3code/pull/1977)
