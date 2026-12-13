@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as EnvironmentFacts from "../../../fork/environmentFacts.ts"; // Fork (P3): facts out
+import * as McpSecretKeep from "../../../fork/mcpSecretKeep.ts"; // Fork: stored secrets keep their destination
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
 import * as Project from "../../../project/ProjectService.ts";
@@ -150,6 +151,7 @@ const mcpServerConfig = Effect.fn("EnvironmentToolkit.mcpServerConfig")(function
   );
   // Keys are stored per transport (env or header), so one survives only on the same transport.
   const transport = existing?.transport;
+  yield* McpSecretKeep.refuseMoved(server, transport, invalid); // Fork: stored secrets keep their destination
   const sameTransport =
     transport !== undefined && (server.command !== undefined) === (transport.type === "stdio");
   const stored = new Set(
