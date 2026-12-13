@@ -17,7 +17,8 @@ Fail closed: the merge runs only after a pass. Anything else holds the pull requ
 be read, the pull request is not open, a draft, into another branch or at another head than the caller named, the
 running code is not the base tip's, the config at the base tip is missing or the gate refuses it, the path rules cannot
 judge the change, a required lens has not read the head, a finding or round is open, the newest fork-ci-result on the
-head is not green or is no full run (ci_problem), the head or the base tip moved between the judgement and the merge call. A hold also
+head is not green or is no full run, or a check only the full run posts (the config's label_run_checks) is missing or
+not green (ci_problem), the head or the base tip moved between the judgement and the merge call. A hold also
 turns GitHub's auto-merge off when it is on (or when GitHub does not say), since an armed auto-merge would merge the
 held head once CI is green. The merge itself is pinned to the judged head (`gh pr merge --match-head-commit`), so a push
 after the judgement is refused by GitHub, and it is no auto-merge: GitHub's required checks must already pass, or GitHub
@@ -175,35 +176,63 @@ def judge_at(repo, number, branch, tip, settings, required_text, work, remote, g
         return True, why, sha, cfg
 
 
-def ci_problem(repo, sha, required_checks, gh):
-    """None when the newest CI_CHECK run on `sha` is green, by GitHub Actions and a full run (it posted TESTED_MAIN), or
-    when the config does not require that check; else why the pull request is held. Only the newest counts: a newer red
-    or unfinished run holds, whatever an older one said, a green re-run after a red one merges, and a newer cheap run
-    holds after a full one (a push after the label starts a full run of the new head)."""
-    if CI_CHECK not in required_checks:
-        return None
+def newest_run(repo, sha, name, gh):
+    """(newest check run named `name` on `sha`, None), (None, None) when there is none, or (None, why) when GitHub
+    cannot be read. Only the newest counts: a re-run (a new run id) replaces an older red one."""
     data, why, _ = head_gate.api(
-        gh, f'repos/{repo}/commits/{sha}/check-runs?check_name={CI_CHECK}&filter=all&per_page=100')
+        gh, f'repos/{repo}/commits/{sha}/check-runs?check_name={name}&filter=all&per_page=100')
     runs = data.get('check_runs') if isinstance(data, dict) else None
     if not isinstance(runs, list) or data.get('total_count') != len(runs):   # over one page: the newest may be missing
-        return f'could not read the {CI_CHECK} runs of {sha[:12]}: {why or "not one whole page of check runs"}'
-    runs = sorted((r for r in runs if r.get('name') == CI_CHECK), key=lambda r: r['id'], reverse=True)
-    if not runs:
-        return f'{sha[:12]} has no {CI_CHECK} run yet: wait for its CI'
-    state = runs[0]['conclusion'] if runs[0]['status'] == 'completed' else runs[0]['status']
-    if state != 'success':
-        return f'{CI_CHECK} on {sha[:12]} is {state}, not green: wait for it, or fix it'
-    if (runs[0].get('app') or {}).get('slug') != 'github-actions':
-        return f'{CI_CHECK} on {sha[:12]} is not by GitHub Actions'
-    notes, why, _ = head_gate.api(gh, f'repos/{repo}/check-runs/{runs[0]["id"]}/annotations?per_page=100')
-    if not isinstance(notes, list):
-        return f'could not read the notices of {CI_CHECK} on {sha[:12]}: {why or "not a list"}'
-    if not any(isinstance(n, dict) and n.get('annotation_level') == 'notice' and n.get('title') == TESTED_MAIN
-               and pr_queue.SHA.fullmatch(str(n.get('message') or '').strip()) for n in notes):
-        return (f'{CI_CHECK} on {sha[:12]} is green but no full run (no `{TESTED_MAIN}` notice): a push runs only the '
-                f'cheap tier, and fork:merge-ready starts the full run; wait for it. Only if no Fork tests run is '
-                f'queued or running on this head (re-labelling cancels a full run that is going): take '
-                f'fork:merge-ready off and put it back')
+        return None, f'could not read the {name} runs of {sha[:12]}: {why or "not one whole page of check runs"}'
+    runs = sorted((r for r in runs if r.get('name') == name), key=lambda r: r['id'], reverse=True)
+    return (runs[0] if runs else None), None
+
+
+def ci_problem(repo, sha, cfg, gh):
+    """None when the newest CI_CHECK run on `sha` is green, by GitHub Actions and a full run (it posted TESTED_MAIN), or
+    when the config does not require that check, and the newest run of each of the config's `label_run_checks` (checks
+    only the label's full run posts, such as fork-full-result) is green and by GitHub Actions too; else why the pull
+    request is held. Only the newest counts: a newer red or unfinished run holds, whatever an older one said, a green
+    re-run after a red one merges, and a newer cheap run holds after a full one (a push after the label starts a full
+    run of the new head)."""
+    relabel = ('take fork:merge-ready off and put it back (that starts a new full run; re-labelling cancels a full run '
+               'that is going)')
+    if CI_CHECK in cfg.required_checks:
+        run, why = newest_run(repo, sha, CI_CHECK, gh)
+        if why:
+            return why
+        if run is None:
+            return f'{sha[:12]} has no {CI_CHECK} run yet: wait for its CI'
+        state = run['conclusion'] if run['status'] == 'completed' else run['status']
+        if state != 'success':
+            return f'{CI_CHECK} on {sha[:12]} is {state}, not green: wait for it, or fix it'
+        if (run.get('app') or {}).get('slug') != 'github-actions':
+            return f'{CI_CHECK} on {sha[:12]} is not by GitHub Actions'
+        notes, why, _ = head_gate.api(gh, f'repos/{repo}/check-runs/{run["id"]}/annotations?per_page=100')
+        if not isinstance(notes, list):
+            return f'could not read the notices of {CI_CHECK} on {sha[:12]}: {why or "not a list"}'
+        if not any(isinstance(n, dict) and n.get('annotation_level') == 'notice' and n.get('title') == TESTED_MAIN
+                   and pr_queue.SHA.fullmatch(str(n.get('message') or '').strip()) for n in notes):
+            return (f'{CI_CHECK} on {sha[:12]} is green but no full run (no `{TESTED_MAIN}` notice): a push runs only '
+                    f'the cheap tier, and fork:merge-ready starts the full run; wait for it. Only if no Fork tests run '
+                    f'is queued or running on this head: {relabel}')
+    # GitHub's ruleset holds a head without them too, but the conveyor would call a merge GitHub refuses on every pass.
+    for name in cfg.label_run_checks:
+        run, why = newest_run(repo, sha, name, gh)
+        if why:
+            return why
+        if run is None:
+            return (f'{sha[:12]} has no {name} run: only the full run fork:merge-ready starts posts it, as one of its '
+                    f'last jobs. Wait while that run still has jobs going; if it has finished without one (or started '
+                    f'before {name} existed): {relabel}')
+        state = run['conclusion'] if run['status'] == 'completed' else run['status']
+        if run['status'] != 'completed':
+            return f'{name} on {sha[:12]} is {state}: wait for it'
+        if state != 'success':
+            return (f'{name} on {sha[:12]} is {state}, not green: fix it, re-run its failed jobs (Actions, "Re-run '
+                    f'failed jobs"), or {relabel}')
+        if (run.get('app') or {}).get('slug') != 'github-actions':
+            return f'{name} on {sha[:12]} is not by GitHub Actions'
     return None
 
 
@@ -281,7 +310,7 @@ def merge(repo, number, settings=None, required_text='', head=None, dry_run=Fals
             ok, why, sha, cfg = judge_at(repo, number, branch, tip, settings, required_text, work, remote, gh,
                                          out, sleep, decide, head, root, cache)
             # A dry run judges the review only (it reads no CI result).
-            red = ci_problem(repo, sha, cfg.required_checks, gh) if ok and not dry_run else None
+            red = ci_problem(repo, sha, cfg, gh) if ok and not dry_run else None
             problem = red or (unchanged(repo, number, branch, tip, sha, gh) if ok else None)
             if problem:
                 ok, why = False, problem

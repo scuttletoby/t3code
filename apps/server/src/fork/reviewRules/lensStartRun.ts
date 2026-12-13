@@ -219,6 +219,8 @@ export interface LensStartResult {
 /** What lens_start reads from the queue config at the base (pr-queue README, Config). */
 export interface QueueConfig {
   readonly requiredChecks: ReadonlyArray<string>;
+  /** `label_run_checks`: required checks only the ready label's run posts, so no "CI before lenses" waits for them. */
+  readonly labelRunChecks: ReadonlyArray<string>;
   readonly headCheck: string;
   readonly botLogins: ReadonlyArray<string>;
   readonly lensAssociations: ReadonlyArray<string>;
@@ -252,6 +254,9 @@ export function parseQueueConfig(text: string): QueueConfig | string {
     return "`required_checks` is not a list of check names";
   }
   if (typeof raw.head_check !== "string") return "`head_check` is not a check name";
+  if (raw.label_run_checks !== undefined && !isStrings(raw.label_run_checks)) {
+    return "`label_run_checks` is not a list of check names";
+  }
   if (!isStrings(raw.bot_logins)) return "`bot_logins` is not a list of logins";
   if (!isStrings(raw.lens_author_associations)) {
     return "`lens_author_associations` is not a list";
@@ -278,6 +283,7 @@ export function parseQueueConfig(text: string): QueueConfig | string {
   }
   return {
     requiredChecks: raw.required_checks,
+    labelRunChecks: raw.label_run_checks ?? [],
     headCheck: raw.head_check,
     botLogins: raw.bot_logins,
     lensAssociations: raw.lens_author_associations,
@@ -291,9 +297,14 @@ export function parseQueueConfig(text: string): QueueConfig | string {
   };
 }
 
-/** The checks CI must pass before the lenses start: the config's required checks but the gate's own. */
+/**
+ * The checks CI must pass before the lenses start: the config's required checks but the gate's own and those only the
+ * ready label's run posts (`label_run_checks`): a head gets those only after the label, and the label after the lenses.
+ */
 export const ciChecksOf = (config: QueueConfig): ReadonlyArray<string> =>
-  config.requiredChecks.filter((name) => name !== config.headCheck);
+  config.requiredChecks.filter(
+    (name) => name !== config.headCheck && !config.labelRunChecks.includes(name),
+  );
 
 const escapeRegExp = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
