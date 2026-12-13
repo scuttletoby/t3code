@@ -418,8 +418,9 @@ class Example(unittest.TestCase):
             r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']], cwd=work,
                                text=True, capture_output=True,
                                env={**os.environ, **env, 'GITHUB_ACTION_PATH': HERE, 'RUNNER_TEMP': top,
+                                    'GITHUB_WORKSPACE': work,  # a step runs in the workspace; the check needs it there
                                     'GITHUB_OUTPUT': f'{top}/out', 'GITHUB_STEP_SUMMARY': f'{top}/sum'})
-            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(f'{top}/out', encoding='utf-8') as f:
             out = dict(x.split('=', 1) for x in f.read().splitlines())
         self.assertEqual(set(out), set(action['outputs']))
