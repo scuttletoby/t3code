@@ -1,0 +1,97 @@
+{
+  "ci": {
+    "paths": [
+      ".github/**",
+      "fork-ci/**",
+      "fork-kit/ci-lane/**",
+      "fork-kit/gh-apps/**",
+      "fork-kit/review/**",
+      "fork-kit/schedule-kick/**",
+      "docs/fork/ci-tests/**",
+      "docs/fork/gate-trust.md",
+      "docs/fork/tooling-tests.md"
+    ],
+    "labels": ["area:ci"]
+  },
+  "token-efficiency": {
+    "paths": [
+      "apps/*/src/**/*Usage*/**",
+      "apps/*/src/usage/**",
+      "apps/*/src/fork/*CacheTtl*",
+      "apps/*/src/fork/*cpProfile*",
+      "apps/*/src/fork/*odelPolicy*",
+      "apps/*/src/fork/*Effort*",
+      "apps/*/src/fork/*acing*",
+      "apps/server/src/fork/budgets/**",
+      "apps/server/src/fork/delegatedResults/**",
+      "apps/web/src/components/fork/mcpProfile/**",
+      "apps/web/src/components/fork/modelPolicy/**",
+      "docs/fork/model-policy.md",
+      "fork-kit/model-guard/**"
+    ],
+    "labels": ["area:token-efficiency"]
+  },
+  "server-move": {
+    "paths": [
+      "docs/fork/anchor-machine.md",
+      "docs/fork/go-live.md",
+      "docs/fork/machine-move.md",
+      "fork-kit/golive/**",
+      "fork-kit/homelab/**",
+      "fork-kit/pc-agents/**"
+    ],
+    "labels": ["area:server-move"]
+  },
+  "slot-filler": {
+    "paths": [
+      "fork-kit/slot-filler/**",
+      "fork-kit/unit-watch/**",
+      "apps/server/src/fork/fillerDelegate*"
+    ]
+  },
+  "assistant": {
+    "paths": [
+      "apps/*/src/fork/assistant*",
+      "apps/*/src/fork/assistant*/**",
+      "apps/web/src/components/fork/assistant*/**",
+      "docs/fork/assistant.md"
+    ]
+  },
+  "guards": {
+    "paths": [
+      "fork-kit/agent-guards/**",
+      "fork-kit/turn-end-guard/**",
+      "fork-kit/claude-settings/**"
+    ],
+    "labels": ["area:guards"]
+  },
+  "release": {
+    "paths": ["fork-kit/adopt/**", "fork-ci/RELEASE-NOTES.md", "docs/fork/updates.md"],
+    "labels": ["area:release"]
+  },
+  "machines": {
+    "paths": [
+      "fork-kit/cleaner/**",
+      "fork-kit/common/**",
+      "fork-kit/desk/**",
+      "fork-kit/heartbeat/**",
+      "fork-kit/heavy/**",
+      "fork-kit/placement-facts/**",
+      "fork-kit/update-policy/**",
+      "apps/server/src/fork/placement*"
+    ],
+    "labels": ["area:machines"]
+  },
+  "agents": {
+    "paths": ["apps/server/src/fork/**"],
+    "labels": ["area:agents"]
+  },
+  "ui": {
+    "paths": ["apps/web/**", "apps/mobile/**", "apps/mobile-nitro/**", "apps/desktop/**"],
+    "labels": ["area:ui"]
+  },
+  "process": {
+    "paths": ["fork-kit/blindspot/**", "fork-kit/gardener/**", "fork-kit/labels/**"],
+    "labels": ["area:process"]
+  }
+}

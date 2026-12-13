@@ -722,22 +722,27 @@ class Tool:
         self._live[parent] = live
         return live
 
+    def queued_files(self):
+        """The files of the queue, then those of its held/ (outside the filler's focus)."""
+        paths = [os.path.join(d, n) for d in (self.queue_dir, os.path.join(self.queue_dir, 'held')) if os.path.isdir(d)
+                 for n in sorted(os.listdir(d)) if n.endswith('.json')]
+        return [p for p in paths if os.path.isfile(p)]
+
     def writers(self, n, own_id):
-        """(busy, stale): busy = other writer work on PR n (queued, or started and still live); stale = our own
-        queued `rebase-<n>-<older head>` items, which the current head replaces."""
+        """(busy, stale): busy = other writer work on PR n (queued, or started and still live; not held outside the
+        filler's focus: that may wait for weeks); stale = our own queued or held `rebase-<n>-<older head>` items, which
+        the current head replaces (a held one would hold back the PR's ready label for good)."""
         busy, stale = [], []
         own = re.compile(rf'rebase-{n}-[0-9a-f]{{7}}(-[0-9a-f]{{7}})?$')
-        names = sorted(os.listdir(self.queue_dir)) if os.path.isdir(self.queue_dir) else []
-        for name in names:
-            path = os.path.join(self.queue_dir, name)
-            if not name.endswith('.json') or not os.path.isfile(path):
-                continue
+        for path in self.queued_files():
             item = read_item(path)
-            iid = str(item.get('id') or name[:-5])
+            iid = str(item.get('id') or os.path.basename(path)[:-5])
             if iid == own_id or item.get('kind') == 'lens':
                 continue
             if own.match(iid):
                 stale.append(path)
+            elif os.path.dirname(path) != self.queue_dir.rstrip('/'):
+                continue
             elif waits_for_merge(item, n):
                 continue   # a follow-up that starts after PR n merges: it cannot bring PR n up to date
             elif self.names_pr(item, iid, n):
@@ -798,6 +803,8 @@ class Tool:
             os.replace(path, os.path.join(self.cu['cancelledDir'], os.path.basename(path)))
         except FileNotFoundError:   # cannot happen under the lock; if it does, the caller's writer check ran first
             return True
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)     # a release stopped half-way: two names of one file, which a rename leaves both
         self.log(f'cancelled {iid} ({why})')
         return True
 
@@ -1271,7 +1278,8 @@ class Tool:
             self.log(f'#{n}: would queue {item_id}: ' + (refused or f'{len(files)} file(s) conflict: '
                                                                     f'{", ".join(files[:8])}'))
             return None
-        if not (os.path.exists(item_path) or os.path.exists(started)):
+        held = os.path.join(self.queue_dir, 'held', f'{item_id}.json')   # queued, outside the filler's focus
+        if not any(map(os.path.exists, (item_path, started, held))):
             brief_dir = os.path.join(self.queue_dir, 'briefs')
             os.makedirs(brief_dir, exist_ok=True)
             brief = os.path.join(brief_dir, f'{item_id}.md')
@@ -1368,12 +1376,16 @@ class Tool:
 
     # --- runs ----------------------------------------------------------------------------------------
     def own_queued(self):
-        """{path: PR number} of our items waiting in the queue (not started)."""
+        """{path: PR number} of our items waiting in the queue or held outside the focus (not started). An autostep
+        `rebase-<n>-<head7>` item has the same name but is not ours: autostep queues it for a reason this tool cannot
+        see (a merge-blocked label on a MERGEABLE PR, a PR based on another branch) and does not queue it again for
+        that head, so dropping it would stall the PR. The filler cancels it itself once its head is old or its PR
+        closed."""
         out = {}
-        for name in sorted(os.listdir(self.queue_dir)) if os.path.isdir(self.queue_dir) else []:
-            m = re.match(r'rebase-([0-9]+)-[0-9a-f]{7}(-[0-9a-f]{7})?\.json$', name)
-            if m:
-                out[os.path.join(self.queue_dir, name)] = int(m.group(1))
+        for path in self.queued_files():
+            m = re.match(r'rebase-([0-9]+)-[0-9a-f]{7}(-[0-9a-f]{7})?\.json$', os.path.basename(path))
+            if m and 'autostep' not in read_item(path):
+                out[path] = int(m.group(1))
         return out
 
     def drop_stale_items(self, st, prs, only_pr):

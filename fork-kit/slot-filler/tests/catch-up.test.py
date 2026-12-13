@@ -559,6 +559,25 @@ class CatchUp(Base):
         self.assertEqual(self.items(), [])
         self.assertEqual(self.read_state()['prs']['2']['item'], item_id)
 
+    def test_an_item_held_outside_the_focus_is_not_queued_again(self):
+        self.repo.catch_up()
+        item_id = self.item_id(2, self.repo.pr_heads[2])
+        os.makedirs(os.path.join(self.queue, 'held'))
+        with open(os.path.join(self.queue, 'held', f'{item_id}.json'), 'w') as f:
+            json.dump({'id': item_id}, f)
+        self.run_tool()
+        self.assertEqual(self.items(), [])
+
+    def test_an_older_item_held_outside_the_focus_is_replaced(self):
+        self.repo.catch_up()
+        os.makedirs(os.path.join(self.queue, 'held'))
+        old = os.path.join(self.queue, 'held', 'rebase-2-0000000-1111111.json')
+        with open(old, 'w') as f:
+            json.dump({'id': 'rebase-2-0000000-1111111', 'kind': 'writer'}, f)
+        self.run_tool()
+        self.assertFalse(os.path.exists(old))
+        self.assertEqual(len(self.items()), 1)
+
     def test_comment_failure_is_retried_once(self):
         self.repo.catch_up()
         open(os.path.join(self.gh_dir, 'comment-fails'), 'w').close()
@@ -1212,6 +1231,33 @@ class CatchUp(Base):
                 self.mergeable[2] = 'CONFLICTING'   # conflicting again on the same head: queued again
                 self.run_tool()
                 self.assertEqual(self.ours(2), first)
+
+    def test_a_held_autostep_rebase_item_of_the_current_head_is_left_to_autostep(self):
+        """Autostep queues `rebase-<n>-<head7>` for reasons this tool cannot see (a merge-blocked label, a PR on
+        another branch) and never queues it again for that head: MERGEABLE or not listed, it stays."""
+        for gone in ('MERGEABLE', 'not listed'):
+            with self.subTest(gone=gone):
+                self.setUp()
+                self.repo.catch_up()
+                self.mergeable = {1: 'UNKNOWN', 2: 'MERGEABLE'} if gone == 'MERGEABLE' else {1: 'UNKNOWN'}
+                name = f'rebase-2-{self.repo.branch("pr2")[:7]}.json'
+                os.makedirs(os.path.join(self.queue, 'held'))
+                held = os.path.join(self.queue, 'held', name)
+                with open(held, 'w') as f:
+                    json.dump({'id': name[:-5], 'kind': 'writer', 'autostep': {'pr': 2, 'key': 'k'}}, f)
+                out = self.run_tool()
+                self.assertTrue(os.path.exists(held), out)
+
+    def test_an_item_both_held_and_queued_by_a_stopped_release_is_cancelled_from_both(self):
+        self.repo.catch_up()
+        self.mergeable = {1: 'UNKNOWN'}   # PR 2 closed
+        os.makedirs(os.path.join(self.queue, 'held'))
+        held = os.path.join(self.queue, 'held', 'rebase-2-0000000-1111111.json')
+        with open(held, 'w') as f:
+            json.dump({'id': 'rebase-2-0000000-1111111', 'kind': 'writer'}, f)
+        os.link(held, os.path.join(self.queue, 'rebase-2-0000000-1111111.json'))   # the release's link, no remove
+        out = self.run_tool()
+        self.assertEqual((os.path.exists(held), self.ours(2)), (False, []), out)
 
     def test_queued_item_dropped_after_the_catch_up_is_done(self):
         self.repo.catch_up()
