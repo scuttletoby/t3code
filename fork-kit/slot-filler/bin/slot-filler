@@ -4264,10 +4264,11 @@ class Filler:
 
     def claimed(self, mk, intent):
         """Whether T3 may still record a task for this unanswered start, so that its id must stay taken: for CLAIM_S
-        after the last real ask, and while its machine is offline."""
+        after the last real ask, not counting time its machine is offline (a late task record can only arrive once
+        it is back, so the claim starts again then)."""
         now, asked = self.w.now().timestamp(), parse_time(intent.get('askedAt'))
-        if asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
-            # A marker from before askedAt, or a clock set back: the last ask is not known, so it counts from now.
+        if intent['machine'] in self.offline or asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
+            # Offline, a marker from before askedAt, or a clock set back: the claim counts from now.
             asked = self.w.now()
             intent['askedAt'] = iso(asked)
             write_json(mk, intent)
@@ -4275,7 +4276,7 @@ class Filler:
         if now < ends:
             self.wakes.append((ends, f'the claim of {os.path.basename(mk)[:-5]} on {intent["machine"]} ends'))
             return True
-        return intent['machine'] in self.offline
+        return False
 
     def stop_malformed(self, mk, intent, why):
         """A malformed marker whose item is gone can never be looked up. Once its claim ends it is `stopped`: it holds
@@ -5106,7 +5107,7 @@ class Filler:
         cfg, now = self.cfg.get('wake') or {}, self.w.now().timestamp()
         idle = self.read_idle().get('machines')
         _, passes, _ = self.alarm_cfg()
-        if (self.queue_files() or self.markers() or self.queue_files(os.path.join(self.q, 'lens-watch'))
+        if (self.queue_files() or self.pinned(stopped=False) or self.queue_files(os.path.join(self.q, 'lens-watch'))
                 or self.backlog_waits - self.began
                 or any(v.get('passes', 0) < passes for v in (idle or {}).values())):
             at, why = now + cfg.get('waitSeconds', WAKE_WAIT_S), 'something waits'
@@ -5192,10 +5193,12 @@ def run_once(cfg, world=None, if_due=False):
         world = world or World(cfg)
         for n in range(RERUNS + 1):
             f = Filler(cfg, world)
-            if if_due and n == 0:
-                if not f.due():
+            if n == 0:
+                if if_due and not f.due():
                     return 0
-                with contextlib.suppress(FileNotFoundError):     # a run that stops half-way is due at the next tick
+                # A run that stops half-way is due at the next tick; a plain run writes no record, so none is left
+                # for `status` to show as the next run.
+                with contextlib.suppress(FileNotFoundError):
                     os.remove(os.path.join(f.state, WAKE_FILE))
             before = f.wake_marks() if if_due else None
             try:

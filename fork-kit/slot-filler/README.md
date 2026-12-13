@@ -532,15 +532,15 @@ and writing nothing, unless one of these holds:
   `<T3 home>/userdata/agent-ended.json` there, so a freed slot is a change.
 - **A known time came:** a hold ends, a backoff ends, a repeating backlog item is due, the claim of a cancelled item
   ends, autostep's next sweep.
-- **The gap is over:** `wake.waitSeconds` (60) while something waits (a queue item, a start without an answer, an item
-  the backlog could start, an idle streak still being counted), since GitHub's checks and freed memory send no event;
-  `wake.reconcileSeconds` (300) while nothing does, which finds whatever an event missed.
+- **The gap is over:** `wake.waitSeconds` (60) while something waits (a queue item, a start without an answer that is
+  not stopped, an item the backlog could start, an idle streak still being counted), since GitHub's checks and freed
+  memory send no event; `wake.reconcileSeconds` (300) while nothing does, which finds whatever an event missed.
 
 The last finished run is in `stateDir/wake.json`, and `slot-filler status` prints the next time. A run that stopped
 half-way, or that T3 did not answer, leaves no record, so the next tick runs. So does a missing or broken file, one
 from the future (the clock was set back), and a change made while the run was going. Plain `slot-filler run` always
-runs, as before, and leaves the file alone. With `idleAlarm.passes` 3 an idle alarm comes after about three minutes
-instead of 45 seconds.
+runs, as before, and removes the file, so `status` shows no next run for it. With `idleAlarm.passes` 3 an idle alarm
+comes after about three minutes instead of 45 seconds.
 
 ## Config
 
@@ -877,11 +877,12 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   the request is only looked up (`lookupOnly`), never started. A task found is recorded in `started/` as any other. The
   marker is dropped when T3 clearly answers that the request has no task, 15 minutes or more after the last real start
   (`askedAt` in the marker; a marker without it counts from when its item was first seen gone), also when its parent was
-  archived meanwhile. A lookup that failed answers `orchestration_error`, never `not_found`, so the marker stays, as it
-  does while its machine is offline (a T3 from before this rule answers `not_found` for a failed read too). Until then
-  `add` refuses that id as in flight: for the same work wait, since a new id could run it twice. A marker too malformed to
-  be looked up is stopped after those 15 minutes: it stays and keeps its id taken, but holds no slot, and its parent is
-  told once which file to check and delete.
+  archived meanwhile. Time its machine is offline does not count: each run while it is offline moves `askedAt` to now,
+  so the 15 minutes start again when it is back and a task recorded late is still found. A lookup that failed answers
+  `orchestration_error`, never `not_found`, so the marker stays (a T3 from before this rule answers `not_found` for a
+  failed read too). Until then `add` refuses that id as in flight: for the same work wait, since a new id could run it
+  twice. A marker too malformed to be looked up is stopped after those 15 minutes: it stays and keeps its id taken, but
+  holds no slot, and its parent is told once which file to check and delete.
 - **An unclear answer:** a refusal T3 gives before it dispatches (`slots_full`, `parent_not_active`,
   `usage_pacing_hold`, `provider_unavailable`, ...) means nothing started. Any other answer (`orchestration_error`,
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not

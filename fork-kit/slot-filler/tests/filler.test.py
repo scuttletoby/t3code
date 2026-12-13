@@ -1743,6 +1743,17 @@ class IfDue(Base):
             self.write('state/wake.json', text)
             self.assertTrue(self.tick(405), text)
 
+    def test_a_stopped_marker_keeps_the_slow_check_and_a_plain_run_leaves_no_record(self):
+        self.write('state/inflight/w9.json', json.dumps({'item': {'id': 'w9'}, 'machine': 'local', 'stopped': {
+            'code': sf.MALFORMED_MARKER, 'message': 'missing or invalid requestId', 'at': '2026-11-21T12:00:00Z'}}))
+        self.assertTrue(self.tick(0))
+        self.assertFalse(self.tick(60))              # only a person clears it: nothing waits on a run
+        self.assertTrue(self.tick(300))
+        sf.run_once(self.cfg, self.w)                # the unit went back to plain `run`
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertNotIn('next run:', out.getvalue())
+
     def test_a_run_that_stops_after_its_start_is_due_at_the_next_tick(self):
         self.assertTrue(self.tick(0))
         self.item('w1')
@@ -1803,7 +1814,7 @@ class OfflineMachines(Base):
     def offline_lines(self):
         return [l for l in self.log_lines() if ' offline: ' in l or ' back online' in l]
 
-    def test_the_claim_of_a_cancelled_item_does_not_end_while_its_machine_is_offline(self):
+    def test_the_claim_of_a_cancelled_item_does_not_count_time_its_machine_is_offline(self):
         self.pin_to_north()
         os.remove(os.path.join(self.q, 'w1.json'))
         self.w.api.link_status = {'env-north': 'unreachable'}
@@ -1811,8 +1822,12 @@ class OfflineMachines(Base):
         self.run_filler()
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), ['w1.json'])
         self.w.api.link_status = {}
+        self.run_filler()                             # back: the claim starts again, a late record can still come
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), ['w1.json'])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=3 * sf.CLAIM_S + 1)
         self.run_filler()
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertEqual(self.started_ids(), [])
 
     def test_an_unreachable_machine_is_not_asked_and_logged_once_each_way(self):
         self.pin_to_north()
