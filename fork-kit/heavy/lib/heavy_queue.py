@@ -77,6 +77,7 @@ HELD = 'the capacity check says not now (held: '    # ask_capacity's words for h
 LEARN_KEEP = 20
 LEARN_MARGIN = 1.15
 LEARN_ROUND_MB = 128
+LEARN_MAX_PERCENT = 400     # learnedBounds.maxPercent when the capacity rule cannot be read (its shipped value)
 MAX_PEAK_MB = 1 << 30       # discard impossible/corrupt peak samples in peaks.json before float conversion
 STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recently run go first)
 WAITS_KEEP_LINES = 5000
@@ -693,7 +694,8 @@ class Queue:
         """reservation() for this queue's slice: a learned value stays at most the budget minus vmReserveMb."""
         cap = self.box.facts(self.cfg)['budget'] // MB - self.cfg['vmReserveMb']
         start_mb = (class_of(self.cfg, kind)[1] or {}).get('mb') or start_mb     # the machine's figure first
-        return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step)
+        return reservation(kind, start_mb, self.box.state_dir, self.out, cap_mb=cap, step=step,
+                           max_percent=learned_max_percent())
 
     # ----- waiting -----
 
@@ -1123,10 +1125,21 @@ def _learned(top):
     return int(math.ceil(top * LEARN_MARGIN / LEARN_ROUND_MB)) * LEARN_ROUND_MB
 
 
-def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None):
+def learned_max_percent():
+    """The capacity rule's learnedBounds.maxPercent, the bound heavy facts and t3-capacity put on a learned cost
+    (#1816), or LEARN_MAX_PERCENT when this kit's rule cannot be read."""
+    try:
+        rule = kit_load.load('capacity_rule', 'lib/capacity_rule.py', __file__).shipped_rule()
+        return rule['learnedBounds']['maxPercent']
+    except Exception:       # a missing, older or broken rule: the shipped bound, never a traceback before the job
+        return LEARN_MAX_PERCENT
+
+
+def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_percent=LEARN_MAX_PERCENT):
     """(MB to reserve, how it was chosen): the highest peak of the kind's recent runs x 1.15, rounded up to 128 MB;
-    never below the start value (learning only ever raises it), at most 4x it, and at most cap_mb (Queue.reservation:
-    the budget minus vmReserveMb), so one run that leaked cannot learn a value that is never admitted.
+    never below the start value (learning only ever raises it), at most max_percent of it (the capacity rule's
+    learnedBounds.maxPercent: Queue.reservation), and at most cap_mb (Queue.reservation: the budget minus
+    vmReserveMb), so one run that leaked cannot learn a value that is never admitted. A clipped value says so in how.
 
     step: the job's step (one command of a kind that runs many). Once one of the step's last 20 runs exited 0 by
     itself, the step's own highest peak x 1.15 decides, below the start value too (a light kind's start value is a
@@ -1147,7 +1160,10 @@ def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None):
         if mb <= start_mb:
             return start_mb, f'start value (highest of the last {len(runs)} runs: {top} MB)'
         how = f'learned (highest of the last {len(runs)} runs: {top} MB, x {LEARN_MARGIN})'
-    mb = min(start_mb * 4, mb)
+    top_mb = max(start_mb, start_mb * max_percent // 100)
+    if mb > top_mb:
+        mb = top_mb
+        how += f', capped at {max_percent} % of the start value ({mb} MB; pass --mb if the job needs more)'
     if cap_mb is not None and mb > cap_mb:
         mb = max(min(start_mb, mb), cap_mb // LEARN_ROUND_MB * LEARN_ROUND_MB)
         how += f', capped at the budget minus vmReserveMb ({mb} MB)'
