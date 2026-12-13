@@ -26,8 +26,11 @@ count the compare API's lines) read it alike.
 **Upgrade**: nothing. To use it, add the key only once every reader of the queue config has it, as for
 `pin_only.replaces`: the gate's pin, the T3 app and the installed fork-kit copy. Add it in a pull request of its own,
 after the pin move, with a critical rule (before or with the key) for every area that must keep its lenses however
-small the change: login and tokens, database migrations, and whatever sets the ready label. Only the built-in
-protected paths are kept without one.
+small the change (owner decision #1966): the merge path (the gate, whatever sets the ready label, the project's own
+lens and review-rule code), deploy and updates (release and install scripts, the updater, whatever moves a pin),
+security (login and tokens, agent guards, dependency and install files such as `package.json`, lock files, `.npmrc`,
+`.pnpmfile.cjs`, and the secret-scan config such as `.gitleaks.toml`) and data (database code and migrations). Until
+those rules exist, leave the key out. Only the built-in protected paths are kept without one.
 
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 

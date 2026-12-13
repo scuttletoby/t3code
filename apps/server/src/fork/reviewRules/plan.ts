@@ -194,14 +194,22 @@ const PIN_FILES = [".github/fork-ci.json", ".t3code/project.json", ".github/chec
  * review_judge.small_problem: why `plan` is not a small change, "" when it is. `lines`: added plus deleted lines from
  * the merge base; null (a binary file, a submodule, a rename, or not read) is never small, nor is an empty change.
  */
+/** Paths named in a summary, as the gate's review_judge._some names them: five, then how many more. */
+const SHOW_PATHS = 5;
+function somePaths(paths: ReadonlyArray<string>): string {
+  const shown = paths.slice(0, SHOW_PATHS).join(", ");
+  return paths.length > SHOW_PATHS ? `${shown} and ${paths.length - SHOW_PATHS} more` : shown;
+}
+
 function smallProblem(max: number, plan: Omit<ReviewPlan, "small">, lines: number | null): string {
   const paths = plan.hits.flatMap((h) => h.paths);
   if (paths.length === 0) return "it changes no path";
   if (lines === null)
     return "the changed lines could not be counted (a binary file, a submodule, or no line count read)";
   if (lines > max) return `${lines} changed lines, over small_change.max_lines ${max}`;
-  if (plan.protected.length > 0) return "it changes a protected path";
-  if (paths.some((p) => PIN_FILES.includes(p))) return "it changes a fork CI pin file";
+  if (plan.protected.length > 0) return `it changes a protected path (${somePaths(plan.protected)})`;
+  const pins = paths.filter((p) => PIN_FILES.includes(p));
+  if (pins.length > 0) return `it changes a fork CI pin file (${somePaths(pins)})`;
   const critical = plan.hits.filter((h) => h.weight === "critical").map((h) => h.rule);
   return critical.length > 0 ? `it changes paths of the critical rule ${critical.join(", ")}` : "";
 }

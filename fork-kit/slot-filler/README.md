@@ -670,8 +670,13 @@ checkout:
   of starting a lens whose report would not count; its other items start as usual. The format and the lens names
   are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
 - `dispatchCheck` (optional; `false` turns it off): the check before a `lens` or `writer` item starts and before
-  autostep's ready label (fork issue #888). Keys and defaults: `issueCheck` `"Issues named"`, `headCheck`
-  null, `roundCap` `2` (null turns one off; set `roundCap` to the merge gate's `rounds.max` when that is not 2). A lens never starts on a merged or closed pull request (the
+  autostep's ready label (fork issue #888). Keys: `issueCheck` (the check run of the pull request body's issue
+  check), `headCheck` and `roundCap` (the merge gate's `rounds.max`); each is off (null) unless the config names it.
+  They are project facts: set them for every repository at the top, or per repository under `"repos":
+  {"owner/name": {...}}` (case ignored; an entry's keys win for that repository only), e.g. `{"repos":
+  {"owner/app": {"issueCheck": "Issues named", "roundCap": 2}}}`. T3's own step already caps rounds by each
+  project's `rounds.max`. A check run passes as GitHub counts a required check (success, neutral or skipped), the
+  same rule before a lens starts and before the label. A lens never starts on a merged or closed pull request (the
   ones its `pr`, `prs`, readyWhen and autostep mark name; a readyWhen `pr-merged` PR is one it waits for, not one it
   reads), nor while `issueCheck` failed on the head (it starts by itself once the check passes). A lens or writer
   whose `round` (an item field; autostep sets it, and lens-watch when its entry has no `maxRounds` of its own) is past
