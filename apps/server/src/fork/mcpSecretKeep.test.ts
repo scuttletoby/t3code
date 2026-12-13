@@ -169,6 +169,10 @@ it.effect("a stored MCP secret stays with the URL, command and args it was store
           name: "local",
           server: { command: "local-mcp", env: { TOKEN: kept, API_BASE_URL: apiBase } },
         },
+        "stdio to http, env secret kept as a header": {
+          name: "local",
+          server: { url: elsewhere, headers: { TOKEN: kept } },
+        },
         "project's own server: URL moved, header kept": {
           projectId,
           name: "linear",
@@ -205,6 +209,7 @@ it.effect("a stored MCP secret stays with the URL, command and args it was store
       "command moved, env kept": "refused: command",
       "args moved, env kept": "refused: args",
       "args omitted where some were stored, env kept": "refused: args",
+      "stdio to http, env secret kept as a header": "refused: No secret is stored for TOKEN.",
       "project's own server: URL moved, header kept": "refused: URL",
       "same URL, header and OAuth client secret kept": "saved",
       "same command and args, env kept": "saved",
