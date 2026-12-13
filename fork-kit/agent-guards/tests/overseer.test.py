@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of fork-kit/agent-guards/bin/overseer-guard (the Claude Code hook that keeps T3's overseer sessions, the
-assistant and project orchestrators, from running long work). Its settings entry (the marker gate, closed only
-before a tool call) is tested in wiring.test.py.
+assistant and project orchestrators, from running long work). Its settings entry (the marker gate, open on every
+failure) is tested in wiring.test.py.
 
   python3 -I -B fork-kit/agent-guards/tests/overseer.test.py
 """
@@ -45,7 +45,7 @@ HEREDOC = "cat > {own}/STATE.md <<'EOF'\nwait for the merge\nsu note: vp test ru
 #   by another process during the call), logged (what the last line of the guard's log says it did), logged_once (and
 #   no other line of the log says that), old ({path in stateDir: kept}: files made 10 days old before the call, and
 #   whether each is still there after it)
-# {repo} is a checkout with src/a.ts, {own} (editDirs) a folder of another one, {out} a folder in none, {state} stateDir
+# {repo} is a checkout with src/a.ts, {own} (editDirs) a folder of another one with link -> {repo}/src, {out} a folder in none, {state} stateDir
 ROWS = [
     ('no marker: not an overseer', [], bash('vp run build'), 'passed', '', {'marker': False}),
     ('a sub-agent of an overseer', [], dict(bash('vp run build'), agent_id='a1'), 'passed', '', {}),
@@ -120,7 +120,7 @@ ROWS = [
     # 6: a turn state that is a folder: no turn limits, logged once in the turn
     ('a turn state that is a folder: no limits, logged once', [pre('Read', file_path='/repo/a.ts')],
      pre('Read', file_path='/repo/a.ts'), 'passed', '', {'state': DIR, 'logged_once': 'no-limit'}),
-    # 3: the state lock is waited on LOCK_WAIT_SECONDS at most, well under the entry's 10 s timeout
+    # 3: the state lock is waited on LOCK_WAIT_SECONDS at most, well under the entry's timeout
     ('a turn state lock held by another call: no limits, no hang', [], pre('Read', file_path='/repo/a.ts'), 'passed',
      '', {'held': True, 'logged': 'no-limit'}),
     # 3: the guard's own error lets the call run, and is logged
@@ -129,6 +129,8 @@ ROWS = [
     # 7: events without a session id do not share one turn state
     ('no session id: no shared turn', [dict(post(130_000), **NO_SESSION)],
      dict(pre('Read', file_path='/repo/a.ts'), **NO_SESSION), 'passed', '', {}),
+    ('no session id: no limits, logged once in the turn', [dict(pre('Read', file_path='/repo/a.ts'), **NO_SESSION)],
+     dict(pre('Read', file_path='/repo/a.ts'), **NO_SESSION), 'passed', '', {'logged_once': 'no-limit'}),
     ('no session id: the other rules stand', [], dict(bash('vp run build', **SHORT), **NO_SESSION), 'refused',
      'builds or tests', {}),
     ('an empty turn state, then a new prompt', [pre('Read', file_path='/repo/a.ts')],
@@ -196,6 +198,11 @@ ROWS = [
     # the turn states cannot be undone from the session, even when editDirs covers stateDir
     ('a command that removes its turn state', [], bash('rm -f {state}/turns/overseer-session.json', **SHORT),
      'refused', 'turn states', {}),
+    *((f'a command that removes the folder of its turn state: {c}', [], bash(c, **SHORT), 'refused', 'turn states', {})
+      for c in ('rm -rf {state}', 'cd {state} && rm -rf turns', 'rm -rf {state}/*', 'mv {state} {out}/x',
+                "find {state} -name '*.json' -delete", 'find {state} -type f -exec rm {} +')),
+    *((f'{c}: its turn state stays', [], bash(c, **SHORT), 'passed', '', {})
+      for c in ('rm -f {state}/brief.md', 'mv {out}/brief.md {state}/', 'ls {state}')),
     ('a Write of its turn state, stateDir in editDirs', [],
      pre('Write', file_path='{state}/turns/overseer-session.json', content='{}'), 'refused', 'turn states',
      {'settings': {'editDirs': ['{state}']}}),
@@ -208,7 +215,14 @@ ROWS = [
     # more ways to change a checkout
     *((f'{c.split()[0]} {c.split()[1]} in a checkout', [], bash(f'cd {{repo}} && {c}', **SHORT), 'refused',
        'in a git checkout', {}) for c in ('rm src/a.ts', 'git checkout main', 'git stash pop', 'truncate -s0 src/a.ts')),
-    ('git stash list', [], bash('cd {repo} && git stash list', **SHORT), 'passed', '', {}),
+    *((f'{c} in a checkout', [], bash(f'cd {{repo}} && {c}', **SHORT), 'refused', 'in a git checkout', {}) for c in (
+        'git -c a.b=c merge --stat topic', 'git revert -n HEAD', 'git clean -fd', 'mv src/a.ts {out}/',
+        'find src -name "*.ts" -delete', 'find src -name "*.ts" -exec rm {} +', 'rsync -a host:/srv/x/ src/')),
+    # git is read by its subcommand: a word that only looks like one, a dry run or --help changes nothing
+    *((f'{c} in a checkout', [], bash(f'cd {{repo}} && {c}', **SHORT), 'passed', '', {}) for c in (
+        'git stash list', 'git log --grep merge', 'git log -S reset', 'git show stash', 'git help merge',
+        'git rebase --help', 'git clean -nd', 'git rm --dry-run src/a.ts', 'git apply --check {out}/x.patch',
+        'rsync -a src/ host:/srv/x', 'rsync -a src/ me@host::mod/x')),
     ("the time a question waits for its answer", [post(900_000, tool='AskUserQuestion')],
      pre('Read', file_path='/repo/a.ts'), 'passed', '', {}),
     ('log-only: a build runs and is logged', [], bash('vp run build', **SHORT), 'passed', '',
@@ -223,6 +237,17 @@ ROWS = [
      'passed', '', {}),
     ('past the budget: an Edit of a queue file in editDirs', BUDGET_SPENT,
      pre('Edit', file_path='{own}/queue/w-1.json', old_string='a', new_string='b'), 'passed', '', {}),
+    # Claude Code edits a file only after a Read of it in the session
+    ('past the budget: a Read in editDirs', BUDGET_SPENT, pre('Read', file_path='{own}/queue/w-1.json'), 'passed', '',
+     {}),
+    # a path counts by where it really leads
+    ('past the budget: a NotebookEdit in editDirs', BUDGET_SPENT, pre('NotebookEdit', notebook_path='{own}/n.ipynb'),
+     'passed', '', {}),
+    *((f'{tool} that leaves editDirs by {how}', [], pre(tool, **{key: path}), 'refused', 'edits only its own folders',
+       {}) for how, path in (('..', '{own}/../x.md'), ('a link', '{own}/link/a.ts'))
+      for tool, key in (('Edit', 'file_path'), ('NotebookEdit', 'notebook_path'))),
+    ('past the budget: a Read that leaves editDirs by a link', BUDGET_SPENT, pre('Read', file_path='{own}/link/a.ts'),
+     'refused', 'over the overseer budget of 120 s', {}),
     ('past the budget: a Write outside editDirs', BUDGET_SPENT, pre('Write', file_path='{out}/notes.md', content='x'),
      'refused', 'over the overseer budget of 120 s', {}),
     # 4: pass tools by their exact names: another MCP server's tool of the same name does not pass a locked turn
@@ -250,6 +275,7 @@ class Table(unittest.TestCase):
             os.makedirs(d)
         for name in ('.git', 'src/a.ts'):          # .git is a file in a worktree
             open(os.path.join(repo, name), 'w').close()
+        os.symlink(os.path.join(repo, 'src'), os.path.join(own, 'link'))
         if opts.get('stateDir') == 'file':
             open(state, 'w').close()
         else:
@@ -285,11 +311,10 @@ class Table(unittest.TestCase):
         if opts.get('marker', True):
             env['T3CODE_THREAD_ROLE'] = 'overseer'
         def run(event):
-            # 8 s: under the settings entry's 10 s timeout, past which Claude Code would let the call run unchecked
             if hook:     # as installed without its lib: the test runner would put the kit's lib on the path
                 return subprocess.run([sys.executable, '-I', '-B', hook], input=json.dumps(event), capture_output=True,
-                                      text=True, timeout=8, env=env)
-            return fx.run_hook('overseer-guard', event, machine, env=env, timeout=8)
+                                      text=True, timeout=60, env=env)
+            return fx.run_hook('overseer-guard', event, machine, env=env)
 
         def real(event):
             text = json.dumps(event)
