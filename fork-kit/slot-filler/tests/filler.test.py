@@ -1556,8 +1556,10 @@ class StopsHalfWay(Base):
         self.assertEqual(self.w.api.by_request, {})
         self.assertTrue(any('kept the intent for w1 on local: its parent thread thread-orch was settled' in l
                             for l in self.log_lines()))
-        # Archived next: nothing can start under it and the id has no task there, so the intent goes, the item waits.
+        # Archived next: nothing can start under it. Once the claim ends with no task there, the intent goes, the item
+        # waits.
         self.w.api.gone = {'thread-orch'}
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.CLAIM_S)
         self.assertEqual(self.run_filler(), 0)
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
@@ -1654,14 +1656,162 @@ class StopsHalfWay(Base):
 
     def test_a_queue_file_deleted_mid_start_drops_the_intent(self):
         self.item('w1')
-        self.w.api.start = lambda body: (_ for _ in ()).throw(Crash())
-        with self.assertRaises(Crash):
+        with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
             self.run_filler()
         os.remove(os.path.join(self.q, 'w1.json'))
+        self.run_filler()                                  # T3 may still record its task: only looked up
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), ['w1.json'])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.CLAIM_S)
         self.run_filler()
+        self.assertEqual({b.get('lookupOnly') for b in self.w.api.starts}, {True})
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertTrue(any('dropped the intent for w1' in l for l in self.log_lines()))
         self.assertEqual(os.listdir(os.path.join(self.state, 'requests')), [])
+
+    def test_a_cancelled_item_whose_start_ran_is_found_and_its_id_never_starts_twice(self):
+        path = self.item('w1')
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        text = json.dumps(sf.read_json(path))
+        os.remove(path)
+        self.run_filler()
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'task-1')
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        out = io.StringIO()
+        self.assertEqual(sf.add(self.cfg, text, world=self.w, out=out), 0)     # queued again: already started
+        self.assertIn('already started', out.getvalue())
+        self.run_filler()
+        self.assertEqual(len(self.w.api.by_request), 1)
+
+    def run_at(self, seconds):
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=seconds)
+        self.meter('claudeAgent', 40, age_min=-seconds / 60)
+        self.meter('claude-north', 40, age_min=-seconds / 60)
+        self.run_filler()
+        return os.listdir(os.path.join(self.state, 'inflight'))
+
+    def test_a_cancelled_item_retried_after_15_minutes_keeps_its_claim(self):
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')] * 2
+        path = self.item('w1')
+        text = json.dumps(sf.read_json(path))
+        self.assertEqual(self.run_at(0), ['w1.json'])
+        self.assertEqual(self.run_at(1000), ['w1.json'])     # a real start again, as unclear as the first
+        self.assertEqual([b.get('lookupOnly') for b in self.w.api.starts], [None, None])
+        os.remove(path)
+        self.assertEqual(self.run_at(1015), ['w1.json'])
+        self.assertEqual(sf.add(self.cfg, text, world=self.w, out=io.StringIO(), err=io.StringIO()), 3)
+        self.assertEqual(self.run_at(1000 + sf.CLAIM_S - 1), ['w1.json'])
+        self.w.api.by_request[self.w.api.starts[0]['requestId']] = 'late-task'     # the launch records its task
+        self.assertEqual(self.run_at(1000 + sf.CLAIM_S), [])
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'late-task')
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+
+    def test_a_claim_outlives_its_archived_parent_so_the_id_never_starts_twice(self):
+        for case in ('cancelled', 'still queued'):
+            with self.subTest(case):
+                self.setUp()
+                self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+                path = self.item('w1')
+                text = json.dumps(sf.read_json(path))
+                self.assertEqual(self.run_at(0), ['w1.json'])
+                self.w.api.gone, self.w.api.own = {'thread-orch'}, {'thread-new': []}
+                self.cfg['parentThreadId'] = 'thread-new'            # a new request id would start it here
+                if case == 'cancelled':
+                    os.remove(path)
+                self.assertEqual(self.run_at(15), ['w1.json'])
+                sf.add(self.cfg, text, world=self.w, out=io.StringIO(), err=io.StringIO())
+                self.assertEqual(self.run_at(sf.CLAIM_S - 1), ['w1.json'])
+                self.w.api.by_request[self.w.api.starts[0]['requestId']] = 'late-task'     # the launch records its task
+                self.assertEqual(self.run_at(sf.CLAIM_S), [])
+                self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'late-task')
+                self.assertEqual(list(self.w.api.by_request.values()), ['late-task'])
+
+    def test_a_malformed_marker_of_a_cancelled_item_frees_its_slot_and_its_parent_is_told_once(self):
+        for broken in ({'target': 'x'}, {'requestId': None}):
+            with self.subTest(broken):
+                self.setUp()
+                self.cfg['machines']['local']['maxAgents'] = 1
+                path = self.item('w1')
+                with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
+                    self.run_filler()
+                os.remove(path)
+                marker = os.path.join(self.state, 'inflight', 'w1.json')
+                self.write('state/inflight/w1.json', json.dumps(dict(sf.read_json(marker), **broken)))
+                self.item('w2')
+                self.run_at(sf.CLAIM_S - 1)                   # its task may still show: the slot is kept
+                self.assertEqual((self.started_ids(), self.w.api.notified), ([], []))
+                for seconds in (sf.CLAIM_S, sf.CLAIM_S + 15, 2 * sf.CLAIM_S):
+                    self.assertEqual(self.run_at(seconds), ['w1.json'])        # kept: its id stays taken
+                self.assertEqual(self.started_ids(), ['w2'])
+                self.assertEqual([(p, f'delete {marker}' in t) for p, _, t in self.w.api.notified],
+                                 [('thread-orch', True)])
+
+    def test_a_failed_lookup_after_the_claim_ends_keeps_the_marker(self):
+        path = self.item('w1')
+        with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
+            self.run_filler()
+        os.remove(path)
+        failed = {'state': 'refused', 'code': 'orchestration_error', 'message': 'the lookup failed'}
+        with patch.object(self.w.api, 'start', return_value=failed) as asked:
+            for seconds in (sf.CLAIM_S, 3 * sf.CLAIM_S):
+                self.assertEqual(self.run_at(seconds), ['w1.json'])
+            self.assertEqual([c.args[0].get('lookupOnly') for c in asked.call_args_list], [True, True])
+        self.assertFalse(any('has no task' in l for l in self.log_lines()))
+        self.assertEqual(self.run_at(3 * sf.CLAIM_S + 15), [])        # a clear "not_found" ends it
+
+    def test_the_claim_of_a_marker_without_a_usable_last_ask_counts_from_when_its_item_was_seen_gone(self):
+        for asked in (None, 'x', '2027-11-21T12:00:00Z'):      # from before askedAt, broken, the clock was set back
+            with self.subTest(asked):
+                self.setUp()
+                path = self.item('w1')
+                with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
+                    self.run_filler()
+                os.remove(path)
+                marker = os.path.join(self.state, 'inflight', 'w1.json')
+                intent = {k: v for k, v in sf.read_json(marker).items() if k not in ('askedAt', 'at')}
+                self.write('state/inflight/w1.json', json.dumps(dict(intent, askedAt=asked) if asked else intent))
+                self.assertEqual(self.run_at(2000), ['w1.json'])
+                self.assertEqual(self.run_at(2000 + sf.CLAIM_S - 1), ['w1.json'])
+                self.assertEqual(self.run_at(2000 + sf.CLAIM_S), [])
+
+    def test_a_crash_at_each_boundary_of_a_start_resumes_once_at_the_next_tick(self):
+        real = {'replace': os.replace, 'remove': os.remove}
+        at = 0
+        while True:
+            self.setUp()
+            self.item('w1')
+            left = [at]
+
+            def step():
+                left[0] -= 1
+                if left[0] < 0:
+                    raise Crash()
+            start = self.w.api.start
+
+            def asked(body):
+                step()                              # killed before T3 got it
+                ans = start(body)
+                step()                              # killed before the answer was kept
+                return ans
+            with patch.object(os, 'replace', lambda *a: (step(), real['replace'](*a))), \
+                    patch.object(os, 'remove', lambda *a: (step(), real['remove'](*a))), \
+                    patch.object(self.w.api, 'start', asked):
+                try:
+                    sf.run_once(self.cfg, self.w, if_due=True)
+                    break                           # past the last boundary
+                except Crash:
+                    pass
+            for seconds in (15, 30, 45):
+                self.w.now = lambda s=seconds: NOW + datetime.timedelta(seconds=s)
+                sf.run_once(self.cfg, self.w, if_due=True)
+            with self.subTest(boundary=at):
+                self.assertEqual(len(self.w.api.by_request), 1)
+                self.assertEqual(self.started_ids(), ['w1'])
+                self.assertEqual([os.listdir(os.path.join(self.state, d)) for d in ('inflight', 'requests')], [[], []])
+                self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
+            at += 1
+        self.assertGreater(at, 8)
 
     def test_a_second_run_while_one_holds_the_lock_does_nothing(self):
         self.item('w1')
@@ -1673,6 +1823,143 @@ class StopsHalfWay(Base):
         finally:
             os.close(fd)
         self.assertEqual(self.w.api.starts, [])
+
+
+class IfDue(Base):
+    """`run --if-due`, the timer's form: a tick asks no one until something changed or the time came."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['idleAlarm'] = {'enabled': False, 'passes': 1}
+        self.ended = self.write('agent-ended.json', '{}')
+        self.cfg['wake'] = {'files': [self.ended], 'waitSeconds': 60, 'reconcileSeconds': 300}
+        self.asked = []
+        children = self.w.api.children
+        self.w.api.children = lambda parent: self.asked.append(parent) or children(parent)
+
+    def tick(self, seconds):
+        """Whether the tick that many seconds after NOW made a run."""
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=seconds)
+        n = len(self.asked)
+        sf.run_once(self.cfg, self.w, if_due=True)
+        return len(self.asked) > n
+
+    def touch(self, path):
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    def test_an_empty_queue_runs_only_on_work_an_ended_child_or_the_slow_check(self):
+        self.assertTrue(self.tick(0))
+        before = self.snapshot()
+        self.assertFalse(any(self.tick(s) for s in range(15, 300, 15)))
+        self.assertEqual(self.snapshot(), before)
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('next run: at the latest 2026-11-21T12:05:00Z (nothing waits)', out.getvalue())
+        self.assertTrue(self.tick(300))
+        self.touch(self.ended)
+        self.assertTrue(self.tick(315))
+        self.assertFalse(self.tick(330))
+        self.item('w1')
+        self.assertTrue(self.tick(345))
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertFalse(self.tick(360))             # its own writes wake nothing
+        self.assertTrue(self.tick(0))                # the clock was set back
+
+    def test_a_change_while_a_run_goes_on_is_not_lost(self):
+        children = self.w.api.children
+        self.w.api.children = lambda parent: self.touch(self.ended) or children(parent)
+        self.assertTrue(self.tick(0))
+        self.w.api.children = children
+        self.assertTrue(self.tick(15))
+        self.assertFalse(self.tick(30))
+
+    def test_a_declared_hold_waits_quietly_then_one_resume(self):
+        self.cfg['wake']['waitSeconds'] = 7200
+        hold = self.write('state/holds/claudeAgent.json', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.item('w1')
+        self.assertTrue(self.tick(0))
+        self.assertFalse(self.tick(3585))
+        self.meter('claudeAgent', 40, age_min=-59)
+        self.assertTrue(self.tick(3600))             # it ends
+        self.assertEqual((self.started_ids(), len(self.w.api.by_request)), (['w1'], 1))
+        self.assertFalse(self.tick(3615))
+        self.write('state/holds/claudeAgent.json', json.dumps({'until': '2026-11-21T16:00:00Z'}))
+        self.item('w2')
+        self.assertTrue(self.tick(3630))
+        self.assertFalse(self.tick(3645))
+        os.remove(hold)                              # or it is lifted early
+        self.assertTrue(self.tick(3660))
+        self.assertFalse(self.tick(3675))
+        self.assertEqual((self.started_ids(), len(self.w.api.by_request)), (['w1', 'w2'], 2))
+
+    def test_a_waiting_item_a_stopped_run_and_a_broken_record_are_due(self):
+        self.w.prs[7] = dict(green(), checks=[])
+        self.item('w1', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.assertTrue(self.tick(0))
+        self.assertFalse(self.tick(45))
+        self.w.prs[7] = green()
+        self.assertTrue(self.tick(60))               # GitHub sends no event: the short gap finds it
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.w.api.down = True
+        self.assertTrue(self.tick(360))              # T3 down: nothing finished, so each tick tries
+        self.assertTrue(self.tick(375))
+        self.w.api.down = False
+        self.assertTrue(self.tick(390))
+        self.assertFalse(self.tick(405))
+        for text in ('', '[]', '{"at": "x", "nextAt": 1, "marks": {}}'):
+            self.write('state/wake.json', text)
+            self.assertTrue(self.tick(405), text)
+
+    def test_a_stopped_marker_keeps_the_slow_check_and_a_plain_run_leaves_no_record(self):
+        self.write('state/inflight/w9.json', json.dumps({'item': {'id': 'w9'}, 'machine': 'local', 'stopped': {
+            'code': sf.MALFORMED_MARKER, 'message': 'missing or invalid requestId', 'at': '2026-11-21T12:00:00Z'}}))
+        self.assertTrue(self.tick(0))
+        self.assertFalse(self.tick(60))              # only a person clears it: nothing waits on a run
+        self.assertTrue(self.tick(300))
+        sf.run_once(self.cfg, self.w)                # the unit went back to plain `run`
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertNotIn('next run:', out.getvalue())
+
+    def test_a_run_that_stops_after_its_start_is_due_at_the_next_tick(self):
+        self.assertTrue(self.tick(0))
+        self.item('w1')
+        with patch.object(sf.Filler, 'idle_check', side_effect=sf.ApiError('T3 stopped')):
+            self.assertTrue(self.tick(15))
+        self.assertEqual(self.started_ids(), ['w1'])         # its file and marker are gone: the old marks again
+        self.assertTrue(self.tick(30))
+        self.assertFalse(self.tick(45))
+
+    def test_a_hold_that_ends_while_a_run_goes_on_is_due_at_the_next_tick(self):
+        self.write('state/holds/claudeAgent.json', json.dumps({'until': '2026-11-21T12:00:10Z'}))
+        self.item('w1')
+
+        def slow(*_):
+            self.w.now = lambda: NOW + datetime.timedelta(seconds=12)
+        with patch.object(sf.Filler, 'idle_check', slow):
+            self.assertTrue(self.tick(0))
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(self.tick(15))
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_autostep_wakes_at_its_next_sweep(self):
+        with patch.object(sf.Filler, 'autostep_cfg', return_value=({'everyMinutes': 2}, None)), \
+                patch.object(sf.Filler, 'autostep'):
+            self.assertTrue(self.tick(0))
+            self.assertFalse(self.tick(105))
+            self.assertTrue(self.tick(120))
+
+    def test_a_repeating_item_wakes_at_its_next_run(self):
+        self.cfg['wake']['reconcileSeconds'] = 3600
+        self.item('sweep', kind='other', folder=os.path.join(self.tmp, 'backlog'), repeat=10)
+        self.assertTrue(self.tick(0))
+        self.w.api.live.clear()                      # that run ended
+        self.touch(self.ended)
+        self.assertTrue(self.tick(120))
+        self.assertFalse(self.tick(585))
+        self.assertTrue(self.tick(600))
+        self.assertEqual(self.started_ids(), ['sweep.r1', 'sweep.r2'])
 
 
 class OfflineMachines(Base):
@@ -1694,6 +1981,58 @@ class OfflineMachines(Base):
 
     def offline_lines(self):
         return [l for l in self.log_lines() if ' offline: ' in l or ' back online' in l]
+
+    def test_the_claim_of_a_cancelled_item_does_not_count_time_its_machine_is_offline(self):
+        self.pin_to_north()
+        os.remove(os.path.join(self.q, 'w1.json'))
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=2 * sf.CLAIM_S)
+        self.run_filler()
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), ['w1.json'])
+        self.w.api.link_status = {}
+        self.run_filler()                             # back: the claim starts again, a late record can still come
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), ['w1.json'])
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=3 * sf.CLAIM_S + 1)
+        self.run_filler()
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertEqual(self.started_ids(), [])
+
+    def test_the_claim_of_a_still_queued_item_does_not_count_time_its_machine_is_offline(self):
+        for case in ('parent archived', 'cancelled before it is back', 'stopped, then cancelled'):
+            with self.subTest(case):
+                self.setUp()
+                self.pin_to_north()
+                path, marker = os.path.join(self.q, 'w1.json'), os.path.join(self.state, 'inflight', 'w1.json')
+                if case.startswith('stopped'):
+                    self.write('state/inflight/w1.json', json.dumps(dict(sf.read_json(marker), stopped={
+                        'code': 'bad_request', 'message': 'x', 'at': '2026-11-21T12:00:00Z'})))
+                self.w.api.link_status = {'env-north': 'unreachable'}
+                self.w.now = lambda: NOW + datetime.timedelta(seconds=2 * sf.CLAIM_S)
+                self.run_filler()                             # offline, and the item still waits in its file
+                if case == 'parent archived':
+                    self.w.api.gone, self.w.api.own = {'thread-orch'}, {'thread-new': []}
+                    self.cfg['parentThreadId'] = 'thread-new'
+                else:
+                    os.remove(path)
+                self.w.api.link_status = {}
+                self.w.now = lambda: NOW + datetime.timedelta(seconds=3 * sf.CLAIM_S - 1)
+                self.run_filler()                             # back: no task yet, its late record can still come
+                self.assertTrue(os.path.exists(marker))
+                self.w.api.by_request[self.to_north()[0]['requestId']] = 'late-task'
+                self.run_filler()
+                self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'late-task')
+                self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+
+    def test_a_malformed_marker_whose_item_and_machine_are_gone_is_stopped_and_its_parent_is_told_once(self):
+        self.pin_to_north()
+        os.remove(os.path.join(self.q, 'w1.json'))
+        del self.cfg['machines']['north']
+        marker = os.path.join(self.state, 'inflight', 'w1.json')
+        self.write('state/inflight/w1.json', json.dumps(dict(sf.read_json(marker), requestId=None)))
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(sf.read_json(marker)['stopped']['code'], sf.MALFORMED_MARKER)      # kept: its id stays taken
+        self.assertEqual([(p, f'delete {marker}' in t) for p, _, t in self.w.api.notified], [('thread-orch', True)])
 
     def test_an_unreachable_machine_is_not_asked_and_logged_once_each_way(self):
         self.pin_to_north()
@@ -1942,6 +2281,34 @@ class BrokenQueueFiles(Base):
         self.assertTrue(any('refused w1.json: started/w1.json exists' in l for l in self.log_lines()))
 
 
+class RefusedFiles(Base):
+    def test_a_refused_hand_written_file_is_told_once_per_content_to_its_parent(self):
+        self.cfg['parents'] = [{'id': 'thread-sub'}]
+        self.cfg['idleAlarm'] = {'enabled': False}
+        self.w.api.own['thread-sub'] = []
+        old = NOW.timestamp() - sf.REFUSED_TELL_S
+        self.item('new', kind='writr', mtime=NOW.timestamp())        # may still be being written
+        path = self.item('bad', kind='writr', parentThreadId='thread-sub', mtime=old)
+        broken = self.write('queue/broken.json', '{"id": ')
+        os.utime(broken, (old, old))
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual([(to, '"kind" must be one of' in text, 'not JSON' in text)
+                          for to, _, text in self.w.api.notified],
+                         [('thread-sub', True, False), ('thread-orch', False, True)])
+        self.item('bad', kind='wrong', parentThreadId='thread-sub', mtime=old)
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 3)
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_refused_file_with_a_time_far_ahead_is_told_at_once(self):
+        self.cfg['idleAlarm'] = {'enabled': False}
+        self.item('soon', kind='writr', mtime=NOW.timestamp() + 30)     # clocks differ a little: maybe being written
+        self.item('ahead', kind='writr', mtime=NOW.timestamp() + 365 * 86400)
+        self.run_filler()
+        self.assertEqual(['ahead.json' in text for _, _, text in self.w.api.notified], [True])
+
+
 class AddItem(Base):
     """`slot-filler add`: an item is checked with the timer's own rules when it is added, not later at a start."""
 
@@ -2046,6 +2413,7 @@ class AddItem(Base):
         rc, _, err = self.add(self.spec('w2'))
         self.assertEqual(rc, 3)
         self.assertIn('a start of w2 is in flight', err)
+        self.assertIn('for the same work wait until that file is gone', err)
         self.assertEqual(self.queue_names(), ['started'])
 
     def test_a_retry_while_its_start_is_in_flight_is_the_same_item(self):
@@ -2280,6 +2648,27 @@ class AddItem(Base):
         os.remove(os.path.join(self.tmp, 'backlog', 'bar.json'))
         self.item('bar', folder=os.path.join(self.tmp, 'backlog'), repeat=30)     # the refused one, by hand
         self.assertTrue(self.timer_refuses_runs_of('bar'))                         # the timer refuses the same clash
+
+    def test_json_gives_one_receipt_or_one_refusal(self):
+        def add(it, **kw):
+            rc, out, err = self.add(it, as_json=True, **kw)
+            self.assertEqual(err, '')
+            return rc, json.loads(out)
+        it, path = self.spec('w1'), os.path.join(self.q, 'w1.json')
+        self.assertEqual(add(it, check=True), (0, {'id': 'w1', 'state': 'ok', 'path': path, 'where': 'queue'}))
+        for _ in range(2):
+            self.assertEqual(add(it), (0, {'id': 'w1', 'state': 'queued', 'path': path, 'where': 'queue'}))
+        rc, no = add(dict(it, kind='nope'))
+        self.assertEqual((rc, no['id'], no['state'], '"kind" must be one of' in no['why']), (3, 'w1', 'refused', True))
+        self.assertEqual(add('{')[1]['state'], 'refused')
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.assertEqual(add(it), (0, {'id': 'w1', 'state': 'inFlight', 'path': path}))
+        self.run_filler()
+        rc, done = add(it)
+        self.assertEqual((rc, done['state'], done['taskId']), (0, 'started', 'task-1'))
+        self.assertEqual(done['requestId'], self.w.api.starts[0]['requestId'])
 
     def test_add_from_the_command_line(self):
         path = self.write('cfg.json', json.dumps(self.cfg))
@@ -5027,7 +5416,7 @@ MUTATIONS = {
         "left = int(r['availableMb']) - pend - cost - floor", "left = int(r['availableMb']) - cost - floor",
         'Memory.test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires'),
     'memory: this machine is read again after a start here': (
-        "            self.readings.pop(name, None)\n", "            pass\n",
+        "                self.readings.pop(n, None)\n", "                pass\n",
         'Memory.test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start'),
     'memory: a reservation expires': (
         "return t is not None and -FUTURE_SKEW_S <= now - t.timestamp() < settle", "return t is not None",
@@ -5443,8 +5832,8 @@ MUTATIONS = {
         '            if False:\n',
         'AnyMachine.test_a_bad_request_on_a_retry_keeps_the_marker_and_stops_asking'),
     'a stopped marker holds no slot': (
-        "        for name in self.pinned(stopped=False).values():\n",
-        "        for name in self.pinned().values():\n",
+        "        for iid, name in self.pinned(stopped=False).items():\n",
+        "        for iid, name in self.pinned().items():\n",
         'AnyMachine.test_a_stopped_marker_holds_no_slot'),
     'status shows a stopped marker as stopped': (
         "    inflight = sorted(f.pinned(stopped=False).items())\n",
@@ -5544,6 +5933,9 @@ MUTATIONS = {
     'an offline machine is not asked': (
         "            if machine in self.offline:\n                continue", "            if False:\n                continue",
         'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),
+    'offline time does not count toward the claim of an item still queued': (
+        "                self.claimed(path, intent)     # before every skip", "                pass     # before every skip",
+        'OfflineMachines.test_the_claim_of_a_still_queued_item_does_not_count_time_its_machine_is_offline'),
     'offline is logged once each way': (
         "        if off != before:\n            write_json(self.offline_path, off)\n", "",
         'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),
@@ -5647,6 +6039,54 @@ class Memory(Base):
                             and 'north low on memory' in l for l in self.log_lines()))
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
+
+    def test_machines_of_one_host_share_its_memory_and_its_caps(self):
+        for m in self.cfg['machines'].values():
+            m['host'] = 'desk'
+        self.w.api.mem['env-north']['availableMb'] = 8000     # both read the one computer's memory
+        for i in range(1, 9):
+            self.item(f'w{i}')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2', 'w3', 'w4'])      # (8000 - 1024) / 1536, not twice that
+        self.assertTrue(any('waiting w5' in l and 'local low on memory' in l and 'north low on memory' in l
+                            for l in self.log_lines()))
+
+        self.setUp()
+        for m in self.cfg['machines'].values():
+            m['host'] = 'desk'
+        self.cfg['hosts'] = {'desk': {'maxAgents': 3, 'maxWriters': 1}}
+        self.w.api.live = [{'taskId': 't0', 'status': 'running', 'live': True, 'environmentId': 'env-north'}]
+        self.old_record('r0', 600, task='t0', kind='lens', machine='north')
+        self.item('w1')
+        self.item('w2', priority=-1)
+        for i in (1, 2):
+            self.item(f'o{i}', kind='other', priority=-2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['o1', 'r0', 'w1'])            # 3 agents there, 1 of them a writer
+        self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
+
+    def test_an_unclear_writer_takes_a_writer_slot_of_its_host(self):
+        for m in self.cfg['machines'].values():
+            m['host'] = 'desk'
+        self.cfg['hosts'] = {'desk': {'maxWriters': 1}}
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+        self.item('w1', priority=1)
+        self.item('w2')
+        self.run_filler()
+        self.run_filler()                                    # in the run that asked, and in the next one
+        self.assertEqual([b['task']['title'] for b in self.w.api.starts], ['Task w1'])
+        self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
+
+    def test_a_wrong_host_or_wake_setting_refuses_the_config(self):
+        ok = dict(self.cfg, machines={'local': {'host': 'desk'}}, hosts={'desk': {'maxWriters': 2}},
+                  wake={'files': ['~/ended.json']})
+        path = self.write('cfg.json', json.dumps(ok))
+        self.assertEqual(sf.load_config(path)['wake']['files'], [os.path.expanduser('~/ended.json')])
+        for bad in ({'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
+                    {'hosts': {'desk': {'maxAgents': '2'}}}, {'machines': {'local': {'host': ''}}, 'hosts': {}},
+                    {'wake': []}, {'wake': {'files': ['ended.json']}}, {'wake': {'waitSeconds': 0}}):
+            with self.subTest(bad), self.assertRaises(sf.ConfigError):
+                sf.load_config(self.write('cfg.json', json.dumps(dict(ok, **bad))))
 
     def test_each_machines_learned_cost_places_its_writers_this_ones_from_its_kit_a_linked_ones_from_its_reading(self):
         self.w.learned = {'writer': 2048}
@@ -6584,9 +7024,12 @@ class ModelTiers(Base):
         }
         self.meter('claudeAgent', 100)
         self.meter('codex_a', 20)
-        self.item('w1', kind='writer', jobKind='writer')
+        self.cfg['machines']['local']['maxWriters'] = 1
+        self.item('w1', kind='writer', jobKind='writer', priority=1)
+        self.item('w2', kind='writer', jobKind='writer')
         self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
         self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 1)      # w1 may run: it keeps the one writer slot from w2
         self.assertEqual(self.started_ids(), [])
         rid = self.w.api.starts[0]['requestId']
         first_target = self.w.api.starts[0]['task']['target']
