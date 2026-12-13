@@ -1,0 +1,7 @@
+{
+  "low-flipped": ["value < low", "value > low"],
+  "high-flipped": ["value > high", "value < high"],
+  "times-to-plus": ["count * each", "count + each"],
+  "ten-left-out": ["count >= 10", "count > 10"],
+  "discount-added": ["total - each", "total + each"]
+}
