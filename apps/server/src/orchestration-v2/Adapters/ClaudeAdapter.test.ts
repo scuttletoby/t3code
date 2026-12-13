@@ -2384,6 +2384,7 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         assert.deepStrictEqual((yield* opened()).env, {
           PATH: "/usr/bin",
           CLAUDE_CODE_ENABLE_CFC: "1",
+          CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1", // Fork: claudeModelDowngrade turns it off
         });
         assert.deepStrictEqual(sharedEnv, { PATH: "/usr/bin" });
 
