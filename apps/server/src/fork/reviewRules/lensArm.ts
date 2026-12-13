@@ -234,7 +234,7 @@ export function gateRounds(
       person = at;
     }
   }
-  const { entries, history } = lensEntries(posts, overridePrefix, isOverride);
+  const { entries, roundHistory } = lensEntries(posts, overridePrefix, isOverride);
   const reports: Record<string, readonly [EntryHow, string]> = {};
   const newer = (at: PostAt) => newest !== null && olderThan(at, newest);
   for (const [key, { at, sha, body }] of entries) {
@@ -247,7 +247,7 @@ export function gateRounds(
   }
   const by: PostAt | null = person;
   const decided = by !== null && [...entries.values()].every(({ at }) => olderThan(at, by));
-  return judgeRounds(review, history, reports, decided, changeOf, overridePrefix);
+  return judgeRounds(review, roundHistory, reports, decided, changeOf, overridePrefix);
 }
 
 /**

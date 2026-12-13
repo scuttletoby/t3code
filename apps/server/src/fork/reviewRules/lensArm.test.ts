@@ -41,6 +41,8 @@ const REPO = "owner/repo";
 const [A, B, C] = ["a", "b", "c"].map((x) => x.repeat(40)) as [string, string, string];
 const URL_OF = (id: number) => `https://github.com/${REPO}/pull/7#issuecomment-${id}`;
 const CLEAN = "state: fine\nblocker: none\nmajor: none";
+/** A report with a major: the read after it is a fix round (the cap counts fix rounds, not reads). */
+const MAJOR = "state: fine\nblocker: none\nmajor: fixed in the next round";
 /** The login T3 posts its override as. */
 const POSTER = "agent-login";
 
@@ -314,14 +316,19 @@ describe("lens_arm arms only a head the gate passes", () => {
   });
 
   it("from round 3 the approach lens is required: an override cannot stand in for it", () => {
-    const posts = [post("code", C), post("code r2", B), quick(A, "yes")];
+    const posts = [
+      post("code", C, MAJOR),
+      post("code r2", B, MAJOR),
+      post("code r3", A),
+      quick(A, "yes"),
+    ];
     refusedWith(
       arm({ posts, why: `quick check ${URL_OF(next - 1)}` }),
       "findings",
       /lens approach has no read an override can cover/u,
     );
     const withApproach = [...posts, post("approach", A)];
-    const plan = arm({ posts: withApproach, why: `quick check ${withApproach[2]!.where}` });
+    const plan = arm({ posts: withApproach, why: `quick check ${withApproach[3]!.where}` });
     assert.strictEqual(plan.kind, "arm", JSON.stringify(plan));
     if (plan.kind === "arm") assert.strictEqual(plan.round, 3);
   });
@@ -338,14 +345,17 @@ describe("lens_arm arms only a head the gate passes", () => {
     const review: ReviewBlock = { ...basic, rounds: { approach_at: null, max: 2 } };
     const two = arm({ posts: [post("code", B), post("code r2", A)], base: { review } });
     assert.strictEqual(two.kind, "arm", JSON.stringify(two));
-    const three = [post("code", C), post("code r2", B), quick(A, "yes")];
+    const three = [post("code", C, MAJOR), post("code r2", B, MAJOR), quick(A, "yes")];
     refusedWith(
       arm({ posts: three, why: three[2]!.where, base: { review } }),
       "findings",
       /past the cap of 2/u,
     );
     refusedWith(
-      arm({ posts: [post("code", C), post("code r2", B), post("code r3", A)], base: { review } }),
+      arm({
+        posts: [post("code", C, MAJOR), post("code r2", B, MAJOR), post("code r3", A)],
+        base: { review },
+      }),
       "findings",
       /past the cap of 2/u,
     );

@@ -29,7 +29,7 @@ import {
   type LensStartPullRequest,
 } from "./lensStart.ts";
 import { type ReviewBlock } from "./plan.ts";
-import { judgeRounds, roundMarker } from "./rounds.ts";
+import { judgeRounds, roundMarker, type HistoryRead } from "./rounds.ts";
 
 const V = JSON.parse(
   NodeFS.readFileSync(
@@ -58,6 +58,11 @@ const report = (lens: string, sha: string): LensStartPost => ({
   where: `report ${lens} ${sha}`,
   when: "",
 });
+/** A report with a major: the read after it is a fix round (the cap counts fix rounds, not reads). */
+const fixed = (lens: string, sha: string): LensStartPost => {
+  const clean = report(lens, sha);
+  return { ...clean, body: clean.body.replace("major: none", "major: fixed in the next round") };
+};
 /** Every lens prompt of a config, read at the base. */
 const promptsOf = (review: ReviewBlock) =>
   Object.fromEntries(Object.values(review.lenses).map((l) => [l.prompt, `Look at ${l.prompt}.`]));
@@ -158,10 +163,16 @@ function gatePasses(
   const required = new Set(input.map(lensKey));
   if (review.mode === "enforce") {
     pathLenses.forEach((name) => required.add(lensKey(name)));
-    const history = lensScan(
-      posts.filter((p) => p.override === undefined),
-      V.override_prefix,
-    ).history;
+    // The gate counts fix rounds by each read's body (lens.Review.round_history): none for an edited or hidden one.
+    const history = posts
+      .filter((p) => p.override === undefined)
+      .flatMap((p) =>
+        lensScan([p], V.override_prefix).history.map(([name, sha]): HistoryRead => [
+          name,
+          sha,
+          p.edited || p.hidden || p.unread ? null : p.body,
+        ]),
+      );
     if (judgeRounds(review, history, {}, false, changeOf).approach)
       required.add(lensKey(review.rounds.approach_lens!));
     // review_rounds: UNREAD (no full sha, a newer override) or a REPORT with no findings section fails the head.
@@ -219,7 +230,7 @@ describe("lens_start on the shared vectors", () => {
       const review = configs[r.config]!;
       const changes = r.changes as Record<string, string> | undefined;
       const changeOf = changes && ((sha: string) => changes[sha] ?? sha);
-      const history = r.history as Array<[string, string | null]>;
+      const history = r.history as Array<HistoryRead>;
       assert.notInclude(
         history.map(([, sha]) => sha),
         fresh,
@@ -233,7 +244,13 @@ describe("lens_start on the shared vectors", () => {
         );
       const next = startRounds(review, history, fresh, changeOf).round;
       const marked = history.some(([name]) => roundMarker(name) >= next);
-      assert.isTrue(next === r.expect.round + 1 || (marked && next === r.expect.round), r.name);
+      // Without bodies every read opens a fix round (findings unknown), so a new head is one more; with them, a read
+      // after a round with no blocker or major is no round, so it may stay the same.
+      const bodies = history.some((read) => read.length > 2);
+      assert.isTrue(
+        next === r.expect.round + 1 || ((marked || bodies) && next === r.expect.round),
+        r.name,
+      );
       ran++;
     }
     assert.strictEqual(ran, V.rounds.length);
@@ -661,7 +678,7 @@ describe("lens_start answers the state question", () => {
   });
 
   it("a round already at the limit: the head read in round 4 still gets its missing lens; round 5 never starts", () => {
-    const four = [report("code", A), report("code", B), report("code", C), report("code", D)];
+    const four = [fixed("code", A), fixed("code", B), fixed("code", C), fixed("code", D)];
     const at = planLensStart(
       input({
         pullList: [pull(1, { head: D, posts: four, changes: [["M", "src/storage/x.sql"]] })],
@@ -822,7 +839,7 @@ describe("lens_start's plan, prompt and refusals", () => {
 
   it("from round 3 the approach lens joins, with its own runner", () => {
     const plan = planLensStart(
-      input({ pullList: [pull(1, { head: C, posts: [report("code", A), report("code", B)] })] }),
+      input({ pullList: [pull(1, { head: C, posts: [fixed("code", A), fixed("code", B)] })] }),
     );
     assert.deepStrictEqual(lensesOf(plan), ["code", "approach"]);
     assert.deepStrictEqual(
@@ -878,7 +895,7 @@ describe("lens_start's plan, prompt and refusals", () => {
       weightRunners: { critical: at("high") },
       lensRunners: { "data-2": at("xhigh") },
     });
-    const posts = [report("data-1", A), report("data-1", B)];
+    const posts = [fixed("data-1", A), fixed("data-1", B)];
     const late = planLensStart(
       input({ rules: own, pullList: [pull(1, { head: C, posts, changes: [...critical] })] }),
     );
@@ -1025,9 +1042,9 @@ describe("lens_start's plan, prompt and refusals", () => {
           pull(1, {
             head: C,
             posts: [
-              report("code", A),
+              fixed("code", A),
               report("security", A),
-              report("code", B),
+              fixed("code", B),
               report("security", B),
             ],
           }),
@@ -1036,7 +1053,7 @@ describe("lens_start's plan, prompt and refusals", () => {
     );
     assert.deepStrictEqual(lensesOf(late), [...named, FALLBACK_REVIEW.rounds.approach_lens]);
     assert.include(late.starts[2]!.prompt, "approach can reach a mergeable state");
-    const over = [A, B, C, D].map((sha) => report("code", sha));
+    const over = [A, B, C, D].map((sha) => fixed("code", sha));
     assert.include(
       planLensStart(
         input({ review: null, required: ["code"], pullList: [pull(1, { head: E, posts: over })] }),
@@ -1062,7 +1079,7 @@ describe("lens_start's plan, prompt and refusals", () => {
 
   it("the prompt: read only, the lens text, the state question word for word, the report rules and earlier reads", () => {
     const plan = planLensStart(
-      input({ pullList: [pull(4, { head: B, posts: [report("code", A)] })] }),
+      input({ pullList: [pull(4, { head: B, posts: [fixed("code", A)] })] }),
     );
     const prompt = plan.starts[0]!.prompt;
     assert.include(prompt, "Read only");
@@ -1748,7 +1765,7 @@ describe("lens_start plans what the gate reads (fix round A+B)", () => {
       lenses: { ...basic.lenses, "stuck-audit": { prompt: "stuck-audit.md" } },
       rounds: { ...basic.rounds, approach_lens: "stuck-audit" },
     };
-    const posts = [report("code", A), report("code", B)];
+    const posts = [fixed("code", A), fixed("code", B)];
     const plan = planLensStart(input({ review: own, pullList: [pull(1, { head: C, posts })] }));
     assert.deepStrictEqual(lensesOf(plan), ["code", "stuck-audit"]);
     assert.strictEqual(plan.starts[1]!.runner.model, "claude-fable-5-2");
