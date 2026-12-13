@@ -69,30 +69,57 @@ compare it with what the plan says.
 
 Optional: `.github/review-kit.json`. No file means the defaults. Every key is optional except `version`:
 
-| Key                 | Default                                                                                                                             |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `version`           | `1` (a newer version is refused with a plain message: update the kit)                                                               |
-| `queue_config`      | `.github/pr-queue.json`                                                                                                             |
-| `runner`            | `{"model": "claude-opus-5-5", "effort": "medium"}`: every lens `weight_runners` does not set                                        |
-| `weight_runners`    | `{"critical": {"model": "claude-opus-5-5", "effort": "high"}}`: every lens of a critical change (a file's entries merge per weight) |
-| `lens_runners`      | `{}`: `{"<lens>": {"model", "effort"}}` for a lens that needs another runner (wins over both)                                       |
-| `audit_runner`      | `{"model": "claude-fable-5-2", "effort": "high"}`: the one audit of a pull request still stuck                                      |
-| `forbidden_efforts` | `["low", "max"]`: a runner with one of these is refused                                                                             |
-| `lens_rounds`       | `2`: lens rounds before the orchestrator checks fix diffs itself and stuck means an audit                                           |
-| `minors`            | `same-round` (fixed in the PR or dropped; see `MINORS` in lib/review_kit.py) or `issue`                                             |
-| `state_question`    | _What happens when this runs again, stops half-way, or meets existing, old or empty state?_                                         |
+| Key                 | Default                                                                                                                                                                     |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`           | `1` (a newer version is refused with a plain message: update the kit)                                                                                                       |
+| `queue_config`      | `.github/pr-queue.json`                                                                                                                                                     |
+| `runner`            | `{"model": "claude-opus-5-5", "effort": "medium"}`: every lens `weight_runners` does not set (hand-started lenses only; `lens_start` uses T3's `runner`)                    |
+| `weight_runners`    | `{"critical": {"model": "claude-opus-5-5", "effort": "high"}}`: a runner or non-empty ordered list of runners per weight (`critical`, `normal`, `light`; merges per weight) |
+| `lens_runners`      | `{}`: `{"<lens>": <runner>}` for a lens that needs another runner (wins over both without advancing an ordered tier list)                                                   |
+| `audit_runner`      | `{"model": "claude-fable-5-2", "effort": "high"}`: the one audit of a pull request still stuck                                                                              |
+| `forbidden_efforts` | `["low", "max"]`: a runner with one of these is refused                                                                                                                     |
+| `lens_rounds`       | `2`: lens rounds before the orchestrator checks fix diffs itself and stuck means an audit                                                                                   |
+| `minors`            | `same-round` (fixed in the PR or dropped; see `MINORS` in lib/review_kit.py) or `issue`                                                                                     |
+| `state_question`    | _What happens when this runs again, stops half-way, or meets existing, old or empty state?_                                                                                 |
 
-[review-kit.example.json](review-kit.example.json) shows one. An empty file, an unknown key or a wrong value is
-refused with a plain message naming every problem, so a typo never turns into a silent default. A project that keeps
-the file under another name gives it with `--settings <file>` to every `plan` and `check`; without it, a plan that
-finds no queue config names any `.github/*review-kit*.json` it sees as the likely missing `--settings`.
+[review-kit.example.json](review-kit.example.json) shows one. Each runner object requires `"model"` and `"effort"`
+(trimmed non-empty strings; `"effort"` must not be in `forbidden_efforts`), and accepts optional `"driver"` (a provider
+driver id such as `"claudeAgent"` or `"antigravity"`), `"effort_option"` (reasoning option id such as
+`"thought_level"`, default `"effort"`), and `"fallback"` (one fallback runner object used when the primary is out of
+usage or its login/provider is unavailable; checked against `forbidden_efforts`, must differ from the primary, and
+cannot itself nest another `"fallback"`). When `weight_runners.<weight>` is an ordered list `[runner0, runner1, ...]`,
+lenses of that tier are assigned in rule order (`index % len(list)` across the full required lens list before skipping
+already-read lenses, so a partial re-run never shifts a lens's slot); a lens in `lens_runners` takes its own runner
+without advancing the tier slot. An empty file, an unknown key, an empty runner list or a wrong value is refused with a
+plain message naming every problem, so a typo never turns into a silent default. Old kit copies from before ordered
+lists or `driver`/`effort_option`/`fallback` refuse configs that use them with exit 2 (fail closed): update the pinned
+kit before adding those fields to `.github/review-kit.json`. A project that keeps the file under another name gives it
+with `--settings <file>` to every `plan` and `check`; without it, a plan that finds no queue config names any
+`.github/*review-kit*.json` it sees as the likely missing `--settings`.
 
 **This file or T3's review rules setting:** T3 has a per-machine setting for the same runners (`server.reviewRules`
 and `projectOverride.reviewRules`, docs/fork/settings/). While it is on, T3's `lens_start` tool reads it, and each
-decides what it starts: T3's setting the runner of every lens `lens_start` starts on that machine (at once, or with
-`afterCi` once the head's CI passes; it starts lenses only for a `review` block in `enforce` mode, and refuses
-otherwise), this file every lens an agent starts by hand from the skill and what `plan` prints. Keep the two the
-same; the gate does not read either, so a difference changes cost and recall, never what passes.
+decides what it starts: T3's setting the runner of every lens `lens_start` starts on that machine (with this file's
+per-lens and per-weight runners, below; at once, or with `afterCi` once the head's CI passes; it starts lenses only for a `review` block in `enforce` mode, and refuses
+otherwise), this file every lens an agent starts by hand from the skill and what `plan` prints. When `.github/review-kit.json`
+is present on the pull request's base branch, `lens_start` also reads it (with the same schema and shared vectors in
+[review-kit.vectors.json](review-kit.vectors.json), refusing malformed files) so project-configured runner lists,
+`effort_option` and `fallback` apply automatically: on `usage_pacing_hold` (out of usage) or `provider_unavailable`
+(signed out or broken login), `lens_start` immediately starts the lens on its `fallback` runner under the same request
+id (never waiting and never duplicating comments, with a note naming the fallback). When the fallback is refused too,
+the lens is refused, not waiting: nothing wakes it when either provider comes back, so start it again.
+
+What `lens_start` takes from the file, per lens, first match wins: the file's `lens_runners` entry, T3's own
+`lensRunners` entry (the approach lens: T3's `approach` entry; the second reviewer: T3's `secondReviewers`), an
+explicit `weight_runners.<weight>` in the file (a list's slot advances only over lenses that reach this step), else
+T3's weight runner or `runner`. The file's top-level `runner` and the default critical runner are never used by
+`lens_start`: they are the defaults for lenses started by hand, and T3's `runner` is that default on the machine, so a
+kit written for hand-started lenses (such as `runner` at `medium`) cannot lower T3's runner. A runner the file writes
+for a lens or weight below the effort T3 would give that lens is used, and `lens_start` says so in a note. Because T3's
+entries come first there, `plan` and `lens_start` can name different runners for one lens, and the shared assignment
+vectors pin only the file's own half. `lens_start` reads only `.github/review-kit.json`: a file kept under another
+name (`--settings`) never reaches it. Keep the two aligned; the gate does not read either, so a difference changes
+cost and recall, never what passes.
 
 ## 5. Enforce
 
