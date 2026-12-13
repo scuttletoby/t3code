@@ -9,6 +9,11 @@ it, the way `<kit>-install self-check` does without needing root. It also names 
 claude-settings kit's `claude-settings check` (that kit has no installer or install record) and reports a settings
 file that is not in step.
 
+A path this user cannot read is a note (`install-drift.unreadable`), unless its own six-column row says this user
+may not read it: owned by another user, with no read bit for others and none for a group this user is not in (the
+gh-apps sudoers file, root 440, is the case). Such a path is the kit's design, not a gap: only its installer's
+self-check, run as root, checks it.
+
 Options:
   etc       "/etc": the folder of the kits' etc folders
   kits      [kit etc folder name] to read (default: every folder with an installed.tsv)
@@ -17,7 +22,7 @@ Options:
             with that config (paths may start with ~/); "command" defaults to claude-settings on PATH, "files" to
             the tool's own default. Not set: not run
 """
-import glob, hashlib, os, shutil, subprocess, sys
+import glob, grp, hashlib, os, pwd, shutil, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
@@ -28,6 +33,27 @@ prefix = os.environ.get('GARDENER_TEST_PREFIX', '')   # tests only: every record
 release = opt.get('release') or ''
 kits = opt.get('kits') or sorted(os.path.basename(os.path.dirname(p))
                                  for p in glob.glob(os.path.join(prefix + etc, '*', 'installed.tsv')))
+
+
+def denied_by_record(row):
+    """True when a six-column row (path, kind, owner, group, mode, want) says this user may not read the path."""
+    if len(row) != 6 or os.geteuid() == 0:
+        return False
+    try:
+        mode = int(row[4], 8)
+    except ValueError:
+        return False
+    try:
+        me = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        me = ''
+    if row[2] == me or mode & 0o004:
+        return False
+    try:
+        in_group = grp.getgrnam(row[3]).gr_gid in set(os.getgroups()) | {os.getegid()}
+    except KeyError:
+        in_group = False
+    return not (in_group and mode & 0o040)
 
 
 def sha256(path):
@@ -67,7 +93,7 @@ for kit in kits:
             else:
                 continue
         except PermissionError:
-            unread += 1
+            unread += 0 if denied_by_record(row) else 1
             continue
         except OSError:
             ok = False
