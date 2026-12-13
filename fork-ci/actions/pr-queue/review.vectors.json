@@ -700,7 +700,7 @@
     {
       "name": "small: one line of a fork CI pin file keeps the path lenses",
       "config": "small",
-      "changes": [["M", ".github/fork-ci.json"]],
+      "changes": [["M", ".t3code/project.json"]],
       "lines": 1,
       "weight": "normal",
       "lenses": ["code"],
