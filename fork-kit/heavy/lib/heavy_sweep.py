@@ -26,6 +26,8 @@ It finds, for the user it runs as:
       scope (HEAVY_KEEP=1) is only reported. Running containers without the label are reported, never touched.
   (c) heavy scopes with no process left in them (a heavy killed while it started): stopped. One that holds only
       another user's processes is reported.
+  (d) a pnpm store of this user at the root of a tmpfs (/dev/shm/.pnpm-store, left by an install in a worktree
+      there): removed when none of the user's processes has a file in it or runs pnpm on that tmpfs; else reported.
 
 Settings: the "heavy" section of the machine file (fork-kit/common/README.md), key "sweep". No file, no
 section, an unknown key or a newer version: nothing is checked or stopped, the reason is printed, exit 1.
@@ -33,13 +35,14 @@ section, an unknown key or a newer version: nothing is checked or stopped, the r
 broken one like the sweep.
 """
 import contextlib, datetime, fcntl, fnmatch, json, os, re, shlex, signal, stat
-import pwd, subprocess, sys, tempfile, time
+import pwd, shutil, subprocess, sys, tempfile, time
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LABEL = 'fork-kit.heavy.owner'
 KEEP_PREFIX = 'heavy-keep-'        # heavy names a scope kept with HEAVY_KEEP=1 heavy-keep-*.scope: never stopped
 DEFAULT_REPORT = '~/.local/state/heavy-sweep'
 LOG_MAX = 1 << 20
+STORE_NAME = '.pnpm-store'      # pnpm's store at the root of the filesystem of a project not on its usual store's
 MAX_TEXT = 160
 # Session leaders and terminal multiplexers: their command line can name a program they only started (`tmux new
 # python3 a.test.py`), and they host other sessions. Never test-shaped, never stopped, never entered by a stop.
@@ -419,6 +422,7 @@ class Sweep:
     sample_seconds = 1.0
     stop_grace = 5.0
     note_dirs = None            # the folders of docker-label's notes; None = the user's own (note_bases)
+    mountinfo = '/proc/self/mountinfo'     # where the tmpfs mounts are (stray pnpm stores)
 
     def __init__(self):
         self.uid = os.getuid()
@@ -630,6 +634,124 @@ class Sweep:
                 return path
         return ''
 
+    # ---------- stray pnpm stores ----------
+
+    def memory_mounts(self):
+        """The mount points of tmpfs and ramfs filesystems, or None when the mount list cannot be read."""
+        try:
+            with open(self.mountinfo, encoding='utf-8', errors='surrogateescape') as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            self.note(f'cannot read {self.mountinfo} ({e.strerror}): stray pnpm stores not looked for')
+            return None
+        points = set()
+        for line in lines:
+            left, sep, right = line.partition(' - ')
+            parts = left.split()
+            if sep and len(parts) >= 5 and right.split()[:1] in (['tmpfs'], ['ramfs']):
+                points.add(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), parts[4]))
+        return sorted(points)
+
+    def uses(self, pid, folder):
+        """Whether process pid has its folder, its root, an open file or a mapped file in `folder`: True, False, or
+        None when that cannot be read (then it counts as using it). A process that is gone uses nothing."""
+        base = f'{self.proc}/{pid}'
+
+        def inside(path):
+            path = path[:-len(' (deleted)')] if path.endswith(' (deleted)') else path
+            return path == folder or path.startswith(folder + '/')
+        try:
+            links = ['cwd', 'root'] + [f'fd/{n}' for n in os.listdir(f'{base}/fd')]
+        except FileNotFoundError:
+            links = ['cwd', 'root']
+        except OSError:
+            return None
+        for link in links:
+            try:
+                if inside(os.readlink(f'{base}/{link}')):
+                    return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+        try:
+            with open(f'{base}/maps', encoding='utf-8', errors='surrogateescape') as f:
+                if any(inside(line.split(None, 5)[5].rstrip('\n')) for line in f if len(line.split(None, 5)) == 6):
+                    return True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        return False
+
+    def store_users(self, procs, store, mount):
+        """Why the store at `store` (on the memory filesystem at `mount`) is in use, or '' when nothing uses it: one
+        of this user's processes has a file or folder in it (as lsof would show), or runs pnpm in a folder on that
+        filesystem or names it on its command line (pnpm opens its store files one at a time, so between two it
+        holds none). Another user cannot write in this user's store, so only this user's processes count."""
+        for p in procs.values():
+            used = self.uses(p.pid, store)
+            if used is not False:
+                return f'pid {p.pid} {p.comm} ' + ('has a file in it' if used else 'could not be read')
+            pnpm = p.comm in ('pnpm', 'vp') or any(program(a).startswith('pnpm') for a in p.argv or [])
+            if not pnpm:
+                continue
+            try:
+                cwd = os.readlink(f'{self.proc}/{p.pid}/cwd')
+            except FileNotFoundError:
+                cwd = ''
+            except OSError:
+                return f'pid {p.pid} {p.comm} runs pnpm in a folder that could not be read'
+            if (cwd == mount or cwd.startswith(mount.rstrip('/') + '/')
+                    or any(a == mount or a.startswith(mount.rstrip('/') + '/') for a in p.argv or [])):
+                return f'pid {p.pid} {p.comm} runs pnpm on {mount}'
+        return ''
+
+    def stray_stores(self, procs):
+        """Plan items for pnpm stores left at the root of a memory filesystem (/dev/shm/.pnpm-store: an install in a
+        worktree there, which removing the worktree leaves behind; bin/heavy points pnpm elsewhere). One of this
+        user's that nothing uses is removed; one in use is reported; another user's, or a link, is left alone."""
+        items = []
+        for mount in self.memory_mounts() or []:
+            store = os.path.join(mount, STORE_NAME)
+            try:
+                st = os.lstat(store)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != self.uid:
+                continue
+            busy = self.store_users(procs, store, mount)
+            items.append({'kind': 'store', 'action': 'report' if busy else 'remove', 'procs': [], 'path': store,
+                          'age': max(0.0, self._now() - st.st_mtime), 'dev': st.st_dev, 'ino': st.st_ino,
+                          'why': f'pnpm store in memory; in use: {busy}' if busy else
+                          'pnpm store in memory that no process uses'})
+        return items
+
+    def remove_store(self, item):
+        """'removed', 'already gone', 'in use now: ...' or 'not removed: ...'. Looks again first: the same folder,
+        still this user's, and still nothing using it (a pnpm may have started since the plan)."""
+        path = item['path']
+        try:
+            now = os.lstat(path)
+        except FileNotFoundError:
+            return 'already gone'
+        except OSError as e:
+            return f'not removed: {e.strerror}'
+        if ((now.st_dev, now.st_ino) != (item['dev'], item['ino']) or not stat.S_ISDIR(now.st_mode)
+                or now.st_uid != self.uid):
+            return 'not removed: it changed since the plan'
+        busy = self.store_users(self.scan(), path, os.path.dirname(path))
+        if busy:
+            return f'in use now: {busy}'
+        errors = []
+
+        def failed(_f, p, e):
+            errors.append(f'{p}: {e if isinstance(e, BaseException) else e[1]}')
+        shutil.rmtree(path, **({'onexc': failed} if sys.version_info >= (3, 12) else {'onerror': failed}))
+        if errors and os.path.lexists(path):
+            return f'not removed: {errors[0]}'
+        return 'removed'
+
     def containers(self):
         """Inspected containers: labelled ones (any state) and running ones. None (with a note) when Docker is not
         there or does not answer."""
@@ -686,7 +808,7 @@ class Sweep:
 
     def find(self, cfg):
         """Everything the sweep would act on: (procs, plan). plan is a list of dicts with 'kind' (process, scope,
-        empty-scope, container), 'action' (stop, report, remove) and the reason."""
+        empty-scope, store, container), 'action' (stop, report, remove) and the reason."""
         listed_at = self._now()
         listed = self.heavy_scope_units()
         procs = self.sample()
@@ -793,6 +915,7 @@ class Sweep:
                 plan.append({'kind': 'process', 'action': 'report', 'procs': ps,
                              'why': f'{why}; not test-shaped'})
 
+        plan += self.stray_stores(procs)
         stopping = {item['unit'] for item in plan if item['kind'] == 'scope' and item['action'] == 'stop'}
         for c in self.containers() or []:
             item = self.judge_container(c, cfg, procs, members, stopping)
@@ -846,7 +969,7 @@ class Sweep:
 
     def run(self, cfg, act):
         procs, plan = self.find(cfg)
-        counts = {'stopped': 0, 'reported': 0, 'removed': 0, 'problems': 0}
+        counts = {'stopped': 0, 'reported': 0, 'removed': 0, 'stores': 0, 'problems': 0}
         lines = []
         for item in plan:
             ps = item['procs']
@@ -897,6 +1020,20 @@ class Sweep:
                     text += f'; {len(left)} still running: {", ".join(str(p.pid) for p in left)}'
                 lines.append(text)
                 self.log(f'result pid {top.pid}: {len(stopped)} stopped, {len(reused)} reused, {len(left)} left')
+            elif item['kind'] == 'store':
+                head = f'{item["path"]} ({duration(item["age"])} since it last changed); {item["why"]}'
+                if item['action'] == 'report' or not act:
+                    verb = 'would remove' if item['action'] == 'remove' else 'report only'
+                    counts['reported'] += item['action'] == 'report'
+                    lines.append(f'{verb}: {head}')
+                    self.log(f'{verb.replace(" ", "-")} {head}')
+                    continue
+                self.log(f'removing {head}')
+                result = self.remove_store(item)
+                counts['stores'] += result == 'removed'
+                counts['problems'] += result.startswith('not removed')
+                lines.append(f'{result}: {head}')
+                self.log(f'result store {item["path"]}: {result}')
             else:
                 head = (f'container {item["id"]} {item["name"]} ({item["image"]}, {duration(item["age"])} old, '
                         f'{"running" if item["running"] else "not running"}); {item["why"]}')
@@ -1066,7 +1203,8 @@ def sweep_main(argv, sweep=None, out=None, err=None):
             would = sum(1 for i in plan if i['action'] in ('stop', 'remove')) if not act else 0
             summary = (f'heavy sweep {stamp}, {mode}: '
                        + (f'{would} to stop or remove, ' if not act else
-                          f'{counts["stopped"]} processes stopped, {counts["removed"]} containers removed, ')
+                          f'{counts["stopped"]} processes stopped, {counts["removed"]} containers removed, '
+                          + (f'{counts["stores"]} pnpm stores removed, ' if counts['stores'] else ''))
                        + f'{counts["reported"]} reported' + (f', {counts["problems"]} problems'
                                                               if counts['problems'] else ''))
             report = '\n'.join([summary] + [f'  {line}' for line in lines] + [f'  note: {n}' for n in s.notes]) + '\n'
@@ -1095,12 +1233,14 @@ def item_owner(item):
         return item['unit']
     if item['kind'] == 'container':
         return item.get('owner') or 'no label'
+    if item['kind'] == 'store':
+        return 'pnpm'
     return item['procs'][0].unit or '?'
 
 
 def item_age(item):
     """Seconds: the oldest process in it, or the container's age; None for an empty scope (nothing to date it by)."""
-    if item['kind'] == 'container':
+    if item['kind'] in ('container', 'store'):
         return item['age']
     return max(p.age for p in item['procs']) if item['procs'] else None
 
@@ -1113,6 +1253,8 @@ def item_json(item):
         out['unit'] = item['unit']
     if item['kind'] == 'container':
         out.update(id=item['id'], name=item['name'])
+    if item['kind'] == 'store':
+        out['path'] = item['path']
     if item['procs']:
         out['pids'] = [p.pid for p in item['procs']]
         out['comm'] = item['procs'][0].comm

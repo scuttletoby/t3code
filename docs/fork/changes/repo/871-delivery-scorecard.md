@@ -1,0 +1,5 @@
+- Change: fork-ci's new `ci-demand/scorecard.py` writes one private snapshot per day of the time and cost per delivered change (stage times, runner minutes, attempts, wakes, review rounds, tokens by provider), from the pages `ci_demand.py` saved and exported events, releases and agent runs; rows that join to nothing, missing sources and silent providers are listed, never counted as zero.
+- Why: find the next bottleneck, and compare a rollout with a fixed baseline before anyone claims a saving (#871).
+- Setting: `ciDemand.scorecard` in the project's own config file (project, labels, providers, rollouts).
+- Default: off until a project runs it; it makes no request and changes no producer.
+- PR: [#871](https://github.com/scuttletoby/t3code/issues/871)
