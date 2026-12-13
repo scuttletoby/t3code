@@ -342,10 +342,13 @@ them all. The status names a list error as `OWNER/REPO (every workflow)`.
   OWNER/REPO`), including the ones whose file is gone but that GitHub still lists. Then read the held list of the
   first pass, put what is meant to be off in `off`, and `--accept` the rest.
 - **At most `maxPerPass` a pass** (an `every` entry's key, 1 to 20, default 3). A pass that would turn on more turns
-  on none of them: the entry is an error (exit 1), they show as `held`, and one alert names them (at most once an
-  hour while it lasts). Put the ones meant to be off in `off`, or raise `maxPerPass` for a pass. More than 20 (say,
-  after `--accept` of a long held list) cannot pass in one: turn them on by hand (`gh workflow enable`), or put some in
-  `off` for now and take them out a few at a time; `--accept` says so.
+  on the first `maxPerPass` of them in name order: the entry is an error (exit 1), the rest show as `held`, and one
+  alert says which came on, which could not be turned on and which wait. That alert goes out at most once an hour for
+  the entry, also when more are switched off in between (each re-enable still has its own message). The rest wait 10
+  minutes from the pass that found them, the time to put one in `off`; then they go on by themselves, `maxPerPass` a
+  pass, so a real mass switch-off recovers without a person. A workflow that could not be turned on is an error and is
+  tried again after the others, so it never keeps them off. A long held list after `--accept` goes the same way;
+  `--accept` says so.
 - **Alerts never hold up the enables.** A pass sends its alert-channel messages (errors, the held list,
   re-enables) only after every entry's enables are done and written. Each target tries a message at most once an
   hour, sent or not, so a machine without an alert channel logs one line an hour, not one a pass. A pass stops
@@ -363,7 +366,9 @@ them all. The status names a list error as `OWNER/REPO (every workflow)`.
   Stops half-way: the `pending` mark was written before the enable, so the next pass tells the owner. A held
   list that was not written yet means the next pass is a first pass again and only reports. Old, broken or missing
   state: read as empty, so the next pass is a first pass. It turns nothing on and lists what is off, the safe side
-  of a lost held list.
+  of a lost held list. A mass switch-off keeps when each workflow began to wait (`capWait`, written before the
+  first enable), each last failed try (`failedAt`) and the hour of the cap alert (`capAlertedAt`) there too, so a rerun
+  or a stop half-way goes on from there. State without a usable `capWait` starts the 10 minutes at the next pass.
 
 ### Keep-on as its own user
 
