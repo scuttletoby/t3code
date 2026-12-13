@@ -25,6 +25,9 @@ fork-kit/
 # The owner-questions rule's shared cases: the contracts test (forkOwnerQuestions.test.ts) reads them, so a
 # pull request changing the cases runs that test too.
 !fork-ci/actions/owner-questions/rule-cases.json
+# The review kit's shared settings vectors: the server's reviewKitConfig.test.ts replays them, so a pull request
+# changing the kit's vectors runs that test too.
+!fork-kit/review/review-kit.vectors.json
 
 # The fork's scripts and settings under .github; the `workflows` job tests them.
 .github/scripts/fork-*
