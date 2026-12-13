@@ -65,8 +65,9 @@ def owned(paths, list_text=None):
                 list_text if list_text is not None else "-", str(LIST), json.dumps(paths))
 
 
+# The detector's gates, with the fork's typecheck gate (the script's `gates`; upstream's detector has none since #53461).
 UPSTREAM_GATES = node("const { decide } = require(require('node:path').join(require('node:path').dirname(process.argv[1]), 'ci-changes.cjs'));"
-                      "console.log(JSON.stringify(Object.keys(decide([], [], false).outputs)))")
+                      "console.log(JSON.stringify(Object.keys(require(process.argv[1]).gates(decide([], [], false).outputs))))")
 
 
 # --- script --------------------------------------------------------------------------------------
@@ -302,8 +303,24 @@ def ctx(event, release=False, fork_only_out=None, detect=None, status="success",
                        "repository": REPO, "repository_id": REPO_ID},
             "inputs": {"ref": "abc" if release else ""}, "status": status,
             "steps": {"fork_only": {"outputs": fork_only_out or {}}, "detect": {"outputs": detect or {}},
+                      "typecheck_gate": {"outputs": {} if release else typecheck_gate(detect or {})},
                       "release": {"outputs": {g: "true" for g in UPSTREAM_GATES} if release else {}},
                       "fork": {"outputs": {"mobile_native": fork_step(fork_only_out, detect) if not release else ""}}}}
+
+
+def typecheck_gate(detect):
+    """The `Typecheck gate` step run as Actions runs it, on the detector's outputs. Returns its outputs."""
+    with tempfile.TemporaryDirectory(prefix="fork-owned-paths-typecheck-") as tmp:
+        out = pathlib.Path(tmp, "out")
+        subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", steps["typecheck_gate"]["run"]],
+                       check=True, env={"PATH": os.environ["PATH"], "DETECTED": json.dumps(detect), "GITHUB_OUTPUT": str(out)})
+        return dict(l.split("=", 1) for l in out.read_text().split())
+
+
+check("workflow: the typecheck gate is the detector's, else (upstream's detector after #53461) its build gate",
+      typecheck_gate({"typecheck": "false", "build": "true"}) == {"typecheck": "false"}
+      and typecheck_gate({"build": "true"}) == {"typecheck": "true"} and typecheck_gate({"build": "false"}) == {"typecheck": "false"},
+      steps["typecheck_gate"]["run"])
 
 
 def fork_step(fork_only_out, detect, changed=""):
