@@ -20,7 +20,10 @@ import * as ForkRemoteParentRunRecord from "./remoteParentRunRecord.ts";
 /** The settled latest run a live background subagent of the caller's instance still acts under, or the ended run
  * the slot filler's start goes under: [] or [run]. */
 export const settledRun = (
-  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">,
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "getThreadRecords"
+  >,
   scope: McpInvocationContext.McpThreadInvocationScope,
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): Effect.Effect<ReadonlyArray<OrchestrationV2Run>> => {
@@ -42,7 +45,7 @@ export const settledRun = (
         ? runs.find((run) => run.id === shell.latestRunId)
         : undefined;
       return latest === undefined
-        ? ForkFillerParentRun.endedRun(runs, providerInstanceId)
+        ? ForkFillerParentRun.endedRun(threads, runs, providerInstanceId)
         : Effect.succeed([latest]);
     }),
     Effect.orElseSucceed(() => []),

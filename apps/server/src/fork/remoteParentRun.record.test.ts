@@ -36,6 +36,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
+import * as ForkRemoteParentRunRecord from "./remoteParentRunRecord.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const driver = ProviderDriverKind.make("codex");
@@ -436,6 +437,32 @@ it.layer(layerTest)("a remote task after its parent's run settled", (it) => {
         .pipe(Effect.provideService(FillerParentRun.FillerStart, true));
       const { subagents } = yield* orchestrator.getThreadProjection(parent.threadId);
       assert.equal(subagents[0]?.runId, parent.runId);
+    }),
+  );
+
+  it.effect("is not for the slot filler under a run the idle parent was stopped after", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("filler-stopped-idle");
+      yield* settle(parent, false);
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("command:stop:filler-stopped-idle"),
+        threadId: parent.threadId,
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(parent.threadId);
+      // Stop leaves the ended run as it was, but for its stop request.
+      assert.equal(runs[0]?.status, "completed");
+      const asFiller = Effect.provideService(FillerParentRun.FillerStart, true);
+      const chosen = yield* FillerParentRun.endedRun(orchestrator, runs, instanceId).pipe(asFiller);
+      assert.deepEqual(chosen, []);
+      // Stopped while the task launched: the refused record finds the run no longer qualifies, so the parent is woken.
+      const qualifies = yield* ForkRemoteParentRunRecord.settledRunQualifies(
+        orchestrator,
+        runs[0]!,
+        runs,
+      ).pipe(asFiller);
+      assert.isFalse(qualifies);
     }),
   );
 

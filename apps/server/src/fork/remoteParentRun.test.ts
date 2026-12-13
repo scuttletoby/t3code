@@ -89,6 +89,9 @@ interface Parent {
   readonly recordRefused?: boolean;
   /** The background subagent ends while the task launches there. */
   readonly backgroundEndsAtLaunch?: boolean;
+  readonly neverRan?: boolean;
+  /** Each of its runs carries a stop request, as one the parent was stopped after does. */
+  readonly stopRequested?: boolean;
 }
 
 const run = (id: RunId, ordinal: number, status: string, owner: ProviderInstanceId) => ({
@@ -106,16 +109,18 @@ const makeHarness = (parent: Parent) =>
     const launches: Array<string> = [];
     const records: Array<RunId> = [];
     const stops: Array<ThreadId> = [];
-    const runs = [
-      run(olderRunId, 1, "completed", parent.runsOwner ?? owner),
-      run(settledRunId, 2, parent.latestStatus, parent.runsOwner ?? owner),
-    ];
+    const runs = parent.neverRan
+      ? []
+      : [
+          run(olderRunId, 1, "completed", parent.runsOwner ?? owner),
+          run(settledRunId, 2, parent.latestStatus, parent.runsOwner ?? owner),
+        ];
     const shell = {
       id: parentThreadId,
       archivedAt: parent.archived ? "2026-11-29T00:00:00.000Z" : null,
       deletedAt: parent.deleted ? "2026-11-29T00:00:00.000Z" : null,
       activeRunId: parent.latestStatus === "running" ? settledRunId : null,
-      latestRunId: settledRunId,
+      latestRunId: parent.neverRan ? null : settledRunId,
       providerInstanceId: owner,
       pendingBackgroundTasks:
         parent.backgroundOf === undefined
@@ -181,6 +186,13 @@ const makeHarness = (parent: Parent) =>
                 },
               },
               runs,
+              turnItems: parent.stopRequested
+                ? runs.map(({ id }) => ({
+                    type: "run_interrupt_request",
+                    status: "completed",
+                    runId: id,
+                  }))
+                : [],
               subagents:
                 records.length === 0
                   ? []
@@ -288,6 +300,26 @@ it.effect.each([
   ),
 );
 
+it.effect.each([
+  ["never ran", { latestStatus: "completed", neverRan: true }],
+  ["was stopped after its runs completed", { latestStatus: "completed", stopRequested: true }],
+] as const)(
+  "a slot filler start is refused parent_not_active under a parent that %s, and nothing launches",
+  ([, parent]) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(parent);
+        const exit = yield* harness
+          .delegate()
+          .pipe(Effect.provideService(FillerParentRun.FillerStart, true), Effect.exit);
+        assert.isTrue(Exit.isFailure(exit));
+        assert.include(JSON.stringify(exit), "parent_not_active");
+        assert.deepStrictEqual(harness.launches, []);
+        assert.deepStrictEqual(harness.records, []);
+      }),
+    ),
+);
+
 it.effect("a remote start during the parent's turn still goes under its active run", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -379,7 +411,10 @@ it.effect("settledRun skips the shell read while a run is active", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ latestStatus: "running", backgroundOf: instanceId });
       const found = yield* ForkRemoteParentRun.settledRun(
-        { getThreadShell: () => assert.fail("An active run does not need a shell read") },
+        {
+          getThreadShell: () => assert.fail("An active run does not need a shell read"),
+          getThreadRecords: () => assert.fail("An active run does not need a stop read"),
+        },
         scopeOf(instanceId),
         harness.runs as never,
       );

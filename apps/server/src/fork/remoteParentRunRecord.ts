@@ -19,6 +19,7 @@ interface RecordStore<E> {
   readonly getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>(
     threadId: ThreadId,
     fields: ReadonlyArray<K>,
+    filter?: ProjectionStore.ProjectionRecordFilter,
   ) => Effect.Effect<ProjectionStore.ProjectionRecords<K>, E>;
 }
 
@@ -35,7 +36,7 @@ export const settledRunQualifies = Effect.fn("ForkRemoteParentRunRecord.settledR
   ) {
     const shell = yield* store.getThreadShell(run.threadId);
     if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) return false;
-    if (yield* ForkFillerParentRun.startsUnder(run)) return true;
+    if (yield* ForkFillerParentRun.startsUnder(store, run)) return true;
     if (shell.activeRunId === null && shell.latestRunId === run.id) {
       return hasPendingBackgroundSubagent(shell.pendingBackgroundTasks, run.providerInstanceId);
     }
