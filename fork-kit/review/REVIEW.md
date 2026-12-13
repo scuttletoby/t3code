@@ -11,7 +11,8 @@ Add a `review` block to the queue config (`.github/pr-queue.json` by default), i
 then only reports what it would ask for. Start from the gate's
 [review.recommended.json](../../fork-ci/actions/pr-queue/review.recommended.json):
 
-- `rules`: the project's paths, heaviest first; the first rule that matches a path takes it. A rule's `weight` is
+- `rules`: the project's paths, heaviest first; the first rule that matches a path takes it, unless a rule further down that the rule
+  names in `except_rules` matches it too (a critical folder's tests and docs left to the light tests-and-docs rule). A rule's `weight` is
   the tier of its paths (`critical`, `normal` or `light`; SKILL.md, "Tier"). Critical paths (stored data,
   migrations, deploy, security, the merge path itself) name **two** lenses; the last rule is the catch-all `**`,
   normal, one lens. A project with its own tier names (a tier per module or plugin) writes one rule per module

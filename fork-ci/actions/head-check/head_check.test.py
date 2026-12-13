@@ -1204,8 +1204,8 @@ class PathRules(unittest.TestCase):
     def test_a_merged_config_over_the_caps_is_refused(self):   # #388 item 3: the gate parses what a pull request wrote
         base = self.base('shadow')
         long_glob = 'src/' + 'a/' * 70 + '*.py'
-        many = [{'name': f'r{i}', 'weight': 'critical', 'paths': [f'src/r{i}/' + 'b/' * 50 + '*.py'],
-                 'lenses': ['data-1', 'data-2']} for i in range(20)]
+        many = [{'name': 'r', 'weight': 'critical', 'paths': [f'src/r{i:03}/' + 'b/' * 57 + '*.py' for i in range(130)],
+                 'lenses': ['data-1', 'data-2']}]   # 130 globs of 127 characters: 16,510 in all
         for name, cfg, why in (
                 ('a long glob', review_cfg('shadow', rules=[dict(REVIEW_BLOCK['rules'][0], paths=[long_glob]),
                                                             *REVIEW_BLOCK['rules'][1:]]),
@@ -2390,7 +2390,8 @@ class MergedConfig(unittest.TestCase):
         self.assertIn('could not be checked, so it is not passed: UnicodeDecodeError', why)
 
     def test_the_caps_are_the_documented_values_exactly_at_and_one_over(self):   # #413 item 4: the docs name them
-        self.assertEqual((H.MAX_CONFIG_BYTES, H.MAX_GLOB_LENGTH, H.MAX_GLOB_TOTAL), (32 * 1024, 128, 2048))
+        self.assertEqual((H.MAX_CONFIG_BYTES, H.MAX_GLOB_LENGTH, H.MAX_GLOB_TOTAL, H.MAX_ORDER_STEPS),
+                         (32 * 1024, 128, 16384, 1_000_000))
         cfg = dict(CFG_RAW, lens_format_doc='')
         cfg['lens_format_doc'] = 'd' * (32 * 1024 - len(json.dumps(cfg)))
         self.assertIsNone(H.config_text_problem(json.dumps(cfg), CONFIG_PATH))   # 32 KiB exactly
@@ -2401,9 +2402,9 @@ class MergedConfig(unittest.TestCase):
             return {'review': {'rules': [{'paths': list(globs)}]}}
         self.assertIsNone(H.glob_cap_problem(rules('g' * 128)))
         self.assertIn('a glob of 129 characters, over the 128', H.glob_cap_problem(rules('g' * 129)) or '')
-        self.assertIsNone(H.glob_cap_problem(rules(*['g' * 128] * 16)))   # 2,048 in all
-        self.assertIn('globs of 2049 characters in all, over the 2048',
-                      H.glob_cap_problem(rules(*['g' * 128] * 16, 'g')) or '')
+        self.assertIsNone(H.glob_cap_problem(rules(*['g' * 128] * 128)))   # 16,384 in all
+        self.assertIn('globs of 16385 characters in all, over the 16384',
+                      H.glob_cap_problem(rules(*['g' * 128] * 128, 'g')) or '')
 
     def test_a_merge_tree_that_fails_is_refused_whatever_it_printed(self):   # #413 item 4: exit 2 or more
         text = json.dumps(CFG_RAW)
@@ -2465,6 +2466,12 @@ def _hostile_rules(globs, weight='normal'):
     return {**CFG_RAW, 'review': block}
 
 
+def _one_rule_of(globs):
+    cfg = _hostile_rules(['r0/**'])
+    cfg['review']['rules'][1]['paths'] = globs
+    return cfg
+
+
 def _star(tag, n):
     """One segment of n characters, `*a*a*...*<tag>`: the per-segment search walks n x n states."""
     body = '*'
@@ -2508,9 +2515,10 @@ class HostileConfig(unittest.TestCase):
         for name, text, why in (
                 ('two globs of 4,000 segments', json.dumps(two_long), 'characters, over the'),
                 ('100 rules of 120 segments', json.dumps(hundred), 'bytes the check reads'),
-                ('100 rules of 60 characters',
+                ('100 rules of 60 characters',   # under the glob cap since #1966: the order check's step budget
                  json.dumps(_hostile_rules([_alternating(f'e{i}', 60) for i in range(100)])),
-                 f'over the {H.MAX_GLOB_TOTAL} the check reads'),
+                 f'stopped after {H.MAX_ORDER_STEPS} search steps'),
+                ('300 globs of 60 characters', json.dumps(_one_rule_of([f'**/x/e{i:03}/' + 'y' * 48 for i in range(300)])), f'over the {H.MAX_GLOB_TOTAL} the check reads'),
                 ('200,000 brackets', '[' * 200000, 'bytes the check reads'),
                 ('nesting under the size cap', '[' * (H.MAX_CONFIG_BYTES - 1), 'RecursionError')):
             with self.subTest(name):
@@ -2529,11 +2537,17 @@ class HostileConfig(unittest.TestCase):
         while len(json.dumps(_hostile_rules([f'**/d{i}' for i in range(count)]))) > H.MAX_CONFIG_BYTES:
             count -= 10
         many = _hostile_rules([f'**/d{i}' for i in range(count)])   # as many rules as fit: every pair is compared
-        # The glob shapes parse (their globs never meet), so every pair is searched to the end.
+        # The glob shapes never meet, so every pair is searched to the end, or to the order check's step budget (#1966):
+        # under the glob cap they are refused by it; the most of them it lets through (11 and 13, measured) parse.
+        steps = f'stopped after {H.MAX_ORDER_STEPS} search steps'
         for name, cfg, parses in (
-                ('one long segment per glob', _hostile_rules([_star(f'e{i}', n) for i in range(k)]), True),
-                ('many segments per glob', _hostile_rules([_alternating(f'e{i}', n) for i in range(k)]), True),
-                ('many small rules', many, True),
+                ('one long segment per glob', _hostile_rules([_star(f'e{i}', n) for i in range(k)]), steps),
+                ('many segments per glob', _hostile_rules([_alternating(f'e{i}', n) for i in range(k)]), steps),
+                ('the most long segments it lets through', _hostile_rules([_star(f'e{i}', n) for i in range(11)]),
+                 True),
+                ('the most long globs it lets through', _hostile_rules([_alternating(f'e{i}', n) for i in range(13)]),
+                 True),
+                ('many small rules', many, steps),
                 ('a long rule name', long_name, True),
                 ('a long lens name', {**CFG_RAW, 'review': {**REVIEW_BLOCK, 'lenses': {
                     **REVIEW_BLOCK['lenses'], lens_name: {'prompt': '.github/lenses/x.md'}}}}, False)):
@@ -2542,8 +2556,10 @@ class HostileConfig(unittest.TestCase):
                 self.assertLessEqual(len(text.encode()), H.MAX_CONFIG_BYTES, 'not under the size cap')
                 got = self.run_child(text)
                 self.assertLess(got['seconds'], HOSTILE_SECONDS / 2, got)
-                if parses:
+                if parses is True:
                     self.assertIsNone(got['why'])
+                elif parses:
+                    self.assertIn(parses, got['why'] or '')
                 else:   # an answer that says why, never a crash
                     self.assertIn(CONFIG_PATH, got['why'])
 
