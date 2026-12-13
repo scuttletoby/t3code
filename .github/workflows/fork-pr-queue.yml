@@ -42,7 +42,7 @@ permissions: {}
 jobs:
   queue:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: 20
+    timeout-minutes: 120
     # Every read of the queue uses this job's GITHUB_TOKEN, read-only: a personal access token cannot read check runs
     # (`Resource not accessible by personal access token` on the PR list's checks). The caller's job must grant all of
     # these too: a reusable workflow gets no more than its caller gives.

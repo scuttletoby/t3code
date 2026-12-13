@@ -45,7 +45,7 @@ jobs:
     name: Plan
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
       application_id: ${{ steps.plan.outputs.application_id }}
@@ -131,7 +131,7 @@ jobs:
     needs: plan
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 240
     permissions:
       contents: read
     env:
@@ -256,7 +256,7 @@ jobs:
     needs: [plan, build]
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 120
     # Its secrets reach only runs on main (the Environment's branch rule, docs/fork/phone-build.md).
     environment: fork-android-release
     steps:
@@ -370,7 +370,7 @@ jobs:
     needs: [plan, build]
     if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'pull_request') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 120
     steps:
       - name: Checkout
         shell: bash

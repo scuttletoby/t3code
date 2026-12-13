@@ -14,7 +14,7 @@
     "workflow": ".github/workflows/fork-checks.yml",
     "check": "No database schema changes",
     "outside_check": "Outside pull request",
-    "wait_seconds": 600,
+    "wait_seconds": 4200,
     "poll_seconds": 20
   }
 }

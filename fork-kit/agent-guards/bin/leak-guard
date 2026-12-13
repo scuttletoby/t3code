@@ -52,7 +52,21 @@ from urllib.parse import unquote
 
 NAME = 'leak-guard'
 START = time.monotonic()
-BUDGET = 50.0         # the Bash settings entry gives 60 s; past this it refuses a push it could not read whole
+BUDGET = 50.0         # for an entry that does not say its timeout (60 s, from before #1891); past this it refuses a
+                      # push it could not read whole
+
+
+def hook_budget(default):
+    """30 s less than the timeout the settings entry names (wiring.SECONDS_ENV), so a slow machine or a big push is read
+    to the end instead of refused."""
+    try:
+        limit = float(os.environ.get('AGENT_GUARDS_HOOK_SECONDS', ''))
+    except ValueError:
+        return default
+    return max(default, limit - 30) if limit <= 3600 else default
+
+
+BUDGET = hook_budget(BUDGET)
 MAX_BLOB = 5_000_000  # a file (blob) a push sends that is bigger than this is not read: the push is refused
 EXACT_AFTER = 1_000_000  # new files over this many bytes: subtract all a known tip reaches, not only the edges
 VERSIONS_PER_BYTE = 4   # the file versions a push sends may total this many times maxPushBytes of distinct text

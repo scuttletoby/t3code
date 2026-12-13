@@ -103,11 +103,12 @@ item, a wait's spec or state) is quoted as one line of at most 160 characters.
   or rate-limited, the wait list command missing or failing, a broken config naming this thread) turns off only the
   check that needs it and says so in a systemMessage; the other checks still run. A missing hook file, or Python
   failing in any way, is a hook error (exit 1), never exit 2 (a block).
-- **Bounded time.** All waits of one stop together get 4 s; the settings entry's timeout is 5 s. Inside that, the
-  wait list gets at most 1 s, gh 1.2 s, a state lock 1.3 s of waiting (then the last pull request answer if it is
+- **Bounded time.** All waits of one stop together get 50 s; the settings entry's timeout is 60 s. Inside that, the
+  wait list gets at most 15 s, gh 15 s, a state lock 15 s of waiting (then the last pull request answer if it is
   under 10 minutes old, with a warning; otherwise the pull requests are not checked), the `/proc` scan for `bg:`
-  refs and arm processes 0.8 s (then the refs it did not reach count as live, with a warning), each cut to what is
-  left of the 4 s; a check that gets no time is skipped with a warning. A `bg:` verdict is reused for 10 s.
+  refs and arm processes 10 s (then the refs it did not reach count as live, with a warning), each cut to what is
+  left of the 50 s; a check that gets no time is skipped with a warning. A stop normally takes well under a second: the
+  room is for a loaded machine. A session that still has the entry from before (5 s) keeps the old limits (4 s in all). A `bg:` verdict is reused for 10 s.
 
 ## Config
 

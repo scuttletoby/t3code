@@ -100,10 +100,10 @@ def wanted(current, dest, install=True):
             out[event] = kept
     if install:
         for event, matcher, items in wiring.ENTRIES:
-            for hook, timeout in items:
+            for hook in items:
                 if hook in HOOKS:
                     entries = out.setdefault(event, list(hooks.get(event, [])))
-                    entries.append({'matcher': matcher, 'hooks': [handler(hook, dest, timeout)]})
+                    entries.append({'matcher': matcher, 'hooks': [handler(hook, dest, wiring.seconds(hook))]})
     return {'hooks': out} if out else {}
 
 

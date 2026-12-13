@@ -137,8 +137,10 @@ check("every run step is bash", all(s.get("shell") == "bash" for s in gsteps + t
 check("guard steps: find the toolkit, check it out, guard, list, fail when the guard said nothing",
       [s.get("id") for s in gsteps] == ["toolkit", None, "guard", "prs", None] and len(gsteps) == 5,
       ", ".join(str(s.get("name")) for s in gsteps))
-check("gate steps: find the toolkit, check it out, guard the Environment, target, drift, token, start, judge, finish",
-      [s.get("id") for s in tsteps] == ["toolkit", None, "envguard", "target", None, "token", "start", "judge", "finish"],
+check("gate steps: find the toolkit, check it out, guard the Environment, target, drift, token, start, judge, a fresh "
+      "token, finish",
+      [s.get("id") for s in tsteps] == ["toolkit", None, "envguard", "target", None, "token", "start", "judge",
+                                        "finishtoken", "finish"],
       ", ".join(str(s.get("name")) for s in tsteps))
 # Round 2: a guard that refuses no longer stops the run (an older pass would stay): the gate posts a failure instead.
 check("both guards go on when they refuse (their answer, guard=fail, makes the gate post only failures)",
@@ -243,7 +245,8 @@ check("prs: the event comes from the run and the number from the caller; a workf
                                  "RUN_REPO": "${{ github.event.workflow_run.head_repository.full_name }}",
                                  "RUN_BRANCH": "${{ github.event.workflow_run.head_branch }}"}, str(prs.get("env")))
 
-eguard, target, drift, token, start, judge, finish = (tsteps + [{}] * 9)[2:9]
+eguard, target, drift, token, start, judge, finishtoken, finish = (tsteps + [{}] * 10)[2:10]
+FIN_TOKEN = "${{ steps.finishtoken.outputs.token || steps.token.outputs.token }}"
 check("gate: the Environment is checked again right before the token, without the secret's presence",
       "--environment-only" in str(eguard.get("run")) and "REPO_SECRET_PRESENT" not in (eguard.get("env") or {})
       and "secrets." not in str(eguard))
@@ -281,6 +284,8 @@ check("judge runs only after start posted its in-progress check run",
       judge.get("if") == "steps.start.outputs.id != ''")
 check("finish runs whenever start posted, whatever happened after (always()): a stop leaves a failure, never an old pass",
       finish.get("if") == "always() && steps.start.outputs.id != ''")
+check("judge has a step limit that leaves the finish time inside the job's (a stuck judge ends red, never in progress)",
+      0 < int(judge.get("timeout-minutes") or 0) <= int(gate.get("timeout-minutes") or 0) - 10)
 check("drift only warns: it cannot fail the job, and has no secret",
       drift.get("continue-on-error") is True and "secrets." not in str(drift)
       and (drift.get("env") or {}).get("BRANCH") == "${{ steps.target.outputs.base }}"
@@ -291,12 +296,16 @@ check("token: the App token is made pinned by commit, for this repository only, 
       and tw == {"app-id": "${{ vars.HEAD_GATE_APP_ID }}", "private-key": "${{ secrets.HEAD_GATE_APP_KEY }}",
                  "owner": "${{ github.repository_owner }}", "repositories": "${{ github.event.repository.name }}",
                  "permission-checks": "write"}, str(tw))
-check("start and finish: the App token reaches only these two steps; judge reads with the job's token",
+# #1892: an App token lasts one hour and the judge may take longer: the finish makes a fresh one, the same token
+check("finish token: made again right before finish, whenever finish runs, the same way, with no failure hidden",
+      finishtoken.get("uses") == token.get("uses") and (finishtoken.get("with") or {}) == tw
+      and finishtoken.get("if") == finish.get("if") and "continue-on-error" not in finishtoken)
+check("start and finish: the App tokens reach only these two steps; judge reads with the job's token",
       (start.get("env") or {}).get("GH_TOKEN") == "${{ steps.token.outputs.token }}"
-      and (finish.get("env") or {}).get("GH_TOKEN") == "${{ steps.token.outputs.token }}"
-      and text.count("steps.token.outputs.token") == 2)
-check("the key is named twice only: the guard's presence test and the token step",
-      text.count("secrets.") == 2 and text.count("secrets.HEAD_GATE_APP_KEY") == 2)
+      and (finish.get("env") or {}).get("GH_TOKEN") == FIN_TOKEN
+      and text.count("steps.token.outputs.token") == 2 and text.count("steps.finishtoken.outputs.token") == 1)
+check("the key is named three times only: the guard's presence test and the two token steps",
+      text.count("secrets.") == 3 and text.count("secrets.HEAD_GATE_APP_KEY") == 3)
 r = run(start, GH_TOKEN="app-token", REPO="o/p", SHA=SHA_H, CHECK_NAME="review-check")
 check("start: it posts the in-progress check run on the matrix's head, with the App token",
       r.returncode == 0 and r.stdout.startswith(args("-I", "-B", "toolkit/fork-ci/actions/head-check/head_gate.py",
@@ -304,7 +313,7 @@ check("start: it posts the in-progress check run on the matrix's head, with the 
                                                      "review-check") + "\n")
       and "GH_TOKEN=app-token" in r.stdout, r.stdout)
 check("finish: the check run is start's, the head the matrix's",
-      (finish.get("env") or {}) == {"GH_TOKEN": "${{ steps.token.outputs.token }}", "REPO": "${{ github.repository }}",
+      (finish.get("env") or {}) == {"GH_TOKEN": FIN_TOKEN, "REPO": "${{ github.repository }}",
                                     "SHA": "${{ matrix.sha }}", "CHECK_RUN": "${{ steps.start.outputs.id }}"})
 r = run(finish, GH_TOKEN="app-token", REPO="o/p", SHA=SHA_H, CHECK_RUN="42")
 check("finish: it completes that check run with the verdict judge wrote, with the App token",
