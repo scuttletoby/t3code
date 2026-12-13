@@ -9,6 +9,7 @@ import { hasPendingBackgroundSubagent } from "@t3tools/shared/orchestrationV2Pen
 import * as Effect from "effect/Effect";
 
 import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ForkFillerParentRun from "./fillerParentRun.ts";
 
 /** The reads the check needs, from the projection store or ThreadManagementService. */
 interface RecordStore<E> {
@@ -18,14 +19,14 @@ interface RecordStore<E> {
   readonly getThreadRecords: <K extends ProjectionStore.ProjectionRecordField>(
     threadId: ThreadId,
     fields: ReadonlyArray<K>,
+    filter?: ProjectionStore.ProjectionRecordFilter,
   ) => Effect.Effect<ProjectionStore.ProjectionRecords<K>, E>;
 }
 
 /**
- * Whether a remote task goes under `run`, not active: the latest run, settled, with a pending
- * background subagent of its instance; or, once newer runs followed it (active or settled), a
- * subagent that run started still pending on its provider thread. A subagent a newer run started
- * does not count. A failed read fails (recordsUnderSettledRun refuses on it).
+ * Whether a remote task goes under `run`, not active: one a slot filler start may use, or one whose own background
+ * subagent still runs (a subagent a newer run started does not count). A failed read fails: recordsUnderSettledRun
+ * refuses on it.
  */
 export const settledRunQualifies = Effect.fn("ForkRemoteParentRunRecord.settledRunQualifies")(
   function* <E>(
@@ -35,6 +36,7 @@ export const settledRunQualifies = Effect.fn("ForkRemoteParentRunRecord.settledR
   ) {
     const shell = yield* store.getThreadShell(run.threadId);
     if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) return false;
+    if (yield* ForkFillerParentRun.startsUnder(store, run)) return true;
     if (shell.activeRunId === null && shell.latestRunId === run.id) {
       return hasPendingBackgroundSubagent(shell.pendingBackgroundTasks, run.providerInstanceId);
     }
