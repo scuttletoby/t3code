@@ -29,6 +29,7 @@ import {
   makeThreadMcpProfileRoleReads,
   makeThreadMcpProfiles,
 } from "./claudeMcpProfile.ts";
+import { checkHostToolsForwarded } from "../hostTools/hostReadTools.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as PendingRequestDecision from "./pendingRequestDecision.ts";
 import {
@@ -479,6 +480,8 @@ export const checkForwarded = Effect.fn("LaunchMcpProfile.forwarded")(function* 
   environmentId: EnvironmentId | undefined,
 ) {
   yield* ModelPolicyCheck.checkForwarded(tool, params);
+  // Fork (host tools, issue 885): this machine's hostTools setting, before a host tool call goes.
+  yield* checkHostToolsForwarded(tool, environmentId);
   if (tool === PENDING_TOOL) yield* PendingRequestDecision.checkForwarded(params, environmentId);
   const input = params as {
     readonly [ACTION]?: unknown;

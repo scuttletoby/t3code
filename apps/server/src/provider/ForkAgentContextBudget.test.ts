@@ -27,6 +27,7 @@ import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { LaneStore } from "../fork/lanes/LaneStore.ts";
 import { LANE_TOOLS } from "../fork/lanes/laneToolsVisibility.ts";
+import { HOST_READ_TOOLS } from "../hostTools/hostReadTools.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import budget from "./forkAgentContextBudget.json" with { type: "json" };
 
@@ -68,9 +69,18 @@ it.effect("fork tool context matches the fork's committed budget", () =>
     // rule leaves them out of tools/list (mcpT3ToolFilter.test.ts), so they are counted apart.
     const lanes = mcp.tools.filter(({ tool }) => LANE_TOOLS.has(tool.name));
     expect(lanes.map(({ tool }) => tool.name).toSorted()).toEqual([...LANE_TOOLS].toSorted());
+    // The host tools are sent only to a thread whose project hostTools allows (none by default):
+    // the T3 tool rule leaves them out of tools/list (hostToolsVisibility.ts), so they are counted apart.
+    const host = mcp.tools.filter(({ tool }) => HOST_READ_TOOLS.has(tool.name));
+    expect(host.map(({ tool }) => tool.name).toSorted()).toEqual([...HOST_READ_TOOLS].toSorted());
     const measured = {
-      mcpToolListJsonBytes: bytesOf(mcp.tools.filter(({ tool }) => !LANE_TOOLS.has(tool.name))),
+      mcpToolListJsonBytes: bytesOf(
+        mcp.tools.filter(
+          ({ tool }) => !LANE_TOOLS.has(tool.name) && !HOST_READ_TOOLS.has(tool.name),
+        ),
+      ),
       laneToolsJsonBytesWhenLanesOn: bytesOf(lanes),
+      hostToolsJsonBytesWhenAllowed: bytesOf(host),
     };
 
     expect(
@@ -79,6 +89,7 @@ it.effect("fork tool context matches the fork's committed budget", () =>
     ).toEqual({
       mcpToolListJsonBytes: budget.mcpToolListJsonBytes,
       laneToolsJsonBytesWhenLanesOn: budget.laneToolsJsonBytesWhenLanesOn,
+      hostToolsJsonBytesWhenAllowed: budget.hostToolsJsonBytesWhenAllowed,
     });
   }).pipe(Effect.provide(layerForkTools)),
 );

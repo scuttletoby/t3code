@@ -68,6 +68,7 @@ import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
 import * as LensArm from "./reviewRules/lensArmTool.ts";
 import { LaneStore } from "./lanes/LaneStore.ts";
 import * as LaneToolsVisibility from "./lanes/laneToolsVisibility.ts";
+import * as HostToolsVisibility from "../hostTools/hostToolsVisibility.ts";
 import * as LensReport from "./reviewRules/lensReport.ts";
 import * as LensStartVisibility from "./reviewRules/lensStartVisibility.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
@@ -177,7 +178,8 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
   );
   // An outside MCP client of this machine: no thread, so no profile.
   scopes.set("outside", { ...scopeFor("outside"), thread: undefined });
-  // Another environment over its link: the only caller offered t3_thread_import.
+  // Another environment over its link: the only outside caller offered
+  // t3_thread_import and the host tools.
   scopes.set("linked", {
     ...scopeFor("linked"),
     thread: undefined,
@@ -832,6 +834,79 @@ describe("the lane tools: off means off (lanes, fork issue #1156)", () => {
           ).not.toContain("lane_board");
         }),
       { ...SETTINGS, lanes: { enabled: true } },
+    ),
+  );
+});
+
+describe("the host read tools: only for a project hostTools allows (host tools, fork issue #885)", () => {
+  const HOST = ["host_read", "host_stat", "host_list"];
+  const found = (reply: RpcReply) =>
+    (
+      (reply.result?.structuredContent as { tools?: ReadonlyArray<{ name: string }> })?.tools ?? []
+    ).map((tool) => tool.name);
+
+  it.effect("no project allowed (the default): not listed, refused, not found by tool_search", () =>
+    withServer(({ list, call }) =>
+      Effect.gen(function* () {
+        HostToolsVisibility.__testing.clear();
+        const listedNow = yield* list("all");
+        // None is sent, so they add 0 bytes to what the model sees outside an allowed project.
+        expect(listedNow.filter((name) => name.startsWith("host_"))).toEqual([]);
+        for (const name of HOST) {
+          const refused = yield* call("all", name, { path: "/tmp" });
+          expect(refused.error?.message).toBe(HostToolsVisibility.HOST_TOOLS_OFF(name));
+          expect(
+            found(yield* call("all", "tool_search", { query: `${name} computer` })),
+          ).not.toContain(name);
+        }
+      }),
+    ),
+  );
+
+  it.effect("an outside client is not offered them, whatever is allowed; a linked machine is", () =>
+    withServer(
+      ({ list, call }) =>
+        Effect.gen(function* () {
+          const hostTools = (names: ReadonlyArray<string>) =>
+            names.filter((name) => name.startsWith("host_")).sort();
+          expect(hostTools(yield* list("outside"))).toEqual([]);
+          expect(hostTools(yield* list("linked"))).toEqual([...HOST].sort());
+          const outside = yield* call("outside", "host_stat", { path: "/tmp" });
+          expect(outside.result?.structuredContent).toBeUndefined();
+          // Past the list: the computer's own policy answers the link (none here, so off).
+          expect(JSON.stringify(yield* call("linked", "host_stat", { path: "/tmp" }))).toContain(
+            "this computer has no read policy",
+          );
+        }),
+      {
+        ...SETTINGS,
+        linkedEnvironmentsEnabled: true,
+        hostTools: { computers: {}, projects: [PROJECT] },
+      },
+    ),
+  );
+
+  it.effect("the thread's project allowed: listed in the environment group only, and called", () =>
+    withServer(
+      ({ list, call }) =>
+        Effect.gen(function* () {
+          HostToolsVisibility.__testing.clear();
+          const all = yield* list("all");
+          for (const name of HOST) expect(all).toContain(name);
+          const waits = yield* list("waits");
+          for (const name of HOST) expect(waits).not.toContain(name);
+          // Past the rule: with no environmentId the call stays here, where host tools never read.
+          const here = yield* call("all", "host_stat", { path: "/tmp" });
+          expect(JSON.stringify(here)).toContain("reads a linked computer: name its environmentId");
+          // The project is taken off again after that list: a search, a few seconds later, finds none.
+          const search = call("all", "tool_search", { query: "host_read computer" });
+          expect(found(yield* search)).toContain("host_read");
+          const settings = yield* ServerSettingsService.ServerSettingsService;
+          yield* settings.updateSettings({ hostTools: { projects: [] } } as never);
+          yield* TestClock.adjust(HostToolsVisibility.REUSE_MS + 1);
+          expect(found(yield* search)).not.toContain("host_read");
+        }),
+      { ...SETTINGS, hostTools: { computers: {}, projects: [PROJECT] } },
     ),
   );
 });

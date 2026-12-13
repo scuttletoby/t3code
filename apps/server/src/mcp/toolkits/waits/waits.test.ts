@@ -731,9 +731,12 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "lane_release",
               "handoff_now",
               "needs_you_step",
+              "host_read",
+              "host_stat",
+              "host_list",
             ],
           );
-          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools, handoff_now and needs_you_step share the toolkit; their budget is ForkAgentContextBudget's.
+          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools, handoff_now, needs_you_step and the host read tools share the toolkit; their budget is ForkAgentContextBudget's.
           const listed = all.filter((tool) => tool.name.startsWith("wait_"));
           const total = listed.reduce((sum, tool) => sum + tool.description.length, 0);
           assert.isAtMost(total, 900);
