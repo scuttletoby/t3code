@@ -1,5 +1,5 @@
-"""The fake curl of fake_distro.py (its usr/bin/curl runs `python3 -I fake_curl.py ROOT ARG...`). Each call is logged to
-/log/curl in the fake root (ROOT). What it serves:
+"""The fake curl of fake_distro.py (its usr/bin/curl runs `python3 -I -S fake_curl.py ROOT ARG...`). Each call is
+logged to /log/curl in the fake root (ROOT). What it serves:
 
   https://github.com/O/N/releases/latest     {"tag_name": ...} of the first release in /log/releases.json (a list
       as the API gives it; none: []) that is neither a draft nor a pre-release, as GitHub's latest; none: a 404.
@@ -17,10 +17,10 @@
       (none while it is not active, or /log/http-fail; nor for a version named in /log/http-mute: one that starts
       but never answers).
 """
-import gzip, hashlib, io, json, os, re, subprocess, sys, tarfile
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import fake_sigstore  # noqa: E402
+# Only what every answer needs (setup tests run this hundreds of times, mostly for the release and T3's answer); the
+# archive, its sums, the hang and the attestations import their own where they are made (fake_sigstore alone takes
+# about as long as Python's start).
+import json, os, re, sys
 
 R, ARGS = sys.argv[1], sys.argv[2:]
 LOG = R + '/log'
@@ -43,6 +43,13 @@ def fail(status):
     sys.exit(22)
 
 
+def sigstore():
+    """fake_sigstore, imported only for the attestation answers."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fake_sigstore
+    return fake_sigstore
+
+
 def give(data):
     """data to -o's file, else stdout."""
     data = data.encode() if isinstance(data, str) else data
@@ -56,10 +63,12 @@ def give(data):
 
 def archive(version, arch):
     """The release archive t3-VERSION-linux-ARCH.tar.gz (the same bytes each time for the same markers)."""
+    import gzip, io, tarfile
     stem = f't3-{version}-linux-{arch}'
     buf = io.BytesIO()
 
-    def add(tar, name, kind=tarfile.REGTYPE, mode=0o644, data=b'', link=''):
+    def add(tar, name, kind=None, mode=0o644, data=b'', link=''):
+        kind = tarfile.REGTYPE if kind is None else kind
         info = tarfile.TarInfo(name)
         info.type, info.mode, info.linkname, info.size, info.mtime = kind, mode, link, len(data), 0
         tar.addfile(info, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
@@ -88,6 +97,7 @@ def archive(version, arch):
 
 
 def sums(version):
+    import hashlib
     lines = []
     for arch in ('x64', 'arm64'):
         name = f't3-{version}-linux-{arch}.tar.gz'
@@ -124,6 +134,7 @@ if m := re.fullmatch(r'https://[^ ]+/v([^/]+)/(SHA256SUMS|t3-([^/]+)-linux-(x64|
     if has('install-fail'):
         fail(404)
     if has('install-hang'):   # a download that never ends (the group kill must end it)
+        import subprocess
         p = subprocess.Popen(['sleep', '60'])
         with open(f'{LOG}/hang.pid', 'w', encoding='utf-8') as f:
             f.write(f'{p.pid}\n')
@@ -134,13 +145,13 @@ if m := re.fullmatch(r'https://api\.github\.com/repos/[^/]+/[^/]+/attestations/s
         fail(text('attestations-fail'))
     if not has('sigstore'):
         fail(404)
-    got = fake_sigstore.answer(f'{LOG}/sigstore', m[1])
+    got = sigstore().answer(f'{LOG}/sigstore', m[1])
     if got is None:
         fail(404)
     if has('sigstore/by-url'):
         for item in got['attestations']:
             with open(f'{LOG}/sigstore/{m[1]}.json.sn', 'wb') as f:
-                f.write(fake_sigstore.snappy(json.dumps(item['bundle']).encode()))
+                f.write(sigstore().snappy(json.dumps(item['bundle']).encode()))
             item['bundle'], item['bundle_url'] = None, f'https://attestations.example/{m[1]}.json.sn'
     give(json.dumps(got))
 if m := re.fullmatch(r'https://attestations\.example/([0-9a-f]{64})\.json\.sn', URL):

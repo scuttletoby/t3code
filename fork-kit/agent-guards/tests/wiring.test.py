@@ -50,17 +50,17 @@ class Entries(unittest.TestCase):
     def test_the_entries_are_the_ones_settings_had(self):
         self.assertEqual(sorted((e, x.get('matcher'), [h['timeout'] for h in x['hooks']])
                                 for e, xs in wiring.hooks().items() for x in xs),
-                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [5]), ('PreToolUse', 'Bash|Monitor', [60]),
-                                 ('PreToolUse', 'Bash|Monitor', [10]),
-                                 ('PreToolUse', 'Bash|Monitor', [60]),   # leak-guard: a big push is read whole
-                                 ('PreToolUse', 'Bash|Monitor|Read|Grep', [10]),   # rule-guard (#1220, #870)
-                                 ('PreToolUse', issuedup.TOOL_MATCHER, [10]),   # rule-guard (#1769)
-                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [60]),
-                                 ('PreToolUse', 'Bash', [5]), ('PreToolUse', 'Read', [5]),
-                                 ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [5]),
-                                 ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [5]),
-                                 ('UserPromptSubmit', None, [5]), ('Stop', None, [5, 5]),
-                                 ('SessionStart', None, [5]), ('PreCompact', None, [5])]))
+                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [60]), ('PreToolUse', 'Bash|Monitor', [600]),
+                                 ('PreToolUse', 'Bash|Monitor', [60]),
+                                 ('PreToolUse', 'Bash|Monitor', [600]),   # leak-guard: a big push is read whole
+                                 ('PreToolUse', 'Bash|Monitor|Read|Grep', [60]),   # rule-guard (#1220, #870)
+                                 ('PreToolUse', issuedup.TOOL_MATCHER, [60]),   # rule-guard (#1769)
+                                 ('PreToolUse', leak.POST_TOOLS_MATCHER, [600]),
+                                 ('PreToolUse', 'Bash', [60]), ('PreToolUse', 'Read', [60]),
+                                 ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
+                                 ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [60]),
+                                 ('UserPromptSubmit', None, [60]), ('Stop', None, [60, 60]),
+                                 ('SessionStart', None, [60]), ('PreCompact', None, [60])]))
         for _e, _m, cmd in wiring.commands_in({'hooks': wiring.hooks()}):
             self.assertIn('/usr/local/bin/', cmd)
             fast = any(f'g=/usr/local/bin/{h};' in cmd for h in wiring.FAST_HOOKS)
@@ -108,6 +108,8 @@ class Entries(unittest.TestCase):
                 for h in e['hooks']:
                     closed = any(f'/{c};' in h['command'] for c in wiring.CLOSED)
                     self.assertEqual(h.get('onFailure'), 'block' if closed else None, h['command'])
+                    # #1891: a closed hook is told its timeout, so its own budget always fits the entry it runs under
+                    self.assertEqual(f'{wiring.SECONDS_ENV}={h["timeout"]} ' in h['command'], closed, h['command'])
 
     def test_find_matches_whole_names_only(self):
         s = {'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': '/x/my-bg-guard-2'},
