@@ -98,8 +98,8 @@ with `--settings <file>` to every `plan` and `check`; without it, a plan that fi
 
 **This file or T3's review rules setting:** T3 has a per-machine setting for the same runners (`server.reviewRules`
 and `projectOverride.reviewRules`, docs/fork/settings/). While it is on, T3's `lens_start` tool reads it, and each
-decides what it starts: T3's setting (with this file's per-lens and per-weight runners, below) the runner of every lens `lens_start` starts on that machine (at once, or with
-`afterCi` once the head's CI passes; it starts lenses only for a `review` block in `enforce` mode, and refuses
+decides what it starts: T3's setting the runner of every lens `lens_start` starts on that machine (with this file's
+per-lens and per-weight runners, below; at once, or with `afterCi` once the head's CI passes; it starts lenses only for a `review` block in `enforce` mode, and refuses
 otherwise), this file every lens an agent starts by hand from the skill and what `plan` prints. When `.github/review-kit.json`
 is present on the pull request's base branch, `lens_start` also reads it (with the same schema and shared vectors in
 [review-kit.vectors.json](review-kit.vectors.json), refusing malformed files) so project-configured runner lists,

@@ -850,6 +850,26 @@ function readPull(
       if (note !== null) notes.push(note);
     }
   }
+  // A lens no longer required that still names an old head is read again too: it takes its runner
+  // without advancing an ordered tier list, so the required lenses keep their slots.
+  for (const lens of need) {
+    if (runners.has(lens.key)) continue;
+    const picked = resolveLensRunner(
+      rules,
+      kit,
+      lens.name,
+      lens.key,
+      lens.approach,
+      plan.weight,
+      () => 0,
+    );
+    runners.set(lens.key, picked);
+    if (kit !== null) {
+      const t3 = lensRunner(rules, lens.key, lens.approach, plan.weight);
+      const note = kitBelowT3Note(pull.number, lens.name, picked, t3);
+      if (note !== null) notes.push(note);
+    }
+  }
   return {
     read: { number: pull.number, head, round: rounds.round },
     weight: plan.weight,
@@ -1079,8 +1099,8 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
       });
       continue;
     }
-    // readPull assigns a runner to every required lens and `need` is drawn from them, so a lens without
-    // one is a T3 bug: refused, rather than silently putting it on the first slot of a tier list.
+    // readPull assigns a runner to every lens in `need`, so a lens without one is a T3 bug: refused,
+    // rather than silently putting it on the first slot of a tier list.
     const unassigned = got.need.filter((lens) => !got.runners.has(lens.key));
     if (unassigned.length > 0) {
       refused.push({
