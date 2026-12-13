@@ -1455,7 +1455,11 @@ approval_commit() {
 }
 # approve SHA SYNCED: the approval pull request merges: main's list gains "SHA SYNCED test" (commit
 # "fork: approve"). main_was follows main: the approval is the state the run starts from.
-approve() { gain "fork: approve" "echo '$1 $2 test' >> .github/fork-follow-approved.txt" && main_was="$(series)"; }
+# The line goes in a variable, so the shell text gain runs is literal (actions-disable-guard reads it).
+approve() {
+  local approval="$1 $2 test"
+  gain "fork: approve" 'echo "$approval" >> .github/fork-follow-approved.txt' && main_was="$(series)"
+}
 approved_on_main() { git -C "$root/work" show "main:.github/fork-follow-approved.txt" 2> /dev/null | grep "^$1 " > /dev/null; }
 # land [REF [SHA [SYNCED]]]: a new run (RUN_SHA is main's head) with series_ref REF (prepared) and
 # series_sha SHA (its head), which main approves as up to date with main at SYNCED (main now) unless
@@ -1639,12 +1643,13 @@ note_state
 RUN_SHA="$old_run" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
 check "land: an approval withdrawn on main after the run's commit (re-run or queued run) is refused, nothing moved" \
   eval 'not_planned && has "was withdrawn" "$root/report.md" && has "not a re-run" "$root/report.md" && hasnt "No review approved" "$root/report.md"'
-gain "fork: withdraw by comment" "printf '# %s %s withdrawn\n' '$prepared_was' '$old_run' > .github/fork-follow-approved.txt"
+gain "fork: withdraw by comment" 'printf "# %s %s withdrawn\n" "$prepared_was" "$old_run" > .github/fork-follow-approved.txt'
 note_state
 RUN_SHA="$old_run" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
 check "land: an approval commented out on main is withdrawn too, nothing moved" eval 'not_planned && has "was withdrawn" "$root/report.md"'
 # Changed on main: the line names another series commit now. Only the series head's list counts, and the two differ.
-gain "fork: approve again" "echo '$prepared_was $(series) test' > .github/fork-follow-approved.txt"
+synced_now="$(series)"
+gain "fork: approve again" 'echo "$prepared_was $synced_now test" > .github/fork-follow-approved.txt'
 note_state
 RUN_SHA="$old_run" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
 check "land: an approval changed on main since the run's commit is refused, nothing moved" \
@@ -1658,20 +1663,20 @@ RUN_SHA="$(series)" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
 check "land: a new run after the approval came back lands it" action_is rebase
 work git checkout -q main
 # Two lines for the head with different series commits: which one the review meant cannot be told.
-gain "fork: second line" "echo '$prepared_was $old_run other' >> .github/fork-follow-approved.txt"
+gain "fork: second line" 'echo "$prepared_was $old_run other" >> .github/fork-follow-approved.txt'
 note_state
 land
 check "land: two approval lines for one head with different series commits are refused, nothing moved" \
   eval 'not_planned && has "on more than one line" "$root/report.md"'
 # A line that is not two full commit ids makes the whole list unreadable.
-gain "fork: malformed" "echo '${prepared_was:0:12} $old_run short' > .github/fork-follow-approved.txt"
+gain "fork: malformed" 'echo "${prepared_was:0:12} $old_run short" > .github/fork-follow-approved.txt'
 note_state
 land
 check "land: a malformed approval line is refused, nothing moved" \
   eval 'not_planned && has "has lines that are not" "$root/report.md"'
 # main was rewritten: the series commit the line names is no longer in it.
 gone="$(git -C "$root/work" commit-tree "main^{tree}" -p main -m "fork: rewritten away")"
-gain "fork: approve a rewritten main" "echo '$prepared_was $gone test' > .github/fork-follow-approved.txt"
+gain "fork: approve a rewritten main" 'echo "$prepared_was $gone test" > .github/fork-follow-approved.txt'
 note_state
 land
 check "land: an approval whose series commit main no longer has (main rewritten) is refused, nothing moved" \
