@@ -17,6 +17,7 @@ For each entry of the config:
 1. **Slot:** the latest time the entry's cron names (UTC, like GitHub) that is at least the grace ago
    (`graceMinutes`, 5 by default): GitHub's own run, when it comes on time, is then found and nothing is sent.
 2. **Done already?** If the state file says this slot was handled, nothing happens (no API call).
+   An entry with a declared [hold](#holds) stops here too, with the result `held`.
 3. **After an error** it waits 5 minutes before the next call for that entry, doubling up to an hour.
 4. **One runs-list call:** a `schedule` or `workflow_dispatch` run of the workflow on the entry's `ref`, created at
    or after the slot (GitHub's, one by hand, an earlier dispatch), means the slot is done. A `pull_request` or
@@ -88,6 +89,7 @@ and `keepOn` are described in [Heads](#heads-every-trusted-head-gets-a-run) and 
   apart is refused: its dispatch would land after the next slot and count for it, so only every other slot would
   run. `*/5` needs `graceMinutes: 0` (safe with the late check: GitHub's on-time run then finds the dispatch and
   ends); a line with slots under 5 minutes apart cannot be kicked.
+- `holds` (optional): names of [holds](#holds) that keep this entry from starting.
 - `ref` should be the default branch: GitHub's `schedule` runs are on it, and only runs on `ref` count.
 - `auth` is exactly one of:
   - `{"ghAs": "/usr/local/bin/gh-as"}`: the [gh-apps kit](../gh-apps/README.md)'s App login (`gh run list` and
@@ -138,6 +140,21 @@ A config the tool does not fully understand (bad JSON, an unknown key, a bad cro
 that is missing, `authByOwner`'s too, two entries for one workflow) is refused as a whole: nothing is sent, the
 reason goes to the journal and to the status file, and the exit code is 2. `schedule-kick check` reads the config
 and prints each entry's last slot and login, without the network.
+
+## Holds
+
+An entry whose target is away on purpose (a test server that is being moved) should wait, not fail every slot. Name a
+hold in its `holds` (several entries may share one) and write `<state dir>/holds/<name>.json` while it lasts:
+
+```json
+{ "why": "the test server is being moved", "until": "2026-12-20T08:00:00Z" }
+```
+
+While the file is there the entry makes no API call, and its status is `held` with the name and the reason; that is no
+error. Without `until` it holds until the file is removed. A file that cannot be read, or whose `until` is not a time
+with a zone, holds too. Nothing is recorded for the slots that pass, so the first tick after the hold sends one run for
+the latest slot (unless a run exists since), never one per missed slot. Holds are for `entries`; `heads` and `keepOn`
+do not read them.
 
 ## State and status
 
