@@ -11,7 +11,14 @@ the assistant shows sit in the same column beside the same face and keep their o
 `html_render` visual, an MCP app, a proposed plan, and an open secret, link or feedback card. On a
 wide window, where upstream runs a visual's lane wider than the chat column, the visual's face and
 its start still line up with the bubbles; the lane keeps its extra width on the right. A
-settled request's one-line note, tool rows and T3's own lifecycle rows stay upstream's. Every other
+settled request's one-line note, tool rows and T3's own lifecycle rows stay upstream's.
+**Quick replies:** a reply that ends with a fence whose info string is `replies` (one short reply
+per line, at most 6, each at most 120 characters; the assistant's rule tells it so) offers those
+replies as buttons under its bubble, and the fence is not drawn. A press sends that reply as your
+message when the composer is empty, else adds it to the end of your draft (a draft is never thrown
+away). The buttons are off while a turn runs or the thread waits on an approval or a question, and
+go once you have written in the thread after that reply. Without the look, the fence is a plain
+code block. Every other
 thread, and this thread with the setting off, is upstream's timeline: the timeline's viewport gets
 `data-fork-look="assistant"` only then, and the look is one CSS file scoped to it
 (`apps/web/src/components/fork/assistantLook/`), so no upstream row changes (three seam lines in
