@@ -19,21 +19,22 @@ be a thread with an active run (the parent). The fork adds one small route that 
 `delegate_task` as the parent thread (`apps/server/src/fork/fillerDelegate.ts`, the same path the lens starter
 uses):
 
-- `POST /api/fork/delegate` `{parentThreadId, requestId, wake?, issue?, task}` where `task` is `delegate_task`'s input
+- `POST /api/fork/delegate` `{parentThreadId, requestId, issue?, task}` where `task` is `delegate_task`'s input
   (task text, title, `target: {environmentId?, providerInstanceId, model, options}`, role, isolation). `issue`: the
   issue or pull request number the task is for, which T3's pacing gate reads labels of
   ([`usagePacingExempt`](../../docs/fork/settings/server.usagePacingExempt.md)). It returns
-  `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. When the parent has no run,
-  the route sends it one short queued message (once per parent, request id and half hour) so it gets one, then
-  starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
+  `{state: "started", taskId, childThreadId}` or `{state: "refused", code, message}`. A start sends
+  the parent no message of its own: what started where is in `filler.log`, and the parent is woken by the child's
+  result. On a linked machine it needs no parent run: while the parent is idle the task goes under its last ended
+  run. A start on the parent's own machine still needs a run, so there (and for a parent with no ended run that
+  can take a child) T3 gives an idle parent one short message and starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
-  A remote start also needs a parent run, so an idle parent takes one short wake turn per start (this uses usage).
   With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
   `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
   its children, so their slots stay counted until each ends.
-- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message the way the
-  wake is sent (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
+- `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message
+  (queued after its run, once per request id and half hour, through the slot gate): `{state: "sent"}`
   or `{state: "refused", code, message}`. The idle alarm uses it.
 - `GET /api/fork/delegate?parentThreadId=...` answers `{children, parentSettled}`: the parent's children
   `{taskId, title, status, live, environmentId, childThreadId, providerInstanceId, model}`, and whether the parent
