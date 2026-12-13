@@ -88,8 +88,105 @@ Two choices to keep in mind when comparing before and after:
   error (404, no access, network down after retries, an answer with a field missing or of the wrong type), 3 incomplete.
   A bad file or answer is one line on stderr, not a traceback.
 
+## Scorecard: time and cost per delivered change
+
+`scorecard.py` is a second command, over files that exist already. It makes no request. Once a day it writes a private
+snapshot of how long changes took from accepted to verified delivery, what they cost, and what could not be counted.
+
+```sh
+python3 -I ci_demand.py --config .github/fleet.json --days 2 --cache "$CACHE"
+python3 -I scorecard.py --config .github/fleet.json --archive "$ARCHIVE" --cache "$CACHE" --state "$STATE" [--day DAY] [--json]
+```
+
+`--day` is a finished UTC day (default yesterday). `--state` must be a private folder outside every repository: it is
+made 0700 and holds `<project>/<rollout>/<day>.json` and `<project>/baseline.json`. `--archive` and `--cache` are only
+read. Exit codes: 0 complete, 2 bad arguments or an unusable folder, 3 written but with `gaps` (or the saved snapshot
+was kept, see below).
+
+### What it reads
+
+| Input                          | Rows                                                                                                     |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `<archive>/events/**/*.jsonl`  | one JSON object per line: event rows, or a change's GitHub timeline                                      |
+| `<archive>/releases/**/*.jsonl` | event rows with a `release`                                                                             |
+| `<archive>/agents/**/*.jsonl`  | the server's [run records](../../../docs/fork/run-records.md), or copied Claude Code transcripts; not both for the same work |
+| `--cache`                      | the pages `ci_demand.py` saved: every job of every attempt                                               |
+
+An event row is `{"project", "event", "at"}` (a time with a zone) plus what it knows of `change` or `changes`,
+`revision`, `run`, `release`, `id`, `area`, `risk` and `size`. Events:
+
+- milestones: `accepted`, `started`, `pushed`, `green`, `ready`, `merged`, `released`, `verified` (installed or playable);
+- state: `unready`, `held`, `unheld`, `closed`, `reopened`, `release_cancelled`;
+- joins: `linked` (a `run`: a CI run id, or an agent's run, thread or session id), `batched` (a merge train's
+  `revision` and its `changes`);
+- counts: `wake`, `review`, `missed_failure`, `escaped_defect`, `reverted`, `rolled_back`, `lost_decision`.
+
+A GitHub timeline needs no conversion. `labeled` with `readyLabel` is `ready`:
+
+```sh
+gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
+  jq -c --argjson n N '{project: "widgets", change: $n, timeline: .}' >> "$ARCHIVE/events/timelines.jsonl"
+```
+
+### How it counts
+
+- **Joins.** A row belongs to the changes it names, else to those of its run id, its release, or its revision. A row
+  that joins to none is under `unmatched`: a total, and the row itself in the snapshot of its own day.
+- **Shared work counts once.** A run for several changes is split evenly between them. A batch's first list of changes
+  is its list; a later row may name a part of it, never more.
+- **Delivered means verified.** Merged or released is its own state, with its age. A cancelled release delivers nothing.
+- **Stages** run from the milestone before in time, so they add up to the whole. A stage after a missing milestone has no
+  number. A project without some milestones names the ones it has in `stages`. `started` is also an agent run linked
+  to the change; `green` is also a successful `greenWorkflow` run, the last one before the merge.
+- **Holds** are part of the elapsed time and are shown beside it (`held_s`).
+- **Tokens** are per provider, raw and weighted (input 1, cache write 1.25, cache read 0.1, output 5). A run whose
+  provider reported nothing is a gap, not 0. Tokens of native subagents come without a cache split and weigh as plain input.
+  Quota is not read.
+- **Null is not zero.** A source without rows gives null, and so do the runner minutes of a change with a run whose jobs
+  were not saved. So does a `wake`, `review` or quality event that was never
+  seen, unless `recorded` says the project records it.
+- **Before and after a rollout:** the last 7 active days before it, and the first 7 after it up to the next rollout.
+  A day is active when a change has an event on it; a day with the rollout in its middle is on neither side. Only
+  changes with the same area, risk and size are compared, with the earlier ones weighted to the later mix.
+  `improvement_pct` is `1 - after/before` of the median. `savings_shown` is true only with 7 days on both sides and no
+  rise in p90, backlog or any quality count; `why_not` names what is missing.
+
+### Runs again, stops half-way, old or empty state
+
+- The same files give the same bytes; an export made twice counts once.
+- A snapshot holds only rows dated up to its day, so an old day can be made again when rows arrive late. If there are now
+  fewer rows than its saved snapshot had, the saved one is kept (`coverage_lost`).
+- Writes are a `.part-` file then a rename. A damaged or older snapshot is made again.
+- `baseline.json` (the window before the first rollout) is written once and never changed. Late rows that would change
+  it are reported (`baseline_differs`). A damaged one stops the run: move it away to freeze a new one.
+- Unread lines, missing sources, a silent provider, and CI runs `ci_demand.py` did not save are all `gaps`.
+
+### Config
+
+```json
+{
+  "ciDemand": {
+    "repo": "OWNER/REPO",
+    "scorecard": {
+      "project": "widgets",
+      "readyLabel": "ready",
+      "greenWorkflow": "ci.yml",
+      "agentProjects": ["Widgets"],
+      "providers": ["codex"],
+      "stages": ["accepted", "first_push", "green", "merged", "released", "verified"],
+      "recorded": ["wake", "reverted"],
+      "rollouts": [{ "revision": "wave-1", "at": "2026-11-10T00:00:00Z" }]
+    }
+  }
+}
+```
+
+Only `project` is required. `agentProjects` (default: `project`) are the project ids or titles in run records, or the last
+part of a transcript's folder. `providers` are the ones expected to run every week.
+
 ## General vs project
 
 General: the command, its counting rules and its cache. Project: only the repository (an argument, or `ciDemand.repo`
-in the project's own config file) and where the caller keeps the cache. The examples here, as in
+in the project's own config file), the `ciDemand.scorecard` facts, and where the caller keeps the cache, the exported
+rows and the snapshots (private, off the repository). The examples here, as in
 [fleet-route](../fleet-route/README.md), call that file `.github/fleet.json`; the name is the project's choice.

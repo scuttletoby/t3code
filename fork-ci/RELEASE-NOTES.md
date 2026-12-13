@@ -13,6 +13,12 @@ nothing.
 
 ## After ci/v14
 
+### ci-demand: `scorecard.py`, time and cost per delivered change
+
+A second command beside `ci_demand.py`, which is unchanged. It reads the pages `ci_demand.py` saved and exported rows
+(events, releases, agent runs), and writes a private snapshot per day. It needs a `ciDemand.scorecard` section in the
+project's config; without one nothing changes.
+
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
 A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
