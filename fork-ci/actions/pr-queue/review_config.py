@@ -201,6 +201,11 @@ class OrderTooLong(Exception):
     """The rule order check took more search steps than order_step_limit allows."""
 
 
+class OrderStepsError(ConfigError):
+    """parse_review's refusal when the rule order check ran out of steps: the order is then unknown, so a caller does
+    not pay the budget again to ask for it (head_check)."""
+
+
 class _Steps:
     def __init__(self, limit):
         self.limit, self.used = limit, 0
@@ -454,7 +459,7 @@ def _rules(raw, declared, mins, problems):
     if not isinstance(raw, list) or raw == []:
         problems.append(f'rules is {_show(raw)}: must be a non-empty list of rules')
         return ()
-    rules, names, catch_all = [], set(), None
+    rules, names, catch_all, targets = [], set(), None, None
     for i, r in enumerate(raw):
         where, before = f'rules[{i}]', len(problems)
         if not _keys(r, RULE_KEYS, where, problems, RULE_OPTIONAL):
@@ -512,7 +517,10 @@ def _rules(raw, declared, mins, problems):
                         problems.append(f'{where}: {weight} needs {need} different lens{"es" if need != 1 else ""}, '
                                         f'found {len(keys)} (names that differ only in case, blanks or a round '
                                         f'marker such as r2 are one lens)')
-        left = _except_rules(r['except_rules'], i, raw, where, problems) if 'except_rules' in r else ()
+        left = ()
+        if 'except_rules' in r:
+            targets = targets or _except_targets(raw)   # once per config, not once per rule that has the key
+            left = _except_rules(r['except_rules'], i, raw, targets, where, problems)
         if len(problems) == before:
             rules.append(Rule(r['name'], weight, tuple(paths), tuple(names_), left))
     if catch_all is None:
@@ -531,22 +539,34 @@ def _catch_all_index(raw):
                 None)
 
 
-def _except_rules(names, i, raw, where, problems):
-    """rules[i].except_rules (RULE_OPTIONAL): a list of rule names, each once, each of a rule after rule i that is not
-    the catch-all rule and has no except_rules of its own. [] leaves nothing out."""
-    if not isinstance(names, list):
-        problems.append(f'{where}.except_rules is {_show(names)}: must be a list of rule names ([] = none)')
-        return ()
+def _except_targets(raw):
+    """What _except_rules checks names against: each rule name's first index, and the catch-all rule's index."""
     index = {}
     for k, r in enumerate(raw):
         if isinstance(r, dict) and isinstance(r.get('name'), str):
             index.setdefault(r['name'], k)
-    every, seen = _catch_all_index(raw), set()
+    return index, _catch_all_index(raw)
+
+
+def _leaves_out(r):
+    """Whether raw rule r leaves paths to other rules: a non-empty except_rules ([] is the same as left out)."""
+    return 'except_rules' in r and r['except_rules'] != []
+
+
+def _except_rules(names, i, raw, targets, where, problems):
+    """rules[i].except_rules (RULE_OPTIONAL): a list of rule names, each once, each of a rule after rule i that is not
+    the catch-all rule and leaves out no rules of its own. [] leaves nothing out, exactly as if left out. Anything
+    else (not a list, an entry that is no name: a number, a list, an object) is refused, never a crash."""
+    if not isinstance(names, list):
+        problems.append(f'{where}.except_rules is {_show(names)}: must be a list of rule names ([] = none)')
+        return ()
+    (index, every), seen = targets, set()
     for n in names:
-        k = index.get(n) if isinstance(n, str) else None
-        if not _text(n):
+        if not _text(n):   # first: an entry that is no string (maybe unhashable) goes no further
             problems.append(f'{where}.except_rules: {_show(n)} must be a rule name')
-        elif k is None:
+            continue
+        k = index.get(n)
+        if k is None:
             problems.append(f'{where}.except_rules: {n!r} is no rule in rules')
         elif k == i:
             problems.append(f'{where}.except_rules: {n!r} is this rule itself')
@@ -555,7 +575,7 @@ def _except_rules(names, i, raw, where, problems):
                             f'leaves this rule nothing to leave out: name only rules further down')
         elif k == every:
             problems.append(f'{where}.except_rules: {n!r} is the catch-all rule: this rule would match no path')
-        elif 'except_rules' in raw[k]:
+        elif _leaves_out(raw[k]):
             problems.append(f'{where}.except_rules: {n!r} has except_rules of its own: name the rules it leaves '
                             f'paths to instead (one level)')
         elif n in seen:
@@ -626,7 +646,7 @@ def parse_review(obj, where='review'):
     try:
         order = _shadowed(rules)
     except OrderTooLong as e:
-        raise ConfigError(f'{where}: the rule order check stopped after {e.args[0]} search steps, the most it takes '
+        raise OrderStepsError(f'{where}: the rule order check stopped after {e.args[0]} search steps, the most it takes '
                           f'in a config a pull request writes: write fewer or plainer globs') from None
     warnings = tuple(f'{w}; {SWITCH}' for w in order) if obj.get('mode') == 'shadow' else ()
     if obj.get('mode') != 'shadow':

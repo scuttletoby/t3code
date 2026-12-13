@@ -278,6 +278,7 @@ function rulesOf(
   const rules: Rule[] = [];
   const names = new Set<string>();
   let catchAll: string | null = null;
+  let targets: ExceptTargets | null = null;
   raw.forEach((r: unknown, i) => {
     let where = `rules[${i}]`;
     const before = problems.length;
@@ -341,7 +342,10 @@ function rulesOf(
         }
       }
     }
-    if (has(r, "except_rules")) exceptRulesOk(r.except_rules, i, raw, where, problems);
+    if (has(r, "except_rules")) {
+      targets ??= exceptTargets(raw); // once per config, not once per rule that has the key
+      exceptRulesOk(r.except_rules, i, raw, targets, where, problems);
+    }
     if (problems.length === before) {
       rules.push({
         name: r.name as string,
@@ -368,14 +372,30 @@ function catchAllIndex(raw: ReadonlyArray<unknown>): number {
   );
 }
 
+type ExceptTargets = { readonly index: ReadonlyMap<string, number>; readonly every: number };
+
+/** review_config._except_targets: each rule name's first index, and the catch-all rule's index. */
+function exceptTargets(raw: ReadonlyArray<unknown>): ExceptTargets {
+  const index = new Map<string, number>();
+  raw.forEach((r, k) => {
+    if (isRecord(r) && typeof r.name === "string" && !index.has(r.name)) index.set(r.name, k);
+  });
+  return { index, every: catchAllIndex(raw) };
+}
+
+/** review_config._leaves_out: a non-empty except_rules ([] is the same as left out). */
+const leavesOut = (r: Record<string, unknown>): boolean =>
+  has(r, "except_rules") && !(Array.isArray(r.except_rules) && r.except_rules.length === 0);
+
 /**
  * review_config._except_rules: a list of rule names, each once, each of a rule after rule i that is not the catch-all
- * rule and has no except_rules of its own.
+ * rule and leaves out no rules of its own. [] leaves nothing out, exactly as if left out; anything else is refused.
  */
 function exceptRulesOk(
   names: unknown,
   i: number,
   raw: ReadonlyArray<unknown>,
+  { index, every }: ExceptTargets,
   where: string,
   problems: string[],
 ): void {
@@ -385,17 +405,15 @@ function exceptRulesOk(
     );
     return;
   }
-  const index = new Map<string, number>();
-  raw.forEach((r, k) => {
-    if (isRecord(r) && typeof r.name === "string" && !index.has(r.name)) index.set(r.name, k);
-  });
-  const every = catchAllIndex(raw);
-  const seen = new Set<unknown>();
+  const seen = new Set<string>();
   for (const n of names) {
-    const k = typeof n === "string" ? index.get(n) : undefined;
+    if (!isText(n)) {
+      problems.push(`${where}.except_rules: ${show(n)} must be a rule name`);
+      continue;
+    }
+    const k = index.get(n);
     const at = `${where}.except_rules: ${JSON.stringify(n)}`;
-    if (!isText(n)) problems.push(`${where}.except_rules: ${show(n)} must be a rule name`);
-    else if (k === undefined) problems.push(`${at} is no rule in rules`);
+    if (k === undefined) problems.push(`${at} is no rule in rules`);
     else if (k === i) problems.push(`${at} is this rule itself`);
     else if (k < i)
       problems.push(
@@ -403,7 +421,7 @@ function exceptRulesOk(
       );
     else if (k === every)
       problems.push(`${at} is the catch-all rule: this rule would match no path`);
-    else if (has(raw[k] as Record<string, unknown>, "except_rules"))
+    else if (leavesOut(raw[k] as Record<string, unknown>))
       problems.push(
         `${at} has except_rules of its own: name the rules it leaves paths to instead (one level)`,
       );

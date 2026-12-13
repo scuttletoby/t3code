@@ -19,8 +19,10 @@ A rule may name rules further down in the optional `except_rules`: a changed pat
 belong to it and goes on down the list. A critical folder can so leave its tests and docs to the light tests-and-docs
 rule (no lens) while agent instruction files in it, matched by a rule above tests-and-docs, keep theirs. The gate, the
 review kit's plan and T3's lens tools judge it the same way (shared vectors). The order check ignores the key, so it
-refuses everything it refused before. A name that is no rule further down, the catch-all rule, a rule with
-`except_rules` of its own, or a name written twice is a config error.
+refuses everything it refused before. A name that is no rule further down, the catch-all rule, a rule with a
+non-empty `except_rules` of its own, an entry that is no name, or a name written twice is a config error; `[]` is the
+same as leaving the key out. A named rule takes every path its globs match from the rule naming it, so keep its globs
+narrow.
 
 The glob cap on a config a pull request writes rises from 2,048 to 16,384 characters in all. The order check compares
 every pair of globs, so it now also stops after 1,000,000 search steps (counted, not timed: the same answer on every

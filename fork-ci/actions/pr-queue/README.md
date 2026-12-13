@@ -115,10 +115,15 @@ The config is refused when:
   any other. In `shadow` the same order is a warning in the gate's summary row,
   not a refusal, and the warning says that enforce refuses it;
 - a glob is not in the dialect below, or a rule name or glob is written twice;
-- `except_rules` is not a list, or names something that is not a rule further
-  down, the catch-all rule (the rule would match nothing), a rule with
-  `except_rules` of its own (one level), or a rule twice. The order check above
-  ignores `except_rules`: it refuses what it refused without the key.
+- `except_rules` is not a list, has an entry that is not a rule name, or names
+  something that is not a rule further down, the catch-all rule (the rule would
+  match nothing), a rule with a non-empty `except_rules` of its own (one level;
+  `[]` is the same as leaving the key out), or a rule twice. The order check
+  above ignores `except_rules`: it refuses what it refused without the key, and
+  nothing checks what a named rule's globs take from this rule. A broad glob in
+  a named light rule (`**/*.md`, `**/tests/**`) takes those paths from every
+  critical rule that names it, including code-like files there (fixtures,
+  helpers, lens prompts): keep the globs of a rule named this way narrow.
 
 **Globs.** Paths are repo-relative and use `/`. `*` is any characters inside one
 path segment, `**` is any number of whole segments (it must be a segment of its
