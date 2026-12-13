@@ -46,6 +46,9 @@ FIRST, SECOND = CFG['pools'][0]['name'], CFG['pools'][1]['name']   # route fills
 WAITING = next(p for p in CFG['pools'] if p['waits'])['name']
 KEYS = [k for k, _ in ff.job_keys(CFG)]
 MEMORY = {k: j['memory_mb'] for k, j in ff.job_keys(CFG)}
+HELD = [k for k, j in ff.job_keys(CFG) if ff.holds(POOLS[WAITING], j)]   # the jobs route may send the waiting pool
+# CFG with its first pool's job_memory_mb taken out: a pool without one holds every job.
+UNCAPPED = {**CFG, 'pools': [{k: v for k, v in CFG['pools'][0].items() if k != 'job_memory_mb'}, *CFG['pools'][1:]]}
 HOSTED = CFG['hosted']
 NONCE = '0123456789abcdef'
 NEWEST_RUNNER = '2.330.0'
@@ -418,6 +421,15 @@ class Gate(unittest.TestCase):
         self.assertIn('not started by the dispatcher', ff.made_for(env()))
         self.assertIn('attempt 1, not run 5 attempt 2', ff.made_for(env(GITHUB_RUN_ATTEMPT='2', **self.MADE)))
 
+    def test_stop_job_escapes_what_the_runner_would_read_in_its_error_line(self):
+        """Issue #1660 item 3: the runner reads %0A in a ::error:: message as a line break (and %25 as %), so a reason
+        that holds a % (git's stderr in made_by_the_sync's) says it as it is, on one line."""
+        _, log = quiet(ff.stop_job, "cannot be told (git ls-remote exit 128: fatal: 'a%0Ab%25c')",
+                       kill=lambda pid, sig: None, find=lambda: 1, pause=lambda s: None)
+        line, = [x for x in log.splitlines() if x.startswith('::error::')]
+        self.assertIn("fatal: 'a%250Ab%2525c') (.github/fork-fleet.md)", line)
+        self.assertEqual(ff.command_text('100%\r\nx'), '100%25%0D%0Ax')
+
     def test_stop_job_kills_the_worker(self):
         kills = []
         got, log = quiet(ff.stop_job, 'why', kill=lambda pid, sig: kills.append((pid, sig)), find=lambda: 4321,
@@ -582,6 +594,18 @@ class UpstreamSync(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(words, self.call(sha, code, error, stderr)[0])
         self.assertLessEqual(len(self.call(SHA, 128, stderr='x' * 1000)[0]), 300)   # one short line, whatever git says
+
+    def test_the_reason_is_gits_fatal_or_error_line_not_a_warning_before_it(self):
+        """Issue #1660 item 1: real git can say a `warning:` line before the `fatal:` one that tells why it failed."""
+        cases = {'warning, then fatal': ('warning: redirecting to x\nfatal: unable to access x: 401\n',
+                                         'exit 128: fatal: unable to access x: 401)'),
+                 'warning, then error': ('\nwarning: a\n  error: RPC failed\nfatal: later\n',
+                                         'exit 128: error: RPC failed)'),
+                 'only a warning': ('warning: just this\n', 'exit 128: warning: just this)'),
+                 'neither word': ('remote: hello\nsecond\n', 'exit 128: remote: hello)')}
+        for name, (stderr, words) in cases.items():
+            with self.subTest(name):
+                self.assertTrue(self.call(SHA, 128, stderr=stderr)[0].endswith(words))
         for sha in (None, '', SHA[:12], SHA.upper(), SHA + '0', '-' + SHA[1:], f'{SHA[:39]}\n'):
             with self.subTest(sha=sha):
                 why, calls = self.call(sha)
@@ -613,11 +637,11 @@ def beacon(free, at=T0):
 
 
 class Route(unittest.TestCase):
-    def route(self, mode='auto', beacons=None, gates=None, e=None, event=PUSH, now=T0, nonce=NONCE):
+    def route(self, mode='auto', beacons=None, gates=None, e=None, event=PUSH, now=T0, nonce=NONCE, cfg=CFG):
         e = dict(e or env())
         for name, value in (beacons or {}).items():
             e[POOLS[name]['beacon']] = value
-        (got_mode, out), log = quiet(ff.route, CFG, e, event, mode, gates, now=lambda: now, nonce=nonce)
+        (got_mode, out), log = quiet(ff.route, cfg, e, event, mode, gates, now=lambda: now, nonce=nonce)
         return got_mode, out, log
 
     def fleet(self, out):
@@ -634,8 +658,8 @@ class Route(unittest.TestCase):
 
     def test_auto_fills_the_free_slots_pools_in_order(self):
         _, out, _ = self.route(beacons={FIRST: beacon(1), SECOND: beacon(2)})
-        self.assertEqual(self.fleet(out), {KEYS[0]: labels(FIRST, KEYS[0]), KEYS[1]: labels(SECOND, KEYS[1]),
-                                           KEYS[2]: labels(SECOND, KEYS[2])})
+        fit = [k for k in KEYS[1:] if MEMORY[k] <= POOLS[SECOND]['job_memory_mb']]   # a job it cannot hold is passed over
+        self.assertEqual(self.fleet(out), {KEYS[0]: labels(FIRST, KEYS[0]), **{k: labels(SECOND, k) for k in fit[:2]}})
 
     def test_stale_and_garbled_heartbeats_count_no_slot(self):
         cases = {'stale': beacon(2, at=T0 - CFG['beacon_fresh_seconds'] - 1), 'from the future': beacon(2, at=T0 + 61),
@@ -667,18 +691,18 @@ class Route(unittest.TestCase):
         mode, out, _ = self.route('fleet', beacons={FIRST: beacon(1)})
         self.assertEqual(mode, 'fleet')
         self.assertEqual(out[KEYS[0]], labels(FIRST, KEYS[0]))
-        for key in KEYS[1:]:
-            self.assertEqual(out[key], labels(WAITING, key))
+        for key in KEYS[1:]:   # one it does not hold is GitHub-hosted (JobMemory)
+            self.assertEqual(out[key], labels(WAITING, key) if key in HELD else HOSTED)
 
     def test_jobs_that_do_not_run_stay_hosted(self):
         gates = {g: 'false' for j in CFG['jobs'] for g in j['gates']}
         gates['build'] = 'true'
         running = [k for k, j in ff.job_keys(CFG) if ff.runs(j, gates)]
         self.assertEqual(running, ['build', 'lint'])   # lint has no gates: it always runs
-        _, out, _ = self.route('fleet', gates=gates)
-        self.assertEqual(self.fleet(out), {'build': labels(WAITING, 'build'), 'lint': labels(WAITING, 'lint')})
-        _, out, _ = self.route(beacons={SECOND: beacon(2)}, gates=gates)
-        self.assertEqual(self.fleet(out), {'build': labels(SECOND, 'build'), 'lint': labels(SECOND, 'lint')})
+        _, out, _ = self.route('fleet', beacons={FIRST: beacon(5)}, gates=gates, cfg=UNCAPPED)   # one that holds both
+        self.assertEqual(self.fleet(out), {'build': labels(FIRST, 'build'), 'lint': labels(FIRST, 'lint')})
+        _, out, _ = self.route(beacons={FIRST: beacon(2)}, gates=gates, cfg=UNCAPPED)
+        self.assertEqual(self.fleet(out), {'build': labels(FIRST, 'build'), 'lint': labels(FIRST, 'lint')})
 
     def test_untrusted_runs_are_hosted_in_every_mode(self):
         for mode in ('auto', 'fleet'):
@@ -696,10 +720,17 @@ class Route(unittest.TestCase):
                 self.assertIn(f'::notice::fork-fleet: GitHub-hosted for every job: commit {SYNCED[:12]} was pushed '
                               'by the upstream sync', log)
 
+    def test_an_untrusted_runs_notice_escapes_its_reason(self):
+        """Issue #1660 item 3: the reason goes inside ::notice::, where the runner reads %0A as a line break."""
+        with unittest.mock.patch.object(ff, 'refused', return_value='git said 50%0A done'):
+            _, out, log = self.route('auto', beacons={FIRST: beacon(5)})
+        self.assertEqual(set(out.values()), {HOSTED})
+        self.assertIn('for every job: git said 50%250A done (only trusted runs', log)
+
     def test_each_run_gets_labels_of_its_own_that_the_dispatcher_reads_back(self):
         _, a, _ = self.route('fleet', nonce=None)
         _, b, _ = self.route('fleet', nonce=None)
-        for key in KEYS:
+        for key in HELD:
             self.assertNotEqual(a[key], b[key])
             self.assertEqual(ff.fleet_job(CFG, a[key]), None)   # runs-on adds the attempt; without it, no runner
             self.assertEqual(ff.fleet_job(CFG, [a[key][0], a[key][1] + '-a3']), (POOLS[WAITING], key, 3))
@@ -732,7 +763,8 @@ class Route(unittest.TestCase):
         self.assertEqual((lines['mode'], lines['attempt'], lines['watch']), ('fleet', '3', 'true'))
         runners = json.loads(lines['runners'])
         self.assertEqual(runners['test-1'], HOSTED)   # gate test is false: it only prints a skip
-        self.assertEqual(runners['lint'][0], POOLS[WAITING]['label'])
+        self.assertEqual(runners['test_server-1'][0], POOLS[WAITING]['label'])
+        self.assertEqual(runners['lint'], HOSTED)   # above the waiting pool's job_memory_mb (JobMemory)
         lines, _ = self.outputs(**{POOLS[FIRST]['beacon']: beacon(1, at=int(ff.time.time()))})
         self.assertEqual(lines['watch'], 'true')
         self.assertEqual(lines['rerun'], '{}')   # the fork's config has no reruns: always the line, {} for none
@@ -740,7 +772,98 @@ class Route(unittest.TestCase):
     def test_cmd_route_with_unreadable_outputs_counts_every_job(self):
         lines, log = self.outputs(FLEET_MODE='fleet', GATES='{')
         self.assertIn('::warning::', log)
-        self.assertNotIn(HOSTED, json.loads(lines['runners']).values())
+        self.assertEqual([k for k, v in json.loads(lines['runners']).items() if v == HOSTED],
+                         [k for k in KEYS if k not in HELD])
+
+
+class JobMemory(unittest.TestCase):
+    """A pool's job_memory_mb (the most one job may use there, its unit's MemoryHigh) against each job's memory_mb:
+    route never sends a job to a pool it does not fit; with no pool to hold it, the job is GitHub-hosted."""
+    CAP = POOLS[WAITING].get('job_memory_mb')
+    BIG = [k for k in KEYS if MEMORY[k] > (POOLS[WAITING].get('job_memory_mb') or 0)]
+    SMALL = [k for k in KEYS if MEMORY[k] <= (POOLS[WAITING].get('job_memory_mb') or 0)]
+
+    def route(self, cfg=CFG, mode='auto', beacons=None, gates=None):
+        e = env()
+        for name, value in (beacons or {}).items():
+            e[POOLS[name]['beacon']] = value
+        got = {}
+        (_, out, _), log = quiet(ff.route_all, cfg, e, PUSH, mode, gates, now=lambda: T0, nonce=NONCE, rerun=got)
+        return out, log, got
+
+    def test_the_repository_keeps_lint_and_build_off_every_fleet_pool_and_test_jobs_on(self):
+        """12-05: Lint sat at the waiting pool's MemoryHigh until its timeout cancelled it. A desk's MemoryHigh is no
+        bigger, and a pool without a cap would count its slots in lint's 7372 MB: a desk with room for a 4096 MB test
+        job would report none free (PR #1990 round 2)."""
+        self.assertIsNotNone(self.CAP)
+        self.assertEqual(sorted(self.BIG), ['build', 'lint'])
+        for pool in CFG['pools']:
+            with self.subTest(pool['name']):
+                self.assertEqual(sorted(k for k, j in ff.job_keys(CFG) if not ff.holds(pool, j)), ['build', 'lint'])
+
+    def test_a_job_above_a_pools_job_memory_is_hosted_in_every_mode(self):
+        for mode in ('auto', 'fleet'):
+            with self.subTest(mode):
+                out, log, _ = self.route(mode=mode, beacons={SECOND: beacon(len(KEYS))})
+                for key in self.BIG:
+                    self.assertEqual(out[key], HOSTED)
+                self.assertRegex(log, rf'pool {WAITING}: not for build, lint: memory_mb .* above its job_memory_mb '
+                                      rf'{self.CAP} MB')
+        out, log, _ = self.route(mode='fleet')   # no free slot anywhere: fleet mode queues only what the pool holds
+        self.assertEqual({k: out[k] for k in self.BIG}, {k: HOSTED for k in self.BIG})
+        self.assertIn(f'GitHub-hosted, the pool fleet mode waits on does not hold it: build, lint', log)
+        out, _, _ = self.route(UNCAPPED, beacons={FIRST: beacon(len(KEYS)), SECOND: beacon(len(KEYS))})
+        self.assertEqual(out['lint'], labels(FIRST, 'lint'))   # a pool without a cap still takes it
+        cfg = {**copy.deepcopy(CFG), 'reruns': WAITING}   # nor may a person's re-run ask for that pool
+        _, _, got = self.route(cfg, beacons={SECOND: beacon(1)})
+        self.assertEqual(sorted(got['labels']), sorted(self.SMALL))
+
+    def test_a_job_under_the_cap_still_goes_to_the_fleet(self):
+        """The slots the big jobs cannot take go to the next jobs that fit, not to GitHub-hosted runners."""
+        for mode in ('auto', 'fleet'):
+            with self.subTest(mode):
+                out, _, _ = self.route(mode=mode, beacons={SECOND: beacon(len(self.SMALL))})
+                self.assertEqual({k: out[k] for k in self.SMALL}, {k: labels(WAITING, k) for k in self.SMALL})
+        cfg = copy.deepcopy(CFG)   # a job of exactly the cap fits
+        next(p for p in cfg['pools'] if p['name'] == WAITING)['job_memory_mb'] = MEMORY['lint']
+        out, _, _ = self.route(cfg, mode='fleet')
+        self.assertEqual(out['lint'], labels(WAITING, 'lint'))
+
+    def test_a_missing_memory_mb_or_cap_is_refused_and_never_routed_to_a_capped_pool(self):
+        cfg = copy.deepcopy(UNCAPPED)
+        lint = next(j for j in cfg['jobs'] if j['job'] == 'lint')
+        for name, change in {'missing': lambda: lint.pop('memory_mb', None),
+                             'not a number': lambda: lint.__setitem__('memory_mb', '512')}.items():
+            with self.subTest(name):
+                change()
+                self.assertTrue(any('memory_mb' in p for p in ff.check_config(cfg)))   # load fails: route fails red
+                lint['avoid'] = {FIRST: list(ff.KINDS)}   # only the capped pool could take it
+                for mode in ('auto', 'fleet'):
+                    out, _, _ = self.route(cfg, mode=mode, beacons={FIRST: beacon(1), SECOND: beacon(len(KEYS))})
+                    self.assertEqual(out['lint'], HOSTED)
+                del lint['avoid']
+                out, _, _ = self.route(cfg, beacons={FIRST: beacon(len(KEYS))})   # an uncapped pool: as before
+                self.assertEqual(out['lint'], labels(FIRST, 'lint'))
+        for cap in (0, '6656', None, True):
+            with self.subTest(cap=cap):
+                bad = copy.deepcopy(CFG)
+                next(p for p in bad['pools'] if p['name'] == WAITING)['job_memory_mb'] = cap
+                self.assertTrue(any('job_memory_mb' in p for p in ff.check_config(bad)))
+                out, _, _ = self.route(bad, mode='fleet', beacons={SECOND: beacon(len(KEYS))})
+                self.assertEqual(set(out.values()), {HOSTED})   # a cap that cannot be read holds no job
+        static = copy.deepcopy(GEN)
+        static['pools'][-1]['job_memory_mb'] = 4096
+        self.assertTrue(any('job_memory_mb' in p for p in ff.check_config(static)))
+
+    def test_the_heartbeat_counts_the_biggest_job_the_pool_holds(self):
+        """The pool that waits never gets lint or build: its free slots are counted in its biggest job that fits."""
+        held = max(MEMORY[k] for k in self.SMALL)
+        self.assertLess(held, max(MEMORY.values()))
+        d = Dispatch()
+        d.setUp()
+        d.fake[WAITING].memory_ok = lambda mb: mb <= POOLS[WAITING]['slots'] * held
+        d.dispatch()
+        self.assertEqual(json.loads(d.gh.variables[POOLS[WAITING]['beacon']])['free'], POOLS[WAITING]['slots'])
 
 
 class Watch(unittest.TestCase):
@@ -1090,7 +1213,7 @@ class Dispatch(unittest.TestCase):
         self.dispatch()
         self.dispatch()
         self.assertEqual(self.started(), [])
-        self.assertEqual(self.log.count(f'waits for {MEMORY["lint"]} MB'), 1)
+        self.assertEqual(len(re.findall(r'job 1[12] .* waits for \d+ MB', self.log)), 2)   # once a job, not a pass
         self.setUp()
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')), a_job(12, job_labels(WAITING, 'build')))
         self.fake[WAITING].memory_ok = lambda mb: mb <= MEMORY['lint'] + MEMORY['build'] - 1
@@ -1438,14 +1561,21 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(json.loads(self.gh.variables[POOLS[WAITING]['beacon']])['free'], POOLS[WAITING]['slots'] - 1)
 
     def test_no_free_slot_without_memory_for_the_biggest_job(self):
-        self.fake[WAITING].memory_ok = lambda mb: mb < max(MEMORY.values())
+        self.fake[WAITING].memory_ok = lambda mb: mb < max(MEMORY[k] for k in HELD)   # the biggest it holds
         self.dispatch()
         self.assertEqual(json.loads(self.gh.variables[POOLS[WAITING]['beacon']])['free'], 0)
+
+    def test_a_desk_with_room_for_one_test_job_reports_one_free_slot(self):
+        """PR #1990 round 2: lint and build grew to 7372 MB; a desk counting its slots in them told route 0 with room
+        for 4096 to 7371 MB, where main told 1, and got no job at all."""
+        self.fake[FIRST].memory_ok = lambda mb: mb <= max(MEMORY.values()) - 1
+        self.dispatch()
+        self.assertEqual(json.loads(self.gh.variables[POOLS[FIRST]['beacon']])['free'], 1)
 
     def test_free_counts_how_many_of_the_biggest_job_fit_not_only_whether_one_does(self):
         """Fix 1: a pool with slots for 4 but memory for 2 tells route 2. Route hands a pool up to `free` jobs of a
         run; a job routed there that never fits waits until the watch cancels the run and re-runs it hosted."""
-        biggest = max(MEMORY.values())
+        biggest = max(MEMORY[k] for k in HELD)   # the biggest job route may send it (JobMemory)
         many = {**CFG, 'pools': [{**p, 'slots': 4} for p in CFG['pools']]}
         self.hosts = {name: ff.Host(many['pools'][i], run=self.fake[name].run) for i, name in enumerate(POOLS)}
         self.fake[WAITING].memory_ok = lambda mb: mb <= 2 * biggest
@@ -1739,7 +1869,8 @@ class Launcher(unittest.TestCase):
     OWN = '198.51.100.20'          # this host's own public address, as the fake lookups answer
     OWN_URLS = 'https://own-a.test/,https://own-b.test/'
     WALL_PROPS = ('RestrictAddressFamilies=~AF_VSOCK',
-                  'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS',
+                  'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS '
+                  'add_key:EPERM request_key:EPERM keyctl:EPERM',
                   'RestrictNamespaces=~user', 'SystemCallArchitectures=native')
     USERS = ('nobody', 'daemon')   # two slots: two users of their own (in CI and here, each in its own group only)
     # A job unit's own limits with no JOB_* settings: (16000 MB MemTotal - 2048 RESERVE_MB) / 2 RUNNER_USERS.
@@ -1836,7 +1967,7 @@ class Launcher(unittest.TestCase):
         too, of this host's files only the allow list (job_fs: its own root, the system paths read-only
         and one mount each, its copy, no mount of the host's later), its own /run, /dev/shm, /tmp and /var/tmp (so
         root never cleans a shared one), no /home, no other user's processes, its own IPC, only the pseudo devices,
-        and the walls (no AF_VSOCK, io_uring, 32-bit system calls or user namespaces)."""
+        and the walls (no AF_VSOCK, io_uring, kernel keyrings, 32-bit system calls or user namespaces)."""
         deny = f'{self.PRIVATE4} {self.OWN} ::/0' if own else f'{self.PRIVATE4} ::/0'
         props = (f'NetworkNamespacePath=/run/netns/fork-fleet-{user}', f'IPAddressDeny={deny}',
                  'IPAddressAllow=localhost', f'RootDirectory={root}', 'MountAPIVFS=yes', 'MountFlags=private',
@@ -1888,6 +2019,7 @@ class Launcher(unittest.TestCase):
                                 '-p', f'ReadWritePaths={dest}', *self.LIMITS,
                                 '-p', 'RuntimeMaxSec=3600', '-p', 'TimeoutStopSec=90',
                                 '-p', 'TimeoutAbortSec=90', *self.job(f'{dest}/run.sh')])
+        self.assertIn('fork-fleet-nobody', self.rec_text('netns').splitlines())   # the namespace it joins: root's own
         # HOME and TMPDIR inside the copy, which goes once its unit is gone: nothing of a job reaches the next one.
         self.assertEqual(self.rec_text('env'), self.INPUT + f'HOME={dest}/home\nTMPDIR={dest}/tmp\n'
                                                             f'ACTIONS_RUNNER_HOOK_JOB_STARTED={self.hook}\n')
@@ -1981,6 +2113,24 @@ class Launcher(unittest.TestCase):
                     self.assertEqual((int(now), err), (500, ''))
                 # The minimum stays where it was: the job sets its starting score again (an agent's lower one, #1635).
                 self.assertEqual(int(back), start)
+
+    @staticmethod
+    def systemd_would_change(word):
+        """What in an ExecStart word systemd itself expands before the job's bash reads it: ${NAME} (and $NAME as a
+        word of its own), $$ (one $) and % specifiers (%n, %%, ...)."""
+        return re.findall(r'\$\{|\$\$|%|^\$[A-Za-z_][A-Za-z0-9_]*$', word)
+
+    def test_systemd_leaves_the_job_wrapper_as_written(self):
+        """Issue #1665 item 3: the test above runs OOM_RAISE straight in bash, not through systemd-run. systemd expands
+        ${NAME}, $$ and % specifiers in a unit's command words, so a later edit of the wrapper that adds one of them
+        would run something else in a real unit than in that test. Every word start() hands systemd-run after -- that
+        is the launcher's own text holds none."""
+        self.assertEqual(self.systemd_would_change(OOM_RAISE), [])
+        self.assertEqual(self.systemd_would_change('fork-fleet-job'), [])
+        for bad in ('echo "${1}" >/proc/self/oom_score_adj', 'kill -0 $$', 'echo 50%', '$HOME'):
+            with self.subTest(bad):
+                self.assertNotEqual(self.systemd_would_change(bad), [])   # the check sees each kind
+
     def test_start_kills_a_unit_whose_applied_stop_timeouts_are_over_stop_max(self):
         """Issues #365 item 1, #636: start reads what systemd really applies to the unit it just started (a drop-in or a
         default can change what it asked for) and kills the unit, stops it and refuses the start when either stop
@@ -3106,6 +3256,48 @@ class Launcher(unittest.TestCase):
         self.assertEqual(os.listdir(run), ['launch.lock'])
         self.assertTrue(os.path.isdir(self.path('elsewhere')))
 
+    def test_prune_removes_a_deep_tree_and_names_a_copy_it_cannot(self):
+        """Issue #929 item 1: a job's copy that holds a tree 1500 folders deep (a path past PATH_MAX, 4096 bytes) is
+        removed like any other (rm walks it with no call and no open folder per level). A copy rm cannot remove (here
+        a folder this user may not write; for root, a mount or another file system in it) keeps none of the others:
+        they go, and prune fails naming it, on every pass until it is gone; then prune passes again."""
+        root = self.path('var/runners')
+        os.makedirs(root)
+        for name in ('fleet-vm-t3code-11', 'fleet-vm-t3code-12', 'fleet-vm-t3code-13'):
+            os.makedirs(f'{root}/{name}/home')
+        deep_tree(f'{root}/fleet-vm-t3code-11/home')
+        self.write('rec/units', '', 0o644)
+        self.assertEqual(self.launch('prune').returncode, 0)
+        self.assertEqual(os.listdir(root), [])
+        for name in ('fleet-vm-t3code-11', 'fleet-vm-t3code-12', 'fleet-vm-t3code-13'):
+            os.makedirs(f'{root}/{name}/home')
+        stuck = f'{root}/fleet-vm-t3code-12/home'
+        open(f'{stuck}/f', 'w').close()
+        os.chmod(stuck, 0o555)
+        self.addCleanup(lambda: os.path.isdir(stuck) and os.chmod(stuck, 0o755))   # rmtree can then remove it
+        for _ in range(2):   # the next pass the same
+            got = self.launch('prune')
+            self.assertNotEqual(got.returncode, 0)
+            self.assertIn(f'prune: could not remove {root}/fleet-vm-t3code-12 ', got.stderr)
+            self.assertEqual(os.listdir(root), ['fleet-vm-t3code-12'])
+        os.chmod(stuck, 0o755)   # removed by hand
+        got = self.launch('prune')
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(os.listdir(root), [])
+
+    def test_a_work_root_on_btrfs_is_refused(self):
+        """A job can make a btrfs subvolume in its copy, which prune's rm never enters, and one copy that stays closes
+        every pool of the host: so no verb that uses WORK_ROOT runs on btrfs, and nothing is started. (stat's answer is
+        faked: a btrfs mount needs root.)"""
+        self.write('bin/stat', '#!/bin/sh\ncase "$*" in "-f -c %T -- "*) echo btrfs; exit 0 ;; esac\n'
+                               'exec /usr/bin/stat "$@"\n', 0o755)
+        for args in (('prune',), ('start', self.NAME)):
+            with self.subTest(args[0]):
+                got = self.launch(*args, stdin=self.INPUT)
+                self.assertNotEqual(got.returncode, 0)
+                self.assertIn(f'WORK_ROOT {os.path.realpath(self.path("var/runners"))} is on btrfs: refused', got.stderr)
+                self.assertIsNone(self.rec_text('systemd-run'))
+
     # Issue #1157 phase 2b: the own CI lane's verbs (fork-kit/ci-lane/README.md, The launcher's side).
     LANE_SHA = 'ab' * 20
     LANE_NAME = f'lane-{"ab" * 6}-kit-2-1'
@@ -3993,7 +4185,7 @@ class Launcher(unittest.TestCase):
         got = self.check_net(f'127.0.0.1:{port}')
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn('the runners reach https://example.com/ and none of the 1 services named nor this host\'s own '
-                      'public address; AF_VSOCK, io_uring, 32-bit system calls and user namespaces are closed',
+                      'public address; AF_VSOCK, io_uring, kernel keyrings, 32-bit system calls and user namespaces are closed',
                       got.stdout)
         self.assertIn('host: io_uring ', got.stdout)   # the control, outside: what this host has
         args = self.waited('fork-fleet-check-net')
@@ -4618,7 +4810,7 @@ class Launcher(unittest.TestCase):
 
     def test_the_walls_hold_in_a_real_systemd_unit(self):
         """The walls' probe in a real unit of this user's systemd, with the walls check-net gives it: AF_VSOCK,
-        io_uring, 32-bit system calls and user namespaces are closed. Without them (the red check) the probe fails on
+        io_uring, kernel keyrings, 32-bit system calls and user namespaces are closed. Without them (the red check) the probe fails on
         this host."""
         port = self.server()
         self.write('rec/probe-exit', '0', 0o644)
@@ -4641,7 +4833,7 @@ def real_walls(test, args, systemd_run, *more, full=False):
     mount the host makes after the unit started does not reach it (the red check: without MountFlags=private it does).
     With full, the canaries are the launcher's own (make_canaries for the unit's user), and canaries_read proves on
     the host that this user reads both, the second through its group alone, before the probe finds neither inside.
-    Then without the walls: where this host has io_uring or user namespaces, the probe fails."""
+    Then without the walls: where this host has io_uring, keyrings or user namespaces, the probe fails."""
     if subprocess.run([*systemd_run, '--wait', '--quiet', '--collect', '--', '/bin/true'], capture_output=True,
                       timeout=60).returncode != 0:
         test.skipTest(f'no systemd to run a unit with: {" ".join(systemd_run)}')
@@ -4665,11 +4857,12 @@ def real_walls(test, args, systemd_run, *more, full=False):
     got = subprocess.run([*unit, '--', *probe], capture_output=True, text=True, timeout=120)
     test.assertRegex(got.stdout, r'ok    AF_VSOCK is refused')
     test.assertIn('ok    io_uring is refused (ENOSYS)', got.stdout)
+    test.assertIn('ok    kernel keyrings are refused (EPERM)', got.stdout)
     test.assertIn('ok    user namespaces are refused', got.stdout)
     if os.uname().machine == 'x86_64':
         test.assertRegex(got.stdout, r'ok    i386 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
         test.assertRegex(got.stdout, r'ok    x32 system calls (end the process \(SIGSYS\)|do not work on this kernel)')
-    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|i386|x32|user namespaces)')
+    test.assertNotRegex(got.stdout, r'FAIL  (AF_VSOCK|io_uring|kernel keyrings|i386|x32|user namespaces)')
     if full:
         test.assertEqual(got.returncode, 0, got.stdout + got.stderr)
         test.assertNotIn('FAIL', got.stdout)
@@ -4692,6 +4885,8 @@ def real_walls(test, args, systemd_run, *more, full=False):
     if 'io_uring gives a ring' in outside:
         test.assertEqual(bare.returncode, 1, bare.stdout + bare.stderr)
         test.assertIn('FAIL  io_uring gives a ring inside', bare.stdout)
+    if 'FAIL  kernel keyrings' in outside:
+        test.assertIn('FAIL  kernel keyrings are not refused', bare.stdout)
     if 'FAIL  user namespaces open inside' in outside:   # this host allows them: without the wall, so does the unit
         test.assertIn('FAIL  user namespaces open inside', bare.stdout)
 
@@ -5230,6 +5425,9 @@ class LauncherAsRoot(unittest.TestCase):
         plant = (f'mkdir -p {a}/home/.vite-plus && echo x > {a}/home/.vite-plus/planted && '
                  f'ln -s /etc/passwd {a}/home/link && echo x > {a}/tmp/planted')
         self.assertEqual(self.as_user(user, 'sh', '-c', plant).returncode, 0)
+        # Issue #929 item 1: and a tree 1500 folders deep, a path past PATH_MAX, made by the job's own user.
+        got = self.as_user(user, '/usr/bin/python3', '-I', '-c', DEEP_TREE, f'{a}/home')
+        self.assertEqual(got.returncode, 0, got.stderr)
         pw = pwd.getpwnam(user)
         left = subprocess.Popen(['setpriv', f'--reuid={pw.pw_uid}', f'--regid={pw.pw_gid}', '--clear-groups', '--',
                                  'sh', '-c', 'sleep 300 & exec sleep 300'], start_new_session=True,
@@ -5473,15 +5671,29 @@ class LauncherAsRoot(unittest.TestCase):
         """Issue #204 item 1: start's own unit, in the system's systemd (CI: the hosted runner's) as a real runner
         user, with every property start gives it but its network (a namespace: test_check_net_proves_a_runners_network):
         a trivial job writes its copy, HOME, TMPDIR and its own memory file systems; not the template's files its copy
-        links, nor anything else (every other mount it sees is read-only). Issue #217: the unit has the launcher's own
+        links, nor any other file (every other mount it sees is read-only), nor its user's kernel keyring (@u), which
+        would outlive the unit: the next job of that user could read it. Issue #217: the unit has the launcher's own
         stop timeouts, so systemd's defaults decide nothing for it, and `stop` ends it. The red check: without
         ProtectSystem=strict its root is writable."""
         if subprocess.run(['systemd-run', '--wait', '--quiet', '--collect', '--', '/bin/true'], capture_output=True,
                           timeout=60).returncode != 0:
             self.skipTest('no system systemd to run a unit with')
         Launcher.write(self, 'bin/systemd-run', REAL_SYSTEMD_RUN.replace('$REC', self.rec), 0o755)
-        self.conf(SYSTEMCTL=shutil.which('systemctl', path='/usr/bin:/bin'))
-        Launcher.write(self, 'template/run.sh', JOB_WRITES, 0o755)
+        # Issue #929 item 2: a root file outside its copy that anyone may write, or the job user's group (an ACL the
+        # same), in a folder the job sees: the job sees it read-only, as every mount but its copy and its own memory
+        # file systems, so it can change no regular file or folder there, whatever its mode or ACL. (A read-only mount
+        # does not stop a write to a FIFO or a connect to a socket: neither keeps anything once no process has it open.)
+        shared = tempfile.mkdtemp(prefix='fork-fleet-allowed-', dir='/var/lib')
+        self.addCleanup(shutil.rmtree, shared, True)
+        os.chmod(shared, 0o755)
+        open_to = {f'{shared}/anyone': (-1, 0o666), f'{shared}/group': (grp.getgrnam(self.USERS[0]).gr_gid, 0o664)}
+        for f, (gid, mode) in open_to.items():
+            open(f, 'w').close()
+            os.chown(f, 0, gid)
+            os.chmod(f, mode)
+        self.conf(SYSTEMCTL=shutil.which('systemctl', path='/usr/bin:/bin'), ALLOW_PATHS=shared)
+        job_writes = JOB_WRITES.replace(' /var/lib/written; do', f' /var/lib/written {" ".join(open_to)}; do')
+        Launcher.write(self, 'template/run.sh', job_writes, 0o755)
 
         def run(name, drop=''):
             Launcher.write(self, 'rec/drop', drop, 0o644)
@@ -5498,7 +5710,10 @@ class LauncherAsRoot(unittest.TestCase):
         self.assertEqual([x for x in said if x.startswith('wrote ')], [f'wrote {p}' for p in own], said)
         self.assertEqual([x for x in said if x.startswith('refused ')],
                          [f'refused {p}' for p in (dest + '/run.sh', os.path.dirname(dest) + '/written', '/written',
-                                                   '/etc/written', '/usr/written', '/var/lib/written')], said)
+                                                   '/etc/written', '/usr/written', '/var/lib/written', *open_to, '@u')],
+                         said)
+        for f in open_to:
+            self.assertEqual(os.path.getsize(f), 0, f)
         rw = rw_mounts(said)
         self.assertIn(dest, rw)
         own_fs = {dest, '/tmp', '/var/tmp', '/run'}   # its copy and its own memory file systems; and the kernel's
@@ -5514,7 +5729,7 @@ class LauncherAsRoot(unittest.TestCase):
         with open(f'{dest}/written') as f:
             self.assertEqual(f.read(), 'x\n')
         with open(f'{self.template}/run.sh') as f:
-            self.assertEqual(f.read(), JOB_WRITES)
+            self.assertEqual(f.read(), job_writes)
         unit = f'fork-fleet-{name}.service'
         shown = subprocess.run(['systemctl', 'show', '-p', 'TimeoutStopUSec', '-p', 'TimeoutAbortUSec', unit],
                                capture_output=True, text=True, timeout=60).stdout.splitlines()
@@ -5593,6 +5808,24 @@ class LauncherAsRoot(unittest.TestCase):
             self.assertEqual(subprocess.run(['pgrep', '-u', ','.join(self.USERS)], timeout=60).returncode, 1, name)
 
 
+# A tree 1500 folders deep at argv[1], each named dd (a path of 4500 bytes, past PATH_MAX), made one folder open at a
+# time, with a file at the bottom (issue #929 item 1). Run with python3 -I -c, as any user.
+DEEP_TREE = """import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+for _ in range(1500):
+    os.mkdir('dd', dir_fd=fd)
+    down = os.open('dd', os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+    os.close(fd)
+    fd = down
+os.close(os.open('f', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+os.close(fd)
+"""
+
+
+def deep_tree(top):
+    subprocess.run([sys.executable, '-I', '-c', DEEP_TREE, top], check=True, timeout=120)
+
+
 def rw_mounts(said):
     """{point: (fstype, major:minor)} of JOB_WRITES's `rw` lines (the last one of a point: the one on top)."""
     return {x.split(' ')[1]: tuple(x.split(' ')[2:4]) for x in said if x.startswith('rw ')}
@@ -5615,7 +5848,7 @@ done
 mkfifo -m 0600 -- "$dir/out" && chown --reference="$dir" -- "$dir/out" || exit 99
 exec /usr/bin/systemd-run "${args[@]}"
 """
-# The trivial job: tries to write each path, says which mounts it sees read-write (rw POINT FSTYPE MAJOR:MINOR), then
+# The trivial job: tries to write each path, then its user's kernel keyring (@u), says which mounts it sees read-write (rw POINT FSTYPE MAJOR:MINOR), then
 # waits for its stop.
 JOB_WRITES = """#!/bin/bash
 exec >"$PWD/out" 2>&1
@@ -5623,6 +5856,12 @@ for p in "$PWD/written" "$HOME/written" "$TMPDIR/written" /tmp/written /var/tmp/
   "$PWD/run.sh" "${PWD%/*}/written" /written /etc/written /usr/written /var/lib/written; do
   if (echo x >"$p") 2>/dev/null; then echo "wrote $p"; else echo "refused $p"; fi
 done
+/usr/bin/python3 -I - <<'EOF'
+import ctypes, errno, os
+c = ctypes.CDLL(None, use_errno=True)
+got = c.syscall(248 if os.uname().machine == 'x86_64' else 217, b'user', b'fork-fleet-test', b'x', 1, -4)   # add_key
+print('wrote @u' if got >= 0 else 'refused @u' if ctypes.get_errno() == errno.EPERM else f'@u: errno {ctypes.get_errno()}')
+EOF
 while IFS= read -r line; do
   read -r _ _ dev _ point opts _ <<<"$line"
   fs=${line#* - }
