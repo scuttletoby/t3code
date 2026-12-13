@@ -1,0 +1,59 @@
+{
+  "board": 1,
+  "question": "How should the marker guide the eye along the path?",
+  "target": { "width": 16, "height": 16, "viewingDistance": "6 m" },
+  "entries": [
+    {
+      "id": "liked-1",
+      "role": "liked",
+      "sha256": "41c9b9179b0a5b1d6fd2b0e1c1c0e2f4d0f5d1a4b8e3c2a1f0e9d8c7b6a59483",
+      "cleared": "yes",
+      "label": "Warm frame",
+      "note": "reads at a glance: one shape, one light colour",
+      "source": "own earlier sprite"
+    },
+    {
+      "id": "rejected-1",
+      "role": "rejected",
+      "sha256": "83fd5eefda0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f809",
+      "cleared": "unknown",
+      "label": "Busy pattern",
+      "reason": "turns to noise below 32 px; the eye has no single shape to follow",
+      "source": "web search result"
+    },
+    {
+      "id": "option-1",
+      "role": "option",
+      "sha256": "786ac30164e2d1c0b9a8f7e6d5c4b3a2918070f6e5d4c3b2a19080706050403f",
+      "cleared": "yes",
+      "label": "Outline",
+      "note": "guide by silhouette"
+    },
+    {
+      "id": "option-2",
+      "role": "option",
+      "sha256": "6c3ac05c0d1e2f3a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f901a2b",
+      "cleared": "yes",
+      "label": "Outline, redrawn",
+      "redrawOf": "option-1"
+    },
+    {
+      "id": "neighbour-1",
+      "role": "neighbour",
+      "sha256": "0e22b27a44f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f",
+      "cleared": "yes",
+      "label": "Wall tile"
+    }
+  ],
+  "receipts": [
+    {
+      "id": "gen-1",
+      "provider": "image-service",
+      "declaredCount": 4,
+      "declaredAt": "2026-01-01T12:00:00.000Z",
+      "requestId": "req-7f3a",
+      "cost": { "amount": 0.16, "currency": "USD" },
+      "results": ["786ac30164e2d1c0b9a8f7e6d5c4b3a2918070f6e5d4c3b2a19080706050403f"]
+    }
+  ]
+}

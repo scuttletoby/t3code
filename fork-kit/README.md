@@ -25,6 +25,7 @@ Every kit follows the same pattern:
 | [claude-settings](claude-settings/README.md)   | `claude-settings`: merge one config's keys (skill list, connectors, cache TTL, ...) into each user's Claude Code `settings.json` and check they stay; `cache-report`: prompt-cache writes and reads per agent kind; no installer (Linux, macOS, Windows)                                                                          |
 | [cleaner](cleaner/README.md)                   | `fork-cleaner`: free disk space by rules (`worktrees` with merged branches, `clones`, `tmp`, `agent-scratch`, `docker`, `idle`; `compress-cold`, `dedupe` and `pack-backups` delete no content) and never what could be needed; daily timer (Linux, systemd)                                                                      |
 | [desk](desk/README.md)                         | A desktop's side of a fork fleet desk pool: runner users, walls, desk agent; one folder (Linux, WSL2)                                                                                                                                                                                                                             |
+| [direction-board](direction-board/README.md)   | `direction-board`: one board per visual decision: liked and rejected references with reasons, rough options, neighbours, the final (images by hash); an HTML board with options at their final size beside their neighbours, too-alike options flagged, paid generation receipts, a copy without uncleared entries; no installer  |
 | [gardener](gardener/README.md)                 | `gardener`: each project's checks once a day (small scripts, JSON-line findings; general ones shipped, project ones by path), one report issue per project updated in place; report only (Linux, systemd)                                                                                                                         |
 | [gh-apps](gh-apps/README.md)                   | GitHub App tokens for agents through `gh-as`, without giving agents the keys (Linux)                                                                                                                                                                                                                                              |
 | [golive](golive/README.md)                     | Move a T3 boot service to a new build with a cold copy first, and back; installs from `ci-release` (Linux)                                                                                                                                                                                                                        |
@@ -53,8 +54,10 @@ update-policy kits.
 
 [review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
 [placement-facts](placement-facts/README.md), [purpose-map](purpose-map/README.md), [claude-settings](claude-settings/README.md),
-[matched-views](matched-views/README.md) and [blind-review](blind-review/README.md) have no installer: review
-is a skill, docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports;
-adopt is one command run from a checkout; toolfit is a skill and the checker of the report it writes, also used from a
-checkout; purpose-map is one checker run from a checkout on a project adapter's output; placement-facts holds example scripts a person copies and edits; claude-settings, matched-views and blind-review are commands run from a
-checkout. [checkout-cleanup](checkout-cleanup/README.md) has its own installer for one user, without root.
+[matched-views](matched-views/README.md), [blind-review](blind-review/README.md) and
+[direction-board](direction-board/README.md) have no installer: review is a skill, docs and tools an agent uses from a
+checkout of the fork, beside the merge gate whose parser it imports; adopt is one command run from a checkout; toolfit
+is a skill and the checker of the report it writes, also used from a checkout; purpose-map is one checker run from a
+checkout on a project adapter's output; placement-facts holds example scripts a person copies and edits;
+claude-settings, matched-views, blind-review and direction-board are commands run from a checkout.
+[checkout-cleanup](checkout-cleanup/README.md) has its own installer for one user, without root.
