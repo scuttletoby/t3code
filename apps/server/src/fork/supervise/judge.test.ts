@@ -669,6 +669,107 @@ const rows: ReadonlyArray<Row> = [
       { kind: "wait_orphaned", key: "wait_orphaned:watch:watch-2:missing@missing" },
     ],
   },
+  {
+    name: "a PR head that conflicts gets no check: not CI pending, its watcher is told",
+    snapshot: snapshot({
+      threads: [thread("queue")],
+      runs: [run("queue-r1", "queue", { status: "completed" })],
+      prWatches: [{ id: "watch-1", watcher: "queue", pr: "pr-9" }],
+      pullRequests: [
+        {
+          id: "pr-9",
+          state: "open",
+          head: "h2",
+          blocked: "no",
+          checks: [check("ci", 1, "success")],
+          conflicting: true,
+        },
+      ],
+    }),
+    states: { queue: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-9" }] } },
+    events: [
+      {
+        kind: "target_failed",
+        key: "target_failed:watch:watch-1:pr-9@h2:conflicting",
+        notify: "queue",
+      },
+    ],
+  },
+  {
+    name: "a PR head with no check after the grace time: not CI pending, its watcher is told",
+    snapshot: snapshot({
+      threads: [thread("queue")],
+      runs: [run("queue-r1", "queue", { status: "completed" })],
+      prWatches: [{ id: "watch-1", watcher: "queue", pr: "pr-9" }],
+      pullRequests: [
+        { id: "pr-9", state: "open", head: "h2", blocked: "no", checks: [], noChecks: true },
+      ],
+    }),
+    states: { queue: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-9" }] } },
+    events: [
+      {
+        kind: "target_failed",
+        key: "target_failed:watch:watch-1:pr-9@h2:no-checks",
+        notify: "queue",
+      },
+    ],
+  },
+  {
+    name: "a reused child's older undelivered run goes to its own task, not the newest one",
+    snapshot: snapshot({
+      threads: [
+        thread("p1", { kind: "orchestrator" }),
+        thread("p2", { kind: "orchestrator" }),
+        thread("c"),
+      ],
+      runs: [
+        run("p1-r1", "p1", { status: "completed" }),
+        run("p2-r1", "p2", { status: "completed" }),
+        run("c-r1", "c", { status: "completed", finalMessage: true }),
+      ],
+      tasks: [
+        { id: "task-a", parent: "p1", child: "c", firstRun: "c-r1" },
+        { id: "task-b", parent: "p2", child: "c", firstRun: null },
+      ],
+    }),
+    states: { c: { kind: "ended", status: "completed", report: true } },
+    events: [
+      {
+        kind: "report_undelivered",
+        key: "report_undelivered:thread:c:task-a@c-r1",
+        notify: "p1",
+      },
+    ],
+  },
+  {
+    name: "a parent still waits on a superseded task: told once per task, not per run of the child",
+    snapshot: snapshot({
+      threads: [
+        thread("p1", { kind: "orchestrator" }),
+        thread("p2", { kind: "orchestrator" }),
+        thread("c"),
+      ],
+      runs: [
+        run("p1-r1", "p1", { status: "completed" }),
+        run("p2-r1", "p2", { status: "completed" }),
+        run("c-r1", "c", { status: "completed", finalMessage: true }),
+        run("c-r2", "c", { status: "completed", finalMessage: true }),
+      ],
+      tasks: [
+        { id: "task-a", parent: "p1", child: "c" },
+        { id: "task-b", parent: "p2", child: "c" },
+      ],
+      receipts: [
+        { task: "task-a", run: "c-r1" },
+        { task: "task-b", run: "c-r2" },
+      ],
+      waits: [{ id: "wait-a", waiter: "p1", target: { kind: "task", id: "task-a" } }],
+    }),
+    states: { p1: { kind: "waiting-on", on: [{ kind: "task", id: "task-a" }] } },
+    events: [
+      { kind: "target_gone", key: "target_gone:wait:wait-a:task-a@superseded", notify: "p1" },
+    ],
+  },
 ];
 
 const rowNamed = (start: string) => rows.find((row) => row.name.startsWith(start))!.snapshot;
@@ -734,6 +835,15 @@ describe("judgeSupervision", () => {
     };
     assert.deepStrictEqual(keys(green), ["ended_no_report:thread:w1:task-w1@w1-r1:pr-7@h1"]);
     assert.deepStrictEqual(keys(snapshot({})), []);
+
+    // The reused child runs again for the newer task: the superseded task's wait keeps its key.
+    const superseded = rowNamed("a parent still waits on a superseded task");
+    const rerun = {
+      ...superseded,
+      runs: [...superseded.runs, run("c-r3", "c", { status: "completed", finalMessage: true })],
+      receipts: [...superseded.receipts, { task: "task-b", run: "c-r3" }],
+    };
+    assert.deepStrictEqual(keys(rerun), keys(superseded));
 
     const red = snapshot({
       threads: [thread("queue")],

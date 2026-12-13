@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts";
+import { type ForkSupervisorDryRun, ProjectId, ThreadId } from "@t3tools/contracts";
 import type { WaitForInput, WaitRecord } from "@t3tools/contracts/waitFor";
 import { type Judgement, MAX_OPEN_WAITS } from "@t3tools/shared/waitFor";
 import * as Clock from "effect/Clock";
@@ -201,6 +201,7 @@ const makeService = (input: {
   readonly fileChildJudge?: WaitJudge<"file"> | null;
   readonly fs?: FileSystem.FileSystem;
   readonly onChange?: Effect.Effect<void>;
+  readonly supervisor?: Effect.Effect<ForkSupervisorDryRun | undefined>;
 }) => {
   const made = WaitService.make({
     filePath: input.filePath,
@@ -208,6 +209,7 @@ const makeService = (input: {
     fileChildJudge: input.fileChildJudge ?? null,
     ...(input.judges === undefined ? {} : { judges: input.judges }),
     ...(input.onChange === undefined ? {} : { onChange: input.onChange }),
+    ...(input.supervisor === undefined ? {} : { supervisor: input.supervisor }),
   });
   return input.fs === undefined
     ? made
@@ -493,7 +495,28 @@ it.layer(NodeServices.layer)("WaitService", (it) => {
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW);
         const { filePath, watched } = yield* workspace;
-        const service = yield* makeService({ filePath });
+        // The supervisor's dry run (issue 1627): each reader sees the rows that name it.
+        const row = (key: string, thread: string, project: string) => ({
+          kind: "ended_no_report" as const,
+          subject: `thread:${thread}`,
+          evidence: "Run r1 ended without a report.",
+          key,
+          ticks: 2,
+          wouldSend: true,
+          threads: [thread],
+          projects: [project],
+        });
+        const service = yield* makeService({
+          filePath,
+          supervisor: Effect.succeed({
+            dryRun: true,
+            tickedAt: 0,
+            tick: 2,
+            unread: [],
+            rows: [row("mine", THREAD, PROJECT), row("theirs", "elsewhere", "elsewhere")],
+            silence: [],
+          }),
+        });
         const mine = yield* service.register({
           threadId: THREAD,
           projectId: PROJECT,
@@ -507,6 +530,10 @@ it.layer(NodeServices.layer)("WaitService", (it) => {
 
         const own = yield* service.list({ threadId: THREAD, projectId: PROJECT });
         assert.isTrue(own.enabled);
+        assert.deepStrictEqual(
+          own.supervisor?.rows.map((entry) => entry.key),
+          ["mine"],
+        );
         assert.isUndefined(own.storeError);
         assert.deepStrictEqual(
           own.waits.map((wait) => [wait.waitId, wait.target, wait.state]),
@@ -534,6 +561,7 @@ it.layer(NodeServices.layer)("WaitService", (it) => {
           includeEnded: true,
         });
         assert.deepStrictEqual(elsewhere.waits, []);
+        assert.deepStrictEqual(elsewhere.supervisor?.rows, []);
 
         const stored = yield* storedWaits(filePath);
         assert.strictEqual(stored[0]?.parentThreadId, PARENT);
