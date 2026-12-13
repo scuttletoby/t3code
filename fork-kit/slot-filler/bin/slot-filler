@@ -176,6 +176,14 @@ FIX_RED_RUNS = 2       # fix-red runs on red heads of one PR before it is listed
 FIX_RED_BY = 'slot-filler'   # `cancelled.by` in a fix-red item the filler itself moved to the cancelled folder
 
 
+def lens_format_tail(fmt, text):
+    """What goes after a lens task: the project's post format, unless `text` (the brief, or the task) holds it
+    already, as a lens-watch brief whose rules carry it does (blanks and line breaks aside). Never twice."""
+    if not fmt or ' '.join(fmt.split()) in ' '.join(text.split()):
+        return ''
+    return '\n\nPost your report in this format; the merge gate counts no other:\n\n' + fmt + '\n'
+
+
 def names_pr(item, iid, n, brief_text=''):
     """Whether a queue item or started record names PR n: its `pr` field, an id like `w-fix-<n>`, `#<n>` in its
     title, or `#<n>`, `PR <n>` or `pull/<n>` in its brief (the same test as catch-up-rebase)."""
@@ -811,6 +819,15 @@ def load_config(path):
     for k in ('queueDir', 'stateDir', 'log', 'lensRules', 'backlogDir'):
         if k in c:
             c[k] = expand(c[k])
+    lpf = c.get('lensPostFormat')
+    if isinstance(lpf, str) and lpf:
+        c['lensPostFormat'] = expand(lpf)
+    elif isinstance(lpf, dict) and lpf and all(isinstance(k, str) and ITEM_REPO_RE.match(k) and isinstance(v, str)
+                                               and v for k, v in lpf.items()):
+        c['lensPostFormat'] = {k: expand(v) for k, v in lpf.items()}
+    elif lpf is not None:
+        raise ConfigError(f'config {path}: "lensPostFormat" must be a file, or map repositories (owner/name) to '
+                          'files')
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
     c.setdefault('backlogDir', os.path.join(os.path.dirname(c['queueDir'].rstrip('/')) or '.', 'backlog'))
     c.setdefault('defaults', {})
@@ -912,6 +929,10 @@ def run_as(amap, account):
 
 class BriefTooLong(Exception):
     """The brief cannot go to that machine (too long, or it names files only this machine has)."""
+
+
+class LensFormatMissing(BriefTooLong):
+    """The lens post format file the config names for a lens item's repository is missing, unreadable or empty."""
 
 
 # T3's route client (token file, one JSON call, notify) is shared with unit-watch: fork-kit/common/t3_api.py.
@@ -3764,31 +3785,40 @@ class Filler:
             return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
                     'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
         m = self.cfg['machines'][name]
+        # A kept prompt already holds the format (never appended twice); a new one gets it here, after the brief.
+        fmt = self.lens_post_format(it) if prompt is None else ''
         if prompt is not None:
             pass
         elif m.get('inlineBrief', bool(m.get('environmentId'))):
             # another machine cannot read this machine's files: the brief goes in the task text
             with open(it['brief'], encoding='utf-8') as f:
                 text = f.read(MAX_INLINE + 1)
+            fmt = lens_format_tail(fmt, text)
             pre = (m.get('inlinePreamble') or {})
             pre = pre.get(it['kind'], pre.get('default'))
             preamble = ''
             if pre:
                 with open(pre, encoding='utf-8') as f:
                     preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
-            if len(preamble) + len(text) > MAX_INLINE:
+            if len(preamble) + len(text) + len(fmt) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            local = self.local_files(preamble + text)
+            local = self.local_files(preamble + text + fmt)
             if local:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
-            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
+            prompt = INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + fmt
             if it['kind'] == 'writer':
                 prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
                 kind=it['kind'], brief=it['brief'], title=it['title'], id=it['id'])
+            if fmt:
+                text = ''
+                with contextlib.suppress(OSError, UnicodeError):   # the lens reads the brief itself
+                    with open(it['brief'], encoding='utf-8') as f:
+                        text = f.read(MAX_INLINE + 1)
+                prompt += lens_format_tail(fmt, text + prompt)
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         for k in ('role', 'isolation'):
             if it.get(k):
@@ -3803,6 +3833,28 @@ class Filler:
         if pr_number_ok(tie) and same_repo(self.item_repo(it), self.parent_repo(parent)):
             body['issue'] = tie     # the gate reads the parent's project's repository: never another repo's number
         return body
+
+    def lens_post_format(self, it):
+        """The text of the lens post format file the config names for a lens item's repository (`lensPostFormat`: one
+        file, or one per repository), '' for other kinds or a repository it names none for. The merge gate counts a
+        lens report only in the project's format, so a lens queued by hand gets it too (fork issue #1852). Raises
+        LensFormatMissing when that file is missing, unreadable or empty: the item then waits."""
+        conf = self.cfg.get('lensPostFormat')
+        if it.get('kind') != 'lens' or not conf:
+            return ''
+        repo = self.item_repo(it)
+        path = next((v for k, v in conf.items() if same_repo(k, repo)), None) if isinstance(conf, dict) else conf
+        if not path:
+            return ''
+        try:
+            with open(path, encoding='utf-8') as f:
+                text = f.read(MAX_INLINE + 1).strip()
+        except (OSError, UnicodeError) as e:
+            raise LensFormatMissing(f'the lens post format file {path} (config "lensPostFormat") cannot be read '
+                                    f'({getattr(e, "strerror", None) or e})') from e
+        if not text:
+            raise LensFormatMissing(f'the lens post format file {path} (config "lensPostFormat") is empty')
+        return text
 
     def local_files(self, text):
         """The paths in `text` (PATH_RE) that are files in this machine's own folders, in order: as written or with
@@ -4498,6 +4550,12 @@ class Filler:
                 self.note(key, f'waiting {it["id"]}: {hold}; kept')
                 continue      # only this parent's items wait: the others start as before
             why = self.ready(it)
+            if not why and it['kind'] == 'lens':
+                try:
+                    self.lens_post_format(it)
+                except LensFormatMissing as e:
+                    self.note(key, f'waiting {it["id"]}: {e}; kept')
+                    continue      # a lens told no format would post a report the gate never counts
             if why:
                 self.note(key, f'waiting {it["id"]}: {why}')
                 if self.dead(it):
