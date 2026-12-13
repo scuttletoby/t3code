@@ -126,7 +126,8 @@ const registerAfterCi = (service: WaitService.WaitService) =>
     threadId: THREAD,
     projectId: PROJECT,
     input: { kind: "pr", pr: { number: 7, repository: "o/r" }, timeoutMinutes: 60 },
-    narrow: { checks: ["ci-result"], head: HEAD },
+    // A project with no remote: lens_start names the host of its `reviewRulesRepo`.
+    narrow: { checks: ["ci-result"], head: HEAD, host: "github.com" },
     action: "lens_start",
   });
 
@@ -144,10 +145,11 @@ it.layer(NodeServices.layer)("WaitService action: lens_start", (it) => {
 
       const registered = yield* registerAfterCi(service);
       assert.strictEqual(registered.state, "waiting");
-      // The judge reads the narrowed target.
+      // The judge reads the narrowed target, pinned to the host named.
       assert.deepStrictEqual(pr.asked[0], {
         number: 7,
         repository: "o/r",
+        host: "github.com",
         until: "checks",
         checks: ["ci-result"],
         head: HEAD,
