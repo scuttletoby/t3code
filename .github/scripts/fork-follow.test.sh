@@ -1978,8 +1978,8 @@ check "workflow: advance's if: is a conjunction (no top-level ||) of the plan's 
 # swallow one (continue-on-error, || true, || :, ; true, set +e, a trap, an if:, another shell, BASH_ENV).
 check "workflow: the move step runs only when the checks before it passed (no if:)" \
   eval 'awk "/- name: Move the series branch/ { s = 1; next } s && /^      - / { exit } s && /^        if:/ { bad = 1 } END { exit bad }" <<< "$advance_job"'
-check "workflow: series_ref reaches the plan as an environment value only, never as text in a command" \
-  eval '[[ "$(grep -F "inputs." "$workflow")" == "          SERIES_REF: \${{ inputs.series_ref }}" ]] && grep -qF "SERIES_REF: \${{ inputs.series_ref }}" <<< "$(sed -n "/^  plan:/,/^  release:/p" "$workflow")"'
+check "workflow: series_ref and series_sha reach the plan as environment values only, never as text in a command" \
+  eval '[[ "$(grep -F "inputs." "$workflow")" == "          SERIES_REF: \${{ inputs.series_ref }}"$'"'"'\n'"'"'"          SERIES_SHA: \${{ inputs.series_sha }}" ]] && grep -qF "SERIES_REF: \${{ inputs.series_ref }}" <<< "$(sed -n "/^  plan:/,/^  release:/p" "$workflow")" && grep -qF "SERIES_SHA: \${{ inputs.series_sha }}" <<< "$(sed -n "/^  plan:/,/^  release:/p" "$workflow")"'
 check "workflow: action none or release deletes a leftover candidate branch" \
   eval 'grep -q "fork-follow-push.sh cleanup" <<< "$(grep -B2 -A3 "action == .none. || steps.plan.outputs.action == .release." "$workflow")"'
 check "workflow: the last sweep reports runs since the run began" \
