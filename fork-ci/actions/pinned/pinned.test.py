@@ -3,7 +3,8 @@ and no good copy is an error; a killed fetch's .part- file and an old pin's fold
 were checked. The README's bootstrap is run as written. No test reaches the network: every fetch is served here.
 Run: python3 fork-ci/actions/pinned/pinned.test.py
 """
-import contextlib, errno, importlib.util, io, json, os, re, shutil, stat, struct, subprocess, sys, tempfile, time, unittest
+import contextlib, email.message, errno, importlib.util, io, json, os, re, shutil, stat, struct, subprocess, sys, tempfile
+import time, unittest, urllib.error
 from unittest import mock
 try:
     import grp, pwd
@@ -46,9 +47,13 @@ class Case(unittest.TestCase):
         with open(self.cfg, 'w') as f:
             json.dump(c, f)
 
-    def serve(self, body=BODY, error=None, bodies=None):
+    def serve(self, body=BODY, error=None, bodies=None, errors=()):
+        errors = list(errors)   # raised one per fetch, in order, before error or the body
+
         def urlopen(url, timeout=None):
             self.urls.append(url)
+            if errors:
+                raise errors.pop(0)
             if error:
                 raise error
             return io.BytesIO(bodies[url] if bodies else body)
@@ -90,10 +95,33 @@ class Fetch(Case):
         self.assertEqual(pinned.load(self.cfg, 'docs-scope', 'docs_scope', self.cache).X, 1)
 
     def test_no_network_and_no_copy_is_an_error_and_leaves_nothing(self):
-        with self.serve(error=OSError('offline')), self.assertRaises(pinned.Unreachable):
-            self.path()
-        self.assertFalse(os.path.exists(self.dest))
-        self.assertEqual(self.parts(), [])
+        def http(code, after=None):
+            headers = email.message.Message()
+            if after is not None:
+                headers['Retry-After'] = after
+            return urllib.error.HTTPError(f'{RAW}/docs-scope/docs_scope.py', code, 'Why', headers, None)
+        # (failed answers before the body, waits between tries, the error when it still fails)
+        for answers, waits, error in [([OSError('offline')], [], 'offline'),
+                                      ([http(404)], [], 'HTTP 404 Why (1 try)'),   # asked again would not help
+                                      ([http(429, '3'), http(503)], [3, 4], None),   # Retry-After, else 2, 4, 8
+                                      ([http(429, '600')], [30], None),
+                                      ([http(503, 'Wed, 21 Oct 2015 07:28:00 GMT')], [0], None),   # a past date
+                                      ([http(429)] * 4, [2, 4, 8], 'HTTP 429 Why (4 tries)')]:
+            slept = []
+            with self.subTest(answers=answers), mock.patch.object(pinned.time, 'sleep', slept.append), \
+                    self.serve(errors=answers):
+                if error:
+                    with self.assertRaises(pinned.Unreachable) as e:
+                        self.path()
+                    self.assertIn(error, str(e.exception))
+                    self.assertFalse(os.path.exists(self.dest))
+                    self.assertEqual(self.parts(), [])
+                else:
+                    self.assertEqual(self.path(), self.dest)
+                self.assertEqual(slept, waits)
+                self.assertEqual(len(self.urls), len(answers) + (not error))
+            shutil.rmtree(os.path.join(self.cache, SHA), True)
+            self.urls.clear()
 
     def test_a_new_sha_fetches_again(self):   # a bump of the pin never runs the old code
         with self.serve():
