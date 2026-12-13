@@ -10,7 +10,7 @@ export const SEARCH_PAGE = 50;
 export const NODES_MAX = 100;
 const CHECKS_MAX = 100;
 
-const PULL_FIELDS = `
+export const PULL_FIELDS = `
   id number url title state merged headRefOid mergeable
   repository { nameWithOwner }
   autoMergeRequest { enabledAt }
@@ -83,20 +83,18 @@ const timeOf = (value: unknown): number | null => {
   return Number.isFinite(ms) ? ms : null;
 };
 
-const CHECK_RUN_FAILED = new Set([
-  "FAILURE",
-  "CANCELLED",
-  "TIMED_OUT",
-  "ACTION_REQUIRED",
-  "STARTUP_FAILURE",
-  "STALE",
-]);
+/** The check run conclusions that pass (the gate's: lens.py). */
+const CHECK_RUN_PASSED = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
 
 function checkOf(raw: unknown): ArmedCheck | null {
   if (!isRecord(raw)) return null;
   if (raw.__typename === "CheckRun" && typeof raw.name === "string") {
     if (raw.status !== "COMPLETED") return { name: raw.name, state: "pending", completedAt: null };
-    const state: CheckState = CHECK_RUN_FAILED.has(String(raw.conclusion)) ? "failure" : "success";
+    // As the gate reads it (lens.py): no conclusion yet is running; only a passing one is green,
+    // and any other (one GitHub adds later, too) is red.
+    const conclusion = typeof raw.conclusion === "string" ? raw.conclusion : "";
+    if (conclusion === "") return { name: raw.name, state: "pending", completedAt: null };
+    const state: CheckState = CHECK_RUN_PASSED.has(conclusion) ? "success" : "failure";
     return { name: raw.name, state, completedAt: timeOf(raw.completedAt) };
   }
   if (raw.__typename === "StatusContext" && typeof raw.context === "string") {
