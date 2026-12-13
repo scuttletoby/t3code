@@ -80,6 +80,15 @@ without printing it).
   `{"type": "pr-merged", "pr": n}`. A `head` field pins `pr-green` to one head. `{"type": "pr-red", "pr": n,
   "head": "<sha>"}` (the filler's own fix-red items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on
   that head failed; a rerun makes it wait.
+- `waitsFor` (optional): the item's dependencies, a non-empty list of `{"type": "pr-merged", "pr": n}` (in the
+  item's `repo`). Every one must be merged before the item starts, from the queue or the backlog; then `readyWhen` is
+  asked as before. While one is open the item waits, logged once ("waiting `<id>`: waitsFor: PR #8 not merged yet")
+  and counted as work (no idle alarm). One closed without a merge can never come: the item never starts, and its
+  parent is told once ("... can not start any more ..."). A dependency must be data the filler checks, or the item
+  never starts: a free-text `waitsFor` ("After #1968") is refused when it is read (logged once, kept: "put the
+  condition in readyWhen/waitsFor as data"), and so is a field that looks like a dependency under a name the filler
+  does not read (`readywhen`, `dependsOn`, `after`, `blockedBy`, ...). There is no "item done" condition: a
+  `started/` record says an item started, not that its work landed; wait for its PR instead.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -114,7 +123,8 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
-- `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs` and `readyWhen` PR).
+- `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs`, `readyWhen` and
+  `waitsFor` PRs).
   Default: the config's `repo`, so an item without it behaves exactly as before. Every PR read of the item asks
   this repository (`gh pr view -R <repo>`, its check runs), so `example/lib#7` and the config's `#7` are two PRs and
   never confused (case does not matter). The item also runs only in a project for this repository, never in

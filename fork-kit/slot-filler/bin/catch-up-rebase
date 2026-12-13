@@ -183,9 +183,10 @@ DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'landingTagPrefix': 'backup/main-pr
 
 
 def waits_for_merge(item, n):
-    """A queued item whose readyWhen is PR n merged (a minors follow-up): it never runs while n is open."""
-    rw = item.get('readyWhen') or {}
-    return isinstance(rw, dict) and rw.get('type') == 'pr-merged' and rw.get('pr') == n
+    """A queued item whose readyWhen (or a waitsFor entry) is PR n merged (a minors follow-up): it never runs while n
+    is open."""
+    waits = [item.get('readyWhen') or {}] + (item['waitsFor'] if isinstance(item.get('waitsFor'), list) else [])
+    return any(isinstance(rw, dict) and rw.get('type') == 'pr-merged' and rw.get('pr') == n for rw in waits)
 
 class Refused(Exception):
     """A state or config the tool will not act on."""
