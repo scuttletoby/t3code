@@ -46,7 +46,14 @@
           ".github/fork-test-select.json",
           ".github/fork-tests-upstream.json",
           ".github/fork-upstream.json",
+          ".github/fork-upstream-files-approvals.json",
           ".github/fork-windows-tests-upstream.json",
+          ".github/scripts/fork-schema-check.cjs",
+          ".github/scripts/fork-schema-check.test.cjs",
+          ".github/workflows/fork-checks.yml",
+          ".github/scripts/fork-upstream-files-check.cjs",
+          ".github/scripts/fork-upstream-files-check.test.cjs",
+          "**/.gitattributes",
           "docs/fork/gate-trust.md",
           "fork-ci/**",
           "fork-kit/gh-apps/**",
@@ -59,6 +66,39 @@
         "weight": "critical",
         "paths": ["apps/server/src/fork/childPromptAnswer.ts"],
         "lenses": ["code", "merge-path", "state"]
+      },
+      {
+        "name": "agent-instructions",
+        "weight": "normal",
+        "paths": [
+          "**/AGENTS.md",
+          "**/CLAUDE.md",
+          "**/SKILL.md",
+          ".agents/**",
+          ".macroscope/**",
+          "skills/**",
+          "docs/fork/**",
+          "fork-kit/agent-guards/COMMANDS.md"
+        ],
+        "lenses": ["code"]
+      },
+      {
+        "name": "tests-and-docs",
+        "weight": "light",
+        "paths": [
+          "**/*.test.*",
+          "**/*.spec.*",
+          "**/test/**",
+          "**/tests/**",
+          "**/__tests__/**",
+          "fork-kit/**/test_*.py",
+          "**/*.md",
+          "docs/**/*.mdx",
+          "docs/**/*.png",
+          "docs/**/*.svg",
+          "docs/**/*.webp"
+        ],
+        "lenses": []
       },
       { "name": "code", "weight": "normal", "paths": ["**"], "lenses": ["code"] }
     ],

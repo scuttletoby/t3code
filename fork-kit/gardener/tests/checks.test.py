@@ -585,6 +585,23 @@ class InstallDrift(Check):
         self.env = {'GARDENER_TEST_PREFIX': self.prefix}
         self.assertEqual(self.run_check('install-drift', self.opts(kits=['kit-a'])), [])
 
+    def test_claude_settings_check_runs_when_set(self):
+        """The claude-settings kit has no install record: its own `check` is run, a file not in step is an error."""
+        tool = os.path.join(os.path.dirname(gf.KIT), 'claude-settings', 'bin', 'claude-settings')
+        config = self.write('cs.json', json.dumps({'version': 1, 'settings': {'disableClaudeAiConnectors': True}}))
+        settings = self.write('home/settings.json', json.dumps({'env': {'TOKEN': 'secret-value'}}))
+        opts = self.opts(claudeSettings={'command': tool, 'config': config, 'files': [settings]})
+        found = self.run_check('install-drift', opts)
+        self.assertEqual(self.ids(found), ['install-drift.claude-settings'])
+        self.assertEqual(found[0]['severity'], 'error')
+        self.assertIn('not in step: disableClaudeAiConnectors', found[0]['text'])
+        self.assertNotIn('secret-value', json.dumps(found))
+        self.write('home/settings.json', json.dumps({'disableClaudeAiConnectors': True}))
+        self.assertEqual(self.run_check('install-drift', opts), [])
+        found = self.run_check('install-drift', self.opts(claudeSettings={'command': '/nowhere/claude-settings',
+                                                                          'config': config}))
+        self.assertEqual(self.ids(found), ['install-drift.claude-settings-missing'])
+
     @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
     def test_unreadable_paths_are_a_note_not_drift(self):
         os.makedirs(self.prefix + '/opt/kit-a/private')
@@ -593,6 +610,20 @@ class InstallDrift(Check):
         os.chmod(self.prefix + '/opt/kit-a/private', 0)
         self.addCleanup(os.chmod, self.prefix + '/opt/kit-a/private', 0o755)
         self.record([('/opt/kit-a/private/key', 'file', '0' * 64)])
+        found = self.run_check('install-drift', self.opts())
+        self.assertEqual(self.ids(found), ['install-drift.unreadable'])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
+    def test_a_path_its_record_keeps_from_this_user_is_no_note(self):
+        """#1265: the gh-apps sudoers file (root 440) was a daily note, though its own row says no one else reads it."""
+        os.makedirs(self.prefix + '/etc/sudoers.d')
+        with open(self.prefix + '/etc/sudoers.d/kit-a', 'w') as f:
+            f.write('k')
+        os.chmod(self.prefix + '/etc/sudoers.d', 0)
+        self.addCleanup(os.chmod, self.prefix + '/etc/sudoers.d', 0o755)
+        self.record([('/etc/sudoers.d/kit-a', 'file', 'root', 'root', '440', '0' * 64)])
+        self.assertEqual(self.run_check('install-drift', self.opts()), [])
+        self.record([('/etc/sudoers.d/kit-a', 'file', 'root', 'root', '444', '0' * 64)])  # others may read it
         found = self.run_check('install-drift', self.opts())
         self.assertEqual(self.ids(found), ['install-drift.unreadable'])
 
@@ -2449,7 +2480,7 @@ class Contract(unittest.TestCase):
 
     def test_parse_finding(self):
         f = contract.parse_finding('{"id": "a", "severity": "info", "text": "t"}')
-        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': ''})
+        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': '', 'key': ''})
         for bad in ('', 'x', '[]', '{"id": "", "severity": "info", "text": "t"}',
                     '{"id": "a b", "severity": "info", "text": "t"}', '{"id": "/home/x", "severity": "info", "text": "t"}',
                     '{"id": "a", "severity": "info", "text": "t", "where": 5}'):

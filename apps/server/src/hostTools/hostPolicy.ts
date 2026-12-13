@@ -38,6 +38,11 @@ export interface HostReadContext {
    * so only a different root needs passing (`/` makes `/c/...` drive C).
    */
   readonly wslDriveRoot?: HostPathKeys;
+  /**
+   * T3's own folders and files on this computer, resolved (its signing key, sessions, settings and this policy). Never
+   * read or listed, whatever `reach` and `granted` say; `hostReadSetup` always gives them.
+   */
+  readonly t3Paths?: ReadonlyArray<HostPathKeys>;
 }
 
 export type HostAskArea = "profile-config" | "other-user" | "unclear-name" | "short-name";
@@ -571,12 +576,20 @@ function secretNames(key: string, platform: HostPlatform) {
   return { root, names: platform === "win32" ? names.flatMap((n) => n.split("\\")) : names };
 }
 
-/** The first secret pattern (built-in, then the policy's) that covers the path, or `null`. */
+/** What a refusal names for a path in `t3Paths`: no pattern covers those folders, their place does. */
+const T3_FOLDER = "T3's own folder";
+
+/** The first secret pattern (built-in, then the policy's) that covers the path, T3's own folders first, or `null`. */
 function secretMatch(
   path: HostPathKeys,
   patterns: ReadonlyArray<CompiledPattern>,
   context: HostReadContext,
 ): string | null {
+  // Either key: `secretKey` also takes the folder's look-alike spellings, which only over-matches.
+  const inT3 = (context.t3Paths ?? []).some(
+    (t3) => isUnder(path.compareKey, t3.compareKey) || isUnder(path.secretKey, t3.secretKey),
+  );
+  if (inT3) return T3_FOLDER;
   const { root, names } = secretNames(path.secretKey, context.platform);
   const homeSplit = splitKey(context.home.secretKey);
   const homeNames = homeSplit.root === root ? homeSplit.names : null;
@@ -619,11 +632,12 @@ function contextProblem(context: HostReadContext): string | null {
   if (platform !== "win32" && platform !== "darwin" && platform !== "linux") {
     return "the platform is unknown";
   }
-  const { home, ownProfiles = [], accountHomes = [], wslDriveRoot } = context;
+  const { home, ownProfiles = [], accountHomes = [], wslDriveRoot, t3Paths = [] } = context;
   const lists: unknown[] = [
     [home],
     ownProfiles,
     accountHomes,
+    t3Paths,
     wslDriveRoot === undefined ? [] : [wslDriveRoot],
   ];
   if (!lists.every((list) => Array.isArray(list))) return "a profile list is not a list";

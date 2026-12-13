@@ -4,11 +4,12 @@ nothing, a repository that matches has nothing to change (GitHub's added fields 
 with each "why" filled in plans to nothing, a refused read stops the run with nothing guessed. The fork's label set:
 created when missing, kept when it differs unless --update-labels, never made twice. `project`: the starter files, the
 offered secret scan (every push, a required check), the local copy it replaces (a real gitleaks run, never a mention),
-an old pin refused while the index names secretScan, pin updates that keep keys they do not know.
+an old pin refused while the index names secretScan, pin updates that keep keys they do not know and move the
+pinFiles references, and `check` naming each file whose pin disagrees with the index.
 
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
-import contextlib, copy, io, json, os, subprocess, sys, tempfile, unittest, urllib.parse
+import contextlib, copy, io, json, os, subprocess, sys, tempfile, textwrap, unittest, urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
@@ -624,8 +625,77 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(adopt.TemplateError, 'symbolic link'):
             project.setup_plan(self.root, index)
 
+    def test_pin_workflow_runs_on_the_index_runner_labels(self):
+        def runner(index):
+            return [line.strip() for line in project.setup_plan(self.root, index)[0][project.PIN_WORKFLOW].splitlines()
+                    if line.strip().startswith('runs-on:')]
+        self.assertEqual(runner(self.index), ["runs-on: ['ubuntu-latest']"])
+        light = project.parse_index({**self.index, 'pinRunsOn': ['self-hosted', 'light']})
+        self.assertEqual(runner(light), ["runs-on: ['self-hosted', 'light']"])
+        for bad in ('', [], ['light', 'light'], 'light runner', ['light', 1], "x'y", 'x\n'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(adopt.TemplateError, 'pinRunsOn'):
+                project.parse_index({**self.index, 'pinRunsOn': bad})
+
+    def test_pin_workflow_git_credentials_stay_in_its_step(self):
+        # A self-hosted runner keeps its git config between jobs: the step's git must get GH_TOKEN from gh, skip
+        # a helper the runner already has, and write nothing.
+        text = project.pin_workflow(self.index['forkCi'])
+        self.assertNotIn('setup-git', text)
+        env = {key: value.strip("'") for key, value in
+               (line.strip().split(': ', 1) for line in text.splitlines() if line.strip().startswith('GIT_CONFIG_'))}
+        bin_dir, home = self.root / 'bin', self.root / 'home'
+        bin_dir.mkdir()
+        home.mkdir()
+        gh = bin_dir / 'gh'
+        gh.write_text('#!/bin/sh\n[ "$*" = "auth git-credential get" ] && printf "username=x\\npassword=%s\\n" "$GH_TOKEN"\n')
+        gh.chmod(0o755)
+        runner_config = home / 'runner.gitconfig'
+        runner_config.write_text('[credential]\n\thelper = "!printf password=leftover\\\\n #"\n')
+        before = runner_config.read_text()
+        result = subprocess.run(['git', 'credential', 'fill'], input='protocol=https\nhost=github.com\n\n', text=True,
+                                capture_output=True, env={**env, 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
+                                                          'HOME': str(home), 'GIT_CONFIG_GLOBAL': str(runner_config),
+                                                          'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
+                                                          'GH_TOKEN': 'step-token'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('password=step-token\n', result.stdout)
+        self.assertEqual((runner_config.read_text(), sorted(path.name for path in home.iterdir())),
+                         (before, ['runner.gitconfig']))
+
+    def run_pin_step(self, cases):
+        # Runs the generated step's script with bash, as its `shell: bash` says, and a stand-in for the updater.
+        text = project.pin_workflow(self.index['forkCi'])
+        self.assertIn('        shell: bash\n        run: |\n', text)
+        script = textwrap.dedent(text.rsplit('run: |\n', 1)[1])
+        bin_dir, config = self.root / 'bin', self.root / 'runner.gitconfig'
+        bin_dir.mkdir()
+        (bin_dir / 'python3').write_text('#!/bin/sh\necho updated\n')
+        (bin_dir / 'python3').chmod(0o755)
+        config.write_text('[credential "https://github.com"]\n\thelper = !/usr/bin/gh auth git-credential\n')
+        step = {key: value.strip("'") for key, value in
+                (line.strip().split(': ', 1) for line in text.splitlines() if line.strip().startswith('GIT_CONFIG_'))}
+        base = {**step, 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', 'HOME': str(self.root),
+                'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_NOSYSTEM': '1', 'GH_TOKEN': 'step-token'}
+        for name, change, code, output in cases:
+            with self.subTest(name):
+                settings = {key: value for key, value in {**base, **change}.items() if value is not None}
+                result = subprocess.run(['bash', '-e', '-c', script], cwd=self.root, env=settings, text=True,
+                                        capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(output, result.stdout)
+                self.assertEqual('updated' in result.stdout, code == 0)
+
+    def test_pin_workflow_stops_when_git_ignores_its_credential_settings(self):
+        # git before 2.31 does not read GIT_CONFIG_COUNT: leaving it out gives this git the same view.
+        self.run_pin_step((('read', {}, 0, 'updated'), ('ignored', {'GIT_CONFIG_COUNT': None}, 1, 'git 2.31 or newer')))
+
+    def test_pin_workflow_stops_without_its_token(self):
+        # GitHub passes a missing secret as '', which gh reads as not set: it would use the runner's own login.
+        self.run_pin_step((('empty', {'GH_TOKEN': ''}, 1, 'FORK_ADOPT_TOKEN'),
+                           ('unset', {'GH_TOKEN': None}, 1, 'FORK_ADOPT_TOKEN')))
+
     def test_pin_upgrade_preserves_unrelated_pins_and_updates_blob_ids(self):
-        new = {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
+        new = {**self.index['forkCi'], 'tag': 'ci/v20', 'sha': 'b' * 40}   # the old tag is a prefix of the new one
         pin_file = self.root / project.PIN_FILE
         old_pin = self.index['forkCi']
         def schedule(pin):
@@ -637,7 +707,8 @@ class ProjectTests(unittest.TestCase):
         custom = self.root / '.github/workflows/custom.yml'
         line = f'- uses: owner/fork/fork-ci/actions/doc-check@{old_pin["sha"]} # ci/v2\n'
         unrelated = f'- uses: different/fork/fork-ci/actions/doc-check@{old_pin["sha"]} # ci/v2\n'
-        custom.write_text(line + unrelated)
+        moved = f'- uses: owner/fork/fork-ci/actions/lens@{new["sha"]} # ci/v20\n'   # left by a half-done run
+        custom.write_text(line + unrelated + moved)
 
         def gh(*args):
             self.assertIn('contents/fork-ci/actions/pinned/pinned.py?ref=' + new['sha'], args[1])
@@ -646,9 +717,103 @@ class ProjectTests(unittest.TestCase):
         updates = project.upgrade_files(self.root, self.index, new, gh)
         self.assertEqual(updates[project.PIN_WORKFLOW], schedule(new))
         self.assertEqual(updates[custom.relative_to(self.root).as_posix()],
-                         line.replace(old_pin['sha'], new['sha']).replace('ci/v2', 'ci/v4') + unrelated)
+                         line.replace(old_pin['sha'], new['sha']).replace('ci/v2', 'ci/v20') + unrelated + moved)
         self.assertEqual(json.loads(updates[project.PIN_FILE])['files'], {'pinned/pinned.py': 'd' * 40})
         self.assertEqual(json.loads(pin_file.read_text())['sha'], old_pin['sha'])
+
+    def pinned_files(self, pin):
+        """Fork references at `pin` in the forms the review kit documents (a checkout-state entry on one JSON line
+        beside other repositories' entries, sha and tag links, a short sha, CRLF line ends), beside text that stays."""
+        sha, tag = pin['sha'], pin['tag']
+        return {
+            '.github/checkout-state.json': json.dumps({'checks': [
+                {'uses': f'owner/fork/fork-ci/actions/checkout-state@{sha} # {tag}'},
+                {'uses': f'owner/fork-other/x@{"e" * 40} # ci/v2'}, {'uses': f'xowner/fork/x@{"e" * 40}'}]}) + '\n',
+            '.github/lenses/a.md': f'Since ci/v1: read https://github.com/owner/fork/blob/{sha}/fork-kit/review/'
+                                   f'SKILL.md ({tag}, not ci/v20).\nNotes since ci/v2 and ci/v20 stay.\n',
+            '.github/lenses/b.md': f'[kit](https://github.com/owner/fork/tree/{sha}/fork-kit)\r\n'
+                                   f'[kit at **{tag}** ({sha[:8]})](https://github.com/owner/fork/blob/{sha}/x.md)\r\n',
+            '.github/lenses/c.md': f'Format: https://github.com/owner/fork/blob/{tag}/fork-kit/review/COMMENTS.md\n',
+        }
+
+    def test_pin_upgrade_moves_every_pin_file_and_refuses_one_it_cannot_read(self):
+        old, new = self.index['forkCi'], {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
+        index = {**self.index, 'pinFiles': ['.github/checkout-state.json', '.github/lenses/*.md']}
+        project.write_files(self.root, self.pinned_files(old))
+        updates = project.upgrade_files(self.root, index, new, None)
+        moved = self.pinned_files(new)
+        self.assertEqual({name: updates[name] for name in moved}, moved)
+        self.assertEqual(set(updates), {*moved, project.INDEX})
+        project.write_files(self.root, moved)   # a run after a partial write moves nothing twice
+        self.assertEqual(set(project.upgrade_files(self.root, index, new, None)), {project.INDEX})
+        for name, text, patterns, refusal in (
+                ('.github/lenses/d.md', f'owner/fork/blob/{"c" * 40}/x', None, 'different fork CI pin'),
+                ('.github/lenses/d.md', 'owner/fork/blob/ci/v3/x', None, 'different fork CI pin'),
+                ('.github/lenses/d.md', 'no link here', None, 'holds no owner/fork pin'),
+                ('.github/lenses/d.md', b'\xff', None, 'd.md .* not UTF-8'),
+                (None, None, ['docs/*.md'], 'names no file')):
+            with self.subTest(refusal):
+                if name:
+                    (self.root / name).write_bytes(text if isinstance(text, bytes) else text.encode())
+                with self.assertRaisesRegex(adopt.TemplateError, refusal):
+                    project.upgrade_files(self.root, {**index, 'pinFiles': patterns or index['pinFiles']}, new, None)
+                if name:
+                    (self.root / name).unlink()
+        for patterns in ([project.PIN_FILE], ['.github/workflows/ci.yml'], ['.github/Workflows/ci.yml'],
+                         ['.GIT/config'], ['../x'], [['a']], ['a.md', 'a.md']):
+            with self.subTest(patterns), self.assertRaisesRegex(adopt.TemplateError, 'pinFiles|project-relative'):
+                project.parse_index({**self.index, 'pinFiles': patterns})
+
+    def test_check_names_each_file_whose_pin_disagrees_with_the_index(self):
+        old = self.index['forkCi']
+        index = {**self.index, 'pinFiles': ['.github/**/*.*']}   # also matches the pin file and the workflows
+        project.write_files(self.root, {project.INDEX: project.file_text(index), **self.pinned_files(old),
+                                        project.PIN_WORKFLOW: project.pin_workflow(old),
+                                        project.PIN_FILE: project.file_text({**old, 'files': {}})})
+        check = ['check', '--root', str(self.root)]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(project.main(check), 0, err.getvalue())
+        stale = {**old, 'tag': 'ci/v1', 'sha': 'f' * 40}
+        half_moved = self.pinned_files(old)['.github/lenses/b.md'].replace('(aaaaaaaa)', '(ffffffff)')
+        project.write_files(self.root, {
+            project.PIN_FILE: project.file_text({**stale, 'files': {}}),
+            project.PIN_WORKFLOW: project.pin_workflow(stale),
+            '.github/workflows/custom.yml': f'- uses: owner/fork/fork-ci/actions/doc-check@{"f" * 40} # ci/v1\n',
+            '.github/lenses/b.md': half_moved, '.github/lenses/c.md': self.pinned_files(stale)['.github/lenses/c.md'],
+            '.github/lenses/e.md': 'no link here\n'})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(project.main(check), 1)
+        self.assertEqual(sorted(err.getvalue().splitlines()), sorted([
+            f'adopt: {project.PIN_FILE} has {"f" * 40}, the project index has {"a" * 40}',
+            f'adopt: {project.PIN_FILE} has ci/v1, the project index has ci/v2',
+            f'adopt: {project.PIN_WORKFLOW} has {"f" * 40}, the project index has {"a" * 40}',
+            f'adopt: {project.PIN_WORKFLOW} has ci/v1, the project index has ci/v2',
+            f'adopt: .github/workflows/custom.yml has {"f" * 40}, the project index has {"a" * 40}',
+            'adopt: .github/workflows/custom.yml has ci/v1, the project index has ci/v2',
+            f'adopt: .github/lenses/b.md has ffffffff, the project index has {"a" * 40}',
+            'adopt: .github/lenses/c.md has ci/v1, the project index has ci/v2',
+            f'adopt: .github/lenses/e.md has no owner/fork pin, the project index has {"a" * 40}']))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(project.main([*check, '--template', str(self.root / project.INDEX)]), 0)
+
+    def test_check_names_a_pin_file_that_pin_would_refuse(self):
+        old = self.index['forkCi']
+        project.write_files(self.root, {project.INDEX: project.file_text(self.index)})
+        for cfg, said in (({}, 'no repo'), ([], 'no JSON object'), ({**old, 'repo': 'other/fork'}, 'other/fork'),
+                          ({**old, 'sha': ['a']}, 'sha ["a"]')):
+            with self.subTest(cfg):
+                project.write_files(self.root, {project.PIN_FILE: project.file_text(cfg)})
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(project.main(['check', '--root', str(self.root)]), 1)
+                self.assertIn(f'{project.PIN_FILE} has {said}', err.getvalue())
+
+    def test_check_leaves_the_runtime_checkout_alone_while_the_pin_is_not_scheduled(self):
+        index = {**self.index, 'forkCi': {**self.index['forkCi'], 'scheduled': False}}
+        stale = {**self.index['forkCi'], 'tag': 'ci/v1', 'sha': 'f' * 40}
+        project.write_files(self.root, {project.INDEX: project.file_text(index),
+                                        project.PIN_WORKFLOW: project.pin_workflow(stale)})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(project.main(['check', '--root', str(self.root)]), 0, err.getvalue())
 
     def test_app_check_distinguishes_wrong_token_from_missing_installation(self):
         index = {**self.index, 'apps': ['build-app']}

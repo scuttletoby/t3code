@@ -1,8 +1,7 @@
 /**
- * Fork: POST/GET /api/fork/delegate start and list a parent thread's children for a program (the slot filler)
- * through this server's own delegate_task (docs/fork/README.md). A session token only, no browser. A requestId is
- * looked up before any refusal, so a retry returns its task. An idle parent is woken, at most START_WAKES_MAX times per
- * request and WAKE_WINDOW; its run is held until the child is in, and one left held is let go at the next start.
+ * Fork: POST/GET /api/fork/delegate start and list a parent's children for the slot filler through delegate_task
+ * (docs/fork/README.md). A requestId is looked up before any refusal, so a retry returns its task. A start on a linked
+ * machine wakes nobody (fillerParentRun.ts); one here wakes an idle parent, its run held until the child is in.
  */
 import {
   AuthOrchestrationOperateScope,
@@ -38,6 +37,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 
 export const FILLER_DELEGATE_PATH = "/api/fork/delegate";
@@ -694,6 +694,8 @@ export interface MachineMemory {
    */
   readonly learnedCostMb?: Readonly<Record<string, number>>;
   readonly error?: string;
+  /** How long this read over its link took, in whole ms (a failed or timed-out read too): real-link latency. */
+  readonly readMs?: number;
   /** Set with `error` when that machine answered but its read carries no memory (an older T3 there): the filler places
    * it by its count cap, if it keeps one, instead of skipping it. */
   readonly noMemory?: true;
@@ -778,7 +780,7 @@ const handleMemory = Effect.fn("FillerDelegate.handleMemory")(function* (
   }
   const parent = yield* world.parent(threadId.value);
   if (parent === null) return json(404, { state: "refused", code: "parent_missing" });
-  const read = (environment: string) => readMemory(parent, environment);
+  const read = (environment: string) => timedMemoryRead(readMemory)(parent, environment);
   const machines = yield* Effect.forEach(environments, read, { concurrency: "unbounded" });
   return json(200, { machines });
 });
@@ -984,6 +986,7 @@ const makeWorld = (
             ),
           ),
         ),
+        Effect.provideService(FillerParentRun.FillerStart, true),
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, serverClient),
       );
@@ -1094,6 +1097,18 @@ const makeWorld = (
 });
 
 type MemoryReader = (parent: FillerParent, environment: string) => Effect.Effect<MachineMemory>;
+
+/** A reader whose answer carries how long it took (`readMs`), so the filler can measure its links. */
+export const timedMemoryRead =
+  (read: MemoryReader): MemoryReader =>
+  (parent, environment) =>
+    read(parent, environment).pipe(
+      Effect.timed,
+      Effect.map(([took, machine]) => ({
+        ...machine,
+        readMs: Math.round(Duration.toMillis(took)),
+      })),
+    );
 
 /** A linked machine's memory through this server's own `t3_environment_read`, which forwards over the link. */
 const readMemory: MemoryReader = Effect.fn("readMemory")(function* (

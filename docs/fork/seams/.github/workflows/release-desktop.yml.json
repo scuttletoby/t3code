@@ -1,0 +1,9 @@
+{
+  "why": "Without Apple signing secrets the fork's macOS builds are signed ad hoc, so each build's designated requirement names that build's own code hash, and Squirrel.Mac (the in-app updater) refuses every downloaded update because it does not satisfy the running app's requirement. scripts/fork-codesign.cjs signs instead with one fixed self-signed code-signing certificate when FORK_MAC_SIGNING_P12 and FORK_MAC_SIGNING_P12_PASSWORD are set, which gives every build the same requirement. These lines declare those two secrets for workflow_call and pass them into the build step's environment; fork-release.yml passes them to the macOS builds only. The names are not CSC_LINK and CSC_KEY_PASSWORD because build-desktop-artifact.ts removes those for an unsigned build, and setting them would read as Apple signing. Drop this seam when the fork signs with a Developer ID or upstream ships its own way to sign without one.",
+  "added": [
+    "FORK_MAC_SIGNING_P12: { required: false }",
+    "FORK_MAC_SIGNING_P12_PASSWORD: { required: false }",
+    "FORK_MAC_SIGNING_P12: ${{ secrets.FORK_MAC_SIGNING_P12 }}",
+    "FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}"
+  ]
+}

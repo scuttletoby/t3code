@@ -1,6 +1,7 @@
 // Fork (calm sidebar): the calm view's role rows act like the list's other rows in the
-// real sidebar: jump numbers in drawn order, shift-click ranges, the bulk-selection menu and the
-// menu's Un-settle / Wake. Each test names the question it answers.
+// real sidebar: jump numbers in drawn order, shift-click ranges, the bulk-selection menu, the
+// menu's Un-settle / Wake, and dragging out to the composer. Each test names the question it
+// answers.
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
   scopedThreadKey,
@@ -9,17 +10,19 @@ import {
 } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  type ClientSettings,
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   type LocalApi,
   ProjectId,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-import { render } from "../../../../test/render";
+import { act, render } from "../../../../test/render";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
   DraftId,
@@ -29,10 +32,17 @@ import { useHandleNewThread } from "../../../hooks/useHandleNewThread";
 import { __setClientSettingsForTests, getClientSettings } from "../../../hooks/useSettings";
 import { useThreadRouteTarget } from "../../../hooks/useThreadRouteTarget";
 import { readLocalApi } from "../../../localApi";
-import { useProjects, useQuietThreadShells, useServerConfigs } from "../../../state/entities";
+import { useConnectedEnvironmentIds } from "../../../state/environments";
+import {
+  readThreadShell,
+  useProjects,
+  useQuietThreadShells,
+  useServerConfigs,
+} from "../../../state/entities";
 import { makeThreadFixture } from "../../../test-fixtures";
 import { useThreadSelectionStore } from "../../../threadSelectionStore";
 import type { Project } from "../../../types";
+import { dropThreadContext, moveThreadContextDrag } from "../../chat/threadContextDrag";
 import Sidebar from "../../Sidebar";
 import { SidebarProvider } from "../../ui/sidebar";
 import { CALM_OTHER_EXPANDED_KEY } from "./useForkCalmSidebar";
@@ -47,6 +57,46 @@ vi.mock(import("./threadRolesAtom"), () => ({
   forkAssistantOnAtom: Atom.make(new Set(["local"])) as never,
 }));
 vi.mock("../../../state/entities", { spy: true });
+vi.mock("../../chat/threadContextDrag", { spy: true });
+vi.mock("../../../state/environments", { spy: true });
+// A row drags only where the session may operate threads; the drag tests turn it on.
+const operate = { granted: false };
+vi.mock(import("../../../state/session"), async (original) => {
+  const real = await original();
+  return {
+    ...real,
+    useEnvironmentScope: (...args: Parameters<typeof real.useEnvironmentScope>) => {
+      const granted = real.useEnvironmentScope(...args);
+      return operate.granted || granted;
+    },
+  };
+});
+// Every reorder or pin a drop in the list would save goes through this spy (the drag tests read it).
+const listSaves = vi.fn();
+vi.mock(import("../../../hooks/useThreadActions"), async (original) => {
+  const real = await original();
+  return {
+    ...real,
+    useThreadActions: () => {
+      const actions = real.useThreadActions();
+      return {
+        ...actions,
+        reorderPinnedThread: (...args: Parameters<typeof actions.reorderPinnedThread>) => {
+          listSaves("reorderPinnedThread", ...args);
+          return actions.reorderPinnedThread(...args);
+        },
+        reorderActiveThread: (...args: Parameters<typeof actions.reorderActiveThread>) => {
+          listSaves("reorderActiveThread", ...args);
+          return actions.reorderActiveThread(...args);
+        },
+        pinThread: (...args: Parameters<typeof actions.pinThread>) => {
+          listSaves("pinThread", ...args);
+          return actions.pinThread(...args);
+        },
+      };
+    },
+  };
+});
 vi.mock("../../../hooks/useHandleNewThread", { spy: true });
 vi.mock("../../../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("../../../localApi", { spy: true });
@@ -62,6 +112,25 @@ vi.mock(import("../../../state/server"), async (original) => {
   ]);
   return { ...(await original()), primaryServerKeybindingsAtom: OwnAtom.make(keybindings) };
 });
+// Claude on the machine, so a row can show its provider's logo (a test id stands for the drawing).
+vi.mock(import("../../../state/presentation"), async (original) => {
+  const { Atom: OwnAtom } = await import("effect/reactivity");
+  const actual = await original();
+  const claude = { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, models: [] };
+  const config = { environment: { capabilities: {} } };
+  return {
+    ...actual,
+    environmentPresentations: {
+      ...actual.environmentPresentations,
+      serverConfigsAtom: OwnAtom.make(new Map([["local", config]])) as never,
+      providersByEnvironmentAtom: OwnAtom.make(new Map([["local", [claude]]])) as never,
+    },
+  };
+});
+vi.mock(import("../../chat/ProviderInstanceIcon"), async (original) => ({
+  ...(await original()),
+  ProviderInstanceIcon: (() => <i data-testid="provider-logo" />) as never,
+}));
 vi.mock("../../../commandPaletteBus", () => ({
   openCommandPalette: vi.fn(),
   isCommandPaletteOpen: () => false,
@@ -96,17 +165,27 @@ const keyOf = (shell: EnvironmentThreadShell) =>
   scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id));
 
 /** The real sidebar with calm on; `worker` (no role) is the open thread, so it stays listed. */
-async function renderCalmSidebar(threads: ReadonlyArray<EnvironmentThreadShell>) {
+async function renderCalmSidebar(
+  threads: ReadonlyArray<EnvironmentThreadShell>,
+  over: {
+    readonly settings?: Partial<ClientSettings>;
+    readonly projects?: ReadonlyArray<Project>;
+  } = {},
+) {
   const stack = new DisposableStack();
   const previousSettings = getClientSettings();
   stack.defer(() => __setClientSettingsForTests(previousSettings));
-  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, calmSidebarEnabled: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    calmSidebarEnabled: true,
+    ...over.settings,
+  });
   localStorage.removeItem(CALM_OTHER_EXPANDED_KEY);
   const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   stack.defer(() => platform.mockRestore());
   const show = vi.fn().mockResolvedValue(null);
   vi.mocked(readLocalApi).mockReturnValue({ contextMenu: { show } } as unknown as LocalApi);
-  vi.mocked(useProjects).mockReturnValue([webProject]);
+  vi.mocked(useProjects).mockReturnValue([...(over.projects ?? [webProject])]);
   vi.mocked(useQuietThreadShells).mockReturnValue([...threads]);
   vi.mocked(useServerConfigs).mockReturnValue(
     new Map([
@@ -259,6 +338,50 @@ describe("calm role rows in the sidebar's own order", () => {
     expect(settle?.label).toBe("Settle (2)");
   });
 
+  // Fork issue 1597: the assistant's card started with its Scratch project and ended with Claude's
+  // logo, so it read as a "No project" folder holding a working thread.
+  it("a kept assistant that never ran is on top with its face, with no project and no provider logo", async () => {
+    using _drafts = emptyDraftStore();
+    const scratch = ProjectId.make("scratch");
+    // As the keeper makes it: in Scratch, on Claude, with no run.
+    const claude = { providerInstanceId: ProviderInstanceId.make("claudeAgent") };
+    const made = thread("assistant", { projectId: scratch, ...claude });
+    const worker = thread("worker", claude);
+    await using sidebar = await renderCalmSidebar([worker, made], {
+      settings: {
+        calmSidebarEnabled: false,
+        boringSidebarEnabled: true,
+        boringSidebarMultilineRows: true,
+      },
+      // Its own folder: in web's, it would be grouped with web and its rows named "web".
+      projects: [
+        webProject,
+        {
+          ...webProject,
+          id: scratch,
+          title: "No project",
+          workspaceRoot: "/scratch",
+          isScratch: true,
+        },
+      ],
+    });
+    const { container } = sidebar.screen;
+    const rowOf = (shell: EnvironmentThreadShell) =>
+      container.querySelector<HTMLElement>(`[data-sidebar-row="${keyOf(shell)}"]`);
+    await vi.waitFor(() => expect(rowOf(made)).not.toBeNull());
+    const row = rowOf(made)!;
+    const face = container.querySelector('[data-testid="fork-assistant-face"]')!;
+    const logo = '[data-testid="provider-logo"]';
+    const FOLLOWS = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(face.compareDocumentPosition(row) & FOLLOWS).toBe(FOLLOWS);
+    expect(row.compareDocumentPosition(rowOf(worker)!) & FOLLOWS).toBe(FOLLOWS);
+    expect(container.textContent).not.toContain("No project");
+    expect(row.getAttribute("aria-label")).toBe("Thread assistant");
+    // Another row on Claude still has the logo, so its absence here is the assistant's own look.
+    expect(rowOf(worker)!.querySelector(logo)).not.toBeNull();
+    expect(row.querySelector(logo)).toBeNull();
+  });
+
   it("a settled role row's menu offers Un-settle, and a snoozed one's offers Wake", async () => {
     using _drafts = emptyDraftStore();
     const settledLead = thread("lead", {
@@ -281,5 +404,121 @@ describe("calm role rows in the sidebar's own order", () => {
     await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(2));
     expect(ids()).toContain("unsnooze");
     expect(ids()).not.toContain("snooze");
+  });
+});
+
+const pointer = (type: string, x: number, y: number) =>
+  new PointerEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    pointerId: 1,
+    isPrimary: true,
+    button: 0,
+    buttons: type === "pointerup" ? 0 : 1,
+    clientX: x,
+    clientY: y,
+  });
+
+/**
+ * Lets rows drag (the session may operate threads, `local` is connected) for one test. The
+ * thread store holds `shells`, as it holds every listed thread in the app: the context ghost
+ * reads the dragged row's title from it.
+ */
+function allowDrags(shells: ReadonlyArray<EnvironmentThreadShell>): Disposable {
+  operate.granted = true;
+  const connected = vi.mocked(useConnectedEnvironmentIds).mockReturnValue([local]);
+  const byKey = new Map(shells.map((shell) => [keyOf(shell), shell] as const));
+  const find = (ref: Parameters<typeof readThreadShell>[0]) =>
+    byKey.get(scopedThreadKey(ref)) ?? null;
+  const stored = vi.mocked(readThreadShell).mockImplementation(find);
+  vi.mocked(moveThreadContextDrag).mockClear();
+  vi.mocked(dropThreadContext).mockClear();
+  listSaves.mockClear();
+  return {
+    [Symbol.dispose]: () => {
+      operate.granted = false;
+      connected.mockRestore();
+      stored.mockRestore();
+    },
+  };
+}
+
+const OUTSIDE = { x: -100, y: 100 };
+
+/**
+ * Presses the row that shows `title`, moves past the drag distance and out of the list (left of
+ * it), until the context ghost follows. The shift guard drops a press on a row that appeared in
+ * the last 500 ms, so a press that did not take is released and tried again.
+ */
+async function dragOut(
+  screen: { getByText: (text: string) => { first: () => { element: () => Element } } },
+  title: string,
+) {
+  const row = screen.getByText(title).first().element();
+  const bounds = row.getBoundingClientRect();
+  await vi.waitFor(
+    async () => {
+      await act(() => {
+        document.dispatchEvent(pointer("pointerup", OUTSIDE.x, OUTSIDE.y));
+        row.dispatchEvent(pointer("pointerdown", bounds.x + 10, bounds.y + 5));
+        document.dispatchEvent(pointer("pointermove", bounds.x + 10, bounds.y + 25));
+        document.dispatchEvent(pointer("pointermove", OUTSIDE.x, OUTSIDE.y));
+      });
+      expect(moveThreadContextDrag).toHaveBeenCalled();
+    },
+    { timeout: 4000 },
+  );
+  return bounds;
+}
+
+describe("dragging a role row", () => {
+  it("a role row drags out of the list to the composer as thread context, like other rows", async () => {
+    using _drafts = emptyDraftStore();
+    using _drags = allowDrags([ASSISTANT, LEAD, WORKER]);
+    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
+    const { screen } = sidebar;
+    await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
+    using _release = {
+      [Symbol.dispose]: () => document.dispatchEvent(pointer("pointerup", OUTSIDE.x, OUTSIDE.y)),
+    };
+    // Out of the list the context ghost follows the pointer with the row's title.
+    await dragOut(screen, "Thread assistant");
+    expect(moveThreadContextDrag).toHaveBeenLastCalledWith(OUTSIDE, {
+      title: "Thread assistant",
+      count: 1,
+    });
+    await act(() => document.dispatchEvent(pointer("pointerup", OUTSIDE.x, OUTSIDE.y)));
+    await vi.waitFor(() =>
+      expect(dropThreadContext).toHaveBeenCalledWith(OUTSIDE, [
+        scopeThreadRef(local, ASSISTANT.id),
+      ]),
+    );
+  });
+
+  it("inside the list a role row keeps its place: it drops nowhere, as a folder row", async () => {
+    using _drafts = emptyDraftStore();
+    using _drags = allowDrags([ASSISTANT, LEAD, WORKER]);
+    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
+    const { screen } = sidebar;
+    await expect.element(screen.getByText("Thread lead").first()).toBeInTheDocument();
+    using _release = {
+      [Symbol.dispose]: () => document.dispatchEvent(pointer("pointerup", OUTSIDE.x, OUTSIDE.y)),
+    };
+    // The press started a drag: out of the list the row is picked up for the composer...
+    const bounds = await dragOut(screen, "Thread lead");
+    // The row's sortable root, which a drag in the list moves with the pointer.
+    const item = () =>
+      screen.container.querySelector<HTMLElement>(`[data-thread-item="${keyOf(LEAD)}"]`);
+    // ...and back inside the list it does not follow the pointer or lift, so nothing drops there.
+    await act(() => document.dispatchEvent(pointer("pointermove", bounds.x + 10, bounds.y + 60)));
+    await act(() => document.dispatchEvent(pointer("pointermove", bounds.x + 10, bounds.y + 70)));
+    await vi.waitFor(() => {
+      expect(item()?.style.transform ?? "").toBe("");
+      expect(item()?.className).not.toContain("z-20");
+    });
+    await act(() => document.dispatchEvent(pointer("pointerup", bounds.x + 10, bounds.y + 60)));
+    expect(dropThreadContext).not.toHaveBeenCalled();
+    // Nor is the drop saved as a reorder or a pin.
+    expect(listSaves).not.toHaveBeenCalled();
   });
 });

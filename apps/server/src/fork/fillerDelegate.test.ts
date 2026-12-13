@@ -21,6 +21,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -31,6 +32,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -55,6 +57,7 @@ import { ServerActivation } from "../serverActivation.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
 
 const parentId = ThreadId.make("thread:filler-parent");
 const parent = { threadId: parentId, providerInstanceId: ProviderInstanceId.make("claudeAgent") };
@@ -356,6 +359,8 @@ interface Store {
   wakeFailsLate?: boolean;
   /** Runs inside each delegate_task call, before its answer. */
   during?: Effect.Effect<void>;
+  /** The tasks run on a linked machine: the filler's own start needs no active run there. */
+  linked?: boolean;
   /** delegate_task refuses with this code even under a run. */
   refuse?: string;
   /** Tasks delegate_task started, by request id (their ids derived as the server derives them). */
@@ -512,7 +517,9 @@ const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
         : ({ content: [], structuredContent: answer } as never);
     }
     store.calls.push(request.arguments);
-    const code = store.shell?.activeRunId == null ? "parent_not_active" : store.refuse;
+    const underEndedRun = store.linked === true && (yield* FillerParentRun.FillerStart);
+    const code =
+      store.shell?.activeRunId == null && !underEndedRun ? "parent_not_active" : store.refuse;
     if (code !== undefined) {
       // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
       return {
@@ -662,6 +669,27 @@ describe("a machine's memory from its t3_environment_read answer", () => {
       } as unknown as McpSchema.CallToolResult),
     ).toEqual({ environmentId: "e", error: "capability_denied" });
   });
+
+  it.effect("carries how long the read over the link took, a failed read too", () =>
+    Effect.gen(function* () {
+      const slow = (ms: number, machine: FillerDelegate.MachineMemory) =>
+        Effect.as(Effect.sleep(Duration.millis(ms)), machine);
+      const read = FillerDelegate.timedMemoryRead((_parent, environment) =>
+        environment === "e"
+          ? slow(1250, { environmentId: "e", availableMb: 6000 })
+          : slow(3000, { environmentId: environment, error: "no answer in 3 seconds" }),
+      );
+      const parent = {} as FillerDelegate.FillerParent;
+      const both = yield* Effect.forkChild(
+        Effect.all([read(parent, "e"), read(parent, "far")], { concurrency: "unbounded" }),
+      );
+      yield* TestClock.adjust(Duration.seconds(3));
+      expect(yield* Fiber.join(both)).toEqual([
+        { environmentId: "e", availableMb: 6000, readMs: 1250 },
+        { environmentId: "far", error: "no answer in 3 seconds", readMs: 3000 },
+      ]);
+    }),
+  );
 });
 
 // One source: the answer as the MCP server really writes it. delegate_task's refusals are "return"-mode failures,
@@ -815,6 +843,29 @@ describe("the slot filler routes in the server's router", () => {
         expect(store.tasks?.size).toBe(1);
         // Looked up first: delegate_task is not asked again.
         expect(store.calls).toHaveLength(calls);
+      }),
+    ),
+  );
+
+  it.effect("a linked start and its repeat under an idle parent send the parent nothing", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          linked: true,
+          refuse: "orchestration_error",
+        };
+        const server = yield* serve(store);
+        // An older filler still sends a text for the parent.
+        const body = { ...input, wake: "[slot filler] About to start" };
+        expect((yield* server.post(operate, body)).status).toBe(409);
+        delete store.refuse;
+        expect((yield* server.post(operate, body)).status).toBe(200);
+        expect((yield* server.post(operate, body)).status).toBe(200);
+        expect(store.tasks?.size).toBe(1);
+        expect(store.dispatched).toEqual([]);
       }),
     ),
   );
@@ -1165,8 +1216,9 @@ describe("the slot filler routes in the server's router", () => {
               pressure: "none",
               labels: ["os:macos", "github-scope:workflow"],
               sampledAt: 1700000000000,
+              readMs: expect.any(Number),
             },
-            { environmentId: "env-gone", error: "unreachable" },
+            { environmentId: "env-gone", error: "unreachable", readMs: expect.any(Number) },
           ],
         });
         // a read starts nothing and needs no run of the parent
