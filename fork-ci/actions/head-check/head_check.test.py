@@ -1471,6 +1471,7 @@ class PathRulesBare(PathRules):
 
 # --- findings and rounds (#99, #100): the lens comments' blocker and major lines and how many rounds they read -----
 OLD = ['d4' * 20, 'e5' * 20, 'f6' * 20, '07' * 20]   # heads earlier rounds read (gone from the branch now)
+FIX = 'major: fixed in the next round'   # a round with a major: the read after it is a fix round (issue #100)
 
 
 class FindingsAndRounds(unittest.TestCase):
@@ -1539,7 +1540,7 @@ class FindingsAndRounds(unittest.TestCase):
 
     def test_the_approach_lens_is_required_from_round_three(self):
         base, head = self.pair()
-        rounds = [self.said('code', OLD[0]), self.said('code', OLD[1])]
+        rounds = [self.said('code', OLD[0], FIX), self.said('code', OLD[1], FIX)]
         self.assertEqual(self.check(base, head, comments=rounds[:1] + [self.said('code', head)])[0], 0)
         code, out = self.check(base, head, comments=rounds + [self.said('code', head)])
         self.assertEqual(code, 1, out)
@@ -1550,7 +1551,7 @@ class FindingsAndRounds(unittest.TestCase):
 
     def test_past_the_cap_it_stops_and_only_a_persons_override_passes(self):   # #100
         base, head = self.pair()
-        five = [self.said('code', sha) for sha in OLD] + [self.said('code', head), self.said('approach', head)]
+        five = [self.said('code', sha, FIX) for sha in OLD] + [self.said('code', head), self.said('approach', head)]
         code, out = self.check(base, head, comments=five)
         self.assertEqual(code, 1, out)
         self.assertIn('review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides', out)
@@ -1559,7 +1560,7 @@ class FindingsAndRounds(unittest.TestCase):
         self.assertIn('the owner decides it, not an override (review.override_authors lists no one', out)
         self.assertNotIn('override comment `', out)   # never tells an agent to write one (#1287)
         base, head = self.pair(override_authors=['owner'])
-        five = [self.said('code', sha) for sha in OLD] + [self.said('code', head)]   # no approach lens at all
+        five = [self.said('code', sha, FIX) for sha in OLD] + [self.said('code', head)]   # no approach lens at all
         code, out = self.check(base, head, comments=five)
         self.assertEqual(code, 1, out)
         self.assertIn('an override comment `tool ready --head <head sha>: <why>` for this head by owner', out)
@@ -1637,7 +1638,7 @@ class FindingsAndRounds(unittest.TestCase):
         h2 = self.w.commit(tree, [h1])   # the fix: round 2
         base2 = self.w.commit(base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, 'docs/d.md': 'd\n'}), [base])
         h3 = self.w.merge(h2, base2)   # the queue merges the base in: the same change, no round
-        reads = [self.said('code', h1), self.said('code r2', h2), self.said('code', h3)]
+        reads = [self.said('code', h1, FIX), self.said('code r2', h2, FIX), self.said('code', h3)]
         code, out = self.check(base2, h3, comments=reads)
         self.assertEqual(code, 0, out)   # round 3 would need the approach lens
         self.assertIn('round 2 of 4; no blocker or major open', out)
@@ -1661,7 +1662,7 @@ class FindingsAndRounds(unittest.TestCase):
         h2 = self.w.commit(tree(*app[:4], ' 1x', *app[5:7], 'END'), [h1])   # the fix: round 2
         base2 = self.w.commit(tree('new', 'top', 'MID', *app[2:]), [base])   # other lines of the same file
         h3 = self.w.merge(h2, base2)   # line numbers, `index` blobs and the hunk's function name (MID) all move
-        reads = [self.said('code', h1), self.said('code r2', h2), self.said('code', h3)]
+        reads = [self.said('code', h1, FIX), self.said('code r2', h2, FIX), self.said('code', h3)]
         code, out = self.check(base2, h3, comments=reads)
         self.assertEqual(code, 0, out)
         self.assertIn('round 2 of 4; no blocker or major open', out)
@@ -1675,7 +1676,7 @@ class FindingsAndRounds(unittest.TestCase):
         cfg = review_cfg('enforce')
         h1, h2 = (self.w.commit(base_files(cfg_raw=cfg, **{**PROMPTS, **self.STORE, 'src/app.bin': blob}), [base])
                   for blob in ('\0one\n', '\0two\n'))
-        code, out = self.check(base, h2, comments=[self.said('code', h1), self.said('code', h2)])
+        code, out = self.check(base, h2, comments=[self.said('code', h1, FIX), self.said('code', h2)])
         self.assertEqual(code, 0, out)
         self.assertIn('round 2 of 4', out)
 
@@ -1693,7 +1694,7 @@ class FindingsAndRounds(unittest.TestCase):
 
     def test_a_short_sha_read_still_counts_a_round(self):   # old state: a lens that wrote 12 characters
         base, head = self.pair()
-        short = self.said('code', OLD[0][:12])
+        short = self.said('code', OLD[0][:12], FIX)
         code, out = self.check(base, head, comments=[short, self.said('code', head)])
         self.assertEqual(code, 0, out)
         self.assertIn('round 2 of 4', out)
@@ -1793,8 +1794,8 @@ class ForkConfigRules(unittest.TestCase):
         path = self.w.checkout(base, head)
         return run_cli(path, fake_gh((0, json.dumps(pr(comments, head=head)))), config_path=FORK_CONFIG_PATH)
 
-    def said(self, name, sha, *lines):
-        return FindingsAndRounds.said(self, name, sha, *lines)
+    def said(self, name, sha, *lines, **kw):
+        return FindingsAndRounds.said(self, name, sha, *lines, **kw)
 
     def override(self, sha, login='owner', what='read it myself'):   # OWNER association; listed only if `people` says
         return self.p.post(f"{FORK_RAW['override']['prefix']} {sha}: {what}", login=login)
@@ -1926,7 +1927,7 @@ class ForkConfigRules(unittest.TestCase):
     def test_a_writers_own_override_never_clears_a_last_round_major(self):   # #1287: the #1270 case, #99, #78
         base = self.pair()[0]
         read, head = self.fixed(base, 'apps/server/src/x.ts')
-        major = [self.said('code', read), self.said('code r2', head, 'major: two writers race')]   # round 2 of 2
+        major = [self.said('code', read, FIX), self.said('code r2', head, 'major: two writers race')]   # round 2 of 2
         code, out = self.check(base, head, major)
         self.assertEqual(code, 1, out)
         self.assertIn('this is round 2 of 2: no more rounds; a person decides: close the pull request, or the owner '
@@ -1944,9 +1945,9 @@ class ForkConfigRules(unittest.TestCase):
             with self.subTest(people=people):
                 base = self.pair(people=people)[0]
                 read, head = self.fixed(base, 'apps/server/src/x.ts')
-                first = self.said('code', read)
+                first = self.said('code', read, FIX)
                 major = self.said('code r2', head, 'major: two writers race')
-                three = [self.said('code', OLD[0]), self.said('code r2', OLD[1]), self.said('code r3', head)]
+                three = [self.said('code', OLD[0], FIX), self.said('code r2', OLD[1], FIX), self.said('code r3', head)]
                 for login in (OWNER_LOGIN, 'owner', 'agent-login'):
                     code, out = self.check(base, head, [first, major, self.override(head, login)])
                     self.assertEqual(code, 1, out)
@@ -1988,12 +1989,12 @@ class ForkConfigRules(unittest.TestCase):
     def test_no_round_needs_the_approach_lens_and_round_three_is_past_the_cap(self):   # #100, cap of 2 (2026-11-16)
         base, head = self.pair()
         self.assertEqual(self.check(base, head, [self.said('code', head)])[0], 0)
-        two = [self.said('code', OLD[0]), self.said('code r2', head)]
+        two = [self.said('code', OLD[0], FIX), self.said('code r2', head)]
         code, out = self.check(base, head, two)
         self.assertEqual(code, 0, out)
         self.assertIn('round 2 of 2; no blocker or major open', out)
         self.assertNotIn('approach lens', out)
-        three = [self.said('code', OLD[0]), self.said('code r2', OLD[1]), self.said('code r3', head)]
+        three = [self.said('code', OLD[0], FIX), self.said('code r2', OLD[1], FIX), self.said('code r3', head)]
         code, out = self.check(base, head, three)
         self.assertEqual(code, 1, out)
         self.assertIn('review round 3 is past the cap of 2 rounds (issue #100)', out)
@@ -2013,10 +2014,69 @@ class ForkConfigRules(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('findings and rounds (shadow): they would have said: round 1 of 2; lens code reported a major',
                       out)
-        five = [self.said('code', sha) for sha in OLD] + [self.said('code', head)]
+        five = [self.said('code', sha, FIX) for sha in OLD] + [self.said('code', head)]
         code, out = self.check(base, head, five)
         self.assertEqual(code, 0, out)
         self.assertIn('findings and rounds (shadow): they would have said: round 5 of 2', out)
+
+
+    # Issue #100, fix rounds (2026-12-13): the cap counts fix rounds, not reads. A read counts when the round before it
+    # had a blocker or major; a confirm read or a merge-in check after a clean round is none. Each was held on main.
+    NO_MAJOR = ('blocker: none', 'major: none', 'minor: a name could be clearer')
+
+    def test_a_confirm_read_after_a_round_with_only_minors_is_no_round(self):   # #1913's shape, its round 3 clean
+        base = self.pair()[0]
+        read, head = self.fixed(base, 'apps/server/src/x.ts')
+        confirm = self.w.commit({**self.tree, 'apps/server/src/x.ts': lines(30, ['z'], 3)}, [head])
+        reads = [self.said('code', read, FIX), self.said('code', head, *self.NO_MAJOR), self.said('code', confirm)]
+        code, out = self.check(base, confirm, reads)
+        self.assertEqual(code, 0, out)
+        self.assertIn('round 2 of 2 (3 reads: a read after a round with no blocker or major is no round); no blocker '
+                      'or major open', out)
+        code, out = self.check(base, confirm, reads + [self.said('code', confirm)])   # runs again: the same verdict
+        self.assertEqual(code, 0, out)
+
+    def test_a_third_fix_round_still_holds(self):   # round 2 had a major: the read after it is a second fix round
+        base = self.pair()[0]
+        read, head = self.fixed(base, 'apps/server/src/x.ts')
+        confirm = self.w.commit({**self.tree, 'apps/server/src/x.ts': lines(30, ['z'], 3)}, [head])
+        reads = [self.said('code', read, FIX), self.said('code', head, 'blocker: none', 'major: the fix broke y'),
+                 self.said('code', confirm)]
+        code, out = self.check(base, confirm, reads)
+        self.assertEqual(code, 1, out)
+        self.assertIn('review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides', out)
+        code, out = self.check(base, confirm, reads + [self.override(confirm, OWNER_LOGIN)])   # no person's override
+        self.assertEqual(code, 1, out)
+
+    def test_a_merge_in_check_after_a_clean_fix_round_is_no_round(self):   # #1894, #1841: main merged in by hand
+        base = self.pair()[0]
+        read, head = self.fixed(base, 'apps/server/src/x.ts')
+        base2 = self.w.commit({**self.tree, 'apps/server/src/x.ts': lines(30, ['main'], 3)}, [base])   # a conflict
+        merged = self.w.merge(head, base2, files={**self.tree, 'apps/server/src/x.ts': lines(30, ['main y'], 3)})
+        reads = [self.said('code', read, FIX), self.said('code', head), self.said('code', merged)]
+        code, out = self.check(base2, merged, reads)
+        self.assertEqual(code, 0, out)   # the resolution changes the own diff: a read of its own, no fix round
+        self.assertIn('round 2 of 2 (3 reads:', out)
+        # The same merge after a round with a major is a fix round: git cannot tell a resolution from a fix.
+        held = [self.said('code', read, FIX), self.said('code', head, 'blocker: none', 'major: still racy'),
+                self.said('code', merged)]
+        code, out = self.check(base2, merged, held)
+        self.assertEqual(code, 1, out)
+        self.assertIn('review round 3 is past the cap of 2 rounds', out)
+
+    def test_old_reports_without_a_findings_section_count_every_round_as_before(self):   # old state
+        base = self.pair()[0]
+        read, head = self.fixed(base, 'apps/server/src/x.ts')
+        confirm = self.w.commit({**self.tree, 'apps/server/src/x.ts': lines(30, ['z'], 3)}, [head])
+        old = [self.said('code', read, 'Looks fine to me.'), self.said('code', head, 'LGTM')]
+        code, out = self.check(base, confirm, old + [self.said('code', confirm)])
+        self.assertEqual(code, 1, out)   # their findings cannot be read, so each read after them counts
+        self.assertIn('review round 3 is past the cap of 2 rounds', out)
+        edited = [self.said('code', read, *self.NO_MAJOR, edited=True), self.said('code', head, hidden=True)]
+        code, out = self.check(base, confirm, edited + [self.said('code', confirm)])
+        self.assertEqual(code, 1, out)   # an edited or hidden report's findings are not read either
+        self.assertIn('review round 3 is past the cap of 2 rounds', out)
+        self.assertEqual(self.check(base, confirm, [])[0], 1)   # no lens: round 0, and the code lens is missing
 
 
 class ForkConfigRulesBare(ForkConfigRules):
