@@ -13,6 +13,26 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue: a rebased head keeps auto-merge on; a stuck GitHub call no longer leaves it off
+
+The queue and head-check now share one answer for "does this head still carry the review" (`pr_queue.carries`).
+Before, the queue accepted only a head that merged the base in, so a head that head-check passed as the read change
+rebased (a stacked parent that squash-merged) had auto-merge turned off at the next base move and left off. A `gh`
+call that gives no answer within its time (exit 124) on a disarm, update or arm is now read back: the queue goes on
+from what GitHub shows, keeps its plan when that is unknown, and never drops the plan or leaves auto-merge off because
+a clock ran out.
+
+**Upgrade**: re-arm by hand any pull request an older pin left off with "not the change read" although head-check
+passed it.
+
+### head-check: `time-limit` input
+
+A new `time-limit` input (seconds, default `0`: none) bounds the fetch of a read commit and the rebased-change search,
+so the check ends with a reason before the job's `timeout-minutes` kills it.
+
+**Upgrade**: a caller whose job has a `timeout-minutes` cap passes `time-limit` (that cap less a margin, such as `540`
+for 11 minutes).
+
 ### check-record: `write` and `plan` create the folder of `--out`
 
 Before, an `--out` in a folder nothing had made yet (such as `$RUNNER_TEMP/check-record/record.json`) failed the step

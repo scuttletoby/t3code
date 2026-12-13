@@ -27,11 +27,14 @@ on neither. For the PR it updates (head H1):
   3. The PR is read again: armed again (or closed) since the disarm, it is not updated and STATE stays, so the next
      run decides from what GitHub shows then (a person's arm, or GitHub showing the disarm late). Then
      `gh pr update-branch`, and wait until the head moves (at most wait_seconds).
-  4. Auto-merge back ON with --match-head-commit H2 only if H2 holds exactly R's change on top of the base (holds()).
+  4. Auto-merge back ON with --match-head-commit H2 only if H2 carries exactly R's change on top of the base
+     (carries(): R merged with the base, or R's change rebased onto it; head-check gives the same answer).
      GitHub can refuse that only because the new head's required checks have not started yet: then, and only then,
      the same arm is tried again for at most wait_seconds (arm). Anything else (a push after the lenses, a conflict
-     resolution, any gh or git error): it stays OFF with a comment that it needs a lens read and the ready command.
-     No new head in time: STATE stays, the next run checks it.
+     resolution, a refusal GitHub stands by, a git error): it stays OFF with a comment that it needs a lens read and
+     the ready command. A write gh reports as failed or that gave no answer (GH_SECONDS) is read back first: GitHub
+     applied it, the queue goes on; still unknown, STATE stays and the next run finishes it. No new head in time:
+     STATE stays, the next run checks it.
 A PR already up to date never reaches these steps: the project's head_check (required) covers its head.
 Stopped half-way, the next run finishes that PR first from STATE (recover), against the review and the base as GitHub
 shows them then, and touches no other PR until it has re-armed it or said on it why not: a PR is never OFF and silent.
@@ -214,12 +217,14 @@ CHECK_NOT_DONE_RE = re.compile(r'required status checks?\b(?:"[^"\n]*"|[^."\n])*
                                r'(?:queued|in progress|expected|pending)\b', re.I)
 
 
-def merge_tree(git, p, side, **kw):
+def merge_tree(git, p, side, merge_base=None, **kw):
     """git's merge of the commits `p` and `side`: exit 0 and the tree's name when clean. As GitHub's update branch
     merges (measured, issue 924): a file added in a folder the other side renamed stays where it was added, so no
     directory rename follows it (git's default would call it a conflict, `true` would move it). head-check's merged
-    config check merges with it too (issue 1033), so the queue and the gate merge one way. `kw` goes to `git`."""
-    return git('-c', 'merge.directoryRenames=false', 'merge-tree', '--write-tree', p, side, **kw)
+    config check merges with it too (issue 1033), so the queue and the gate merge one way. `merge_base`: merge with
+    that commit as the base instead of git's own (rebased). `kw` goes to `git`."""
+    mb = (f'--merge-base={merge_base}',) if merge_base else ()
+    return git('-c', 'merge.directoryRenames=false', 'merge-tree', '--write-tree', *mb, p, side, **kw)
 
 
 def holds(git, head, read, depth=UPDATES, base='refs/queue/base', merge=None):
@@ -260,6 +265,73 @@ def _holds(git, head, read, depth, base, merge):
             if m.returncode == 0 and tree and m.stdout.split()[:1] == [tree]:
                 return True
     return False
+
+
+REBASE_COMMITS = 100   # rebased() tries at most this many commits of the read change; more: not the same change
+
+
+def carries(git, head, read, base, merge=None, until=None):
+    """Does `head` still carry the change its review read at `read`, on `base`? The one answer the queue (step 4:
+    Queue.same_change) and head-check (same_change) both give, so the two never disagree on a head: a head the gate
+    passes that the queue would not re-arm after an update leaves auto-merge OFF and stalls the merge conveyor.
+    None: no. Else (how, start): 'read' (head is read), 'merged' (holds: read merged with the base, also by queue
+    updates) or 'rebased' (rebased: `start` is the commit after which read's own change starts). `git` and `merge` as
+    holds(); `merge` also takes merge_base=. `until`: a time.monotonic() after which rebased() tries no more commits (a
+    caller's job limit; None: none): no then, and the caller says why."""
+    if head == read:
+        return 'read', None
+    if holds(git, head, read, UPDATES, base, merge):
+        return 'merged', None
+    start = rebased(git, base, head, read, merge, until)
+    return ('rebased', start) if start else None
+
+
+def rebased(git, base, head, read, merge=None, until=None):
+    """The commit X where `read`'s own change starts when `head` is that change rebased onto `base`, else None (owner
+    12-13: a rebase that gives a new commit must not hold a pull request). X is read's merge base with `base`, or a
+    commit on read's first-parent line that `base` does not reach (a stacked parent's commit that squash-merged since)
+    whose whole change is in `base` already: merging X into base gives base's tree. head is that change when what it
+    lands on base (`git merge-tree base head`) is byte for byte what read's commits after X land there (`git
+    merge-tree --merge-base X base read`), both clean. So a hunk the read change does not hold, a hunk dropped that the
+    base does not hold, or a conflict resolved another way is never the same change. Exact trees, no patch-id: patch-id
+    ignores whitespace, which changes Python. More than one merge base, more than REBASE_COMMITS commits, git output
+    that is not UTF-8, a failed git call or time.monotonic() past `until`: None (unknown is not the same change).
+    Writes only git objects. `git`, `merge`: as holds()."""
+    if merge is None:
+        def merge(p, side, merge_base=None):
+            return merge_tree(git, p, side, merge_base)
+    try:
+        return _rebased(git, base, head, read, merge, until)
+    except UnicodeDecodeError:
+        return None
+
+
+def _merged(merge, p, side, merge_base=None):
+    """The tree of merge's clean merge, or None on a conflict or error."""
+    r = merge(p, side, merge_base=merge_base) if merge_base else merge(p, side)
+    first = r.stdout.split('\n', 1)[0].strip() if r.returncode == 0 else ''
+    return first if SHA.fullmatch(first) else None
+
+
+def _rebased(git, base, head, read, merge, until):
+    lands = _merged(merge, base, head)
+    r = git('merge-base', '--all', base, read)
+    bases = r.stdout.split() if r.returncode == 0 else []
+    if lands is None or len(bases) != 1 or not SHA.fullmatch(bases[0]):
+        return None
+    r = git('rev-list', '--first-parent', f'--max-count={REBASE_COMMITS + 1}', read, '^' + base)
+    own = r.stdout.split() if r.returncode == 0 else []
+    if not own or len(own) > REBASE_COMMITS or not all(SHA.fullmatch(c) for c in own):
+        return None
+    base_tree = git('rev-parse', '--verify', '-q', base + '^{tree}').stdout.strip()
+    for start in bases + own[1:]:   # the merge base is in base; a later start must have landed there (base_tree)
+        if until is not None and time.monotonic() >= until:
+            return None
+        if _merged(merge, base, read, start) != lands:
+            continue
+        if start == bases[0] or (SHA.fullmatch(base_tree) and _merged(merge, base, start) == base_tree):
+            return start
+    return None
 
 
 class Changed(Exception):
@@ -656,10 +728,13 @@ def repo_page(link, page):
     return not any(urllib.parse.unquote(seg) in ('.', '..') for seg in path.split('/'))
 
 
-# A gh call that has not answered in this long is stuck (gh has no limit of its own): it ends as a failed call, so the
-# run decides nothing on it and the next run asks again, instead of holding the queue's one slot until the job's
-# limit (#1892). A working call takes seconds.
+# A gh call that has not answered in this long is stuck (gh has no limit of its own): it ends (exit STUCK) instead of
+# holding the queue's one slot until the job's limit (#1892). A working call takes seconds. The clock never decides an
+# outcome: a stuck read decides nothing (the next run asks again), and after a stuck or failed write (update-branch,
+# arm, disarm) the queue reads back what GitHub shows and goes on from that; still unknown, STATE stays and the next
+# run finishes it (owner 12-12: no fail-after-X).
 GH_SECONDS = 300
+STUCK = 124   # run_gh's exit for a call that gave no answer in GH_SECONDS: GitHub may or may not have applied it
 NOTIFY_OUTPUT = 4000   # characters of the command's output the run log shows
 NOTIFY_BUDGET = 300    # seconds all notify_command runs of one run may take together: so slow notices do not hold the queue
 
@@ -895,15 +970,16 @@ class Queue:
     @staticmethod
     def run_gh(token, a, which):
         """gh with exactly `token`; without one gh is not started (never the machine's own login). A call stuck for
-        GH_SECONDS is a failed call (exit 124)."""
+        GH_SECONDS ends with exit STUCK: GitHub may have applied a write, so its caller reads back."""
         if not token:
             return subprocess.CompletedProcess(['gh', *a], 1, '', f'pr_queue: no {which} token, so gh was not started')
         try:
             return subprocess.run(['gh', *a], text=True, capture_output=True, env=Queue.gh_env(token),
                                   timeout=GH_SECONDS)
         except subprocess.TimeoutExpired:
-            return subprocess.CompletedProcess(['gh', *a], 124, '', f'pr_queue: gh {" ".join(a[:2])} gave no answer in '
-                                                                    f'{GH_SECONDS} s (stuck): the next run asks again')
+            return subprocess.CompletedProcess(['gh', *a], STUCK, '', f'pr_queue: gh {" ".join(a[:2])} gave no answer '
+                                                                      f'in {GH_SECONDS} s (stuck): what GitHub did is '
+                                                                      'read back, or the next run asks again')
 
     def gh(self, *a):
         """A read, with the run's token (read-only: it can change nothing)."""
@@ -1219,7 +1295,7 @@ class Queue:
         return got
 
     def same_change(self, base, n, head, read):
-        """Step 4's check (holds) on GitHub's commits: True, False (any other content or a git error), or None when
+        """Step 4's check (carries: the head gate's own answer) on GitHub's commits: True, False (any other content or a git error), or None when
         nothing is known (nothing could be fetched, or the cache's objects are not GitHub's: the caller keeps STATE
         and tries again). Only full shas count.
 
@@ -1267,7 +1343,7 @@ class Queue:
         return None
 
     def holds_checked(self, head, read):
-        """holds() in a repository of its own (CACHE + MERGE_COPY, deleted before this returns) that holds only what
+        """carries() in a repository of its own (CACHE + MERGE_COPY, deleted before this returns) that holds only what
         this call copied out of the cache and hashed (Copy): every commit head, read and the base reach, and for each
         merge-tree the trees and blobs that merge can read, copied right before it. Should git still miss an object
         there, all of the merged commits' trees are copied and the merge is run once more; a merge git calls clean
@@ -1295,8 +1371,8 @@ class Queue:
                             copy.tree(copy.tree_of[arg[:-len('^{tree}')]])
                     return self.git(*a, repo=to, **kw)
 
-                def merge(p, side):
-                    bases = bases_of(git, p, side)
+                def merge(p, side, merge_base=None):
+                    bases = [merge_base] if merge_base else bases_of(git, p, side)
                     if bases is None:
                         print(f'::warning::pr-queue: {p[:12]} and {side[:12]} have more than {MERGE_BASES} merge '
                               'bases (with those of each pair of them): not merged, so the head is not taken as the '
@@ -1304,19 +1380,20 @@ class Queue:
                         return subprocess.CompletedProcess(['git', 'merge-tree'], 1, '', '')
                     roots = [copy.tree_of[c] for c in (p, side, *bases)]
                     copy.take_merged(roots)
-                    m = merge_tree(git, p, side)
+                    mb = (merge_base,) if merge_base else ()   # merge_tree's own signature when git picks the base
+                    m = merge_tree(git, p, side, *mb)
                     # A merge or a conflict says nothing on stderr. Anything else with a merge base: git stopped, or
                     # went on without an object (a git that cannot read a commit's tree merges it as an empty one).
                     if bases and (m.returncode not in (0, 1) or m.stderr.strip()):
                         for root in roots:
                             copy.take_whole(root)
-                        m = merge_tree(git, p, side)
+                        m = merge_tree(git, p, side, *mb)
                     if m.returncode == 0 and m.stderr.strip():
                         print(f'::warning::pr-queue: git merge-tree of {p[:12]} and {side[:12]} called the merge clean '
                               f'and said {m.stderr.strip()[:300]!r}: not taken as a clean merge')
                         m.returncode = 1
                     return m
-                return holds(git, head, read, base=base, merge=merge)
+                return bool(carries(git, head, read, base, merge))
             finally:
                 copy.close()
         finally:
@@ -2102,6 +2179,9 @@ class Queue:
             print(f'#{n}: could not turn auto-merge off, so not updating: {r.stderr.strip()[:300]}')
             cur = self.view(n)   # gh may report an error for a change GitHub applied
             if cur and cur.get('state') == 'OPEN' and cur.get('autoMergeRequest'):
+                if r.returncode == STUCK:   # a stuck call may still land after this read: the next run looks again
+                    print(f'#{n}: still armed after a disarm that gave no answer: STATE stays, the next run looks again')
+                    return SILENT
                 return 1   # still armed: nothing changed
             if cur and cur.get('state') == 'OPEN':
                 return self.leave_unsure(n)
@@ -2129,7 +2209,16 @@ class Queue:
         u = self.gh_write('pr', 'update-branch', str(n), '--repo', self.repo)
         print(u.stdout.strip() or u.stderr.strip()[:300])
         if u.returncode != 0:
-            return self.leave_off(n, f'gh pr update-branch failed: {u.stderr.strip()[:200]}')
+            # gh's error, or no answer at all, need not mean GitHub did nothing: what GitHub shows decides
+            now = self.view(n)
+            moved = ((now or {}).get('headRefOid') or '').lower() not in ('', old)
+            if not moved and (now is None or u.returncode == STUCK):
+                print(f'#{n}: gh pr update-branch gave no clear answer and the head is not seen to move: STATE stays, '
+                      'the next run finishes it (re-arms the head if it still carries the read, or checks a new one)')
+                return SILENT
+            if not moved:
+                return self.leave_off(n, f'gh pr update-branch failed: {u.stderr.strip()[:200]}')
+            print(f'#{n}: gh pr update-branch reported an error, but GitHub shows a new head: checking it')
         head = self.new_head(n, old)
         if not head:   # GitHub may show the update late: the next run's recover() checks that head
             print(f'#{n}: the head did not move from {old[:12]} within {self.cfg.wait_seconds} s: STATE stays, the '
@@ -2142,12 +2231,30 @@ class Queue:
         if not same:
             return self.leave_off(n, f'the new head {head[:12]} is not exactly the change read at {read[:12]} merged '
                                      f'with {base} (a push after the lenses, or a conflict resolution?).')
-        r = self.arm(n, head)
-        if r.returncode != 0:
+        r, armed = self.arm_checked(n, head)
+        if armed is None:
+            print(f'#{n}: turning auto-merge back on for {head[:12]} gave no clear answer ({self.arm_failed(r)}): '
+                  'STATE stays, the next run finishes it')
+            return SILENT
+        if not armed:
             return self.leave_off(n, f'turning auto-merge back on for {head[:12]} failed: {self.arm_failed(r)}')
-        print(f'#{n}: updated to {head[:12]}, exactly the change read at {read[:12]} merged with {base}: auto-merge '
-              'back on for that head only')
+        print(f'#{n}: updated to {head[:12]}, exactly the change read at {read[:12]} on {base}: auto-merge back on '
+              'for that head only')
         return 0
+
+    def arm_checked(self, n, head):
+        """arm(), and when gh reported an error or gave no answer, what GitHub shows (it may have applied the arm):
+        (result, True) armed or not open any more (merged at once); (result, False) GitHub refused and shows it OFF;
+        (result, None) unknown: the call was stuck, or the PR cannot be read. Never OFF because a clock ran out."""
+        r = self.arm(n, head)
+        if r.returncode == 0:
+            return r, True
+        now = self.view(n)
+        if now is not None and (now.get('state') != 'OPEN' or now.get('autoMergeRequest')):
+            print(f'#{n}: gh reported an error turning auto-merge on ({r.stderr.strip()[:120]}), but GitHub shows it '
+                  'armed or not open: taken as done')
+            return r, True
+        return r, (None if now is None or r.returncode == STUCK else False)
 
     # --- STATE and a stopped run ------------------------------------------------------------------------------------
     def write_state(self, st):
@@ -2331,11 +2438,14 @@ class Queue:
             print(f'#{n}: {self.unknown}, so {head[:12]} was not checked: trying again next run, no other PR meanwhile')
             return self.tell_once(st, n, f'{self.unknown}, so it could not check {head[:12]}')
         elif same:
-            r = self.arm(n, head)
-            if r.returncode == 0:
+            r, armed = self.arm_checked(n, head)
+            if armed:
                 print(f'#{n}: an earlier run had turned auto-merge off; {head[:12]} is the change read at {read[:12]}: '
                       'auto-merge back on for that head only')
                 code = 0
+            elif armed is None:   # retried every run, said once on the PR; never OFF for a clock
+                return self.tell_once(st, n, f'turning auto-merge back on for {head[:12]} gave no clear answer from '
+                                             f'GitHub ({self.arm_failed(r)})')
             else:
                 code = self.leave_off(n, f'an earlier pr_queue run turned auto-merge off; turning it back on for '
                                          f'{head[:12]} (the change read at {read[:12]}) failed: {self.arm_failed(r)}')
