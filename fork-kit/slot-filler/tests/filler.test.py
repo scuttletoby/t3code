@@ -161,6 +161,7 @@ class FakeWorld:
         self.prs = {}           # n -> {'state', 'headRefOid', 'checks': [..]} (the config's repo, and any other)
         self.repos = {}         # another repo (owner/name) -> its own {n -> PR}, read only when gh names it
         self.unreadable = set() # repos gh's token cannot read
+        self.issues = {}        # n -> {'title', 'labels'}: the open issues
         self.gh_calls = []
         self.gh_down = False
         self.files_down = False   # gh cannot list a pull request's files
@@ -217,6 +218,13 @@ class FakeWorld:
         if len(args) > 1 and '/git/matching-refs/heads/recovery/' in args[1]:
             return list(self.refs)
         prs = self.prs_of(args)
+        if args[0] == 'issue':
+            rows = {n: {'number': n, 'title': i.get('title', f'Issue {n}'),
+                        'labels': [{'name': x} for x in i.get('labels', [])]} for n, i in self.issues.items()}
+            return list(rows.values()) if args[1] == 'list' else rows[int(args[2])]
+        if args[:2] == ['pr', 'list']:
+            return [{'number': n, 'title': p.get('title', ''), 'body': p.get('body', '')} for n, p in prs.items()
+                    if p['state'] == 'OPEN']
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
                 raise RuntimeError('gh: HTTP 502')
@@ -6786,6 +6794,235 @@ class RedCheck(unittest.TestCase):
                     self.assertNotEqual(r.returncode, 0, f'{test} still passes with {rule!r} broken')
                 finally:
                     shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FocusAndAreas(Base):
+    """fork issue #1858: the filler starts nothing outside the config's focus, and one area's work is one unit: one
+    pull request for its issues, one lens run for its ready lens items."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['areas'] = {'ci': {'paths': ['.github/**', 'tools/ci-*/*.py'], 'labels': ['area:ci']},
+                             'app': {'paths': ['src/**'], 'labels': ['area:app']}}
+
+    def held_ids(self):
+        d = os.path.join(self.q, 'held')
+        return sorted(n[:-5] for n in os.listdir(d)) if os.path.isdir(d) else []
+
+    def record(self, iid):
+        with open(os.path.join(self.q, 'started', iid + '.json')) as f:
+            return json.load(f)
+
+    def lines(self, text):
+        return [l for l in self.log_lines() if text in l]
+
+    def lens(self, iid, pr, **extra):
+        path = self.item(iid, kind='lens', lens='code', pr=pr, **extra)
+        self.write(f'briefs/{iid}.md', f'Part of {iid}.\n\nLens rules.\nBe strict.\n')
+        return path
+
+    # --- focus ---
+    def test_the_focus_holds_other_areas_once_and_lifting_it_releases_them(self):
+        self.cfg['focus'] = ['ci']
+        self.item('c1', area='ci')
+        self.item('a1', area='app', mtime=1000)
+        for _ in range(3):
+            self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), (['c1'], ['a1']))
+        self.assertEqual(len(self.lines('a1')), 1)
+        self.assertIn('held a1: area app is not in the focus (ci)', self.lines('a1')[0])
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('focus: ci; held outside it: a1', out.getvalue())
+        self.cfg['focus'] = []
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), (['a1', 'c1'], []))
+
+    def test_a_release_stopped_between_its_two_steps_is_finished_and_never_replaces_a_queue_item(self):
+        os.makedirs(os.path.join(self.q, 'held'))
+        for iid in ('half', 'other'):
+            path = self.item(iid, area='app', readyWhen={'type': 'pr-merged', 'pr': 7})
+            held = os.path.join(self.q, 'held', iid + '.json')
+            os.link(path, held) if iid == 'half' else self.write(f'queue/held/{iid}.json', '{"id": "other"}')
+        self.w.prs[7] = green()
+        self.run_filler()
+        self.assertEqual(self.held_ids(), ['other'])
+        self.assertTrue(self.lines('held/other.json stays held: the queue has another item with that id'))
+        self.assertEqual(sorted(os.path.basename(x) for x in sf.Filler(self.cfg, self.w).queue_files()),
+                         ['half.json', 'other.json'])
+
+    def test_an_item_without_an_area_is_judged_by_paths_or_labels_and_an_unknown_one_is_held(self):
+        self.cfg['focus'] = ['ci']
+        self.cfg['machines']['local'].update(maxAgents=9, maxWriters=9)
+        self.w.prs = {1: dict(green(), files=['.github/workflows/a/b.yml', 'README.md']),
+                      2: dict(green(), files=['tools/ci-x/run.py']),
+                      3: dict(green(), files=['tools/ci-x/deep/run.py']),          # `*` stays in one folder
+                      4: dict(green(), files=['src/a', 'src/b', '.github/c']),     # mostly the app
+                      5: dict(green(), files=['docs/a', 'docs/b', '.github/c'])}   # mostly no area
+        self.w.issues = {20: {'labels': ['AREA:CI']}, 21: {'labels': ['area:app', 'area:ci']}, 22: {'labels': ['x']}}
+        self.cfg['machines'] = {'local': self.cfg['machines']['local']}
+        self.w.token_scopes = ['repo', 'workflow']
+        for n in self.w.prs:
+            self.item(f'p{n}', pr=n)
+        for n in self.w.issues:
+            self.item(f'i{n}', issue=n)
+        self.item('none')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['i20', 'i21', 'p1', 'p2'])
+        self.assertEqual(self.held_ids(), ['i22', 'none', 'p3', 'p4', 'p5'])
+        self.assertIn('its area is unknown', self.lines('held none')[0])
+        asked = len(self.w.gh_calls)
+        self.run_filler()
+        self.assertEqual(len(self.w.gh_calls), asked)        # the answers are kept, not asked each tick
+
+    def test_an_item_waits_in_the_queue_while_github_does_not_say_its_area(self):
+        self.cfg['focus'] = ['ci']
+        self.w.prs = {1: dict(green(), files=['src/a'])}
+        self.item('w1', pr=1)
+        self.w.gh_down = True
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), ([], []))
+        self.assertTrue(self.lines('waiting w1: its area is unknown while pr #1 is unreadable'))
+        self.w.gh_down = False
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.held_ids()), ([], ['w1']))
+
+    def test_the_filler_queues_no_step_for_a_pull_request_outside_the_focus(self):
+        self.cfg['focus'] = ['ci']
+        self.cfg['autostep'] = {'enabled': True, 'writerRules': self.write('rules/w.md', 'Writer rules.\n')}
+        self.cfg['fixRed'] = {'brief': self.write('rules/red.md', 'Fix {pr}.\n')}
+        red = dict(green('b' * 40), checks=[{'id': 1, 'status': 'completed', 'conclusion': 'failure'}], files=['src/b'])
+        self.w.prs = {7: dict(green(), files=['src/a']), 8: dict(green(), files=['.github/a']), 9: red}
+        self.item('follow', area='ci', readyWhen={'type': 'pr-green', 'pr': 9})
+        self.write('queue/lens-watch/7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'state'}]}))
+        self.w.api.steps = [row(7, LENS1), row(8, LENS1)]
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [f'auto-8-{H7}-lens-r1-code-opus'])
+        self.assertEqual(self.held_ids(), [])
+        for text in (f'autostep #7: lens {H7} waits: area app is not in the focus', 'waiting lens-watch/7.json: area app',
+                     'not queueing a fix-red writer for PR #9: area app is not in the focus'):
+            self.assertTrue(self.lines(text), text)
+        self.cfg['focus'] = []
+        os.remove(os.path.join(self.q, 'lens-watch', '7.json'))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=6)     # the next sweep
+        self.run_filler()
+        self.assertIn(f'auto-7-{H7}-lens-r1-code-opus', self.started_ids())
+
+    def test_bad_focus_and_area_config_is_refused_and_a_map_file_is_read(self):
+        path = self.write('config.json', '')
+        areas = self.write('repo/areas.json', json.dumps(self.cfg['areas']))
+        for extra, why in (({'focus': ['cii']}, '"focus" names cii, not in "areas" (ci, app)'),
+                           ({'focus': 'ci'}, '"focus" must list area names'),
+                           ({'areas': {'ci': {'path': ['x']}}}, 'must map each area name'),
+                           ({'areas': areas + '.gone'}, 'unreadable'),
+                           ({'writerBatch': {'maxIssues': 0}}, '"maxIssues" is a whole number, 1 or more')):
+            self.write('config.json', json.dumps(dict(self.cfg, **extra)))
+            with self.assertRaises(sf.ConfigError) as e:
+                sf.load_config(path)
+            self.assertIn(why, str(e.exception))
+        self.write('config.json', json.dumps(dict(self.cfg, areas=areas, focus=['ci'])))
+        self.assertEqual(sf.load_config(path)['areas'], self.cfg['areas'])
+
+    def test_add_takes_an_area_and_an_issue_and_refuses_an_area_the_map_lacks(self):
+        brief = self.write('briefs/n.md', 'Do it.\n')
+        for area, rc, says in (('ci', 0, ''), ('cii', 3, '"area" cii is not in the config\'s "areas" (ci, app)')):
+            err = io.StringIO()
+            it = {'id': f'n-{area}', 'title': 'N', 'kind': 'writer', 'brief': brief, 'area': area, 'issue': 5}
+            self.assertEqual(sf.add(self.cfg, json.dumps(it), world=self.w, out=io.StringIO(), err=err), rc)
+            self.assertIn(says, err.getvalue())
+
+    # --- one pull request per area ---
+    def test_a_pick_folds_the_open_issues_of_one_area_into_one_writer_up_to_the_cap(self):
+        self.cfg.update(focus=['ci'], writerBatch={'maxIssues': 3, 'skipLabels': ['status:owner']})
+        self.w.token_scopes = ['repo', 'workflow']
+        self.w.issues = {n: {'labels': ['area:ci'], 'title': f'CI thing {n}'} for n in range(1, 9)}
+        self.w.issues[2]['labels'].append('status:owner')
+        self.w.issues[9] = {'labels': ['area:app']}
+        self.w.prs = {50: dict(green(), body='## Issues\nPart of #1: nothing finished')}
+        self.item('byhand', issue=3, area='ci', readyWhen={'type': 'pr-merged', 'pr': 50})
+        backlog = os.path.join(self.tmp, 'backlog')
+        self.item('next', folder=backlog, pick='issues', repeat=0, title='Next issues')
+        self.item('other', folder=backlog, repeat=0, area='app')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['next.r1'])
+        rec = self.record('next.r1')
+        self.assertEqual((rec['issues'], rec['area']), ([4, 5, 6], 'ci'))
+        self.assertEqual(rec['title'], 'Next issues, area ci: #4, #5, #6')
+        with open(rec['brief']) as f:
+            text = f.read()
+        for part in ('Brief for next.', '- #4: CI thing 4', '- #6: CI thing 6', 'Open ONE pull request for the whole area',
+                     'fold every item', 'never one pull request per issue', 'the cap; 2 more open'):
+            self.assertIn(part, text)
+        self.assertNotIn('#7', text)
+        self.assertTrue(self.lines('waiting backlog/other.json: area app is not in the focus (ci)'))
+        # its writer ended and opened a pull request: the next run takes only what is left
+        self.w.api.live[0].update(live=False, status='completed')
+        self.w.prs[51] = dict(green(), body='Closes #4, #5 and #6')
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=11)
+        self.run_filler()
+        self.assertEqual(self.record('next.r2')['issues'], [7, 8])
+
+    def test_a_pick_without_an_issue_to_take_starts_nothing_and_says_so(self):
+        self.cfg['focus'] = ['ci']
+        self.w.issues = {9: {'labels': ['area:app']}}
+        self.item('next', folder=os.path.join(self.tmp, 'backlog'), pick='issues', repeat=0)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(self.lines('waiting next.r1: no open issue without work under way in ci'))
+
+    # --- one lens run per area ---
+    def test_ready_lens_items_of_one_lens_and_area_start_as_one_run(self):
+        heads = {n: str(n) * 40 for n in range(1, 7)}
+        self.w.prs = {n: dict(green(h), files=['src/a' if n == 5 else '.github/a']) for n, h in heads.items()}
+        self.w.prs[6]['checks'] = []
+        pinned = lambda n: {'readyWhen': {'type': 'pr-green', 'pr': n, 'head': heads[n]}}  # noqa: E731
+        self.lens('l1', 1, priority=9, **pinned(1))
+        self.lens('l2-r2', 2, **pinned(2))                     # a round-2 re-check joins
+        self.lens('l3', 3, effort='low', **pinned(3))          # another reviewer setting
+        self.lens('l5', 5, **pinned(5))                        # another area
+        self.lens('l6', 6, **pinned(6))                        # not green yet
+        self.run_filler()
+        runs = self.w.api.starts
+        self.assertEqual(len(runs), 3)
+        self.assertEqual(runs[0]['task']['title'], 'lens code, area ci: #1, #2')
+        self.assertEqual(self.started_ids(), ['l1', 'l2-r2', 'l3', 'l5'])
+        one, two = self.record('l1'), self.record('l2-r2')
+        self.assertEqual((one['taskId'], one['batch'], one['title']), (two['taskId'], ['l2-r2'], 'Task l1'))
+        self.assertEqual((two['batchOf'], two['pr']), ('l1', 2))
+        with open(os.path.join(self.q, 'briefs', 'l1.batch.md')) as f:
+            text = f.read()
+        for part in (f'#1 at head {heads[1]}', f'#2 at head {heads[2]}', 'Part of l1.', 'Part of l2-r2.',
+                     'Post ONE lens comment per pull request'):
+            self.assertIn(part, text)
+        self.assertEqual(text.count('Be strict.'), 1)          # the shared rules once
+        self.assertNotIn('#5', text)
+
+    def test_a_lens_batch_stops_at_its_cap_and_one_that_is_off_runs_each_alone(self):
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2, 3)}
+        for cap, starts in ((2, 2), (1, 5)):
+            self.cfg['lensBatch'] = {'maxPrs': cap}
+            for n in (1, 2, 3):
+                self.lens(f'c{cap}-{n}', n)
+            self.run_filler()
+            self.assertEqual(len(self.w.api.starts), starts)
+
+    def test_a_batch_stopped_after_its_start_is_recorded_for_every_item_and_started_once(self):
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2)}
+        self.lens('l1', 1, priority=9)
+        self.lens('l2', 2)
+        real = sf.Filler.finish_batch
+        sf.Filler.finish_batch = lambda *a: (_ for _ in ()).throw(Crash())
+        try:
+            with self.assertRaises(Crash):
+                self.run_filler()
+        finally:
+            sf.Filler.finish_batch = real
+        self.assertEqual(self.started_ids(), ['l1'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'l2'])
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.assertEqual(self.record('l2')['taskId'], self.record('l1')['taskId'])
+        self.assertEqual([n for n in os.listdir(self.q) if n.endswith('.json')], [])
 
 
 if __name__ == '__main__':

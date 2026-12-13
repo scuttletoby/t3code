@@ -1270,7 +1270,8 @@ class Tool:
             self.log(f'#{n}: would queue {item_id}: ' + (refused or f'{len(files)} file(s) conflict: '
                                                                     f'{", ".join(files[:8])}'))
             return None
-        if not (os.path.exists(item_path) or os.path.exists(started)):
+        held = os.path.join(self.queue_dir, 'held', f'{item_id}.json')   # queued, outside the filler's focus
+        if not any(map(os.path.exists, (item_path, started, held))):
             brief_dir = os.path.join(self.queue_dir, 'briefs')
             os.makedirs(brief_dir, exist_ok=True)
             brief = os.path.join(brief_dir, f'{item_id}.md')
