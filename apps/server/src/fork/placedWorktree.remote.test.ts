@@ -1,8 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- reads the launch handler's source to pin its seat.
 /**
  * Fork (placement P7): upstream's remote `delegate_task` with the spread `delegateChecks.ts`
- * adds (placedWorktree.ts). The launch there carries the pinned worktree; with no pin upstream still
- * refuses a worktree child. The linked machine is faked; the Git side is placedWorktree.test.ts.
+ * adds (placedWorktree.ts). The launch there carries the pinned worktree; with no pin it is upstream's
+ * (a worktree from that project's default branch). The linked machine is faked; the Git side is placedWorktree.test.ts.
  */
 import * as NodeFS from "node:fs";
 
@@ -209,19 +209,22 @@ it.effect("the launch there gets a worktree at the pinned commit, not from its o
   ),
 );
 
-it.effect("with no pin, upstream still refuses a worktree child there and launches nothing", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { remote, launched } = yield* makeRemote;
-      const refused = yield* Effect.flip(remote.delegate(scope, input));
-      assert.strictEqual(refused.code, "invalid_request");
-      assert.include(refused.message, 'isolation "worktree" is not supported there');
-      assert.deepStrictEqual(launched, []);
-      // A shared child there gets no workspace strategy: that project's checkout, as upstream's.
-      yield* remote.delegate(scope, { ...input, isolation: "shared" });
-      assert.isUndefined(launched[0]?.workspaceStrategy);
-    }),
-  ),
+it.effect(
+  "with no pin, a worktree child there is upstream's: from that project's default branch",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { remote, launched } = yield* makeRemote;
+        yield* remote.delegate(scope, input);
+        assert.deepStrictEqual(launched[0]?.workspaceStrategy, {
+          type: "worktree",
+          startFromOrigin: true,
+        });
+        // A shared child there gets no workspace strategy: that project's checkout, as upstream's.
+        yield* remote.delegate(scope, { ...input, isolation: "shared", clientRequestId: "shared" });
+        assert.isUndefined(launched[1]?.workspaceStrategy);
+      }),
+    ),
 );
 
 it("the receiving launch fetches a pinned commit before upstream's base check, once", () => {
