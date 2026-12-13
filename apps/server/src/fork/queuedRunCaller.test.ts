@@ -87,10 +87,10 @@ const ran = Effect.succeed({ ran: "ran" });
 const server = (
   captures: ReadonlyArray<boolean>,
   shells: ReadonlyArray<() => OrchestrationV2ThreadShell>,
+  captureAt = { read: 0 },
 ) => {
   const next = <A>(values: ReadonlyArray<A>, at: { read: number }) =>
     values[Math.min(at.read++, values.length - 1)]!;
-  const captureAt = { read: 0 };
   const shellAt = { read: 0 };
   return McpHttpServer.toolkitRegistration(
     ProbeToolkit,
@@ -120,33 +120,37 @@ const decodeOutcome = Schema.decodeUnknownEffect(
   ),
 );
 
+/** Starts a call of `tool` on its own fiber. */
+const startCall = (tool: string, caller: McpInvocationContext.McpInvocationScope) =>
+  McpServer.McpServer.pipe(
+    Effect.flatMap((mcp) => mcp.callTool({ name: tool, arguments: {} })),
+    Effect.flatMap(({ content }) =>
+      decodeOutcome(content.map((part) => (part.type === "text" ? part.text : "")).join("")),
+    ),
+    Effect.map((outcome) => ("code" in outcome ? outcome.code : outcome.ran)),
+    Effect.provideService(McpInvocationContext.McpInvocationContext, caller),
+    Effect.provideService(
+      McpSchema.McpServerClient,
+      McpSchema.McpServerClient.of({
+        clientId: 1,
+        protocolVersion: "2025-06-18",
+        clientCapabilities: {},
+        clientInfo: { name: "mcp-test", version: "1" },
+        initializePayload: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "mcp-test", version: "1" },
+        },
+        getClient: Effect.die("unused"),
+      }),
+    ),
+    Effect.forkChild,
+  );
+
 /** Calls `tool`, letting the test clock run on while the call waits. */
 const call = (tool: string, caller: McpInvocationContext.McpInvocationScope) =>
   Effect.gen(function* () {
-    const fiber = yield* McpServer.McpServer.pipe(
-      Effect.flatMap((mcp) => mcp.callTool({ name: tool, arguments: {} })),
-      Effect.flatMap(({ content }) =>
-        decodeOutcome(content.map((part) => (part.type === "text" ? part.text : "")).join("")),
-      ),
-      Effect.map((outcome) => ("code" in outcome ? outcome.code : outcome.ran)),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, caller),
-      Effect.provideService(
-        McpSchema.McpServerClient,
-        McpSchema.McpServerClient.of({
-          clientId: 1,
-          protocolVersion: "2025-06-18",
-          clientCapabilities: {},
-          clientInfo: { name: "mcp-test", version: "1" },
-          initializePayload: {
-            protocolVersion: "2025-06-18",
-            capabilities: {},
-            clientInfo: { name: "mcp-test", version: "1" },
-          },
-          getClient: Effect.die("unused"),
-        }),
-      ),
-      Effect.forkChild,
-    );
+    const fiber = yield* startCall(tool, caller);
     yield* TestClock.adjust("10 seconds");
     return yield* Fiber.join(fiber);
   });
@@ -191,3 +195,17 @@ it.effect.each([
     Effect.provide(server(captures, shells)),
   ),
 );
+
+// No clock ends the wait, so a call its client stops must stop reading: it never runs later.
+it.effect("a stopped call stops waiting", () => {
+  const captureAt = { read: 0 };
+  return Effect.gen(function* () {
+    const fiber = yield* startCall("acts_as_caller", scope("codex"));
+    yield* TestClock.adjust("2 seconds");
+    yield* Fiber.interrupt(fiber);
+    const readsWhenStopped = captureAt.read;
+    yield* TestClock.adjust("5 minutes");
+    expect(readsWhenStopped).toBeGreaterThan(0);
+    expect(captureAt.read).toBe(readsWhenStopped);
+  }).pipe(Effect.provide(server([true], [queued], captureAt)));
+});
