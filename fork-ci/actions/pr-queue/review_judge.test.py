@@ -1272,8 +1272,8 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # them.
 GATE_KITS = ('gh-apps', 'review')
 OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'checkout-cleanup',
-              'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive',
-              'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views', 'model-guard', 'pc-agents',
+              'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'direction-board', 'gardener',
+              'golive', 'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views', 'model-guard', 'pc-agents',
               'placement-facts', 'playtest-web', 'purpose-map', 'schedule-kick', 'slot-filler', 'toolfit',
               'turn-end-guard', 'unit-watch', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
@@ -1281,7 +1281,7 @@ OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review'
 # views by name for an agent that judges visual work; it neither decides what the gate checks nor holds its keys.
 # blind-review (#2043): blind case packs, an answer form and scoring against a sealed key, likewise.
 # purpose-map (#2034) is the same: a checker of a project adapter's output that writes a report, read by no part of the
-# gate.
+# gate. direction-board (#2042): a board for choosing a visual direction, built on matched-views; the same holds.
 
 
 class ForkConfig(unittest.TestCase):
