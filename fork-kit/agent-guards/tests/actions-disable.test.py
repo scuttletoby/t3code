@@ -8129,7 +8129,11 @@ class ClearOnlyTest(Case):
         with tempfile.TemporaryDirectory() as d:
             for text in ('{"version": 1, "agent-guards": {', json.dumps(
                     {'version': 1, 'agent-guards': {'actionsDisable': {'strict': 'true'}}}), json.dumps(
-                    {'version': 1, 'agent-guards': {'actionsDisabel': {'strict': True}}})):   # a misspelt part
+                    {'version': 1, 'agent-guards': {'actionsDisabel': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent-guards': {'actionsDisableGuard': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent-guards': {'actions-disable-guard': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent-guards': {'disableActions': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent_guards': {'actionsDisable': {'strict': True}}})):   # a misspelt part
                 self.assertTrue(fx.load_hook('actions-disable-guard', fx.machine_file(d, text=text)).STRICT, text)
             for part in ({}, {'aLaterGuard': {'on': True}}):   # a part only a later kit knows changes nothing
                 self.assertFalse(fx.load_hook('actions-disable-guard', fx.machine_file(d, part)).STRICT, part)
@@ -8262,14 +8266,76 @@ class ClearOnlyTest(Case):
         self.write('lib.sh', 'G(){ timeout 30 env -u GH_TOKEN gh "$@"; }\n'
                    'check(){ local n=$1; shift; "$@" && echo "ok $n"; }\n')
         self.write('notes.md', 'text\n', 0o644)
-        os.mkfifo(os.path.join(self.dir, 'pipe'))   # the sweep for named files must not open it (it would hang)
         self.write('suite.sh', '#!/bin/bash\n# the guard must not disable anything here\nsource ./lib.sh\n'
                    'N=$(cat n.txt)\nG $N\ncheck one $(cat cmd.txt)\ngh pr merge 1 --disable-auto\n'
                    + 't="$(gh pr view 1 --json title)"\n' * 420)
         for cmd in ('bash suite.sh', './suite.sh', 'X=$(cat f); gh $X < notes.md', 'source ./lib.sh; G $N',
-                    'gh $X --disable-auto', 'for f in *; do $SH "$f"; done', 'gh $X pipe'):
+                    'gh $X --disable-auto', 'for f in *; do $SH "$f"; done'):
             self.assertIsNone(self.decide(cmd), cmd)
             self.assertTrue(self.g.MADE[0], cmd)
+
+    # Round 3 (confirm reads): the default is never weaker than main. Each command below is refused on main and
+    # passed in clear-only mode on b7657fe1. N: 401 $(..) in front, so what follows is past what the guard reads.
+    N = 't="$(gh pr view 1)"\n' * 401
+
+    def test_a_guarded_path_split_between_a_wrapper_and_its_call(self):
+        self.refused_forms([
+            'set -- repos/o/r/actions permissions; gh api -X PUT "$1/$2" -F enabled=false',
+            'put(){ gh api -X PUT "$1/$2" -F enabled=false; }; put repos/o/r/actions permissions',
+            'A=(repos/o/r/actions permissions); gh api -X PUT "${A[0]}/${A[1]}" -F enabled=false',
+            'p(){ gh api -X PUT "$1/$2/$3" -F enabled=false; }; p repos/o/r actions permissions',
+            'gh api -X PUT "$R/${A:-actions}/${B:-permissions}" -F enabled=false',
+            'del(){ gh api -X DELETE "$1/$2"; }; del repos/o/r/branches/main protection',
+            'set -- repos/o/r/rulesets 12; gh api -X DELETE "$1/$2"',
+            'set -- repos/o/r/rulesets 12; gh api -X PUT "$1/$2" -f enforcement=disabled',
+            'del(){ gh api -X DELETE "$1"; }; del repos/o/r/contents/.github/workflows/ci.yml',
+            self.N + 'r="$(gh api -X DELETE repos/o/r/contents/.github/workflows/ci.yml)"'])
+
+    def test_disable_written_as_a_default_or_next_to_a_redirect(self):
+        self.write('s.sh', '#!/bin/bash\ngh "${1:-workflow}" "${2:-disable}" 1\n')
+        self.refused_forms(['gh "${1:-workflow}" "${2:-disable}" 1', 'bash s.sh', 'gh "${G-workflow}" "${V-disable}" 1',
+                            'G(){ timeout 30 gh "$@"; }; G "${GROUP:-workflow}" "${ACTION:-disable}" 1',
+                            "gh \"$G\" $(printf 'disable\\n') 1", 'read v <<<disable; read w <<<workflow; gh $w $v 1',
+                            'echo disable>p; echo workflow>q; gh $(cat q p) 1'])
+
+    def test_files_named_past_what_the_guard_read(self):
+        N = self.N
+        self.write('d.sh', D_SH)
+        self.write('sub/d.sh', D_SH)
+        self.write('z/z/d.sh', D_SH)
+        for i in range(16):
+            self.write(f'f{i}/k', 'x\n', 0o644)
+        self.write('del.graphql', 'mutation{deleteRepositoryRuleset(input:{repositoryRulesetId:"x"})'
+                   '{clientMutationId}}\n', 0o644)
+        self.write('run.sh', 'bash d.sh\n')
+        self.write('split.sh', 'g(){ gh "$2" "$1" 1; }\ng disable workflow\n')
+        self.write('list.sh', N + 'r="$(bash d.sh)"\n')
+        self.write('here.sh', '#!/bin/bash\n' + N + 'r="$(bash "$(dirname "$0")/d.sh")"\n')
+        self.write('x2.sh', '#!/bin/bash\nxargs gh < args.txt\n')
+        self.write('args.txt', 'workflow disable 1\n', 0o644)
+        self.write('gh/config.yml', 'aliases:\n    wd: workflow disable\n')
+        self.write('nul.sh', '#!/bin/bash\necho a\0b\n' + D_SH)
+        os.mkfifo(os.path.join(self.dir, 'p'))
+        self.refused_forms([
+            '$SH nul.sh', 'gh $X -F query=@del.graphql', N + 'r="$(gh api graphql -F query=@del.graphql)"',
+            N + 'r="$(bash "$(dirname "$0")/d.sh")"', 'bash here.sh', '$SH "$(pwd)/d.sh"', N + 'r="$(bash run.sh)"',
+            N + 'r="$(bash split.sh)"', '{ cat run.sh; } | bash', '(cat run.sh) | bash', 'head -50 run.sh | bash',
+            'bash < list.sh', 'cat list.sh | bash', N + 'r="$(cd sub && bash d.sh)"', N + 'r="$(gh wd 1)"',
+            'ls ' + ' '.join(f'./f{i}' for i in range(16)) + '\n' + N + 'D=z/z; r="$(bash "$D/d.sh")"',
+            'bash x2.sh', '$SH p', 'gh $X p'])
+
+    def test_harmless_neighbours_still_pass_and_a_long_line_is_quick(self):
+        self.write('h.sh', '#!/bin/bash\necho hi\n')
+        self.write('d2.sh', '#!/bin/bash\n' + self.N + 'r="$(bash "$(dirname "$0")/h.sh")"\n')
+        self.write('tok.cjs', "x('gh workflow disable 1')\n", 0o644)
+        self.write('c.sh', '#!/bin/bash\n# see tok.cjs\ngh $X\n')   # a file named in a comment runs nothing
+        self.write('x', 'pr list\n', 0o644)
+        self.write('long.sh', '#!/bin/bash\nB=' + base64.b64encode(os.urandom(150_000)).decode() + '\ngh $(cat x)\n')
+        for cmd in ('bash d2.sh', 'bash c.sh', 'bash long.sh'):
+            start = time.monotonic()
+            self.assertIsNone(self.g.decide(cmd, self.dir, self.env, budget=10), cmd)   # was 195 s on a 200 KB line
+            self.assertLess(time.monotonic() - start, 10, cmd)
+            self.assertTrue(self.strict.decide(cmd, self.dir, self.env), cmd)
 
 
 if __name__ == '__main__':

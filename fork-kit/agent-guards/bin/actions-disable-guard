@@ -413,11 +413,13 @@ actionsDisable.strict (default false, clear-only: a command with words or text m
 guard cannot use, or a section name that is nearly this one) gives them too, but strict, with one line on stderr: a
 broken file never makes the guard weaker. Clear-only mode reads the whole command again strictly, and gives that
 answer, for everything else it cannot read or judge (a file too big, with a NUL byte or that does not open, a body it
-has not read, a limit, a script copied to a new name), and when the command or a file it runs or feeds a program names
-a guarded token, or holds the bare word `disable` next to words made at run time. Out of time or crashed: as strict.
+has not read, a limit, a script copied to a new name, a group or loop whose output a shell runs), and when the command
+or a file it runs or feeds a program names a guarded token. Words made at run time pass only when made_hides() reads
+the command and every file it can reach and finds no guarded word or token there. Out of time or crashed: as strict.
+The default is never weaker than strict for a command it cannot read in full.
 Tests: fork-kit/agent-guards/tests/actions-disable.test.py
 """
-import fnmatch, glob, hashlib, itertools, json, os, re, shlex, signal, sys, time
+import fnmatch, glob, hashlib, itertools, json, os, re, shlex, signal, stat, sys, time
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from urllib.parse import unquote
 
@@ -429,11 +431,20 @@ def _settings():
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
         from agent_guards import config
         settings, problem = config.load('actionsDisable')
-        unknown = [k for k in config._section()[0] or () if k not in config.SPEC and k != 'harnessEnv']
-        if unknown and not problem:   # actionsDisabel: its `strict` would be lost without a word
+        section = config._section()[0]
+        unknown = [k for k in section or () if k not in config.SPEC and k != 'harnessEnv']
+        if section is None and not problem:   # a misspelt "agent-guards": its actionsDisable would be lost
+            import machine_file
+            top = machine_file.read_file(config.MACHINE_PATH, config.OWNER_UID, optional=True).data or {}
+            unknown, want = [k for k in top if isinstance(k, str)], 'agentguards'
+        else:
+            want = 'actionsdisable'
+        if unknown and not problem:   # actionsDisabel, actionsDisableGuard: its `strict` would be lost without a word
             import difflib
-            near = difflib.get_close_matches('actionsdisable', [k.lower() for k in unknown], 1, 0.85)
-            problem = f'the unknown part {near[0]!r} looks like a misspelt actionsDisable' if near else None
+            flat = {re.sub(r'[^a-z]', '', k.lower()): k for k in unknown}
+            near = [flat[f] for f in flat if want in f or difflib.get_close_matches(want, [f], 1, 0.8)
+                    or want == 'actionsdisable' and 'action' in f and 'disabl' in f]
+            problem = f'the unknown part {near[0]!r} looks like a misspelt {want}' if near else None
         return settings, problem
     except BaseException as e:   # noqa: BLE001 - the guard works without its config
         return ({'stateDir': '~/.local/state/actions-disable-guard', 'refuseScripts': [], 'strict': True},   # no kit
@@ -9008,7 +9019,7 @@ class Fed:
             return ['']
         mine, theirs = self.runs[k][0].get('groups', ()), self.runs[j][0].get('groups', ())
         if tuple(theirs[:len(mine)]) != tuple(mine):   # (rev x) | bash, { rev x; } | bash
-            raise NotRead('a ( .. ) or { ..; } group')
+            raise NotReadFile('a ( .. ) or { ..; } group')
         return self.out(k)
 
     def stdin(self, k):
@@ -9127,11 +9138,11 @@ class Fed:
         for toks in variants:
             if not toks:
                 if cmd.get('group_redir'):
-                    raise NotRead('a ( .. ) or { ..; } group')
+                    raise NotReadFile('a ( .. ) or { ..; } group')
                 opts.append('')   # `< f` alone hands on nothing
                 continue
             if toks[0] in CLOSERS or toks[0] in LEAD:   # { ..; } > y.sh, done | bash, fi | bash
-                raise NotRead('a ( .. ) or { ..; } group, a loop or an `if`')
+                raise NotReadFile('a ( .. ) or { ..; } group, a loop or an `if`')
             if toks in (['ssh-agent'], ['ssh-agent', '-s']) and 'ssh-agent' not in self.ctx.get('funcs', ()) \
                     and 'ssh-agent' not in self.ctx.get('aliases', {}) and not path_script('ssh-agent', self.ctx) \
                     and not agent_swapped(self.runs, self.ctx):   # hash -p F ssh-agent, PATH=.:$PATH (#1208 r1, r2)
@@ -10808,59 +10819,176 @@ def strict_reading(cmd):
     return STRICT or names_token(cmd)
 
 
-# `disable` as a word of its own, outside comments: `act disable 1`, `set -- disable 1`, `A=(disable 1)`, `v=disable`;
-# not --disable-auto or disable_x
-BARE_DISABLE = re.compile(r"""(?:^|[\s"'=({,`])disable(?=$|[\s"';)},&|`])""")
+# The words that end or name a guarded call, as words of their own, outside option words (--disable-auto): `set --
+# disable 1`, `"${2:-disable}"`, `$(printf 'disable\n')`, `read v <<<disable`, `put repos/o/r/actions permissions`,
+# `del repos/o/r/branches/main protection`, `set -- repos/o/r/rulesets 12`, a remote `.github/workflows/ci.yml`, and
+# the GraphQL names. Next to words made at run time they may be the words that make a guarded call (made_hides).
+GUARD_WORD = re.compile(r'(?<!\w)(?:disable|permissions|protection|rulesets|workflows)(?!\w)'
+                        r'|RepositoryRuleset|BranchProtectionRule', re.I)
+OPTION_WORD = re.compile(r'(?<![^\s"\'=])-[\w-]*')   # -X, --disable-auto (not the `-` of ${2:-disable} or ${V-x})
+SWEEP_WORD = re.compile(r'[\w.~/+@%,:*?\[\]!^-]+')   # maximal runs only: linear on a long unbroken line
+SWEEP_QUOTED = re.compile(r'"([^"\n]*)"|\'([^\'\n]*)\'')
+SWEEP_MAX = 5000      # made_hides(): the files one glob names, and the folders it tries names in
+FOLLOW_MAX = 1000     # made_hides(): the files it reads
+PROBE_MAX = 300_000   # made_hides(): the names it looks up
+NAME_MAX, PATH_MAX = 255, 4096
 
 
-SWEEP_MAX = 5000   # made_hides(): the globs of one text, and the files one glob names
+def guard_words(text):
+    """Whether a text holds a word of GUARD_WORD, also with its quotes and backslashes taken out (dis""able)."""
+    text = OPTION_WORD.sub(' ', text)
+    return bool(GUARD_WORD.search(text) or GUARD_WORD.search(OPTION_WORD.sub(' ', re.sub(r'["\'\\]', '', text))))
+
+
+def sweep_names(text):
+    """The file names a text may name: each word (`@file` without its @), and every tail of it after a slash, so a
+    word after `$(dirname "$0")/`, `$X/` or `$(pwd)/` is tried in every folder as well."""
+    for w in itertools.chain(SWEEP_WORD.findall(text), (a or b for a, b in SWEEP_QUOTED.findall(text))):
+        w = w.lstrip('@')
+        if not w or len(w) > PATH_MAX:
+            continue
+        parts = w.split('/')
+        if any(len(p) > NAME_MAX for p in parts):   # no file has that name
+            continue
+        yield w
+        for i in range(1, len(parts)):
+            tail = '/'.join(parts[i:])
+            if tail:
+                yield tail
+
+
+def shell_text(path, text):
+    """Whether a file is a shell script (its name or its #! line), whose comments the shell does not run."""
+    if path.endswith(SHELL_EXT):
+        return True
+    m = re.match(r'#!\s*(\S+)(?:[ \t]+(\S+))?', text)
+    return bool(m) and (os.path.basename(m.group(1)) in SHELLS or
+                        os.path.basename(m.group(1)) == 'env' and os.path.basename(m.group(2) or '') in SHELLS)
 
 
 def made_hides(cmd, ctx):
     """Whether the words made at run time that clear-only mode would pass with a note (MADE) may stand for something the
-    command shows elsewhere, so that the strict reading must answer: the command or a script it runs holds the bare word
-    `disable` (`g(){ gh "$2" "$1" 1; }` called as `g disable workflow`), or names a file that names a guarded token
-    (`$X d.sh`, `$X *.sh`, `gh $X < args.txt`, `$(bash d.sh)` past the first 400 $(..)), which the reading may have
-    stopped short of. Of a file the agent's own command names the kind does not matter (up to MAX_FILE); a script's
-    counts only when it looks like a script (script_like), as its data files are many. More globs or matches than it
-    looks through (SWEEP_MAX) count as a yes, and too long a search is Slow: no limit here ends in a pass."""
-    memo = ctx['memo']
-    dirs = list(dict.fromkeys([ctx['cwd']] + memo.get(FOLDERS, [])))
-    texts = [(cmd, dirs, False)] + [(t, dirs + [os.path.dirname(p)], True) for p in dict.fromkeys(memo.get(SCRIPTS, ()))
-                                    for t in [body(p, ctx)] if t]
-    seen = set()
-    for text, places, script in texts:
-        if BARE_DISABLE.search(shell_uncomment(text)):
+    command shows elsewhere, so that the strict reading (main's answer) must answer. Clear-only only adds passes for
+    what this search reads in full and finds harmless; whatever it cannot finish counts as a yes.
+    It reads the command, every script it ran (SCRIPTS), the gh config (an alias), and every file any of those name,
+    to any depth: a file is named by a word, by any tail of a word after a slash (`"$(dirname "$0")/d.sh"`,
+    `$X/sub/d.sh`), by a glob, or by `@file`, in the command's folders, the folders of the files it reads, every
+    folder a word names (`cd sub` inside an unread $(..)) and every folder a `$NAME` it uses holds. Yes when a text
+    holds a guarded word of its own (GUARD_WORD: `disable` as in `g disable workflow`, `permissions`, `protection`,
+    `rulesets`, `workflows`), when a file names a guarded token (file_names_token), and when a name is a named pipe or
+    socket. A shell script's comments do not count; a binary named only by a file is no script.
+    More files, folders or look-ups than it makes (FOLLOW_MAX, SWEEP_MAX, PROBE_MAX), an error, and too long a search
+    (Slow) are a yes too: no limit here ends in a pass. Every regular expression here is linear in its text."""
+    try:
+        return _made_hides(cmd, ctx)
+    except (Slow, Escalate):
+        raise
+    except Exception:   # noqa: BLE001 - cannot tell: the strict reading answers
+        return True
+
+
+def _made_hides(cmd, ctx):
+    memo, env, stop = ctx['memo'], ctx.get('env') or {}, ctx.get('stop_at')
+    dirs = list(dict.fromkeys([ctx['cwd']] + list(folders(ctx)) + memo.get(FOLDERS, [])))
+    dir_set = set(dirs)
+    names, name_set = [], {}   # name -> whether the command itself names it
+    texts = [(cmd, True, True)]   # (text, from the command, shell text)
+    read, looked = set(), [0]
+
+    def tick():
+        looked[0] += 1
+        if looked[0] > PROBE_MAX:
+            raise LookupError('too many names')
+        if looked[0] % 256 == 0 and stop is not None and time.monotonic() > stop:
+            raise Slow()
+
+    def add_dir(d):
+        if d not in dir_set:
+            dir_set.add(d)
+            dirs.append(d)
+            if len(dirs) > SWEEP_MAX:
+                raise LookupError('too many folders')
+
+    def found(q, by_cmd):
+        """A path that is there: True when it may hide the disable."""
+        tick()
+        try:
+            st = os.stat(q)
+        except (OSError, ValueError):
+            return False
+        if S_ISDIR(st.st_mode):
+            add_dir(q)
+            return False
+        if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):   # a named pipe: no way to read it now
             return True
-        words = re.findall(r'[\w.~/+@%,:-]+', text) + [a or b for a, b in re.findall(r'"([^"\n]*)"|\'([^\'\n]*)\'', text)]
-        # "$D/d.sh": d.sh is tried in every folder of the command and in those its words name (D=/srv/x)
-        tails = re.findall(r'\$(?:\w+|\{[^}\n]*\})/+([\w.~/+@%,:-]+)', text)
-        named_dirs = [q for w in dict.fromkeys(words) if '/' in w for q in [resolve_path(w, ctx['cwd'])]
-                      if os.path.isdir(q)][:16] if tails else []
-        globs = set(re.findall(r'[\w.~/+@%,:-]*[*?\[][\w.~/+@%,:*?\[\]!^-]*', text))
-        if len(globs) > SWEEP_MAX:
+        if not S_ISREG(st.st_mode) or os.path.realpath(q) == SELF:
+            return False
+        real = os.path.realpath(q)
+        if real in read:
+            return False
+        text = body(q, ctx)
+        if text is None and not script_like(q, False) and not (by_cmd and st.st_size <= MAX_FILE):
+            return False   # a binary or a big data file a script names (/usr/bin/env)
+        read.add(real)
+        if len(read) > FOLLOW_MAX:
+            raise LookupError('too many files')
+        if file_names_token(q, ctx):
             return True
-        for pattern in {resolve_path(g, d) for g in globs for d in places}:   # for f in *.sh; do $SH "$f"; done
-            if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-                raise Slow()
-            found = list(itertools.islice(glob.iglob(pattern), SWEEP_MAX + 1))
-            if len(found) > SWEEP_MAX:
+        if text is not None:
+            texts.append((text, False, shell_text(q, text)))
+            add_dir(os.path.dirname(q))
+        return False
+
+    for p in dict.fromkeys(memo.get(SCRIPTS, ())):
+        if found(p, False):
+            return True
+    cfg = env.get('GH_CONFIG_DIR') or os.path.join(env.get('XDG_CONFIG_HOME') or os.path.join(
+        env.get('HOME') or os.path.expanduser('~'), '.config'), 'gh')   # gh_config(): an alias (`gh wd 1`)
+    for c in [cfg] + list(ctx.get('cfg', ())):
+        if isinstance(c, str) and found(os.path.join(c, 'config.yml'), False):
+            return True
+    done_t, done_n, done_d = 0, 0, 0
+    while True:
+        while done_t < len(texts):
+            text, by_cmd, shell = texts[done_t]
+            done_t += 1
+            words = shell_uncomment(text) if shell else text
+            if guard_words(words):
                 return True
-            words += [q for q in found if os.path.isfile(q) and script_like(q, False)]   # isfile: no open of a pipe
-        for w, at in [(w, places) for w in dict.fromkeys(words)] + [
-                (w, places + named_dirs) for w in dict.fromkeys(tails)]:
-            if ctx.get('stop_at') is not None and time.monotonic() > ctx['stop_at']:
-                raise Slow()
-            for q in {resolve_path(w, d) for d in at if re.search(r'\w', w)} - seen:
-                seen.add(q)
-                try:
-                    if os.path.isfile(q) and os.path.realpath(q) != SELF \
-                            and (script_like(q) or not script and os.path.getsize(q) <= MAX_FILE) \
-                            and file_names_token(q, ctx):
-                        return True
-                except (OSError, ValueError):   # a word that can be no file name (too long, a NUL)
+            for v in re.findall(r'\$\{?(\w+)', words):   # "$D/d.sh", "${HOME}/x.sh"
+                val = env.get(v)
+                if isinstance(val, str) and val.startswith('/') and len(val) <= PATH_MAX and os.path.isdir(val):
+                    add_dir(os.path.normpath(val))
+            for n in sweep_names(words):
+                if n not in name_set:
+                    name_set[n] = by_cmd
+                    names.append(n)
+                elif by_cmd:
+                    name_set[n] = True
+        if done_n == len(names) and done_d == len(dirs):
+            return False
+        n_end, d_end = len(names), len(dirs)
+        for i in range(n_end):   # new names in every folder, and every name in the new folders
+            n = names[i]
+            plain = os.path.expanduser(n)
+            if os.path.isabs(plain):
+                if i < done_n:
                     continue
-    return False
+                at = [plain]
+            else:
+                at = [os.path.join(d, plain) for d in dirs[(done_d if i < done_n else 0):d_end]]
+            for q in at:
+                q = os.path.normpath(q)
+                if re.search(r'[*?\[]', n):
+                    tick()
+                    hits = list(itertools.islice(glob.iglob(q), SWEEP_MAX + 1))
+                    if len(hits) > SWEEP_MAX:
+                        return True
+                    if any(found(h, name_set[n]) for h in hits):
+                        return True
+                elif found(q, name_set[n]):
+                    return True
+        done_n, done_d = n_end, d_end
 
 
 def save_quietly(ctxs):
