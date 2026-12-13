@@ -1,0 +1,5 @@
+- Change: the gardener's new `tool-turns` check reports, per machine and ISO week, the tool turns, calls per tool turn and runs of single-read turns, and says to lower `batchNudge.afterTurns` to 2 when those runs did not drop week over week.
+- Why: the `batch-nudge` hook asks agents to batch their reads, and nothing measured whether they do.
+- Setting: the gardener machine file's `checks` (`"name": "tool-turns"`, options `transcripts`, `agentGuardsKit`).
+- Default: off until a machine file names the check; report only.
+- PR: [#1888](https://github.com/scuttletoby/t3code/issues/1888)
