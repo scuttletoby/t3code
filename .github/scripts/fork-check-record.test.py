@@ -522,7 +522,9 @@ print(json.dumps(body))
         self.assertEqual(r.returncode, 0, r.stderr)
         fetches = [line for line in (self.d / 'git-calls').read_text().splitlines() if line.startswith('fetch')]
         self.assertEqual(fetches, [f'fetch -q --no-tags --filter=blob:none origin {"f" * 40}'])
-        self.assertEqual(out['sha256'], 'a' * 64)   # the plan then refuses the record: a commit it cannot read
+        # origin lacks it: no record, every part runs (git_retry tries again only after a connection error)
+        self.assertEqual(out, {})
+        self.assertIn('every part runs', r.stdout)
 
     def commits_of(self, head_sha, head_ref):
         git(self.repo, 'update-ref', '--no-deref', 'HEAD', head_ref)
