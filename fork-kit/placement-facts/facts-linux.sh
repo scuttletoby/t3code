@@ -65,4 +65,7 @@ fi
 # A GitHub Actions self-hosted runner running here.
 if pgrep -f 'Runner.Listener' >/dev/null 2>&1; then printf 'ci-runner\n'; fi
 
+# The system this script is for: work that needs one (slot-filler's `needs: ["os:linux"]`) goes only where it is said.
+printf 'os:linux\n'
+
 exit 0

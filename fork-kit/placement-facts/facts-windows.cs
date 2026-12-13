@@ -113,6 +113,8 @@ static class PlacementFacts
             Console.Out.WriteLine("cuda");
         }
         if (Running("Runner.Listener")) Console.Out.WriteLine("ci-runner");
+        // The system: work that needs one (slot-filler's needs: ["os:windows"]) goes only where it is said.
+        Console.Out.WriteLine("os:windows");
         return 0;
     }
 }
