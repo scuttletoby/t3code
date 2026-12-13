@@ -662,6 +662,18 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `usageFallback` (optional): `{account: {"account", "model", "effort", "kinds", "machines"?}}`. An item of one of
+  those `kinds` that names only that account (by `account` or `provider`) and finds no usage left for it on any
+  online machine that could run it starts as the fallback's account, model and effort instead of waiting, on the
+  fallback's `machines` when it lists some, else on the item's own; the log says so once ("`<id>` runs as ...").
+  No usage left is what stops a start by usage everywhere else: meter full, hold file, a missing or stale reading, the
+  wait after a usage refusal. No machine having the account counts too, but an offline machine does not: when only
+  offline machines have the account, and no hold file holds it, the item waits for them. The `started/` record keeps
+  what the item asked for (`itemAsked`, and `fellBackFrom` names its account), so adding the same item again is still
+  "already started". Default:
+  `{"antigravity": {"account": "claudeAgent", "model": "claude-opus-5-5", "effort": "high", "kinds": ["lens"]}}`, so
+  a Neon review never waits for Neon's week to end, while other Neon work still waits. `{}` turns it off. Tiered
+  items (`jobKind`) never fall back here: their tier lists their models.
 - `lensPostFormat` (optional): the project's lens post format, a file whose text goes at the end of every `lens`
   item's task (see Lenses above; inline, so a lens on a linked machine needs no file of this one). Either one file
   for every repository, or `{"owner/name": file}` for each project that has one (case ignored); a repository the
