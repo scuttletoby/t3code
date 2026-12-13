@@ -1,0 +1,124 @@
+#!/usr/bin/python3 -IB
+"""tool-turns: whether this machine's Claude Code sessions batch their tool calls, per ISO week. Report only.
+
+  tool-turns.week   info  one row per week: tool turns (assistant messages with a tool call), calls per tool turn, and
+                          the runs of single-read turns: 2 or more turns in a row that each made one read-only call
+  tool-turns.nudge  warn  those runs did not drop from the last complete week but one to the last: lower
+                          batchNudge.afterTurns to 2 (not said when it is 2 or less already)
+
+"Dropped" compares the turns in such runs per 100 tool turns, so a busy week is no false alarm and a run the hint cut
+short counts as better. The running week is shown as "so far" and never compared.
+
+A turn, a read-only call and what ends a run are as the agent-guards kit's batch-nudge hook has them: its own code
+and its settings in the machine file are used. So sub-agents' transcripts, which the hook does not read, are left out.
+A turn copied into a second transcript (a resumed session) counts once; a run belongs to the week it started in (UTC).
+
+Options:
+  transcripts     folders of Claude Code transcripts, <folder>/<project>/<session>.jsonl (["~/.claude/projects"])
+  agentGuardsKit  the installed kit ("/usr/local/libexec/agent-guards/current")
+It reads every transcript changed in the last 3 weeks; give it time for that in its timeoutSeconds.
+"""
+import datetime, glob, importlib.machinery, importlib.util, os, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_kit, 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+ctx = read_context()
+opt = ctx['options']
+unknown = sorted(set(opt) - {'transcripts', 'agentGuardsKit'})
+if unknown:
+    sys.exit(f'unknown option {unknown[0]!r} (known: agentGuardsKit, transcripts)')
+folders = opt.get('transcripts', ['~/.claude/projects'])
+if not (isinstance(folders, list) and folders and
+        all(isinstance(f, str) and f.startswith(('/', '~/')) for f in folders)):
+    sys.exit('transcripts must be a list of folders, each absolute or starting with "~/"')
+kit = opt.get('agentGuardsKit', '/usr/local/libexec/agent-guards/current')
+if not (isinstance(kit, str) and os.path.isabs(kit)):
+    sys.exit('agentGuardsKit must be an absolute folder')
+hook = os.path.join(kit, 'bin', 'batch-nudge')
+if not os.path.isfile(hook):
+    emit('tool-turns.not-installed', 'info', 'the batch-nudge hook is not installed, so tool turns are not counted', '',
+         'install the agent-guards kit, or drop this check')
+    sys.exit(0)
+loader = importlib.machinery.SourceFileLoader('batch_nudge', hook)
+nudge = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_nudge', loader))
+loader.exec_module(nudge)
+if not hasattr(nudge, 'single_read'):
+    sys.exit('the installed agent-guards kit is older than this check: install its current release')
+settings, problem = nudge._settings()
+if problem:
+    sys.exit(f'cannot read the batchNudge settings: {problem}')
+
+today = datetime.date.fromisoformat(ctx['today'])
+monday = today - datetime.timedelta(days=today.weekday())
+starts = [monday - datetime.timedelta(weeks=n) for n in (2, 1, 0)]
+weeks = {d: {'turns': 0, 'calls': 0, 'runs': 0, 'in_runs': 0} for d in starts}
+since = datetime.datetime.combine(starts[0], datetime.time(), datetime.timezone.utc).timestamp()
+
+
+def week_of(stamp):
+    """The counts of the week a transcript's timestamp is in, or None (outside the weeks, or no time)."""
+    try:
+        when = datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00')).astimezone(datetime.timezone.utc).date()
+    except (AttributeError, ValueError):
+        return None
+    return weeks.get(when - datetime.timedelta(days=when.weekday()))
+
+
+seen = set()
+
+
+def count(path):
+    run, run_week = 0, None
+
+    def end_run():
+        if run > 1 and run_week:
+            run_week['runs'] += 1
+            run_week['in_runs'] += run
+
+    with open(path, 'rb') as f:
+        for turn in nudge.turns(f):
+            if turn and turn[0] in seen:
+                continue
+            week = week_of(turn[2]) if turn else None
+            if turn:
+                seen.add(turn[0])
+            if week and turn[1]:
+                week['turns'] += 1
+                week['calls'] += len(turn[1])
+            if nudge.single_read(turn, settings):
+                run_week = run_week if run else week
+                run += 1
+            else:
+                end_run()
+                run = 0
+    end_run()
+
+
+for folder in folders:
+    folder = os.path.expanduser(folder)
+    if not os.path.isdir(folder):
+        sys.exit(f'no transcripts folder {folder}')
+    for path in sorted(glob.glob(os.path.join(glob.escape(folder), '*', '*.jsonl'))):
+        try:
+            if os.path.getmtime(path) >= since:
+                count(path)
+        except FileNotFoundError:
+            continue        # removed while this ran
+
+
+def share(w):
+    return 100 * w['in_runs'] / w['turns']
+
+
+# where ".": the numbers name nothing on the machine, and a finding with no where is only counted in the issue
+for day, w in weeks.items():
+    year, number, _ = day.isocalendar()
+    label = f'{year}-W{number:02}' + (' so far' if day == monday else '')
+    emit('tool-turns.week', 'info', f'{label}: {w["turns"]} tool turns, {w["calls"] / w["turns"]:.2f} calls per tool '
+         f'turn, {w["runs"]} runs of single-read turns ({share(w):.1f} of 100 tool turns)' if w['turns'] else
+         f'{label}: no tool turns', '.')
+before, last = weeks[starts[0]], weeks[starts[1]]
+if before['turns'] and last['in_runs'] and share(last) >= share(before) and settings['afterTurns'] > 2:
+    emit('tool-turns.nudge', 'warn', f'single-read runs did not drop week over week ({share(before):.1f} to '
+         f'{share(last):.1f} of 100 tool turns)', '.', 'lower batchNudge.afterTurns to 2')
