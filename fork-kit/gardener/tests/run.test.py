@@ -61,7 +61,7 @@ class State(gf.Temp):
         with open(os.path.join(self.folder(), 'report.md')) as f:
             local = f.read()
         self.assertIn('Gardener report (local, in full)', local)
-        self.assertIn(f'demo.thing: a thing to look at | docs/a.md', local)
+        self.assertIn('demo.thing: a thing to look at [new, since 2026-11-23] | docs/a.md', local)
         self.assertEqual(oct(os.stat(self.folder()).st_mode & 0o777), '0o700')
 
     def test_second_run_the_same_day_does_nothing_and_force_runs_again(self):
@@ -140,7 +140,7 @@ class State(gf.Temp):
             code, out = self.run_cli('run')
         self.assertEqual(code, 1)
         self.assertIn('example: failed', out)
-        self.assertEqual(os.listdir(self.folder()), ['lock'])           # no state, no temporary file
+        self.assertEqual(sorted(os.listdir(self.folder())), ['lock', 'repairs.lock'])           # no state, no temporary file
         self.assertEqual(self.gh.calls, [])                             # the files first, then GitHub
         self.assertEqual(self.run_cli('run')[0], 0)
         self.assertEqual(self.gh.writes(), ['create'])
@@ -372,7 +372,7 @@ class Checks(gf.Temp):
         self.assertEqual(len(rows), 3, out)
         issue, local = self.parts(out)
         self.assertIn('gardener.check-failed: exited with code 1 (the database is gone)', local)
-        self.assertIn('gardener.check-failed: exited with code 1 |', issue)
+        self.assertIn('gardener.check-failed: exited with code 1 (new) |', issue)
         self.assertNotIn('the database is gone', issue)                 # stderr: the local report only
         self.assertEqual(sum('cannot start' in r for r in rows), 2)
 
@@ -635,7 +635,7 @@ class Pull(gf.Temp):
 
     def seen(self):
         with open(os.path.join(self.state_dir, 'example', 'report.md')) as f:
-            return sorted(set(re.findall(r'demo\.file: seen \| (\w+\.txt)', f.read())))
+            return sorted(set(re.findall(r'demo\.file: seen \[[^]]*\] \| (\w+\.txt)', f.read())))
 
     def test_the_checks_read_the_root_after_a_pull_and_a_second_pull_is_a_no_op(self):
         new = self.commit(self.other, 'second.txt')

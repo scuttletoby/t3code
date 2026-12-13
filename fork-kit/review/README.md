@@ -79,6 +79,8 @@ pull request is held and the held line names the file to pass.
   - the base config requires `fork-ci-result` and the newest run of it on the head is not green (red, still going, none
     yet, or not by GitHub Actions). GitHub's required check holds such a head too, but a login the ruleset lets bypass
     merges past it, so the conveyor reads the check itself;
+  - that newest green run is no full run: it posted no `tested main` notice. A push runs only the cheap tier, whose
+    green says nothing about the app jobs; adding `fork:merge-ready` starts the full run (#1858);
   - GitHub or git cannot be read (every gh call times out after 120 s);
   - the pull request is a draft, closed, into another branch, or at another head than `--head`;
   - the head or the base tip moved between the judgement and the merge call (both are read again right before it);
