@@ -75,9 +75,10 @@ without printing it).
   `cancelled/` next to the queue folder). An id in there never starts: a queue file with the same id is moved there too
   and logged. To queue it again, delete the cancelled file first or use a new id.
 - `readyWhen`: `{"type": "none"}` (the default), `{"type": "pr-green", "pr": n}` (the newest run of the CI check
-  `ciCheck` on the PR's current head succeeded; the PR is open), or `{"type": "pr-merged", "pr": n}`. A `head`
-  field pins `pr-green` to one head. `{"type": "pr-red", "pr": n, "head": "<sha>"}` (the filler's own fix-red
-  items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on that head failed; a rerun makes it wait.
+  `ciCheck` (the repo's own, see `parents`) on the PR's current head succeeded; the PR is open), or
+  `{"type": "pr-merged", "pr": n}`. A `head` field pins `pr-green` to one head. `{"type": "pr-red", "pr": n,
+  "head": "<sha>"}` (the filler's own fix-red items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on
+  that head failed; a rerun makes it wait.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -141,6 +142,12 @@ Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code
 (`<queueDir>/briefs/lens-<pr>-<lens>-<head7>.md`: PR, head, lens, focus, and the text of `<lensRules>`, so a
 lens on another machine needs no file of this one) and queues one `lens` item pinned to that head, with role
 `review`. A new head is a new round; at most `maxRounds` rounds per lens. Delete the watch file when the PR is done.
+
+Every `lens` item's task, a rendered or a hand-queued one, ends with the project's lens post format when the config
+names one for the item's repository (`lensPostFormat`, below): the merge gate counts a lens report only in that
+format, so a lens whose brief left it out, or holds an old copy, would post a report that counts for nothing. A
+brief that already holds the format's text (blanks and line breaks aside), as a rendered brief whose `lensRules`
+carry it does, gets nothing added: the format is in the task once.
 A watch file's `parentThreadId` (and `parentEnvironmentId`) goes into each lens item it queues.
 
 ## Several parent threads
@@ -169,6 +176,10 @@ per workstream, that each queue their own work and get their own children's resu
   on the server's own machine runs in its parent thread's project, so it starts there only when the item's `repo`
   is its parent's (`parents[].repo`, else the config's `repo`); a linked machine needs that repository in its
   `projects`.
+  When that repository's CI check has another name than the config's `ciCheck`, the entry names it too
+  (`"ciCheck": "CI / test"`): green, red (fix-red) and the `label` step then read that check for its PRs. One
+  repository has one check name (the loader refuses two, or a `ciCheck` without `repo`). An item that waits on a PR
+  with no run of its check on the head says so in the log (`has no <check> run on <head7> yet (another name? ...)`).
 - **Who is allowed:** with a `parents` list (`[{"id": "<thread id>", "name": "<workstream>"}]`) only the threads it
   names, and the config's, may be named; an item naming another is refused and kept ("its parent thread X is not
   in the config's "parents" list"). Without the list any thread id is taken. A `parentThreadId` that is empty or
@@ -545,6 +556,7 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
   "lensRules": "/abs/path/lens-rules.md",
+  "lensPostFormat": { "owner/repo": "/abs/path/to/the/project/lens-post-format.md" },
   "defaults": {
     "account": "claudeAgent",
     "model": "claude-opus-5-5",
@@ -678,6 +690,13 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `lensPostFormat` (optional): the project's lens post format, a file whose text goes at the end of every `lens`
+  item's task (see Lenses above; inline, so a lens on a linked machine needs no file of this one). Either one file
+  for every repository, or `{"owner/name": file}` for each project that has one (case ignored); a repository the
+  map does not name, and a config without the key, get nothing added, as before. A missing, unreadable or empty
+  file keeps the project's lens items queued ("waiting <id>: the lens post format file ... is empty; kept") instead
+  of starting a lens whose report would not count; its other items start as usual. The format and the lens names
+  are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
@@ -901,6 +920,10 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Lens post format (`lensPostFormat`):** a lens started again (a new id) gets the same text added once, never
+  stacked; a start asked again from a left-over marker sends its kept task text unchanged, which already holds it.
+  Items already in `started/` are not changed. A config without the key adds nothing. A missing or empty file keeps
+  the project's lens items queued until it is back.
 - **Workflow push (`canPushWorkflows`):** measured again only when its record is stale, so a run, `status` or a
   second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
   either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
@@ -1178,6 +1201,22 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   head, not on main or any tag) is in a tag's old series by patch-id or by author, date and subject (fork #43: a
   PR from a series older than every tag). A series' patch-ids are kept in `<stateDir>/catch-up-series/<tip>.json`
   (the first time fetches its blobs: a minute or two per tag).
+- **Run cap (#1858):** each push starts CI runs, and a catch-up can push most open PRs at once. Before the first push of
+  a run, two small runs-list calls count the runs the repository started in the last 10 minutes and the last hour, of
+  every workflow and every event (GitHub blocks a whole repository's Actions for its compute, not one workflow's). A
+  run pushes only while fewer than `maxRunsPer10Minutes` (1 to 100, default 20) were created in the last 10 minutes and
+  fewer than `maxRunsPerHour` (1 to 100, default 100) in the last hour. Each push of its own counts as 5 runs (a push
+  starts 4 to 5), so on a quiet repository a run pushes 4 PRs, not all of them. The other PRs are held for a later
+  run. The count includes runs this tool did not start, so set the caps above the repository's normal rate.
+- **A hold is never silent and never endless.** Each run logs one line, and `catch-up-rebase --status` prints it: how
+  many PRs are held and which, the counts and how long the oldest has waited. When room opens, the PR held longest goes
+  first. A PR held for `maxHoldMinutes` (1 to 1440, default 30) is pushed although the cap is reached, at most one a run
+  and only when the cap left the run no room at all, and the log says so. So on a repository that never drops under the
+  cap this adds at most 12 pushes an hour (a run every 5 minutes), and with several PRs held each next one waits 5
+  minutes more. A count that fails holds the PRs like a reached cap, says so in the same line, and has the same longest
+  hold. A held PR keeps its catch-up pending past `pendingHours`, so it is not dropped.
+- **`--pr` skips the run cap.** It is one PR, and a merge may wait for it, so it is pushed at once and the log says that
+  it did not ask the cap. Its runs count toward the totals the next timer run reads.
 - **One PR now:** `catch-up-rebase --pr <n>` (no catch-up needed; e.g. a PR the conveyor blocked for a conflict).
   On a MERGEABLE PR it acts only when the head carries an old series (a writer merged the rewritten main into the
   old branch): with the current main in it, one commit on main with the same tree; after an older main (main moved
@@ -1187,9 +1226,12 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
   CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
   this main); 1: refused or stopped.
+  Exit 3 prints the last log line (why nothing was done) to stderr.
   `--dry-run` logs what it would do and changes nothing (it fetches no blobs for the content check either).
   A failing run (exit 1, "refused" or "stopped") prints its reason to stderr as well as to the log.
-- **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off.
+- **Config:** a `catchUp` block in this config. No block, or `"enabled": false`: off. The run cap's keys are in a
+  top-level `runCap` block beside it (`"runCap": { "maxRunsPer10Minutes": 20, "maxRunsPerHour": 100, "maxHoldMinutes": 30 }`),
+  each optional; another key or a value out of range is refused (exit 1, nothing pushed).
 
 ```json
 "catchUp": {
@@ -1213,6 +1255,17 @@ per head and main (a later catch-up looks at the same head again), the state wri
 while GitHub still calls it CONFLICTING (the comment's marker stops a second one),
 a queue item already in the queue or `started/` is not written again, an old tag on a first run or of a newly watched
 prefix is only noted, a
-broken state file is refused and kept. Pushing needs the user's git credentials for the repository (as a
+broken state file is refused and kept.
+
+| The run cap meets                    | What happens                                                                                        |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| A second run                         | it counts again from GitHub; only since when each PR is held is kept (`held` in `catch-up.json`)    |
+| A run stopped half-way               | each hold is written at once, so no waiting time is lost; pushed PRs are recorded as before         |
+| A config without the run cap's keys  | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                |
+| A state file from before the run cap | no PR is held yet: a hold starts now                                                                |
+| An empty run list                    | full room                                                                                           |
+| A GitHub error on the count          | the PRs are held, the line says why, the next run asks again; after `maxHoldMinutes` one a run goes |
+
+Pushing needs the user's git credentials for the repository (as a
 writer's push). Units: a user service `/usr/bin/python3 -I -B <path>/bin/catch-up-rebase --config <config>`
 (`Type=oneshot`) and a timer with `OnUnitActiveSec=5min`. Tests: `tests/catch-up.test.py`.
