@@ -521,7 +521,7 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
                 world.sent.push(command);
                 return { sequence: world.sent.length, storedEvents: [] };
               }),
-          } as never,
+          } as unknown as Orchestrator.OrchestratorV2["Service"],
           gate: Option.some({
             ...gate,
             acquire: (input) =>
@@ -658,7 +658,9 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
         let readable = false;
         const saves: Array<ReadonlyArray<string>> = [];
         const slots = yield* WorkerWakeSlots.makeWorkerWakeSlots({
-          orchestrator: { dispatch: () => Effect.die("unused") } as never,
+          orchestrator: {
+            dispatch: () => Effect.die("unused"),
+          } as unknown as Orchestrator.OrchestratorV2["Service"],
           gate: Option.some(yield* SlotGate.SlotGate.pipe(Effect.provide(gateOf(world)))),
           threadOf: () => Effect.succeed({ instanceId: ProviderInstanceId.make("claudeAgent") }),
           questionOpen: () => Effect.succeed(true),

@@ -2,7 +2,7 @@
  * Fork: upstream's idle compaction and a delegated task's question to its idle parent start a run,
  * so each takes an agent slot, with a place in the gate's line. A refused compaction asks again
  * while the thread stays idle and its prompt cache window is open, then is skipped. A refused
- * question wake is kept in `HELD_WAKES_FILE` and sent once with a slot.
+ * question wake (or a route's message, `holds`) is kept in a file and sent once with a slot.
  */
 import {
   type CommandId,
@@ -33,6 +33,7 @@ import {
 } from "../orchestration-v2/IdleCompaction.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import type { ThreadManagementProviderInstanceDisabledError } from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
@@ -131,8 +132,27 @@ export interface HeldWakesStore {
   readonly save: (wakes: ReadonlyArray<MessageDispatch>) => Effect.Effect<void>;
 }
 
-export interface WorkerWakeInput<E, F, G> {
-  readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
+/** What sends a wake: upstream's orchestrator, or a route's thread management. */
+export interface WakeDispatcher {
+  readonly dispatch: (
+    command: OrchestrationV2ServerCommand,
+  ) => Effect.Effect<
+    Orchestrator.OrchestratorV2DispatchResult,
+    Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
+  >;
+}
+
+export interface WorkerWakeInput<
+  E,
+  F,
+  G,
+  O extends WakeDispatcher = Orchestrator.OrchestratorV2["Service"],
+> {
+  readonly orchestrator: O;
+  /** The messages held when refused a slot; default: a delegated task question's wake. */
+  readonly holds?: (command: MessageDispatch) => boolean;
+  /** What the held messages are, in the logs; default "delegated task question". */
+  readonly kind?: string;
   readonly gate: Option.Option<SlotGate.SlotGate["Service"]>;
   readonly threadOf: (threadId: ThreadId) => Effect.Effect<WakeThread, E>;
   /** Whether the question is still open: pending, and its task not settled. */
@@ -152,10 +172,15 @@ export interface WorkerWakeInput<E, F, G> {
  * Upstream's orchestrator with the two gated, and `retry`, which sends the held wakes that have a
  * slot now (the layer runs it every `HELD_WAKE_RETRY`). With no gate it is upstream's own.
  */
-export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <E, F, G>(
-  input: WorkerWakeInput<E, F, G>,
-) {
+export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
+  E,
+  F,
+  G,
+  O extends WakeDispatcher = Orchestrator.OrchestratorV2["Service"],
+>(input: WorkerWakeInput<E, F, G, O>) {
   const { orchestrator, gate } = input;
+  const holds = input.holds ?? isQuestionWake;
+  const kind = input.kind ?? "delegated task question";
   if (Option.isNone(gate))
     return { orchestrator, retry: Effect.void, held: (): ReadonlyArray<MessageDispatch> => [] };
   const held = new Map<CommandId, MessageDispatch>();
@@ -194,7 +219,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     }
     loaded = true;
     if (fromFile.value.length > 0)
-      yield* Effect.logInfo("held delegated task questions loaded: sent when a slot frees", {
+      yield* Effect.logInfo(`held ${kind}s loaded: sent when a slot frees`, {
         count: fromFile.value.length,
       });
     if (since.length > 0) yield* save;
@@ -205,10 +230,9 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
   const unread = Effect.fn("WorkerWakeSlots.unread")(function* (command: MessageDispatch) {
     if (unreadLogged.has(command.commandId)) return false;
     unreadLogged.add(command.commandId);
-    yield* Effect.logWarning(
-      "held delegated task question waits: its parent or question could not be read",
-      { threadId: command.threadId },
-    );
+    yield* Effect.logWarning(`held ${kind} waits: its parent or question could not be read`, {
+      threadId: command.threadId,
+    });
     return false;
   });
 
@@ -285,7 +309,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     if (detail === null) return yield* orchestrator.dispatch(command);
     held.set(command.commandId, command);
     yield* save;
-    yield* Effect.logInfo("delegated task question waits for an agent slot", {
+    yield* Effect.logInfo(`${kind} waits for an agent slot`, {
       threadId: command.threadId,
       detail,
     });
@@ -309,7 +333,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     if ((yield* slotFor(command, place)) !== null) return false;
     yield* orchestrator.dispatch(command).pipe(
       Effect.catchCause((cause) =>
-        Effect.logWarning("waking the parent of a delegated task question failed", {
+        Effect.logWarning(`sending a held ${kind} failed`, {
           threadId: command.threadId,
           cause,
         }),
@@ -330,16 +354,17 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     if (changed) yield* save;
   }).pipe(Effect.withSpan("WorkerWakeSlots.retry"));
 
+  // Same signature as the given dispatch: a held message is NOTHING_STORED, compaction's checks fail-safe.
+  const isHeld = (command: OrchestrationV2ServerCommand): command is MessageDispatch =>
+    command.type === "message.dispatch" && holds(command);
+  const dispatch = ((command: OrchestrationV2ServerCommand) =>
+    isIdleCompaction(command)
+      ? compaction(command)
+      : isHeld(command)
+        ? question(command)
+        : orchestrator.dispatch(command)) as O["dispatch"];
   return {
-    orchestrator: {
-      ...orchestrator,
-      dispatch: (command: OrchestrationV2ServerCommand) =>
-        isIdleCompaction(command)
-          ? compaction(command)
-          : isQuestionWake(command)
-            ? question(command)
-            : orchestrator.dispatch(command),
-    } satisfies Orchestrator.OrchestratorV2["Service"],
+    orchestrator: { ...orchestrator, dispatch },
     retry,
     held: (): ReadonlyArray<MessageDispatch> => [...held.values()],
   };

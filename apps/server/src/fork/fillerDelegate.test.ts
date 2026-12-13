@@ -31,6 +31,7 @@ import * as Path from "effect/Path";
 import * as Scope from "effect/Scope";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -52,6 +53,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import * as SlotGate from "../slots/SlotGate.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
@@ -70,7 +72,7 @@ const world = (
   answers: ReadonlyArray<FillerDelegate.StartAnswer>,
   options: {
     readonly parentGone?: boolean;
-    readonly wake?: "sent" | "no_slot";
+    readonly wake?: "sent" | "held" | "failed";
     /** The start's wakes in order (the last repeats); one held run by default. */
     readonly startWakes?: ReadonlyArray<FillerDelegate.StartWake>;
     readonly existing?: ReadonlyArray<FillerDelegate.Existing>;
@@ -286,11 +288,13 @@ describe("a slot filler message to its parent", () => {
     }),
   );
 
-  it.effect("no slot, a gone parent or no text: refused, nothing sent", () =>
+  it.effect("no slot: held; a failed send, a gone parent or no text: refused", () =>
     Effect.gen(function* () {
-      const full = world([started], { wake: "no_slot" });
-      const a = yield* FillerDelegate.runFillerNotify(full.value, note);
-      expect(a.type === "refused" && a.code).toBe("slots_full");
+      const full = world([started], { wake: "held" });
+      expect(yield* FillerDelegate.runFillerNotify(full.value, note)).toEqual({ type: "held" });
+      const failed = world([started], { wake: "failed" });
+      const f = yield* FillerDelegate.runFillerNotify(failed.value, note);
+      expect(f.type === "refused" && f.code).toBe("orchestration_error");
       const gone = world([started], { parentGone: true });
       const b = yield* FillerDelegate.runFillerNotify(gone.value, note);
       expect(b.type === "refused" && b.code).toBe("parent_missing");
@@ -371,6 +375,8 @@ interface Store {
   memory?: Record<string, unknown>;
   /** The environment ids t3_environment_read was asked for, in order. */
   memoryAsked?: Array<string>;
+  /** The slot gate (only with `layerGate`) refuses every ask while true. */
+  slotsFull?: boolean;
   /** Optional resolved selection returned by delegate_task and stored on the subagent record. */
   resolved?: {
     readonly driver?: string;
@@ -498,6 +504,24 @@ const layerStore = (store: Store) =>
         ),
     }),
   );
+
+/** A slot gate that refuses while `store.slotsFull`, else gives a slot. */
+const layerGate = (store: Store) =>
+  Layer.mock(SlotGate.SlotGate)({
+    acquire: () =>
+      Effect.sync(() =>
+        store.slotsFull === true
+          ? ({
+              type: "refuse",
+              message: "full",
+              refusal: { type: "unread", problem: "timeout" },
+            } as never)
+          : ({ type: "allow", token: "slot-token" } as never),
+      ),
+    started: () => Effect.void,
+    release: () => Effect.void,
+    leave: () => Effect.void,
+  });
 
 /**
  * The MCP server's delegate_task, in its real order: refused while the parent has no run (checked before its own
@@ -1239,6 +1263,53 @@ describe("the slot filler routes in the server's router", () => {
         const gone = yield* server.notify(operate, { ...note, requestId: "idle-alarm:2" });
         expect(gone.status).toBe(404);
         expect(store.dispatched).toHaveLength(1);
+      }),
+    ),
+  );
+});
+
+describe("a message to the parent while every agent slot is taken", () => {
+  it.effect("is held on disk, answered sent, and sent once when a slot frees", () =>
+    provided(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          slotsFull: true,
+        };
+        const server = yield* serveWith(
+          Layer.merge(layerStore(store), layerGate(store)),
+          fakeMcp(store),
+        );
+        const note = { parentThreadId: parentId, requestId: "alert-1", text: "[kit] m: drift" };
+        const first = yield* server.notify(operate, note);
+        expect(first.status).toBe(200);
+        expect(JSON.parse(first.text)).toEqual({ state: "sent", held: true });
+        // Asked again (a client retry): still the one held message, nothing dispatched.
+        expect(JSON.parse((yield* server.notify(operate, note)).text)).toEqual({
+          state: "sent",
+          held: true,
+        });
+        expect(wakesOf(store)).toEqual([]);
+        expect(JSON.parse(yield* fs.readFileString(file)).wakes).toHaveLength(1);
+
+        store.slotsFull = false;
+        yield* TestClock.adjust("5 seconds");
+        expect(wakesOf(store)).toHaveLength(1);
+        expect(wakesOf(store)[0]).toMatchObject({
+          threadId: parentId,
+          text: "[kit] m: drift",
+          dispatchMode: { type: "queue_after_active" },
+        });
+        // Sent: a retry of it now is answered from its receipt, never sent twice.
+        expect(JSON.parse((yield* server.notify(operate, note)).text)).toEqual({ state: "sent" });
+        yield* TestClock.adjust("5 seconds");
+        expect(wakesOf(store)).toHaveLength(1);
       }),
     ),
   );
