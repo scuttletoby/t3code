@@ -4,14 +4,9 @@
     "import * as LaunchMcpProfile from \"../fork/launchMcpProfile.ts\"; // Fork: MCP profile launch",
     "yield* LaunchMcpProfile.refuseUnlessHere(caller); // Fork: MCP profile launch",
     "LaunchMcpProfile.startsHere(caller); // Fork: MCP profile launch",
-    "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch"
-  ],
-  "announced": {
-    "since": "2026-12-13",
-    "added": [
-      "import * as QueuedRunCaller from \"../fork/queuedRunCaller.ts\"; // Fork: a wake turn waits for its run",
-      "Effect.flatMap(QueuedRunCaller.afterQueuedRun(loadCaller())), // Fork: a wake turn waits",
-      "Effect.flatMap(QueuedRunCaller.afterQueuedRun(readCaller())), // Fork: a wake turn waits"
-    ]
-  }
+    "yield* LaunchMcpProfile.checkForwarded(name, params, target); // Fork: MCP profile launch",
+    "import * as QueuedRunCaller from \"../fork/queuedRunCaller.ts\"; // Fork: a wake turn waits for its run",
+    "Effect.flatMap(QueuedRunCaller.afterQueuedRun(loadCaller())), // Fork: a wake turn waits",
+    "Effect.flatMap(QueuedRunCaller.afterQueuedRun(readCaller())), // Fork: a wake turn waits"
+  ]
 }
