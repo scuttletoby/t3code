@@ -24,7 +24,9 @@ commit on the fork's protected `ci-release` branch. Check the generated plan bef
 `project apply` creates the index and missing starter workflows. Existing files are checked for drift and kept if they
 differ. Resolve the differences in your template or keep your existing CI by naming it. The generated index is
 `.t3code/project.json`; delete the temporary input template after committing the index. `project check` validates the
-index offline and `project plan` checks the checkout. The index's optional `policies` map can point at the project's
+index offline and names each file whose fork CI sha or tag is not the index's (workflow pins, the scheduled workflow's
+checkout, `.github/fork-ci.json`, the `pinFiles` below), with both values; with `--template` it validates that file
+only. `project plan` checks the checkout. The index's optional `policies` map can point at the project's
 existing `review`, `capacity`, and `models` config files. Their consumers and defaults are the same
 [review kit](../review/README.md), [capacity kit](../heavy/README.md), and [model routing](../slot-filler/README.md)
 as before. Private host settings and credentials stay outside the project index.
@@ -112,8 +114,20 @@ when the bump changes workflow files. A token that can trigger the project's usu
 workflow with a pin that contains this adopter, or bump an older pin manually with `project pin --write` first.
 
 `project pin` shows the update plan. `project pin --write` updates the index, matching fork workflow pins, and the blob
-IDs in `.github/fork-ci.json` if the project uses that file. `project pin --open-pr` is the scheduled workflow's entry
-point. It uses the project checkout's Git credentials, and expects a clean checkout at the current default branch tip.
+IDs in `.github/fork-ci.json` if the project uses that file. A project that keeps the fork CI commit in other files too
+(a `.github/checkout-state.json` `uses:` entry, review-kit links in `.github/lenses/*.md` or a review skill) lists them
+in the index's `pinFiles` (paths or globs), and the update moves them with the rest. A fork reference is
+`<fork>/<path>@<version>` or a link `<fork>/blob/<version>/...` (or `/tree/`), the version a `ci/vN` tag, a sha or a
+short sha. On each line that holds one, the old tag becomes the new tag and the old sha, or a prefix of it, the new sha
+cut to the same length, as the review gate's pin-only check reads a link line. A loose tag or sha belongs to the
+nearest reference before it (else after it): one that belongs to another repository's reference stays, as do other
+text and the line ends. The update refuses a pattern that names no file, a listed file that is not UTF-8 or holds no
+fork reference, and one pinned to a third tag or sha. In `check`, each fork reference must be at the index's pin, and
+on its line the loose tags must include the index's tag (an older tag there is history) and the loose shas the index's
+sha or a prefix of it. The scheduled update runs the pinned release's `project.py`, so add `pinFiles` once the pin is at
+a release that knows the key (`project check` refuses it otherwise). `project pin --open-pr` is the scheduled
+workflow's entry point. It uses the project checkout's Git credentials, and expects a clean checkout at the current
+default branch tip.
 An interrupted run can reuse its own already-pushed branch if it contains the same changes. A PR does not merge itself.
 
 ## Simplify first
