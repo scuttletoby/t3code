@@ -14,7 +14,9 @@ On the web, with it on:
   Orchestrator(s), drawn as ordinary rows: their menu, settle, snooze and pin work as anywhere, and
   so do the jump keys (numbered in the order drawn), shift-click ranges, the bulk-selection menu and
   swipes. A settled or snoozed role thread stays on top, and its menu offers Un-settle or Wake.
-  Dragging a role row is not supported yet.
+  A role row drags out to the composer as thread context, like any row (with the other selected
+  rows when it is selected). It keeps its place on top, so it does not reorder and dropping it in
+  the list does nothing; pin, settle or snooze it from its menu or a swipe.
   An archived or deleted one, a sub-agent or a thread moved to another project holds no role.
 - **Other threads (N)** folds every other thread the list would show open (pinned, active,
   working). Its heading counts them and, when any waits for you (an approval, a question, a

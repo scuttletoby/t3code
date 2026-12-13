@@ -1,0 +1,5 @@
+- Change: In the calm sidebar, the Assistant and orchestrator rows drag out to a message box as thread context, like any other row.
+- Why: These rows could not be dragged at all.
+- Setting: the calm sidebar's (`client.calmSidebarEnabled`)
+- Default: on where the role rows show
+- PR: [#1998](https://github.com/scuttletoby/t3code/pull/1998)
