@@ -133,8 +133,11 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
 - **Joins.** A row belongs to the changes it names, else to those of its run id, its release, or its revision. A row
   that joins to none is under `unmatched`: a total, and the row itself in the snapshot of its own day.
 - **Shared work counts once.** A run for several changes is split evenly between them. A batch's first list of changes
-  is its list; a later row may name a part of it, never more.
-- **Delivered means verified.** Merged or released is its own state, with its age. A cancelled release delivers nothing.
+  is its list; a later row may name a part of it, never more. So a release exported as one `released` row per change
+  (with `change`) keeps only its first change: export a release as one row with all its `changes`.
+- **Delivered means verified.** Merged or released is its own state, with its age. A cancelled release delivers nothing
+  (by time: an id that is cancelled and then released again counts from the new `released` row). A `verified` row
+  dated before `accepted` gives no elapsed time and a `time_order` gap.
 - **Stages** run from the milestone before in time, so they add up to the whole. A stage after a missing milestone has no
   number. A project without some milestones names the ones it has in `stages`. `started` is also an agent run linked
   to the change; `green` is also a successful `greenWorkflow` run, the last one before the merge.
@@ -142,24 +145,29 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
 - **Tokens** are per provider, raw and weighted (input 1, cache write 1.25, cache read 0.1, output 5). A run whose
   provider reported nothing is a gap, not 0. Tokens of native subagents come without a cache split and weigh as plain input.
   Quota is not read.
-- **Null is not zero.** A source without rows gives null, and so do the runner minutes of a change with a run whose jobs
-  were not saved. So does a `wake`, `review` or quality event that was never
-  seen, unless `recorded` says the project records it.
+- **Null is not zero.** A source without rows gives null, and so do the runner minutes of a change with a run whose
+  newest attempt has not all its jobs saved (`runs_without_jobs`); such a run is never `green`. So does a `wake`,
+  `review` or quality event that was never seen, unless `recorded` says the project records it.
 - **Before and after a rollout:** the last 7 active days before it, and the first 7 after it up to the next rollout.
-  A day is active when a change has an event on it; a day with the rollout in its middle is on neither side. Only
-  changes with the same area, risk and size are compared, with the earlier ones weighted to the later mix.
+  A day is active when a change or a quality event has a row on it; a day with the rollout in its middle is on neither
+  side. Only changes with the same area, risk and size are compared, with the earlier ones weighted to the later mix.
   `improvement_pct` is `1 - after/before` of the median. `savings_shown` is true only with 7 days on both sides and no
   rise in p90, backlog or any quality count; `why_not` names what is missing.
 
 ### Runs again, stops half-way, old or empty state
 
 - The same files give the same bytes; an export made twice counts once.
-- A snapshot holds only rows dated up to its day, so an old day can be made again when rows arrive late. If there are now
-  fewer rows than its saved snapshot had, the saved one is kept (`coverage_lost`).
+- A snapshot holds only rows dated up to its day, so an old day can be made again when rows arrive late. A CI run that
+  was not over by the end of that day has no result on it. If there are now fewer rows than a saved snapshot of the day
+  had (under any rollout folder), the saved one is kept (`coverage_lost`) and no baseline is frozen. There is one
+  snapshot per day: after a rollout is added to the config, the day's older snapshot in another folder is removed.
 - Writes are a `.part-` file then a rename. A damaged or older snapshot is made again.
 - `baseline.json` (the window before the first rollout) is written once and never changed. Late rows that would change
-  it are reported (`baseline_differs`). A damaged one stops the run: move it away to freeze a new one.
-- Unread lines, missing sources, a silent provider, and CI runs `ci_demand.py` did not save are all `gaps`.
+  its days, backlog, quality counts or a change's kind or elapsed time are reported (`baseline_differs`); a later
+  review of a delivered change is not. A damaged one stops the run: move it away to freeze a new one.
+- Unread lines, missing sources, a silent provider, and CI runs `ci_demand.py` did not save are all `gaps`. When it
+  stopped half-way, a run with only some of its jobs saved is `runs_without_jobs`, and a busy day (over 1000 runs, asked
+  in halves) with a half not saved is `runs_not_listed`, counted from the whole day's total.
 
 ### Config
 

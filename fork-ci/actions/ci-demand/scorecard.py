@@ -246,9 +246,11 @@ def read_events(source, cfg, end, other, ignored):
 
 
 def read_ci(source, cfg, end):
-    """({run id: run}, runs on list pages that were not saved, days without a list) from the pages ci_demand.py
-    saved: every job of every attempt once. It does not save a list page while a run on it goes on."""
-    runs, newest, paged, lists = {}, {}, set(), {}
+    """({run id: run}, runs on list pages that were not saved, days without a list, parts of days without a list) from
+    the pages ci_demand.py saved: every job of every attempt once. It does not save a list page while a run on it goes
+    on. A run whose newest attempt has not all its jobs saved (ci_demand.py stopped half-way) is `no_jobs`: its
+    minutes and its result are not known."""
+    runs, newest, windows, pages, later = {}, {}, {}, {}, set()
     prefix = f'repos/{cfg["repo"]}/actions/runs'
 
     def run(rid):
@@ -263,10 +265,10 @@ def read_ci(source, cfg, end):
                 raise ValueError
             if not key.startswith((prefix + '?', prefix + '/')):
                 continue   # another repository's page
-            m = re.match(re.escape(prefix) + r'\?created=([0-9-]{10}T[0-9:]{8}Z)\.\.', key)
-            if m and when(m.group(1)) < end and body['total_count'] <= SEARCH_CAP:   # over it, it was asked in halves
-                got = lists.setdefault(re.sub(r'&page=[0-9]+$', '', key), [m.group(1)[:10], 0, 0])
-                got[1], got[2] = max(got[1], body['total_count']), got[2] + len(body['workflow_runs'])
+            m = re.match(re.escape(prefix) + r'\?created=([0-9-]{10}T[0-9:]{8}Z)\.\.([0-9-]{10}T[0-9:]{8}Z)&', key)
+            if m and when(m.group(1)) < end:
+                got = windows.setdefault((when(m.group(1)), when(m.group(2))), [0, 0])
+                got[0], got[1] = max(got[0], body['total_count']), got[1] + len(body['workflow_runs'])
             for r in body.get('workflow_runs', []):
                 at, rid, attempt = when(r['created_at']), name_of(r['id']), count(r.get('run_attempt')) or 1
                 if at is None or rid is None:
@@ -276,12 +278,16 @@ def read_ci(source, cfg, end):
                 newest[rid] = attempt
                 run(rid).update(revision=name_of(r.get('head_sha')), at=at, attempts=attempt,
                                 workflow=os.path.basename(r.get('path') or ''), conclusion=r.get('conclusion'))
-            m = re.match(re.escape(prefix) + r'/([0-9]+)/jobs\?', key)
-            if m:
-                paged.add(m.group(1))
+            m = re.match(re.escape(prefix) + r'/([0-9]+)/jobs\?.*?(?:#attempt=([0-9]+))?$', key)
+            if m:   # saved jobs per attempt: (the most total_count said, the jobs on its pages)
+                got = pages.setdefault(m.group(1), {}).setdefault(int(m.group(2) or 1), [0, 0])
+                got[0], got[1] = max(got[0], body['total_count']), got[1] + len(body['jobs'])
             for j in body.get('jobs', []) if m else []:
                 done, made = when(j.get('completed_at')), when(j.get('created_at')) or when(j.get('started_at'))
-                if done is None or made is None or done >= end:
+                if done is None or made is None:
+                    continue
+                if done >= end:   # this snapshot's day is older: the run was not over by its end
+                    later.add(m.group(1))
                     continue
                 r = run(m.group(1))
                 r['jobs'][name_of(j.get('id')) or f'{made}'] = {
@@ -294,15 +300,38 @@ def read_ci(source, cfg, end):
     for r in runs.values():
         jobs = r.pop('jobs').values()
         r['minutes'] = sum(max(0, (j['done'] - j['start']).total_seconds()) for j in jobs if j['ran'] and j['start']) / 60
+        saved = pages.get(r['id'], {})
+        last = max([r['attempts'], *saved])   # a page of attempt N holds the jobs of attempts 1..N
+        total, got = saved.get(last, (1, 0))
+        r['no_jobs'] = got < total and r['conclusion'] != 'skipped'
         r['attempts'] = max([r['attempts'], *(j['attempt'] for j in jobs)])
+        if r['id'] in later:   # its result on this day is not known: the attempts it had made by then, no conclusion
+            r['attempts'], r['conclusion'] = max([1, *(j['attempt'] for j in jobs)]), None
         r['done'] = max((j['done'] for j in jobs), default=None)
-        r['no_jobs'] = r['id'] not in paged and r['conclusion'] != 'skipped'
         source.took(r['at'])
-    unlisted = sum(max(0, total - n) for _, total, n in lists.values())
-    days, last = {d for d, _, _ in lists.values()}, end.date() - DAY
-    first = dt.date.fromisoformat(min(days)) if days else last
-    return runs, unlisted, [str(first + n * DAY) for n in range((last - first).days + 1)
-                            if str(first + n * DAY) not in days] if source.found else []
+    unlisted, holes, days, last = 0, 0, {s.date() for s, _ in windows}, end.date() - DAY
+    first = min(days) if days else last
+    no_list = [str(first + n * DAY) for n in range((last - first).days + 1) if first + n * DAY not in days]
+
+    def walk(start, stop):
+        """(runs listed in [start, stop], runs known to be missing, parts with no saved list): the window and the
+        halves ci_demand.py asks for when its total is over the cap."""
+        w = windows.get((start, stop))
+        if w and (w[0] <= SEARCH_CAP or stop - start <= dt.timedelta(seconds=1)):
+            return w[1], max(0, w[0] - w[1]), 0
+        if not w and not any(start <= s and e <= stop for s, e in windows):
+            return 0, 0, 1
+        mid = (start + (stop - start) / 2).replace(microsecond=0)
+        parts = [walk(start, mid), walk(mid + dt.timedelta(seconds=1), stop)]
+        n, missing, empty = (sum(x) for x in zip(*parts))
+        if w:   # its total says how many runs the parts that were not saved hold
+            return n, max(missing, w[0] - n), 0
+        return n, missing, empty
+    for d in sorted(days):
+        if d <= last:
+            _, missing, empty = walk(day_start(d), day_start(d) + DAY - dt.timedelta(seconds=1))
+            unlisted, holes = unlisted + missing, holes + empty
+    return runs, unlisted, no_list if source.found else [], holes
 
 
 def read_agents(source, cfg, end, other):
@@ -384,7 +413,19 @@ class Joined:
         for e in events:   # a release that names only its revision
             if e['release'] and e['release'] not in self.releases and e['revision'] in self.revisions:
                 self.releases[e['release']] = set(self.revisions[e['revision']])
-        cancelled = {e['release'] for e in events if e['event'] == 'release_cancelled' and e['release']}
+        marks = {}   # release id: its released and cancelled rows by time (an id can be cancelled and released again)
+        for e in events:
+            if e['event'] in ('released', 'release_cancelled') and e['release']:
+                marks.setdefault(e['release'], []).append((e['at'], e['event'] == 'released'))
+
+        def gone(e):
+            """A `released` row cancelled before the next release of its id, or a `verified` row of a release whose
+            last release before it was cancelled."""
+            rows = sorted(marks.get(e['release'], ()))
+            if e['event'] == 'released':
+                return any(t >= e['at'] and not up for t, up in rows if not any(e['at'] < u <= t and v for u, v in rows))
+            before = [up for t, up in rows if t <= e['at']]
+            return bool(before) and not before[-1]
         self.seen = {e['event'] for e in events} | cfg['recorded']
         self.quality = []
         for e in events:
@@ -395,7 +436,7 @@ class Joined:
             if not ids:
                 self.lost('releases' if e['release'] else 'events', e['at'], event=e['event'], revision=e['revision'],
                           run=e['run'], release=e['release'])
-            if e['event'] == 'released' and e['release'] in cancelled:
+            if e['event'] in ('released', 'verified') and e['release'] and gone(e):
                 continue   # its changes wait for the next release
             for c in sorted(ids):
                 self.change(c)['events'].append(e)
@@ -413,7 +454,7 @@ class Joined:
                 cost['attempts'] += r['attempts'] / len(ids)
                 cost['no_jobs'] += r['no_jobs']
                 if cfg['greenWorkflow'] and r['workflow'] == cfg['greenWorkflow'] and r['conclusion'] == 'success' \
-                        and r['done']:
+                        and r['done'] and not r['no_jobs']:   # partly saved: its green time is not known
                     cost['events'].append({'event': 'green', 'at': r['done'], 'revision': r['revision']})
         for a in sorted(agents.values(), key=lambda a: (a['at'], a['id'])):
             ids = sorted(next((self.runs[i] for i in a['ids'] if i in self.runs), ()))
@@ -500,9 +541,13 @@ def row_of(ch, joined, sources, end):
     reviews = [e for e in events if e['event'] == 'review']
     rounds = len({e['revision'] for e in reviews if e['revision']}) + sum(not e['revision'] for e in reviews)
     has_ci, has_agents = sources['ci'].rows > 0, sources['agents'].rows > 0
+    elapsed = (verified - m['accepted']).total_seconds() if verified and m['accepted'] else None
+    if elapsed is not None and elapsed < 0:
+        joined.gap('time_order', f'change {shown(ch["id"])}: verified before it was accepted; its elapsed time is left out')
+        elapsed = None
     return {'change': ch['id'], 'state': state, **labels, 'milestones': {k: iso(v) for k, v in m.items()},
             'missing': [s for s in cfg['stages'] if m[s] is None], 'stages_s': stages,
-            'elapsed_s': (verified - m['accepted']).total_seconds() if verified and m['accepted'] else None,
+            'elapsed_s': elapsed,
             'age_s': (end - m['accepted']).total_seconds() if m['accepted'] and state not in ('delivered', 'dropped') else None,
             'held_s': held, 'closed_at': iso(max(at('closed'), default=None)) if state == 'dropped' else None,
             'runner_minutes': ch['minutes'] if has_ci and not ch['no_jobs'] else None, 'ci_runs': ch['runs'] if has_ci else None,
@@ -614,7 +659,7 @@ def build(cfg, args, day):
     other, ignored = {'events': 0, 'agents': 0}, {}
     events = sorted(read_events(sources['events'], cfg, end, other, ignored)
                     + read_events(sources['releases'], cfg, end, other, ignored), key=lambda e: e['at'])
-    ci, unlisted, no_list = read_ci(sources['ci'], cfg, end)
+    ci, unlisted, no_list, holes = read_ci(sources['ci'], cfg, end)
     joined = Joined(cfg, events, ci, read_agents(sources['agents'], cfg, end, other),
                     other, sources)
     rows = [row_of(ch, joined, sources, end) for _, ch in sorted(joined.changes.items())]
@@ -635,11 +680,13 @@ def build(cfg, args, day):
             joined.gap('provider_missing', f'{shown(p)}: no run in the last {WINDOW} days')
     no_jobs = sum(r['no_jobs'] for r, _ in joined.ci)
     if no_jobs:
-        joined.gap('runs_without_jobs', f'{no_jobs} CI runs have no saved jobs: run ci_demand.py again')
-    if unlisted or no_list:
+        joined.gap('runs_without_jobs', f'{no_jobs} CI runs have not all their jobs saved: run ci_demand.py again')
+    if unlisted or no_list or holes:
         joined.gap('runs_not_listed', f'{unlisted} CI runs are on list pages that were not saved, {len(no_list)} days '
-                   f'have no list{f" (first {no_list[0]})" if no_list else ""}: run ci_demand.py again for them')
-    active = sorted({e['at'].date() for ch in joined.changes.values() for e in ch['events']})
+                   f'have no list{f" (first {no_list[0]})" if no_list else ""}, {holes} parts of busy days have no '
+                   'list: run ci_demand.py again for them')
+    active = sorted({e['at'].date() for ch in joined.changes.values() for e in ch['events']}
+                    | {t.date() for t, _ in joined.quality})   # a miss that joins to no change still counts
     backlog = backlog_at(rows)
     windows, starts = {}, [t for t, _ in cfg['rollouts']] + [end]
     for i, (t, name) in enumerate(cfg['rollouts']):
@@ -688,8 +735,17 @@ def load(path, part):
     raise ValueError(f'{path} is damaged or of another version: move it away to start a new one')
 
 
-def baseline(cfg, folder, windows, joined):
-    """The window before the first rollout, frozen the first time it holds a delivered change."""
+def settled(w):
+    """What a frozen window is checked by: its days, backlog, misses and each change's kind and elapsed time (later
+    rows of a delivered change, such as one more review, do not change it)."""
+    return {'days': w['days'], 'open_at_end': w['open_at_end'], 'quality': w['quality'],
+            'changes': sorted((r['change'], *(str(r[k]) for k in LABELS), str(r['elapsed_s']),
+                               r['milestones']['verified']) for r in w['changes'])}
+
+
+def baseline(cfg, folder, windows, joined, freeze=True):
+    """The window before the first rollout, frozen the first time it holds a delivered change (not by a run whose
+    files hold fewer rows than before: `freeze` False)."""
     if not windows:
         return None
     path = os.path.join(folder, 'baseline.json')
@@ -697,12 +753,14 @@ def baseline(cfg, folder, windows, joined):
     new = {'v': FORMAT, 'project': cfg['project'], 'before_rollout': name, 'at': iso(at), 'window': windows[name][0]}
     old = load(path, 'window')
     if old is None:
-        if not new['window']['changes']:
-            joined.gap('baseline_empty', f'no delivered change before {name}: nothing to compare with yet')
+        if not new['window']['changes'] or not freeze:
+            joined.gap(*('baseline_empty', f'no delivered change before {name}: nothing to compare with yet') if freeze
+                       else ('baseline_not_frozen', 'files that hold fewer rows than a saved snapshot freeze nothing'))
             return None
         write(path, new)
         return new
-    if old != new:
+    if {k: v for k, v in old.items() if k != 'window'} != {k: v for k, v in new.items() if k != 'window'} \
+            or settled(old['window']) != settled(new['window']):
         joined.gap('baseline_differs', 'the files now give another baseline than the frozen one; the frozen one is used')
     return old
 
@@ -714,26 +772,34 @@ def snapshot(cfg, args, day):
     folder = os.path.join(top, doc['rollout'])
     for d in (args.state, top, folder):
         private_folder(d)
-    base = baseline(cfg, top, windows, joined)
+    path = os.path.join(folder, f'{day}.json')
+    # The saved snapshots of this day, also under another rollout (the config's rollouts changed since).
+    saved = sorted(glob.glob(os.path.join(glob.escape(top), '*', f'{day}.json')))
+    fewer = set()
+    for p in saved:
+        with contextlib.suppress(ValueError, AttributeError, TypeError, KeyError):   # damaged: made from the same files again
+            old = load(p, 'coverage')['coverage']
+            fewer |= {f'{k} {old[k]["rows"]} -> {s["rows"]}' for k, s in doc['coverage'].items()
+                      if k in old and s['rows'] < old[k]['rows']}
+    fewer = sorted(fewer)
+    base = baseline(cfg, top, windows, joined, freeze=not fewer)
     doc['rollouts'] = {name: {
         'before': numbers(before, cfg['stages']), 'after': numbers(after, cfg['stages']),
         'against_before': compare(before, after, cfg['stages']),
         'against_baseline': compare(base['window'], after, cfg['stages']) if base else None}
         for name, (before, after) in windows.items()}
-    path = os.path.join(folder, f'{day}.json')
     doc['gaps'] = [{'kind': k, 'text': t} for k, t in joined.gaps]
     doc = tidy(doc)
-    try:
-        old = load(path, 'coverage')
-    except ValueError:
-        old = None   # made from the same files: made again
-    fewer = [f'{k} {old["coverage"][k]["rows"]} -> {s["rows"]}' for k, s in doc['coverage'].items()
-             if old and s['rows'] < old['coverage'][k]['rows']]
     if fewer:
         doc['gaps'].append({'kind': 'coverage_lost', 'text': 'fewer rows than the saved snapshot of this day ('
                             + ', '.join(fewer) + '): the saved one is kept'})
         return doc, path, 'kept'
-    return doc, path, 'written' if write(path, doc) else 'unchanged'
+    what = 'written' if write(path, doc) else 'unchanged'
+    for p in saved:   # one snapshot per day: the one under the rollout the config names now
+        if os.path.abspath(p) != os.path.abspath(path):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(p)
+    return doc, path, what
 
 
 def span(s):

@@ -50,7 +50,8 @@ class Scorecard(unittest.TestCase):
         return path
 
     def ci(self, *runs, day=10, unsaved=0):
-        """Pages saved by ci_demand.py's own cache: (id, sha, start, [(attempt, minutes)], conclusion)."""
+        """Pages saved by ci_demand.py's own cache: (id, sha, start, [(attempt, minutes)], conclusion). An attempt with
+        minutes None has no saved jobs page (ci_demand.py stopped before it)."""
         with mock.patch.object(ci_demand, 'now', lambda: NOW):
             api = ci_demand.Api(self.cache, 1, 1)
             base, listed = 'repos/acme/widgets/actions/runs', []
@@ -58,11 +59,13 @@ class Scorecard(unittest.TestCase):
                 listed.append({'id': rid, 'head_sha': sha, 'path': '.github/workflows/ci.yml', 'status': 'completed',
                                'conclusion': conclusion, 'created_at': start, 'run_attempt': jobs[-1][0]})
                 done = lambda m: (dt.datetime.fromisoformat(start[:-1]) + dt.timedelta(minutes=m)).isoformat() + 'Z'
-                for attempt in range(1, jobs[-1][0] + 1 if jobs[-1][1] else 1):   # a later attempt's page holds the earlier jobs too
-                    api.save(f'{base}/{rid}/jobs?filter=all&per_page=100&page=1#attempt={attempt}', {'total_count': 1, 'jobs': [
-                        {'id': rid * 10 + a, 'run_attempt': a, 'head_sha': sha, 'status': 'completed', 'labels': [],
-                         'conclusion': conclusion, 'runner_name': 'r', 'created_at': start, 'started_at': start,
-                         'completed_at': done(m)} for a, m in jobs if a <= attempt]})
+                for attempt, minutes in jobs:   # a later attempt's page holds the earlier jobs too
+                    if minutes is not None:
+                        api.save(f'{base}/{rid}/jobs?filter=all&per_page=100&page=1#attempt={attempt}', {
+                            'total_count': attempt, 'jobs': [
+                                {'id': rid * 10 + a, 'run_attempt': a, 'head_sha': sha, 'status': 'completed',
+                                 'labels': [], 'conclusion': conclusion, 'runner_name': 'r', 'created_at': start,
+                                 'started_at': start, 'completed_at': done(m)} for a, m in jobs if a <= attempt]})
             api.save(f'{base}?created={t(day)}..2026-11-{day:02d}T23:59:59Z&per_page=100&page=1',
                      {'total_count': len(listed) + unsaved, 'workflow_runs': listed})
 
@@ -192,6 +195,48 @@ class Scorecard(unittest.TestCase):
         self.ci(run, (12, 'a1', t(10, 2), [(1, None)], 'success'), unsaved=3)   # the jobs of 12 were not read
         self.assertLessEqual({'runs_not_listed', 'runs_without_jobs'}, self.kinds(self.card(10)))
         self.assertEqual((self.changes['1']['ci_runs'], self.changes['1']['runner_minutes']), (2, None))
+
+    def test_a_run_with_only_part_of_its_jobs_saved_is_not_complete(self):
+        self.rows('events', [ev('pushed', t(10), 1, revision='a1')])
+        # Attempt 1 failed and was saved; the re-run is green, but ci_demand.py stopped before its jobs.
+        self.ci((12, 'a1', t(10, 2), [(1, 60), (2, None)], 'success'))
+        doc = self.card()
+        self.assertIn('runs_without_jobs', self.kinds(doc))
+        self.assertEqual([self.changes['1'][k] for k in ('runner_minutes', 'ci_attempts')], [None, 2])
+        self.assertIsNone(self.changes['1']['milestones']['green'], 'the failed attempt is not green')
+        self.ci((12, 'a1', t(10, 2), [(1, 60), (2, 60)], 'success'))
+        doc = self.card()
+        self.assertNotIn('runs_without_jobs', self.kinds(doc))
+        self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['milestones']['green']), (120, t(10, 3)))
+
+    def test_a_busy_day_listed_in_halves_shows_a_half_that_was_not_saved(self):
+        self.rows('events', [ev('accepted', t(10), 1)])
+        runs = [{'id': 20 + h, 'head_sha': 'x', 'path': '.github/workflows/ci.yml', 'status': 'completed',
+                 'conclusion': 'success', 'created_at': t(10, h), 'run_attempt': 1} for h in (1, 2, 3, 13, 14)]
+        start = dt.datetime(2026, 11, 10, tzinfo=dt.timezone.utc)
+
+        def listed(stop_after):
+            asked = []
+
+            def get(ep, kind):
+                if len(asked) == stop_after:
+                    raise ci_demand.Budget('request cap')
+                asked.append(ep)
+                a, b = (ci_demand.ts(x) for x in ep.split('created=')[1].split('&')[0].split('..'))
+                got = [r for r in runs if a <= ci_demand.ts(r['created_at']) <= b]
+                return {'total_count': len(got), 'workflow_runs': got}
+            with mock.patch.object(ci_demand, 'now', lambda: NOW), mock.patch.object(ci_demand, 'SEARCH_CAP', 3), \
+                    contextlib.suppress(ci_demand.Budget):
+                api = ci_demand.Api(self.cache, 100, 1)
+                api.get = get
+                ci_demand.list_runs(api, 'acme/widgets', start, start + dt.timedelta(seconds=86399), {})
+            return asked
+        self.assertEqual(len(listed(2)), 2, 'the whole day (over the cap) and its first half, then the cap')
+        with mock.patch.object(M, 'SEARCH_CAP', 3):
+            doc = self.card()
+            self.assertIn('2 CI runs are on list pages that were not saved', ' '.join(g['text'] for g in doc['gaps']))
+            listed(None)
+            self.assertNotIn('runs_not_listed', self.kinds(self.card()))
 
     def test_lost_rows_never_replace_a_fuller_snapshot(self):
         self.rows('events', [ev('accepted', t(10), 1), ev('accepted', t(10), 2)])
