@@ -127,6 +127,30 @@ describe("roleQuestionsWait", () => {
   });
 });
 
+// Which checks does the armed sweep's loop check treat as aggregates (fork issue 860): a file that
+// never named it gets `fork-ci-result`, a bad list reads as that default, and a save is strict.
+describe("armedSweep.aggregateChecks", () => {
+  const decodeServer = Schema.decodeUnknownSync(ServerSettings);
+  const decodeServerPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
+
+  it("reads a missing or bad list as fork-ci-result, keeps a saved one, and saves strictly", () => {
+    expect(decodeServer({}).armedSweep.aggregateChecks).toEqual(["fork-ci-result"]);
+    for (const value of ["fork-ci-result", [""], [3], null]) {
+      const settings = decodeServer({ armedSweep: { mode: "dry", aggregateChecks: value } });
+      expect(settings.armedSweep).toMatchObject({
+        mode: "dry",
+        aggregateChecks: ["fork-ci-result"],
+      });
+    }
+    const none = decodeServer({ armedSweep: { aggregateChecks: [] } });
+    expect(none.armedSweep.aggregateChecks).toEqual([]);
+    expect(decodeServerPatch({ armedSweep: { aggregateChecks: ["ci-gate"] } })).toEqual({
+      armedSweep: { aggregateChecks: ["ci-gate"] },
+    });
+    expect(() => decodeServerPatch({ armedSweep: { aggregateChecks: [""] } })).toThrow();
+  });
+});
+
 describe("fork settings seam", () => {
   it("every client fork setting has its patch field, so a device can save it", () => {
     expect(Object.keys(ForkClientSettingsPatchFields).toSorted()).toEqual(
