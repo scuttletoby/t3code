@@ -1,4 +1,4 @@
-// Fork: a parent hears once per account and reset window that its tasks stop on a limit.
+// Fork: a parent is told once per account and reset window that its tasks stop on a limit.
 import { NodeId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -7,6 +7,7 @@ import {
   type LimitReportPlan,
   type LimitReportRecord,
   type LimitStop,
+  limitReferenceText,
   limitReportText,
   openLimitReports,
   planLimitReport,
@@ -59,7 +60,7 @@ describe("planLimitReport", () => {
       });
   });
 
-  it("reports the first limit stop on an account, with the account, the reset and the task", () => {
+  it("reports the first limit stop on an account, with the account and the reset", () => {
     const plan = planLimitReport({ stop: stop({}), records: [], nowMs });
     const record = reported(plan);
     assert.deepInclude(record, {
@@ -74,31 +75,31 @@ describe("planLimitReport", () => {
     });
     assert.equal(
       (plan as Extract<LimitReportPlan, { kind: "report" }>).text,
-      `Account claude_main is out of usage until ${resetAt}: task "Review PR" (node:task-a) stopped there. ` +
-        "Other tasks of this thread that stop on this account before then are not reported again; " +
-        "task_status lists them.",
+      `Limit report: account claude_main is out of usage until ${resetAt}. ` +
+        "Other tasks of this thread that stop on this account before then say so in one line.",
     );
   });
 
-  it("keeps a second task that stops on the same account before the reset quiet", () => {
+  it("refers a second task that stops on the same account before the reset to the report", () => {
     const record = reported(planLimitReport({ stop: stop({}), records: [], nowMs }));
     const plan = planLimitReport({
       stop: stop({ id: "node:task-b", stoppedAt: "2026-11-29T11:00:00.000Z" }),
       records: [record],
       nowMs: Date.parse("2026-11-29T11:00:01.000Z"),
     });
-    assert.deepEqual(plan, {
-      kind: "quiet",
-      record: { ...record, quietTaskIds: [NodeId.make("node:task-b")] },
-      changed: true,
-    });
+    assert.deepEqual(plan, { kind: "told", record, text: limitReferenceText(record) });
+    assert.equal(
+      limitReferenceText(record),
+      `Limit report: stopped on account claude_main, out of usage until ${resetAt} ` +
+        "(reported with task node:task-a).",
+    );
   });
 
-  it("keeps the same task's next limit stop in the window quiet (a resend, not every turn)", () => {
+  it("gives the reported task, planned again, the same report and record", () => {
     const record = reported(planLimitReport({ stop: stop({}), records: [], nowMs }));
     const again = stop({ stoppedAt: "2026-11-29T10:30:00.000Z" });
     const plan = planLimitReport({ stop: again, records: [record], nowMs: nowMs + 1_800_000 });
-    assert.deepEqual(plan, { kind: "quiet", record, changed: false });
+    assert.deepEqual(plan, { kind: "report", record, text: limitReportText(record), ended: [] });
   });
 
   it("a replayed stop gives the same record, so a store writes it once", () => {
@@ -108,11 +109,10 @@ describe("planLimitReport", () => {
     );
     assert.equal(replayBeforeStore.id, first.id);
     const b = planLimitReport({ stop: stop({ id: "node:task-b" }), records: [first], nowMs });
-    assert.equal(b.kind, "quiet");
-    const withB = (b as Extract<LimitReportPlan, { kind: "quiet" }>).record;
+    assert.equal(b.kind, "told");
     assert.deepEqual(
-      planLimitReport({ stop: stop({ id: "node:task-b" }), records: [withB], nowMs }),
-      { kind: "quiet", record: withB, changed: false },
+      planLimitReport({ stop: stop({ id: "node:task-b" }), records: [first], nowMs }),
+      b,
     );
   });
 
@@ -124,7 +124,7 @@ describe("planLimitReport", () => {
       records: [record],
       nowMs,
     });
-    assert.equal(plan.kind, "quiet");
+    assert.equal(plan.kind, "told");
     const earlier = planLimitReport({
       stop: stop({
         id: "node:task-c",
@@ -133,7 +133,7 @@ describe("planLimitReport", () => {
       records: [record],
       nowMs,
     });
-    assert.equal(earlier.kind, "quiet");
+    assert.equal(earlier.kind, "told");
   });
 
   it("reports again when a stop gives a later reset than the parent was told", () => {
@@ -151,14 +151,14 @@ describe("planLimitReport", () => {
     // With both records kept, the later window is the one that answers.
     assert.equal(
       planLimitReport({ stop: stop({ id: "node:task-c" }), records: [record, next], nowMs }).kind,
-      "quiet",
+      "told",
     );
-    const quiet = planLimitReport({
+    const told = planLimitReport({
       stop: stop({ id: "node:task-c" }),
       records: [record, next],
       nowMs,
     });
-    assert.equal((quiet as Extract<LimitReportPlan, { kind: "quiet" }>).record.id, next.id);
+    assert.equal((told as Extract<LimitReportPlan, { kind: "told" }>).record.id, next.id);
   });
 
   it("reports again once the told window has ended", () => {
@@ -188,7 +188,7 @@ describe("planLimitReport", () => {
       records: [record],
       nowMs,
     });
-    assert.equal(sameLogin.kind, "quiet");
+    assert.equal(sameLogin.kind, "told");
   });
 
   it("reports to each parent on its own", () => {
@@ -224,10 +224,9 @@ describe("planLimitReport", () => {
       }),
     );
     assert.equal(
-      limitReportText(unknown, stop({}).task),
-      `Account claude_main is out of usage with no reset time given: task "Review PR" (node:task-a) stopped there. ` +
-        "Other tasks of this thread that stop on this account in the next 60 minutes are not reported again; " +
-        "task_status lists them.",
+      limitReportText(unknown),
+      "Limit report: account claude_main is out of usage with no reset time given. " +
+        "Other tasks of this thread that stop on this account in the next 60 minutes say so in one line.",
     );
     assert.equal(
       planLimitReport({
@@ -235,7 +234,7 @@ describe("planLimitReport", () => {
         records: [unknown],
         nowMs,
       }).kind,
-      "quiet",
+      "told",
     );
     assert.equal(
       reported(planLimitReport({ stop: stop({ id: "node:task-b" }), records: [unknown], nowMs }))
@@ -251,7 +250,7 @@ describe("planLimitReport", () => {
       const plan = planLimitReport({ stop: next, records: [...store.values()], nowMs });
       if (plan.kind === "report") for (const ended of plan.ended) store.set(ended.id, ended);
       if (plan.kind !== "deliver") store.set(plan.record.id, plan.record);
-      return plan.kind === "quiet" ? `quiet:${plan.changed}` : plan.kind;
+      return plan.kind;
     };
     const known = "2026-11-29T10:30:00.000Z";
     const a = stop({ id: "node:a", failure: { class: "usage_limit", resetAt: null } });
@@ -267,7 +266,8 @@ describe("planLimitReport", () => {
     });
     assert.deepEqual(
       [apply(a), apply(b), apply(c), apply(b), apply(a)],
-      ["report", "report", "quiet:true", "quiet:false", "quiet:false"],
+      // b and a planned again get their own report again.
+      ["report", "report", "told", "report", "report"],
     );
   });
 
@@ -304,14 +304,6 @@ describe("planLimitReport", () => {
     );
     assert.equal(record.resetKnown, true);
     assert.equal(record.quietUntil, resetAt);
-  });
-
-  it("names a task with no title by its id", () => {
-    const plan = planLimitReport({ stop: stop({ title: null }), records: [], nowMs });
-    assert.include(
-      (plan as Extract<LimitReportPlan, { kind: "report" }>).text,
-      "task node:task-a stopped",
-    );
   });
 });
 

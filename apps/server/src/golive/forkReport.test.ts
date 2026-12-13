@@ -734,6 +734,7 @@ describe("__fork-report on old, newer and empty state", () => {
       stopFinishedChildren: "off",
       childPullRequestWatch: "off",
       armedSweep: "off",
+      limitReportOnce: "off",
     });
     expect(report.ok).toBe(true);
   });
@@ -1260,6 +1261,7 @@ describe("__fork-report settings", () => {
       stopFinishedChildren: { enabled: false },
       childPullRequestWatch: false,
       armedSweep: { mode: "off" },
+      limitReportOnce: false,
     };
     const inProject = Object.fromEntries(
       FORK_REPORT_PROJECT_FEATURES.map((key) => [key, kitOff[key]]),
@@ -1721,6 +1723,7 @@ describe("__fork-report contract", () => {
       "automaticUpdates",
       "childPullRequestWatch",
       "handoff",
+      "limitReportOnce",
       "modelPolicy",
       "playtest",
       "reviewRules",
