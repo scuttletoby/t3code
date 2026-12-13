@@ -13,7 +13,7 @@
 # docs/fork/ci-tests/README.md.
 
 .github/scripts/fork-owned-reads.test.py run by .github/workflows/fork-tests.yml ok lines
-.github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-secret-scan.yml
+.github/scripts/fork-secret-scan.test.sh run by .github/workflows/fork-tests.yml
 
 # Real users and sudo on the throw-away runner, as root (it refuses anywhere else).
 fork-kit/gh-apps/tests/root.test.py run by .github/workflows/fork-tests.yml unittest
