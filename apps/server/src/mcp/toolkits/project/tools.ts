@@ -45,6 +45,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as ForkLaunchInput from "../../../fork/launchInputFields.ts"; // Fork: the fork's t3_thread_launch fields
 
 const shared = {
   success: Project,
@@ -211,6 +212,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
     /** Set by a linked environment whose workflow run this thread is a step of; ignored otherwise. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
+    ...ForkLaunchInput.ForkThreadLaunchInputFields, // Fork: the fork's t3_thread_launch fields
   }),
   success: Schema.Struct({
     threadId: ThreadId,
