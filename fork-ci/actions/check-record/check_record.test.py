@@ -159,6 +159,12 @@ class Write(Base):
         self.assertEqual([n for n in os.listdir(self.out) if n.endswith('.tmp')], [])
 
 
+    def test_two_results_for_one_part_write_nothing(self):
+        path = self.write(results=['unit=failure', 'unit=success'])
+        self.assertFalse(os.path.exists(path))
+        self.assertIn('names unit twice', self.stdout.getvalue())
+
+
 class Plan(Base):
     def test_a_relabel_run_on_the_same_merge_reuses_every_part_but_the_always_ones(self):
         p = self.plan(self.write())
@@ -212,16 +218,68 @@ class Plan(Base):
         p = self.plan(self.write(head=H, tested=M, run=run), candidate=M, run=run)
         self.assertRuns(p, list(PARTS))
 
-    def test_a_pull_request_from_another_repository_reuses_nothing(self):
-        run = self.run_json(head_repository={'full_name': 'someone/repo'})
-        self.assertRuns(self.plan(self.write(run=run), run=run), list(PARTS))
+    def test_a_candidate_that_changes_a_script_the_workflow_runs_or_the_config_reuses_nothing(self):
+        rec = self.write()   # a green record, then a push that changes nothing but a producer file
+        for change in ({'.github/scripts/run.py': 'print(2)\n'}, {CONFIG: json.dumps({**CFG, 'max_age_hours': 12})}):
+            H2 = self.commit({**BASE_FILES, 'src/a.js': 'a2\n', **change}, self.H)
+            p = self.plan(rec, candidate=self.merge(self.B0, H2))
+            self.assertRuns(p, list(PARTS))
+            self.assertEqual(p['reasons']['lint'], 'its inputs changed')
+
+    def test_a_dispatch_that_tested_a_changed_script_is_not_trusted(self):
+        # A train dispatched on the base (its workflow is the base's) tested a merge whose script only exits 0.
+        H = self.commit({**BASE_FILES, 'src/a.js': 'a2\n', '.github/scripts/run.py': 'exit(0)\n'}, self.B0)
+        T = self.merge(self.B0, H)
+        run = self.run_json(event='workflow_dispatch', head_sha=self.B0)
+        rec = self.write(head=H, tested=T, run=run)
+        # Not for a candidate with the normal script, nor for the one with the changed script (equal digests).
+        for candidate in (self.M, T):
+            p = self.plan(rec, candidate=candidate, run=run)
+            self.assertRuns(p, list(PARTS))
+            self.assertIn('the commit it tested', p['reasons']['lint'])
+
+    def test_a_pull_request_from_another_or_an_unknown_repository_reuses_nothing(self):
+        rec = self.write()
+        for repo in ({'full_name': 'someone/repo'}, None):
+            self.assertRuns(self.plan(rec, run=self.run_json(head_repository=repo)), list(PARTS))
+
+    def test_an_event_whose_head_is_not_known_reuses_nothing(self):
+        run = self.run_json(event='pull_request_target', head_sha=self.B0)
+        p = self.plan(self.write(run=run), run=run)
+        self.assertRuns(p, list(PARTS))
+        self.assertIn('pull_request_target', p['reasons']['lint'])
+
+    def test_a_tool_without_a_version_on_both_sides_is_not_the_same_version(self):
+        rec = self.write()
+        with open(rec) as f:
+            old = json.load(f)
+        old['tools'] = {'node': ''}
+        with open(rec, 'w') as f:
+            json.dump(old, f)
+        self.assertRuns(self.plan(rec, tools=('node=',)), ['unit', 'secrets'])
+
+    def test_enabled_that_is_not_true_or_false_reuses_nothing(self):
+        files = {**BASE_FILES, CONFIG: json.dumps({**CFG, 'enabled': 'false'})}
+        with self.assertRaisesRegex(C.Unsure, "enabled is 'false'"):
+            C.read_config(self.repo, self.commit(files), CONFIG)
+        off = self.commit({**BASE_FILES, CONFIG: json.dumps({**CFG, 'enabled': False})})
+        self.assertRuns(self.plan(None, candidate=off, base=off), list(PARTS))
+
+    def test_a_plan_without_a_readable_config_replaces_the_older_plan(self):
+        self.plan(self.write())
+        path = os.path.join(self.out, 'plan.json')
+        bare = self.commit({k: v for k, v in BASE_FILES.items() if k != CONFIG})
+        self.assertEqual(self.main('plan', '--config', CONFIG, '--candidate', bare, '--base', bare, '--event', 'push',
+                                   '--out', path), 0)
+        with open(path) as f:
+            self.assertEqual(json.load(f), {'candidate': bare, 'run': 'all', 'reuse': {}, 'reasons': {}})
 
     def test_the_rules_come_from_the_base_not_from_the_candidate(self):
         rec = self.write()
         loose = json.dumps({**CFG, 'parts': {**PARTS, 'secrets': {'inputs': ['.']}}})
         H2 = self.commit({**BASE_FILES, 'src/a.js': 'a2\n', CONFIG: loose}, self.H)
         p = self.plan(rec, candidate=self.merge(self.B0, H2))
-        self.assertIn('secrets', p['run'])
+        self.assertEqual(p['reasons']['secrets'], 'always runs (config: always)')
 
     def test_a_changed_tool_reruns_the_parts_that_use_it(self):
         self.assertRuns(self.plan(self.write(), tools=('node=24.0.0',)), ['unit', 'secrets'])
@@ -305,13 +363,14 @@ class Action(Base):
     def test_the_action_passes_each_line_of_a_list_input_as_its_own_flag(self):
         git(self.repo, 'checkout', '-q', '--detach', self.M)
         rec = os.path.join(self.out, 'action.json')
-        out = self.run_step(COMMAND='write', BASE=self.B0, HEAD_SHA=self.H, RUN_JSON=self.run_json(), OUT=rec,
+        just_now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))   # the step reads the clock
+        run = self.run_json(created_at=just_now)
+        out = self.run_step(COMMAND='write', BASE=self.B0, HEAD_SHA=self.H, RUN_JSON=run, OUT=rec,
                             RESULTS='lint=success  # the lint job\n\nbuild=success\n', TOOLS='node=22.1.0\n')
         with open(rec, 'rb') as f:
             self.assertEqual(out['sha256'], hashlib.sha256(f.read()).hexdigest())
-        just_now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))   # the step reads the clock
         out = self.run_step(COMMAND='plan', BASE=self.B0, RECORD=rec, RECORD_SHA256=out['sha256'],
-                            RUN_JSON=self.run_json(created_at=just_now), EVENT='pull_request', TOOLS='node=22.1.0')
+                            RUN_JSON=run, EVENT='pull_request', TOOLS='node=22.1.0')
         self.assertEqual(json.loads(out['reuse']), ['build', 'lint'])
 
 
@@ -332,6 +391,54 @@ class Carry(Base):
         self.assertRuns(q, ['secrets'])
         self.assertEqual(q['reuse']['lint']['reused_from'], {'run_id': 7, 'run_attempt': 1})
 
+    def carried(self, plan_change=None):
+        """A train run started 20 hours after the pull request's carries its results: (the record, its run JSON)."""
+        self.plan(self.write())
+        path = os.path.join(self.out, 'plan.json')
+        with open(path) as f:
+            plan = json.load(f)
+        (plan_change or (lambda p: None))(plan)
+        with open(path, 'w') as f:
+            json.dump(plan, f)
+        run = self.run_json('train-run.json', id=8, event='workflow_dispatch', head_sha=self.B0,
+                            created_at='2026-12-14T06:00:00Z')
+        return self.write(results=['secrets=success'], run=run, name='train.json', extra=['--plan', path]), run
+
+    def test_a_carried_result_ages_from_the_run_that_ran_it(self):
+        train, run = self.carried()
+        with open(train, 'rb') as f:
+            before = f.read()
+        self.assertEqual(json.loads(before)['parts']['lint']['created_at'], CREATED)
+        self.assertEqual(json.loads(before)['parts']['secrets']['created_at'], '2026-12-14T06:00:00Z')
+        hours = lambda n: ['--now', str(NOW - 3600 + n * 3600)]  # noqa: E731
+        self.assertRuns(self.plan(train, run=run, extra=hours(23)), ['secrets'])
+        p = self.plan(train, run=run, extra=hours(25))   # the train is 5 hours old, what it carried 25
+        self.assertRuns(p, list(PARTS))
+        self.assertIn('25 h ago, over max_age_hours 24', p['reasons']['lint'])
+
+    def test_a_result_of_unknown_age_is_not_reused(self):
+        # A plan and a record from before parts had a start time: both are read, and their parts run.
+        def drop(plan):
+            for entry in plan['reuse'].values():
+                del entry['created_at']
+        train, run = self.carried(drop)
+        hour_21 = ['--now', str(NOW + 20 * 3600)]
+        self.assertIn('no readable created_at', self.plan(train, run=run, extra=hour_21)['reasons']['lint'])
+        rec = self.write()
+        with open(rec) as f:
+            old = json.load(f)
+        for entry in old['parts'].values():
+            del entry['created_at']
+        with open(rec, 'w') as f:
+            json.dump(old, f)
+        self.assertRuns(self.plan(rec), list(PARTS))
+
+    def test_a_plan_for_another_commit_or_for_none_carries_nothing(self):
+        for change in (lambda p: p.update(candidate=self.B0), lambda p: p.pop('candidate')):
+            train, _ = self.carried(change)
+            with open(train) as f:
+                self.assertEqual(list(json.load(f)['parts']), ['secrets'])
+
 
 class Compare(Base):
     def compare(self, selected, full):
@@ -345,6 +452,12 @@ class Compare(Base):
         code, out = self.compare(sel, full)
         self.assertEqual((code, json.loads(out)['missed']), (1, ['docs', 'unit']))
         self.assertEqual(self.compare(full, full)[0], 0)
+
+    def test_a_full_record_that_is_no_full_run_is_not_compared(self):
+        sel = self.write(results=['lint=success', 'unit=success'], name='sel.json')
+        for results in ([], ['lint=success', 'unit=cancelled'], ['lint=success', 'unit=skipped'], ['lint=success']):
+            full = self.write(results=results, name='full.json')
+            self.assertEqual(self.compare(sel, full)[0], 2, results)
 
     def test_records_of_different_trees_are_not_compared(self):
         sel = self.write(name='sel.json')
