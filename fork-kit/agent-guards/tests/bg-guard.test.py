@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
 
 HOOK = 'bg-guard'
-BUSY = "sh -c 'sleep 30; true' shell-snapshots/snapshot-bg-test >/dev/null 2>&1 & B=$!; "
+BUSY = "sh -c 'sleep 30; true' shell-snapshots/snapshot-bg-test >{out} 2>&1 & B=$!; "
 
 
 class Base(unittest.TestCase):
@@ -25,8 +25,9 @@ class Base(unittest.TestCase):
         self.machine = fx.NO_MACHINE
         self.state = os.path.join(self.home, '.local', 'state', 'bg-guard')
 
-    def stop(self, sid='s1', busy=True, parent=True, event=None):
-        """One Stop hook run; (code, stdout, stderr)."""
+    def stop(self, sid='s1', busy=True, parent=True, event=None, out='/dev/null'):
+        """One Stop hook run; (code, stdout, stderr). `out`: where the background command writes (Claude Code: its
+        task's …/tasks/<id>.output)."""
         ev = json.dumps(event if event is not None else {'hook_event_name': 'Stop', 'session_id': sid})
         argv = [sys.executable, '-I', '-B', '-c', fx.RUNNER, fx.LIB, self.machine, str(os.geteuid()),
                 os.path.join(fx.BIN, HOOK)]
@@ -35,7 +36,7 @@ class Base(unittest.TestCase):
         if not parent:      # no `claude` above it, also when an agent runs this test
             return fx.run_hook(HOOK, ev, self.machine, env=env, parent=None)
         # a simple command in a pipeline: the shell forks and execs it, so the hook's parent is `claude`
-        script = (BUSY if busy else '') + 'printf "%s" "$BG_EVENT" | "$BG_PY" -I -B -c "$BG_RUNNER" "$BG_LIB" ' \
+        script = (BUSY.format(out=out) if busy else '') + 'printf "%s" "$BG_EVENT" | "$BG_PY" -I -B -c "$BG_RUNNER" "$BG_LIB" ' \
             '"$BG_MACHINE" "$BG_UID" "$BG_HOOK"; r=$?; ' \
             + ('kill $B 2>/dev/null; ' if busy else '') + 'exit $r'
         return self.under_claude(script, env)
@@ -68,6 +69,35 @@ class Stop(Base):
     def test_a_background_command_blocks_none_passes(self):
         self.assert_blocked(self.stop())
         self.assert_passed(self.stop(busy=False))
+
+    def session(self, sid='s1'):
+        """A session with an in-process subagent: (its Stop event, its folder of task output files). Its transcript
+        names the background command bown1."""
+        tasks, session = os.path.join(self.tmp, 'tmp', sid, 'tasks'), os.path.join(self.tmp, 'project', sid)
+        os.makedirs(tasks)
+        os.makedirs(os.path.join(session, 'subagents'))
+        open(os.path.join(session, 'subagents', 'agent-a1.jsonl'), 'w').close()
+        with open(session + '.jsonl', 'w') as f:
+            f.write(json.dumps({'content': 'Command running in background with ID: bown1. Output: tasks/bown1.output'})
+                    + '\n')
+        return {'hook_event_name': 'Stop', 'session_id': sid, 'transcript_path': session + '.jsonl'}, tasks
+
+    def test_a_command_of_an_in_process_subagent_does_not_block(self):
+        ev, tasks = self.session()
+        child, agent = os.path.join(tasks, 'bchild7.output'), os.path.join(self.tmp, 'project', 's1', 'subagents',
+                                                                           'agent-a1.jsonl')
+        os.unlink(agent)
+        self.assert_blocked(self.stop(event=ev, out=child))          # no subagent yet: an unknown id still counts
+        open(agent, 'w').close()
+        self.assert_passed(self.stop(event=ev, out=child))
+        self.assert_blocked(self.stop(event=ev, out=os.path.join(tasks, 'bown1.output')))   # its own command
+        self.assert_blocked(self.stop(event=dict(ev, transcript_path=ev['transcript_path'] + '.gone'), out=child))
+
+    def test_a_command_started_before_clear_blocks(self):
+        # /clear starts a new transcript, which does not name the commands that run on from the old session
+        _, before = self.session('s0')
+        ev, _ = self.session('s1')
+        self.assert_blocked(self.stop(event=ev, out=os.path.join(before, 'bold3.output')))
 
     def test_at_most_max_blocks_per_session(self):
         for _ in range(3):
@@ -129,7 +159,7 @@ print(json.dumps([[r.returncode, r.stdout, r.stderr] for r in runs]))
 '''
 
     def test_the_fixtures_hook_runs_never_see_the_agent_that_runs_the_tests(self):
-        script = BUSY + '"$BG_PY" -I -B -c "$BG_CHILD" "$BG_TESTS"; r=$?; kill $B 2>/dev/null; exit $r'
+        script = BUSY.format(out='/dev/null') + '"$BG_PY" -I -B -c "$BG_CHILD" "$BG_TESTS"; r=$?; kill $B 2>/dev/null; exit $r'
         env = dict(os.environ, HOME=self.home, BG_PY=sys.executable, BG_CHILD=self.CHILD,
                    BG_TESTS=os.path.dirname(os.path.abspath(__file__)))
         r = self.under_claude(script, env)

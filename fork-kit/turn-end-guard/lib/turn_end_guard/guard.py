@@ -35,10 +35,10 @@ PR_CACHE_FALLBACK = 600     # a held cache lock: an earlier answer older than th
 CLOCK_STEP = 5              # a cache answer dated this far in the future is used: the clock stepped back (NTP, a VM)
 CONFIG_GONE_WAIT = 0.2      # a config missing for a moment (an editor's save) is read again before it counts as gone
 BG_SCAN_BUDGET = 0.8        # longest /proc scan for bg: refs; past it the unchecked refs count as live (warned)
-BG_CACHE_SECONDS = 10       # a bg: verdict is reused this long by the next stops
+BG_CACHE_SECONDS = 10       # a /proc verdict on a bg: ref is reused this long by the next stops
+TRANSCRIPT_BUDGET = 0.8     # longest read of the transcript for end notices; past it a ref not found is unknown
 CLIP = 160                  # longest outside text (ledger item, wait spec) quoted in a reason
 LEDGER_MAX = 256 << 10
-TRANSCRIPT_TAIL = 4 << 20
 CONFIG_MAX = 1 << 20
 PROJECT_KEYS = {'repo', 'author', 'waitListCommand', 'armPattern', 'prCacheSeconds', 'silentEndHours',
                 'ownerHeadings'}
@@ -494,18 +494,89 @@ def write_bg_cache(paths, verdicts, now):
     write_json(paths.bg_cache(), c)
 
 
-def result_posted(transcript, ref):
-    """Whether Claude Code's notice that background task `ref` ended is in the session's transcript."""
-    if not transcript:
-        return False
+class Notices:
+    """The end notices (`<task-notification>`) of background tasks in the session's transcript, read at most once per
+    run and as a whole: a long session's notice can be far back."""
+
+    def __init__(self, transcript):
+        self.transcript, self._ids, self._whole = transcript, None, False
+
+    def posted(self, ref):
+        """Whether the notice that `ref` ended is there. None: not known (no transcript, one that cannot be read, or
+        the read ran out of time before it found the ref)."""
+        if self._ids is None:
+            self._ids = set()
+            if isinstance(self.transcript, str) and self.transcript:
+                try:
+                    self._read(time.monotonic() + budget(TRANSCRIPT_BUDGET))
+                except OSError:
+                    pass
+        return True if ref.encode() in self._ids else False if self._whole else None
+
+    def _read(self, deadline):
+        with open(self.transcript, 'rb') as f:
+            for line in f:
+                if b'<task-id>' in line:
+                    self._ids.update(re.findall(rb'<task-id>([^<]{1,200})</task-id>', line))
+                if time.monotonic() > deadline:
+                    return
+        self._whole = True
+
+
+AGENT_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
+# what Claude Code writes in an agent's meta file when its run ends, the user stops it, or a stop of its parent does
+AGENT_ENDED = ('finished', 'stoppedByUser', 'sweptByStop')
+
+
+def subagent_meta(transcript, ref):
+    """The meta file of in-process subagent `ref` of this session (a native `Agent` child: Claude Code keeps
+    …/<session>/subagents/agent-<id>.meta.json beside the session's transcript), or None."""
+    if not isinstance(transcript, str) or not transcript.endswith('.jsonl') or not AGENT_ID.fullmatch(ref):
+        return None
+    meta = os.path.join(transcript[:-len('.jsonl')], 'subagents', f'agent-{ref}.meta.json')
+    return meta if os.path.isfile(meta) else None
+
+
+def claude_started(paths):
+    """When the nearest Claude Code process above the hook started (seconds since the epoch), or None. Never too early:
+    btime is cut to whole seconds, so a second is added."""
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f'{paths.proc}/{pid}/stat') as f:
+                fields = f.read().rsplit(')', 1)[1].split()
+            if is_claude(paths, pid):
+                with open(f'{paths.proc}/stat') as f:
+                    btime = next(int(line.split()[1]) for line in f if line.startswith('btime '))
+                return btime + 1 + int(fields[19]) / os.sysconf('SC_CLK_TCK')
+            pid = int(fields[1])
+        except (OSError, IndexError, ValueError, StopIteration):
+            return None
+    return None
+
+
+def subagent_alive(paths, notices, ref):
+    """In-process subagent `ref` of this session: False when anything says it ended (its meta file, or the notice in
+    the transcript), however lately it wrote. True when nothing does and it wrote after this Claude Code process
+    started (an agent of an earlier process, before a restart or reboot, ended with it). None: no such agent, or not
+    known (a file or the start time that cannot be read); the caller then judges it as any other `bg:` ref."""
+    meta = subagent_meta(notices.transcript, ref)
+    if not meta:
+        return None
     try:
-        with open(transcript, 'rb') as f:
-            f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - TRANSCRIPT_TAIL))
-            tail = f.read()
-    except OSError:
-        return False
-    return f'<task-id>{ref}</task-id>'.encode() in tail
+        with open(meta, encoding='utf-8') as f:
+            entries = json.load(f)
+        if any(entries.get(k) for k in AGENT_ENDED):
+            return False
+        written = max(os.stat(p).st_mtime for p in (meta, meta[:-len('.meta.json')] + '.jsonl') if os.path.exists(p))
+    except (OSError, ValueError, AttributeError):
+        return None
+    posted = notices.posted(ref)
+    if posted is not False:
+        return False if posted else None
+    started = claude_started(paths)
+    return True if started is not None and written >= started else None
 
 
 def my_chain(paths):
@@ -645,10 +716,15 @@ def judge(thread, project, paths, event, now, check_owed=True):
             ledger_changed is not None and at < ledger_changed and not watched <= set(known)))
     procs = Procs(paths)
     bg_cached, bg_new, bg_unknown = read_bg_cache(paths, now), {}, []
+    notices, agents = Notices(event.get('transcript_path')), {}
 
     def bg_verdict(ref):
         if ref.isdigit():
             return running(paths, int(ref))
+        if ref not in agents:
+            agents[ref] = subagent_alive(paths, notices, ref)
+        if agents[ref] is not None:
+            return agents[ref]                  # never cached: an agent can be stopped right after this stop
         if ref in bg_cached:
             return bg_cached[ref]
         if ref not in bg_new:
@@ -693,8 +769,10 @@ def judge(thread, project, paths, event, now, check_owed=True):
                     bg_unknown.append(ref)
                 if alive is not False:
                     break                       # running, or not known in time: never blocks (warned below)
-                dead.append(f'bg {clip(ref, 60)} has ended and its result is in this conversation' if result_posted(
-                    event.get('transcript_path'), ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
+                dead.append(f'bg {clip(ref, 60)} has ended and its result is in this conversation' if notices.posted(
+                    ref) else f'bg {clip(ref, 60)} is an in-process agent of this session that no longer '
+                    'runs (it ended, or this session restarted) and no result reached you' if subagent_meta(
+                    notices.transcript, ref) else f'bg {clip(ref, 60)} is gone and no result reached you')
             else:
                 break                           # owner, agent:, thread:, an open watch: are taken on trust (README)
         else:
