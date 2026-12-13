@@ -42,7 +42,8 @@ name: Fork follow upstream
 # on the branch it could ask for fork-push); a person decides then.
 #
 # A re-run of failed jobs (or of one job) keeps the Guard job's earlier result, so the jobs with
-# the token are skipped unless the guard passed in this attempt: use "Re-run all jobs".
+# the token are skipped unless the guard passed in this attempt: use "Re-run all jobs". A re-run
+# keeps the run's older commit; a prepared series still lands only while main's head approves it.
 #
 # Settings: variables FORK_SERIES_BRANCH (default main) and FORK_FOLLOW_CHANNEL (nightly or stable,
 # default nightly; fork-release.yml reads the same one). Secret FORK_PUSH_TOKEN, only in the
@@ -56,9 +57,23 @@ name: Fork follow upstream
 # fork-follow-push.sh; the release workflow gets the signing secrets by name and never this token.
 # If a rule protects the series branch, the token's user must be allowed to bypass it.
 #
-# A conflict is resolved by hand: rebase the series branch onto the new upstream tag, resolve, test,
-# push it with --force-with-lease, then start this workflow once: it releases the series and disables
-# the upstream workflows that push started (the plan's report has the commands). The stopped run
+# A conflict is resolved by hand, on a branch of its own; only this workflow moves the series branch.
+# Rebase a copy of the series onto the new upstream tag, resolve, test, push that branch, then start
+# this workflow once with it as the input series_ref and its head as series_sha (the plan's report
+# has the commands). A review approves that head first: a pull request adds the line "<head> <series
+# commit the branch is up to date with> <note>" to .github/fork-follow-approved.txt, and the plan
+# reads that file at this run's commit; a branch whose head is not series_sha, or not approved there,
+# stops the plan, nothing moved. The plan
+# takes that branch as the candidate, adds the commits the series gained meanwhile (a conflict there
+# stops it, nothing moved), and the run goes on as after a rebase: test, build, publish, keep the old
+# series as a tag, move the series branch with a lease. A commit merged while it ran makes the move
+# fail; start it again with the same input, also after a run that stopped anywhere else: a prepared
+# series is tested and released anew each time, never moved to on the word of an existing release tag.
+# A branch that has landed is skipped, a missing one refused.
+# Nothing of the branch runs in a job that holds the push token: the plan job and the advance job
+# run the series branch's scripts (the advance job checks out the series head the plan read and
+# fetches the released commit as data to push). The branch's code runs only in the release's tests
+# and build, which never get the push token. The stopped run
 # keeps the upstream tag's commit as refs/fork-follow/upstream/<tag> (not a branch: no workflow or
 # pull request can use it) when its report says so: fetch it first, so the push sends only the
 # series' own commits.
@@ -66,6 +81,15 @@ on:
   schedule:
     - cron: "23 6 * * *"
   workflow_dispatch:
+    inputs:
+      series_ref:
+        description: A branch of this fork with the series rebased by hand, to bring up to date, test, release and land. Empty to follow upstream as usual.
+        type: string
+        default: ""
+      series_sha:
+        description: With series_ref, the branch head that a review approved (.github/fork-follow-approved.txt), a full commit id. The run lands nothing else.
+        type: string
+        default: ""
 
 concurrency:
   group: fork-follow
@@ -207,6 +231,8 @@ jobs:
       dropped: ${{ steps.plan.outputs.dropped }}
       own_workflows: ${{ steps.plan.outputs.own_workflows }}
       new_workflows: ${{ steps.plan.outputs.new_workflows }}
+      series_ref: ${{ steps.plan.outputs.series_ref }}
+      series_sha: ${{ steps.plan.outputs.series_sha }}
       # Only when the plan step stopped: a later failed step leaves no rebase by hand to report.
       upstream_tag: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_tag || '' }}
       upstream_commit: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_commit || '' }}
@@ -293,6 +319,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_SHA: ${{ github.sha }}
           FORK_FOLLOW_CHANNEL: ${{ vars.FORK_FOLLOW_CHANNEL || 'nightly' }}
+          SERIES_REF: ${{ inputs.series_ref }}
+          SERIES_SHA: ${{ inputs.series_sha }}
           REPORT: ${{ runner.temp }}/reports/plan.md
         run: |
           set -euo pipefail
@@ -443,7 +471,7 @@ jobs:
       - name: Checkout
         shell: bash
         env:
-          REF: ${{ needs.plan.outputs.candidate }}
+          REF: ${{ needs.plan.outputs.previous_head }}
           HISTORY: full
           SPARSE: ""
         run: |
@@ -524,8 +552,22 @@ jobs:
           REPORT: ${{ runner.temp }}/reports/advance-before.md
         run: bash .github/scripts/fork-workflows.sh
 
-      # Refuses if the branch moved since the plan (a fork PR merged meanwhile); the next run
-      # rebases again with that change. A re-run after a successful move finds it done.
+      # The released commit is data in this job, which holds the push token: fetched as an object to
+      # push, never checked out, so none of its files runs here (the series head's scripts do).
+      - name: Fetch the released commit to push
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          PREVIOUS_HEAD: ${{ needs.plan.outputs.previous_head }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$PREVIOUS_HEAD" ]] \
+            || { echo "::error::Not the series head the plan read ($PREVIOUS_HEAD) checked out, or no released commit ('$CANDIDATE')." >&2; exit 1; }
+          . .github/scripts/fork-git-retry.sh
+          git_retry fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$CANDIDATE"
+          git cat-file -e "$CANDIDATE^{commit}"
+
+      # Refuses if the branch moved since the plan (a fork PR merged meanwhile); the next run, started
+      # the same way, brings that change in. A re-run after a successful move finds it done.
       - name: Move the series branch to the released commit
         env:
           FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}
@@ -553,6 +595,7 @@ jobs:
       - name: Delete the candidate branch
         env:
           FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}
+          SERIES_HEAD: ${{ needs.plan.outputs.candidate }}
         run: bash .github/scripts/fork-follow-push.sh cleanup
 
       - name: Keep the reason
@@ -681,6 +724,8 @@ jobs:
           UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
           UPSTREAM_COMMIT: ${{ needs.plan.outputs.upstream_commit }}
           DROPPED: ${{ needs.plan.outputs.dropped }}
+          SERIES_REF: ${{ needs.plan.outputs.series_ref }}
+          SERIES_SHA: ${{ needs.plan.outputs.series_sha }}
           DISABLED: ${{ needs.plan.outputs.disabled }},${{ needs.advance.outputs.disabled }},${{ steps.sweep.outputs.disabled }}
           CANCELLED: ${{ needs.plan.outputs.cancelled }},${{ needs.advance.outputs.cancelled }},${{ steps.sweep.outputs.cancelled }}
           FINISHED: ${{ steps.sweep.outputs.finished }}

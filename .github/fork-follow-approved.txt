@@ -1,0 +1,9 @@
+# Prepared series that a review approved to land (fork-follow.yml, input series_ref + series_sha).
+# Changed only by a pull request (the fork's rule, kept by the merge queue; main's ruleset does not
+# enforce it). Approving a head means a review read the branch itself at that head: this pull request
+# shows only the line. The follow run reads this file at its own commit and at main's head when it
+# plans; both must hold the same line, so removing a line withdraws it, also for a re-run.
+# One line per approved branch head:
+#   <branch head, 40 hex> <main commit the branch is up to date with, 40 hex> <note>
+# Every main commit after the second one is added to the branch, never matched to a copy on it.
+# A line whose head has landed does nothing more; remove it whenever convenient.
