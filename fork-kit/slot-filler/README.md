@@ -567,6 +567,26 @@ item's branch pushed, 1 not (the reason printed, the recovery branch kept). A bu
 exit 0, and the last line names the branch pushed, the ones not pushed, and the recovery branch kept for a person. `restore` needs no config. The work is also kept in the
 checkout as `refs/recovered/<branch>`, replaced by a later restore of the same branch.
 
+## Retired
+
+Waiting work never piles up. Each run moves to the retired folder (`retire.dir`, default `retired/` next to the
+queue folder) every waiting item that can never start, marked with `retiredReason`, `retiredAt` and `retiredFrom`:
+
+- a queue item whose `readyWhen` PR is closed (or merged, while it waits for CI: `pr-green`, `pr-red`), from the
+  PR read the run makes anyway; its parent is told once;
+- a queue item that waited (not ready) longer than `retire.afterDays` (7; `0` or `null`: never), counted from its
+  file's time or from its `retiredAt` when it was moved back;
+- an item in `held/` (outside the focus) or in a parked folder (`retire.dirs`: folders where people hold items by
+  hand; nothing starts from them) whose `readyWhen` PR, or a lens-watch file's `pr`, is closed or merged that way;
+  in a parked folder also one older than `retire.afterDays`, except a standing `repeat` item. These PR states come
+  from one `gh pr list --state closed` per repository, kept 15 minutes in `state/closed-prs.json`.
+
+A moved head is not retired (it may come back): its parent is told, as before. To queue a retired item again, move it
+back with another `readyWhen`. The move is safe to repeat: the copy is written first, then the source goes; a run that
+stops between the two finds its own copy next time and writes over it, never a second one, and another item's file of
+the same name is never written over (`<id>.2.json`). The retired folder itself, the queue, started/ and the backlog are
+never swept.
+
 ## Offline machines
 
 A run skips a machine, asking nothing there, when it is parked by hand (`"offline": true` in its entry), when T3
@@ -624,6 +644,7 @@ message is never sent again; one T3 did not take is logged once ("NOT delivered 
   "queueDir": "~/queue",
   "backlogDir": "~/backlog",
   "idleAlarm": { "enabled": true, "passes": 3, "everyMinutes": 15 },
+  "retire": { "afterDays": 7, "dirs": ["~/held"] },
   "stateDir": "~/.local/state/slot-filler",
   "log": "~/.local/state/slot-filler/filler.log",
   "parentThreadId": "<orchestrator thread id>",
