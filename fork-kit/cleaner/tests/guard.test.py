@@ -1087,7 +1087,7 @@ MUTATIONS = {
     'in use: a held lock on a file': ('guard', 'inodes = [(st.st_ino, name)]', 'inodes = []', InUse, 'test_a_held_lock_on_a_file_keeps_it'),
     'in use: no process list': ('guard', "return Refusal('could not read', f'the process list ({ex})')", 'processes = EMPTY',
                                 InUse, 'test_no_process_list_means_keep'),
-    'in use: our own process must be in the list': ('facts', 'if me not in seen:', 'if False:', InUse, 'test_no_process_list_means_keep'),
+    'in use: our own process must be in the list': ('facts', 'if me not in reading.seen:', 'if False:', InUse, 'test_no_process_list_means_keep'),
     'in use: a systemd unit': ('guard', 'if path in units:', 'if False:', InUse, 'test_a_systemd_unit_that_names_it_keeps_it'),
     'in use: an unreadable unit': ('guard', "return Refusal('could not read', f'a systemd unit ({ex})')", 'units = ()',
                                    InUse, 'test_an_unreadable_unit_means_keep'),
