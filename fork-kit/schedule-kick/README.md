@@ -342,10 +342,10 @@ them all. The status names a list error as `OWNER/REPO (every workflow)`.
   OWNER/REPO`), including the ones whose file is gone but that GitHub still lists. Then read the held list of the
   first pass, put what is meant to be off in `off`, and `--accept` the rest.
 - **At most `maxPerPass` a pass** (an `every` entry's key, 1 to 20, default 3). A pass that would turn on more turns
-  on none of them: the entry is an error (exit 1), they show as `held`, and one alert names them (at most once an
-  hour while it lasts). Put the ones meant to be off in `off`, or raise `maxPerPass` for a pass. More than 20 (say,
-  after `--accept` of a long held list) cannot pass in one: turn them on by hand (`gh workflow enable`), or put some in
-  `off` for now and take them out a few at a time; `--accept` says so.
+  on the first `maxPerPass` of them in name order: the entry is an error (exit 1), the rest show as `held`, and one
+  alert names both (at most once an hour while it lasts). The next passes turn on the rest the same way, so a real
+  mass switch-off recovers without a person; put any meant to be off in `off` before then. A long held list after
+  `--accept` goes the same way, `maxPerPass` a pass; `--accept` says so.
 - **Alerts never hold up the enables.** A pass sends its alert-channel messages (errors, the held list,
   re-enables) only after every entry's enables are done and written. Each target tries a message at most once an
   hour, sent or not, so a machine without an alert channel logs one line an hour, not one a pass. A pass stops

@@ -23,9 +23,10 @@ on must not widen which actions may run.
 An entry with `"every": true` keeps every workflow of its repository on except the ones its `off` list names (without
 case), each with the reason it is meant to be off. Its first pass (no `OWNER/REPO *` record yet) turns nothing on: it
 holds the ones it would turn on and tells the owner once; `schedule-kick keep-on --accept OWNER/REPO` (accept())
-clears the held list. A pass turns on at most maxPerPass; more is an error and none is turned on. Messages go out after
-every entry's enables are done and written; each target tries one at most once an hour, and a pass stops sending at its
-first failed send, so a missing or hanging alert channel never holds up the enables. A workflow a named entry kept on
+clears the held list. A pass turns on at most maxPerPass, the first ones in name order; more is an error and an
+alert, and the rest wait for the next passes. Messages go out after every entry's enables are done and written; each
+target tries one at most once an hour, and a pass stops sending at its first failed send, so a missing or hanging alert
+channel never holds up the enables. A workflow a named entry kept on
 (its re-enable counter) is not held at the first pass. It reads one page of the list; a full page is an error, since it
 cannot tell it saw every workflow.
 
@@ -331,9 +332,9 @@ def accept(cfg, folder, repo, now, out, err, write_json):
     print(f'schedule-kick keep-on: {entry.repo}: accepted; held until now: {names}. The next pass turns on the ones '
           'still off', file=out)
     if len(held) > entry.per_pass:
-        print(f'schedule-kick keep-on: {entry.repo}: that is {len(held)}, more than maxPerPass {entry.per_pass}: the '
-              'next pass turns none on and alerts. Put the ones meant to be off in "off"; turn the rest on by hand '
-              '(gh workflow enable), or put some in "off" for now and take them out a few at a time', file=out)
+        print(f'schedule-kick keep-on: {entry.repo}: that is {len(held)}, more than maxPerPass {entry.per_pass}: '
+              f'each pass turns on the next {entry.per_pass} in name order and alerts with the rest. Put the ones meant '
+              'to be off in "off" before the next pass', file=out)
     return 0
 
 
@@ -586,14 +587,17 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                                 f'{", ".join(held)}')
             turn = [name for name in would if name not in held]
             if len(turn) > entry.per_pass:
+                # the first maxPerPass (in name order) go on now, the rest on the next passes: a real mass switch-off
+                # recovers step by step, and the alert gives the owner time to put a stale one in `off`
+                now_on, later = turn[:entry.per_pass], turn[entry.per_pass:]
                 problem(whole[0], whole[1], f'{len(turn)} workflows to turn back on in one pass, more than maxPerPass '
-                        f'{entry.per_pass}: none turned on ({", ".join(turn)}). Put the ones meant to be off in '
-                        '"off", or raise maxPerPass', field='capAlertedAt')
+                        f'{entry.per_pass}: turned on {", ".join(now_on)}; {", ".join(later)} wait for the next pass. '
+                        'Put the ones meant to be off in "off" before then', field='capAlertedAt')
                 failed = True
-                for name in turn:
+                for name in later:
                     status[f'{prefix}{name}'] = {'result': 'held', 'message': f'{by_file[name]["state"]}: over '
-                                                 f'maxPerPass {entry.per_pass} this pass, not turned on'}
-                held = held + turn
+                                                 f'maxPerPass {entry.per_pass} this pass, turned on by a later pass'}
+                held = held + later
             else:
                 base.pop('capAlertedAt', None)
             targets = [(f'{prefix}{name}', f'{entry.repo} {name}', name) for name in mine if name not in held]

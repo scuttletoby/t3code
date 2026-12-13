@@ -513,22 +513,25 @@ class Every(unittest.TestCase):
         self.keep_on()
         code, out = self.accept()
         self.assertEqual(code, 0, out)
-        self.assertIn('that is 29, more than maxPerPass 20: the next pass turns none on and alerts', out)
+        self.assertIn('that is 29, more than maxPerPass 20: each pass turns on the next 20 in name order and alerts',
+                      out)
         self.assertNotIn('raise maxPerPass', out)
-        self.assertIn('gh workflow enable', out)
 
-    def test_more_than_max_per_pass_turns_none_on_and_alerts_once(self):
-        self.started(a='disabled_manually', b='disabled_manually', c='disabled_manually', d='disabled_inactivity')
+    def test_more_than_max_per_pass_turns_on_the_first_ones_and_alerts_the_rest(self):
+        # in name order, so a real mass switch-off recovers step by step without a person
+        self.started(e='disabled_manually', d='disabled_inactivity', c='disabled_manually', b='disabled_manually',
+                     a='disabled_manually')
         code, out = self.keep_on()
-        self.assertEqual((code, self.enables()), (1, []), out)
-        self.assertEqual(len(self.alerts), 1)
-        self.assertIn('4 workflows to turn back on in one pass, more than maxPerPass 3: none turned on', self.alerts[0])
-        self.assertEqual(self.status()[f'{REPO} b.yml']['result'], 'held')
-        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 1)
-        self.assertEqual((self.enables(), len(self.alerts)), ([], 1))
-        self.cfg.keep_on[0].per_pass = 4
-        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=30))[0], 0)
-        self.assertEqual(sorted(self.enables()), [1, 2, 3, 4])
+        self.assertEqual((code, sorted(self.enables())), (1, [3, 4, 5]), out)
+        cap = [a for a in self.alerts if 'maxPerPass' in a]
+        self.assertEqual(len(cap), 1, self.alerts)
+        self.assertIn('5 workflows to turn back on in one pass, more than maxPerPass 3: turned on a.yml, b.yml, '
+                      'c.yml; d.yml, e.yml wait for the next pass', cap[0])
+        self.assertEqual((self.status()[f'{REPO} a.yml']['result'], self.status()[f'{REPO} e.yml']['result']),
+                         ('re-enabled', 'held'))
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)
+        self.assertEqual(sorted(self.enables()), [1, 2, 3, 4, 5])
+        self.assertEqual(len([a for a in self.alerts if 'maxPerPass' in a]), 1)
 
     def test_the_owner_hears_of_every_re_enable_at_most_once_an_hour(self):
         self.started(**{'fork-tests': 'disabled_manually', 'ci': 'disabled_manually'})
@@ -1355,7 +1358,7 @@ class RedCheck(unittest.TestCase):
             'every: the held list told when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
                                                      'Every.test_a_failed_held_list_message_is_tried_again_once_an_hour'),
             'every: maxPerPass': ('keepon', 'if len(turn) > entry.per_pass:', 'if False:',
-                                  'Every.test_more_than_max_per_pass_turns_none_on_and_alerts_once'),
+                                  'Every.test_more_than_max_per_pass_turns_on_the_first_ones_and_alerts_the_rest'),
             'every: told only when sent': ('keepon', 'if sent and done is not None:', 'if done is not None:',
                                            'Every.test_a_failed_send_is_tried_again_once_an_hour'),
             'every: pending before the enable': ('keepon', "'times': times + 1}, **note)\n        save()",
