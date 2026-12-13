@@ -787,11 +787,15 @@ describe("a route's messages: held until a slot frees, each outcome told apart",
     commands.map((command) => command.commandId.slice("notify:".length));
 
   /** The holder over a store in memory. `failures`: what the next dispatches fail with, in order. */
-  const holder = (world: World, options: { readonly max?: number } = {}) =>
+  const holder = (
+    world: World,
+    options: { readonly max?: number; readonly readable?: boolean } = {},
+  ) =>
     Effect.gen(function* () {
       const state = {
         disk: [] as ReadonlyArray<Message>,
-        readable: true,
+        readable: options.readable ?? true,
+        readCrashes: 0,
         writable: true,
         failures: [] as Array<Orchestrator.OrchestratorV2Error>,
         tries: 0,
@@ -815,11 +819,15 @@ describe("a route's messages: held until a slot frees, each outcome told apart",
         kind: "notify message",
         ...(options.max === undefined ? {} : { refusesUnsaved: { max: options.max } }),
         store: {
-          load: Effect.suspend(() =>
-            state.readable
+          load: Effect.suspend(() => {
+            if (state.readCrashes > 0) {
+              state.readCrashes -= 1;
+              return Effect.die("the read crashed");
+            }
+            return state.readable
               ? Effect.succeed(state.disk)
-              : Effect.fail(diskError("PermissionDenied", "readFileString", "held")),
-          ),
+              : Effect.fail(diskError("PermissionDenied", "readFileString", "held"));
+          }),
           save: (held) =>
             Effect.suspend(() => {
               if (!state.writable)
@@ -880,13 +888,15 @@ describe("a route's messages: held until a slot frees, each outcome told apart",
         yield* send("d1");
         yield* send("d2");
         world.free = 99;
-        state.failures.push(
-          new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
-            commandId: CommandId.make("notify:d1"),
-            commandType: "message.dispatch",
-            detail: "the thread moved",
-          }),
-        );
+        // Its own command id and every fresh one.
+        for (let nth = 0; nth <= WorkerWakeSlots.RESENDS_MAX; nth++)
+          state.failures.push(
+            new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+              commandId: WorkerWakeSlots.resendId(CommandId.make("notify:d1"), nth),
+              commandType: "message.dispatch",
+              detail: "the thread moved",
+            }),
+          );
         yield* slots.retry;
         assert.deepStrictEqual(names(world.sent), ["d2"]);
         assert.deepStrictEqual(state.disk, []);
@@ -897,6 +907,27 @@ describe("a route's messages: held until a slot frees, each outcome told apart",
       }).pipe(Effect.provide(logsOf(world)));
     },
   );
+
+  it.effect("a pass that crashes as a whole is logged once, and the passes go on", () => {
+    const world = newWorld(99);
+    return Effect.gen(function* () {
+      const { state, slots } = yield* holder(world, { max: 10, readable: false });
+      state.disk = [message("d1")];
+      state.readable = true;
+      state.readCrashes = 2;
+      yield* Effect.forkScoped(slots.keepRetrying);
+      yield* TestClock.adjust("5 seconds");
+      assert.strictEqual(state.readCrashes, 0);
+      assert.deepStrictEqual(world.sent, []);
+      yield* TestClock.adjust("5 seconds");
+      assert.deepStrictEqual(names(world.sent), ["d1"]);
+      assert.deepStrictEqual(state.disk, []);
+      assert.lengthOf(
+        world.logs.filter((log) => log.includes("crashed: run again")),
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(logsOf(world)));
+  });
 
   it.effect("not saved (write fails, file unread, or full): told so, let go, the held stay", () => {
     const world = newWorld(0);
