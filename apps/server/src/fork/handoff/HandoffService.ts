@@ -58,6 +58,7 @@ import {
   limitFailureCounts,
 } from "./handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
+import * as CleanPauseWaits from "./cleanPauseWaits.ts";
 import { handoffModelPlan, handoffModelPolicyOn } from "./handoffModel.ts";
 import {
   HANDOFF_AGENT_MARKER,
@@ -90,6 +91,7 @@ import {
   type CleanPauseHold,
   type CleanPauseToolCall,
   cleanPauseDecision,
+  cleanPauseResumeDue,
   cleanPauseResumeMessage,
 } from "../cleanPause.ts";
 import {
@@ -128,6 +130,7 @@ import {
   latestStartedRun,
   recordsAtRunEnd,
   runUnderWay,
+  threadAvailable,
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
   withoutQueued,
@@ -151,6 +154,13 @@ const CLEAN_PAUSE_RUN: CleanPauseGateAnswer = { kind: "run" };
 
 /** A clean pause check slower than this lets the call run: a pause never rests on no reading. */
 const CLEAN_PAUSE_CHECK_TIMEOUT = Duration.seconds(10);
+
+/**
+ * How often a `pause` wait reads its account again (a reading or the reset passing resumes it);
+ * a wait older than `CLEAN_PAUSE_WAIT_LIMIT` ends without a resume, as its kept record does.
+ */
+export const CLEAN_PAUSE_WAIT_CHECK = Duration.minutes(5);
+const CLEAN_PAUSE_WAIT_LIMIT = Duration.days(7);
 
 /** Added to a held call's refusal: the turn's end is what hands the thread off. */
 export const CLEAN_PAUSE_END_TURN =
@@ -307,6 +317,8 @@ export const make = Effect.gen(function* () {
   // Each thread's last move off an account (handoffAccountMoves.ts); the layer gives it, a test
   // without one keeps no moves.
   const accountMoves = yield* Effect.serviceOption(HandoffAccountMoves.HandoffAccountMoves);
+  // The clean pause's `pause` waits (cleanPauseWaits.ts); without the store a restart drops them.
+  const pauseWaits = yield* Effect.serviceOption(CleanPauseWaits.CleanPauseWaits);
   // A handoff that does not go writes a notice on the thread (handoffDispatch.ts); a server without
   // the sink logs only. The thread's open waits go into the handoff message, where waits run.
   const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
@@ -455,12 +467,44 @@ export const make = Effect.gen(function* () {
   // leaves the thread refusing every turn. Memory only, as the holds.
   const cleanPauseUnused = new Set<ThreadId>();
 
-  /** The hold of `turnId` ended with no handoff: drop it, and let the thread's later turns run. */
+  // `pause` holds whose turn ended: each waits on its own account (`resumeWhenRoom`), one per
+  // thread, and is kept in the state folder too, so a restart still resumes the thread.
+  const pausedWaits = yield* FiberMap.make<ThreadId>();
+
+  /** The kept record of a `pause` wait goes (resumed, or ended without a resume). */
+  const forgetWait = (hold: CleanPauseHold) =>
+    Option.isNone(pauseWaits)
+      ? Effect.void
+      : pauseWaits.value.drop(hold.threadId, hold.id).pipe(
+          Effect.catch((issue) =>
+            Effect.logWarning("clean pause: the ended wait is still kept; a restart ends it", {
+              threadId: hold.threadId,
+              issue,
+            }),
+          ),
+        );
+
+  /**
+   * The hold of `turnId` ended with no handoff: drop it, and let the thread's later turns run. A
+   * `pause` hold's wait ends instead (a Stop, or a newer turn): the thread's next calls are read
+   * afresh, so it stays paused while its account is at its limit.
+   */
   const dropUnusedHold = (threadId: ThreadId, turnId: string) =>
     Effect.suspend(() => {
       const kept = cleanPauseHolds.get(threadId);
       if (kept === undefined || kept.turnId !== turnId) return Effect.void;
       cleanPauseHolds.delete(threadId);
+      if (kept.next === "wait") {
+        return FiberMap.remove(pausedWaits, threadId).pipe(
+          Effect.andThen(forgetWait(kept)),
+          Effect.andThen(
+            Effect.logInfo("clean pause: the thread's wait ends with no resume", {
+              threadId,
+              runId: turnId,
+            }),
+          ),
+        );
+      }
       cleanPauseUnused.add(threadId);
       return Effect.logInfo(
         "clean pause: the held turn ended with no handoff; the thread's later turns run",
@@ -477,10 +521,12 @@ export const make = Effect.gen(function* () {
     threadId: ThreadId,
     tool: CleanPauseToolCall,
   ) {
-    if (cleanPauseUnused.has(threadId)) return null;
     const current = yield* serverSettings.getSettings;
+    const rule = accountThreadRuleOf(current.accountThreadRules, threadId);
+    // A `pause` hold needs no handoff, so an earlier hold that no handoff used does not stop it.
+    if (cleanPauseUnused.has(threadId) && rule !== "pause") return null;
     const thread = yield* projections.getThread(threadId);
-    const kept = cleanPauseHolds.get(threadId);
+    let kept = cleanPauseHolds.get(threadId);
     if (kept === undefined) {
       if (threadHandoffSettings(current, thread.projectId, threadId).mode !== "handoff")
         return null;
@@ -494,17 +540,18 @@ export const make = Effect.gen(function* () {
     // A hold of an earlier turn that no handoff used (its turn end missed, a restart of the loop).
     if (kept !== undefined && kept.turnId !== turnId) {
       // The handoff's own new session: its send drops the hold.
-      if (parseHandoffMessageId(threadId, run.userMessageId) === null) {
-        yield* dropUnusedHold(threadId, kept.turnId);
-      }
-      return null;
+      const handoffSend = parseHandoffMessageId(threadId, run.userMessageId) !== null;
+      if (!handoffSend) yield* dropUnusedHold(threadId, kept.turnId);
+      // A `pause` wait that a newer turn ended: that turn's calls are read afresh.
+      if (handoffSend || kept.next !== "wait") return null;
+      kept = undefined;
     }
     // A held turn stays held for its later calls, whatever the order or the handoff reads now.
     const input = {
       threadId,
       turnId,
       instanceId: thread.modelSelection.instanceId,
-      rule: undefined,
+      rule,
       accounts: noAccounts(thread.modelSelection),
       tool,
       hold: kept,
@@ -527,6 +574,8 @@ export const make = Effect.gen(function* () {
       decision: cleanPauseDecision({ ...input, accounts }),
     };
     if (decided.decision.kind === "run") return null;
+    // A `pause` hold needs no handoff: its turn's end waits on the account (`resumeWhenRoom`).
+    if (decided.decision.hold.next === "wait") return decided;
     // Only a turn whose end hands off is held: the turn end's own rule, as if it ended now.
     const records = yield* withStores(readHandoffRecords(threadId));
     const atEnd = handoffAtTurnEnd({
@@ -545,9 +594,10 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * Before a Claude tool call starts (cleanPauseGate.ts): whether it runs or is held. Every rule
-   * reads as `follow` for now. A check that fails or times out lets the call run; the hold is
-   * written only after the timeout, so a call that ran is never kept as held.
+   * Before a Claude tool call starts (cleanPauseGate.ts): whether it runs or is held, by the
+   * thread's rule (`accountThreadRules`: `follow` moves, `pause` waits, `pin` runs). A check that
+   * fails or times out lets the call run; the hold is written only after the timeout, so a call
+   * that ran is never kept as held.
    */
   const cleanPause = Effect.fn("HandoffService.cleanPause")(function* (
     threadId: ThreadId,
@@ -591,6 +641,140 @@ export const make = Effect.gen(function* () {
       kind: "hold",
       refusal: `${decision.refusal} ${CLEAN_PAUSE_END_TURN}`,
     } satisfies CleanPauseGateAnswer;
+  });
+
+  /** A `pause` wait ends with no resume: its hold and its kept record go. */
+  const waitEnded = Effect.fn("HandoffService.waitEnded")(function* (
+    hold: CleanPauseHold,
+    why: string,
+  ) {
+    if (cleanPauseHolds.get(hold.threadId) === hold) cleanPauseHolds.delete(hold.threadId);
+    yield* forgetWait(hold);
+    yield* Effect.logInfo("clean pause: the thread's wait ends with no resume", {
+      threadId: hold.threadId,
+      runId: hold.turnId,
+      why,
+    });
+    return "ended" as const;
+  });
+
+  /**
+   * One look at a `pause` wait: `wait` on (at its limit, snoozed), else the thread's next turn
+   * starts on its account. The hold goes before the send, so that turn's calls are read afresh.
+   */
+  const resumeIfDue = Effect.fn("HandoffService.resumeIfDue")(function* (hold: CleanPauseHold) {
+    const threadId = hold.threadId;
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (cleanPauseHolds.get(threadId) !== hold) return yield* waitEnded(hold, "its hold went");
+    const heldMs = Date.parse(hold.heldAt);
+    if (!(nowMs - heldMs < Duration.toMillis(CLEAN_PAUSE_WAIT_LIMIT))) {
+      return yield* waitEnded(hold, "it waited a week");
+    }
+    const current = yield* serverSettings.getSettings;
+    // The account the resume would run on: a person may have switched it since the hold.
+    const runsOn = (yield* projections.getThread(threadId)).modelSelection.instanceId;
+    const state = Option.isNone(pacer)
+      ? AccountOrder.accountStateOf(undefined)
+      : yield* pacer.value.paceOf(runsOn).pipe(
+          Effect.map(AccountOrder.accountStateOf),
+          Effect.orElseSucceed(() => AccountOrder.accountStateOf(undefined)),
+        );
+    // Read last, right before the send: this send skips `dispatchHandoff` and its checks, and the
+    // orchestrator takes a plain message on an archived thread and un-settles or wakes the others.
+    const { thread, runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+    if (!threadAvailable(thread)) {
+      return yield* waitEnded(hold, "the thread was archived or deleted");
+    }
+    if (thread.settledOverride === "settled") {
+      return yield* waitEnded(hold, "the thread was settled");
+    }
+    const latest = latestStartedRun(runs);
+    if (runs.some(isActiveRun) || latest === undefined || TurnId.make(latest.id) !== hold.turnId) {
+      return yield* waitEnded(hold, "a newer turn started");
+    }
+    if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs) {
+      return "wait" as const;
+    }
+    // Upstream's own resume is armed for the held turn, which failed at the limit: it sends, and
+    // its turn ends this wait.
+    if (thread.limitRecovery?.autoResume === true && thread.limitRecovery.runId === latest.id) {
+      return "wait" as const;
+    }
+    // A rule no longer `pause` ends the wait at once: the order decides the next turn's calls.
+    const stillPause = accountThreadRuleOf(current.accountThreadRules, threadId) === "pause";
+    // The hold's reset is its own account's; another one only has to be not at its limit.
+    const due =
+      runsOn === hold.instanceId ? cleanPauseResumeDue(hold, state, nowMs) : state.kind !== "spent";
+    if (stillPause && !due) return "wait" as const;
+    cleanPauseHolds.delete(threadId);
+    const send = (again = "") =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`server:clean-pause-resume:${threadId}:${hold.turnId}${again}`),
+        messageId: MessageId.make(`clean-pause-resume:${threadId}:${hold.turnId}`),
+        threadId,
+        text: cleanPauseResumeMessage(hold, { runsOn, state }),
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+        dispatchMode: { type: "start_immediately" },
+      });
+    yield* send().pipe(
+      // Upstream answers every repeat of a refused command id with that refusal. A refused command
+      // made nothing, so a later look's try goes under an id of its own, as a handoff's does.
+      Effect.catchTags({
+        OrchestratorCommandPreviouslyRejectedError: () => send(`:${nowMs}`),
+      }),
+      Effect.tapError(() => Effect.sync(() => cleanPauseHolds.set(threadId, hold))),
+    );
+    yield* forgetWait(hold);
+    yield* Effect.logInfo("clean pause: the waiting thread resumes on its account", {
+      threadId,
+      runId: hold.turnId,
+      account: runsOn,
+    });
+    return "resumed" as const;
+  });
+
+  /** A `pause` wait: looks every `CLEAN_PAUSE_WAIT_CHECK` until it resumes or ends. */
+  const resumeWhenRoom = Effect.fn("HandoffService.resumeWhenRoom")(function* (
+    hold: CleanPauseHold,
+  ) {
+    while (true) {
+      const outcome = yield* resumeIfDue(hold).pipe(
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            Effect.logWarning("clean pause: the wait was not read; it looks again later", {
+              threadId: hold.threadId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as("wait" as const)),
+        ),
+      );
+      if (outcome !== "wait") return;
+      yield* Effect.sleep(CLEAN_PAUSE_WAIT_CHECK);
+    }
+  });
+
+  /** The held turn of a `pause` hold ended: its thread waits, kept for a restart too. */
+  const armWait = Effect.fn("HandoffService.armWait")(function* (hold: CleanPauseHold) {
+    yield* Effect.logInfo("clean pause: the thread waits until its account has room", {
+      threadId: hold.threadId,
+      runId: hold.turnId,
+      account: hold.instanceId,
+      until: hold.until,
+    });
+    if (Option.isSome(pauseWaits)) {
+      yield* pauseWaits.value.keep(hold).pipe(
+        Effect.catch((issue) =>
+          Effect.logWarning("clean pause: the wait is not kept; a restart drops it", {
+            threadId: hold.threadId,
+            issue,
+          }),
+        ),
+      );
+    }
+    yield* FiberMap.run(pausedWaits, hold.threadId, resumeWhenRoom(hold));
   });
 
   // When a size handoff past the hard line first waited for each background task of a thread. Kept
@@ -1870,8 +2054,13 @@ export const make = Effect.gen(function* () {
         if (decision.kind !== "handoff") yield* leavePlace(waiting);
         clearMarks(threadId, waiting);
         if (decision.kind === "handoff") handingOff.set(threadId, { loop: waiting, runId });
-        // The turn's end does not hand off now: a hold of it would go unused.
+        // The turn's end does not hand off now: a hold of it would go unused. A `pause` hold's
+        // thread waits instead, and that wait's resume is its next turn (no idle handoff first).
         if (decision.kind === "skip" || decision.kind === "sleep") {
+          const held = cleanPauseHolds.get(threadId);
+          if (held?.next === "wait" && held.turnId === TurnId.make(runId)) {
+            return yield* armWait(held);
+          }
           yield* dropUnusedHold(threadId, runId);
         }
         if (decision.kind === "skip") return;
@@ -2521,6 +2710,14 @@ export const make = Effect.gen(function* () {
         ),
       onCompact,
     );
+    // The `pause` waits a restart left: each waits on as before, its hold kept for its turn.
+    if (Option.isSome(pauseWaits)) {
+      for (const hold of yield* pauseWaits.value.all) {
+        if (cleanPauseHolds.has(hold.threadId)) continue;
+        cleanPauseHolds.set(hold.threadId, hold);
+        yield* FiberMap.run(pausedWaits, hold.threadId, resumeWhenRoom(hold));
+      }
+    }
     // Off the event stream: a dispatch from inside its handler would wait on the stream itself.
     // One per thread: a run reported again replaces the follow-up it already has.
     const followUps = yield* FiberMap.make<ThreadId>();
@@ -2585,13 +2782,17 @@ export const make = Effect.gen(function* () {
               return;
             }
           }
+          // A stopped turn drops its clean pause hold. A failed `pause` one keeps it: a full account
+          // refuses the request after the held call too, and the turn end below arms its wait.
+          if (
+            run.status === "interrupted" ||
+            (run.status === "failed" && cleanPauseHolds.get(event.threadId)?.next !== "wait")
+          ) {
+            yield* dropUnusedHold(event.threadId, run.id);
+          }
           // A late update of a run a person pressed for would replace the press's loop with a
           // turn end's, which skips a thread under the size backstop; a newer run still replaces
           // it. A turn end's own loop is replaced as before: the new one carries its handoff on.
-          // Release the clean pause hold when a turn fails or is interrupted.
-          if (run.status === "failed" || run.status === "interrupted") {
-            yield* dropUnusedHold(event.threadId, run.id);
-          }
           // A failed run too: one that stopped at the usage limit may move to another account.
           if (
             (run.status === "completed" || run.status === "failed") &&
@@ -2638,6 +2839,8 @@ export const layer = Layer.effect(
   Layer.provide(HandoffCommand.layer),
   // Each thread's last move off an account, in the server's state folder.
   Layer.provide(HandoffAccountMoves.layer),
+  // The clean pause's `pause` waits, in the server's state folder.
+  Layer.provide(CleanPauseWaits.layer),
   Layer.provide(ProjectionStore.layer),
   // The runtime's own outbox (orchestration-v2/runtimeLayer.ts): layers memoize by reference, so
   // `awaitSettled` hears the effect worker settle a row.
