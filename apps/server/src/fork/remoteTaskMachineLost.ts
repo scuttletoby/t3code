@@ -1,8 +1,7 @@
 /**
- * Fork (placement P10 part 1, issues 883 and 884): a parent here is told once when its task's linked
- * machine has not answered for `LOST_AFTER`, and once when it answers again, each outage of it
- * (an episode); nothing is re-run. The silence is counted in memory, so after a restart a notice
- * comes later, never twice.
+ * Fork (placement P10, issues 883 and 884): a parent is told once per outage when its task's linked
+ * machine has not answered for `LOST_AFTER` (with the branch last seen there), and once when it
+ * answers again; nothing is re-run. Silence is counted in memory: after a restart, later, never twice.
  */
 import {
   CommandId,
@@ -10,6 +9,8 @@ import {
   MessageId,
   type NodeId,
   type OrchestrationV2Subagent,
+  type ProjectId,
+  repositoryGroupingKeyOf,
   type ThreadId,
 } from "@t3tools/contracts";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
@@ -21,12 +22,19 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import { admitSend, leaveLine } from "./agentSlotRoutes.ts";
 
@@ -110,10 +118,272 @@ const quoted = (task: OrchestrationV2Subagent) => {
   return label === undefined ? "" : ` "${label}"`;
 };
 
-const lostText = (task: OrchestrationV2Subagent, since: number, now: number): string => {
+const iso = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
+
+/**
+ * What a task's thread there showed: its branch (`null`: none), and the key of the repository its
+ * project there pushes to (`null`: not known).
+ */
+export interface ThreadThere {
+  readonly branch: string | null;
+  readonly repository: string | null;
+}
+
+/**
+ * The thread there when last read. Read each tick its machine answers, kept in memory only, so
+ * after a restart it is known again once that machine answers.
+ */
+interface SeenBranch extends ThreadThere {
+  readonly at: number;
+}
+
+/** Where a branch stands on the parent checkout's primary remote, read when the notice is sent. */
+export type OnRemote =
+  | { readonly kind: "at"; readonly remote: string; readonly commitSha: string }
+  | { readonly kind: "absent"; readonly remote: string }
+  | { readonly kind: "unread"; readonly why: string };
+
+/**
+ * What the watcher reads about a task besides whether its machine answers. Neither fails:
+ * `threadThere` gives `undefined` when the thread there could not be read.
+ */
+export interface TaskWhere {
+  readonly threadThere: (
+    parent: {
+      readonly threadId: ThreadId;
+      readonly instanceId: OrchestrationV2Subagent["providerInstanceId"];
+    },
+    remote: NonNullable<OrchestrationV2Subagent["remoteChild"]>,
+  ) => Effect.Effect<ThreadThere | undefined>;
+  /** `unread` unless the parent's checkout has the repository the task ran in. */
+  readonly onRemote: (
+    parentThreadId: ThreadId,
+    branch: string,
+    repositoryThere: string | null,
+  ) => Effect.Effect<OnRemote>;
+}
+
+/** A thread read or `git ls-remote` that takes longer says nothing: the next tick reads again. */
+const READ_TIMEOUT = Duration.seconds(20);
+
+/** Nobody is there to answer a credential prompt: `git ls-remote` fails instead of asking. */
+const NO_PROMPT_ENV: NodeJS.ProcessEnv = {
+  GCM_INTERACTIVE: "never",
+  GIT_ASKPASS: "",
+  GIT_TERMINAL_PROMPT: "0",
+  SSH_ASKPASS: "",
+  SSH_ASKPASS_REQUIRE: "never",
+};
+
+/**
+ * Reads the task's thread there as its parent, the way upstream's follower of linked tasks does
+ * (peer/RemoteDelegation.ts `followScope`), and looks a branch up on the primary remote of the
+ * parent's checkout (its worktree, else its project's folder) with `git ls-remote`, which changes
+ * nothing in that checkout. A task sent to a project with another repository is not looked up.
+ */
+export const makeWhere = Effect.fn("RemoteTaskMachineLost.makeWhere")(function* () {
+  const forwarding = yield* PeerForwarding.PeerForwarding;
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
+    Effect.flatMap((environment) => environment.getEnvironmentId),
+  );
+  const git = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
+  const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const identities = yield* Effect.serviceOption(
+    RepositoryIdentityResolver.RepositoryIdentityResolver,
+  );
+
+  /** Keys already read, so each project there is read until its repository is known, then no more. */
+  const repositories = new Map<string, string>();
+  const repositoryThere = Effect.fn("RemoteTaskMachineLost.repositoryThere")(
+    function* (
+      scope: McpInvocationContext.McpThreadInvocationScope,
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+    ) {
+      const id = `${environmentId}:${projectId}`;
+      const known = repositories.get(id);
+      if (known !== undefined) return known;
+      // Reads blank until that machine has resolved it, which this read starts: the next tick has it.
+      const { repositoryIdentity } = yield* forwarding.call(
+        scope,
+        ProjectToolkit.tools.t3_project_read,
+        environmentId,
+        { projectId },
+      );
+      if (repositoryIdentity == null) return null;
+      const key = repositoryGroupingKeyOf(repositoryIdentity);
+      repositories.set(id, key);
+      return key;
+    },
+    Effect.timeout(READ_TIMEOUT),
+    Effect.catchCause(() => Effect.succeed(null)),
+  );
+
+  const threadThere: TaskWhere["threadThere"] = (parent, remote) => {
+    const scope: McpInvocationContext.McpThreadInvocationScope = {
+      environmentId: hereId,
+      requestNamespace: `remote-task:${parent.threadId}`,
+      thread: {
+        threadId: parent.threadId,
+        providerSessionId: `remote-task:${remote.threadId}`,
+        providerInstanceId: parent.instanceId,
+      },
+      client: undefined,
+      capabilities: new Set(["orchestration"]),
+      issuedAt: 0,
+    };
+    return forwarding
+      .readThread(scope, remote.environmentId, {
+        threadId: remote.threadId,
+        limit: 1,
+        runLimit: 1,
+        maxCharsPerItem: 1,
+      })
+      .pipe(
+        Effect.timeout(READ_TIMEOUT),
+        Effect.flatMap(({ thread }) =>
+          repositoryThere(scope, remote.environmentId, thread.projectId).pipe(
+            Effect.map((repository): ThreadThere => ({ branch: thread.branch, repository })),
+          ),
+        ),
+        Effect.orElseSucceed(() => undefined),
+        Effect.catchCause(() => Effect.undefined),
+      );
+  };
+
+  const onRemote: TaskWhere["onRemote"] = Effect.fn("RemoteTaskMachineLost.onRemote")(
+    function* (parentThreadId: ThreadId, branch: string, repositoryOfTask: string | null) {
+      if (Option.isNone(git) || Option.isNone(projects) || Option.isNone(identities)) {
+        return { kind: "unread", why: "this server cannot read Git checkouts" } as const;
+      }
+      if (repositoryOfTask === null) {
+        return {
+          kind: "unread",
+          why: "not checked: the repository it ran in is not known",
+        } as const;
+      }
+      const shell = yield* threads
+        .getThreadShell(parentThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      const cwd =
+        shell === null
+          ? undefined
+          : (shell.worktreePath ??
+            (yield* projects.value.getById(shell.projectId).pipe(
+              Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot),
+              Effect.orElseSucceed(() => undefined),
+            )));
+      if (cwd === undefined) {
+        return { kind: "unread", why: "the parent's checkout was not found" } as const;
+      }
+      const identity = yield* identities.value.resolve(cwd);
+      if (identity === null) {
+        return {
+          kind: "unread",
+          why: "not checked: the repository of the parent's checkout is not known",
+        } as const;
+      }
+      if (repositoryGroupingKeyOf(identity) !== repositoryOfTask) {
+        return {
+          kind: "unread",
+          why: "not checked: it ran in another repository than the parent's",
+        } as const;
+      }
+      const remote = yield* git.value
+        .resolvePrimaryRemoteName(cwd)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (remote === null) {
+        return { kind: "unread", why: "the parent's checkout has no remote" } as const;
+      }
+      return yield* git.value
+        .execute({
+          operation: "RemoteTaskMachineLost.onRemote",
+          cwd,
+          args: ["ls-remote", "--", remote, `refs/heads/${branch}`],
+          env: NO_PROMPT_ENV,
+          timeoutMs: Duration.toMillis(READ_TIMEOUT),
+        })
+        .pipe(
+          Effect.map((result): OnRemote => {
+            const commitSha = remoteTipOf(result.stdout, branch);
+            return commitSha === null
+              ? { kind: "absent", remote }
+              : { kind: "at", remote, commitSha };
+          }),
+          Effect.orElseSucceed((): OnRemote => ({
+            kind: "unread",
+            why: `${remote} could not be read now`,
+          })),
+        );
+    },
+    Effect.catchCause(() => Effect.succeed<OnRemote>({ kind: "unread", why: "the check broke" })),
+  );
+
+  return { threadThere, onRemote } satisfies TaskWhere;
+});
+
+/** A watcher that reads nothing more: every notice says the branch is not known. */
+const NOWHERE: TaskWhere = {
+  threadThere: () => Effect.undefined,
+  onRemote: () => Effect.succeed({ kind: "unread", why: "not read" }),
+};
+
+/**
+ * A name a branch can have, so it goes to `git ls-remote` as a pattern that matches only itself:
+ * no blank, control character or glob, not an option. Anything else is shown, never looked up.
+ */
+const lookupBranchName = (branch: string): boolean =>
+  branch.length > 0 &&
+  branch.length <= 255 &&
+  !branch.startsWith("-") &&
+  !branch.includes("..") &&
+  !/[\u0000- \u007f~^:?*[\\]/.test(branch);
+
+/** The commit `git ls-remote -- <remote> refs/heads/<branch>` printed for exactly that branch. */
+export const remoteTipOf = (stdout: string, branch: string): string | null => {
+  for (const line of stdout.split("\n")) {
+    const [sha, ref] = line.replace(/\r$/, "").split("\t");
+    if (ref === `refs/heads/${branch}` && sha !== undefined && /^[0-9a-f]{40,64}$/.test(sha)) {
+      return sha;
+    }
+  }
+  return null;
+};
+
+/** A branch name as the notice shows it: the name comes from another machine, at any length. */
+const SHOWN_BRANCH_MAX = 120;
+const shownBranch = (branch: string): string =>
+  branch.length <= SHOWN_BRANCH_MAX
+    ? branch
+    : `${branch.slice(0, SHOWN_BRANCH_MAX).toWellFormed()}…`;
+
+/** The branch part of a lost notice: what the task's thread there was last seen on, and if pushed. */
+const branchText = (seen: SeenBranch | undefined, onRemote: OnRemote | undefined): string => {
+  if (seen === undefined) {
+    return " Its branch there is not known: its thread there was not read while the machine still answered (since this server started).";
+  }
+  if (seen.branch === null)
+    return ` Its thread there showed no branch when last read (${iso(seen.at)}).`;
+  const name = shownBranch(seen.branch);
+  const last = `Its thread there was last seen on branch ${name} (read ${iso(seen.at)})`;
+  if (onRemote === undefined || onRemote.kind === "unread") {
+    return ` ${last}; whether it was pushed is not known (${onRemote?.why ?? "the name is not one to look up"}).`;
+  }
+  return onRemote.kind === "at"
+    ? ` ${last}, and ${onRemote.remote} has ${name} at ${onRemote.commitSha.slice(0, 12)}: what it pushed is there.`
+    : ` ${last}, and ${onRemote.remote} has no branch ${name} now: it was never pushed under that name, or it was merged and deleted. Check the pull requests before you redo it.`;
+};
+
+const lostText = (
+  task: OrchestrationV2Subagent,
+  since: number,
+  now: number,
+  where: string,
+): string => {
   const remote = task.remoteChild!;
   const minutes = Math.floor((now - since) / 60_000);
-  return `Delegated task ${task.id}${quoted(task)} runs on ${remote.label}, which has not answered for ${minutes} minutes (since ${DateTime.formatIso(DateTime.makeUnsafe(since))}). Its thread there is ${remote.threadId} (environmentId ${remote.environmentId}). It may still be running, or it may have pushed, merged or deployed before ${remote.label} went away, so do not run it again by itself: decide what to do, and check the repository's remote for anything it pushed before you redo it. While ${remote.label} is away its task stays open here: if it comes back, its result still arrives and you are told it answers again. task_cancel ends the task here now and stops it there once ${remote.label} answers.`;
+  return `Delegated task ${task.id}${quoted(task)} runs on ${remote.label}, which has not answered for ${minutes} minutes (since ${iso(since)}). Its thread there is ${remote.threadId} (environmentId ${remote.environmentId}).${where} It may still be running, or it may have pushed, merged or deployed before ${remote.label} went away, so do not run it again by itself: decide what to do, and check the repository's remote for anything it pushed before you redo it. While ${remote.label} is away its task stays open here: if it comes back, its result still arrives and you are told it answers again. task_cancel ends the task here now and stops it there once ${remote.label} answers.`;
 };
 
 const backText = (task: OrchestrationV2Subagent): string => {
@@ -153,6 +423,7 @@ const commandsOf = (id: string, episode: number) => ({
 export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
   probe: ProbeMachine,
   options: MachineLostOptions = { interval: POLL_INTERVAL, lostAfter: LOST_AFTER },
+  where: TaskWhere = NOWHERE,
 ) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -160,6 +431,7 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const silentSince = new Map<EnvironmentId, number>();
   const sentByTask = new Map<string, Sent>();
+  const seenBranch = new Map<string, SeenBranch>();
   /** Warned once until it works again, so a broken parent is not logged every tick. */
   const warned = new Set<string>();
 
@@ -214,12 +486,14 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
     notice: {
       readonly commandId: CommandId;
       readonly messageId: MessageId;
-      readonly text: string;
+      /** Made only for a notice still to send, before a slot is asked for. */
+      readonly text: Effect.Effect<string>;
       readonly summary: string;
     },
   ) {
     const known = yield* toldOf(notice.commandId);
     if (known !== "unsent") return known;
+    const text = yield* notice.text;
     const key = `${PLACE}${notice.commandId}`;
     const slot = yield* admitSend(gate, {
       callerThreadId: task.threadId,
@@ -243,7 +517,7 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
           commandId: notice.commandId,
           threadId: task.threadId,
           messageId: notice.messageId,
-          text: notice.text,
+          text,
           notification: {
             source: { kind: "delegated_task", taskIds: [task.id] },
             outcome: "updated",
@@ -305,6 +579,10 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
   ) {
     const remote = task.remoteChild!;
     const id = `${task.threadId}:${task.id}`;
+    if (probed === "answers") {
+      const there = yield* where.threadThere({ threadId: task.threadId, instanceId }, remote);
+      if (there !== undefined) seenBranch.set(id, { ...there, at: now });
+    }
     const since = lostSince(silentSince, remote.environmentId, now, options.lostAfter);
     if (since === null && probed !== "answers") return true;
     const sent = yield* sentOf(id);
@@ -313,7 +591,15 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
       sent.lost = yield* send(task, instanceId, asked, {
         commandId: commands.lost,
         messageId: MessageId.make(`${LOST_MESSAGE}${id}:${sent.episode}`),
-        text: lostText(task, since, now),
+        text: Effect.gen(function* () {
+          const seen = seenBranch.get(id);
+          const branch = seen?.branch ?? null;
+          const onRemote =
+            seen !== undefined && branch !== null && lookupBranchName(branch)
+              ? yield* where.onRemote(task.threadId, branch, seen.repository)
+              : undefined;
+          return lostText(task, since, now, branchText(seen, onRemote));
+        }),
         summary: `Delegated task${quoted(task)}: ${remote.label} does not answer`,
       });
     }
@@ -321,7 +607,7 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
       sent.back = yield* send(task, instanceId, asked, {
         commandId: commands.back,
         messageId: MessageId.make(`${BACK_MESSAGE}${id}:${sent.episode}`),
-        text: backText(task),
+        text: Effect.succeed(backText(task)),
         summary: `Delegated task${quoted(task)}: ${remote.label} answers again`,
       });
     }
@@ -401,6 +687,10 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
         if (checked === undefined) unsure.add(id);
       }
       for (const id of sentByTask.keys()) if (!live.has(id)) sentByTask.delete(id);
+      // Kept over a failed read of the parent: during an outage the branch cannot be read again.
+      for (const id of seenBranch.keys()) {
+        if (!live.has(id) && !unsure.has(id)) seenBranch.delete(id);
+      }
       // A notice no longer owed (its task ended, its machine answered first or cannot be judged)
       // leaves the line now, not after `NOTICE_PLACE_STALE`; a sent one left it when allowed.
       const gone: Array<string> = [];
@@ -430,7 +720,11 @@ export const make = Effect.fn("RemoteTaskMachineLost.make")(function* (
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     if ((yield* WorkAdmission.WorkAdmission).heldFromBoot) return;
-    const watcher = yield* make(makeProbe(yield* PeerLinks.PeerLinks));
+    const watcher = yield* make(
+      makeProbe(yield* PeerLinks.PeerLinks),
+      { interval: POLL_INTERVAL, lostAfter: LOST_AFTER },
+      yield* makeWhere(),
+    );
     yield* forkParked(watcher.run());
   }),
 ).pipe(
