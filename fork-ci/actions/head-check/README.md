@@ -62,10 +62,12 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   the head until a later round of that lens clears it or a person's override
   newer than the report covers it (`findings: true`); a report with no findings
   section (a blocker label and a major label, `none` allowed) fails too. A person is a login in `override_authors`; none
-  listed (the default) means no override clears a finding (issue #78). A
-  later lens report that reads the head (or the same change) with no blocker
-  or major clears every older report of another change, of any lens: the
-  latest reads decide (owner 12-13). A round is a read of a different own change (`own_change`: a
+  listed (the default) means no override clears a finding (issue #78). Another
+  lens's clean read of the head clears nothing either: the lens that reported
+  the finding reads the fix itself (owner 12-04), and `lens_start` starts it
+  there when an agent's override covers its older read. Known gap: today any
+  later report of that lens clears its finding, whatever commit it names
+  (issue #2028). A round is a read of a different own change (`own_change`: a
   head that only merges the base in is no new round); from round
   `rounds.approach_at` the approach lens is required; `rounds.max` only plans
   how many rounds start and never fails a head by itself (owner 12-13). A
