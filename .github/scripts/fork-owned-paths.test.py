@@ -395,10 +395,11 @@ check("workflow: the macOS lint rule passes the script's gates through, with no 
       and fork_step({}, {}, "") == "", "fork step")
 
 # Jobs that run on a fork-only pull request: they test the fork's own files (Lint too: `vp check` formats and lints
-# every file, the fork's included, and knip reads .github/**/*.cjs; fork_ci_result also checks that fork-checks.yml ran).
+# every file, the fork's included, and knip reads .github/**/*.cjs; fork_ci_result also checks that fork-checks.yml ran;
+# check_record records every run).
 # Every other job is an app job.
 RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "tooling_tests", "secrets", "lint",
-        "fork_ci_result"}
+        "check_record", "fork_ci_result"}
 app_jobs = sorted(set(jobs) - RUNS)
 check("workflow: the app jobs are the ones this switch is for",
       {"build", "test", "test_web", "test_server", "mobile_native_static_analysis"} <= set(app_jobs),
