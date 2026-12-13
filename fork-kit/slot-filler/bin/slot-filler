@@ -91,10 +91,10 @@ PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
 def waits_for_problem(it):
     """Why an item's dependency fields are refused, or None: `waitsFor` must be data the filler checks, and a field
     that looks like a dependency under another name is never ignored (the item would start before it)."""
-    odd = sorted(k for k in it if k not in ('readyWhen', 'waitsFor')
-                 and re.sub(r'[\s_-]', '', str(k)).lower() in DEPENDENCY_LOOKALIKES)
-    if odd:
-        return (f'"{odd[0]}" is not a field the filler reads, so it cannot check that dependency and the item never '
+    alike = sorted(k for k in it if k not in ('readyWhen', 'waitsFor')
+                   and re.sub(r'[\s_-]', '', str(k)).lower() in DEPENDENCY_LOOKALIKES)
+    if alike:
+        return (f'"{alike[0]}" is not a field the filler reads, so it cannot check that dependency and the item never '
                 'starts: put the condition in readyWhen/waitsFor as data (waitsFor: [{"type":"pr-merged","pr":<n>}])')
     if 'waitsFor' not in it:
         return None

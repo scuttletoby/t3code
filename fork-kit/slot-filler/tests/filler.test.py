@@ -4715,7 +4715,7 @@ class FixRed(Base):
 
 MUTATIONS = {
     'waitsFor: every listed PR merged before a start': (
-        "            why = self.ready_when(c, it)\n            if why:\n                return f'waitsFor: {why}'\n", "",
+        "                return f'waitsFor: {why}'\n", "                pass\n",
         'WaitsFor.test_a_pr_merged_dependency_blocks_until_every_pr_merged'),
     'waitsFor: free text is refused': (
         "        why = waits_for_problem(it)\n        if why:\n            return None, why\n", "",
