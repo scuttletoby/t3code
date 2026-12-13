@@ -1,9 +1,9 @@
 name: Fork Windows tests
 
-# Fork only. The test suite on Windows every night, on GitHub-hosted Windows runners (free for a
+# Fork only. The test suite on Windows, run by hand, on GitHub-hosted Windows runners (free for a
 # public repository). It is never a required check and never in the merge path.
 #
-# Reading a night's result: Actions, "Fork Windows tests", the newest run. The run's summary lists
+# Reading a run's result: Actions, "Fork Windows tests", the newest run. The run's summary lists
 # every failing file by leg (a leg is one job of the matrix below).
 # - "fork" legs run the fork's own test files and must be green. Red there is a bug to fix: in the
 #   fork's code, or in a test that assumes Linux.
@@ -11,17 +11,17 @@ name: Fork Windows tests
 #   while a file in them fails on Windows; issue #1838 lists those files. The fork does not patch
 #   upstream's tests, so compare a red leg with that list: a file that is not on it is new.
 # - "Upstream drift" red: see below.
-# A leg that hits its 45 minutes shows as cancelled, and its summary lists what ran before.
+# A leg that hits its 120 minutes shows as cancelled, and its summary lists what ran before.
 # To see what a leg runs, or to run it on a Windows PC:
 #   node .github/scripts/fork-windows-tests.cjs "fork 1/3" --list
 #
 # The test job has the steps of upstream's windows-tests.yml. These differ:
 # - the runner: GitHub's windows-2025, as the fork does not have upstream's Blacksmith runners;
-# - the trigger: nightly and by hand, not upstream's manual run with inputs;
+# - the trigger: a manual run without inputs, not upstream's manual run with inputs;
 # - Install also installs Chromium, which apps/web's browser tests need, and turns off git's line
 #   ending conversion, so that the repositories the tests make hold what the tests wrote;
 # - Test runs fork-windows-tests.cjs: every package to its end, where upstream's `vp run` stops at
-#   the first one that fails, and apps/server in parts, as it does not fit in 45 minutes.
+#   the first one that fails, and apps/server in parts, as one job took over 45 minutes.
 # The fork does not run upstream's file itself: fork-follow's sweep (fork-workflows.sh) disables
 # every upstream workflow and cancels its runs, and a changed runs-on line there would be a seam line.
 #
@@ -31,9 +31,9 @@ name: Fork Windows tests
 # actions) differ from upstream's. It runs only here, so an upstream change turns
 # this report red, never Fork tests, a pull request or a release: nothing in
 # fork-tests.yml reads windows-tests.yml (contract: fork-contracts.test.py, windows).
+# By hand only since the fork CI cleanup (#1858): upstream says nothing passes on Windows yet, so a
+# nightly red report was compute for nothing.
 on:
-  schedule:
-    - cron: "41 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -50,7 +50,7 @@ jobs:
   drift:
     name: Upstream drift
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -62,7 +62,7 @@ jobs:
   test:
     name: Test (${{ matrix.leg }})
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

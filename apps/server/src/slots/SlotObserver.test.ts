@@ -65,7 +65,7 @@ const CALM_PSI =
 
 interface World {
   /** Threads the projection shows with an active run; `unit`: their own agent scope. */
-  threads: Array<{ id: string; unit?: string }>;
+  threads: Array<{ id: string; unit?: string; run?: string }>;
   snapshotReads: number;
   /** The thread list cannot be read (the count read fails). */
   snapshotFails?: boolean;
@@ -183,7 +183,7 @@ const layerFor = (
                 ({
                   id: ThreadId.make(thread.id),
                   providerInstanceId: MAIN,
-                  activeRunId: `run:${thread.id}`,
+                  activeRunId: thread.run ?? `run:${thread.id}`,
                 }) as unknown as OrchestrationV2ThreadShell,
             );
             const snapshot = {
@@ -248,6 +248,23 @@ const peaksFileSavesIn = (baseDir: string, saved: Queue.Queue<boolean>) =>
       };
     }),
   ).pipe(Layer.provide(peaksFileIn(baseDir)));
+
+/** `self` on the current clock with its wall time `ahead` and its monotonic time unchanged. */
+const wallClockAhead =
+  (ahead: Duration.Duration) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>) =>
+    Clock.clockWith((clock) => {
+      const aheadMs = Duration.toMillis(ahead);
+      const wallMs = () => clock.currentTimeMillisUnsafe() + aheadMs;
+      const wallNanos = () => clock.currentTimeNanosUnsafe() + BigInt(aheadMs) * 1_000_000n;
+      return Effect.provideService(self, Clock.Clock, {
+        ...clock,
+        currentTimeMillisUnsafe: wallMs,
+        currentTimeMillis: Effect.sync(wallMs),
+        currentTimeNanosUnsafe: wallNanos,
+        currentTimeNanos: Effect.sync(wallNanos),
+      });
+    });
 
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
@@ -2111,6 +2128,44 @@ describe("SlotGate enforce mode", () => {
     }),
   );
 
+  it.effect(
+    "any running agent settles 600 s after its run was first read on the monotonic clock; a wall-clock jump does not settle it; a new run starts over",
+    () =>
+      Effect.gen(function* () {
+        // Three agents the gate did not start (no kind: writers) use 100 MB each. A light start
+        // fits only while they count at their usual use, i.e. once they settled
+        // (growthRoom.agentSettledSeconds): 4600 MB free is under the 4846 MB their whole debts
+        // need and over the 4462 MB of three usual uses and two growths.
+        const world = enforceWorld(4_600);
+        world.threads = ["a", "b", "c"].map((id) => ({ id, unit: `${id}.scope` }));
+        for (const id of ["a", "b", "c"]) scopeFiles(world, `${id}.scope`, 100);
+        const askLight = Effect.gen(function* () {
+          const answer = yield* ask(LIGHT_KIND);
+          yield* SlotGate.SlotGate.pipe(
+            Effect.flatMap((gate) => gate.release(answer.type === "allow" ? answer.token : null)),
+          );
+          return answer.type;
+        });
+        const answers = yield* run(
+          world,
+          {},
+          Effect.gen(function* () {
+            yield* warmUp;
+            const young = yield* askLight;
+            // The wall clock steps 600 s ahead (a resume, an NTP step); the monotonic clock does not.
+            const jumped = yield* askLight.pipe(wallClockAhead(Duration.seconds(600)));
+            yield* TestClock.adjust(Duration.seconds(600));
+            const settled = yield* askLight;
+            // c's run ended and the next one started between two readings.
+            world.threads[2] = { id: "c", unit: "c.scope", run: "run:c-2" };
+            const resumed = yield* askLight;
+            return [young, jumped, settled, resumed];
+          }),
+        );
+        assert.deepStrictEqual(answers, ["refuse", "refuse", "allow", "refuse"]);
+      }),
+  );
+
   it.effect("the fallback ends after ten calm minutes and trips again on a new OOM kill", () =>
     Effect.gen(function* () {
       const world = enforceWorld(12_000, 7);
@@ -2531,6 +2586,8 @@ describe("SlotGate enforce mode", () => {
     /** A kit that answers `answers` in turn (the last one again after), noting each ask. */
     const kitSaying = (...answers: ReadonlyArray<KitFacts.KitAnswer>) => {
       const asked: Array<KitFacts.KitAsk> = [];
+      /** Each read of its learned agent costs: the kinds it was asked for. */
+      const costsAsked: Array<ReadonlyArray<string>> = [];
       const layer = Layer.succeed(
         KitFacts.KitFacts,
         KitFacts.KitFacts.of({
@@ -2540,9 +2597,14 @@ describe("SlotGate enforce mode", () => {
               return answers[Math.min(asked.length, answers.length) - 1]!;
             }),
           locate: Effect.succeed({ type: "present", path: KIT_PATH }),
+          costs: (kinds) =>
+            Effect.sync(() => {
+              costsAsked.push(kinds);
+              return { [WRITER_KIND]: 2048 + costsAsked.length };
+            }),
         }),
       );
-      return { asked, layer };
+      return { asked, costsAsked, layer };
     };
     const BUSY = {
       type: "busy",
@@ -2727,6 +2789,51 @@ describe("SlotGate enforce mode", () => {
         );
         assert.deepStrictEqual(status, { kit: "absent", path: null, asks: false, last: null });
       }),
+    );
+
+    it.effect(
+      "the kit's learned agent costs: never waited on, read in the background at most once a minute",
+      () =>
+        Effect.gen(function* () {
+          const kit = kitSaying(BUSY);
+          const [first, read, fresh, stale, again] = yield* run(
+            enforceWorld(12_000),
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const first = yield* gate.kitCosts; // none read yet: the read starts behind it
+              yield* settle;
+              const read = yield* gate.kitCosts;
+              yield* TestClock.adjust(Duration.seconds(30));
+              const fresh = yield* gate.kitCosts; // fresh: the kit is not asked again
+              yield* settle;
+              yield* TestClock.adjust(SlotGate.KIT_COSTS_FRESH);
+              const stale = yield* gate.kitCosts; // stale: the last answer, a new read behind it
+              yield* settle;
+              return [first, read, fresh, stale, yield* gate.kitCosts] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(first, {});
+          assert.deepStrictEqual(
+            [read, fresh, stale],
+            Array.from({ length: 3 }, () => ({ [WRITER_KIND]: 2049 })),
+          );
+          assert.deepStrictEqual(again, { [WRITER_KIND]: 2050 });
+          // Every agent kind of the rule, nothing else.
+          assert.deepStrictEqual(
+            kit.costsAsked.map((kinds) => [...kinds].toSorted()),
+            Array.from({ length: 2 }, () => [LIGHT_KIND, WRITER_KIND].toSorted()),
+          );
+          // No kit here: none, and nothing waits.
+          const none = yield* run(
+            enforceWorld(12_000),
+            {},
+            SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitCosts)),
+          );
+          assert.deepStrictEqual(none, {});
+        }),
     );
 
     it.effect(

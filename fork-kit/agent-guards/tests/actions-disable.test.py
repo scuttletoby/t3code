@@ -1148,7 +1148,10 @@ class AttackTest(Case):
         self.assertIsNone(self.g.decide('gh pr list', self.dir, self.env, budget=60))
         self.assertIsNone(self.g.decide('gh pr list', self.dir, self.env))
         self.assertFalse(issubclass(self.g.Slow, Exception))   # an `except Exception` in the guard cannot swallow it
-        self.assertLessEqual(self.g.BUDGET, 5.0)   # #1752: well under the 10 s limit the hook is registered with
+        for cmd in ('gh pr view 12 --json state', 'gh run list | head -5', 'cd sub && gh pr checks 12'):   # only reads
+            self.assertIsNone(self.g.decide(cmd, self.dir, self.env, budget=-1), cmd)
+        for cmd in ('gh pr view 1; gh pr merge 1', 'gh pr view $X', 'gh pr view 1 | sh', 'gh prx view 1'):
+            self.assertIn('could not finish', self.g.decide(cmd, self.dir, self.env, budget=-1) or '', cmd)
 
     def test_a_script_is_read_once_however_often_it_is_run(self):
         # a script that runs its helper two hundred times (and itself) must not take two hundred reads. Counted, not
@@ -1614,10 +1617,14 @@ class GuardTest(Case):
 
     def test_process_age_is_never_less_than_the_time_since_load(self):
         import time
+        from unittest import mock
         since = time.monotonic() - self.g.START
         self.assertGreaterEqual(self.g.since_start(), since - 0.05)
         self.assertEqual(self.g.process_age(), 0.0)   # loaded as a module (tests, gh-as): no hook clock
-        self.assertLessEqual(self.g.BUDGET, 5.0)      # #1752: at least 5 s under Claude Code's 10 s hook limit
+        limit = fx.wiring.seconds('actions-disable-guard')   # #1752: well under Claude Code's limit for the hook
+        for said, want in ((str(limit), limit / 2), ('', 5.0), ('10', 5.0), ('nan', 5.0), ('1e9', 5.0), ('x', 5.0)):
+            with self.subTest(said=said), mock.patch.dict(os.environ, {fx.wiring.SECONDS_ENV: said}):
+                self.assertEqual(self.g.hook_budget(5.0), want)
 
     def test_a_slow_start_of_the_hook_eats_the_budget(self):
         # The real hook as a process that is slow before it checks anything (a loaded machine, slow imports, a slow
@@ -2077,6 +2084,7 @@ QUICK_PASS = [
     'ls -la | sort | uniq -c', 'ps aux | grep java', 'du -sh .', 'date -u', 'stat a.txt', 'diff a.txt b.txt',
     'rm -f out.txt', 'mv a.txt b.txt', 'touch x', 'git add a.txt && git commit -m "fix: words"', 'tree -L 2',
     'echo ok\nls', 'cat a.txt > b.txt', 'cp a.txt b.txt',
+    'gh pr view 12 --json state', 'gh pr checks 12; gh pr diff 12 | head -50', 'cd sub && gh run view 5 --log | grep -c x',
 ]
 # Spellings that must never take the fast exit: quoting, escapes, variables, prefixes, subshells, functions, code
 # that runs code, files under hook folders, and every word that may name a guarded call.
@@ -2085,7 +2093,8 @@ TRICKY = [
     "gh api -X PUT 'repos/a/b/actions/workflows/1/dis''able'", 'echo work""flow dis\'\'able',
     'X=1 ls', 'GH_TOKEN=x ls', 'env ls', 'sudo ls', 'timeout 60 ls', 'nice ls', 'command ls', 'exec ls', 'builtin ls',
     '(cd x && ./run.sh)', '(ls)', '{ ls; }', 'ls; bash x.sh', 'ls && ./x.sh', 'ls || sh x.sh', 'ls & ./x', 'ls | sh',
-    'cat x | bash', 'cat x |& sh', 'ls $(./x)', 'ls `./x`', 'ls "$(./x)"', 'ls $X', 'ls ${X}', '\\ls', 'l\\s',
+    'cat x | bash', 'cat x |& sh', 'gh pr view 1 | sh', 'gh pr merge 1', 'gh pr view 1 && gh pr close 1', 'gh api x',
+    'ls $(./x)', 'ls `./x`', 'ls "$(./x)"', 'ls $X', 'ls ${X}', '\\ls', 'l\\s',
     "l''s", '"ls"', 'ls\n./x.sh', 'ls\n\n bash x', 'ls # x\n./x.sh', "ls # it's\n./x.sh\n# '", 'ls #x',
     'ls() { ./x.sh; }; ls', 'function ls { ./x.sh; }; ls', 'alias ls=./x.sh; ls', 'ls {,./x}', 'b{a,}sh x.sh',
     'find . -exec ./x.sh {} +', 'find . -execdir sh -c x ;', 'find . -ok ./x ;',
@@ -2127,6 +2136,7 @@ TRICKY = [
 QUICK_REFUSED = [
     'cp evil.sh hooks/pre-commit', 'cat evil.sh > .githooks/pre-commit', "find . -exec python3 evil.py ';'",
     "find . -ex\\ec python3 evil.py ';'", "find . -e'x'ec python3 evil.py ';'",
+    'cat evil.sh > /usr/local/bin/g?; gh pr view 1',   # a gh read is a run of gh
 ]
 
 
@@ -2794,7 +2804,7 @@ class CacheTest(CacheCase):
         self.write('.config/gh/config.yml', 'aliases:\n    wd: workflow list   \n', 0o644)   # same size
         self.assertIsNone(self.decide('gh wd 1'))
         os.unlink(cfg)
-        self.assertIsNone(self.decide('gh pr list'))
+        self.assertIsNone(self.decide('gh wd 1'))
         self.write('.config/gh/config.yml', 'aliases:\n    wd: workflow disable\n', 0o644)   # was missing
         self.assertIsNotNone(self.decide('gh wd 1'))
 
@@ -2852,7 +2862,7 @@ def slow_calls(case):
 
 
 class SlowBackendTest(CacheCase):
-    """#1752 fix points 3 and 4: with a slow backend the hook still answers well inside its 10 s limit."""
+    """#1752 fix points 3 and 4: with a slow backend the hook still answers in its budget (slow_copy: 5 s)."""
     # HOOK_START: a hook run that reads nothing slowly (a cache hit), measured on a 12-core dev VM at load 17
     # (issue 999, 30 runs): median 0.11 s, max 0.14 s, all of it CPU (Python start and the parse). SLOW leaves the
     # same 2 s for that in the first run and is the bound for the second: about 15 times the worst measured run.
@@ -2886,7 +2896,7 @@ class SlowBackendTest(CacheCase):
         out, _ = self.run_hook(hook, '; '.join(f'python3 m{i}.py' for i in range(6)))   # 12 s of reads
         self.assertEqual(out['permissionDecision'], 'deny')
         self.assertIn('could not finish', out['permissionDecisionReason'])
-        # The budget is 5 s from the start of the process (the limit is 10 s) and every read takes 2 s or more, so a
+        # The copy's budget is 5 s from the start of the process and every read takes 2 s or more, so a
         # hook that keeps its budget starts at most 3 of the 6 reads; a loaded machine only makes that fewer.
         self.assertLessEqual(slow_calls(self).count('read'), 3, slow_calls(self))
 

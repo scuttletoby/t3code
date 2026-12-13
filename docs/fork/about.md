@@ -169,8 +169,8 @@ Linked environments are upstream's (Settings → Labs). The fork makes work acro
   order that has room, without the agent picking one. With handoff on, a thread hands off to an
   account with room before its own runs out; a Claude thread leaves a spent account between two
   tool calls, so no call runs twice or half-way. Settings → Fork → Plan usage pacing, "Account
-  order". One thread can be pinned to its account while the rest follow the order (settings file
-  only, `accountThreadRules`).
+  order". One thread can be pinned to its account while the rest follow the order (the thread's
+  menu, "Account rule", or the "Per-thread account rules" row there).
 - **Resume after a limit, without a stampede.** Upstream resumes each thread that failed on a usage
   limit when the limit resets. In the fork each resume waits for a free agent slot, so a reset does
   not start every thread at once. On with agent slots.
