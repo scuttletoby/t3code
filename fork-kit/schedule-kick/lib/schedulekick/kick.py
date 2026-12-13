@@ -503,7 +503,8 @@ class ByOwner:
     graphql_remaining, graphql_reset = _budget('graphql_remaining'), _budget('graphql_reset')
     runs_since, dispatch = _routed('runs_since'), _routed('dispatch')     # no `run`: nothing calls it here, and
     # routed to a gh-as login it would reach GhAsApi.run, the subprocess runner, with the repository as the program
-    graphql, workflows, enable = _routed('graphql'), _routed('workflows'), _routed('enable')
+    graphql, runs_created = _routed('graphql'), _routed('runs_created')     # heads.py's pass and its run cap
+    workflows, enable = _routed('workflows'), _routed('enable')
     actions_enabled, turn_actions_on = _routed('actions_enabled'), _routed('turn_actions_on')
 
     def __init__(self, cfg, login=_login):
