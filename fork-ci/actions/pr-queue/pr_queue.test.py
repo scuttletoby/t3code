@@ -3130,6 +3130,125 @@ class ArmWaitsOutTheQueuedCheckRace(Base):
         self.assertEqual((code, len(f.comments)), (0, 1))
 
 
+class ARebasedHeadKeepsAutoMergeOn(Base):
+    """ci/v85 second review, major 1: head-check passes a read change rebased onto the base (owner 12-13), but the
+    queue checked only holds(), so on the first main advance it turned auto-merge OFF, updated, refused the new head
+    and left it OFF with a misleading comment, while the gate passed that head: every armed rebased PR stalled. Both
+    now ask pr_queue.carries. World: the PR was read at `read`, stacked on `parent`; the parent squash-merged as `sq`
+    (not the parent), the author rebased onto it (`h1`), then main moved (`m2`) and the queue updates h1 to `up2`.
+    Merging read into main conflicts (both changed s.txt since a0), so only the rebase rule sees the same change."""
+    def setUp(self):
+        super().setUp()
+        w = self.w
+        a0 = w.commit({'x.py': lines(), 's.txt': 'o\n'})
+        parent = w.commit({'x.py': lines(), 's.txt': 'p\n'}, [a0])
+        self.read = w.commit({'x.py': lines(extra=['new'], at=20), 's.txt': 'r\n'}, [parent])
+        sq = w.commit({'x.py': lines(), 's.txt': 'p\n'}, [a0], 'squash of the parent')
+        self.h1 = w.commit({'x.py': lines(extra=['new'], at=20), 's.txt': 'r\n'}, [sq])
+        m2 = w.commit({'x.py': lines(extra=['main 1', 'main 2'], at=0), 's.txt': 'p\n'}, [sq])
+        w.set('refs/heads/main', m2)
+        self.up2 = w.merge(self.h1, m2)
+        self.reads = [lens_at('correctness', self.read, 't1'), lens_at('di', self.read, 't2')]
+
+    def test_the_queue_rearms_a_rebased_head_after_its_update(self):
+        f = self.fake('up2', h1=self.h1, comments=self.reads)
+        code, out = self.update(f)
+        self.assertEqual((code, f.armed, f.comments), (0, self.up2, []), out)
+        self.assertEqual(f.order(), ['disarm', 'update', 'arm'])
+        self.assertFalse(self.plan_exists())
+
+    def test_a_stopped_run_rearms_a_rebased_head_too(self):   # finish_plan: the same answer
+        self.q.write_state({'repo': REPO, 'pr': 7, 'old': self.h1, 'base': 'main', 'read': self.read})
+        f = self.fake(None, h1=self.up2, armed=False, comments=self.reads)
+        self.q.gh = self.q.gh_write = f
+        code, out = run_quiet(self.q.recover)
+        self.assertEqual((code, f.armed, f.comments), (0, self.up2, []), out)
+        self.assertFalse(self.plan_exists())
+
+    def test_a_rebased_head_with_a_hunk_the_read_did_not_hold_stays_off(self):
+        w, m2 = self.w, self.w.git(self.w.remote, 'rev-parse', 'refs/heads/main')
+        more = w.commit({'x.py': lines(extra=['new'], at=20), 's.txt': 'r\n', 'z.txt': 'not read\n'}, [self.h1])
+        self.up2 = w.merge(more, m2)
+        f = self.fake('up2', h1=more, comments=self.reads)
+        code, out = self.update(f)
+        self.assertEqual((code, f.armed, len(f.comments)), (0, None, 1), out)
+        self.assertIn('is not exactly the change read', f.comments[0])
+
+    def test_the_rebase_search_stops_at_the_callers_limit(self):   # head-check's --time-limit (minor 3)
+        def run(*a):
+            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
+                                  env={**os.environ, **GIT_ENV})
+        m2 = self.w.git(self.w.remote, 'rev-parse', 'refs/heads/main')
+        self.assertTrue(Q.rebased(run, m2, self.up2, self.read))
+        self.assertIsNone(Q.rebased(run, m2, self.up2, self.read, until=time.monotonic() - 1))
+
+
+class StuckWritesAreReadBack(Base):
+    """ci/v85 second review, major 2: a gh write that gave no answer in GH_SECONDS (exit STUCK) went to leave_off,
+    which dropped STATE and left auto-merge OFF for good, even when GitHub had applied it. The owner's rule (12-12):
+    no fail-after-X. Now what GitHub shows decides; still unknown, STATE stays and the next run finishes it."""
+    STUCK = argparse.Namespace(returncode=Q.STUCK, stdout='', stderr='pr_queue: gh pr ... gave no answer in 300 s')
+
+    def stuck(self, f, kind, applied):
+        def gh(*a):
+            if QueueGh.kind(a) == kind:
+                if applied:
+                    f(*a)
+                else:
+                    f.calls.append(a)
+                return self.STUCK
+            return f(*a)
+        return gh
+
+    def test_a_stuck_update_github_applied_goes_on_and_rearms(self):
+        f = self.fake()
+        code, out = self.update(self.stuck(f, 'update', applied=True))
+        self.assertEqual((code, f.armed, f.comments), (0, self.up, []), out)
+        self.assertFalse(self.plan_exists())
+
+    def test_a_stuck_update_not_seen_keeps_state_and_the_next_run_rearms(self):   # stops half-way: no disarm for good
+        f = self.fake()
+        code, out = self.update(self.stuck(f, 'update', applied=False))
+        self.assertEqual((code, f.armed, f.comments), (Q.SILENT, None, []), out)
+        self.assertTrue(self.plan_exists(), 'unknown: STATE stays')
+        self.q.gh = self.q.gh_write = f   # runs again: the old head still carries the read, so it is re-armed
+        code, out = run_quiet(self.q.recover)
+        self.assertEqual((code, f.armed, f.comments), (0, self.c, []), out)
+        self.assertFalse(self.plan_exists())
+
+    def test_a_stuck_arm_github_applied_is_done(self):
+        f = self.fake()
+        code, out = self.update(self.stuck(f, 'arm', applied=True))
+        self.assertEqual((code, f.armed, f.comments), (0, self.up, []), out)
+        self.assertFalse(self.plan_exists())
+
+    def test_a_stuck_arm_not_seen_keeps_state_and_says_it_once(self):
+        f = self.fake()
+        code, out = self.update(self.stuck(f, 'arm', applied=False))
+        self.assertEqual((code, f.armed, f.comments), (Q.SILENT, None, []), out)
+        self.assertTrue(self.plan_exists())
+        for _ in range(2):   # still stuck next runs: STATE stays, said once on the PR, never OFF for a clock
+            self.q.gh = self.q.gh_write = self.stuck(f, 'arm', applied=False)
+            code, out = run_quiet(self.q.recover)
+            self.assertEqual((code, f.armed, len(f.comments)), (1, None, 1), out)
+            self.assertTrue(self.plan_exists())
+        self.assertIn('gave no clear answer', f.comments[0])
+        self.q.gh = self.q.gh_write = f   # GitHub answers again: re-armed, STATE gone
+        code, out = run_quiet(self.q.recover)
+        self.assertEqual((code, f.armed), (0, self.up), out)
+        self.assertFalse(self.plan_exists())
+
+    def test_a_stuck_disarm_still_armed_keeps_state(self):   # it may land after the read: the next run looks again
+        f = self.fake()
+        code, out = self.update(self.stuck(f, 'disarm', applied=False))
+        self.assertEqual((code, f.armed, f.updated), (Q.SILENT, self.c, False), out)
+        self.assertTrue(self.plan_exists())
+        self.q.gh = self.q.gh_write = f
+        code, out = run_quiet(self.q.recover)   # still armed: nothing to do
+        self.assertEqual((code, f.armed, f.comments), (0, self.c, []), out)
+        self.assertFalse(self.plan_exists())
+
+
 class HoldsReadsAnyFileName(unittest.TestCase):   # #374 item 5: merge-tree names a conflicted file as git stores it
     """A conflict lists file names in merge-tree's output, and a name need not be UTF-8: a strict decode raised
     UnicodeDecodeError out of holds. Not the same change (a conflict never gives the head's tree), said clearly."""
@@ -3345,6 +3464,12 @@ class HoldsChecksTheCachesObjects(unittest.TestCase):   # #457 item 1
 
     def same_change(self):
         return run_quiet(self.q.same_change, 'main', 7, self.head, self.read)
+
+    @staticmethod
+    def holds_only():
+        """Count only holds()'s merges: carries() then tries rebased(), whose merges run through the same hash-checked
+        copy (ARebasedHeadKeepsAutoMergeOn) and add to the count."""
+        return unittest.mock.patch.object(Q, 'rebased', lambda *a, **kw: None)
 
     def test_a_replaced_tree_object_makes_the_run_refuse(self):   # the lens's case
         for planted in range(2):   # planted again in the rebuilt cache: refused again
@@ -3740,7 +3865,8 @@ class HoldsChecksTheCachesObjects(unittest.TestCase):   # #457 item 1
             self.assertIs(Q.holds(self.plain_git, head, self.read), True,
                           'git checked the hash of a commit it walked: the test reads nothing')
         self.plant_after_the_check(plant)
-        same, out = run_quiet(self.q.same_change, 'main', 7, head, self.read)
+        with self.holds_only():
+            same, out = run_quiet(self.q.same_change, 'main', 7, head, self.read)
         self.assertIs(same, False, out)
         self.assertIn(f'object {self.m1} does not hash to its name', out)
         self.assertIn('rebuilding it', out)
@@ -3807,7 +3933,7 @@ class HoldsChecksTheCachesObjects(unittest.TestCase):   # #457 item 1
     def test_more_merge_bases_than_the_cap_is_not_the_change_read(self):
         c = self.criss_cross()
         self.run_again()
-        with unittest.mock.patch.object(Q, 'MERGE_BASES', 1):
+        with unittest.mock.patch.object(Q, 'MERGE_BASES', 1), self.holds_only():
             same, out = run_quiet(self.q.same_change, 'main', 7, c.head, c.read)
         self.assertIs(same, False, out)
         self.assertIn('more than 1 merge bases', out)
@@ -3913,7 +4039,7 @@ class HoldsChecksTheCachesObjects(unittest.TestCase):   # #457 item 1
             git('merge-tree', '--write-tree', p, side)
             return subprocess.CompletedProcess([], 0, tree + '\n', 'error: Could not read ' + '12' * 20 + '\n')
         self.run_again()
-        with unittest.mock.patch.object(Q, 'merge_tree', merge_tree):
+        with unittest.mock.patch.object(Q, 'merge_tree', merge_tree), self.holds_only():
             same, out = run_quiet(self.q.same_change, 'main', 7, head, read)
         self.assertIs(same, False, out)
         self.assertIn('not taken as a clean merge', out)
@@ -4104,7 +4230,7 @@ class HoldsChecksTheCachesObjects(unittest.TestCase):   # #457 item 1
             return real(*a, **kw)
         for _ in range(2):
             self.run_again()
-            with unittest.mock.patch.object(Q.subprocess, 'Popen', popen):
+            with unittest.mock.patch.object(Q.subprocess, 'Popen', popen), self.holds_only():
                 same, out = self.same_change()
             self.assertIs(same, False, out)
             self.assertEqual(order, ['fetch', 'fsck', '--batch', 'merge-tree'], out)
@@ -5819,6 +5945,17 @@ class GateApp(unittest.TestCase):
         with unittest.mock.patch.object(config, 'KEYS', old), \
                 self.assertRaisesRegex(config.ConfigError, "unknown key 'head_check_app'"):
             config.parse(json.dumps({**CFG_RAW, 'head_check_app': self.APP}))
+
+
+class LabelRunChecks(unittest.TestCase):
+    def test_the_key_is_checked(self):   # #2024: required checks only the ready label's run posts
+        self.assertEqual(CFG.label_run_checks, ())
+        self.assertEqual(config.parse(json.dumps({**CFG_RAW, 'label_run_checks': ['test']})).label_run_checks,
+                         ('test',))
+        for bad, says in ((['nope'], 'not one of required_checks'), (['review-check'], 'or head_check'),
+                          ('test', 'label_run_checks is'), (['test', 'test'], 'label_run_checks is')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, says):
+                config.parse(json.dumps({**CFG_RAW, 'label_run_checks': bad}))
 
 
 

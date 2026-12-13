@@ -15,7 +15,7 @@ export const SIDES = ["before", "after"];
 const CACHE_VERSION = 1;
 const THUMB_MAX_WIDTH = 240;
 const THUMB_MAX_HEIGHT = 720;
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,119}$/;
+export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,119}$/;
 
 export class InputError extends Error {}
 
@@ -95,8 +95,8 @@ function folderNames(dir) {
 }
 
 // One side of one view: the file's hash, its size from the header, and the capture conditions of its optional
-// sidecar (<name>.json: {"fullHeight": 5200, "scale": 2}), which win over the views list.
-function readSide(dir, view, stats) {
+// sidecar (<name>.json: {"fullHeight": 5200, "scale": 2}), which win over the views list. Also used by blind-review.
+export function readSide(dir, view, stats) {
   const file = NodePath.join(dir, `${view.name}.png`);
   if (!NodeFS.existsSync(file)) return { missing: true };
   const buf = NodeFS.readFileSync(file);

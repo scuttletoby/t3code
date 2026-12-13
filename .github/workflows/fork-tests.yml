@@ -164,7 +164,7 @@ jobs:
       # Release runs: the commit every job checks out. Empty on pull_request and
       # push, where each checkout already takes the run's own commit.
       sha: ${{ steps.resolve.outputs.sha }}
-      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.detect.outputs.typecheck }}
+      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.typecheck_gate.outputs.typecheck }}
       build: ${{ steps.release.outputs.build || steps.cheap.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
       desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.cheap.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
       test: ${{ steps.release.outputs.test || steps.cheap.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
@@ -240,6 +240,19 @@ jobs:
         if: inputs.ref == ''
         uses: ./.github/actions/ci-changes
 
+      # The typecheck gate (Build's Typecheck step): the detector's, else its build gate. Upstream's detector has none
+      # since its lint pass type checks (upstream #53461); on such a tree Build's Typecheck has no task to run.
+      # `gates`: the detector's gates with that typecheck gate (fork-owned-paths.cjs `gates()`), for the cheap tier
+      # and the routing: without it the routing reads a missing typecheck gate as "runs" and gives Build a runner.
+      - name: Typecheck gate
+        id: typecheck_gate
+        if: inputs.ref == ''
+        env:
+          DETECTED: ${{ toJSON(steps.detect.outputs) }}
+        run: |
+          jq -r '"typecheck=\(.typecheck // .build // "")",
+            "gates=\((if .build then {typecheck: .build} else {} end) + . | tojson)"' <<< "$DETECTED" >> "$GITHUB_OUTPUT"
+
       # A pull request that changes only fork-owned paths (.github/fork-owned-paths.txt: fork-ci/, fork-kit/, the
       # fork's own .github scripts) skips the app jobs: its gates are upstream's detector's answer for a change with
       # no path left, all false. One that changes some fork-owned paths gets the detector's answer for the other
@@ -301,7 +314,7 @@ jobs:
         id: cheap
         if: inputs.ref == '' && steps.tooling.outputs.tier == 'cheap'
         env:
-          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
+          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}
         run: |
           jq -r '. + {typecheck: "false", build: "false", desktop_launch: "false", test: "false", test_web: "false",
             test_server: "false", mobile_native: "false"} | to_entries[] | "\(.key)=\(.value)"' <<< "$GATES" >> "$GITHUB_OUTPUT"
@@ -477,7 +490,7 @@ jobs:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           FLEET_BEACON_PC: ${{ vars.FLEET_BEACON_PC }}
           FLEET_BEACON_VM: ${{ vars.FLEET_BEACON_VM }}
-          GATES: ${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || toJSON(steps.detect.outputs) }}
+          GATES: ${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}
         run: python3 -I .github/scripts/fork-fleet.py route
 
   # A fleet job that waits too long for its runner cancels the run with an
@@ -997,8 +1010,16 @@ jobs:
         if: needs.changes.outputs.fork_only != 'true'
         run: vp run i18n:check
 
+      # A tree with no `typecheck` script type checks here (upstream #53461: `vpr check`); an older one in Build.
+      # Only jq's "null" (exit 1) means no script: a package.json it cannot read fails.
       - name: Check
-        run: vp check
+        run: |
+          jq -e .scripts.typecheck package.json > /dev/null && found=0 || found=$?
+          case "$found" in
+            0) vp check ;;
+            1) vpr check ;;
+            *) echo "::error::cannot read package.json's typecheck script (jq exit $found)"; exit 1 ;;
+          esac
 
       # Rust and Release Smoke, once jobs of their own (#1090): each took about 40-60 s, most of it runner start and
       # setup, so a full run started two runners for about a minute of checks. Each keeps its gate (`changes`' rust and
@@ -1187,7 +1208,14 @@ jobs:
         run: |
           (
             set +e
-            vpr typecheck
+            # Only jq's "null" (exit 1) means no script: a package.json it cannot read fails.
+            jq -e .scripts.typecheck package.json > /dev/null
+            found=$?
+            case "$found" in
+              0) vpr typecheck ;;
+              1) echo "No typecheck task: Lint's check type checks this tree (upstream #53461)." ;;
+              *) echo "::error::cannot read package.json's typecheck script (jq exit $found)"; false ;;
+            esac
             status=$?
             # vp can drop the failed task's errors when it stops the others (#1149):
             # name the failed tasks and rerun each one that failed on its own.
