@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/matched-views`: one command compares two folders of captured views by name against expected views (missing views as empty slots, crop/scale mismatches not pixel-compared, unseen rows of a short capture, an HTML contact sheet, native crops on demand, work reused by content hash).
+- Why: Agents judging visual work see missing or misaligned evidence before anyone judges it, at low cost: CPU only, no model or GPU calls.
+- Setting: none
+- Default: only when run
+- PR: [#2033](https://github.com/scuttletoby/t3code/issues/2033)
