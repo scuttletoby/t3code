@@ -4,7 +4,8 @@ nothing, a repository that matches has nothing to change (GitHub's added fields 
 with each "why" filled in plans to nothing, a refused read stops the run with nothing guessed. The fork's label set:
 created when missing, kept when it differs unless --update-labels, never made twice. `project`: the starter files, the
 offered secret scan (every push, a required check), the local copy it replaces (a real gitleaks run, never a mention),
-an old pin refused while the index names secretScan, pin updates that keep keys they do not know.
+an old pin refused while the index names secretScan, pin updates that keep keys they do not know and move the
+pinFiles references, and `check` naming each file whose pin disagrees with the index.
 
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
@@ -649,6 +650,69 @@ class ProjectTests(unittest.TestCase):
                          line.replace(old_pin['sha'], new['sha']).replace('ci/v2', 'ci/v4') + unrelated)
         self.assertEqual(json.loads(updates[project.PIN_FILE])['files'], {'pinned/pinned.py': 'd' * 40})
         self.assertEqual(json.loads(pin_file.read_text())['sha'], old_pin['sha'])
+
+    def pinned_files(self, pin):
+        """A checkout-state entry and two lens links at `pin`, beside text the pin update must leave alone."""
+        sha, tag = pin['sha'], pin['tag']
+        return {
+            '.github/checkout-state.json': project.file_text({'checks': [
+                {'uses': f'owner/fork/fork-ci/actions/checkout-state@{sha} # {tag}'},
+                {'uses': f'owner/fork-other/x@{"e" * 40} # ci/v2'}]}),
+            '.github/lenses/a.md': f'Read https://github.com/owner/fork/blob/{sha}/fork-kit/review/SKILL.md ({tag}).\n'
+                                   'Notes since ci/v2 and ci/v20 stay.\n',
+            '.github/lenses/b.md': f'[kit](https://github.com/owner/fork/tree/{sha}/fork-kit)\n',
+        }
+
+    def test_pin_upgrade_moves_every_pin_file_and_refuses_one_it_cannot_read(self):
+        old, new = self.index['forkCi'], {**self.index['forkCi'], 'tag': 'ci/v4', 'sha': 'b' * 40}
+        index = {**self.index, 'pinFiles': ['.github/checkout-state.json', '.github/lenses/*.md']}
+        project.write_files(self.root, self.pinned_files(old))
+        updates = project.upgrade_files(self.root, index, new, None)
+        moved = self.pinned_files(new)
+        moved['.github/checkout-state.json'] = moved['.github/checkout-state.json'].replace(
+            f'x@{"e" * 40} # ci/v4', f'x@{"e" * 40} # ci/v2')
+        moved['.github/lenses/a.md'] = moved['.github/lenses/a.md'].replace('since ci/v4', 'since ci/v2')
+        self.assertEqual({name: updates[name] for name in moved}, moved)
+        project.write_files(self.root, moved)   # a run after a partial write moves nothing twice
+        self.assertEqual(set(project.upgrade_files(self.root, index, new, None)), {project.INDEX})
+        for name, text, patterns, refusal in (
+                ('.github/lenses/c.md', f'owner/fork/blob/{"c" * 40}/x', None, 'different fork CI pin'),
+                ('.github/lenses/c.md', 'no link here', None, 'holds no owner/fork pin'),
+                (None, None, ['docs/*.md'], 'names no file')):
+            with self.subTest(refusal):
+                if name:
+                    project.write_files(self.root, {name: text})
+                with self.assertRaisesRegex(adopt.TemplateError, refusal):
+                    project.upgrade_files(self.root, {**index, 'pinFiles': patterns or index['pinFiles']}, new, None)
+                if name:
+                    (self.root / name).unlink()
+        for pattern in (project.PIN_FILE, '.github/workflows/ci.yml', '../x', ['a']):
+            with self.subTest(pattern), self.assertRaisesRegex(adopt.TemplateError, 'pinFiles|project-relative'):
+                project.parse_index({**self.index, 'pinFiles': [pattern]})
+
+    def test_check_names_each_file_whose_pin_disagrees_with_the_index(self):
+        old = self.index['forkCi']
+        index = {**self.index, 'pinFiles': ['.github/checkout-state.json', '.github/lenses/*.md']}
+        project.write_files(self.root, {project.INDEX: project.file_text(index), **self.pinned_files(old),
+                                        project.PIN_WORKFLOW: project.pin_workflow(old),
+                                        project.PIN_FILE: project.file_text({**old, 'files': {}})})
+        check = ['check', '--root', str(self.root)]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(project.main(check), 0, err.getvalue())
+        stale = {**old, 'tag': 'ci/v1', 'sha': 'f' * 40}
+        project.write_files(self.root, {project.PIN_FILE: project.file_text({**stale, 'files': {}}),
+                                        '.github/lenses/b.md': self.pinned_files(stale)['.github/lenses/b.md'],
+                                        project.PIN_WORKFLOW: project.pin_workflow(stale)})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(project.main(check), 1)
+        self.assertEqual(sorted(err.getvalue().splitlines()), sorted([
+            f'adopt: {project.PIN_FILE} has {"f" * 40}, the project index has {"a" * 40}',
+            f'adopt: {project.PIN_FILE} has ci/v1, the project index has ci/v2',
+            f'adopt: .github/lenses/b.md has {"f" * 40}, the project index has {"a" * 40}',
+            f'adopt: {project.PIN_WORKFLOW} has {"f" * 40}, the project index has {"a" * 40}',
+            f'adopt: {project.PIN_WORKFLOW} has ci/v1, the project index has ci/v2']))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(project.main([*check, '--template', str(self.root / project.INDEX)]), 0)
 
     def test_app_check_distinguishes_wrong_token_from_missing_installation(self):
         index = {**self.index, 'apps': ['build-app']}

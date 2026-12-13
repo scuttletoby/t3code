@@ -30,7 +30,7 @@ STEP_KEY = re.compile(r'^[ \t]*(?:-[ \t]+)?(run|uses)[ \t]*:(?:[ \t]+|$)(.*)$')
 YAML_COMMENT = re.compile(r'(^|\s)#.*$', re.M)
 SCAN_CHECK = 'Secret scan'
 INDEX_KEYS = ('version', 'repository', 'commands', 'workflow', 'forkCi', 'policies', 'apps', 'toolFitReport',
-              'requiredChecks', 'secretScan')
+              'requiredChecks', 'secretScan', 'pinFiles')
 CHECKOUT = 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'  # v6
 SHA = re.compile(r'[0-9a-f]{40}')
 TAG = re.compile(r'ci/v([1-9][0-9]*)')
@@ -107,6 +107,13 @@ def parse_index(raw):
             or len(set(apps)) != len(apps)):
         raise TemplateError('apps must list distinct GitHub App slugs')
     relative_path(raw.get('toolFitReport', '.t3code/tool-fit.json'))
+    patterns = raw.get('pinFiles', [])
+    if not isinstance(patterns, list) or len(set(map(str, patterns))) != len(patterns):
+        raise TemplateError('pinFiles must list distinct project-relative paths or globs')
+    for pattern in patterns:
+        relative_path(pattern)
+        if pattern in (INDEX, PIN_FILE) or pattern.startswith('.github/workflows/'):
+            raise TemplateError(f'pinFiles: {pattern} is updated by its own rule; leave it out')
     return raw
 
 
@@ -397,6 +404,84 @@ def workflow_pins(root, repo):
         yield name, location(root, name).read_text(encoding='utf-8'), refs
 
 
+def pin_files(root, index):
+    """The files the index's pinFiles name (each a path or glob), as {name: text}. Files the pin update moves by its
+    own rule are left out. A pattern that names no file is refused, so a moved or misspelt entry is never skipped."""
+    own = {INDEX, PIN_FILE}
+    files = {}
+    for pattern in index.get('pinFiles', []):
+        names = sorted(name for path in root.glob(pattern) if path.is_file()
+                       and '.git' not in (name := path.relative_to(root).as_posix()).split('/')
+                       and name not in own and not name.startswith('.github/workflows/'))
+        if not names:
+            raise TemplateError(f'pinFiles: {pattern} names no file. Fix or remove the entry.')
+        for name in names:
+            files[name] = location(root, name).read_text(encoding='utf-8')
+    return files
+
+
+def fork_refs(repo):
+    """A reference to the fork at a commit outside a workflow `uses:` line: `<repo>/<path>@<sha>` (a checkout-state
+    entry) or a link `<repo>/blob/<sha>/<path>`. Group 1 is the sha."""
+    return re.compile(rf'(?<![A-Za-z0-9_.-]){re.escape(repo)}(?=[/@])[^\s"\'<>()\[\]@]*?[@/]([0-9a-f]{{40}})'
+                      r'(?![0-9a-f])')
+
+
+def tag_word(tag):
+    return re.compile(rf'(?<![A-Za-z0-9_.-]){re.escape(tag)}(?![0-9])')
+
+
+def move_pin_file(name, text, old, new):
+    """A pinFiles file with every fork reference at the old sha moved to the new one, and the old tag moved on those
+    lines only (a tag in other text stays). A file without a reference, or with one at another sha, is refused."""
+    refs = fork_refs(old['repo'])
+    shas = [match[1] for match in refs.finditer(text)]
+    if not shas:
+        raise TemplateError(f'{name} (pinFiles) holds no {old["repo"]} pin. Fix or remove the entry.')
+    if any(sha not in (old['sha'], new['sha']) for sha in shas):
+        raise TemplateError(f'{name} has a different fork CI pin. Reconcile it before updating the index.')
+    lines = []
+    for line in text.splitlines(keepends=True):
+        if refs.search(line):
+            line = refs.sub(lambda m: m[0][:m.start(1) - m.start()] + new['sha'], line)
+            line = tag_word(old['tag']).sub(new['tag'], line)
+        lines.append(line)
+    return ''.join(lines)
+
+
+def pin_disagreements(root, index):
+    """Each (file, found, expected) whose fork CI sha or tag is not the index's: workflow `uses:` pins, the scheduled
+    workflow's runtime checkout, the pin file and the pinFiles references. Offline."""
+    pin = index['forkCi']
+    found = []
+
+    def compare(name, sha, tag):
+        if sha is not None and sha != pin['sha']:
+            found.append((name, sha, pin['sha']))
+        if tag is not None and tag != pin['tag']:
+            found.append((name, tag, pin['tag']))
+
+    tags = re.compile(r'ci/v[1-9][0-9]*')
+    for name, text, refs in workflow_pins(root, pin['repo']):
+        for match in refs.finditer(text):
+            compare(name, match[2], (tags.search(match[3]) or [None])[0])
+        if name == PIN_WORKFLOW:
+            for match in re.finditer(r"^[ \t]*ref:[ \t]*'([0-9a-f]{40})'[ \t]*#[ \t]*(ci/v[1-9][0-9]*)", text, re.M):
+                compare(name, match[1], match[2])
+    if location(root, PIN_FILE).exists():
+        cfg = load_json(root / PIN_FILE)
+        cfg = cfg if isinstance(cfg, dict) else {}
+        compare(PIN_FILE, cfg.get('sha'), cfg.get('tag'))
+    refs = fork_refs(pin['repo'])
+    for name, text in pin_files(root, index).items():
+        if not refs.search(text):
+            found.append((name, f'no {pin["repo"]} pin', pin['sha']))
+        for line in text.splitlines():
+            for match in refs.finditer(line):
+                compare(name, match[1], (tags.search(line) or [None])[0])
+    return list(dict.fromkeys(found))
+
+
 def upgrade_files(root, index, new, gh):
     old = index['forkCi']
     files = {}
@@ -434,6 +519,9 @@ def upgrade_files(root, index, new, gh):
         contents = file_text({**cfg, 'sha': new['sha'], 'tag': new['tag'], 'files': updated})
         if (root / PIN_FILE).read_text(encoding='utf-8') != contents:
             files[PIN_FILE] = contents
+    for name, original in pin_files(root, index).items():
+        if (updated := move_pin_file(name, original, old, new)) != original:
+            files[name] = updated
     files[INDEX] = file_text({**index, 'forkCi': new})
     return files
 
@@ -678,7 +766,12 @@ def main(argv=None, gh=gh_run):
         raw = load_json(a.template or location(root, INDEX))
         index = pin_index(raw) if a.command == 'pin' else parse_index(raw)
         if a.command == 'check':
-            return 0
+            if a.template:
+                return 0
+            disagree = pin_disagreements(root, index)
+            for name, value, expected in disagree:
+                print(f'adopt: {name} has {value}, the project index has {expected}', file=sys.stderr)
+            return 1 if disagree else 0
         if a.command == 'apps':
             return apps(index, a.verify_app)
         if a.command == 'github-template':
