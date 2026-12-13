@@ -39,15 +39,16 @@ UNITS = ('turn-end-guard-watchdog.service', 'turn-end-guard-watchdog.timer')    
 UNIT_HEADER = '# turn-end-guard kit: written by turn-end-guard-install.'
 ENABLE = 'systemctl --user daemon-reload && systemctl --user enable --now turn-end-guard-watchdog.timer'
 DISABLE = 'systemctl --user disable --now turn-end-guard-watchdog.timer'
+HOOK_SECONDS = 60     # the entry's timeout, named in COMMAND too: lib/turn_end_guard/guard.py sets its limits by it
 # Fails open: no thread id (not a T3 session) costs no Python start; a missing hook file or any Python failure is a
 # hook error (exit 1), never exit 2 (a block).
 COMMAND = ('[ -n "$T3CODE_THREAD_ID" ] || exit 0; '
            f'g={HOOK}; [ -r "$g" ] || {{ echo "turn-end-guard: $g is missing: turn ends are NOT checked" >&2; '
-           'exit 1; }; /usr/bin/python3 -IB "$g" || exit 1')
+           f'exit 1; }}; TURN_END_GUARD_SECONDS={HOOK_SECONDS} /usr/bin/python3 -IB "$g" || exit 1')
 
 
 def drop_in_text():
-    return json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': COMMAND, 'timeout': 5}]}]}},
+    return json.dumps({'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': COMMAND, 'timeout': HOOK_SECONDS}]}]}},
                       indent=2) + '\n'
 
 

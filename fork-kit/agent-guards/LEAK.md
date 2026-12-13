@@ -75,7 +75,7 @@ for the repos that go unread), it reads:
   refused. Git runs with no pager, external diff, textconv or fsmonitor, so the repo's own config runs nothing. More
   than `maxPushBytes` of distinct new text (default 20 MB) or four times that in new file versions, one file over
   5 MB ("not scanned: too big"; one edit to such a file too, as the file is read whole), or a push it cannot
-  read in 50 s (its settings entry gives 60 s), is refused, never let through: push in parts, oldest first, or
+  read within 30 s of its settings entry's 600 s (50 s under an entry from before #1891, which gives 60 s), is refused, never let through: push in parts, oldest first, or
   `git fetch` the refs the remote already has (a clone without them, shallow or never fetched, is read whole).
 
 **Public tips: proof by commit, never by name.** A push of more than 50 commits (an upstream landing) also skips
