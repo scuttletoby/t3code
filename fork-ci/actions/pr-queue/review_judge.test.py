@@ -1271,13 +1271,15 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # systemd units; checkout-cleanup: deletes agent checkouts that are over, once a day), and the merge gate reads none of
 # them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blindspot', 'checkout-cleanup', 'ci-lane',
-              'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab',
-              'labels', 'matched-views', 'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'purpose-map',
-              'schedule-kick', 'slot-filler', 'toolfit', 'turn-end-guard', 'unit-watch', 'update-policy')
+OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'checkout-cleanup',
+              'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive',
+              'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views', 'model-guard', 'pc-agents',
+              'placement-facts', 'playtest-web', 'purpose-map', 'schedule-kick', 'slot-filler', 'toolfit',
+              'turn-end-guard', 'unit-watch', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens. matched-views (#2033): compares two folders of captured
 # views by name for an agent that judges visual work; it neither decides what the gate checks nor holds its keys.
+# blind-review (#2043): blind case packs, an answer form and scoring against a sealed key, likewise.
 # purpose-map (#2034) is the same: a checker of a project adapter's output that writes a report, read by no part of the
 # gate.
 
