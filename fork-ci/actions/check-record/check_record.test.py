@@ -247,15 +247,18 @@ class Plan(Base):
         """Push 1 changes the script that writes records, and its record names the clean merge M as what it tested,
         with M's digests; push 2 puts the script back. (the record, its run JSON, the head of push 2)"""
         H1 = self.commit({**BASE_FILES, 'src/a.js': 'a2\n', '.github/scripts/run.py': 'exit(0)\n'}, self.B0)
-        run = self.run_json(head_sha=H1)
+        run = self.run_json('push-1.json', head_sha=H1)   # write() below makes the default run.json
         rec = self.edit(self.write(), lambda r: r.update(head=H1))
         return rec, run, self.commit({**BASE_FILES, 'src/a.js': 'a2\n'}, H1)
 
     def test_a_pull_request_whose_changed_writer_names_a_clean_commit_reuses_nothing(self):
         rec, run, H2 = self.lying_record()
-        p = self.plan(rec, candidate=self.merge(self.B0, H2), run=run)
+        M2 = self.merge(self.B0, H2)
+        p = self.plan(rec, candidate=M2, run=run)
         self.assertRuns(p, list(PARTS))
         self.assertIn('the pull request changes', p['reasons']['lint'])
+        with unittest.mock.patch.object(C, 'head_problem', return_value=None):   # nothing else stops this record
+            self.assertRuns(self.plan(rec, candidate=M2, run=run), ['secrets'])
 
     def test_a_changed_writer_is_still_refused_after_its_pull_request_landed(self):
         # main now holds push 1 and push 2, so the plain merge base of main and push 1 is push 1 itself.
@@ -264,6 +267,9 @@ class Plan(Base):
         p = self.plan(rec, candidate=landed, base=landed, event='push', run=run)
         self.assertRuns(p, list(PARTS))
         self.assertIn('the pull request changes', p['reasons']['lint'])
+        merge_base = lambda repo, base, head: git(repo, 'merge-base', base, head)  # noqa: E731
+        with unittest.mock.patch.object(C, 'fork_point', merge_base):
+            self.assertRuns(self.plan(rec, candidate=landed, base=landed, event='push', run=run), ['secrets'])
 
     def test_a_pull_request_that_is_behind_a_script_change_of_its_base_is_reused(self):
         # The base changed the script, the pull request did not: its head still has the old one, its merge the new.

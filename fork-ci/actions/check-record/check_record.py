@@ -416,6 +416,19 @@ def fork_point(repo, base, head):
     return next(iter(parents(repo, newer[-1])), None)
 
 
+def head_problem(repo, cfg, config, base, head):
+    """Why the pull request run of `head` (GitHub's head_sha) may have had a record writer of its own, or None. The
+    record's `tested` is that writer's word, so it may name a clean commit: the head is compared with where it left the
+    base, and neither of the two comes from the record."""
+    fork = fork_point(repo, base, head)
+    if fork is None:
+        return f'the pull request head {head[:12]} contains no commit of the base branch'
+    if producer_digest(cfg, config, tree_files(repo, head)) != producer_digest(cfg, config, tree_files(repo, fork)):
+        return (f'the pull request changes the workflow or the files that write records ({head[:12]} against '
+                f'{fork[:12]}, where it left the base)')
+    return None
+
+
 def check_producer(repo, rec, facts, cfg, config, cfg_blob, base, now_s, record_sha256, raw):
     """Every reason not to trust the record as a whole, or None."""
     if not HEX64.fullmatch(record_sha256 or ''):
@@ -451,18 +464,7 @@ def check_producer(repo, rec, facts, cfg, config, cfg_blob, base, now_s, record_
         if producer_digest(cfg, config, tree_files(repo, sha)) != trusted:
             return (f'the workflow or the files that write records ({sha[:12]}, {what}) differ from the base '
                     f'{base[:12]}')
-    # `tested` is the record's own word, and a pull request that changes the record writer can make it name a clean
-    # commit. So its head (GitHub's head_sha) is compared with where it left the base: neither comes from the record.
-    if facts['event'] in MERGE_EVENTS:
-        head = facts['head_sha']
-        fork = fork_point(repo, base, head)
-        if fork is None:
-            return f'the pull request head {head[:12]} contains no commit of the base branch'
-        if producer_digest(cfg, config, tree_files(repo, head)) != producer_digest(cfg, config,
-                                                                                   tree_files(repo, fork)):
-            return (f'the pull request changes the workflow or the files that write records ({head[:12]} against '
-                    f'{fork[:12]}, where it left the base)')
-    return None
+    return head_problem(repo, cfg, config, base, facts['head_sha']) if facts['event'] in MERGE_EVENTS else None
 
 
 def plan(a, repo):
