@@ -109,9 +109,13 @@ Each step is done by another agent than the author.
    those whose area the fix touches, and every lens that reported a blocker or major: the gate holds the head until
    that lens reads a fixed head). On a critical change, round 2 runs every critical lens when the fix changes code
    (not only tests or text). Stop early when a round finds no blocker and no major.
-   - **How the gate counts rounds:** the round is the number of different changes of the pull request the lenses read
-     (a head that only merges the base in is the same change) or the highest `r2`, `r3` marker in a lens name,
-     whichever is higher. From round `rounds.approach_at` of the review block (3 in review.recommended.json; `plan`
+   - **How the gate counts rounds:** it counts fix rounds, not reads (issue #100). Each different change of the pull
+     request the lenses read is a read (a head that only merges the base in is the same change). The first read is
+     round 1; a later read is one more round only when the round before it had a blocker or major (or a report whose
+     findings cannot be read: no findings section, edited or hidden). So a confirm read after a round with only
+     minors, or a check of a merge-in after a clean round, is no round; a merge that resolves a conflict after a round
+     with a major is one. An `r2`, `r3` marker in a lens name higher than the reads says a read was deleted: then
+     every read counts and the marker if higher. From round `rounds.approach_at` of the review block (3 in review.recommended.json; `plan`
      prints the project's) the gate requires one more lens, `rounds.approach_lens`, on the same head as the others;
      past `rounds.max` it fails the head (in `enforce`; `shadow` only reports both).
    - **Which head passes:** the gate passes a head only when every lens's newest read names that head, or an override

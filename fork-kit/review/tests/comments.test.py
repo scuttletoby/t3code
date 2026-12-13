@@ -569,12 +569,17 @@ class SkillFormat(unittest.TestCase):
         self.assertIn('so outside `enforce` it refuses', t3)
         self.assertNotIn('Nothing reads it yet', t3)
 
-    def test_the_skill_says_whichever_is_higher(self):
-        """review_round takes the higher of the change count and the round marker, never the sum."""
+    def test_the_skill_says_fix_rounds_and_marker_fallback(self):
+        """review_round counts fix rounds (#100); a marker above the reads falls back to every read or the marker,
+        whichever is higher, never the sum. SKILL.md and COMMENTS.md say the same rule."""
         self.assertEqual(review_judge.review_round([('code', 'a' * 40), ('code r3', 'a' * 40)]), 3)
         self.assertEqual(review_judge.review_round([('code', 'a' * 40), ('code', 'b' * 40), ('code r2', 'c' * 40)]), 3)
         skill = ' '.join(kit_text('SKILL.md').split())
-        self.assertIn('the highest `r2`, `r3` marker in a lens name, whichever is higher', skill)
+        self.assertIn('it counts fix rounds, not reads', skill)
+        self.assertIn('then every read counts and the marker if higher', skill)
+        comments = ' '.join(kit_text('COMMENTS.md').split())
+        self.assertIn('The gate counts fix rounds', comments)
+        self.assertNotIn('numbered markers, whichever is higher', comments)
 
 
 class RedCheck(unittest.TestCase):

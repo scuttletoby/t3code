@@ -365,16 +365,29 @@ Owner decisions: issue #99 (findings), issue #100 (rounds).
   login (issue #78) an override from it proves no person, so keep the list
   empty until they no longer do: then no override clears a finding, and a
   finding is fixed or the pull request closed.
-- **Rounds:** a round is a lens read of a fixed change, not of a new sha. The
-  gate counts the different own changes the counted lens headers read: for each
+- **Rounds:** a round is a lens read of a fixed change, not of a new sha, and
+  the cap counts fix rounds, not reads (owner decision 2026-11-14: "4
+  fix-and-review rounds"; the fork's `max` of 2 is round 1 and one fix round).
+  The first read is round 1. A later read is one more round only when the round
+  before it had a blocker or major in any lens report, or a report whose
+  findings cannot be read (no findings section, as in old reports; edited,
+  hidden or unread): unknown counts more rounds, never fewer. A confirm read
+  after a round with only minors, or a check of a merge-in after a clean round,
+  reads the head (the lenses still have to read it) but is no round; the check
+  summary then says `round N of M (K reads: ...)`. A merge that resolves a
+  conflict after a round with a major is a fix round: git cannot tell a
+  resolution from a fix. A round marker higher than the reads seen says a read
+  was deleted, whose findings are unknown: then every read counts, the marker
+  too (`review_judge.fix_rounds`; T3's port: `rounds.ts` `fixRounds`).
+  The reads are the different own changes the counted lens headers read: for each
   read sha, `git diff -U0 --binary` from its merge base with the base to it,
   the hunk headers (line numbers, function names) and `index` lines dropped
   (`head_check.own_change`), so a base that edits other lines of a file the
   pull request changes moves nothing. A head that only merges the base in (a
   queue update, `gh pr update-branch`) or the same change rebased onto a newer
-  base is the same change, so the same round; a merge that also changes the pull
+  base is the same change, so the same read; a merge that also changes the pull
   request's own diff is a new one. A short sha counts as well, and a sha the
-  gate cannot fetch, or one with several merge bases, counts as a round of its
+  gate cannot fetch, or one with several merge bases, counts as a read of its
   own (unknown counts more, never fewer). A round marker in a lens name
   (`code r3`, also `**r3**`) counts as that round when it is higher. The count
   comes from the lens comments the gate reads now: hidden and edited ones count

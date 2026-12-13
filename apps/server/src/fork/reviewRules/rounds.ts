@@ -33,19 +33,51 @@ export function roundMarker(name: string): number {
 }
 
 /**
- * The round the lens headers say. history: [lens name, sha or null] of every lens header that counts; changeOf(sha):
- * what the pull request changes at that commit (without it each different sha is one change).
+ * One read of the history: [lens name, sha or null], or with its body as a third item (null: not read, an edited,
+ * hidden or unread post). Without a body its findings are unknown.
  */
-function reviewRound(
-  history: ReadonlyArray<readonly [string, string | null]>,
+export type HistoryRead =
+  | readonly [string, string | null]
+  | readonly [string, string | null, string | null];
+
+/**
+ * review_judge.opens_round: the read makes the read after it a fix round. A blocker or major, or findings that cannot
+ * be read (no body, no findings section): unknown counts more rounds, never fewer.
+ */
+function opensRound(read: HistoryRead): boolean {
+  const body = read.length > 2 ? read[2] : null;
+  if (body === null || body === undefined) return true;
+  const [said, section] = readFindings(body);
+  return said.length > 0 || !section;
+}
+
+/**
+ * review_judge.fix_rounds: [fix rounds, reads]. A read counts only when the round before it had a blocker or major
+ * (or unknown findings); a round marker above the reads (a deleted read) makes every read count, and the marker.
+ * changeOf(sha): the pull request's own change at that commit; without it each different sha is one change.
+ */
+function fixRounds(
+  history: ReadonlyArray<HistoryRead>,
   changeOf: (sha: string) => string = (sha) => sha,
-): number {
-  const changes = new Set(history.flatMap(([, sha]) => (sha ? [changeOf(sha.toLowerCase())] : [])));
-  return history.reduce((most, [name]) => Math.max(most, roundMarker(name)), changes.size);
+): readonly [number, number] {
+  const opens = new Map<string, boolean>();
+  for (const read of history) {
+    const sha = read[1];
+    if (!sha) continue;
+    const change = changeOf(sha.toLowerCase());
+    opens.set(change, (opens.get(change) ?? false) || opensRound(read));
+  }
+  const marker = history.reduce((most, [name]) => Math.max(most, roundMarker(name)), 0);
+  if (marker > opens.size) return [marker, opens.size];
+  const before = [...opens.values()].slice(0, -1);
+  return [(opens.size > 0 ? 1 : 0) + before.filter(Boolean).length, opens.size];
 }
 
 export interface Rounds {
+  /** The fix rounds (fixRounds). */
   readonly round: number;
+  /** How many different changes the lens headers read; more than `round`: some reads are no fix round. */
+  readonly reads: number;
   /** The approach lens is required (round >= rounds.approach_at, not null, and no person decided). */
   readonly approach: boolean;
   /** round > rounds.max and no person decided. */
@@ -76,13 +108,13 @@ export function personWay(review: ReviewBlock, prefix = "override for head"): st
  */
 export function judgeRounds(
   review: ReviewBlock,
-  history: ReadonlyArray<readonly [string, string | null]>,
+  history: ReadonlyArray<HistoryRead>,
   reports: Readonly<Record<string, readonly [EntryHow, string]>>,
   decided = false,
   changeOf?: (sha: string) => string,
   prefix = "override for head",
 ): Rounds {
-  const n = reviewRound(history, changeOf);
+  const [n, reads] = fixRounds(history, changeOf);
   const cap = review.rounds.max;
   const overCap = n > cap && !decided;
   const way = personWay(review, prefix);
@@ -133,6 +165,7 @@ export function judgeRounds(
   }
   return {
     round: n,
+    reads,
     approach: review.rounds.approach_at !== null && n >= review.rounds.approach_at && !decided,
     overCap,
     findings: found,
@@ -168,6 +201,9 @@ function approachLensOf(review: ReviewBlock): string {
 /** One line for the check summary. */
 export function roundsText(review: ReviewBlock, rounds: Rounds): string {
   let said = `round ${rounds.round} of ${review.rounds.max}`;
+  if (rounds.reads > rounds.round) {
+    said += ` (${rounds.reads} reads: a read after a round with no blocker or major is no round)`;
+  }
   if (rounds.approach) {
     said += `, approach lens ${approachLensOf(review)} required from round ${review.rounds.approach_at}`;
   }
