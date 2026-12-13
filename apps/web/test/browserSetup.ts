@@ -2,7 +2,6 @@ import { beforeEach } from "vite-plus/test";
 import { commands } from "vite-plus/test/browser";
 
 import "./forkWaitForDefault";
-import "./forkExcusedTests";
 
 declare module "vite-plus/test/browser" {
   interface BrowserCommands {
