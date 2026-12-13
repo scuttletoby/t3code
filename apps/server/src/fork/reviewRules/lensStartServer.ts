@@ -45,6 +45,7 @@ import {
   type LensArmWorld,
 } from "./lensArmRun.ts";
 import {
+  JOB_URL,
   parseHeadCheckRuns,
   parseLatestJobs,
   parseWorkflowRuns,
@@ -547,7 +548,11 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       });
     });
 
-    /** The head's failed checks (each check's newest run), with a GitHub Actions job's steps and annotations. */
+    /**
+     * The head's failed checks, with a GitHub Actions job's steps and annotations. Each check counts by its newest
+     * ended run: `filter=latest` is per check suite and every workflow run has its own, so a red run stays listed
+     * beside a newer green one. Grouped by workflow too, since two workflows may name a check alike.
+     */
     const readRedChecks = Effect.fn("LensStartServer.readRedChecks")(function* (head: string) {
       if (repo === null) return [];
       const data = yield* ghJson(cwd, [
@@ -567,15 +572,49 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
           message: `${head} has ${data.total_count} check runs, more than one page: not all read`,
         });
       }
-      const red: RedCheck[] = [];
-      for (const run of runs) {
-        if (!isRecord(run) || run.status !== "completed") continue;
+      const ended = runs.flatMap((run) => {
+        if (!isRecord(run) || run.status !== "completed") return [];
         const conclusion = typeof run.conclusion === "string" ? run.conclusion : "unknown";
-        if (conclusion === "success" || conclusion === "neutral" || conclusion === "skipped") {
-          continue;
-        }
-        const name = typeof run.name === "string" ? run.name : "a check with no name";
         const actions = isRecord(run.app) && run.app.slug === "github-actions";
+        const job =
+          actions && typeof run.details_url === "string" ? JOB_URL.exec(run.details_url) : null;
+        return [
+          {
+            run,
+            conclusion,
+            actions,
+            name: typeof run.name === "string" ? run.name : "a check with no name",
+            workflowRun: job === null ? null : Number(job[1]),
+            failed: !["success", "neutral", "skipped"].includes(conclusion),
+          },
+        ];
+      });
+      const workflows = new Map<number, number>();
+      if (ended.some((check) => check.failed && check.workflowRun !== null)) {
+        const listed = parseWorkflowRuns(
+          yield* ghJson(cwd, ["api", `repos/${repo}/actions/runs?head_sha=${head}&per_page=100`]),
+        );
+        if (listed === null) {
+          return yield* new LensReadError({
+            message: `GitHub's list of the workflow runs at ${head} was not one whole page`,
+          });
+        }
+        for (const run of listed) workflows.set(run.id, run.workflow);
+      }
+      const red: RedCheck[] = [];
+      for (const { run, conclusion, actions, name, workflowRun, failed } of ended) {
+        if (!failed) continue;
+        const workflow = workflowRun === null ? undefined : workflows.get(workflowRun);
+        const superseded =
+          workflow !== undefined &&
+          ended.some(
+            (other) =>
+              other.name === name &&
+              other.workflowRun !== null &&
+              other.workflowRun > workflowRun! &&
+              workflows.get(other.workflowRun) === workflow,
+          );
+        if (superseded) continue;
         if (!actions || conclusion !== "failure" || typeof run.id !== "number") {
           red.push({ name, conclusion, steps: null, annotations: [] });
           continue;
