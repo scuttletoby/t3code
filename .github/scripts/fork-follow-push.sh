@@ -196,7 +196,7 @@ cmd_advance() {
   fi
   [[ "$now" == "$prev" ]] \
     || die "$SERIES_BRANCH moved since the plan (now ${now:-missing}, planned from ${prev:0:12}), so it was not moved to ${sha:0:12}." \
-      "A fork pull request merged meanwhile, or someone pushed it. Start the workflow again the same way (with the same series_ref, if it had one): that run brings the change in."
+      "A fork pull request merged meanwhile, or someone pushed it. Start a new run of the workflow the same way (with the same series_ref and series_sha, if it had them), not a re-run, which keeps this run's older commit: the new run brings the change in."
   backup="fork-follow/pre-$BASE_TAG-${prev:0:12}"
   git push "$PUSH_URL" "$prev:refs/tags/$backup" > /dev/null 2> "$err" \
     || die "Could not keep the old series ${prev:0:12} as tag $backup, so $SERIES_BRANCH was not moved. git said:" "$(git_said)"

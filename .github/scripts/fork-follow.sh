@@ -14,9 +14,10 @@
 # (the checks are the series' own copies, and the series is checked out again at the end), because
 # the workflow's next steps hold the push token.
 # It lands only what a review approved: SERIES_SHA (the input series_sha) must be the branch head,
-# and the approval list of this run's own commit (RUN_SHA, a commit of the series branch, which
-# only a merged pull request changes) must name that commit, with the series commit the branch was
-# brought up to date with (approved_series). The series' commits after that one are always added,
+# and the approval list (a file of the series branch, changed by merged pull requests) must name that
+# commit, with the series commit the branch was brought up to date with, both at this run's own
+# commit (RUN_SHA) and at the series head it read, so a withdrawn approval also stops a re-run
+# (approved_series). The series' commits after that one are always added,
 # never matched: a commit amended after the branch took it then stops the plan or is brought in.
 #
 # Nightly: the series may sit on a commit of upstream's default branch that no nightly tag marks
@@ -342,24 +343,46 @@ have_run_sha() {
     || fail "This run's commit $run_sha is not in the fork, so the plan cannot read its release workflows or its approvals." \
       "Start a new run (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`) instead of re-running this one."
 }
-# approved_series: fails unless the approval list of this run's commit names the prepared head; sets
-# synced, the series commit it names with it. The list is reviewed: it reaches the series branch
-# only by a merged pull request, and the run's commit is the series branch's (the Environment that
-# holds the push token deploys to that branch only). Lines: "<prepared head> <series commit it is up
-# to date with> <note>"; '#' starts a comment. A line that is not of that form stops the plan.
+# approved_series: fails unless the approval list names the prepared head, with the same series commit,
+# both at this run's commit and at the series head this plan read (main_head, the commit it would
+# move); sets synced, that series commit. A re-run, or a run queued before a change, keeps its old
+# commit: the series head is read fresh, so an approval withdrawn or changed there since stops it.
+# The list is reviewed: it reaches the series branch by a merged pull request (the fork's rule, kept
+# by the merge queue; the branch's ruleset does not require one), and the run's commit is the series
+# branch's (the Environment that holds the push token deploys to that branch only). Lines:
+# "<prepared head> <series commit it is up to date with> <note>"; '#' starts a comment. A line that
+# is not of that form, or two lines that name the head with different series commits, stop the plan.
 approval_file=.github/fork-follow-approved.txt
-approved_series() {
-  local list line bad
-  have_run_sha
-  list="$(git show "$run_sha:$approval_file" 2> /dev/null)" || list=""
+# approval_at COMMIT WHERE: sets approved to the series commit that $approval_file at COMMIT names
+# with the prepared head ("" when it names none). WHERE says which commit it is, for the reports.
+approved=""
+approval_at() {
+  local list bad
+  list="$(git show "$1:$approval_file" 2> /dev/null)" || list=""
   bad="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' <<< "$list" | grep -vE '^[0-9a-f]{40}[[:space:]]+[0-9a-f]{40}([[:space:]]|$)' || true)"
-  [[ -z "$bad" ]] || fail "$approval_file (at this run's commit ${run_sha:0:12}) has lines that are not \"<prepared head> <series commit> <note>\" (two full commit ids):" \
+  [[ -z "$bad" ]] || fail "$approval_file (at $2 ${1:0:12}) has lines that are not \"<prepared head> <series commit> <note>\" (two full commit ids):" \
     "$(quoted "$bad")" "" "It cannot be read, so the prepared series $SERIES_REF was not approved. Nothing was moved."
-  line="$(sed 's/#.*//' <<< "$list" | awk -v s="$prepared" '$1 == s { print $2; exit }')"
-  [[ -n "$line" ]] || fail "No review approved the prepared series $SERIES_REF at ${prepared:0:12}: $approval_file at this run's commit (${run_sha:0:12}) does not name it." \
+  approved="$(sed 's/#.*//' <<< "$list" | awk -v s="$prepared" '$1 == s { print $2 }' | sort -u)"
+  [[ "$approved" != *$'\n'* ]] || fail "$approval_file (at $2 ${1:0:12}) names the prepared series $SERIES_REF (${prepared:0:12}) on more than one line, with different series commits:" \
+    "$(quoted "$approved")" "" "Which one the review approved cannot be told, so nothing was moved. Keep one line for it (by a pull request), then start the follow workflow again."
+}
+approved_series() {
+  local at_run
+  have_run_sha
+  approval_at "$run_sha" "this run's commit"
+  at_run="$approved"
+  [[ -n "$at_run" ]] || fail "No review approved the prepared series $SERIES_REF at ${prepared:0:12}: $approval_file at this run's commit (${run_sha:0:12}) does not name it." \
     "A prepared series lands only once a review has read it. Add the line \`$prepared <series commit the branch is up to date with> <note>\` to $approval_file by a pull request;" \
     "once it has merged, start the follow workflow again with the same series_ref and series_sha. Nothing was moved."
-  synced="$line"
+  approval_at "$main_head" "the series head"
+  [[ -n "$approved" ]] || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) was withdrawn: $approval_file names it at this run's commit (${run_sha:0:12}), but not at the series head (${main_head:0:12}), which this run would move." \
+    "A re-run, or a run queued before that change, keeps its own older commit; the series head decides. Nothing was moved." \
+    "If the branch should still land, approve it again by a pull request; once that has merged, start a new run (not a re-run):" \
+    "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=$prepared\`"
+  [[ "$approved" == "$at_run" ]] || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) changed: at this run's commit (${run_sha:0:12}) it is up to date with the series at ${at_run:0:12}, at the series head (${main_head:0:12}) with ${approved:0:12}." \
+    "A re-run, or a run queued before that change, keeps its own older commit; the series head decides. Nothing was moved. Start a new run (not a re-run), which reads both at the series head:" \
+    "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=$prepared\`"
+  synced="$at_run"
   git cat-file -e "$synced^{commit}" 2> /dev/null && git merge-base --is-ancestor "$synced" "$main_head" \
     || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) says it is up to date with the series at ${synced:0:12}, which the series (at ${main_head:0:12}) does not contain." \
       "The series was rewritten since, or the line names a wrong commit. Bring the branch up to date with the series again and approve its new head. Nothing was moved."
@@ -367,6 +390,10 @@ approved_series() {
 tools=.github/scripts
 landing="" # whether the candidate is a prepared series
 landed_summary=()
+# series_sha alone names no branch: an ordinary run in its place could release, so refuse it.
+[[ -n "${SERIES_REF:-}" || -z "${SERIES_SHA:-}" ]] \
+  || fail "series_sha is given without series_ref, so there is no prepared series to land: '$SERIES_SHA'. Nothing was planned." \
+    "Start the follow workflow with both: \`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<branch> -f series_sha=$SERIES_SHA\`."
 if [[ -n "${SERIES_REF:-}" ]]; then
   git check-ref-format "refs/heads/$SERIES_REF" \
     || fail "series_ref is not a branch name, so there is no prepared series to land: '$SERIES_REF'. Nothing was planned."
@@ -764,13 +791,14 @@ landing_summary() {
   local seam_diff
   ((${#landed_summary[@]})) || landed_summary=("- it has every commit of the series already")
   printf '%s\n' "### Prepared series $SERIES_REF (${prepared:0:12}), brought up to date" "" \
-    "Approved in $approval_file at this run's commit ${run_sha:0:12}, up to date with the series at ${synced:0:12}; every series commit after that one was added, not matched." "" \
+    "Approved in $approval_file at this run's commit ${run_sha:0:12} and at the series head ${main_head:0:12}, up to date with the series at ${synced:0:12}; every series commit after that one was added, not matched." "" \
     "${landed_summary[@]}" "" "#### Commits of the branch that the series does not have"
   if [[ -s "$logs/extra" ]]; then
     quoted "$(git log --no-walk=unsorted --format='%h %an: %s' $(cat "$logs/extra"))"
   else
     printf '%s\n' "" "None: each of its commits matches one of the series."
   fi
+  printf '%s\n' "" "Commits are matched by author, author date and subject only; their contents were not compared here, so a matched commit may still differ from the series' one. The review reads the branch itself, at the approved head."
   seam_diff="$(git diff --no-color --unified=0 "$main_head" "$prepared" -- "${seam_lists[@]}" | grep -E '^[-+][^-+]' | head -n 200 || true)"
   printf '%s\n' "" "#### Seam list changes of the branch against the series"
   if [[ -n "$seam_diff" ]]; then

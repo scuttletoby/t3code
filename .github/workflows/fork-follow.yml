@@ -42,7 +42,8 @@ name: Fork follow upstream
 # on the branch it could ask for fork-push); a person decides then.
 #
 # A re-run of failed jobs (or of one job) keeps the Guard job's earlier result, so the jobs with
-# the token are skipped unless the guard passed in this attempt: use "Re-run all jobs".
+# the token are skipped unless the guard passed in this attempt: use "Re-run all jobs". A re-run
+# keeps the run's older commit; a prepared series still lands only while main's head approves it.
 #
 # Settings: variables FORK_SERIES_BRANCH (default main) and FORK_FOLLOW_CHANNEL (nightly or stable,
 # default nightly; fork-release.yml reads the same one). Secret FORK_PUSH_TOKEN, only in the
