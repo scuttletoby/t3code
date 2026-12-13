@@ -1,7 +1,8 @@
 # Lens: code
 
 You review one pull request of this repository: is it correct, tested and as
-simple as it can be? Read the diff and the files it touches; run its tests.
+simple as it can be? Read the diff and the files it touches. CI runs
+the tests: run one test file at most, only for a fact a test alone shows.
 
 - Correctness first: wrong results, crashes, missed cases.
 - Ask: what happens when this runs again, stops half-way, or meets existing,

@@ -292,6 +292,12 @@ def holds(pool, job):
     return positive(need) and positive(cap) and need <= cap
 
 
+def biggest_held(cfg, pool):
+    """The biggest memory_mb of a job this pool holds (`holds`), or None when it holds none: route never sends it a
+    bigger one, so its heartbeat counts free slots in this job, and a host's per-job cap needs to cover only this."""
+    return max([j['memory_mb'] for _, j in job_keys(cfg) if holds(pool, j)], default=None)
+
+
 def dispatcher_or_retired(cfg, label):
     """Is this a dispatcher pool's label, one of its run labels, or a retired label (or a run label of one)?"""
     retired = cfg.get('retired_labels')
@@ -1306,7 +1312,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
     # The biggest job this pool holds (`holds`): route never sends it a bigger one.
     t = now()
     for p in pools:
-        biggest = max([j['memory_mb'] for _, j in job_keys(cfg) if holds(p, j)] or memory.values())
+        biggest = biggest_held(cfg, p) or max(memory.values())
         why = down.get(p['name']) or closed.get(p['name'])
         slots = 0 if why else max(p['slots'] - active[p['name']] - pending[p['name']], 0)
         free = 0
@@ -1460,6 +1466,8 @@ def main(argv=None, env=None):
     sub.add_parser('gate')
     sub.add_parser('watch')
     sub.add_parser('sweep')
+    sub.add_parser('biggest', help="print the biggest memory_mb of a job POOL holds (a host's per-job cap must cover "
+                                   "it)").add_argument('--pool', required=True)
     dis = sub.add_parser('dispatch', allow_abbrev=False)   # --lock (one lock for all pools) is gone: no prefix match
     dis.add_argument('--pool', action='append', help='a pool this host serves (default: every pool)')
     dis.add_argument('--token-file', default='/etc/fork-fleet/token')
@@ -1473,6 +1481,15 @@ def main(argv=None, env=None):
         return cmd_route(cfg, env, args.with_attempt)
     if args.cmd == 'dispatch':
         return cmd_dispatch(cfg, args)
+    if args.cmd == 'biggest':
+        pool = next((p for p in cfg['pools'] if p.get('name') == args.pool), None)
+        got = biggest_held(cfg, pool) if pool else None
+        if got is None:
+            why = f'no pool {args.pool}' if not pool else f'pool {args.pool} holds no job'
+            print(f'fork-fleet: {why}', file=sys.stderr)   # stdout stays only the number, for $(...)
+            return 1
+        print(got)
+        return 0
     gh = GitHub(env.get('GITHUB_TOKEN'), cfg['repository'])
     return watch(cfg, env, gh) if args.cmd == 'watch' else sweep(cfg, env, gh)
 

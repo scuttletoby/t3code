@@ -260,7 +260,8 @@ def changes_from(root, base=None, changes=None, review=None):
     gate's own Checkout.problem() (a repository whose grafts, shallow file, alternates or attributes change what git
     reads is refused, as the gate refuses it): never fewer paths than the gate sees; and, when `review` has the
     pin-only class, the gate's own head_check.pin_sides. Else a file of `git diff --name-status -z -M` output, with no
-    sides: a name-status file cannot show a pin-only change, so the plan judges it by path."""
+    sides: a name-status file cannot show a pin-only change, so the plan judges it by path. The third part: the changed
+    lines (head_check.changed_lines) when `review` has the small class and `base` is given, else None (never small)."""
     if base:
         head = commit_of(root, 'HEAD')
         checkout = head_check.Checkout(git_dir(root), bare=(base, head))
@@ -272,7 +273,9 @@ def changes_from(root, base=None, changes=None, review=None):
         if found is None:
             raise Problem(why)
         pinned = review is not None and review.pin_only is not None
-        return found, head_check.pin_sides(checkout, base, head, found, review.pin_links) if pinned else None
+        small = review is not None and review.small_lines is not None
+        return (found, head_check.pin_sides(checkout, base, head, found, review.pin_links) if pinned else None,
+                head_check.changed_lines(checkout, base, head) if small else None)
     try:
         if changes == '-':
             text = sys.stdin.buffer.read().decode('utf-8', 'surrogateescape')
@@ -282,7 +285,7 @@ def changes_from(root, base=None, changes=None, review=None):
     except OSError as e:
         raise Problem(f'the changes file {changes} cannot be read: {e.strerror}') from None
     try:
-        return review_judge.parse_name_status(text), None
+        return review_judge.parse_name_status(text), None, None
     except review_judge.JudgeError as e:
         raise Problem(str(e)) from None
 
@@ -293,7 +296,7 @@ def runner_text(settings, name, weight):
     return f'{r["model"]} {r["effort"]}'
 
 
-def plan(root, settings, cfg, note, changes, sides=None):
+def plan(root, settings, cfg, note, changes, sides=None, lines=None):
     """The plan as text lines: which lenses, run by whom, with which question, for how many rounds."""
     out = ['review plan']
     if note:
@@ -303,7 +306,7 @@ def plan(root, settings, cfg, note, changes, sides=None):
         weight, lenses, why, prompts = 'normal', (FALLBACK_LENS,), 'no review rules', {}
     else:
         try:
-            j = review_judge.judge(review, changes, settings['queue_config'], sides)
+            j = review_judge.judge(review, changes, settings['queue_config'], sides, lines)
         except review_judge.JudgeError as e:
             raise Problem(f'the gate cannot judge this change: {e}') from None
         weight, lenses, why = j.weight, j.lenses, j.text()
@@ -314,7 +317,8 @@ def plan(root, settings, cfg, note, changes, sides=None):
         out += [f'note: {w}' for w in review.warnings]
     out.append(f'weight: {weight}')
     if not lenses:
-        out.append('lenses: none (light): CI only')
+        out.append('lenses: none (small change, issue #1966): CI only' if review is not None and j.small == ''
+                   else 'lenses: none (light): CI only')
     else:
         how = ('independent: one new read-only agent each, no shared context, none sees another\'s report'
                if len(lenses) > 1 else 'one read-only agent')
@@ -552,8 +556,8 @@ def main(argv, out=sys.stdout):
         code, text = check(body, cfg.override_prefix if cfg else '\0', opts.get('--head'))
         print(printable(text, out), file=out)
         return code
-    changes, sides = changes_from(root, base, opts.get('--changes'), cfg.review if cfg else None)
-    for line in plan(root, settings, cfg, '; '.join(x for x in (note, cfg_note) if x), changes, sides):
+    changes, sides, lines = changes_from(root, base, opts.get('--changes'), cfg.review if cfg else None)
+    for line in plan(root, settings, cfg, '; '.join(x for x in (note, cfg_note) if x), changes, sides, lines):
         print(line, file=out)
     return 0
 
