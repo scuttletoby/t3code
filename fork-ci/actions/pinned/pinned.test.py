@@ -106,7 +106,7 @@ class Fetch(Case):
                                       ([http(429, '3'), http(503)], [3, 4], None),   # Retry-After, else 2, 4, 8
                                       ([http(429, '600')], [30], None),
                                       ([http(503, 'Wed, 21 Oct 2015 07:28:00 GMT')], [0], None),   # a past date
-                                      ([http(502)] * 4, [2, 4, 8], 'HTTP 502 Why (4 tries)')]:
+                                      ([http(429)] * 4, [2, 4, 8], 'HTTP 429 Why (4 tries)')]:
             slept = []
             with self.subTest(answers=answers), mock.patch.object(pinned.time, 'sleep', slept.append), \
                     self.serve(errors=answers):
