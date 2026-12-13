@@ -2,7 +2,7 @@
  * Fork: upstream's idle compaction and a delegated task's question to its idle parent start a run,
  * so each takes an agent slot, with a place in the gate's line. A refused compaction asks again
  * while the thread stays idle and its prompt cache window is open, then is skipped. A refused
- * question wake is kept in `HELD_WAKES_FILE` and sent once with a slot.
+ * question wake (or a route's message, `holds`) is kept in a file and sent once with a slot.
  */
 import {
   type CommandId,
@@ -15,9 +15,11 @@ import {
   type RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -33,17 +35,25 @@ import {
 } from "../orchestration-v2/IdleCompaction.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import type { ThreadManagementProviderInstanceDisabledError } from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
-import { admitSend, leaveLine, reasonHere } from "./agentSlotRoutes.ts";
+import { admitSend, leaveLine, reasonHere, type RouteSlot } from "./agentSlotRoutes.ts";
 
 type MessageDispatch = Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
 
 /** In the server's state folder. */
 export const HELD_WAKES_FILE = "fork-held-wakes.json";
 /** As a wait's wake-up. */
-const HELD_WAKE_RETRY = Duration.seconds(5);
+export const HELD_WAKE_RETRY = Duration.seconds(5);
+/** A held message whose send failed is tried again after `HELD_WAKE_RETRY`, doubled each time up to this. */
+const FAILED_SEND_RETRY_MAX = Duration.minutes(5);
+/**
+ * A held message T3 rejected is sent again under fresh ids (`resendAs`) at most this many times, over
+ * about 20 minutes: T3 rejects a command for good on a passing fault too, such as one failed read.
+ */
+export const RESENDS_MAX = 8;
 /** A refused idle compaction asks again after this, while its window is open. */
 const COMPACTION_SLOT_RETRY = Duration.seconds(5);
 const COMPACTION_COMMAND = "server:idle-compact:";
@@ -52,6 +62,13 @@ const QUESTION_COMMAND = "server:delegated-task-question:";
 const QUESTION_MESSAGE = "message:delegated-task-question:";
 const SETTLED_TASK = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const NOTHING_STORED = { sequence: 0, storedEvents: [] };
+
+type AllowedSlot = Extract<RouteSlot, { readonly type: "allow" }>;
+const NO_SLOT_TAKEN: AllowedSlot = {
+  type: "allow",
+  end: () => Effect.void,
+  unused: () => Effect.void,
+};
 
 const isIdleCompaction = (command: OrchestrationV2ServerCommand): command is MessageDispatch =>
   command.type === "message.dispatch" && command.idleCompaction !== undefined;
@@ -128,11 +145,62 @@ export interface HeldWakesStore {
    * I/O error, never "missing"): its wakes may be there, so nothing is written over it.
    */
   readonly load: Effect.Effect<ReadonlyArray<MessageDispatch>, PlatformError.PlatformError>;
-  readonly save: (wakes: ReadonlyArray<MessageDispatch>) => Effect.Effect<void>;
+  /** Fails when they are not on disk; what was there before is then still there. */
+  readonly save: (
+    wakes: ReadonlyArray<MessageDispatch>,
+  ) => Effect.Effect<void, PlatformError.PlatformError | Schema.SchemaError>;
 }
 
-export interface WorkerWakeInput<E, F, G> {
-  readonly orchestrator: Orchestrator.OrchestratorV2["Service"];
+/** What sends a wake: upstream's orchestrator, or a route's thread management. */
+export interface WakeDispatcher {
+  readonly dispatch: (
+    command: OrchestrationV2ServerCommand,
+  ) => Effect.Effect<
+    Orchestrator.OrchestratorV2DispatchResult,
+    Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
+  >;
+}
+
+type DispatchError = Effect.Error<ReturnType<WakeDispatcher["dispatch"]>>;
+
+/** What became of a message given to `send`: each case is one a caller answers differently. */
+export type SendOutcome =
+  | { readonly type: "sent"; readonly result: Orchestrator.OrchestratorV2DispatchResult }
+  /** No slot now: on disk, and sent once one frees. */
+  | { readonly type: "held" }
+  /** No slot now, and not on disk (the write failed, or too many are held): a restart loses it. */
+  | { readonly type: "not_saved" }
+  /** It had a slot and its dispatch failed; not held. */
+  | { readonly type: "send_failed"; readonly cause: Cause.Cause<DispatchError> };
+
+/** Refused for good: the same command id can never be sent. */
+const isFinal = (error: DispatchError | undefined) =>
+  error?._tag === "OrchestratorCommandPreviouslyRejectedError" ||
+  error?._tag === "OrchestratorCommandIdConflictError";
+
+export interface WorkerWakeInput<
+  E,
+  F,
+  G,
+  O extends WakeDispatcher = Orchestrator.OrchestratorV2["Service"],
+> {
+  readonly orchestrator: O;
+  /** The messages held when refused a slot; default: a delegated task question's wake. */
+  readonly holds?: (command: MessageDispatch) => boolean;
+  /** What the held messages are, in the logs; default "delegated task question". */
+  readonly kind?: string;
+  /**
+   * For a caller that reads `send`'s outcome and can ask again: a message that is not saved is let
+   * go, and at most `max` are held. Default: the caller cannot be told, so it is kept in memory and
+   * written at a later pass.
+   */
+  readonly refusesUnsaved?: { readonly max: number };
+  /**
+   * The held message under its `nth` fresh ids (1 to `RESENDS_MAX`), always the same for the same
+   * `nth`: T3's receipts then tell which were rejected or sent, over a restart too. Default: none, a
+   * rejected message is dropped (T3 finds a question's wake by its message id).
+   */
+  readonly resendAs?: (command: MessageDispatch, nth: number) => MessageDispatch;
   readonly gate: Option.Option<SlotGate.SlotGate["Service"]>;
   readonly threadOf: (threadId: ThreadId) => Effect.Effect<WakeThread, E>;
   /** Whether the question is still open: pending, and its task not settled. */
@@ -152,12 +220,29 @@ export interface WorkerWakeInput<E, F, G> {
  * Upstream's orchestrator with the two gated, and `retry`, which sends the held wakes that have a
  * slot now (the layer runs it every `HELD_WAKE_RETRY`). With no gate it is upstream's own.
  */
-export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <E, F, G>(
-  input: WorkerWakeInput<E, F, G>,
-) {
+export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
+  E,
+  F,
+  G,
+  O extends WakeDispatcher = Orchestrator.OrchestratorV2["Service"],
+>(input: WorkerWakeInput<E, F, G, O>) {
   const { orchestrator, gate } = input;
+  const holds = input.holds ?? isQuestionWake;
+  const kind = input.kind ?? "delegated task question";
+  const heldName = input.kind === undefined ? "held wakes" : `held ${kind}s`;
   if (Option.isNone(gate))
-    return { orchestrator, retry: Effect.void, held: (): ReadonlyArray<MessageDispatch> => [] };
+    return {
+      orchestrator,
+      send: (command: MessageDispatch): Effect.Effect<SendOutcome> =>
+        orchestrator.dispatch(command).pipe(
+          Effect.matchCause({
+            onFailure: (cause) => ({ type: "send_failed", cause }) as const,
+            onSuccess: (result) => ({ type: "sent", result }) as const,
+          }),
+        ),
+      retry: Effect.void,
+      held: (): ReadonlyArray<MessageDispatch> => [],
+    };
   const held = new Map<CommandId, MessageDispatch>();
   /**
    * The file was read (or there is none). Until then nothing is written over it: a file that
@@ -165,10 +250,41 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
    */
   let loaded = false;
   let loadLogged = false;
+  /** The file is behind what is held (a write failed): written again at the next pass. */
+  let behind = false;
+  let saveLogged = false;
   const saving = yield* Semaphore.make(1);
+  /** Whether `messages` are on disk now. Only under the `saving` lock. */
+  const write = (messages: ReadonlyArray<MessageDispatch>) =>
+    loaded
+      ? input.store.save(messages).pipe(
+          Effect.matchCauseEffect({
+            onSuccess: () =>
+              Effect.sync(() => {
+                behind = false;
+                saveLogged = false;
+                return true;
+              }),
+            onFailure: (cause) =>
+              Effect.suspend(() => {
+                if (saveLogged) return Effect.succeed(false);
+                saveLogged = true;
+                return Effect.logWarning(`${heldName} not written`, { cause }).pipe(
+                  Effect.as(false),
+                );
+              }),
+          }),
+        )
+      : Effect.succeed(false);
   // One save at a time, its snapshot taken under the lock: the last write is what is held now.
   const save = saving.withPermits(1)(
-    Effect.suspend(() => (loaded ? input.store.save([...held.values()]) : Effect.void)),
+    Effect.suspend(() => write([...held.values()])).pipe(
+      Effect.tap((saved) =>
+        Effect.sync(() => {
+          behind = !saved;
+        }),
+      ),
+    ),
   );
   const load = Effect.gen(function* () {
     const fromFile = yield* input.store.load.pipe(
@@ -176,7 +292,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
         loadLogged
           ? Effect.void
           : Effect.logWarning(
-              "held wakes file could not be read: nothing is written over it, read again in 5 s",
+              `${heldName} file could not be read: nothing is written over it, read again in 5 s`,
               { cause },
             ),
       ),
@@ -194,7 +310,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     }
     loaded = true;
     if (fromFile.value.length > 0)
-      yield* Effect.logInfo("held delegated task questions loaded: sent when a slot frees", {
+      yield* Effect.logInfo(`held ${kind}s loaded: sent when a slot frees`, {
         count: fromFile.value.length,
       });
     if (since.length > 0) yield* save;
@@ -203,19 +319,18 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
   /** Held wakes whose parent or question could not be read: logged once. */
   const unreadLogged = new Set<CommandId>();
   const unread = Effect.fn("WorkerWakeSlots.unread")(function* (command: MessageDispatch) {
-    if (unreadLogged.has(command.commandId)) return false;
+    if (unreadLogged.has(command.commandId)) return;
     unreadLogged.add(command.commandId);
-    yield* Effect.logWarning(
-      "held delegated task question waits: its parent or question could not be read",
-      { threadId: command.threadId },
-    );
-    return false;
+    yield* Effect.logWarning(`held ${kind} waits: its parent or question could not be read`, {
+      threadId: command.threadId,
+    });
   });
 
-  /** `null`: it may start now; else why it waits (in its place in the gate's line). */
+  /** Its slot: it may start now; else why it waits (in its place in the gate's line). */
   const slotFor = Effect.fn("WorkerWakeSlots.slotFor")(function* (
     command: MessageDispatch,
     place: SlotGate.SlotPlace,
+    endsItself = false,
   ) {
     const thread = yield* input
       .threadOf(command.threadId)
@@ -223,7 +338,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     if (thread === "unreadable") return "the thread could not be read to check for a slot";
     if (thread === null) {
       yield* leaveLine(gate, [place.key]);
-      return null;
+      return NO_SLOT_TAKEN;
     }
     const slot = yield* admitSend(gate, {
       callerThreadId: command.threadId,
@@ -231,8 +346,9 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
       instanceId: thread.instanceId,
       keepsHeld: true,
       place,
+      endsItself,
     });
-    return slot.type === "refuse" ? reasonHere(slot.refusal) : null;
+    return slot.type === "refuse" ? reasonHere(slot.refusal) : slot;
   });
 
   /**
@@ -244,12 +360,12 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     function* (command: MessageDispatch) {
       const place = compactionPlace(command);
       let detail = yield* slotFor(command, place);
-      if (detail === null) return yield* orchestrator.dispatch(command);
+      if (typeof detail !== "string") return yield* orchestrator.dispatch(command);
       yield* Effect.logInfo("idle compaction waits for an agent slot", {
         threadId: command.threadId,
         detail,
       });
-      while (detail !== null) {
+      while (typeof detail === "string") {
         yield* Effect.sleep(COMPACTION_SLOT_RETRY);
         // Checked again in the fork before each ask: still idle at its run, window still open.
         // A check that fails skips it too (fail-safe), logged as what it is, with its cause.
@@ -278,68 +394,212 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     (effect, command) => Effect.ensuring(effect, leaveLine(gate, [compactionPlace(command).key])),
   );
 
-  const question = Effect.fn("WorkerWakeSlots.question")(function* (command: MessageDispatch) {
-    // Held already: the retry sends it, once.
-    if (held.has(command.commandId)) return NOTHING_STORED;
-    const detail = yield* slotFor(command, questionPlace(command));
-    if (detail === null) return yield* orchestrator.dispatch(command);
-    held.set(command.commandId, command);
-    yield* save;
-    yield* Effect.logInfo("delegated task question waits for an agent slot", {
-      threadId: command.threadId,
-      detail,
-    });
-    return NOTHING_STORED;
+  /**
+   * Sends a held message under its first ids that T3 has not rejected. A "rejected" receipt means
+   * nothing was stored, so no second copy goes; one already sent is answered from its receipt. Any
+   * other failure (a receipt that could not be read) may have stored it: never a reason for new ids.
+   */
+  const dispatchHeld = (
+    command: MessageDispatch,
+    nth = 0,
+  ): ReturnType<WakeDispatcher["dispatch"]> => {
+    const { resendAs } = input;
+    if (resendAs === undefined) return orchestrator.dispatch(command);
+    return orchestrator.dispatch(nth === 0 ? command : resendAs(command, nth)).pipe(
+      Effect.catchTags({
+        OrchestratorCommandPreviouslyRejectedError: (error) =>
+          nth < RESENDS_MAX ? dispatchHeld(command, nth + 1) : Effect.fail(error),
+      }),
+    );
+  };
+
+  /** Asks for a slot and sends, with the slot ended by how the dispatch went. */
+  const attempt = Effect.fn("WorkerWakeSlots.attempt")(function* (
+    command: MessageDispatch,
+    dispatch: (command: MessageDispatch) => ReturnType<WakeDispatcher["dispatch"]> = (one) =>
+      orchestrator.dispatch(one),
+  ) {
+    const slot = yield* slotFor(command, questionPlace(command), true);
+    if (typeof slot === "string") return { type: "no_slot", detail: slot } as const;
+    const exit = yield* Effect.exit(dispatch(command));
+    if (Exit.isSuccess(exit)) {
+      yield* slot.end(command.threadId);
+      return { type: "sent", result: exit.value } as const;
+    }
+    const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+    const final = isFinal(error);
+    // Nothing started: the slot is free at once, so a message that keeps failing takes none from
+    // the agents. Any other failure may have stored its run, so it counts for the start grace.
+    yield* final || error?._tag === "ThreadManagementProviderInstanceDisabledError"
+      ? slot.unused()
+      : slot.end(command.threadId);
+    return { type: "send_failed", cause: exit.cause, final } as const;
   });
 
-  /** One held wake: `true` when it leaves the file (sent, or no longer owed). */
+  /** Puts a message that has no slot behind the held ones, and says whether it is on disk. */
+  const hold = Effect.fn("WorkerWakeSlots.hold")(function* (
+    command: MessageDispatch,
+    detail: string,
+  ) {
+    const limit = input.refusesUnsaved;
+    if (limit === undefined) {
+      held.set(command.commandId, command);
+      const saved = yield* save;
+      yield* Effect.logInfo(`${kind} waits for an agent slot`, {
+        threadId: command.threadId,
+        detail,
+      });
+      return saved;
+    }
+    // Held only once written, all under the lock: a call for the same id that came meanwhile is
+    // never answered from a copy that is then let go.
+    const kept = yield* saving.withPermits(1)(
+      Effect.gen(function* () {
+        if (held.has(command.commandId)) return "held" as const;
+        if (held.size >= limit.max) return "full" as const;
+        if (!(yield* write([...held.values(), command]))) return "unsaved" as const;
+        held.set(command.commandId, command);
+        return "new" as const;
+      }),
+    );
+    if (kept === "held") return true;
+    const about = { threadId: command.threadId, commandId: command.commandId, detail };
+    if (kept === "new") {
+      yield* Effect.logInfo(`${kind} waits for an agent slot`, about);
+      return true;
+    }
+    yield* leaveLine(gate, [questionPlace(command).key]);
+    yield* Effect.logWarning(
+      kept === "full"
+        ? `${kind} dropped: ${limit.max} are held already; its sender was told`
+        : `${kind} dropped: no agent slot, and it could not be saved; its sender was told`,
+      about,
+    );
+    return false;
+  });
+
+  /**
+   * Sends a message now, or holds it. One to a thread that older held ones wait for goes behind
+   * them without asking for a slot. Not interrupted half-way: a caller that hangs up leaves no slot
+   * taken and no message half held.
+   */
+  const send = Effect.fn("WorkerWakeSlots.send")(function* (
+    command: MessageDispatch,
+  ): Effect.fn.Return<SendOutcome> {
+    // Held already: the retry sends it, once. Only a caller that cannot be told keeps one unsaved.
+    if (held.has(command.commandId))
+      return { type: behind && input.refusesUnsaved === undefined ? "not_saved" : "held" };
+    const older = [...held.values()].some((one) => one.threadId === command.threadId);
+    const tried = older
+      ? ({ type: "no_slot", detail: "older held messages to this thread go first" } as const)
+      : yield* attempt(command);
+    if (tried.type === "sent") return tried;
+    if (tried.type === "send_failed") return { type: "send_failed", cause: tried.cause };
+    return { type: (yield* hold(command, tried.detail)) ? "held" : "not_saved" };
+  }, Effect.uninterruptible);
+
+  const question = (command: MessageDispatch) =>
+    send(command).pipe(
+      Effect.flatMap((outcome) =>
+        outcome.type === "sent"
+          ? Effect.succeed(outcome.result)
+          : outcome.type === "send_failed"
+            ? Effect.failCause(outcome.cause)
+            : Effect.succeed(NOTHING_STORED),
+      ),
+    );
+
+  /** Held messages whose send failed: how often, and when the next try is due. Memory only. */
+  const failed = new Map<CommandId, { readonly times: number; readonly nextMs: number }>();
+
+  /**
+   * One held message. "done": it leaves the file (sent, or no longer owed). "waits": so do the
+   * newer ones to its thread. "unread": it waits alone (its own question could not be read).
+   */
   const retryOne = Effect.fn("WorkerWakeSlots.retryOne")(function* (command: MessageDispatch) {
-    const place = questionPlace(command);
+    const about = { threadId: command.threadId, commandId: command.commandId };
     // No longer owed: it leaves the line too, so it holds no slot from the waiters behind it.
-    const owedNoMore = leaveLine(gate, [place.key]).pipe(Effect.as(true));
+    const owedNoMore = leaveLine(gate, [questionPlace(command).key]).pipe(
+      Effect.as("done" as const),
+    );
     const thread = yield* input.threadOf(command.threadId).pipe(Effect.option);
-    if (Option.isNone(thread)) return yield* unread(command);
-    if (thread.value === null) return yield* owedNoMore;
+    if (Option.isNone(thread)) {
+      yield* unread(command);
+      return "waits" as const;
+    }
+    if (thread.value === null) {
+      yield* Effect.logWarning(`held ${kind} dropped: its thread is archived or deleted`, about);
+      return yield* owedNoMore;
+    }
     const asked = questionOf(command);
     if (asked !== null) {
       const open = yield* input.questionOpen(command.threadId, asked).pipe(Effect.option);
-      if (Option.isNone(open)) return yield* unread(command);
+      if (Option.isNone(open)) {
+        yield* unread(command);
+        return "unread" as const;
+      }
       if (!open.value) return yield* owedNoMore;
     }
-    if ((yield* slotFor(command, place)) !== null) return false;
-    yield* orchestrator.dispatch(command).pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("waking the parent of a delegated task question failed", {
-          threadId: command.threadId,
-          cause,
-        }),
-      ),
+    const before = failed.get(command.commandId);
+    const nowMs = yield* Clock.currentTimeMillis;
+    if (before !== undefined && nowMs < before.nextMs) return "waits" as const;
+    const tried = yield* attempt(command, dispatchHeld);
+    if (tried.type === "sent") return "done" as const;
+    if (tried.type === "no_slot") return "waits" as const;
+    if (tried.final) {
+      // Its receipt is "rejected", and so are those of its fresh ids if it has any: given up.
+      yield* Effect.logError(`held ${kind} dropped: its send was rejected for good`, {
+        ...about,
+        resends: input.resendAs === undefined ? 0 : RESENDS_MAX,
+        cause: tried.cause,
+      });
+      return yield* owedNoMore;
+    }
+    const times = (before?.times ?? 0) + 1;
+    const delayMs = Math.min(
+      Duration.toMillis(HELD_WAKE_RETRY) * 2 ** (times - 1),
+      Duration.toMillis(FAILED_SEND_RETRY_MAX),
     );
-    return true;
+    failed.set(command.commandId, { times, nextMs: nowMs + delayMs });
+    yield* Effect.logWarning(`sending a held ${kind} failed: kept, tried again`, {
+      ...about,
+      times,
+      nextTryInMs: delayMs,
+      cause: tried.cause,
+    });
+    return "waits" as const;
   });
 
   const retry = Effect.gen(function* () {
     if (!loaded) yield* load;
     let changed = false;
+    // Oldest first, and one that waits keeps the newer ones to its thread behind it.
+    const waiting = new Set<ThreadId>();
     for (const command of held.values()) {
-      if (!(yield* retryOne(command))) continue;
+      if (waiting.has(command.threadId)) continue;
+      const outcome = yield* retryOne(command);
+      if (outcome === "waits") waiting.add(command.threadId);
+      if (outcome !== "done") continue;
       held.delete(command.commandId);
       unreadLogged.delete(command.commandId);
+      failed.delete(command.commandId);
       changed = true;
     }
-    if (changed) yield* save;
+    if (changed || behind) yield* save;
   }).pipe(Effect.withSpan("WorkerWakeSlots.retry"));
 
+  // Same signature as the given dispatch: a held message is NOTHING_STORED, compaction's checks fail-safe.
+  const isHeld = (command: OrchestrationV2ServerCommand): command is MessageDispatch =>
+    command.type === "message.dispatch" && holds(command);
+  const dispatch = ((command: OrchestrationV2ServerCommand) =>
+    isIdleCompaction(command)
+      ? compaction(command)
+      : isHeld(command)
+        ? question(command)
+        : orchestrator.dispatch(command)) as O["dispatch"];
   return {
-    orchestrator: {
-      ...orchestrator,
-      dispatch: (command: OrchestrationV2ServerCommand) =>
-        isIdleCompaction(command)
-          ? compaction(command)
-          : isQuestionWake(command)
-            ? question(command)
-            : orchestrator.dispatch(command),
-    } satisfies Orchestrator.OrchestratorV2["Service"],
+    orchestrator: { ...orchestrator, dispatch },
+    send,
     retry,
     held: (): ReadonlyArray<MessageDispatch> => [...held.values()],
   };
@@ -348,9 +608,13 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
 /**
  * The held wakes in `filePath`: missing is none, a failed check or read is an error. A file that
  * does not decode is moved to `<file>.corrupt-<ms>`; a bad entry is logged and left out. A save is
- * synced before its rename and the folder after, so a power loss leaves one whole file.
+ * synced before its rename and the folder after, so a power loss leaves one whole file. `name` is
+ * what they are in the logs.
  */
-export const fileStore = Effect.fn("WorkerWakeSlots.fileStore")(function* (filePath: string) {
+export const fileStore = Effect.fn("WorkerWakeSlots.fileStore")(function* (
+  filePath: string,
+  name = "held wakes",
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const load = Effect.gen(function* () {
@@ -360,7 +624,7 @@ export const fileStore = Effect.fn("WorkerWakeSlots.fileStore")(function* (fileP
       const keptAs = `${filePath}.corrupt-${yield* Clock.currentTimeMillis}`;
       // Not set aside: a read error (the caller keeps it, saves nothing over it, reads it again).
       yield* fs.rename(filePath, keptAs);
-      yield* Effect.logWarning("held wakes file unreadable; its wakes are not sent", {
+      yield* Effect.logWarning(`${name} file unreadable; what it held is not sent`, {
         filePath,
         keptAs,
       });
@@ -373,38 +637,32 @@ export const fileStore = Effect.fn("WorkerWakeSlots.fileStore")(function* (fileP
         : [];
     });
     if (wakes.length < file.value.wakes.length)
-      yield* Effect.logWarning("held wakes left out: unreadable", {
+      yield* Effect.logWarning(`${name} left out: unreadable`, {
         filePath,
         count: file.value.wakes.length - wakes.length,
       });
     return wakes;
   });
   // Called one at a time (`makeWorkerWakeSlots` holds a lock), so one temp name is enough.
-  const save = Effect.fn("WorkerWakeSlots.save")(
-    function* (wakes: ReadonlyArray<MessageDispatch>) {
-      const temporary = `${filePath}.tmp`;
-      const text = yield* encodeFile({
-        version: 1,
-        wakes: wakes.map((wake) => encodeCommand(wake)),
-      });
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const file = yield* fs.open(temporary, { flag: "w" });
-          yield* file.writeAll(new TextEncoder().encode(text));
-          yield* file.sync;
-        }),
-      );
-      yield* fs.rename(temporary, filePath);
-      // The rename itself, on disk. A folder cannot be opened on every system (Windows): skipped.
-      yield* Effect.scoped(
-        fs
-          .open(path.dirname(filePath), { flag: "r" })
-          .pipe(Effect.flatMap((folder) => folder.sync)),
-      ).pipe(Effect.ignore);
-    },
-    // Not written: they are still held in memory and written with the next change.
-    Effect.catchCause((cause) => Effect.logWarning("held wakes not written", { filePath, cause })),
-  );
+  const save = Effect.fn("WorkerWakeSlots.save")(function* (wakes: ReadonlyArray<MessageDispatch>) {
+    const temporary = `${filePath}.tmp`;
+    const text = yield* encodeFile({
+      version: 1,
+      wakes: wakes.map((wake) => encodeCommand(wake)),
+    });
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const file = yield* fs.open(temporary, { flag: "w" });
+        yield* file.writeAll(new TextEncoder().encode(text));
+        yield* file.sync;
+      }),
+    );
+    yield* fs.rename(temporary, filePath);
+    // The rename itself, on disk. A folder cannot be opened on every system (Windows): skipped.
+    yield* Effect.scoped(
+      fs.open(path.dirname(filePath), { flag: "r" }).pipe(Effect.flatMap((folder) => folder.sync)),
+    ).pipe(Effect.ignore);
+  });
   return { load, save } satisfies HeldWakesStore;
 });
 

@@ -6,6 +6,7 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   EventId,
   NodeId,
@@ -62,6 +63,8 @@ interface World {
   asks: Array<SlotGate.SlotAcquireInput>;
   /** Keys that left the gate's line. */
   left: Array<string>;
+  /** Slots given back at once: their dispatch started nothing. */
+  unused: number;
   /** The parent: idle, gone (archived), or not readable now. */
   parent: "idle" | "gone" | "unreadable";
   requestStatus: "pending" | "resolved";
@@ -75,6 +78,7 @@ const newWorld = (free: number): World => ({
   free,
   asks: [],
   left: [],
+  unused: 0,
   parent: "idle",
   requestStatus: "pending",
   taskStatus: "running",
@@ -97,7 +101,10 @@ const gateOf = (world: World) =>
         return { type: "allow", token: world.asks.length };
       }),
     started: () => Effect.void,
-    release: () => Effect.void,
+    release: (_token, options) =>
+      Effect.sync(() => {
+        if (options?.unused === true) world.unused += 1;
+      }),
     leave: (keys) => Effect.sync(() => world.left.push(...keys)),
   });
 
@@ -412,8 +419,12 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
       change: (world: World) => (world.requestStatus = "resolved"),
     },
     { name: "its task ended", change: (world: World) => (world.taskStatus = "completed") },
-    { name: "the parent was archived", change: (world: World) => (world.parent = "gone") },
-  ])("$name while it waited: it leaves the file and is never sent", ({ change }) =>
+    {
+      name: "the parent was archived",
+      change: (world: World) => (world.parent = "gone"),
+      log: "dropped: its thread is archived or deleted",
+    },
+  ])("$name while it waited: it leaves the file and is never sent", ({ change, log }) =>
     Effect.gen(function* () {
       const dir = yield* tempDir;
       const world = newWorld(0);
@@ -427,6 +438,11 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
         assert.include(world.left, QUESTION_PLACE.key);
         yield* TestClock.adjust("1 minute");
         assert.deepStrictEqual(wakes(world), []);
+        if (log !== undefined)
+          assert.lengthOf(
+            world.logs.filter((line) => line.includes(log)),
+            1,
+          );
       }).pipe(Effect.provide(server(world, dir)), Effect.scoped);
     }).pipe(Effect.scoped),
   );
@@ -524,7 +540,7 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
                 world.sent.push(command);
                 return { sequence: world.sent.length, storedEvents: [] };
               }),
-          } as never,
+          } as unknown as Orchestrator.OrchestratorV2["Service"],
           gate: Option.some({
             ...gate,
             acquire: (input) =>
@@ -661,7 +677,9 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
         let readable = false;
         const saves: Array<ReadonlyArray<string>> = [];
         const slots = yield* WorkerWakeSlots.makeWorkerWakeSlots({
-          orchestrator: { dispatch: () => Effect.die("unused") } as never,
+          orchestrator: {
+            dispatch: () => Effect.die("unused"),
+          } as unknown as Orchestrator.OrchestratorV2["Service"],
           gate: Option.some(yield* SlotGate.SlotGate.pipe(Effect.provide(gateOf(world)))),
           threadOf: () => Effect.succeed({ instanceId: ProviderInstanceId.make("claudeAgent") }),
           questionOpen: () => Effect.succeed(true),
@@ -754,6 +772,176 @@ describe("a delegated task's question to an idle parent takes an agent slot", ()
       assert.strictEqual(slots.orchestrator, inner);
     }),
   );
+});
+
+describe("a route's messages: held until a slot frees, each outcome told apart", () => {
+  type Message = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
+  const message = (name: string, threadId = PARENT) =>
+    ({
+      type: "message.dispatch",
+      commandId: `notify:${name}`,
+      messageId: `message:${name}`,
+      threadId,
+    }) as never as Message;
+  const names = (commands: ReadonlyArray<{ readonly commandId: string }>) =>
+    commands.map((command) => command.commandId.slice("notify:".length));
+
+  /** The holder over a store in memory. `failures`: what the next dispatches fail with, in order. */
+  const holder = (world: World, options: { readonly max?: number } = {}) =>
+    Effect.gen(function* () {
+      const state = {
+        disk: [] as ReadonlyArray<Message>,
+        readable: true,
+        writable: true,
+        failures: [] as Array<Orchestrator.OrchestratorV2Error>,
+        tries: 0,
+      };
+      const slots = yield* WorkerWakeSlots.makeWorkerWakeSlots({
+        orchestrator: {
+          dispatch: (command: OrchestrationV2ServerCommand) =>
+            Effect.suspend(() => {
+              state.tries += 1;
+              const failure = state.failures.shift();
+              if (failure !== undefined) return Effect.fail(failure);
+              world.sent.push(command);
+              return Effect.succeed({ sequence: world.sent.length, storedEvents: [] });
+            }),
+        },
+        gate: Option.some(yield* SlotGate.SlotGate.pipe(Effect.provide(gateOf(world)))),
+        threadOf: () => Effect.succeed({ instanceId: ProviderInstanceId.make("claudeAgent") }),
+        questionOpen: () => Effect.succeed(true),
+        compactionDue: () => Effect.succeed(false),
+        holds: () => true,
+        kind: "notify message",
+        ...(options.max === undefined ? {} : { refusesUnsaved: { max: options.max } }),
+        store: {
+          load: Effect.suspend(() =>
+            state.readable
+              ? Effect.succeed(state.disk)
+              : Effect.fail(diskError("PermissionDenied", "readFileString", "held")),
+          ),
+          save: (held) =>
+            Effect.suspend(() => {
+              if (!state.writable)
+                return Effect.fail(diskError("PermissionDenied", "open", "held"));
+              state.disk = held;
+              return Effect.void;
+            }),
+        },
+      });
+      const send = (name: string, threadId?: ThreadId) =>
+        slots.send(message(name, threadId)).pipe(Effect.map((outcome) => outcome.type));
+      return { state, slots, send };
+    });
+  const down = () => new Orchestrator.OrchestratorProjectionError({ threadId: PARENT });
+
+  it.effect("a failed send keeps it on disk, tried again later, before the newer ones", () => {
+    const world = newWorld(0);
+    return Effect.gen(function* () {
+      const { state, slots, send } = yield* holder(world, { max: 10 });
+      assert.strictEqual(yield* send("d1"), "held");
+      assert.strictEqual(yield* send("d2"), "held");
+      assert.strictEqual(yield* send("other", CHILD), "held");
+      world.free = 99;
+      state.failures.push(down());
+      yield* slots.retry;
+      // d2 waits behind d1; another thread's message does not.
+      assert.deepStrictEqual(names(world.sent), ["other"]);
+      assert.deepStrictEqual(names(state.disk), ["d1", "d2"]);
+      // A slot is free, but a new one goes behind those held.
+      assert.strictEqual(yield* send("d3"), "held");
+      state.failures.push(down());
+      yield* TestClock.adjust("5 seconds");
+      yield* slots.retry;
+      // Failed twice: the next try is 10 s on, not at every pass.
+      const tries = state.tries;
+      yield* TestClock.adjust("5 seconds");
+      yield* slots.retry;
+      assert.strictEqual(state.tries, tries);
+      assert.deepStrictEqual(names(state.disk), ["d1", "d2", "d3"]);
+      yield* TestClock.adjust("5 seconds");
+      yield* slots.retry;
+      yield* slots.retry;
+      assert.deepStrictEqual(names(world.sent), ["other", "d1", "d2", "d3"]);
+      assert.deepStrictEqual(state.disk, []);
+      assert.lengthOf(
+        world.logs.filter((log) => log.includes("failed: kept, tried again")),
+        2,
+      );
+    }).pipe(Effect.provide(logsOf(world)));
+  });
+
+  it.effect(
+    "a send rejected for good ends with a log line and takes no slot; the next goes",
+    () => {
+      const world = newWorld(0);
+      return Effect.gen(function* () {
+        const { state, slots, send } = yield* holder(world, { max: 10 });
+        yield* send("d1");
+        yield* send("d2");
+        world.free = 99;
+        state.failures.push(
+          new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+            commandId: CommandId.make("notify:d1"),
+            commandType: "message.dispatch",
+            detail: "the thread moved",
+          }),
+        );
+        yield* slots.retry;
+        assert.deepStrictEqual(names(world.sent), ["d2"]);
+        assert.deepStrictEqual(state.disk, []);
+        assert.strictEqual(world.unused, 1);
+        assert.isTrue(
+          world.logs.some((log) => log.includes("rejected for good") && log.includes("notify:d1")),
+        );
+      }).pipe(Effect.provide(logsOf(world)));
+    },
+  );
+
+  it.effect("not saved (write fails, file unread, or full): told so, let go, the held stay", () => {
+    const world = newWorld(0);
+    return Effect.gen(function* () {
+      const { state, slots, send } = yield* holder(world, { max: 2 });
+      state.writable = false;
+      assert.strictEqual(yield* send("d1"), "not_saved");
+      assert.deepStrictEqual(slots.held(), []);
+      state.writable = true;
+      assert.strictEqual(yield* send("d1"), "held");
+      assert.strictEqual(yield* send("d2"), "held");
+      assert.strictEqual(yield* send("d3"), "not_saved");
+      assert.isTrue(world.logs.some((log) => log.includes("dropped: 2 are held already")));
+      // One held already is not counted again.
+      assert.strictEqual(yield* send("d2"), "held");
+      assert.deepStrictEqual(names(slots.held()), ["d1", "d2"]);
+      assert.deepStrictEqual(names(state.disk), ["d1", "d2"]);
+      // Sent, but its removal is not written: written at the next pass, nothing sent again.
+      world.free = 99;
+      state.writable = false;
+      yield* slots.retry;
+      assert.deepStrictEqual(names(state.disk), ["d1", "d2"]);
+      state.writable = true;
+      yield* slots.retry;
+      assert.deepStrictEqual(state.disk, []);
+      assert.deepStrictEqual(names(world.sent), ["d1", "d2"]);
+      // With a slot a failed send is told as that, and not held.
+      state.failures.push(down());
+      assert.strictEqual(yield* send("d4"), "send_failed");
+      assert.deepStrictEqual(slots.held(), []);
+    }).pipe(Effect.provide(logsOf(world)));
+  });
+
+  it.effect("a caller that cannot be told: an unsaved one stays in memory, written later", () => {
+    const world = newWorld(0);
+    return Effect.gen(function* () {
+      const { state, slots, send } = yield* holder(world);
+      state.writable = false;
+      assert.strictEqual(yield* send("d1"), "not_saved");
+      assert.deepStrictEqual(names(slots.held()), ["d1"]);
+      state.writable = true;
+      yield* slots.retry;
+      assert.deepStrictEqual(names(state.disk), ["d1"]);
+    }).pipe(Effect.provide(logsOf(world)));
+  });
 });
 
 /**
