@@ -1,0 +1,5 @@
+- Change: `t3_mcp_server_update` keeps a stored MCP secret only when its URL, command, args, other env entries and OAuth issuer pin stay the same.
+- Why: An agent could point a server elsewhere and keep a secret it never saw, which then went along.
+- Setting: none
+- Default: always
+- PR: [#1955](https://github.com/scuttletoby/t3code/pull/1955)
