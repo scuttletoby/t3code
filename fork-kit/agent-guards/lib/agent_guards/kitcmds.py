@@ -508,8 +508,10 @@ the fork checks ran, no test did: run it again later).
 --push: the step before every push (docs/fork/agent-rules.md), the cheap checks CI would otherwise fail: it fetches
 REF first when it is a remote branch (origin/main; a failed fetch fails), then checks the committed changes only
 (what the push sends): vp fmt --check (it writes nothing), vp lint and the fork checks; no tests. A checked file with
-uncommitted changes fails (fmt and lint read the working tree). For a stacked pull request, --base its base branch.
-Exit 1: CI would be red, do not push."""
+uncommitted changes fails (fmt and lint read the working tree). Then, where REF has a check record config
+(.github/fork-check-record.json), each `fast` part the commits reach (REF's check_record.py affected --fast, the
+digests CI uses; no answer: every fast part) runs its command from the checkout's top. For a stacked pull request,
+--base its base branch. Exit 1: CI would be red, do not push."""
 
 # The fork checks fork-checks.yml runs on every pull request (37 of 40 "Fork checks" reds were one of these): every
 # step of REF's workflow whose run: line is `node .github/scripts/fork-NAME[-check].cjs WORDS` (the workflow is the
@@ -616,6 +618,67 @@ def fork_checks(prog, top, base):
         return failed
     finally:
         shutil.rmtree(tmp, True)
+
+
+# --push also runs the `fast` parts of the check record config (fork-ci check-record, #1858) that the commits reach:
+# `check_record.py affected --fast`, REF's copy, by the digests CI uses. Advice only (CI never trusts a local result);
+# anything unclear (no answer from affected) runs every fast part.
+CHECK_RECORD_CONFIG = '.github/fork-check-record.json'
+CHECK_RECORD_SCRIPTS = ('fork-ci/actions/check-record/check_record.py', 'fork-ci/actions/git-clean/git_clean.py')
+
+
+def record_fast_parts(prog, top, base):
+    """Runs the fast parts REF's check record config names that the commits from the merge-base to HEAD reach;
+    returns the failed ones. Nothing when REF has no config."""
+    config = _show(top, base, CHECK_RECORD_CONFIG)
+    if config is None:
+        return []
+    tmp = tempfile.mkdtemp(prefix='fork-precheck-record-')
+    try:
+        for f in CHECK_RECORD_SCRIPTS:
+            text = _show(top, base, f)
+            if text is None:
+                _say(prog, f'check record FAILED: {f} is not in {base}: its fast parts cannot be found', err=True)
+                return ['check record (not runnable)']
+            os.makedirs(os.path.join(tmp, os.path.dirname(f)), exist_ok=True)
+            with open(os.path.join(tmp, f), 'w') as fh:
+                fh.write(text)
+        code, out, err = _run([sys.executable, '-I', '-B', os.path.join(tmp, CHECK_RECORD_SCRIPTS[0]), '--repo', top,
+                               'affected', '--config', CHECK_RECORD_CONFIG, '--base', base, '--fast'], timeout=300)
+        if code == 0:
+            parts = [tuple(line.split('\t', 1)) if '\t' in line else (line, '') for line in out.splitlines() if line]
+        else:
+            try:
+                cfg = json.loads(config)
+                parts = [(n, p.get('command', '')) for n, p in cfg['parts'].items() if p.get('fast')]
+            except (ValueError, TypeError, KeyError, AttributeError):
+                _say(prog, f'check record FAILED: {CHECK_RECORD_CONFIG} in {base} is not readable', err=True)
+                return ['check record (config unreadable)']
+            why = (err.strip().splitlines() or [f'exit {code}'])[-1][:200]
+            _say(prog, f'note: check record: no answer from affected ({why}): every fast part runs')
+    finally:
+        shutil.rmtree(tmp, True)
+    if not parts:
+        _say(prog, 'check record: the commits reach no fast part')
+    failed = []
+    for name, command in parts:
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            argv = []
+        if not argv:
+            _say(prog, f'check record part {name} FAILED: no command in {CHECK_RECORD_CONFIG}', err=True)
+            failed.append(f'check record part {name} (no command)')
+            continue
+        _say(prog, f'check record part {name}: {command}')
+        code, out, err = _run_check(prog, f'{name} part', argv, top)
+        if code != 0:
+            lines = [ln for ln in (err + out).splitlines() if ln.strip()] or [f'exit {code}, no output']
+            _say(prog, f'check record part {name} FAILED (exit {code}):', err=True)
+            for ln in lines[-FORK_CHECK_LINES:]:
+                print(f'  {ln}', file=sys.stderr)
+            failed.append(f'check record part {name} (exit {code})')
+    return failed
 
 
 def changed_files(top, base, committed=False):
@@ -789,6 +852,10 @@ def precheck(argv):
         if not push and code == 0 and dirty.strip():
             _say(prog, 'note: uncommitted changes are not in the fork checks (they read commits, as CI does)')
         failed += fork_checks(prog, top, base)
+    record = push and _show(top, base, CHECK_RECORD_CONFIG) is not None
+    if record:
+        _say(prog, f'check record: the fast parts the commits reach ({CHECK_RECORD_CONFIG} at {base})')
+        failed += record_fast_parts(prog, top, base)
     tests = touched_tests(top, files) if tests_on else []
     if tests:
         gate = shutil.which('t3-capacity')
@@ -832,7 +899,8 @@ def precheck(argv):
     if failed:
         _say(prog, 'FAILED: ' + '; '.join(failed))
         return 1
-    done = ('fmt check' if push else 'fmt') + ', lint' + (', fork checks' if fork_on else '')
+    done = ('fmt check' if push else 'fmt') + ', lint' + (', fork checks' if fork_on else '') + (
+        ', check record fast parts' if record else '')
     _say(prog, f'OK: {done}' + (f' and {len(tests)} test file(s)' if tests else ''))
     return 0
 

@@ -576,8 +576,10 @@ Pipelines agents used to rebuild each time, several turns each, as one command (
   from a checkout without the kit installed (`fork-kit/agent-guards/bin/fork-precheck --push`): it fetches the base
   when it is a remote branch (a failed fetch fails), then checks only the committed files (what the push sends) with
   `vp fmt --check` (it writes nothing) and `vp lint`, and runs the fork checks; no tests, so no capacity check. A
-  checked file with uncommitted changes fails: fmt and lint read the disk, not the commit. A stacked PR: `--base` its
-  base branch. Exit 1 means CI would be red on one of these.
+  checked file with uncommitted changes fails: fmt and lint read the disk, not the commit. Where the base has a check
+  record config (`.github/fork-check-record.json`, #1858), it then runs each `fast` part the commits reach (the base's
+  `check_record.py affected --fast`, by the digests CI uses; no answer: every fast part) with its command. A stacked
+  PR: `--base` its base branch. Exit 1 means CI would be red on one of these.
 - `fork-quickfix <pr> fmt`: for a formatting red, `vp fmt` on the files the pull request changes against its base, one
   commit of them (`--trailer LINE` adds a line at its end, e.g. a co-author) and a plain fast-forward push to the pull
   request's branch (never forced; `--no-push` stops after the commit). Only an open pull request whose branch is in the

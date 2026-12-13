@@ -407,22 +407,28 @@ def age_problem(created_at, cfg, now_s):
 
 
 def fork_point(repo, base, head):
-    """The newest commit of the base branch that `head` contains: the merge base while the pull request is open. Once it
-    has landed, the plain merge base is `head` itself, which would compare the head with itself; so only the base's
-    first parents count, what the branch was before and after each merge. None: `head` contains no such commit."""
+    """(the newest commit of the base branch that `head` contains, None) or (None, why). That commit is the merge base
+    while the pull request is open. Once it has landed, the plain merge base is `head` itself, which would compare the
+    head with itself; so only the base's first parents count, what the branch was before and after each merge. A head
+    that is itself one of those first parents (main moved onto the pull request's own commits by a fast-forward) says
+    nothing about where its commits began: no answer, so the record is not trusted."""
     newer = git(repo, 'rev-list', '--first-parent', '--topo-order', base, '--not', head).decode().split()
-    if not newer:
-        return base
-    return next(iter(parents(repo, newer[-1])), None)
+    fork = next(iter(parents(repo, newer[-1])), None) if newer else commit_of(repo, base)
+    if fork is None:
+        return None, f'the pull request head {head[:12]} contains no commit of the base branch'
+    if fork == head:
+        return None, (f'the pull request head {head[:12]} is itself a commit of the base branch (a fast-forward '
+                      'landing): where its commits left the base is unknown')
+    return fork, None
 
 
 def head_problem(repo, cfg, config, base, head):
     """Why the pull request run of `head` (GitHub's head_sha) may have had a record writer of its own, or None. The
     record's `tested` is that writer's word, so it may name a clean commit: the head is compared with where it left the
     base, and neither of the two comes from the record."""
-    fork = fork_point(repo, base, head)
+    fork, why = fork_point(repo, base, head)
     if fork is None:
-        return f'the pull request head {head[:12]} contains no commit of the base branch'
+        return why
     if producer_digest(cfg, config, tree_files(repo, head)) != producer_digest(cfg, config, tree_files(repo, fork)):
         return (f'the pull request changes the workflow or the files that write records ({head[:12]} against '
                 f'{fork[:12]}, where it left the base)')
@@ -587,7 +593,7 @@ def cmd_compare(a, _repo):
         check_record_shape(sel)
         check_record_shape(full)
     except Unsure as e:
-        print(f'check_record compare: {e}', file=sys.stderr)
+        print(f'check_record compare: {one_line(e)}', file=sys.stderr)
         return 2
     if sel.get('tree') != full.get('tree'):
         print('check_record compare: the two records tested different trees', file=sys.stderr)
@@ -596,8 +602,9 @@ def cmd_compare(a, _repo):
                      or 'reused_from' in p or p.get('result') not in ('success', 'failure'))
     partial += sorted(set(sel['parts']) - set(full['parts']))
     if partial or not full['parts']:
-        print('check_record compare: the full record is no full run (selected, reused, cancelled, skipped or missing '
-              f'parts: {", ".join(partial) or "all"})', file=sys.stderr)
+        # part names come from the records: one line, so a name cannot start a log line (an annotation) of its own
+        print(one_line('check_record compare: the full record is no full run (selected, reused, cancelled, skipped or '
+                       f'missing parts: {", ".join(partial) or "all"})'), file=sys.stderr)
         return 2
     failed = {n for n, p in sel['parts'].items() if isinstance(p, dict) and p.get('result') == 'failure'}
     missed = sorted(n for n, p in full['parts'].items() if p.get('result') == 'failure' and n not in failed)
