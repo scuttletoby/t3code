@@ -132,11 +132,13 @@ its scope as a job).
   more when the command ends; the highest sample of every run (or, when higher, its need from the kernel's
   `memory.peak`) goes into the kind's history (`peaks.json`, last 20 runs), failed and OOM-killed runs too (they
   often peak highest). The reservation is the highest of those peaks x 1.15, rounded up to 128 MB, never below the
-  start value, at most 4x it, and a learned value at most the budget minus `vmReserveMb`. That last cap keeps one
-  run that leaked (and hit the slice's `memory.high`) from learning a value at or above the budget, which could then
-  only run while the slice is near empty and so never while plain `heavy` jobs run: the kind would give up with 76
-  again and again and never record a lower peak. It is the one case where the reservation can be below a real peak;
-  the slice's `memory.high`/`memory.max` still catch a real overrun. A start value above the budget stays as set.
+  start value, at most the capacity rule's `learnedBounds.maxPercent` of it (400 %: 4x; `heavy` says when this
+  clips a run's value, pass `--mb` then), and a learned value at most the budget minus `vmReserveMb`. That last cap
+  keeps one run that leaked (and hit the slice's `memory.high`) from learning a value at or above the budget, which
+  could then only run while the slice is near empty and so never while plain `heavy` jobs run: the kind would give
+  up with 76 again and again and never record a lower peak. It is the one case where the reservation can be below a
+  real peak; the slice's `memory.high`/`memory.max` still catch a real overrun. A start value above the budget stays
+  as set.
   Kinds and start values are project facts: they live in the project's config, which passes them as
   `--kind`/`--mb`; without `--mb` the shared rule's figure holds, so a light job does not hold 3072 MB (which
   `heavy facts` and `t3-capacity` count as its floor).
@@ -155,7 +157,7 @@ its scope as a job).
   to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
   kernel's `memory.peak` (its high-water mark, so a spike between two samples counts), at least the highest sample.
   Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
-  x 1.15, rounded up to 128 MB, **below the start value too**, with the same 4x and budget caps; a new step, or one
+  x 1.15, rounded up to 128 MB, **below the start value too**, with the same `maxPercent` and budget caps; a new step, or one
   with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
   older kernel, a `HEAVY_KEEP=1` job), gets the kind's reservation as its first-run default. Those runs still raise a
   step. A step that peaked at 300 MB then reserves 384 MB and starts at once in 970 MB of room, where the shared
@@ -166,7 +168,7 @@ its scope as a job).
   - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
     cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
     case its own `--step` (for example `build:cold`).
-  - A step that has learned a value ignores a later, higher `--mb` (that only moves its 4x cap). To start
+  - A step that has learned a value ignores a later, higher `--mb` (that only moves its `maxPercent` cap). To start
     one step over (after an out-of-memory kill, or a raised start value), give it a new `--step` key (`engine:2`):
     it starts from the kind's value again, and the old key ages out of the 200.
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
