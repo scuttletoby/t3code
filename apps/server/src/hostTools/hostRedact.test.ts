@@ -12,6 +12,7 @@ describe("redactTokenShapes", () => {
     [join("key sk", "-ant-api03-abcdefghijk"), "key [redacted]"],
     [join("ey", "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"), "[redacted]"],
     [join("Authorization: Bearer ", "abcdefghijklmnop1234"), "Authorization: Bearer [redacted]"],
+    ["Authorization: Basic Ym90OnB3MTIzNDU2 ok", "Authorization: Basic [redacted] ok"],
     [join("https://me:", "hunter2@git.example/repo"), "https://[redacted]git.example/repo"],
     [`${pem("BEGIN")}\nMIIEv\n${pem("END")}\nok`, "[redacted]\nok"],
     [`${pem("BEGIN")}\nMIIEv`, "[redacted]"],
