@@ -225,12 +225,11 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     if (message.type !== "assistant" || message.parent_tool_use_id !== null) return Effect.void;
     const reported = message.message.model;
     const known = typeof reported === "string" && reported !== "<synthetic>";
-    // A reply that replaces earlier ones is the refusal fallback's retry, even from Claude Code's
-    // silent path, which sends no refusal frame at all.
-    if ((message.supersedes?.length ?? 0) > 0) {
-      refusedProcesses.add(live);
-      if (!refused.has(context)) refused.set(context, { model: requested });
-    }
+    // A reply that replaces earlier ones may be the refusal fallback's retry, even from Claude
+    // Code's silent path, which sends no refusal frame at all, so its model is compared below. It
+    // is not a refusal by itself: Claude Code also supersedes a dropped reply (such as one whose
+    // tool call could not be parsed) with a same-model retry, and that run completes.
+    if ((message.supersedes?.length ?? 0) > 0) refusedProcesses.add(live);
     if (message.message.stop_reason === "refusal") {
       refusedProcesses.add(live);
       if (!refused.has(context)) refused.set(context, { model: known ? reported : requested });

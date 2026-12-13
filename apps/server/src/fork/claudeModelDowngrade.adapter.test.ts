@@ -362,10 +362,6 @@ describe("Claude model downgrade refusal", () => {
   it.effect.each([
     { name: "a no-fallback refusal notice", refusal: noFallbackNotice, category: "cyber" },
     { name: "a reply that stopped on refusal", refusal: reply("<synthetic>", "refusal") },
-    {
-      name: "a reply that supersedes earlier ones",
-      refusal: reply("claude-sonnet-4-6", "end_turn", { supersedes: [nextUuid()] }),
-    },
   ])("blocks the run on $name", ({ refusal, category }) =>
     Effect.gen(function* () {
       const run = yield* runTurns([{ frames: [refusal] }]);
@@ -373,6 +369,17 @@ describe("Claude model downgrade refusal", () => {
       assert.equal(failure?.code, "model_refused");
       assert.include(failure?.message, "claude-sonnet-4-6");
       if (category !== undefined) assert.include(failure?.message, category);
+    }),
+  );
+
+  // Claude Code retries a reply whose tool call could not be parsed on the same model, and the
+  // retry supersedes the dropped reply: that is no refusal.
+  it.effect("completes a run whose same-model reply supersedes a dropped one", () =>
+    Effect.gen(function* () {
+      const run = yield* runTurns([
+        { frames: [reply("claude-sonnet-4-6", "end_turn", { supersedes: [nextUuid()] })] },
+      ]);
+      assert.equal(run.settled[0]?.status, "completed");
     }),
   );
 });
