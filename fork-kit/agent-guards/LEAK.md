@@ -109,10 +109,12 @@ names it as a problem, and a refusal says to move to `privateRepos`.
 Where a post goes, and when the guard is sure:
 
 - `gh` with `-R`/`--repo` (`OWNER/NAME`, `github.com/OWNER/NAME` or a GitHub URL; also `-ROWNER/NAME`,
-  `-R=OWNER/NAME`; `.git` at the end is taken off), or naming its PR or issue by URL
-  (`gh pr comment https://github.com/OWNER/NAME/pull/1`): those repos, every one of them counting. A URL inside the
-  posted text names none. Another host (`-R ghe.example.com/o/x`), an `-R` inside a group of short options
-  (`-wR o/x`), or one right after an option that may take it as its value: not known;
+  `-R=OWNER/NAME`, before or after the subcommand; `.git` at the end is taken off), or naming its PR or issue by URL
+  (`gh pr comment https://github.com/OWNER/NAME/pull/1`): those repos, every one of them counting.
+  `gh issue develop --branch-repo` counts on top: the issue's own repo (`-R`, the URL, else the base repo below)
+  gets the branch name too. A URL inside the posted text names none. Another host (`-R ghe.example.com/o/x`), an
+  `-R` inside a group of short options (`-wR o/x`), one right after an option that may take it as its value (`-d` in
+  `gh label create`), or a brace bash expands (`{-Ro/x,}`): not known;
 - `gh api repos/OWNER/NAME/...` (or `https://api.github.com/repos/...`): that repo; it wins over `GH_REPO`, as in gh;
 - the base repo, for a gh post with neither, and for `{owner}`/`{repo}` in a `gh api` endpoint: `GH_REPO=x` right
   before `gh` with no wrapper between (`env -i`, `env -u GH_REPO` and `sudo` drop it: not known); else the folder's
@@ -128,7 +130,7 @@ Where a post goes, and when the guard is sure:
 - not known at all: `GH_HOST` set anywhere, an alias or extension (`gh pc 1 -b ...`), a word gh may read from a
   variable (`$R`, `"$@"`) other than an option's value, `xargs`, a post run by `ssh HOST`, `wsl -e` or
   `find -exec` (another machine's folder and config), another endpoint (`graphql`, `user/...`), `--hostname`,
-  `gh gist`, `gh repo`;
+  `gh gist`, `gh repo`, `gh copilot`, `gh extension`;
 - `git push`: the remote's URLs as git rewrites them (all the same plain GitHub repo), or a URL given to it with no
   url rewrite set. A push is plainer than a gh post: a sticky `cd DIR &&`, `env NAME=value`, and steps that leave
   git alone (`git add`, `git status`, a build or test command, a file named `config/x.yml`, a message with
