@@ -28,13 +28,14 @@
     "yield* DelegatedCacheTtl.follow(queryOptions, turnInput, resolveSubagentPromptCacheTtl); // Fork: remote delegates' cache TTL"
   ],
   "announced": {
-    "since": "2026-12-12",
+    "since": "2026-12-13",
     "added": [
       "import * as RoleQuestionSeat from \"../../fork/roleQuestionSeat.ts\"; // Fork: role-thread questions",
       "const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions",
       "const kept = yield* roleQuestions.claude(context, callbackOptions, toolInput); // Fork: role-thread questions",
       "if (kept !== null) return kept; // Fork: role-thread questions",
-      "...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads"
+      "...ClaudeMcpProfile.threadRoleEnv(input.threadId), // Fork: overseer threads",
+      "const downgrades = yield* Downgrade.make(() => modelCatalog, failStalledTurn, activeTurn); // Fork: no model downgrade"
     ]
   }
 }
