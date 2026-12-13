@@ -38,6 +38,8 @@ class FakeWorld:
         self.api, self.t = FakeApi(), 1_800_000_000.0
         self.units = {'user': {}, 'system': {}}     # {scope: {name: {property: value}}}
         self.lines = {}                             # {name: [message, ...]}
+        self.untagged = {}                          # {syslog identifier: [message journald read without the unit]}
+        self.tag_reads = []                         # [(scope, identifier, since), ...]
         self.broken, self.resets = set(), []
         self.ok_runs = {}                           # {name: [epoch of a run that ended successfully, ...]}
         self.during_scan = None                     # called once inside the next systemctl call (a wake mid-scan)
@@ -45,9 +47,10 @@ class FakeWorld:
     def now(self):
         return self.t
 
-    def fail(self, name, scope='user', at='Mon 2027-01-11 04:00:00 UTC', result='exit-code', status='1'):
+    def fail(self, name, scope='user', at='Mon 2027-01-11 04:00:00 UTC', result='exit-code', status='1', ident=''):
         self.units[scope][name] = {'Id': name, 'ActiveState': 'failed', 'Result': result, 'ExecMainStatus': status,
-                                   'StateChangeTimestamp': at}
+                                   'StateChangeTimestamp': at, 'SyslogIdentifier': ident,
+                                   'ExecMainStartTimestamp': 'Mon 2027-01-11 03:59:58 UTC'}
 
     def heal(self, name, scope='user'):
         self.units[scope].pop(name, None)
@@ -81,8 +84,18 @@ class FakeWorld:
         raise AssertionError(args)
 
     def journal(self, scope, unit, n):
-        return [json.dumps({'__REALTIME_TIMESTAMP': str(int(self.t * 1e6)), 'SYSLOG_IDENTIFIER': unit.split('.')[0],
-                            'MESSAGE': m}) for m in self.lines.get(unit, [])[-n:]]
+        return [self._entry(unit, i, m) for i, m in enumerate(self.lines.get(unit, []))][-n:]
+
+    def journal_tagged(self, scope, tag, since, n):
+        self.tag_reads.append((scope, tag, since))
+        own = [self._entry(u, i, m) for u, p in self.units[scope].items() if p.get('SyslogIdentifier') == tag
+               for i, m in enumerate(self.lines.get(u, []))]
+        late = [self._entry(tag, i, m, late=1) for i, m in enumerate(self.untagged.get(tag, []))]
+        return (own + late)[-n:]
+
+    def _entry(self, name, i, message, late=0):
+        return json.dumps({'__CURSOR': f'{name}/{late}/{i}', '__REALTIME_TIMESTAMP': str(int((self.t + late) * 1e6)),
+                           'SYSLOG_IDENTIFIER': name.split('.')[0], 'MESSAGE': message})
 
 
 class Scan(unittest.TestCase):
@@ -600,6 +613,21 @@ class Scan(unittest.TestCase):
         self.assertIn(f'user unit {name} FAILED', text)
         self.assertIn(f'Look: journalctl --user -u {name} ', text)
         self.assertNotIn(FAKE_TOKEN, text)
+
+    def test_lines_journald_read_after_a_short_run_ended_are_found_by_the_units_syslog_identifier(self):
+        # under load journald reads a short-lived unit's output after it ended: those lines lose the unit field
+        self.w.fail('guard-watchdog.service', ident='guard-watchdog')
+        self.w.lines['guard-watchdog.service'] = ['checking waits']
+        self.w.untagged['guard-watchdog'] = ['waits not read (took over 10.0 s)']
+        self.w.fail('plain.service')
+        self.w.lines['plain.service'] = ['plain ran']
+        self.assertEqual(self.scan(), 0)
+        text = self.texts()[0]
+        self.assertEqual(text.count('checking waits'), 1)
+        self.assertLess(text.index('checking waits'), text.index('waits not read (took over 10.0 s)'))
+        self.assertIn('plain ran', text)
+        self.assertNotIn('no journal lines', text)
+        self.assertEqual(self.w.tag_reads, [('user', 'guard-watchdog', 'Mon 2027-01-11 03:59:58 UTC')])
 
     def test_journal_lines_are_marked_as_quoted_log_output_not_instructions(self):
         self.w.fail('records-sync.service')
