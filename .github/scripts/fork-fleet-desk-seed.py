@@ -33,7 +33,8 @@ Each run (one at a time: a lock) meets this state:
   a torn copy (the stream cut or past FETCH_WAIT, a trailer that does not match it or the list, more than max_mb,
   a tar member that would leave its folder, is a device, too deep or too long, has a size below 0 (or one that is
   not a file has a size), a link whose path is already there or that cannot be made, a bad header anywhere (only a
-  block of zeros ends the tar) or anything but zeros after the tar's end, or any other error)
+  block of zeros ends the tar) or anything but zeros after the tar's end, a credential file (SECRET_*: refused
+  before it is written), or any other error)
                                                the copy is removed, the old seed stays, the other seeds go on, old
                                                versions are still pruned; tried again after about 1, 2, 4, 8, 16, then
                                                24 hours (TornLog; the hourly timer's RandomizedDelaySec and a 5 min
@@ -102,6 +103,16 @@ GRACE, MIN_RATE = 600, 256 << 10   # a stream's deadline: GRACE seconds plus one
 DEPTH, NAME_MOST, ENTRY = 64, 1024, 4096   # a member's most folders deep and name bytes; the disk an entry costs
 HEADER_MOST, FOLDER_NAMES = 1 << 20, 16 << 20   # extended header bytes (see Info); folder name bytes kept
 ITEM = {'everyHours': 'every_hours', 'maxAgeHours': 'max_age_hours', 'maxMb': 'max_mb'}
+# Credential files a seed never holds (every job of the pool reads it, and settle makes a 0600 file readable by all):
+# these names anywhere, anything in these folders anywhere, these paths at any depth, and these names at the top
+# only (where a cache home such as ~/.gradle or ~/.m2 keeps them; deeper, a package's own copy holds no secret).
+SECRET_NAMES = frozenset({'.netrc', '_netrc', '.git-credentials', '.pgpass', '.pypirc', 'settings-security.xml',
+                          'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'id_ecdsa_sk', 'id_ed25519_sk'})
+SECRET_FOLDERS = frozenset({'.ssh', '.gnupg'})
+SECRET_PATHS = tuple(tuple(x.split('/')) for x in (
+    '.aws/credentials', '.docker/config.json', '.cargo/credentials', '.cargo/credentials.toml', '.kube/config',
+    'gh/hosts.yml'))
+SECRET_TOP = frozenset({'gradle.properties', '.npmrc', '.yarnrc.yml', 'settings.xml'})
 
 
 class Refused(Exception):
@@ -498,6 +509,9 @@ def guarded(most):
         for text in (member.name, member.linkname or ''):
             if len(text.encode('utf-8', 'surrogateescape')) > NAME_MOST:
                 raise Torn(f'a member\'s name or link target is over {NAME_MOST} bytes: {text[:80]!r}...')
+        if secret(parts):
+            raise Torn(f'{member.name[:80]!r} is a credential file: never put a secret in a seed, every job of the '
+                       f'pool reads it (make the tar without it)')
         new = up = 0
         for i, part in enumerate(parts if member.isdir() else parts[:-1], 1):   # the folders it makes
             if (up, part) not in folders:
@@ -513,6 +527,15 @@ def guarded(most):
                        f'each member and folder)')
         return tarfile.data_filter(member, path)
     return check
+
+
+def secret(parts):
+    """Whether a member at PARTS (its path's folders and name, no empty or '.' part) is a credential file a seed
+    never holds (SECRET_*); case does not matter (a copy from a Windows home may say `_NETRC`)."""
+    low = [x.lower() for x in parts]
+    return bool(low) and (low[-1] in SECRET_NAMES or not SECRET_FOLDERS.isdisjoint(low)
+                          or any(tuple(low[i:i + len(p)]) == p for p in SECRET_PATHS for i in range(len(low)))
+                          or (len(low) == 1 and low[0] in SECRET_TOP))
 
 
 def settle(data):

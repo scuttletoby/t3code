@@ -11,8 +11,17 @@ ran is enough here) needs nothing. One without:
 1. first seen now: recorded, nothing sent (GitHub's own run may still be on its way);
 2. seen less than graceMinutes ago: wait;
 3. else one workflow_dispatch on its branch with inputs ref=<the head's commit> and head=true (the workflow's head
-   run: it tests the run's own commit, where its checks land), at most maxPerPass a pass, the pull requests updated
-   last first. The head is recorded as sent before the call, so it is sent once.
+   run: it tests the run's own commit, where its checks land), at most maxPerPass a pass, the heads due longest
+   first (due in the same pass: the pull requests updated last first). The head is recorded as sent before the call,
+   so it is sent once.
+4. the run cap (#1858) comes last: before the first dispatch of a pass, two small runs-list calls count the runs the
+   repository started (every workflow, every event) in the last 10 minutes and the last hour (one count a repository
+   a tick: a second entry of it goes on with the first one's dispatches added). A pass dispatches only while both
+   stay under the entry's caps (maxRunsPer10Minutes, maxRunsPerHour); the other due heads are held for a later pass
+   (nothing recorded), so a burst of heads without a run (Actions turned back on after a block) cannot start a burst
+   of runs. The pass says how many are held and for how long the oldest is. A head held maxHoldMinutes is sent
+   although the cap is reached, one such head a pass, so a repository that stays busy cannot hold a head without
+   end. A failed count is an error about the whole entry: nothing is sent, it waits.
 
 A sent head whose run does not show within LOST_MINUTES is reported once ("lost", also through the alert channel)
 and not sent again: something else is wrong (a dispatch GitHub took and dropped, or a pass stopped between
@@ -45,6 +54,15 @@ PER_PASS = 3
 MAX_PER_PASS = 20
 MARK_DAYS = 7                   # a sent, lost or refused mark outlives its head's absence from a snapshot this long
 HEAD_TRIES = 3                  # a 422 about one commit (not PERMANENT, not ENTRY_WIDE): tries before it is refused
+# The run cap (#1858): a pass dispatches only while the repository has started fewer runs than these, counted over
+# every workflow and event (GitHub blocked the whole fork's Actions for its compute, not one workflow's).
+# The defaults leave a busy but normal hour alone (in this fork's two busiest days 9 of 10 ticks saw at most 23 runs in
+# 10 minutes and 110 in the hour, half of them at most 10 and 74) and stop a burst (52 in 10 minutes, 145 in an hour).
+RUNS_PER_10_MINUTES = 20
+RUNS_PER_HOUR = 100
+MAX_RUNS = 100                  # the most one runs-list page holds (github.LIST_LIMIT): gh-as cannot count further
+HOLD_MINUTES = 30               # a head held by the run cap this long is sent anyway (one such head a pass)
+MAX_HOLD_MINUTES = 24 * 60
 # The dispatch refusals that cannot change for that commit: its workflow file has no `head` input, or no
 # workflow_dispatch. Any other refusal (a 422 "Cannot trigger a 'workflow_dispatch' on a disabled workflow" while
 # the workflow is switched off, #517) waits and tries again.
@@ -163,12 +181,22 @@ def head_only(e):
     return e.status == 422 and not e.rate_limited and not any(p.search(str(e)) for p in ENTRY_WIDE)
 
 
+def run_count(entry, api, now, counts):
+    """[last 10 minutes, last hour]: the runs the repository started (every workflow, every event), from two small
+    runs-list calls the first time a tick asks; the caller adds its own dispatches to it."""
+    key = entry.repo.lower()
+    if key not in counts:
+        counts[key] = [api.runs_created(entry.repo, now - datetime.timedelta(minutes=m)) for m in (10, 60)]
+    return counts[key]
+
+
 def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, save=lambda: None,
-              limited=lambda e: None, alert=lambda text: None, budget_low=lambda: False):
+              limited=lambda e: None, alert=lambda text: None, budget_low=lambda: False, counts=None):
     """(result, message) for one heads entry; state['heads'][key] updated in place. save() writes the state (called
     before each dispatch, so a head is recorded as sent before it is sent); limited(e) on a rate limit (kick.py
     pauses the tick); alert(text) for a head that is lost or refused (once each); budget_low() true stops the
-    dispatches of this pass (the REST budget; kick.py then pauses)."""
+    dispatches of this pass (the REST budget; kick.py then pauses); `counts` is the tick's own dict of run
+    counts, shared by the entries of one repository (run_count)."""
     b = _bucket(state, entry.key)
     wait = waiting_until(b.get('retryAfter'), now)
     if wait is not None:
@@ -194,6 +222,7 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     b['sent'] = {k: v for k, v in b['sent'].items()
                  if k in current or (parse_time(v.get('at')) or keep_after) > keep_after}
     sent, lost, waiting, errors, tried, entry_error = [], [], 0, [], 0, False
+    due = []                    # (due since, head, its mark, its tries): no run, its grace or its own wait over
     for h in heads:
         if h.has_run:
             b['seen'].pop(h.sha, None)
@@ -202,9 +231,10 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         tries = 0
         if mark is not None and mark.get('result') == 'retry':
             # an earlier 422 about this commit alone: its own wait, then the next try (no new grace)
-            if waiting_until(mark.get('retryAfter'), now) is not None or tried >= entry.per_pass or budget_low():
+            if waiting_until(mark.get('retryAfter'), now) is not None:
                 waiting += 1
                 continue
+            since = min(parse_time(mark.get('retryAfter')) or now, now)
             tries = mark['tries'] if type(mark.get('tries')) is int and mark['tries'] > 0 else 1
         elif mark is not None:
             at = parse_time(mark.get('at'))
@@ -221,9 +251,34 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
                 b['seen'][h.sha] = iso(now)
                 waiting += 1
                 continue
-            if now - first < entry.grace or tried >= entry.per_pass or budget_low():
+            if now - first < entry.grace:
                 waiting += 1
                 continue
+            since = first + entry.grace
+        due.append((since, h, mark, tries))
+    due.sort(key=lambda d: d[0])        # the oldest first, so newer heads never take the room a held one waits for
+    runs, held, over = None, [], None   # the repository's run counts, when each held head fell due, one sent anyway
+    for since, h, mark, tries in due:
+        if tried >= entry.per_pass or budget_low():
+            waiting += 1
+            continue
+        if runs is None:
+            try:
+                runs = run_count(entry, api, now, {} if counts is None else counts)
+                found = tuple(runs)
+            except ApiError as e:
+                entry_error = True
+                fail(state, entry.key, now, str(e), backoff, most)
+                errors.append(f'run count: {e}')
+                if e.rate_limited:
+                    limited(e)
+                break
+        if runs[0] >= entry.runs_per_10 or runs[1] >= entry.runs_per_hour:
+            if tried or now - since < entry.max_hold:
+                held.append(since)
+                continue
+            over = f'{h.what} {h.sha[:12]}'     # held long enough: the one head this pass sends past the cap
+        runs[:] = runs[0] + 1, runs[1] + 1
         tried += 1
         b['sent'][h.sha] = {'at': iso(now), 'branch': h.branch, 'result': 'dispatched'}
         save()
@@ -270,6 +325,15 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         parts.append('workflow_dispatch sent for ' + ', '.join(sent))
     if waiting:
         parts.append(f'{waiting} without a run waiting (grace or {entry.per_pass} a pass)')
+    if held or over:
+        cap = (f'({found[0]} runs in the last 10 minutes, at most {entry.runs_per_10}; {found[1]} in the last hour, '
+               f'at most {entry.runs_per_hour})')
+        most_held = int(entry.max_hold.total_seconds() // 60)
+        if over:
+            parts.append(f'{over} tried although the run cap is reached {cap}: it was held {most_held} minutes or more')
+        if held:
+            parts.append(f'{len(held)} without a run held by the run cap {cap}, the oldest for '
+                         f'{int((now - min(held)).total_seconds() // 60)} minutes (after {most_held} one goes anyway)')
     if lost:
         parts.append('ALERT: dispatched but no run after '
                      f'{LOST_MINUTES} minutes (not sent again): ' + ', '.join(lost))

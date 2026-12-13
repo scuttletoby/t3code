@@ -395,7 +395,7 @@ type Loaded =
 
 /**
  * Fork (review rules): what a wait's `action` runs once its wake is in the thread (lens_start
- * {afterCi}). It runs before the delivery is written, so a restart in between runs it again: it
+ * {afterCi}), for a wait that passed or failed. It runs before the delivery is written, so a restart in between runs it again: it
  * must be idempotent. `run` answers null when it is done, or a problem to tell the thread.
  * `ready` false (the server is still starting): the message is held, nothing is sent.
  */
@@ -2116,9 +2116,12 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
         Effect.gen(function* () {
           if (!(yield* stillOn)) return null;
           // Fork (review rules): a wait whose `action` cannot run yet is held, never sent half.
-          // Only a wait that passed has anything to run; any other end is told in the wake itself.
+          // A wait that passed starts the lenses; a red one may, when it is red only on known
+          // flakes (fork/reviewRules/knownFlakes.ts). Any other end is told in the wake itself.
           const actions = group.waits.filter(
-            (wait) => wait.action !== undefined && wait.result?.outcome === "passed",
+            (wait) =>
+              wait.action !== undefined &&
+              (wait.result?.outcome === "passed" || wait.result?.outcome === "failed"),
           );
           if (actions.length > 0 && !(input.action !== undefined && (yield* input.action.ready))) {
             return [
