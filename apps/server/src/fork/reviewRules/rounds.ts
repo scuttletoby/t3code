@@ -2,7 +2,7 @@
  * Port of review_judge.judge_rounds (fork-ci/actions/pr-queue), held to the shared vectors. The problem texts match
  * the gate's word for word, so T3 and the check summary say the same thing.
  */
-import { lensKey } from "./lensComment.ts";
+import { hasMarker, lensKey } from "./lensComment.ts";
 import { fold, readFindings, type FindingKind } from "./findings.ts";
 import { ReviewPlanError, type ReviewBlock, type ReviewPlan } from "./plan.ts";
 import { byCodePoint, digitValue, repr, split, stripChars } from "./pyText.ts";
@@ -111,7 +111,9 @@ export function judgeRounds(
         );
         continue;
       }
-      const [said, section] = readFindings(body);
+      // a loose comment without the lens marker reads as reportProblem read it to hold the head (held): its title
+      // line and its `not safe to merge` prose are findings too, so an agent's override clears none of them
+      const [said, section] = readFindings(body, how === LOOSE && !hasMarker(body));
       for (const [kind, line] of said) found.push([key, kind, line]);
       if (how === REPORT && said.length === 0 && !section) {
         problems.push(
