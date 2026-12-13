@@ -1067,10 +1067,18 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(mb, 2048)
         self.assertIn('start value', how)
 
-    def test_learned_values_stay_at_most_four_times_the_start(self):
+    def test_learned_values_stay_at_most_the_rules_max_percent_of_the_start_and_say_so(self):
         hq = self.hq()
         hq.record_peak(self.q, 'huge', 100000)
         self.assertEqual(hq.reservation('huge', 768, self.host.state)[0], 3072)
+        rule = load_module('capacity_rule_q', os.path.join(KIT, 'lib', 'capacity_rule.py')).shipped_rule()
+        self.assertEqual(hq.learned_max_percent(), rule['learnedBounds']['maxPercent'])
+        with mock.patch.object(hq, 'learned_max_percent', return_value=250):
+            mb, how = self.q.reservation('huge', 768)
+        self.assertEqual(mb, 1920)
+        self.assertIn('capped at 250 % of the start value (1920 MB; pass --mb', how)
+        with mock.patch.object(hq.kit_load, 'load', side_effect=SyntaxError('half-copied kit')):
+            self.assertEqual(hq.learned_max_percent(), 400)
 
     def test_one_leaky_run_does_not_lock_its_kind_out(self):
         hq = self.hq()
@@ -1541,12 +1549,20 @@ class CommandLine(unittest.TestCase):
                                ('test', 512, 512), ('nosuch', 1024, 1024)):
             with self.subTest(kind=kind, mb=mb):
                 self.assertEqual(self.heavy.start_mb({'kind': kind, 'mb': mb}, hq), want)
-        self.assertEqual(hf.job_start_mb('test', 3072, rule={'kinds': {}})[0], 3072)
+        # a rule whose kind has no usable start cost (none, too small): the default, for that reason
+        for spec in ({'group': 'job'}, {'group': 'job', 'startMb': 32}):
+            rule = {'kinds': {'job-x': spec}, 'unknownKinds': {'job': 'job-x'}}
+            self.assertEqual(hf.job_start_mb('test', 3072, rule=rule),
+                             (3072, 'default (job-x has no start cost of its own)'))
         with mock.patch.object(hf.cr, 'shipped_rule', side_effect=ValueError('capacity-rule.json: broken')), \
-                mock.patch.object(self.heavy, 'kit_module', lambda name: hf):
+                mock.patch.object(self.heavy, 'facts_module', lambda: hf):
             self.assertEqual(self.heavy.start_mb({'kind': 'test', 'mb': None}, hq), 3072)
-        with mock.patch.object(self.heavy, 'kit_module', side_effect=ImportError('no heavy_facts')):
-            self.assertEqual(self.heavy.start_mb({'kind': 'test', 'mb': None}, hq), 3072)
+        # any load error or a partial kit (no job_start_mb) falls back too, never a traceback
+        for broken in ({'side_effect': ImportError('no heavy_facts')}, {'side_effect': SyntaxError('half a file')},
+                       {'return_value': types.SimpleNamespace()}):
+            with self.subTest(broken=broken), mock.patch.object(self.heavy, 'facts_module', **broken):
+                self.assertEqual(self.heavy.start_mb({'kind': 'test', 'mb': None}, hq), 3072)
+        self.assertIs(self.heavy.facts_module(), self.heavy.facts_module(), 'heavy_facts loads once per job')
         for bad in (['--kind', 'x'], ['--mb', '10', 'ls'], ['--kind', 'x', '--kind', 'y', 'ls'],
                     ['--kind', 'x', '--mb', 'lots', 'ls'], ['--kind', 'x', '--mb', '1', 'ls'], ['--kind'],
                     ['--step', 'engine', 'ls'], ['--measure', 'k', '--step', 'e', 'ls'],     # --step needs --kind

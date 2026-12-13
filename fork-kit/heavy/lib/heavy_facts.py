@@ -1013,7 +1013,7 @@ def scope_pids(folder):
     return pids
 
 
-def _learned_mb(hq, runs, start_mb):
+def _learned_mb(hq, runs, start_mb, max_percent):
     """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
     Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
     limit = getattr(hq, 'MAX_PEAK_MB', 1 << 30)
@@ -1024,7 +1024,7 @@ def _learned_mb(hq, runs, start_mb):
         mb = hq._learned(max(valid))
     except (OverflowError, ValueError, TypeError):
         return start_mb
-    return start_mb if mb <= start_mb else min(start_mb * 4, mb)
+    return start_mb if mb <= start_mb else min(max(start_mb, start_mb * max_percent // 100), mb)
 
 
 def _max_learned(a, b):
@@ -1095,12 +1095,25 @@ def empty_cgroup(folder):
     return False
 
 
+CLOCK_TICKS = os.sysconf('SC_CLK_TCK')     # /proc/<pid>/stat start times count these since boot
+
+
 def scope_age(folder):
-    """Seconds since systemd made a scope's folder (its process moved in a moment later), or None when unreadable."""
+    """Seconds since the scope's oldest process started, by the boot clock (its /proc/<pid>/stat start time against
+    /proc/uptime), or None when no start time can be read (the agent counts as young: the safe side). Never the
+    wall clock: a forward step (NTP, a VM or laptop resume) would settle every young agent at once (#1816 item 2)."""
     try:
-        return max(0, int(time.time() - os.stat(ROOT + folder).st_mtime))
-    except OSError:
+        uptime = float(_read('/proc/uptime', 256).split()[0])
+    except (OSError, ValueError, IndexError):
         return None
+    starts = []
+    for pid in scope_pids(folder):
+        try:
+            text = _read(f'/proc/{int(pid)}/stat', 4096)
+            starts.append(int(text[text.rindex(')') + 2:].split()[19]) / CLOCK_TICKS)   # field 22, starttime
+        except (OSError, ValueError, IndexError):
+            continue
+    return max(0, int(uptime - min(starts))) if starts else None
 
 
 def scope_demand(host, folder, empty=None):
@@ -2482,18 +2495,18 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
 
         def learned(notes):
             kinds, _steps, _ = hq.load_peaks(state_dir, out=notes.append)
-            out = {}
+            out, top = {}, rule['learnedBounds']['maxPercent']
             for k, spec in rule['kinds'].items():
                 if spec['group'] == 'job' and not spec.get('plusDeclared'):
                     q = k[4:] if k.startswith('job-') else k
-                    out[k] = {'mb': _learned_mb(hq, kinds.get(q, []), spec['startMb'])}
+                    out[k] = {'mb': _learned_mb(hq, kinds.get(q, []), spec['startMb'], top)}
             for q, runs in kinds.items():
                 if '.' not in q or not runs or q in out:
                     continue
                 rk = ticket_kind(rule, q)
                 spec = rule['kinds'][rk]
                 if not spec.get('plusDeclared'):
-                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'])}
+                    out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top)}
             return out
         where = {'slice': slice_name, 'learned': learned, 'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
