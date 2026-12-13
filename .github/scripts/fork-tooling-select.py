@@ -171,6 +171,7 @@ TRACE_HUBS = {
 # held to the map again.
 TRACE_EXEMPT = {
     t: '.github/scripts/fork-ci-tests.cjs' for t in (
+        '.github/scripts/fork-check-record.test.py',
         '.github/scripts/fork-ci-plan.test.py',
         '.github/scripts/fork-ci-quarantine.test.cjs',
         '.github/scripts/fork-follow-config.test.cjs',

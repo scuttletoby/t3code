@@ -55,20 +55,25 @@ Anything unreadable (no config on the base, a broken record, a git error, a comm
 
 ## What the record writer needs
 
-Everything in a record but the run's own fields is the word of the code that wrote it. `plan` can check that word for a
-pull request, a push and a merge group, whose `head_sha` GitHub reports. It cannot for a **dispatch** (a merge train):
-the run JSON does not say what a dispatch tested, so a writer that ran from the tested commit could name any other one.
-So a workflow that writes records on `workflow_dispatch` **must**:
+Everything in a record but the run's own fields is the word of the code that wrote it. `plan` checks part of that word
+for a pull request, a push and a merge group, whose `head_sha` GitHub reports, but only the `producer` files: a change
+outside them that runs in the writer's job (an install script in `package.json`) could still alter the writer. For a
+**dispatch** (a merge train) it can check nothing: the run JSON does not say what a dispatch tested, so a writer that
+ran from the tested commit could name any other one. So a workflow that writes records, **on every event**, must:
 
 - run `command: write` in a job of its own, which checks out the repository only for its git objects and runs nothing
   from the tested commit: no script, no local action (`uses: ./…`), no install step;
 - pin this action there to a release commit by its full SHA, never a path of the checkout. Listing the action's folder
   in `producer` does not replace that;
-- take the results from `needs.<job>.result` and the tested commit from the dispatch's own input or the trusted job
-  that made the merge, not from an output or file of a job that ran the tested commit;
+- take the results from `needs.<job>.result` and the tested commit from the event, the dispatch's own input or the
+  trusted job that made the merge, not from an output or file of a job that ran the tested commit;
 - publish the `sha256` from that same job.
 
-Without these, do not give a dispatch's record to `plan`.
+Without these, do not give its records to `plan`.
+
+A pull request whose commits reached the base branch by a **fast-forward** (no merge commit, no squash) is one of the
+base's first parents itself, so the base's history no longer says where its commits began: `plan` trusts no pull
+request record whose head is such a commit.
 
 Known limit: the run JSON does not reliably say which branch a pull request run merged into. A pull request **into a
 branch other than the trusted one** takes its workflow from that branch, so the caller must not give such a run's

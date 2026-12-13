@@ -1,0 +1,5 @@
+- Change: Fork tests writes a check record of every run in a job of its own (pinned fork-ci check-record, nothing from the tested commit), plans with the earlier record of the same head in shadow (a summary and `check-record miss` annotations, nothing skips), and `fork-precheck --push` runs the check record's fast parts a push reaches.
+- Why: compare the reuse plan with real runs before any job skips on it (#1858 "test changed inputs once").
+- Setting: `.github/fork-check-record.json` (parts and inputs; `enabled: false` stops plans reusing anything)
+- Default: on, shadow only (no job reads the plan yet)
+- PR: [#2023](https://github.com/scuttletoby/t3code/pull/2023)
