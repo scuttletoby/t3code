@@ -1503,6 +1503,19 @@ class FakeInThisProcess(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    def test_the_biggest_job_is_the_biggest_one_a_desk_pool_holds(self):
+        """PR #1990 round 2: install refuses a reserve under which BIGGEST_JOB_MB cannot start. It must be the biggest
+        memory_mb route may send a desk pool (one launched by fork-fleet-desk.py; job_memory_mb keeps bigger ones off),
+        or install accepts a desk on which that job never starts."""
+        with open(os.path.join(REPO, '.github', 'fork-fleet.json')) as f:
+            cfg = json.load(f)
+        desks = [p for p in cfg['pools'] if any('fork-fleet-desk.py' in str(x) for x in p.get('launch', []))]
+        self.assertTrue(desks)
+        for pool in desks:
+            cap = pool.get('job_memory_mb')
+            held = [j['memory_mb'] for j in cfg['jobs'] if cap is None or j['memory_mb'] <= cap]
+            self.assertEqual(load().BIGGEST_JOB_MB, max(held), pool['name'])
+
     def test_the_kit_ships_every_file_the_launcher_reads_beside_itself(self):
         # #597 round 2 nit 6: the walls hold LAUNCHER_INPUTS to the manifest; each must be a file the kit installs.
         self.assertLessEqual(set(installed_walls('/nonexistent').LAUNCHER_INPUTS), set(load().FILES))

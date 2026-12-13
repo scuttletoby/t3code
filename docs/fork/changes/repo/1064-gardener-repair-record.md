@@ -1,0 +1,5 @@
+- Change: the gardener keeps one private repair record per broken thing (key, owner, issue, first and last day seen, machine detail) and its report issue lists only what is new, regressed or overdue. `gardener repair ask` holds another try on a red pull request while another one fixes the same failure on the same base, and wakes what waited when that merges; the slot filler asks it when its config has `repairs`. `gardener brief` prints holds, next events, open findings and links in at most 15 KB, for a handoff.
+- Why: the report repeated the same findings every day, several writers were sent after one broken test, and a new session started from old notes.
+- Setting: none in T3; the machine file's `gardener` section (`repair`, `brief`, `t3`) and the slot filler's `repairs`
+- Default: the report change is on; holds, wakes and the brief's files are off until configured
+- PR: [#1064](https://github.com/scuttletoby/t3code/issues/1064)

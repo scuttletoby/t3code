@@ -35,7 +35,7 @@ import {
   type ReviewPlan,
 } from "./plan.ts";
 import { PyTextError } from "./pyText.ts";
-import { judgeRounds, personWay, type Rounds } from "./rounds.ts";
+import { judgeRounds, personWay, type HistoryRead, type Rounds } from "./rounds.ts";
 
 const isPlanError = Schema.is(ReviewPlanError);
 const isPyTextError = Schema.is(PyTextError);
@@ -454,12 +454,12 @@ function readPull(
     return { refused: `no plan: ${error.reason}; no lens is started rather than too few` };
   }
   const reads = gateReads(pull.posts, overridePrefix);
-  const { history, notLens, entries, headers } = lensEntries(
+  const { history, roundHistory, notLens, entries, headers } = lensEntries(
     pull.posts,
     overridePrefix,
     isOverride,
   );
-  const rounds = startRounds(block, history, head, pull.changeOf);
+  const rounds = startRounds(block, roundHistory, head, pull.changeOf);
   // The lenses this base can start, by key: the config's, then the input's names (built-in prompt).
   const approachLens = block.rounds.approach_lens;
   const approachKey = approachLens === undefined ? null : lensKey(approachLens);
@@ -683,11 +683,12 @@ function readPull(
 
 /**
  * The rounds as a read of `head` would make them, counted as the gate counts them: the reads so far
- * plus one of this head, which is one more round only if no lens read that change yet.
+ * plus one of this head, which is one more round only if no lens read that change yet and the round before it had a
+ * blocker or major (a fix round; a confirm read after a clean round is none).
  */
 export function startRounds(
   review: ReviewBlock,
-  history: ReadonlyArray<readonly [string, string | null]>,
+  history: ReadonlyArray<HistoryRead>,
   head: string,
   changeOf?: (sha: string) => string,
 ): Rounds {
@@ -792,7 +793,8 @@ function lensPrompt(
     "If lens_report refuses, fix what it names and call it again; if it cannot be fixed, post nothing and say " +
       "why in your answer.",
     "Write one line per finding, starting `blocker:`, `major:` or `minor:`; write `blocker: none` and " +
-      "`major: none` when there is none.",
+      "`major: none` when there is none. Recap an earlier round without the words blocker or major " +
+      "(`round 2, fixed: <what>`): the gate reads `major 1: fixed` as an open major.",
     `Keep each report under ${rules.reportMaxChars} characters.`,
     "If a head is not the one above when you read it, report nothing for it and say so in your answer.",
   ];

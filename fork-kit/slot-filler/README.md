@@ -80,6 +80,15 @@ without printing it).
   `{"type": "pr-merged", "pr": n}`. A `head` field pins `pr-green` to one head. `{"type": "pr-red", "pr": n,
   "head": "<sha>"}` (the filler's own fix-red items, see [Red PRs](#red-prs)): the newest run of `ciCheck` on
   that head failed; a rerun makes it wait.
+- `waitsFor` (optional): the item's dependencies, a non-empty list of `{"type": "pr-merged", "pr": n}` (in the
+  item's `repo`). Every one must be merged before the item starts, from the queue or the backlog; then `readyWhen` is
+  asked as before. While one is open the item waits, logged once ("waiting `<id>`: waitsFor: PR #8 not merged yet")
+  and counted as work (no idle alarm). One closed without a merge can never come: the item never starts, and its
+  parent is told once ("... can not start any more ..."). A dependency must be data the filler checks, or the item
+  never starts: a free-text `waitsFor` ("After #1968") is refused when it is read (logged once, kept: "put the
+  condition in readyWhen/waitsFor as data"), and so is a field that looks like a dependency under a name the filler
+  does not read (`readywhen`, `dependsOn`, `after`, `blockedBy`, ...). There is no "item done" condition: a
+  `started/` record says an item started, not that its work landed; wait for its PR instead.
 - `machines`: allowed machines (default: every machine in the config that takes the item's kind). Among them the
   item goes to the one with the most memory left after its start. Leave it out unless the work really needs one
   machine: an item pinned to one machine waits for that machine while the others sit idle. The filler's own items
@@ -114,7 +123,8 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
-- `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs` and `readyWhen` PR).
+- `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs`, `readyWhen` and
+  `waitsFor` PRs).
   Default: the config's `repo`, so an item without it behaves exactly as before. Every PR read of the item asks
   this repository (`gh pr view -R <repo>`, its check runs), so `example/lib#7` and the config's `#7` are two PRs and
   never confused (case does not matter). The item also runs only in a project for this repository, never in
@@ -288,6 +298,13 @@ abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a
   listed in `slot-filler status` ("fix-red: PR #41 red on abc1234: fix-red-41-abc1234 was dropped by hand (...)").
   To undo a drop, delete that cancelled file.
 
+- **Held while another PR fixes it:** with `"repairs": {"project": NAME, "gardener": COMMAND}` (default command
+  `gardener`), the filler asks [`gardener repair ask`](../gardener/README.md#repair-record) before it queues a fix-red
+  writer or autostep's `fix`. `held` queues nothing, says why in the log and `slot-filler status`, and is asked again on
+  later runs; advice ("fixed by #5: bring the base branch in") goes into the writer's brief. No block, no answer or an
+  unclear one: the writer is queued as before. Only for the config's repository; the filler and the gardener run as the
+  same user.
+
 ```json
 "fixRed": {
   "brief": "/abs/path/fix-red-brief.md",
@@ -444,8 +461,8 @@ its push is refused. A writer's task text for a machine with an inlined brief en
 
 While a writer started on a linked machine in the last 24 hours (its `started/` record), each run lists GitHub's
 `recovery/*` branches (`gh api repos/<repo>/git/matching-refs/…`, one call). For one that
-belongs to an item in `started/`, it logs, tells the item's parent once per branch tip (the same message route as
-the idle alarm) and marks the machine's record `refusedAt`. This machine is then measured again before its next
+belongs to an item in `started/`, it marks the machine's record `refusedAt` and tells the item's parent once per
+branch tip (the same route as the filler's other messages: one T3 did not take is sent again on the next run). This machine is then measured again before its next
 workflow item. A linked machine takes no workflow item for 6 hours while its facts name the same token
 (`refusedToken`). Branches of no started item (another writer's, a person's) are left alone.
 
@@ -459,8 +476,9 @@ It fetches the branch, checks each bundle (`git bundle verify`), and pushes the 
 recovery commit names (`slot-filler recovery of <branch> (<item id>)`, written by the recovery lines). It never
 forces: a branch that moved on meanwhile is reported and left to a person. Any other branch a bundle holds is
 refused and not pushed, and so is the repo's default branch even when the commit names it (a writer that committed
-on `main` gets its work reviewed by a person, not fast-forwarded). Then it deletes the recovery branch. Exit 0 done,
-1 not (the reason printed, the recovery branch kept). `restore` needs no config. The work is also kept in the
+on `main` gets its work reviewed by a person, not fast-forwarded). Then it deletes the recovery branch. Exit 0 the
+item's branch pushed, 1 not (the reason printed, the recovery branch kept). A bundle that also held another branch:
+exit 0, and the last line names the branch pushed, the ones not pushed, and the recovery branch kept for a person. `restore` needs no config. The work is also kept in the
 checkout as `refs/recovered/<branch>`, replaced by a later restore of the same branch.
 
 ## Offline machines
@@ -662,6 +680,18 @@ checkout:
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
   does nothing. The orchestrator writes one when a run reports its quota reached (e.g. a Neon "quota reached").
+- `usageFallback` (optional): `{account: {"account", "model", "effort", "kinds", "machines"?}}`. An item of one of
+  those `kinds` that names only that account (by `account` or `provider`) and finds no usage left for it on any
+  online machine that could run it starts as the fallback's account, model and effort instead of waiting, on the
+  fallback's `machines` when it lists some, else on the item's own; the log says so once ("`<id>` runs as ...").
+  No usage left is what stops a start by usage everywhere else: meter full, hold file, a missing or stale reading, the
+  wait after a usage refusal. No machine having the account counts too, but an offline machine does not: when only
+  offline machines have the account, and no hold file holds it, the item waits for them. The `started/` record keeps
+  what the item asked for (`itemAsked`, and `fellBackFrom` names its account), so adding the same item again is still
+  "already started". Default:
+  `{"antigravity": {"account": "claudeAgent", "model": "claude-opus-5-5", "effort": "high", "kinds": ["lens"]}}`, so
+  a Neon review never waits for Neon's week to end, while other Neon work still waits. `{}` turns it off. Tiered
+  items (`jobKind`) never fall back here: their tier lists their models.
 - `lensPostFormat` (optional): the project's lens post format, a file whose text goes at the end of every `lens`
   item's task (see Lenses above; inline, so a lens on a linked machine needs no file of this one). Either one file
   for every repository, or `{"owner/name": file}` for each project that has one (case ignored); a repository the
@@ -924,11 +954,12 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   missing `capabilities.json` is measured again; nothing unknown counts as "can".
 - **Recovery branches:** a writer that saves again pushes to the same `recovery/<id>`, replacing its own stale one
   (lease on the value it just read). A bundle is complete or absent: it is written whole, then committed and pushed
-  in one push. The filler writes `stateDir/recovery.json` (the tip it told the parent about, per id) only when that
-  changes, and before it tells anyone, so a run with nothing new writes nothing, a stop after the write never tells
-  twice, and a stop before it tells again with the same request id (T3 sends one message per id). A missing or broken `recovery.json` is a first check: each started item's
-  branch is told once more. A `started/` record that is not a JSON object is skipped
-  with one log line; the others are still checked. `restore` run again after it finished finds no branch and changes
+  in one push. Each step is recorded after it is done: `stateDir/recovery.json` (the tip whose machine was marked
+  refused, per id) after the mark, only when it changes, and the parent's message in `told.json` once T3 took it
+  (request id `recovery:<id>:<tip>`, and T3 sends one message per id), so a run with nothing new writes nothing and
+  a stop or a refused message between the steps finishes them on the next run. A missing or broken `recovery.json`
+  marks each started item's machine once more. A `started/` record that is not a JSON object is skipped with one
+  log line (by the slot count too); the others are still checked. `restore` run again after it finished finds no branch and changes
   nothing; stopped half-way (or refused on another branch in the bundle), it kept the recovery branch, so running it
   again pushes the item's branch again (an unchanged push is a no-op) and replaces its own `refs/recovered/<branch>`
   from an earlier run.
@@ -1084,6 +1115,13 @@ reading fails is skipped for that run only, never taken as free or full after it
 T3 has no reading (this T3 has no route, or that machine's environment read carries no memory): with `maxAgents`
 it is placed by its count alone, as before; without, it waits (logged once). Capacity rules (`capacity.<kind>`)
 still run when set, after memory, as the outer guard: the example keeps `t3-capacity` on `main` for that.
+
+**Link read times.** Each linked machine's reading says how long T3's read over its link took (`readMs`, whole
+ms, a failed or timed-out read too). A run appends one line per pass that read a link to
+`stateDir/link-latency.jsonl` (`{"at", "ms": {machine: ms}, "failed": [machines]}`; a T3 without `readMs` writes no
+line); past 512 KB the file keeps its newer half (still days of passes). `slot-filler status` (which writes
+nothing) adds to each linked machine `link read 412 ms now, median 380 / p95 900 / max 3001 ms over 40 passes (2
+failed)`, from the kept lines: the numbers to set the 3 s read limit and to judge a pass's remote cost on real links.
 
 A run takes the lock; a queue or backlog file written while it runs makes it run once more at once (at most 3
 more), so an item written during a run does not wait for the timer.
