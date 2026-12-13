@@ -2,4 +2,4 @@
 - Why: A visual direction is chosen from genuinely different options seen as they will be seen, with the evidence behind it and its cost on record, at low cost: CPU only, no model, GPU or provider calls.
 - Setting: none
 - Default: only when run
-- PR: (this pull request)
+- PR: [#2048](https://github.com/scuttletoby/t3code/pull/2048)
