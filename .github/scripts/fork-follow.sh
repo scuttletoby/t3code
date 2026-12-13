@@ -731,6 +731,18 @@ if ((!rebase_ok)); then
   else
     why=("Git stopped with an error, not a conflict: no file is left unmerged.")
   fi
+  # The stop names the first patch's files only. The net merge names every file a person must
+  # resolve, so a fix of the first one is not taken for the whole repair. The last line is the key
+  # fork-follow-report.sh tells one set of conflicts from another by.
+  if [[ -n "$conflicts" && -z "$step_differs" ]]; then
+    all="$conflicts"
+    for path in ${net_conflicts[@]+"${net_conflicts[@]}"}; do
+      is_removed "$path" || all+=$'\n'"$path" # a listed file is deleted, not resolved
+    done
+    all="$(LC_ALL=C sort -u <<< "$all")"
+    why+=("" "All files to resolve (that stop's, and every file where the series' net change conflicts with $target_tag; $(wc -l <<< "$all" | tr -d ' ')):" \
+      "$(quoted "$all")" "" "<!-- fork-follow-conflicts: $(git hash-object --stdin <<< "$all") -->")
+  fi
   fail "Rebasing the series from $base_tag onto $target_tag stopped at: $stopped" "" \
     "${why[@]}" "" "What git said:" "$(quoted "${said:-(git printed nothing)}")" "" ${aborted[@]+"${aborted[@]}"} \
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`" \
