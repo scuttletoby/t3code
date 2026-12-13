@@ -13,6 +13,40 @@ nothing.
 
 ## After ci/v14
 
+### check-record: a record of what a run tested, and a plan that reuses only the parts it proves (#1858)
+
+A new action. `write` records, per part, a digest of its inputs, its result, its coverage, the tools and the sha256 of
+its artifacts; `plan` checks a later run against such a record (the producer run, its workflow and record-writing
+files on the base, the head, the inputs, tools, coverage, age and artifacts) and names the parts that may skip.
+Anything unclear runs. `compare` finds failures a selected run missed against a full run of the same tree; `affected`
+lists the parts a local change reaches, for a pre-push hook.
+
+**Upgrade**: nothing. To use it, add the project's config and the two steps (README of the action). A workflow that
+records a dispatch (a merge train) must run `write` from a pinned release commit, in a job that runs nothing from the
+tested commit.
+
+### head-check and pr-queue: no hold for the round count or a rebased head (owner 12-13)
+
+`rounds.max` no longer fails a head: it only plans how many lens rounds start. A head passes when its latest reads
+leave no blocker or major open; a later lens report that reads the head with no blocker and no major (a confirm read
+too) clears older reports of earlier changes. A read now also covers a head that is the read change rebased onto the
+base, also after a stacked parent squash-merged (exact `git merge-tree` trees); any hunk the read change does not hold
+is still a new change. The TypeScript port (lens_arm) and `review.vectors.json` follow.
+
+**Upgrade**: nothing.
+
+### lens comments: a hard-wrapped `not safe to merge` holds the head (#888)
+
+A comment without the lens marker that looks like a report already held the head when `not safe to merge` stood on one
+line outside a fenced code block. It now holds it too when the words are hard-wrapped over the lines of one paragraph
+("not safe" / "to merge"). A blank line, a heading, a table row, a thematic break, a fenced code block or a new list
+item ends a paragraph. The paragraph reads as GitHub renders it: a trailing backslash (a hard line break), a `<br>`, or
+a link or tag over a line end reads as the words it shows, and each line and paragraph is read both ways of reading
+tags and links (a tag one way hides `not safe`, the other way shows it). A wrapped `safe to merge` makes a comment look
+like a report too, so one whose only cue was wrapped is now read at all. An override that is no person's no longer
+clears such a comment's findings: `judge_rounds` reads a loose comment without the marker as the scan read it to hold
+the head. It can only hold a head that passed before, never pass one that was held.
+
 ### ci-demand: `scorecard.py`, time and cost per delivered change
 
 A second command beside `ci_demand.py`, which is unchanged. It reads the pages `ci_demand.py` saved and exported rows

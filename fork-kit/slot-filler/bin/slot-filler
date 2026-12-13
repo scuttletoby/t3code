@@ -48,7 +48,10 @@ Each run (one at a time: a flock; a second run exits at once):
     runs in a row (3) it sends each parent of idleAlarm.to (default: the config's parentThreadId; a settled
     or gone one is skipped) ONE message (POST /api/fork/delegate/notify) per idle streak, two alarms at least idleAlarm.everyMinutes (15) apart;
  8. tells the parent once, in the run that sees it, about each new stopped marker, each red head of a PR past
-    fixRed.maxRuns and each item that can never start;
+    fixRed.maxRuns and each item that can never start. A queue item whose PR closed (or merged while it waits for
+    CI), or that waited longer than retire.afterDays (7), moves to retired/ with retiredReason, retiredAt and
+    retiredFrom, and its parent is told once; so does a held/ or parked (retire.dirs) item whose PR closed or merged,
+    and a parked one waiting longer (README.md, "Retired");
  9. with a `focus` (area names) starts nothing outside it: a queue item of another area, or of none it can tell, moves
     to held/ and back once the focus allows it. `areas` says which paths and issue labels are one area. A backlog item
     with `pick: issues` takes all open issues of one area as one pull request, and ready lens items of one lens and
@@ -56,6 +59,8 @@ Each run (one at a time: a flock; a second run exits at once):
 `slot-filler status` prints the live counts from T3, the queue, backlog and in-flight starts, and an `idle` line.
 `slot-filler add FILE` (or `-`, `--backlog`, `--check`) checks one item with the same rules at once and writes it into
 the queue (never over a file), so a bad field is refused when the item is added, not later at a start.
+`slot-filler run --if-due` (the timer's form) does nothing, asking no one, until work, a hold file, a watched file or a
+start marker changed, or the time its last run worked out has come (README, Wake).
 `slot-filler probe-workflows` measures whether this machine can push workflow files (`--label`: its facts labels);
 `slot-filler restore ID` pushes the work a writer saved in recovery/ID after a refused push (README.md).
 Every decision is one log line; a waiting item is logged again only when its reason changes, so a run with nothing
@@ -64,7 +69,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.request
+import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -90,6 +95,8 @@ PATH_SPACES = 8
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
 PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
+NO_COUNT = 'could not count its runs'
+NO_COUNT_RE = re.compile(NO_COUNT + r' \(.*\)')
 
 
 def waits_for_problem(it):
@@ -114,8 +121,9 @@ def waits_for_problem(it):
 
 
 def note_key(line):
-    """Normalize ticking numbers (reading age, usage/pace/reserve percents) so a held item stays quiet."""
-    return PCT_RE.sub('%', AGE_RE.sub('is old', line))
+    """Normalize ticking numbers (reading age, usage/pace/reserve percents) and the error of a failed run count (it may
+    carry a request id or a time) so a held item stays quiet."""
+    return PCT_RE.sub('%', AGE_RE.sub('is old', NO_COUNT_RE.sub(NO_COUNT, line)))
 # An item's dependencies are data the filler checks, or the item never starts: `readyWhen` (one condition) and
 # `waitsFor` (a list, all must hold). A free-text `waitsFor`, or a dependency under a name the filler does not read
 # (a misspelt `readywhen`, `dependsOn`, `after`), was ignored, and the item started before what it waited for existed.
@@ -129,6 +137,11 @@ TMP_RE = re.compile(r'\.json\.tmp-\d+$')   # the name write_json gives a JSON fi
 TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is from a stopped write: removed
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
+CLAIM_S = 15 * 60       # how long after its last ask an unanswered start whose item left the queue is kept
+MALFORMED_MARKER = 'malformed_marker'   # the `stopped` code of a marker whose request can never be looked up
+REFUSED_TELL_S = 60     # a refused file is told to its parent once it is this old (someone may still be writing it)
+WAKE_FILE = 'wake.json'
+WAKE_WAIT_S, WAKE_RECONCILE_S = 60, 300   # `run --if-due`: the longest gap while something waits, and while nothing does
 KEEP_RUNS = 5          # started/ records kept per repeating backlog item (its newest runs)
 # Placement by memory (#882): what one start costs where no learned cost is read (a linked machine, or no host kit
 # here). Measured 2026-11-15 and 2026-11-29: a light agent (lens, relay, status) 209-322 MB, a writer about 1.5 GB
@@ -148,6 +161,9 @@ SETTLE_S = 120         # a start's cost counts as pending this long: then its ow
 FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
 PSI_SOME, PSI_FULL = 10.0, 2.0   # memory pressure avg10 (%) at which nothing starts there (as capacity_rule's elevated)
 AREA_TTL_S = 15 * 60    # how long the area GitHub's answer gives a PR or issue is kept
+RETIRE_AFTER_DAYS = 7   # retire.afterDays: a queue or parked item waiting longer than this moves to retired/
+RETIRE_PRS_TTL_S = 15 * 60   # how long one repository's list of closed pull requests is kept for parked items
+RETIRE_MARKS = ('retiredReason', 'retiredAt', 'retiredFrom')   # what retire() adds to an item it moves
 ISSUES_TTL_S = 5 * 60   # how long the list of open issues (and the issues open PRs name) is kept for picks
 BATCH_FRESH_S = 10 * 60  # a pick's issues stay taken this long after its start, also while T3 does not show its task
 WRITER_BATCH_MAX = 8    # writerBatch.maxIssues: the most issues one area pull request takes
@@ -159,6 +175,14 @@ BATCH_CHARS = 80_000    # the longest brief of a lens batch (MAX_INLINE less roo
 ISSUE_REF_RE = re.compile(r'\b(?:clos(?:e|es|ed|ing)|fix(?:es|ed)?|resolv(?:e|es|ed)|part of|issues?|refs?)\b[:\s]*'
                           r'((?:#\d+\b(?:\s*(?:,|and|&)\s*)?)+)', re.I)
 RERUNS = 3             # extra passes in one run when queue items arrive while it runs
+# The run cap (#1858): a writer starts only while the item's repository started fewer Actions runs (every workflow,
+# every event: GitHub blocked the whole fork's Actions for its compute) than these, as its pushes start CI runs. One
+# held maxHoldMinutes starts anyway, one such writer every PAST_CAP_MINUTES. The same names and defaults as schedule-kick's heads;
+# catch-up-rebase reads the same config object.
+PAST_CAP_MINUTES = 5
+RUN_CAP = {'maxRunsPer10Minutes': 20, 'maxRunsPerHour': 100, 'maxHoldMinutes': 30}
+RUN_CAP_MOST = {'maxRunsPer10Minutes': 100, 'maxRunsPerHour': 100,    # one runs-list page: more could not be read
+                'maxHoldMinutes': 24 * 60}
 CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
@@ -957,6 +981,7 @@ def load_config(path):
     elif lpf is not None:
         raise ConfigError(f'config {path}: "lensPostFormat" must be a file, or map repositories (owner/name) to '
                           'files')
+    c['configPath'] = path
     ufb = c.get('usageFallback', DEFAULT_USAGE_FALLBACK)
     if not isinstance(ufb, dict):
         raise ConfigError(f'config {path}: "usageFallback" must map an account to {{"account", "model", "effort"}}')
@@ -972,6 +997,14 @@ def load_config(path):
                               '(another account; kinds from ' + ', '.join(KINDS) + '; "machines", if given, names '
                               'machines of this config)')
     c['usageFallback'] = ufb
+    rt = c.get('retire', {})
+    days = rt.get('afterDays', RETIRE_AFTER_DAYS) if isinstance(rt, dict) else None
+    if not (isinstance(rt, dict) and set(rt) <= {'dir', 'afterDays', 'dirs'}
+            and (rt.get('dir') is None or (isinstance(rt['dir'], str) and rt['dir']))
+            and (days is None or (isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0))
+            and isinstance(rt.get('dirs', []), list) and all(isinstance(x, str) and x for x in rt.get('dirs', []))):
+        raise ConfigError(f'config {path}: "retire" must be {{"dir": "<folder>", "afterDays": <days, 0 or null: '
+                          'never>, "dirs": ["<parked folder>", ...]}} (each optional)')
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
     c.setdefault('backlogDir', os.path.join(os.path.dirname(c['queueDir'].rstrip('/')) or '.', 'backlog'))
     c.setdefault('defaults', {})
@@ -1012,6 +1045,9 @@ def load_config(path):
             if k in m and (whole_mb(m[k]) is None or m[k] < 0):
                 raise ConfigError(f'config {path}: "machines.{name}.{k}" must be a whole number, 0 or more (or left '
                                   f'out: {"no count cap, memory decides" if k != "memoryFloorMb" else "memory.floorMb"})')
+        if 'host' in m and not (isinstance(m['host'], str) and m['host'].strip()):
+            raise ConfigError(f'config {path}: "machines.{name}.host" must name the computer it shares with other '
+                              'machines of this config')
         projects = m.get('projects')
         if projects is not None:
             if not m.get('environmentId'):
@@ -1031,6 +1067,25 @@ def load_config(path):
                 raise ConfigError(f'config {path}: "machines.{name}.inlinePreamble" must map kinds (or "default") '
                                   'to files')
             m['inlinePreamble'] = {k: expand(v) for k, v in pre.items()}
+    hosts = c.get('hosts')
+    if hosts is not None and not isinstance(hosts, dict):
+        raise ConfigError(f'config {path}: "hosts" must map a host to {{"maxAgents": N, "maxWriters": N}}')
+    for host, caps in (hosts or {}).items():
+        if host not in {m.get('host') for m in c['machines'].values()}:
+            raise ConfigError(f'config {path}: "hosts.{host}": no machine has this "host"')
+        if not isinstance(caps, dict) or set(caps) - {'maxAgents', 'maxWriters'} or any(
+                whole_mb(v) is None or v < 0 for v in caps.values()):
+            raise ConfigError(f'config {path}: "hosts.{host}" takes "maxAgents" and "maxWriters", whole numbers, 0 '
+                              'or more')
+    wake = c.get('wake')
+    if wake is not None:
+        files = wake.get('files', []) if isinstance(wake, dict) else None
+        if not (isinstance(files, list) and all(isinstance(x, str) and os.path.isabs(expand(x)) for x in files)):
+            raise ConfigError(f'config {path}: "wake.files" must list absolute paths')
+        for k in ('waitSeconds', 'reconcileSeconds'):
+            if k in wake and (whole_mb(wake[k]) is None or wake[k] < 1):
+                raise ConfigError(f'config {path}: "wake.{k}" must be a whole number of seconds, 1 or more')
+        wake['files'] = [expand(x) for x in files]
     mem = c.get('memory')
     if mem is not None:
         if not isinstance(mem, dict):
@@ -1042,6 +1097,11 @@ def load_config(path):
         if cost is not None and not (isinstance(cost, dict) and all(
                 k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
             raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
+    rc = c.get('runCap')
+    if rc is not None and not (isinstance(rc, dict) and all(
+            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k] for k, v in rc.items())):
+        raise ConfigError(f'config {path}: "runCap" must map ' + ', '.join(
+            f'"{k}" (1 to {most})' for k, most in RUN_CAP_MOST.items()) + ' to whole numbers; each may be left out')
     load_areas(path, c)
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
@@ -1494,6 +1554,8 @@ class Filler:
         self.workflow_answers = {}   # (repo, PR) -> touches .github/workflows/ (None: gh could not say), this run
         self.workflow_caps = {}      # machine -> its workflow-push record (workflow_record), read once per run
         self.waiting_repeats = []  # (backlog file, machines, why): repeats that wait only for their gap or last run
+        self.wakes = []           # (timestamp, why): times this run learned of when something can go on (save_wake)
+        self.began = set()        # the ids started in this pass
         self.inflight_dir = os.path.join(self.state, 'inflight')
         self.requests_dir = os.path.join(self.state, 'requests')
         self.notes_path = os.path.join(self.state, 'notes.json')
@@ -1521,6 +1583,12 @@ class Filler:
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
+        self.run_rooms = {}     # repo -> [writer starts the run cap still allows, runs in 10 minutes, in the hour,
+        #                         writers started in 10 minutes], or why the count failed; one call a pass (run_room)
+        self.uncounted = []     # (machines with room, why): ready writers held by a failed count (the idle alarm)
+        self.run_cap_path = os.path.join(self.state, 'run-cap.json')
+        self.holds, self.past_cap = self.read_run_cap()   # item id -> when the run cap first held it; the last writer
+        #                                                   started past the cap ({'id', 'at'}) or {}
         self.recs = None        # the started/ records, read once per pass (count)
         self.learned = None     # this machine's learned cost per start class (heavy facts; the World reads it once)
         self.caps_path = os.path.join(self.state, 'capabilities.json')
@@ -2054,6 +2122,136 @@ class Filler:
                 return rw
         return None
 
+    # --- retired: work that can never start, or waited too long, leaves the waiting folders by itself -------------
+    def retire_cfg(self):
+        """(retired folder, days an item may wait or None: never, parked folders). `retire` in the config: `dir`
+        (default retired/ next to the queue folder), `afterDays` (RETIRE_AFTER_DAYS), `dirs` (none)."""
+        rt = self.cfg.get('retire') if isinstance(self.cfg.get('retire'), dict) else {}
+        d = expand(rt.get('dir')) or os.path.join(os.path.dirname(self.q.rstrip('/')) or '.', 'retired')
+        return d, rt.get('afterDays', RETIRE_AFTER_DAYS) or None, [expand(x) for x in rt.get('dirs') or []]
+
+    def retire(self, path, why, folder):
+        """Moves the item file at `path` to the retired folder with retiredReason, retiredAt and retiredFrom (copy
+        first, then the source goes); its new path, or None when the file is gone or no JSON object. Safe to run
+        again: a copy of this same item there (a run that stopped before the source went) is written over, never a
+        second one; another item's file with that name is never: this one is `<id>.2.json` (.3 ...)."""
+        try:
+            raw = read_json(path)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        bare = lambda x: {k: v for k, v in x.items() if k not in RETIRE_MARKS}  # noqa: E731
+        d, stem, n = self.retire_cfg()[0], os.path.basename(path)[:-5], 1
+        dest = os.path.join(d, stem + '.json')
+        while os.path.exists(dest):
+            try:
+                old = read_json(dest)
+            except (OSError, ValueError):
+                old = None
+            if isinstance(old, dict) and bare(old) == bare(raw):
+                break
+            n += 1
+            dest = os.path.join(d, f'{stem}.{n}.json')
+        if os.path.realpath(dest) == os.path.realpath(path):
+            return None       # already in the retired folder: never written over itself, never removed
+        write_json(dest, dict(raw, retiredReason=why, retiredAt=iso(self.w.now()), retiredFrom=folder))
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        self.log(f'retired {stem}: {why}; moved to {dest}')
+        return dest
+
+    def waited_s(self, it, mtime):
+        """Seconds an item has waited: since its file was written, or since it came back from retired/ (retiredAt:
+        a move keeps the old mtime)."""
+        back = parse_time(it.get('retiredAt'))
+        start = max(mtime, back.timestamp()) if back else mtime
+        return self.w.now().timestamp() - start
+
+    def pr_gone(self, it):
+        """True when the item waits on a PR (readyWhen) that is closed, or merged while it waits for CI: it can never
+        fire. From the PR read ready() just made (no other gh call). Unreadable is not gone."""
+        rw = it.get('readyWhen')
+        if not isinstance(rw, dict) or rw.get('type') not in ('pr-green', 'pr-merged', 'pr-red'):
+            return False
+        try:
+            p = self.pr(rw['pr'], self.item_repo(it))
+        except Exception:  # noqa: BLE001 - GitHub down: nothing is known
+            return False
+        return p['state'] == 'CLOSED' or p['state'] == 'MERGED' and rw['type'] != 'pr-merged'
+
+    def retire_waiting(self, it, why, src, mtime):
+        """A queue item that waits (`why`) moves to retired/ when its PR closed (or merged while it waits for CI), or
+        when it waited longer than retire.afterDays; its parent is told once. Never a backlog item (`src`), nor an
+        autostep one while autostep is on (its sweep cancels it). True when it moved."""
+        if src is not None or it.get('autostep') and self.autostep_cfg()[0]:
+            return False
+        days = self.retire_cfg()[1]
+        reason = why if self.pr_gone(it) else (f'waited over {days:g} days ({why})'
+                                               if days and self.waited_s(it, mtime) > days * 86400 else None)
+        dest = reason and self.retire(os.path.join(self.q, it['id'] + '.json'), reason, self.q)
+        if dest:
+            self.tell(f'retired:{it["id"]}:{iso(self.w.now())}', self.parent_of(it),
+                      f'[slot filler] {it["id"]} retired: {reason}. Moved to {dest}; to queue it again, move it back '
+                      'with another readyWhen.')
+        return bool(dest)
+
+    def closed_prs(self, repo):
+        """{number: CLOSED or MERGED} of the repository's newest closed pull requests: one gh call per repository,
+        kept RETIRE_PRS_TTL_S in state/closed-prs.json for the parked folders."""
+        path = os.path.join(self.state, 'closed-prs.json')
+        try:
+            st = read_json(path)
+        except (OSError, ValueError):
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        row = st.get(repo.lower())
+        if not (isinstance(row, dict) and isinstance(row.get('prs'), dict) and self.young(row.get('at'),
+                                                                                           RETIRE_PRS_TTL_S)):
+            rows = self.w.gh(['pr', 'list', '-R', repo, '--state', 'closed', '--limit', '1000',
+                              '--json', 'number,state'])
+            row = st[repo.lower()] = {'at': iso(self.w.now()), 'prs': {
+                str(r['number']): r['state'] for r in rows or []
+                if isinstance(r, dict) and r.get('state') in ('CLOSED', 'MERGED') and pr_number_ok(r.get('number'))}}
+            write_json(path, st)
+        return row['prs']
+
+    def retire_parked(self):
+        """Nothing starts from held/ (outside the focus) or the parked folders (retire.dirs: items people hold by
+        hand), so nothing else ever looks at them again. Here an item there that waits on a PR (readyWhen, or a
+        lens-watch file's `pr`) that is closed, or merged while it waits for CI, moves to retired/; in a parked
+        folder also one older than retire.afterDays (never a standing `repeat` item, never held/: the focus decides
+        there). A repository gh cannot read now is asked again next run; the log says so."""
+        retired, days, dirs = self.retire_cfg()
+        unread, own = {}, {os.path.realpath(x) for x in (retired, self.q, self.started_dir, self.backlog_dir)}
+        for folder, aged in [(self.held_dir, False)] + [(x, True) for x in dirs if os.path.realpath(x) not in own]:
+            for path in self.queue_files(folder):
+                try:
+                    it, mtime = read_json(path), os.path.getmtime(path)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(it, dict):
+                    continue
+                rw = it.get('readyWhen')
+                if not isinstance(rw, dict) and isinstance(it.get('lenses'), list):
+                    rw = {'type': 'pr-green', 'pr': it.get('pr')}       # a lens-watch file waits for green
+                reason = None
+                if isinstance(rw, dict) and rw.get('type') in ('pr-green', 'pr-merged', 'pr-red') \
+                        and pr_number_ok(rw.get('pr')):
+                    repo = self.item_repo(it)
+                    try:
+                        state = self.closed_prs(repo).get(str(rw['pr'])) if repo not in unread else None
+                    except Exception as e:  # noqa: BLE001 - GitHub down: nothing is known, ask next run
+                        unread[repo], state = str(e)[:120], None
+                    if state == 'CLOSED' or state == 'MERGED' and rw['type'] != 'pr-merged':
+                        reason = f'PR {self.pr_label(rw["pr"], repo)} is {state.lower()}'
+                if not reason and aged and days and not it.get('repeat') and self.waited_s(it, mtime) > days * 86400:
+                    reason = f'parked over {days:g} days'
+                if reason:
+                    self.retire(path, reason, folder)
+        for repo, e in unread.items():
+            self.note(f'retire/{repo}', f'retire: closed PRs of {repo} unreadable ({e}); asked again next run')
+
     def tell_dead(self, it, why, path):
         """One message per item that can never start, to its parent. Not for an autostep item while autostep is on:
         its next sweep cancels it."""
@@ -2070,6 +2268,27 @@ class Filler:
         self.tell(f'dead:{it["id"]}:{rw.get("pr", 0)}:{str(rw.get("head") or "any")[:7]}', self.parent_of(it),
                   f'[slot filler] {it["id"]} can not start any more: {why}. Delete {path}, or queue it again with '
                   'another readyWhen.')
+
+    def tell_refused(self, path, why):
+        """A file written by hand (not with `add`, which answers at once) that is refused: its parent is told once per
+        content. A file younger than REFUSED_TELL_S may still be being written."""
+        try:
+            # One from the future (a copied time, a wrong clock) says nothing about that: told now.
+            if -FUTURE_SKEW_S <= self.w.now().timestamp() - os.stat(path).st_mtime < REFUSED_TELL_S:
+                return
+            with open(path, 'rb') as f:
+                data = f.read()
+        except OSError:
+            return
+        try:
+            it = json.loads(data)
+        except (ValueError, RecursionError):
+            it = None
+        named = isinstance(it, dict) and not self.parent_problem(it)
+        rid = hashlib.sha256(os.fsencode(path) + b'\0' + data).hexdigest()[:24]
+        self.tell(f'refused-file:{rid}', self.parent_of(it) if named else self.cfg['parentThreadId'],
+                  f'[slot filler] {path} is refused and never starts as it is: {why[:600]}. Fix or delete it; '
+                  '`slot-filler add` checks an item before it is queued.')
 
     def mark_repo(self, it):
         """The repository of an autostep item's pull request."""
@@ -3540,6 +3759,13 @@ class Filler:
                 slot['writers'] += 1
         return counts
 
+    @staticmethod
+    def take_slot(counts, name, kind):
+        slot = counts.setdefault(name, {'agents': 0, 'writers': 0})
+        slot['agents'] += 1
+        if kind == 'writer':
+            slot['writers'] += 1
+
     def room(self, name, kind, counts):
         """Why the machine's count cap refuses one more of this kind, or None. A cap is an owner setting only:
         without maxAgents (and maxWriters) there is none, and memory decides (mem_room)."""
@@ -3550,7 +3776,26 @@ class Filler:
         max_w = m.get('maxWriters', m.get('maxAgents'))
         if kind == 'writer' and max_w is not None and c['writers'] >= int(max_w):
             return f'{name} has no writer slot ({c["writers"]}/{max_w} writers)'
+        host = self.cfg['machines'][name].get('host')
+        free_a, free_w = self.host_free(name, counts)
+        if free_a == 0:
+            return f'{name}: its host {host} is full'
+        if kind == 'writer' and free_w == 0:
+            return f'{name}: its host {host} has no writer slot'
         return None
+
+    def host_mates(self, name):
+        """The machines on the same computer (`host`), this one included: they share its memory and its `hosts` caps."""
+        host = (self.cfg['machines'].get(name) or {}).get('host')
+        return [n for n, m in self.cfg['machines'].items() if n == name or (host and m.get('host') == host)]
+
+    def host_free(self, name, counts):
+        """(agent starts, writer starts) the host's caps still allow; None where it has no such cap."""
+        caps = (self.cfg.get('hosts') or {}).get(self.cfg['machines'][name].get('host')) or {}
+        agents, writers = (sum(counts.get(n, {}).get(k, 0) for n in self.host_mates(name)) for k in ('agents', 'writers'))
+        free_a = max(0, int(caps['maxAgents']) - agents) if 'maxAgents' in caps else None
+        free_w = max(0, int(caps['maxWriters']) - writers) if 'maxWriters' in caps else free_a
+        return free_a, free_w
 
     # --- memory ----------------------------------------------------------------------------------------------
     def capped(self, name):
@@ -3702,15 +3947,132 @@ class Filler:
         self.pending = out
 
     def pending_mb(self, name):
-        """The pending starts' cost there, priced when asked: after the machine's reading, which may carry its
-        learned costs."""
-        return sum(self.cost_mb(it, m) for m, it, _ in self.pending if m == name)
+        """The pending starts' cost there and on the other machines of its host (one memory), priced when asked: after
+        the machine's reading, which may carry its learned costs."""
+        mates = self.host_mates(name)
+        return sum(self.cost_mb(it, m) for m, it, _ in self.pending if m in mates)
 
     def add_pending(self, name, it):
-        """After a start: its cost counts there now, and this machine is read again before the next start here."""
+        """After a start: its cost counts there now, and this machine is read again before the next start here. A
+        writer also takes one of its repository's run-cap room for this pass."""
         self.pending.append((name, it, it.get('id')))
-        if not self.cfg['machines'][name].get('environmentId'):
-            self.readings.pop(name, None)
+        room = self.run_rooms.get(self.item_repo(it)) if it.get('kind') == 'writer' else None
+        if isinstance(room, list):
+            if room[0] <= 0:     # only run_cap_hold's longest hold lets a writer get here without room
+                cap = self.run_cap()
+                self.past_cap = {'id': it['id'], 'at': iso(self.w.now())}
+                self.log(f'start of {it["id"]} sent although the run cap is reached ({self.item_repo(it)}: '
+                         f'{room[1]} runs in the last 10 minutes, at most {cap["maxRunsPer10Minutes"]}; {room[2]} in the last hour, at '
+                         f'most {cap["maxRunsPerHour"]}; {room[3]} writers started in the last 10 minutes): it was held '
+                         f'{self.held_minutes(it["id"])} minutes (after {cap["maxHoldMinutes"]} one every '
+                         f'{PAST_CAP_MINUTES} minutes goes anyway)')
+            room[0] -= 1
+        for n in self.host_mates(name):
+            if not self.cfg['machines'][n].get('environmentId'):
+                self.readings.pop(n, None)
+
+    def run_cap(self):
+        return dict(RUN_CAP, **(self.cfg.get('runCap') or {}))
+
+    def read_run_cap(self):
+        """({item id: when the run cap first held it}, the last writer started past it) from run-cap.json. A missing or
+        broken file, an unreadable time or one ahead of the clock is an unknown start: that hold starts now."""
+        try:
+            st = read_json(self.run_cap_path)
+        except (OSError, ValueError):
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        held = st.get('held') if isinstance(st.get('held'), dict) else {}
+        held = {i: parse_time(at) for i, at in held.items()}
+        past = st.get('past')
+        past = past if isinstance(past, dict) and isinstance(past.get('id'), str) and parse_time(past.get('at')) else {}
+        return {i: at for i, at in held.items() if at is not None and at <= self.w.now()}, past
+
+    def save_run_cap(self, queued):
+        """Keeps the holds of the items still queued (`queued`: ids) and not started; writes only on a change."""
+        held = {i: iso(at) for i, at in self.holds.items()
+                if i in queued and not os.path.exists(os.path.join(self.started_dir, i + '.json'))}
+        st = dict({'held': held} if held else {}, **({'past': self.past_cap} if self.past_cap else {}))
+        try:
+            old = read_json(self.run_cap_path)
+        except FileNotFoundError:
+            old = {}
+        except (OSError, ValueError):
+            old = None
+        if st != old:
+            write_json(self.run_cap_path, st)
+
+    def held_minutes(self, iid):
+        """How many whole minutes the run cap has held this item (0: not held, or not known)."""
+        at = self.holds.get(iid)
+        return int((self.w.now() - at).total_seconds() // 60) if at is not None else 0
+
+    def overdue(self, iid):
+        return iid in self.holds and self.held_minutes(iid) >= self.run_cap()['maxHoldMinutes']
+
+    def past_cap_lately(self):
+        """Whether a writer was started past the run cap in the last PAST_CAP_MINUTES (this pass too). A time ahead of
+        the clock does not count, so a wrong clock cannot hold the writers for good."""
+        at = parse_time(self.past_cap.get('at'))
+        return at is not None and 0 <= (self.w.now() - at).total_seconds() < PAST_CAP_MINUTES * 60
+
+    def run_room(self, repo):
+        """[room, runs created in the last 10 minutes, in the last hour, writers started in the last 10 minutes] for
+        `repo`, the runs of every workflow and event from one runs-list call a pass; or why they could not be counted (a
+        str). room: how many more writers may start. A writer pushes minutes after its start, so each one started in
+        the last 10 minutes takes one too (from started/), else passes 15 s apart would each get the full room."""
+        if repo not in self.run_rooms:
+            now, cap = self.w.now(), self.run_cap()
+            query = urllib.parse.urlencode({'created': f'>={iso(now - datetime.timedelta(hours=1))}',
+                                            'per_page': 100})
+            try:
+                got = self.w.gh(['api', f'repos/{repo}/actions/runs?{query}', '--jq',
+                                 '{total: .total_count, created: [.workflow_runs[].created_at]}'])
+            except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: writers wait (fail closed)
+                self.run_rooms[repo] = f'{NO_COUNT} ({" ".join(str(e).split())[:160]})'
+                return self.run_rooms[repo]
+            times = got.get('created') if isinstance(got, dict) else None
+            times = [parse_time(t) for t in times] if isinstance(times, list) else [None]
+            if None in times:
+                self.run_rooms[repo] = f'{NO_COUNT} (an answer without their created times)'
+                return self.run_rooms[repo]
+            total = got.get('total')
+            hour = total if type(total) is int and total >= len(times) else len(times)
+            since = now - datetime.timedelta(minutes=10)
+            recent = sum(t >= since for t in times)
+            begun = [parse_time(rec.get('startedAt'))
+                     for rec in (self.recs if self.recs is not None else self.started_records()).values()
+                     if rec.get('kind') == 'writer' and self.item_repo(rec) == repo]
+            begun = sum(t is not None and since <= t <= now for t in begun)
+            self.run_rooms[repo] = [min(cap['maxRunsPer10Minutes'] - recent, cap['maxRunsPerHour'] - hour) - begun,
+                                    recent, hour, begun]
+        return self.run_rooms[repo]
+
+    def run_cap_hold(self, it):
+        """Why a writer item waits for its repository's run cap this pass, else None. Its words stay the same while
+        the counts move, so a held item logs once. A hold starts its clock (self.holds), room ends it. One held
+        maxHoldMinutes goes although there is no room, one every PAST_CAP_MINUTES (fill brings the longest held first); a
+        failed count lets nobody through, but the clock runs on."""
+        repo = self.item_repo(it)
+        if it['kind'] != 'writer' or not repo:
+            return None
+        room = self.run_room(repo)
+        if not isinstance(room, str) and room[0] > 0:
+            self.holds.pop(it['id'], None)
+            return None
+        self.holds.setdefault(it['id'], self.w.now())
+        if isinstance(room, str):
+            return f'the run cap holds writer starts: {repo}: {room}'
+        if self.overdue(it['id']) and not self.past_cap_lately():
+            return None
+        cap = self.run_cap()
+        if room[1] >= cap['maxRunsPer10Minutes']:
+            why = f'{repo} started {cap["maxRunsPer10Minutes"]} or more runs in the last 10 minutes'
+        elif room[2] >= cap['maxRunsPerHour']:
+            why = f'{repo} started {cap["maxRunsPerHour"]} or more runs in the last hour'
+        else:
+            why = f'the writers started in the last 10 minutes take the room {repo} has left'
+        return f'the run cap holds writer starts: {why}'
 
     def mem_room(self, name, it):
         """(MB left there after the item's start, None), (None, why it cannot start there now), or (None, None):
@@ -4207,6 +4569,7 @@ class Filler:
             except Exception:  # noqa: BLE001 - an unreadable hold holds (fail closed)
                 return f'{account} hold file {hold} unreadable'
             if active:
+                self.wakes.append((until.timestamp(), f'the hold on {account} ends'))
                 return f'{account} out of usage until {iso(until)} (hold file)'
         return None
 
@@ -4651,6 +5014,7 @@ class Filler:
             write_json(self.request_path(iid), set_in(req, keys, dict(m, nextAt=nxt)))
         if now >= nxt:
             return None
+        self.wakes.append((nxt, f'{iid} may be asked again'))
         at = iso(datetime.datetime.fromtimestamp(nxt, datetime.timezone.utc))
         return f'{label} backing off after {m.get("refusals")} refusal(s) (last: {m.get("lastCode")}) until {at}'
 
@@ -4699,8 +5063,10 @@ class Filler:
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
-        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up. `asked`:
-        the item as it was queued when `it` is its usage fallback; the marker keeps it for the started record."""
+        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up, and
+        'not_found' when T3 says clearly that the request has no task ('unknown': it did not say). 'malformed': a
+        left-over marker whose saved target is unusable, so nothing was asked. `asked`: the item as it was queued
+        when `it` is its usage fallback; the marker keeps it for the started record."""
         mk = self.marker(it['id'])
         current = self.parent_of(it)
         retry = os.path.exists(mk)
@@ -4752,7 +5118,7 @@ class Filler:
                     self.note(f'inflight/{it["id"]}',
                               f'held incomplete intent for {it["id"]} on {machine}: {why}; inspect {mk} and that '
                               f'machine\'s children before deleting {mk}')
-                    return 'unknown'
+                    return 'malformed'
             elif isinstance(intent['item'].get('provider'), str) and intent['item'].get('provider') in SUPPORTED_PROVIDERS:
                 dk_ok = (saved_target.get('driverKind') is None
                          or (isinstance(saved_target.get('driverKind'), str)
@@ -4763,7 +5129,7 @@ class Filler:
                     self.note(f'inflight/{it["id"]}',
                               f'held incomplete intent for {it["id"]} on {machine}: missing or invalid saved target; '
                               f'inspect {mk} and that machine\'s children before deleting {mk}')
-                    return 'unknown'
+                    return 'malformed'
             elif saved_target is not None:
                 dk_raw = saved_target.get('driverKind') if isinstance(saved_target, dict) else None
                 dk_ok = dk_raw is None or (isinstance(dk_raw, str) and dk_raw in PROVIDER_BY_DRIVER_KIND)
@@ -4773,7 +5139,7 @@ class Filler:
                     self.note(f'inflight/{it["id"]}',
                               f'held malformed intent for {it["id"]} on {machine}: invalid saved target; '
                               f'inspect {mk} and that machine\'s children before deleting {mk}')
-                    return 'unknown'
+                    return 'malformed'
         # Reconcile a possible launch while usage is held, without dispatching new work or switching models.
         if retry and saved_target is not None and parent == current and not hold:
             saved_tier = intent.get('tierChoice') if isinstance(intent.get('tierChoice'), dict) else {}
@@ -4799,10 +5165,11 @@ class Filler:
         except (OSError, UnicodeError, BriefTooLong) as e:
             self.note(key, f'refused {it["id"]} on {machine}: {e}')
             return 'brief'
-        if not look_only and kept is None:
-            intent['prompt'] = body['task']['task']
-            write_json(mk, intent)
-        elif not retry:
+        if not look_only:
+            # Written before each real ask: the claim of a cancelled item counts from the last one (reconcile_gone).
+            intent['askedAt'] = iso(self.w.now())
+            if kept is None:
+                intent['prompt'] = body['task']['task']
             write_json(mk, intent)
         ans = self.w.api.start(body)
         if ans.get('state') == 'started' and ans.get('taskId'):
@@ -4819,8 +5186,10 @@ class Filler:
                 self.log(f'dropped the intent for {it["id"]} under the old parent {parent}: refused there for good, '
                          'nothing started')
                 return code
-            if code == 'parent_missing' or (code == 'not_found' and self.ask_parent(parent)['gone']):
-                # Nothing starts under a gone parent, and this id has no task there: the item waits in its file.
+            if ((code == 'parent_missing' or (code == 'not_found' and self.ask_parent(parent)['gone']))
+                    and not self.claimed(mk, intent)):
+                # Nothing starts under a gone parent, and this id has no task there: the item waits in its file. Not
+                # sooner than the claim ends: under another parent it gets a new request id, and could run twice.
                 os.remove(mk)
                 self.log(f'dropped the intent for {it["id"]} on {machine}: its parent thread {parent} is gone or '
                          f'archived and request {rid} has no task there ({code}); the item stays queued')
@@ -4829,7 +5198,7 @@ class Filler:
                 self.note(f'inflight/{it["id"]}', f'kept the intent for {it["id"]} on {machine}: {hold}; it is '
                           f'only looked up (request {rid}: {code}), and recorded as started if found; delete {mk} '
                           'to drop it')
-                return 'unknown'
+                return 'not_found' if code == 'not_found' else 'unknown'
             self.note(f'inflight/{it["id"]}', f'cannot tell whether {it["id"]} started on {machine} under the old '
                       f'parent {parent} (request {rid}: {code}); it is looked up there each run and never started '
                       f'again; check that thread\'s children, then delete {mk} to start it under {current}')
@@ -4854,6 +5223,39 @@ class Filler:
         self.note(key, f'no clear answer for {it["id"]} on {machine}: {code}: {msg}; it may have started there: '
                   f'asking again there with request {rid}, no other machine meanwhile; {then}')
         return 'unknown'
+
+    def claimed(self, mk, intent):
+        """Whether T3 may still record a task for this unanswered start, so that its id must stay taken: for CLAIM_S
+        after the last real ask, not counting time its machine is offline (a late task record can only arrive once
+        it is back, so the claim starts again then)."""
+        now, asked = self.w.now().timestamp(), parse_time(intent.get('askedAt'))
+        if intent['machine'] in self.offline or asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
+            # Offline, a marker from before askedAt, or a clock set back: the claim counts from now.
+            asked = self.w.now()
+            intent['askedAt'] = iso(asked)
+            write_json(mk, intent)
+        ends = asked.timestamp() + CLAIM_S
+        if now < ends:
+            self.wakes.append((ends, f'the claim of {os.path.basename(mk)[:-5]} on {intent["machine"]} ends'))
+            return True
+        return False
+
+    def stop_malformed(self, mk, intent, why):
+        """A malformed marker whose item is gone can never be looked up. Once its claim ends it is `stopped`: it holds
+        no slot (a task of it is a live child in T3), its parent is told once, and a person deletes it. A machine no
+        longer in the config never comes back for it, so it is stopped at once."""
+        if isinstance(intent.get('stopped'), dict) or (
+                intent['machine'] in self.cfg['machines'] and self.claimed(mk, intent)):
+            return
+        write_json(mk, dict(intent, stopped={'code': MALFORMED_MARKER, 'message': why, 'at': iso(self.w.now())}))
+
+    @staticmethod
+    def stop_words(st):
+        """(why a marker is stopped, what its deletion does) for a person."""
+        why = str(st.get('message'))[:200]
+        if st.get('code') == MALFORMED_MARKER:
+            return f'its start marker is malformed ({why}), so it can never be looked up', ''
+        return f'its retry was refused {st.get("code")}: {why}', ' (it then starts again with the same request id)'
 
     def stopped_line(self, iid, intent, mk, daily=False):
         st = intent['stopped']
@@ -4946,6 +5348,7 @@ class Filler:
             elif ans_options is not None:
                 rec.pop('effort', None)
         write_json(os.path.join(self.started_dir, it['id'] + '.json'), rec)
+        self.began.add(it['id'])
         record_run_ledger(self.ledger_path, build_run_ledger_entry(rec))
         self.finish_batch(it, rec)
         if intent.get('keep') and it.get('backlog'):
@@ -5008,10 +5411,10 @@ class Filler:
                 item = read_json(path)['item']
             except (OSError, ValueError, KeyError):
                 continue                  # deleted just now
+            why, then = self.stop_words(st)
             self.tell(f'stopped:{iid}:{int(at.timestamp()) if at else 0}', self.parent_of(item),
-                      f'[slot filler] {iid} on {machine}: its retry was refused {st.get("code")}: '
-                      f'{str(st.get("message"))[:200]}. Its first try may have started it, so it is not asked again: '
-                      f'check {machine}\'s children, then delete {path} (it then starts again with the same request id).')
+                      f'[slot filler] {iid} on {machine}: {why}. Its first try may have started it, so it is not asked '
+                      f'again: check {machine}\'s children, then delete {path}{then}.')
 
     def markers(self):
         """The intent markers: inflight/<id>.json only. A write a stop cut short leaves <id>.json.tmp-<pid>
@@ -5043,18 +5446,18 @@ class Filler:
                 self.note(f'inflight/{n}', f'held malformed intent marker {n}: invalid item.id or machine; '
                           f'inspect {path} before deleting it')
                 continue
-            if not isinstance(intent.get('requestId'), str) or not intent['requestId']:
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: missing or invalid '
-                          f'requestId; inspect {path} before deleting {path}')
-                continue
-            raw_parent = intent.get('parentThreadId')
-            if raw_parent is not None and not thread_id_ok(raw_parent):
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid parentThreadId; '
+            if machine in self.offline:
+                self.claimed(path, intent)     # before every skip below: the claim holds also while it is still queued
+            raw_parent, frm = intent.get('parentThreadId'), intent.get('from')
+            fault = ('missing or invalid requestId' if not isinstance(intent.get('requestId'), str)
+                     or not intent['requestId'] else
+                     'invalid parentThreadId' if raw_parent is not None and not thread_id_ok(raw_parent) else
+                     'invalid source path' if frm is not None and not isinstance(frm, str) else None)
+            if fault:
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: {fault}; '
                           f'inspect {path} before deleting {path}')
-                continue
-            if intent.get('from') is not None and not isinstance(intent.get('from'), str):
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid source path; '
-                          f'inspect {path} before deleting {path}')
+                if isinstance(frm, (str, type(None))) and not os.path.exists(self.source(intent)):
+                    self.stop_malformed(path, intent, fault)
                 continue
             done = os.path.join(self.started_dir, iid + '.json')
             src = self.source(intent)
@@ -5078,9 +5481,7 @@ class Filler:
                     self.log(f'finished {iid}: it was started and recorded before a stop')
                     continue
             if not os.path.exists(src):
-                os.remove(path)
-                self.log(f'dropped the intent for {iid}: its {"backlog" if intent.get("from") else "queue"} file is '
-                         'gone (if it had started, T3 shows it)')
+                self.reconcile_gone(path, intent)
                 continue
             if isinstance(intent.get('stopped'), dict):
                 self.note(f'inflight/{iid}', self.stopped_line(iid, intent, path, daily=True))
@@ -5102,6 +5503,25 @@ class Filler:
             if self.start(intent['item'], machine) == 'parent_missing':
                 self.ask_parent(parent)['gone'] = True      # its other items wait too; other parents' go on
         return bool(paths)
+
+    def reconcile_gone(self, path, intent):
+        """A start without a clear answer whose item left the queue (cancelled or deleted): T3 may still have made its
+        task, so the request is looked up, never started, until it is found, or T3 says it has no task CLAIM_S after
+        the last real ask. Dropped sooner, or on a lookup that failed, the id could be queued again under a new
+        request id and run twice."""
+        iid, machine = intent['item']['id'], intent['machine']
+        what = f'its {"backlog" if intent.get("from") else "queue"} file is gone'
+        if machine not in self.cfg['machines']:
+            os.remove(path)
+            self.log(f'dropped the intent for {iid}: {what}, and {machine} is not in the config')
+            return
+        claimed = self.claimed(path, intent)
+        got = self.start(intent['item'], machine, hold=what)
+        if got == 'malformed':
+            self.stop_malformed(path, intent, 'invalid saved target')
+        elif got == 'not_found' and not claimed:
+            os.remove(path)
+            self.log(f'dropped the intent for {iid} on {machine}: {what}, and request {intent["requestId"]} has no task')
 
     def queue_marks(self):
         """Each queue and backlog file as (path, mtime): what this pass read."""
@@ -5126,6 +5546,7 @@ class Filler:
             name = os.path.basename(path)
             if why:
                 self.note(f'item/{name}', f'refused {name}: {why}; kept')
+                self.tell_refused(path, why)
                 continue
             if os.path.exists(os.path.join(self.started_dir, name)):
                 self.note(f'item/{name}', f'refused {name}: started/{name} exists (already started); use a new id; kept')
@@ -5187,6 +5608,7 @@ class Filler:
             it, why = self.read_item(path, backlog=True)
             if why:
                 self.note(key, f'refused backlog/{name}: {why}; kept')
+                self.tell_refused(path, why)
                 continue
             try:
                 mtime = os.path.getmtime(path)
@@ -5236,6 +5658,7 @@ class Filler:
                         self.note(key, f'refused backlog/{name}: "repeat" puts the next run outside the date range; kept')
                         continue
                     if self.w.now() < nxt:
+                        self.wakes.append((nxt.timestamp(), f'backlog/{name} repeats'))
                         why = f'repeats every {rep:g} min, next after {iso(nxt)}'
                         self.note(key, f'waiting backlog/{name}: {why}')
                         self.waiting_repeats.append((f'backlog/{name}', it.get('machines'), why))
@@ -5251,16 +5674,18 @@ class Filler:
                 wanted.setdefault(name, set()).add(it['kind'])
 
     def fill(self, items, counts, pinned, full, wanted):
-        """Starts the ready items, highest priority first, on the first allowed machine with room. `wanted` gets,
+        """Starts the ready items, highest priority first (before them the writers the run cap held for its longest
+        hold, the longest held first), on the first allowed machine with room. `wanted` gets,
         per machine, the kinds of the items that could run there, ready or still waiting (the idle alarm reads
         it). Returns the items that did not start because a machine backs off for them (or refused them just now):
         [(item, the first such machine)], so the queue pass can keep that slot from the backlog."""
-        items.sort(key=lambda x: (-x[0]['priority'], x[1], x[0]['id']))
+        items.sort(key=lambda x: (*((0, self.holds[x[0]['id']].timestamp()) if self.overdue(x[0]['id']) else (1, 0)),
+                                  -x[0]['priority'], x[1], x[0]['id']))
         backing = []
         machines = set(self.cfg['machines'])
 
         waits = lambda it: self.waiting_work(it, wanted)  # noqa: E731
-        for at, (it, _, key, src, keep) in enumerate(items):
+        for at, (it, at_mtime, key, src, keep) in enumerate(items):
             if machines <= full | set(self.offline):
                 break
             if it['id'] in self.batched:
@@ -5294,6 +5719,8 @@ class Filler:
                     continue      # a lens told no format would post a report the gate never counts
             if why:
                 self.note(key, f'waiting {it["id"]}: {why}')
+                if self.retire_waiting(it, why, src, at_mtime):
+                    continue
                 if self.dead(it):
                     self.tell_dead(it, why, src or os.path.join(self.q, it['id'] + '.json'))
                 else:
@@ -5301,10 +5728,8 @@ class Filler:
                 continue
             asked, it = it, self.usage_fallback(it)
             allowed = it.get('machines') or list(self.cfg['machines'])
-            for name in allowed:
-                if name not in self.offline and self.takes(name, it['kind']) and not (
-                        it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name):
-                    wanted.setdefault(name, set()).add(it['kind'])
+            fitting = [name for name in allowed if name not in self.offline and self.takes(name, it['kind']) and not (
+                it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name)]
             reasons, backed, ranked = [], None, []
             for i, name in enumerate(allowed):
                 if name in self.offline:      # an item names only machines from the config (read_item)
@@ -5345,6 +5770,19 @@ class Filler:
                 ranked.sort(key=lambda x: (-x[0], x[1]))
             if ranked and it['kind'] == 'lens':
                 self.fold_lenses(it, [x[0] for x in items[at + 1:]], pinned, asked)
+            # Ready, and a machine has room, but its pushes would start CI runs: GitHub is asked only now. A writer
+            # held by a failed count is no work for the machines it would get: the idle alarm then says why it waits.
+            why = self.run_cap_hold(it) if ranked else None
+            blind = ([name for _, _, name in ranked if name in fitting]
+                     if why and isinstance(self.run_rooms[self.item_repo(it)], str) else [])
+            if blind:
+                self.uncounted.append((blind, why))
+            for name in fitting:
+                if name not in blind:
+                    wanted.setdefault(name, set()).add(it['kind'])
+            if why:
+                self.note(key, f'waiting {it["id"]}: {why}')
+                continue
             if job_kind_of(it) is not None:
                 self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
                 continue
@@ -5359,14 +5797,8 @@ class Filler:
                     reasons.append(r)
                     continue
                 got = self.start(it, name, account, skipped, src, keep, asked=asked if asked is not it else None)
-                if got == 'started':
-                    counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
-                    if it['kind'] == 'writer':
-                        counts[name]['writers'] += 1
-                    self.add_pending(name, it)
-                    break
-                if got == 'unknown':
-                    counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+                if got in ('started', 'unknown'):     # no clear answer: it may run there
+                    self.take_slot(counts, name, it['kind'])
                     self.add_pending(name, it)
                     break
                 if got == 'parent_missing':
@@ -5472,14 +5904,8 @@ class Filler:
                           'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
                     got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc)
-                    if got == 'started':
-                        counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
-                        if it['kind'] == 'writer':
-                            counts[name]['writers'] += 1
-                        self.add_pending(name, it)
-                        return
-                    if got == 'unknown':
-                        counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+                    if got in ('started', 'unknown'):     # no clear answer: it may run there
+                        self.take_slot(counts, name, it['kind'])
                         self.add_pending(name, it)
                         return
                     if got == 'parent_missing':
@@ -5526,10 +5952,7 @@ class Filler:
         machine it waits for, so backlog work does not take it for a whole run. Usage waits and refusals that
         never clear keep none (see hold_on)."""
         for it, name in backing:
-            c = counts.setdefault(name, {'agents': 0, 'writers': 0})
-            c['agents'] += 1
-            if it['kind'] == 'writer':
-                c['writers'] += 1
+            self.take_slot(counts, name, it['kind'])
             self.note(f'hold/{it["id"]}', f'keeping a slot on {name} for {it["id"]} while it backs off there: '
                       'backlog work does not take it')
 
@@ -5550,6 +5973,9 @@ class Filler:
         by_mem = isinstance(self.reading(name), dict)
         fit_a = 0 if light is None else light // self.cost_mb({'kind': 'other'}, name) + 1
         fit_w = 0 if writer is None else writer // self.cost_mb({'kind': 'writer'}, name) + 1
+        host_a, host_w = self.host_free(name, counts)
+        fit_a = fit_a if host_a is None else min(fit_a, host_a)
+        fit_w = fit_w if host_w is None else min(fit_w, host_w)
         if not self.capped(name):
             return fit_a, c['agents'] + fit_a, min(fit_w, fit_a), c['writers'] + fit_w
         max_a = int(m['maxAgents'])
@@ -5558,6 +5984,10 @@ class Filler:
         free_w = max(0, min(max_w - c['writers'], free_a))
         if by_mem:
             free_a, free_w = min(free_a, fit_a), min(free_w, fit_w, fit_a)
+        if host_a is not None:
+            free_a = min(free_a, host_a)
+        if host_w is not None:
+            free_w = min(free_w, host_w, free_a)
         return free_a, max_a, free_w, max_w
 
     def startable(self, name):
@@ -5622,7 +6052,7 @@ class Filler:
         old = self.read_idle()
         prev = old.get('machines') if isinstance(old.get('machines'), dict) else {}
         now = self.w.now()
-        idle = {}
+        idle, blind = {}, {name for names, _ in self.uncounted for name in names}
         for name in self.cfg['machines']:
             if name in self.offline:
                 continue                                    # offline: its slots are not free, nothing can start
@@ -5635,12 +6065,16 @@ class Filler:
             if self.capacity(name, 'other') or self.startable(name):
                 continue                                    # low memory or no usage left: nothing could start
             p = prev.get(name) if isinstance(prev.get(name), dict) else {}
+            if name in blind and not p.get('uncounted'):
+                p = {}                                      # a new streak: an alarm for an empty queue said nothing of it
             idle[name] = {'passes': min(passes, int(p.get('passes') or 0) + 1),
                           'since': p.get('since') or iso(now),
                           'free': (f'{free_a}/{max_a} agents ({free_w}/{max_w} writers)' if self.capped(name) else
                                    f'room for {free_a} agents ({free_w} writers) by memory')}
             if p.get('told'):
                 idle[name]['told'] = True
+            if name in blind:
+                idle[name]['uncounted'] = True
         st = {'machines': idle}
         for k in ('lastAlarmAt', 'lastAlarm'):
             if k in old:
@@ -5651,19 +6085,23 @@ class Filler:
             # A repeating item that waits only for its gap or its last run is standing work, not an empty backlog.
             waits = [f'{f} {why}' for f, machines, why in self.waiting_repeats
                      if not machines or set(machines) & set(ripe)]
+            # Ready writers whose repository's runs could not be counted: the first reason (the log has each).
+            held = next((f'; {why}: check that gh can read its Actions' for names, why in self.uncounted
+                         if set(names) & set(ripe)), '')
             # What a person acts on first, the stopped markers next (cut whole), the waiting repeats last (cut).
             # Room is kept for the first repeat, so "below" is said only when one is shown whole.
 
-            held = len(self.queue_files(self.held_dir))
-            outside = f'; {held} held outside the focus ({", ".join(self.cfg.get("focus") or [])})' if held else ''
+            held_n = len(self.queue_files(self.held_dir))
+            outside = f'; {held_n} held outside the focus ({", ".join(self.cfg.get("focus") or [])})' if held_n else ''
 
             def alarm(empty, keep=0):
                 text = ('[slot filler] slots idle: '
                         + '; '.join(f'{n} {idle[n]["free"]} free since {idle[n]["since"]}' for n in ripe)
-                        + empty + outside + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
+                        + held + empty + outside + '. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.')
                 return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)
             first = f' Repeats waiting: {waits[0]}.' if waits else ''
             text = alarm('; nothing else ready for those machines (repeats waiting below)' if waits
+                         else '; nothing else ready for those machines' if held
                          else '; queue+backlog empty for those machines', len(first))
             if waits and len(text) + len(first) <= NOTIFY_MAX:
                 text = (text + ' Repeats waiting: ' + '; '.join(waits) + '.')[:NOTIFY_MAX]
@@ -5706,6 +6144,52 @@ class Filler:
         if st != old:
             write_json(self.idle_path, st)
 
+    # --- wake (`run --if-due`) -------------------------------------------------------------------------------
+    def wake_marks(self):
+        """{path: mtime} of what makes a run worth it when it changes: queue, backlog and lens-watch files, holds,
+        start markers (a person deletes a stopped one), the config and its `wake.files`."""
+        paths = [self.cfg.get('configPath')] + list((self.cfg.get('wake') or {}).get('files') or [])
+        for d in (self.q, self.backlog_dir, os.path.join(self.q, 'lens-watch'), os.path.join(self.state, 'holds'),
+                  self.inflight_dir):
+            paths += self.queue_files(d)
+        out = {}
+        for p in paths:
+            with contextlib.suppress(OSError, TypeError):
+                out[p] = os.stat(p).st_mtime_ns
+        return out
+
+    def due(self):
+        """Whether a run is worth it now: something changed since the last finished one, or its time came. No record,
+        a broken one, or one from the future (the clock was set back) means yes."""
+        try:
+            w = read_json(os.path.join(self.state, WAKE_FILE))
+            return not (w['at'] <= self.w.now().timestamp() < w['nextAt'] and w['marks'] == self.wake_marks())
+        except (OSError, ValueError, KeyError, TypeError):
+            return True
+
+    def save_wake(self, before):
+        """After a finished run: what it saw, and when the next one is due at the latest. `before`: wake_marks() before
+        it looked, so a change while it ran is still new to the next tick. A stopped run leaves no record, so it is
+        due again."""
+        after, own = self.wake_marks(), (self.q, self.backlog_dir, self.inflight_dir)
+        marks = {p: t for p, t in before.items() if os.path.dirname(p) not in own}
+        marks.update((p, t) for p, t in after.items()      # its own queue and marker writes are not news
+                     if os.path.dirname(p) == self.inflight_dir or (p, t) in self.seen)
+        cfg, now = self.cfg.get('wake') or {}, self.w.now().timestamp()
+        idle = self.read_idle().get('machines')
+        _, passes, _ = self.alarm_cfg()
+        if (self.queue_files() or self.pinned(stopped=False) or self.queue_files(os.path.join(self.q, 'lens-watch'))
+                or self.backlog_waits - self.began
+                or any(v.get('passes', 0) < passes for v in (idle or {}).values())):
+            at, why = now + cfg.get('waitSeconds', WAKE_WAIT_S), 'something waits'
+        else:
+            at, why = now + cfg.get('reconcileSeconds', WAKE_RECONCILE_S), 'nothing waits'
+        a, _ = self.autostep_cfg()
+        if a:
+            at, why = min((at, why), (now + a['everyMinutes'] * 60, 'autostep'))
+        at, why = min([(at, why)] + self.wakes)      # one that came while it ran: due now
+        write_json(os.path.join(self.state, WAKE_FILE), {'at': now, 'nextAt': at, 'why': why, 'marks': marks})
+
     # --- one run ---------------------------------------------------------------------------------------------
     def children(self):
         """The children of every parent it knows (each asked once; a child has one parent): one pool of slots. A
@@ -5742,14 +6226,18 @@ class Filler:
         self.tell_stopped()
         # An unclear start may hold a slot there that T3 does not show yet. A stopped one holds none: the server
         # has answered it, so a task its first try made is a live child in T3 and is counted there.
-        for name in self.pinned(stopped=False).values():
-            counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
+        for iid, name in self.pinned(stopped=False).items():
+            kind = None
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                kind = read_json(self.marker(iid))['item'].get('kind')
+            self.take_slot(counts, name, kind)
         self.read_batched()
         self.hold_unfocused(pinned)
         self.seen = self.queue_marks()
         queue = self.collect_queue()
         queued = {os.path.basename(p)[:-5] for p in self.queue_files()}
         backlog, backlog_ids = self.collect_backlog(queued)
+        self.backlog_waits = {it['id'] for it, *_ in backlog}
         if os.path.isdir(self.requests_dir):
             # a start still in flight keeps its request file (its backoff) whatever its item does meanwhile
             keep = queued | backlog_ids | set(pinned)
@@ -5761,18 +6249,23 @@ class Filler:
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
+        self.save_run_cap(queued | backlog_ids)
         self.note_batched()
+        try:
+            self.retire_parked()       # last: what this run started or retired from the queue is not looked at again
+        except Exception as e:  # noqa: BLE001 - a bug or a full disk there never stops the filling
+            self.note('retire/error', f'retire: stopped this sweep: {type(e).__name__}: {str(e)[:200]}')
         for it in self.unjudged:
             self.waiting_work(it, wanted)
         self.idle_check(counts, wanted)
         self.save_areas()
 
 
-def run_once(cfg, world=None):
+def run_once(cfg, world=None, if_due=False):
     """One locked run: 0 done (or another run holds the lock, or T3 did not answer once: a skipped
     tick), 1 stopped because T3 did not answer on two runs in a row. A queue or
     backlog item written while it runs (a trigger then finds the lock taken) gets one more pass at once, at most
-    RERUNS more."""
+    RERUNS more. `if_due` (the timer's form): nothing, and no one asked, unless Filler.due says so."""
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -5784,6 +6277,14 @@ def run_once(cfg, world=None):
         for n in range(RERUNS + 1):
             f = Filler(cfg, world)
             f.keep_latency = True
+            if n == 0:
+                if if_due and not f.due():
+                    return 0
+                # A run that stops half-way is due at the next tick; a plain run writes no record, so none is left
+                # for `status` to show as the next run.
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(os.path.join(f.state, WAKE_FILE))
+            before = f.wake_marks() if if_due else None
             try:
                 f.run()
             except ApiError as e:
@@ -5799,6 +6300,8 @@ def run_once(cfg, world=None):
                 f.log('T3 answers again')
             f.save_notes()
             if n == RERUNS or not f.arrived():
+                if if_due:
+                    f.save_wake(before)
                 return 0
         return 0
     finally:
@@ -5864,6 +6367,20 @@ def status(cfg, world=None, out=None):
     except ApiError as e:
         print(f'T3: no answer ({e})', file=out)
         rc = 1
+    repo, cap = cfg.get('repo'), f.run_cap()
+    room = f.run_room(repo) if repo else 'no "repo" in the config: nothing counted'
+    print(f'run cap: {repo}: {room}: writers wait' if isinstance(room, str) else
+          f'run cap: {repo} started {room[1]} runs in the last 10 minutes (at most {cap["maxRunsPer10Minutes"]}) and '
+          f'{room[2]} in the last hour (at most {cap["maxRunsPerHour"]}), {room[3]} writers started in the last 10 '
+          f'minutes: writers {"start" if room[0] > 0 else "wait"}', file=out)
+    if f.holds:
+        oldest = min(f.holds, key=lambda i: (f.holds[i], i))
+        print(f'run cap: holds {len(f.holds)} writer(s) (last run), the oldest {oldest} for {f.held_minutes(oldest)} '
+              f'minutes; after {cap["maxHoldMinutes"]} minutes one every {PAST_CAP_MINUTES} minutes starts anyway, the '
+              'oldest first, unless the runs cannot be counted', file=out)
+    if f.past_cap:
+        print(f'run cap: last start sent although the cap was reached: {f.past_cap["id"]} at {f.past_cap["at"]}',
+              file=out)
     held = [os.path.basename(p)[:-5] for p in f.queue_files(f.held_dir)]
     if cfg.get('focus') or held:
         print(f'focus: {", ".join(cfg.get("focus") or []) or "none (everything)"}; held outside it: '
@@ -5874,8 +6391,12 @@ def status(cfg, world=None, out=None):
     print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)
     for iid, (m, s, p) in sorted(f.pinned(stopped=True).items()):
-        print(f'stopped: {iid} on {m}: its retry was refused {s.get("code")}: {str(s.get("message"))[:200]}; '
-              f'check {m}\'s children, then delete {p} (it then starts again with the same request id)', file=out)
+        why, then = f.stop_words(s)
+        print(f'stopped: {iid} on {m}: {why}; check {m}\'s children, then delete {p}{then}', file=out)
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, OverflowError):
+        w = read_json(os.path.join(f.state, WAKE_FILE))
+        at = iso(datetime.datetime.fromtimestamp(w['nextAt'], datetime.timezone.utc))
+        print(f'next run: {"due now" if f.due() else f"at the latest {at} ({w["why"]}), sooner on a change"}', file=out)
     _, passes, every = f.alarm_cfg()
     st = f.read_idle()
     idle = st.get('machines') if isinstance(st.get('machines'), dict) else {}
@@ -5883,7 +6404,8 @@ def status(cfg, world=None, out=None):
     if idle:
         for name, v in sorted(idle.items()):
             print(f'idle: {name} {v.get("free")} free since {v.get("since")}, {v.get("passes")}/{passes} runs with '
-                  f'nothing ready for it{alarm}', file=out)
+                  f'{"only writers whose runs could not be counted" if v.get("uncounted") else "nothing"} ready for it'
+                  f'{alarm}', file=out)
     else:
         print(f'idle: none (last run){alarm}', file=out)
     stuck = f.read_fix_red().get('stuck')
@@ -6258,7 +6780,9 @@ def add_problem(f, it, backlog):
         return (f'it needs workflowPush, and no machine of {", ".join(runs)} can push workflow files (their GitHub '
                 f'token scopes, as last measured in {f.caps_path})')
     if os.path.exists(os.path.join(f.inflight_dir, name)):
-        return f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}): use a new id'
+        return (f'a start of {iid} is in flight ({os.path.join(f.inflight_dir, name)}) and may have made its task: '
+                'for the same work wait until that file is gone and add it again (a new id could run it twice); for '
+                'other work use a new id')
     if 'issue' in it and not pr_number_ok(it['issue']):
         return '"issue" must be a whole number above 0'
     if it.get('area') and f.cfg.get('areas') and it['area'] not in f.cfg['areas']:
@@ -6356,7 +6880,16 @@ def same_started(path, it):
     return it.get('account') is None or rec.get('account') in account_list(it['account'])
 
 
-def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S):
+def receipt(out, err, as_json, state, iid, line, **more):
+    """The one answer of `add`: a line (a refusal goes to `err`), or with --json one JSON object on `out` either way."""
+    if as_json:
+        print(json.dumps({'id': iid, 'state': state, **more}, sort_keys=True), file=out)
+    else:
+        print(line, file=err if state == 'refused' else out)
+
+
+def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S,
+        as_json=False):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
     be), 3 refused (nothing written). While a filler run holds the lock it waits, however long (#1891): a run's calls
@@ -6367,7 +6900,7 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
     nothing (no stateDir, no lock file): it writes nothing, so a run in between can only make its answer stale."""
     out, err = out or sys.stdout, err or sys.stderr
     if check:
-        return add_locked(cfg, text, backlog, check, world, out, err)
+        return add_locked(cfg, text, backlog, check, world, out, err, as_json)
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -6383,18 +6916,24 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
                           'far); the item is not written yet', file=err, flush=True)
                     said = now
                 time.sleep(0.2)
-        return add_locked(cfg, text, backlog, check, world, out, err)
+        return add_locked(cfg, text, backlog, check, world, out, err, as_json)
     finally:
         os.close(fd)
 
 
-def add_locked(cfg, text, backlog, check, world, out, err):
+def add_locked(cfg, text, backlog, check, world, out, err, as_json=False):
     f = Filler(cfg, world or World(cfg))
     where = 'backlog' if backlog else 'queue'
 
+    iid = None
+
     def refuse(why):
-        print(f'slot-filler add: refused: {why}; nothing written', file=err)
+        receipt(out, err, as_json, 'refused', iid, f'slot-filler add: refused: {why}; nothing written', why=why)
         return 3
+
+    def answer(state, line, **more):
+        receipt(out, err, as_json, state, iid, f'{iid}: {line}', **more)
+        return 0
 
     try:
         raw = json.loads(text)
@@ -6402,36 +6941,35 @@ def add_locked(cfg, text, backlog, check, world, out, err):
         return refuse(f'not JSON ({e})')
     if not isinstance(raw, dict):
         return refuse('not a JSON object')
-    iid = raw.get('id')
-    if not isinstance(iid, str) or not ID_RE.match(iid):
+    given = raw.get('id')
+    if not isinstance(given, str) or not ID_RE.match(given):
         return refuse('"id" is required and uses only letters, digits, . _ - (at most 100)')
+    iid = given
     it, why = f.check_item(json.loads(text), iid, backlog=backlog)   # a copy: the file keeps what was given
     done = os.path.join(f.started_dir, iid + '.json')
     if not why and (not backlog or it.get('repeat') is None) and same_started(done, it):
         # a retry after the timer started it (say after a timeout): the same item, nothing to do
-        print(f'{iid}: already started, the same item ({done})', file=out)
-        return 0
+        rec = read_json(done)
+        return answer('started', f'already started, the same item ({done})', path=done,
+                      **{k: rec.get(k) for k in ('taskId', 'childThreadId', 'machine', 'requestId')})
     folder = f.backlog_dir if backlog else f.q
     path = os.path.join(folder, iid + '.json')
     marker = os.path.join(f.inflight_dir, iid + '.json')
     if not why and os.path.exists(marker) and same_item(path, raw):
         # a retry while its start is in flight (T3's answer was unclear): the same item, nothing to do
-        print(f'{iid}: a start of it is in flight, the same item ({path})', file=out)
-        return 0
-    if not why and not backlog and same_item(os.path.join(f.held_dir, iid + '.json'), raw):
-        print(f'{iid}: already there, held outside the focus ({f.held_dir})', file=out)
-        return 0
+        return answer('inFlight', f'a start of it is in flight, the same item ({path})', path=path)
+    held = os.path.join(f.held_dir, iid + '.json')
+    if not why and not backlog and same_item(held, raw):
+        return answer('held', f'already there, held outside the focus ({f.held_dir})', path=held)
     why = why or add_problem(f, it, backlog)
     if why:
         return refuse(f'{iid}: {why}')
     if os.path.exists(path):
         if same_item(path, raw):
-            print(f'{iid}: already in the {where}, the same item ({path})', file=out)
-            return 0
+            return answer('queued', f'already in the {where}, the same item ({path})', path=path, where=where)
         return refuse(f'{iid}: {path} exists with other content: use a new id, or change that file')
     if check:
-        print(f'{iid}: ok, would be added to the {where} ({path})', file=out)
-        return 0
+        return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
     os.makedirs(folder, exist_ok=True)
     clean_stale_tmp(folder)
     tmp = f'{path}.tmp-{os.getpid()}'
@@ -6445,16 +6983,14 @@ def add_locked(cfg, text, backlog, check, world, out, err):
             os.link(tmp, path)       # never over a file: a writer that got there first wins
         except FileExistsError:
             if same_item(path, raw):
-                print(f'{iid}: already in the {where}, the same item ({path})', file=out)
-                return 0
+                return answer('queued', f'already in the {where}, the same item ({path})', path=path, where=where)
             return refuse(f'{iid}: {path} was written meanwhile with other content: use a new id')
     finally:
         try:
             os.remove(tmp)
         except OSError:
             pass
-    print(f'{iid}: added to the {where} ({path})', file=out)
-    return 0
+    return answer('queued', f'added to the {where} ({path})', path=path, where=where)
 
 
 def clean_stale_tmp(folder):
@@ -6541,6 +7077,8 @@ def main(argv=None):
     ap.add_argument('--repo-dir', default='.', help='restore: a checkout of the repo (default: here)')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
+    ap.add_argument('--json', action='store_true', help='add: one JSON receipt (or refusal) on stdout')
+    ap.add_argument('--if-due', action='store_true', help='run: only when something changed or the next run is due')
     ap.add_argument('--config', default=os.environ.get('SLOT_FILLER_CONFIG', '~/.config/slot-filler/config.json'))
     ap.add_argument('--run-id')
     ap.add_argument('--task-id')
@@ -6560,8 +7098,11 @@ def main(argv=None):
         if not (a.file and ID_RE.match(a.file)):
             ap.error('restore takes one item id')
         return restore(a.repo_dir, a.file)
-    if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check)):
-        ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog or --check')
+    if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check or a.json)):
+        ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog, --check or '
+                 '--json')
+    if a.if_due and a.command != 'run':
+        ap.error('--if-due is for run')
     if (a.machine or a.label) and a.command != 'probe-workflows':
         ap.error('--machine and --label are for probe-workflows')
     if a.command == 'probe-workflows':
@@ -6569,7 +7110,7 @@ def main(argv=None):
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
-        print(f'slot-filler: {e}', file=sys.stderr)
+        receipt(sys.stdout, sys.stderr, a.json, 'refused', None, f'slot-filler: {e}', why=str(e))
         return 2
     if a.command == 'record-finding':
         try:
@@ -6583,8 +7124,12 @@ def main(argv=None):
         return 0
     if a.command == 'add':
         text = read_text(a.file)
-        return 2 if text is None else add(cfg, text, backlog=a.backlog, check=a.check)
-    return status(cfg) if a.command == 'status' else run_once(cfg)
+        if text is None:
+            if a.json:
+                receipt(sys.stdout, sys.stderr, True, 'refused', None, '', why=f'cannot read {a.file}')
+            return 2
+        return add(cfg, text, backlog=a.backlog, check=a.check, as_json=a.json)
+    return status(cfg) if a.command == 'status' else run_once(cfg, if_due=a.if_due)
 
 
 if __name__ == '__main__':

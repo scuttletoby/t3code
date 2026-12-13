@@ -29,10 +29,12 @@ into a failure.
 judge_rounds judges the review itself, from the lens comments (README.md, "Review rules", Findings and rounds):
   - Findings (`findings: true`): a lens whose newest entry has a blocker or major finding (read_findings: labels,
     headings, bold, tables, folded Unicode; never inside a fenced code block) fails the head, until that lens posts a
-    new report on a fixed head without one (a later round clears it) or a person's override newer than the report
-    covers it (every older report, blockers too, of any lens and round). A person is a login listed in `override_authors`; none listed (the default) means no override clears
-    anything. A report with no findings section (a blocker label and a major label, `none` allowed) cannot be judged
-    and fails that lens.
+    new report on a fixed head without one (a later round clears it), a later read of the head (any lens, a confirm
+    read too) has neither (head_check.review_rounds: it clears every report of another change older than it; owner
+    12-13: the latest reads decide), or a person's override newer than the report covers it (every older report,
+    blockers too, of any lens and round). A person is a login listed in `override_authors`; none listed (the default)
+    means no override clears anything. A report with no findings section (a blocker label and a major label, `none`
+    allowed) cannot be judged and fails that lens.
     Owner decision: issue #99.
   - Rounds: a round is a lens read of a different change, not of a different sha (head_check.own_change: the diff from
     the merge base, so a head that only merges the base in is the same round), old, edited and hidden headers too. The
@@ -41,17 +43,20 @@ judge_rounds judges the review itself, from the lens comments (README.md, "Revie
     body given). A confirm read after a round with no blocker or major is no round, a read of a merge-in after it too; a
     merge that resolves a conflict after a round with a major is a fix round (git cannot tell a resolution from a fix).
     A round marker (`r3`) higher than the reads seen says a read was deleted: its findings are unknown, so then every
-    read counts, the marker too. From round `rounds.approach_at` the approach lens is required; a round past
-    `rounds.max` fails the head until a person's override for the head, newer than every lens comment, lets it through
-    (it alone is enough: it also waives the approach lens). Owner decisions: issue #100 (cap), 2026-11-16 (one fix
-    round; round 3+ never by default; the cap stops fix loops, not reads).
+    read counts, the marker too. From round `rounds.approach_at` the approach lens is required. `rounds.max` only plans
+    how many fix rounds start (T3's lens_start); a round past it never fails the head by itself (owner 12-13: the latest
+    reads decide, issue #100 as amended). A person's override for the head, newer than every lens comment, waives the
+    approach lens. Owner decisions: issue #100 (cap), 2026-11-16 (one fix round; round 3+ never by default; the cap
+    stops fix loops, not reads).
 Pure as judge is: the lens comments come in (lens.Review.lens_scan), the verdict goes out.
 
 has_state_line says what counts as a report's `state:` line (the answer to the state question). The `state_line`
 setting is parsed but not enforced yet; the review kit (fork-kit/review, `check`) imports this rule, so the gate and
 the kit read one rule when the gate starts enforcing it.
 """
+import bisect
 import html
+import itertools
 import json
 import re
 import unicodedata
@@ -801,6 +806,11 @@ RULE_LINE_RE = re.compile(r'\s*(?:[-*_]\s*){3,}')   # a thematic break: no conte
 HEADING_RE = re.compile(r' {0,3}#{1,6}(?:\s|$)')
 TABLE_RE = re.compile(r'\s*\|')
 TABLE_RULE_RE = re.compile(r'\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?')   # on a stripped line: linear time
+LIST_ITEM_RE = re.compile(r'\s*(?:[-*+]|\d{1,9}[.)])(?:\s|$)')   # a list item starts a paragraph (_wrapped_not_safe)
+SAFE_TO_MERGE_RE = re.compile(r'\bsafe\s+to\s+merge\b', re.I)   # lens.Review.read_problem, over a paragraph
+# A `<br>` line break (`<br/>`, `<br class="x">`): a space, as it renders, where any other tag is nothing. Each try runs to
+# the next `<` or `>`, so the scan takes linear time.
+BR_RE = re.compile(r'<br(?=[\s/>])[^<>]*>', re.I)
 ROUND_RE = re.compile(r'r(\d{1,9})')
 SHOW_FINDING = 120   # characters of a finding line named in the reason
 NOT_SAFE_FINDING = 'the report says NOT SAFE'   # the start of a NOT SAFE title or verdict line's finding text
@@ -835,7 +845,12 @@ def _kind(kw):
 def _plain(line, narrow):
     """One line normalised (lens.norm_line), folded, with leading symbols (emoji, arrows, bullets) gone and each run of
     whitespace one space (the label patterns then take linear time on a long run of spaces)."""
-    return re.sub(r'\s+', ' ', re.sub(r'^[^\w\[(]+', '', lens.norm_line(fold(line), narrow))).strip()
+    return _tidy(lens.norm_line(fold(line), narrow))
+
+
+def _tidy(text):
+    """_plain's last step: leading symbols gone, each run of whitespace one space."""
+    return re.sub(r'\s+', ' ', re.sub(r'^[^\w\[(]+', '', text)).strip()
 
 
 def _says_nothing(text):
@@ -935,7 +950,7 @@ def read_findings(body, unmarked=False):
     lens header, or the title line under it) or a `verdict:` line that says NOT SAFE is a blocker whatever the labels
     say. unmarked: a comment without the lens marker (lens.Review.report_problem): its first two lines are read as a
     header and its title line are (a heading, then NOT SAFE under it), and `not safe to merge` on any line outside a
-    fenced code block is a blocker too."""
+    fenced code block, or over the lines of one paragraph (_wrapped_not_safe), is a blocker too."""
     found = {}
     seen = set()
     for narrow in (False, True):
@@ -951,11 +966,77 @@ def read_findings(body, unmarked=False):
         fence, fenced = lens.fence_step(fence, raw)
         if fenced or i in found:
             continue
-        line = _plain(raw, False)
-        if (i in first and NOT_SAFE_RE.search(line)) or VERDICT_NOT_SAFE_RE.match(line) \
-                or (unmarked and NOT_SAFE_TO_MERGE_RE.search(line)):
-            found[i] = ('blocker', f'{NOT_SAFE_FINDING}: {line}'[:SHOW_FINDING])
+        # either way, as _read: a tag one way hides `not safe` the other way shows. The raw line first: a stray `<x`
+        # before a `<br>` is one tag with it, which a space for the `<br>` would take apart
+        for text, narrow in itertools.product((raw, BR_RE.sub(' ', raw)), (False, True)):
+            line = _plain(text, narrow)
+            if (i in first and NOT_SAFE_RE.search(line)) or VERDICT_NOT_SAFE_RE.match(line) \
+                    or (unmarked and NOT_SAFE_TO_MERGE_RE.search(line)):
+                found[i] = ('blocker', f'{NOT_SAFE_FINDING}: {line}'[:SHOW_FINDING])
+                break
+    if unmarked:
+        _wrapped_not_safe(lines, found)
     return [found[i] for i in sorted(found)], seen >= set(BLOCKING)
+
+
+def _wrapped_not_safe(lines, found):
+    """read_findings(unmarked): `not safe to merge` over the lines of one paragraph (_paragraphs: "not safe" / "to
+    merge") is a blocker too, at the line it starts on, its text those lines joined with one space (_rendered). Read
+    both ways (clean_inline narrow or not). One the line rule read already, or one that reaches a line already read as
+    a finding, adds nothing: the comment holds already."""
+    for para in _paragraphs(lines):
+        for narrow in (False, True):
+            segs = _rendered(lines, para, narrow)
+            text, starts = '', []
+            for seg in segs:
+                starts.append(len(text))
+                text += seg + ' '
+            for m in NOT_SAFE_TO_MERGE_RE.finditer(text):
+                a, b = bisect.bisect_right(starts, m.start()) - 1, bisect.bisect_right(starts, m.end() - 1) - 1
+                span = [para[min(k, len(para) - 1)] for k in range(a, b + 1)]
+                if not any(i in found for i in span):
+                    found[span[0]] = ('blocker', f'{NOT_SAFE_FINDING}: {" ".join(segs[a:b + 1])}'[:SHOW_FINDING])
+
+
+def _paragraphs(lines):
+    """[[line index]] of each paragraph: a run of lines outside fenced code blocks that are not blank (spaces and
+    tabs only, as in CommonMark), a heading, a table row or a thematic break. A list item starts a new one; its indented next line goes on with it."""
+    out, para, fence = [], [], None
+    for i, raw in enumerate(lines):
+        fence, fenced = lens.fence_step(fence, raw)
+        ends = fenced or not raw.strip(' \t') or HEADING_RE.match(raw) or TABLE_RE.match(raw) or RULE_LINE_RE.fullmatch(raw)
+        if para and (ends or LIST_ITEM_RE.match(raw)):
+            out.append(para)
+            para = []
+        if not ends:
+            para.append(i)
+    if para:
+        out.append(para)
+    return out
+
+
+def _rendered(lines, para, narrow):
+    """A paragraph's words as GitHub renders them, one text per line (_plain's reading): its lines are read as one text
+    joined at the line ends, so a tag or link over a line end (`not safe [to` / `merge](x)`) reads as it renders; a
+    hard break (a trailing backslash) and `<br>` read as a space. A tag over a line end joins the texts of the lines it
+    spans: the text after it counts to an earlier line, never to none."""
+    raw = '\n'.join(_hard_break(lines[i]) for i in para)
+    text = lens.clean_inline(lens.nfkc(fold(BR_RE.sub(' ', raw))), narrow)
+    return [_tidy(lens.LEADING_MARKERS_RE.sub('', seg, count=1).strip()) for seg in text.split('\n')]
+
+
+def _hard_break(line):
+    """The line without the backslash of a hard line break (CommonMark: an odd run of backslashes at its end)."""
+    n = len(line) - len(line.rstrip('\\'))
+    return line[:-1] if n % 2 else line
+
+
+def reads_safe_to_merge(body, narrow=False):
+    """lens.Review.read_problem: `safe to merge` over the lines of one paragraph (_paragraphs, _rendered) of the
+    comment's plain lines (lens.plain_lines: no fence, indented block or quote): a report hard-wrapped there looks like
+    one as it does on one line (issue #888)."""
+    lines = lens.plain_lines(body, blank=True)
+    return any(SAFE_TO_MERGE_RE.search(' '.join(_rendered(lines, para, narrow))) for para in _paragraphs(lines))
 
 
 STATE_RE = re.compile(r'state\s*:\s*\S', re.I)
@@ -1051,7 +1132,8 @@ LOOSE = 'loose'         # a comment that looks like a report but reads nothing, 
 #                         person's: its finding lines block, it needs no section (it may be a fix-round note)
 UNREAD = 'unread'       # a lens report that reads nothing (edited, hidden, a short sha), covered by such an override:
 #                         its findings cannot be read, so it blocks
-CLEARED = 'cleared'     # a person's override is newer: nothing of it is judged
+CLEARED = 'cleared'     # a person's override is newer, or a later read of the head with no blocker or major
+#                         (head_check.review_rounds): nothing of it is judged
 NOT_JUDGED = 'skip'     # it reads nothing and nothing covers it: the head fails for it already
 
 
@@ -1059,7 +1141,7 @@ NOT_JUDGED = 'skip'     # it reads nothing and nothing covers it: the head fails
 class Rounds:
     round: int          # review_round of the lens headers: the fix rounds
     approach: bool      # the approach lens is required (round >= rounds.approach_at, not null, and no person decided)
-    over_cap: bool      # round > rounds.max and no person decided
+    over_cap: bool      # round > rounds.max and no person decided: no more lens rounds start; never a problem itself
     findings: tuple     # (lens key, kind, line) of every blocker or major no later round or person cleared
     problems: tuple     # why the head fails, plain text; empty: findings and rounds pass
     reads: int = 0      # how many different changes the lens headers read (fix_rounds); more than round: some are no
@@ -1096,15 +1178,9 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
     than every lens comment; change_of: fix_rounds'. prefix: the config's override prefix, for the
     reasons."""
     (n, reads), cap = fix_rounds(history, change_of), review.rounds.max
-    over = n > cap and not decided
+    over = n > cap and not decided   # planning only (owner 12-13): the cap never holds a head by itself
     way = person_way(review, prefix)
     problems = []
-    if over:
-        problems.append(f'review round {n} is past the cap of {cap} rounds (issue #100): no more rounds; a person '
-                        f'decides: close the pull request, or {way}'
-                        + ('' if not review.override_authors else '. A person\'s override alone is enough'
-                           + ('' if review.rounds.approach_at is None else
-                              ', also for a required approach lens that never posted')))
     found = []
     if review.findings:
         for key in sorted(reports):
@@ -1116,7 +1192,9 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
                                 f'person\'s covers it, so its findings cannot be read (issue #99): that lens posts a '
                                 f'new report, or {way}')
                 continue
-            said, section = read_findings(body)
+            # a loose comment without the lens marker reads as report_problem read it to hold the head (HELD): its
+            # title line and its `not safe to merge` prose are findings too, so an agent's override clears none of them
+            said, section = read_findings(body, how == LOOSE and not lens.has_marker(body))
             for kind, line in said:
                 found.append((key, kind, line))
             if how == REPORT and not said and not section:
@@ -1124,9 +1202,7 @@ def judge_rounds(review, history, reports, decided=False, change_of=None, prefix
                                 f'(issue #99): write `blocker: none` and `major: none`, or the findings, as lines of '
                                 f'the report body (findings in inline review comments are not read)')
         for key, kind, line in found:
-            again = (f'this is round {n} of {cap}: no more rounds; a person decides: close the pull request, or {way}'
-                     if n >= cap else
-                     f'fix it, and lens {key} posts a new report on the fixed head with no blocker or major '
+            again = (f'fix it, and lens {key} posts a new report on the fixed head with no blocker or major '
                      f'(`major: none`); or {way}')
             problems.append(f'lens {key} reported a {kind} that no later round cleared (issue #99): {lens.py_repr(line)}; {again}')
     approach = review.rounds.approach_at is not None and n >= review.rounds.approach_at and not decided
