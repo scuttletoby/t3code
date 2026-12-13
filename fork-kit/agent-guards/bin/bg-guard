@@ -8,6 +8,13 @@ foreground: t3_background_wait, or a loop on that command's PID (it names each P
 through because the PID is in the agent's own process tree, and still when one of the PIDs it named has ended
 before that loop starts (it then names no process: `while kill -0 A || kill -0 B` ends at once on it; tests/
 poll-loop.test.py, BgGuardAgrees and OwnJob, hold the two to that). At most maxBlocks blocks per session, so a deliberate leftover (a test server) never loops.
+Commands of the session's in-process subagents (native `Agent` children) run under the same claude process; they are
+not the agent's own and never block it (a child running a build would hold the parent's turn end for as long, #1808):
+Claude Code writes each Bash command's output to …/<session>/tasks/<id>.output and tells the agent that started a
+command in the background (or moved it there) that id, so when the session has subagents (…/<session>/subagents/
+agent-*.jsonl beside its transcript), a command whose id is not in the session's own transcript is a subagent's. A
+command whose id or transcript cannot be read still counts, and so does one in another session's folder: after /clear
+the agent's older commands run on, and the new transcript does not name them.
 
 General (any project, any Claude config dir). Settings, all optional (machine file, bgGuard):
   skipSessionsFiles  files with one session id per line (# comments): sessions never blocked (e.g. orchestrators
@@ -76,6 +83,43 @@ def background_commands(root, mine):
     return out
 
 
+def task_id(pid, session):
+    """The Bash tool task id of a running command of `session` (its output goes to …/<session>/tasks/<id>.output), or
+    ''."""
+    try:
+        folder, _, name = os.readlink(f'/proc/{pid}/fd/1').rpartition('/')
+    except OSError:
+        return ''
+    tid = name[:-len('.output')] if folder.endswith(f'/{session}/tasks') and name.endswith('.output') else ''
+    return tid if tid.isalnum() else ''
+
+
+def subagents_commands(running, transcript):
+    """The PIDs of `running` that belong to an in-process subagent of the session (see the top of this file): none
+    when the session has no subagent transcripts, or its own transcript cannot be read."""
+    if not transcript or not transcript.endswith('.jsonl'):
+        return set()
+    try:
+        if not any(n.startswith('agent-') and n.endswith('.jsonl')
+                   for n in os.listdir(os.path.join(transcript[:-len('.jsonl')], 'subagents'))):
+            return set()
+        session = os.path.basename(transcript)[:-len('.jsonl')]
+        ids = {pid: task_id(pid, session) for pid, _ in running}
+        unseen = {t.encode() for t in ids.values() if t}
+        with open(transcript, 'rb') as f:
+            tail = b''
+            while unseen:
+                chunk = f.read(1 << 22)
+                if not chunk:
+                    break
+                window = tail + chunk
+                unseen = {t for t in unseen if t not in window}
+                tail = window[-64:]
+    except OSError:
+        return set()
+    return {pid for pid, t in ids.items() if t and t.encode() in unseen}
+
+
 def skipped(c):
     s = set()
     for f in c['skipSessionsFiles']:
@@ -121,6 +165,8 @@ def decide(data, c, start_pid):
         mine.add(p)
         p = ppid(p)
     running = background_commands(root, mine)
+    children = subagents_commands(running, data.get('transcript_path') or '')
+    running = [r for r in running if r[0] not in children]
     if not running:
         return None
     if not count_block(c, sid):
