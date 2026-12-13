@@ -20,12 +20,15 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../provider/ClaudeModelCatalog.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import * as Downgrade from "./claudeModelDowngrade.ts";
 
 const INSTANCE = ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER);
 const MODEL = { instanceId: INSTANCE, model: "claude-sonnet-4-6" } satisfies ModelSelection;
@@ -284,6 +287,32 @@ describe("Claude model downgrade refusal", () => {
       assert.equal(run.settled[1]?.status, "completed");
       assert.equal(run.closes, 0);
     }),
+  );
+
+  it.effect("a guard stop that runs after its turn settled sends nothing to the process", () =>
+    Effect.gen(function* () {
+      const turn = { input: { modelSelection: { model: MODEL.model } } };
+      const activeTurn = yield* Ref.make<typeof turn | null>(turn);
+      const sent: Array<string> = [];
+      const live = {
+        selection: { queryIdentity: "query", apiModelId: MODEL.model },
+        query: {
+          interrupt: Effect.sync(() => void sent.push("interrupt")),
+          close: Effect.sync(() => void sent.push("close")),
+        },
+      };
+      const guard = yield* Downgrade.make(
+        BUNDLED_CLAUDE_MODEL_CATALOG,
+        () => Effect.sync(() => void sent.push("stop")),
+        activeTurn,
+      );
+      yield* guard.observe(turn, live, fallbackNotice, false);
+      // A user Stop settles the turn before the guard's stop fiber runs.
+      yield* Ref.set(activeTurn, null);
+      yield* Effect.yieldNow;
+      assert.deepEqual(sent, []);
+      assert.equal(guard.settle({ context: turn, status: "interrupted" }).status, "interrupted");
+    }).pipe(Effect.scoped),
   );
 
   it.effect("fails the run when a reply after a refusal comes from another model", () =>
