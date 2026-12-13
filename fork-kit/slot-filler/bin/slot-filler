@@ -48,7 +48,10 @@ Each run (one at a time: a flock; a second run exits at once):
     runs in a row (3) it sends each parent of idleAlarm.to (default: the config's parentThreadId; a settled
     or gone one is skipped) ONE message (POST /api/fork/delegate/notify) per idle streak, two alarms at least idleAlarm.everyMinutes (15) apart;
  8. tells the parent once, in the run that sees it, about each new stopped marker, each red head of a PR past
-    fixRed.maxRuns and each item that can never start;
+    fixRed.maxRuns and each item that can never start. A queue item whose PR closed (or merged while it waits for
+    CI), or that waited longer than retire.afterDays (7), moves to retired/ with retiredReason, retiredAt and
+    retiredFrom, and its parent is told once; so does a held/ or parked (retire.dirs) item whose PR closed or merged,
+    and a parked one waiting longer (README.md, "Retired");
  9. with a `focus` (area names) starts nothing outside it: a queue item of another area, or of none it can tell, moves
     to held/ and back once the focus allows it. `areas` says which paths and issue labels are one area. A backlog item
     with `pick: issues` takes all open issues of one area as one pull request, and ready lens items of one lens and
@@ -148,6 +151,9 @@ SETTLE_S = 120         # a start's cost counts as pending this long: then its ow
 FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
 PSI_SOME, PSI_FULL = 10.0, 2.0   # memory pressure avg10 (%) at which nothing starts there (as capacity_rule's elevated)
 AREA_TTL_S = 15 * 60    # how long the area GitHub's answer gives a PR or issue is kept
+RETIRE_AFTER_DAYS = 7   # retire.afterDays: a queue or parked item waiting longer than this moves to retired/
+RETIRE_PRS_TTL_S = 15 * 60   # how long one repository's list of closed pull requests is kept for parked items
+RETIRE_MARKS = ('retiredReason', 'retiredAt', 'retiredFrom')   # what retire() adds to an item it moves
 ISSUES_TTL_S = 5 * 60   # how long the list of open issues (and the issues open PRs name) is kept for picks
 BATCH_FRESH_S = 10 * 60  # a pick's issues stay taken this long after its start, also while T3 does not show its task
 WRITER_BATCH_MAX = 8    # writerBatch.maxIssues: the most issues one area pull request takes
@@ -972,6 +978,14 @@ def load_config(path):
                               '(another account; kinds from ' + ', '.join(KINDS) + '; "machines", if given, names '
                               'machines of this config)')
     c['usageFallback'] = ufb
+    rt = c.get('retire', {})
+    days = rt.get('afterDays', RETIRE_AFTER_DAYS) if isinstance(rt, dict) else None
+    if not (isinstance(rt, dict) and set(rt) <= {'dir', 'afterDays', 'dirs'}
+            and (rt.get('dir') is None or (isinstance(rt['dir'], str) and rt['dir']))
+            and (days is None or (isinstance(days, (int, float)) and not isinstance(days, bool) and days >= 0))
+            and isinstance(rt.get('dirs', []), list) and all(isinstance(x, str) and x for x in rt.get('dirs', []))):
+        raise ConfigError(f'config {path}: "retire" must be {{"dir": "<folder>", "afterDays": <days, 0 or null: '
+                          'never>, "dirs": ["<parked folder>", ...]}} (each optional)')
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
     c.setdefault('backlogDir', os.path.join(os.path.dirname(c['queueDir'].rstrip('/')) or '.', 'backlog'))
     c.setdefault('defaults', {})
@@ -2053,6 +2067,136 @@ class Filler:
                     p['state'] != 'OPEN' or rw.get('head') and rw['head'] != p['head']):
                 return rw
         return None
+
+    # --- retired: work that can never start, or waited too long, leaves the waiting folders by itself -------------
+    def retire_cfg(self):
+        """(retired folder, days an item may wait or None: never, parked folders). `retire` in the config: `dir`
+        (default retired/ next to the queue folder), `afterDays` (RETIRE_AFTER_DAYS), `dirs` (none)."""
+        rt = self.cfg.get('retire') if isinstance(self.cfg.get('retire'), dict) else {}
+        d = expand(rt.get('dir')) or os.path.join(os.path.dirname(self.q.rstrip('/')) or '.', 'retired')
+        return d, rt.get('afterDays', RETIRE_AFTER_DAYS) or None, [expand(x) for x in rt.get('dirs') or []]
+
+    def retire(self, path, why, folder):
+        """Moves the item file at `path` to the retired folder with retiredReason, retiredAt and retiredFrom (copy
+        first, then the source goes); its new path, or None when the file is gone or no JSON object. Safe to run
+        again: a copy of this same item there (a run that stopped before the source went) is written over, never a
+        second one; another item's file with that name is never: this one is `<id>.2.json` (.3 ...)."""
+        try:
+            raw = read_json(path)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        bare = lambda x: {k: v for k, v in x.items() if k not in RETIRE_MARKS}  # noqa: E731
+        d, stem, n = self.retire_cfg()[0], os.path.basename(path)[:-5], 1
+        dest = os.path.join(d, stem + '.json')
+        while os.path.exists(dest):
+            try:
+                old = read_json(dest)
+            except (OSError, ValueError):
+                old = None
+            if isinstance(old, dict) and bare(old) == bare(raw):
+                break
+            n += 1
+            dest = os.path.join(d, f'{stem}.{n}.json')
+        if os.path.realpath(dest) == os.path.realpath(path):
+            return None       # already in the retired folder: never written over itself, never removed
+        write_json(dest, dict(raw, retiredReason=why, retiredAt=iso(self.w.now()), retiredFrom=folder))
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        self.log(f'retired {stem}: {why}; moved to {dest}')
+        return dest
+
+    def waited_s(self, it, mtime):
+        """Seconds an item has waited: since its file was written, or since it came back from retired/ (retiredAt:
+        a move keeps the old mtime)."""
+        back = parse_time(it.get('retiredAt'))
+        start = max(mtime, back.timestamp()) if back else mtime
+        return self.w.now().timestamp() - start
+
+    def pr_gone(self, it):
+        """True when the item waits on a PR (readyWhen) that is closed, or merged while it waits for CI: it can never
+        fire. From the PR read ready() just made (no other gh call). Unreadable is not gone."""
+        rw = it.get('readyWhen')
+        if not isinstance(rw, dict) or rw.get('type') not in ('pr-green', 'pr-merged', 'pr-red'):
+            return False
+        try:
+            p = self.pr(rw['pr'], self.item_repo(it))
+        except Exception:  # noqa: BLE001 - GitHub down: nothing is known
+            return False
+        return p['state'] == 'CLOSED' or p['state'] == 'MERGED' and rw['type'] != 'pr-merged'
+
+    def retire_waiting(self, it, why, src, mtime):
+        """A queue item that waits (`why`) moves to retired/ when its PR closed (or merged while it waits for CI), or
+        when it waited longer than retire.afterDays; its parent is told once. Never a backlog item (`src`), nor an
+        autostep one while autostep is on (its sweep cancels it). True when it moved."""
+        if src is not None or it.get('autostep') and self.autostep_cfg()[0]:
+            return False
+        days = self.retire_cfg()[1]
+        reason = why if self.pr_gone(it) else (f'waited over {days:g} days ({why})'
+                                               if days and self.waited_s(it, mtime) > days * 86400 else None)
+        dest = reason and self.retire(os.path.join(self.q, it['id'] + '.json'), reason, self.q)
+        if dest:
+            self.tell(f'retired:{it["id"]}:{iso(self.w.now())}', self.parent_of(it),
+                      f'[slot filler] {it["id"]} retired: {reason}. Moved to {dest}; to queue it again, move it back '
+                      'with another readyWhen.')
+        return bool(dest)
+
+    def closed_prs(self, repo):
+        """{number: CLOSED or MERGED} of the repository's newest closed pull requests: one gh call per repository,
+        kept RETIRE_PRS_TTL_S in state/closed-prs.json for the parked folders."""
+        path = os.path.join(self.state, 'closed-prs.json')
+        try:
+            st = read_json(path)
+        except (OSError, ValueError):
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        row = st.get(repo.lower())
+        if not (isinstance(row, dict) and isinstance(row.get('prs'), dict) and self.young(row.get('at'),
+                                                                                           RETIRE_PRS_TTL_S)):
+            rows = self.w.gh(['pr', 'list', '-R', repo, '--state', 'closed', '--limit', '1000',
+                              '--json', 'number,state'])
+            row = st[repo.lower()] = {'at': iso(self.w.now()), 'prs': {
+                str(r['number']): r['state'] for r in rows or []
+                if isinstance(r, dict) and r.get('state') in ('CLOSED', 'MERGED') and pr_number_ok(r.get('number'))}}
+            write_json(path, st)
+        return row['prs']
+
+    def retire_parked(self):
+        """Nothing starts from held/ (outside the focus) or the parked folders (retire.dirs: items people hold by
+        hand), so nothing else ever looks at them again. Here an item there that waits on a PR (readyWhen, or a
+        lens-watch file's `pr`) that is closed, or merged while it waits for CI, moves to retired/; in a parked
+        folder also one older than retire.afterDays (never a standing `repeat` item, never held/: the focus decides
+        there). A repository gh cannot read now is asked again next run; the log says so."""
+        retired, days, dirs = self.retire_cfg()
+        unread, own = {}, {os.path.realpath(x) for x in (retired, self.q, self.started_dir, self.backlog_dir)}
+        for folder, aged in [(self.held_dir, False)] + [(x, True) for x in dirs if os.path.realpath(x) not in own]:
+            for path in self.queue_files(folder):
+                try:
+                    it, mtime = read_json(path), os.path.getmtime(path)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(it, dict):
+                    continue
+                rw = it.get('readyWhen')
+                if not isinstance(rw, dict) and isinstance(it.get('lenses'), list):
+                    rw = {'type': 'pr-green', 'pr': it.get('pr')}       # a lens-watch file waits for green
+                reason = None
+                if isinstance(rw, dict) and rw.get('type') in ('pr-green', 'pr-merged', 'pr-red') \
+                        and pr_number_ok(rw.get('pr')):
+                    repo = self.item_repo(it)
+                    try:
+                        state = self.closed_prs(repo).get(str(rw['pr'])) if repo not in unread else None
+                    except Exception as e:  # noqa: BLE001 - GitHub down: nothing is known, ask next run
+                        unread[repo], state = str(e)[:120], None
+                    if state == 'CLOSED' or state == 'MERGED' and rw['type'] != 'pr-merged':
+                        reason = f'PR {self.pr_label(rw["pr"], repo)} is {state.lower()}'
+                if not reason and aged and days and not it.get('repeat') and self.waited_s(it, mtime) > days * 86400:
+                    reason = f'parked over {days:g} days'
+                if reason:
+                    self.retire(path, reason, folder)
+        for repo, e in unread.items():
+            self.note(f'retire/{repo}', f'retire: closed PRs of {repo} unreadable ({e}); asked again next run')
 
     def tell_dead(self, it, why, path):
         """One message per item that can never start, to its parent. Not for an autostep item while autostep is on:
@@ -5260,7 +5404,7 @@ class Filler:
         machines = set(self.cfg['machines'])
 
         waits = lambda it: self.waiting_work(it, wanted)  # noqa: E731
-        for at, (it, _, key, src, keep) in enumerate(items):
+        for at, (it, at_mtime, key, src, keep) in enumerate(items):
             if machines <= full | set(self.offline):
                 break
             if it['id'] in self.batched:
@@ -5294,6 +5438,8 @@ class Filler:
                     continue      # a lens told no format would post a report the gate never counts
             if why:
                 self.note(key, f'waiting {it["id"]}: {why}')
+                if self.retire_waiting(it, why, src, at_mtime):
+                    continue
                 if self.dead(it):
                     self.tell_dead(it, why, src or os.path.join(self.q, it['id'] + '.json'))
                 else:
@@ -5762,6 +5908,10 @@ class Filler:
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
         self.note_batched()
+        try:
+            self.retire_parked()       # last: what this run started or retired from the queue is not looked at again
+        except Exception as e:  # noqa: BLE001 - a bug or a full disk there never stops the filling
+            self.note('retire/error', f'retire: stopped this sweep: {type(e).__name__}: {str(e)[:200]}')
         for it in self.unjudged:
             self.waiting_work(it, wanted)
         self.idle_check(counts, wanted)
