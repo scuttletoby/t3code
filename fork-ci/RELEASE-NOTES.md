@@ -13,6 +13,28 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-check: `except_rules`, a rule leaves paths to rules further down; glob cap 16,384 (#1966)
+
+A rule may name rules further down in the optional `except_rules`: a changed path one of their globs matches does not
+belong to it and goes on down the list. A critical folder can so leave its tests and docs to the light tests-and-docs
+rule (no lens) while agent instruction files in it, matched by a rule above tests-and-docs, keep theirs. The gate, the
+review kit's plan and T3's lens tools judge it the same way (shared vectors). The order check ignores the key, so it
+refuses everything it refused before. A name that is no rule further down, the catch-all rule, a rule with a
+non-empty `except_rules` of its own, an entry that is no name, or a name written twice is a config error; `[]` is the
+same as leaving the key out. A named rule takes every path its globs match from the rule naming it, so keep its globs
+narrow.
+
+The glob cap on a config a pull request writes rises from 2,048 to 16,384 characters in all. The order check compares
+every pair of globs, so it now also stops after 1,000,000 search steps (counted, not timed: the same answer on every
+machine) and refuses the config. The worst shapes under the caps take under a second on Linux, less than the worst
+under the old cap.
+
+**Upgrade**: nothing. To use `except_rules`, add it only once every reader of the queue config has it, or that reader
+refuses the unknown key: the gate's pin (an older gate refuses every head), the T3 app (its lens tools) and the
+installed fork-kit copy on each machine that plans and merges reviews. Add it in a pull request of its own, after the
+pin move: the gate reads the key from the base only. Before a release without the key is pinned again, or an older app
+or kit comes back, take the key out.
+
 ### pr-queue: a rebased head keeps auto-merge on; a stuck GitHub call no longer leaves it off
 
 The queue and head-check now share one answer for "does this head still carry the review" (`pr_queue.carries`).
@@ -725,7 +747,7 @@ reason) when that config:
 - is deleted, or is no longer a regular file (git mode 100644 or 100755): a folder, a symlink or a submodule entry
   is refused, even one whose object is the config's own (the queue reads only a regular file's config);
 - is over the caps on a config a pull request writes: 32 KiB, 128 characters per glob in `review.rules[].paths`, and
-  2,048 glob characters in all;
+  2,048 glob characters in all (16,384 since #1966, with a step budget for the order check);
 - cannot be read or checked at all (any error is a refusal that names it, never a crash or a pass).
 
 Merged, any of these would leave a base config that refuses every pull request after it, the fix too. A pull request
