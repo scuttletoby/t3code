@@ -1,13 +1,26 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own note is English only; upstream's translation catalogs hold no fork keys. */
 // Fork (issue 1499 part 3): what a queued row in the composer waits for, and why. A person's
 // steer parked for the turn's next step (upstream's `steerWhenReadyRunId`) is not queued for the
-// turn's end: the server sends it into the next step (server fork/steerIn.ts).
-import type { OrchestrationV2ProviderCapabilities, RunId } from "@t3tools/contracts";
+// turn's end: the server sends it into the next step (server fork/steerIn.ts). A row of a held
+// queue, or of one a usage limit stops, says it is paused, why, and what starts it (issue 1499 S5).
+import type {
+  OrchestrationV2ProviderCapabilities,
+  ProviderInstanceId,
+  RunId,
+} from "@t3tools/contracts";
+import { deriveResumableRunId } from "@t3tools/client-runtime/state/thread-execution";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { QueuedThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+  usageLimitBlockedRun,
+} from "@t3tools/shared/orchestrationV2ThreadError";
+import * as DateTime from "effect/DateTime";
 
 export interface QueuedDelivery {
-  readonly kind: "steering_in" | "queued";
+  readonly kind: "steering_in" | "queued" | "paused";
   readonly label: string;
   /** Why it waits, for the row's tooltip. */
   readonly why: string;
@@ -22,9 +35,103 @@ export interface QueuedDeliveryContext {
    * and not a compaction or sign-out (`/compact`, `/logout`), which takes no steer.
    */
   readonly takesEarlierSteers: boolean;
+  /** Why this row waits although no turn runs, from `queuePauseReason`. */
+  readonly pausedWhy: string | null;
 }
 
 const UNTIL_TURN_ENDS = "Runs when the current turn ends.";
+const STARTS_HELD = "Resume thread or Send now starts it.";
+/** The state does not show why: the server also holds for a provider disabled in this project. */
+const HELD_UNSEEN =
+  "The queue was paused before this could start. Resume thread or Send now starts it, unless its provider is turned off for this project.";
+/** The notice ProviderRuntimeRecoveryService.ts leaves on a turn the server cut off. */
+const RESTART_NOTICE_TITLES = new Set(["Server restarted", "Server shut down"]);
+
+/**
+ * Why a queued row waits although no turn runs, and what starts it; `null` when it does not.
+ * The projection carries no hold reason, so this names only a cause its runs show. The server
+ * refuses Resume and Send now behind an unfinished worktree setup, and Send now behind a usage
+ * limit (`queue.resume` in Orchestrator.ts). A usage limit stops the queue without holding it.
+ */
+export function queuePauseReason(
+  projection: Pick<
+    ThreadStructure,
+    | "runs"
+    | "turnItems"
+    | "thread"
+    | "attempts"
+    | "providerTurns"
+    | "providerThreads"
+    | "providerSessions"
+  >,
+  run: QueuedThreadRun["run"],
+): string | null {
+  const { runs, turnItems } = projection;
+  const held = run.queueHeld === true;
+  if (
+    held &&
+    projection.thread.worktreePath === null &&
+    runs.some(
+      (candidate) =>
+        (candidate.status === "failed" || candidate.status === "interrupted") &&
+        candidate.startedAt === null &&
+        candidate.workspacePreparation?.type === "worktree",
+    )
+  ) {
+    return "The thread's worktree was not set up, so nothing starts in the wrong folder. Retry the worktree setup or choose a workspace for the thread. Resume thread and Send now work only after that.";
+  }
+  const last = latestExecutedRun(runs);
+  const limitedRun = (instanceId: ProviderInstanceId) => {
+    const session = projection.providerSessions
+      .filter((candidate) => candidate.providerInstanceId === instanceId)
+      .reduce<ThreadStructure["providerSessions"][number] | null>(
+        (latest, candidate) =>
+          latest === null || DateTime.isGreaterThan(candidate.updatedAt, latest.updatedAt)
+            ? candidate
+            : latest,
+        null,
+      );
+    return usageLimitBlockedRun(
+      runs.filter((candidate) => candidate.providerInstanceId === instanceId),
+      turnItems,
+      session?.lastError ?? null,
+    );
+  };
+  if (last !== null && limitedRun(last.providerInstanceId)?.id === last.id) {
+    const resumes = deriveResumableRunId(projection, { lastErrorClass: "usage_limit" }) !== null;
+    return `The last turn hit the provider's usage limit. ${
+      resumes
+        ? "Resume thread continues that turn, and this runs after it."
+        : "Send a new message to go on, and this runs after it."
+    }`;
+  }
+  if (!held) {
+    if (last === null || last.completedAt === null) return null;
+    const limited = limitedRun(run.providerInstanceId);
+    return latestRootProviderFailure(limited, turnItems)?.resetAt == null
+      ? null
+      : "Its provider hit a usage limit on an earlier turn. Send now starts it without waiting for the reset.";
+  }
+  if (last?.status === "failed" && last.providerInstanceId === run.providerInstanceId) {
+    const failure = latestRootProviderFailure(last, turnItems);
+    if (failure !== null && failure.class !== "validation_error") {
+      return `The last turn failed. ${STARTS_HELD}`;
+    }
+  }
+  if (last?.status === "interrupted") return `The last turn was stopped. ${STARTS_HELD}`;
+  if (
+    last?.status === "cancelled" &&
+    turnItems.some(
+      (item) =>
+        item.type === "system_notice" &&
+        item.runId === last.id &&
+        RESTART_NOTICE_TITLES.has(item.title ?? ""),
+    )
+  ) {
+    return `A server restart cut off the last turn. ${STARTS_HELD}`;
+  }
+  return HELD_UNSEEN;
+}
 
 type Entry = Pick<QueuedThreadRun, "run" | "text" | "attachments" | "message">;
 
@@ -58,8 +165,9 @@ export function queuedDelivery(
   context: QueuedDeliveryContext | null = null,
 ): QueuedDelivery | null {
   const { run } = entry;
-  // A held queue shows its own pause and Resume.
-  if (run.status !== "queued" || run.queueHeld === true) return null;
+  if (run.status !== "queued") return null;
+  const pausedWhy = context?.pausedWhy ?? (run.queueHeld === true ? HELD_UNSEEN : null);
+  if (pausedWhy !== null) return { kind: "paused", label: "Paused", why: pausedWhy };
   if (run.steerWhenReadyRunId !== undefined && steersIn(entry, context)) {
     return {
       kind: "steering_in",

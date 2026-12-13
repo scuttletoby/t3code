@@ -1,5 +1,5 @@
-// Fork (issue 1499 part 3): one line under a queued row saying whether it steers into the running
-// turn's next step or waits for the turn to end, and why (forkQueuedDelivery.ts).
+// Fork (issue 1499 part 3, S5): one line under a queued row saying whether it steers into the running
+// turn's next step, waits for the turn to end or is paused with its queue, and why (forkQueuedDelivery.ts).
 import {
   resolveActiveThreadRun,
   type QueuedThreadRun,
@@ -9,7 +9,7 @@ import { useThreadRouteRef } from "~/hooks/useThreadRouteTarget";
 import { cn } from "~/lib/utils";
 import { useQuietThreadProjection } from "~/state/entities";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { queuedDelivery, type QueuedDeliveryContext } from "./forkQueuedDelivery";
+import { queuedDelivery, queuePauseReason, type QueuedDeliveryContext } from "./forkQueuedDelivery";
 
 const STEERED_RUN_STATUSES = new Set(["preparing", "starting", "running"]);
 
@@ -18,7 +18,7 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
   const route = useThreadRouteRef();
   const ref = entry !== undefined && route?.threadId === entry.run.threadId ? route : null;
   const projection = useQuietThreadProjection(ref)?.projection;
-  if (projection == null) return null;
+  if (projection == null || entry === undefined) return null;
   const activeRun = resolveActiveThreadRun(projection);
   const providerThread = projection.providerThreads.find(
     (thread) => thread.id === activeRun?.providerThreadId,
@@ -39,6 +39,7 @@ function useDeliveryContext(entry: QueuedThreadRun | undefined): QueuedDeliveryC
         runMessage.attachments.length === 0 &&
         ["/compact", "/logout"].includes(runMessage.text.trim().toLowerCase())
       ),
+    pausedWhy: queuePauseReason(projection, entry.run),
   };
 }
 
