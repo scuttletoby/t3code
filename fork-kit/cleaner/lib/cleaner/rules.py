@@ -213,13 +213,25 @@ def _save_tmp_start(cfg, key):
     return None
 
 
+def _tmp_next_start(judged, start, after):
+    """Where the next run's queue starts (a key, or None for the oldest): `after` (the last deletable entry judged,
+    when more waited than tmp.maxEntries), unless a delete was left by the time budget: then just before the first
+    one left in judged order (the key judged before it, or this run's own `start` when it was the first), so the
+    entries this run judged but did not delete come first next time."""
+    for at, (key, item) in enumerate(judged):
+        if item is not None and item.done == 'left':
+            return judged[at - 1][0] if at else start
+    return after
+
+
 def plan_tmp(cfg, facts, plan, measure):
     """Each plan or run judges at most tmp.maxEntries deletes, tmp.maxEntries deletable entries that do not go
     (kept, changed inside, gone) and tmp.maxEntries report-only entries (#1604), so it reads at most three times
     tmp.maxEntries trees. A kept entry takes no delete slot, and a run that leaves deletable entries for later notes
     the last one it judged: the next run goes on after it, so entries kept on every run never stop the rule.
     Report-only entries come last and never take a delete slot. Entries the journal names half deleted (plan.skip)
-    are not judged: the engine keeps them."""
+    are not judged: the engine keeps them. A delete a run's time budget left (engine.Budget: done 'left') was not
+    done: the next run starts at the first such entry, not after it (_tmp_next_start)."""
     if not cfg.tmp_patterns and not cfg.tmp_tests:
         return
     names, problem = _entries(cfg.tmp_root)
@@ -231,12 +243,15 @@ def plan_tmp(cfg, facts, plan, measure):
     held = 0                                            # deletable entries judged that do not go
     left = {True: 0, False: 0}
     last = None                                         # the key of the last deletable entry judged
-    for deletable, key, path in _old_tmp_entries(cfg, facts, names or (), plan.skip, _tmp_start(cfg)):
+    start = _tmp_start(cfg)
+    judged = []                                         # (key, its item or None), deletable entries in judged order
+    for deletable, key, path in _old_tmp_entries(cfg, facts, names or (), plan.skip, start):
         if taken[deletable] >= cap or deletable and held >= cap:
             left[deletable] += 1
             continue
         if deletable:
             last = key
+            judged.append((key, None))
         else:
             taken[False] += 1                           # charged before the read: kept, changed inside or gone
         answer = tmp_answer(cfg, facts, path)
@@ -252,9 +267,10 @@ def plan_tmp(cfg, facts, plan, measure):
         else:
             taken[True] += 1
             items.append(Item('path', path, 'tmp', why, look.size, look))
+            judged[-1] = (key, items[-1])
     plan.kept += sorted(kept, key=lambda k: k.path)
     plan.items += sorted(items, key=lambda i: i.path)
-    plan.after.append(lambda: _save_tmp_start(cfg, last if left[True] else None))
+    plan.after.append(lambda: _save_tmp_start(cfg, _tmp_next_start(judged, start, last if left[True] else None)))
     waiting = [f'{n} more {what} than tmp.maxEntries ({cap})'
                for n, what in ((left[True], 'old entries' if left[True] > 1 else 'old entry'),
                                (left[False], 'report-only entries' if left[False] > 1 else 'report-only entry')) if n]
@@ -615,6 +631,10 @@ def _remove_own(partial):
 # other hidden process of the user is judged by its nearest readable ancestor (_judged_by); one with none keeps
 # every session ("could not read"). Compared with /proc/<pid>/comm.
 HIDDEN_OK = ('systemd', '(sd-pam)', 'gpg-agent', 'ssh-agent', 'scdaemon', 'keyboxd', 'gnome-keyring-d')
+# A hidden `ssh` that is the main process of a system service root installed, with User= this user (Proc.system_service,
+# facts.SERVICE_TUNNELS) is that service's tunnel, like a root daemon's helper: it hides itself and runs no agent.
+# Only that case: a hidden process of the user in any other system service (cron, atd, vsftpd, smbd, an agent runner
+# with User=) may be an agent's and is judged as above.
 # Root daemons whose helper handed to the user (Proc.forked_by_root) runs only the daemon's own code and opens no
 # agent's files: sshd's session process (`sshd: <user>`; `sshd-session` from OpenSSH 9.8). Such a helper is that
 # daemon's, like the root processes whose open files the cleaner never sees. Another root service's session child
@@ -663,19 +683,35 @@ def session_alive(cfg, facts, path, look):
         processes = facts.processes()
     except Unreadable as ex:
         return Refusal('could not read', f'the process list ({ex})')
+    newest = max(look.newest if look is not None else 0.0, said or 0.0)
+    refusal = _processes_refusal(processes, path, sid, project, newest)
+    # A hidden process may only be starting or ending: one look again after a pause, for all of them at once
+    # (read_processes). Then whatever it shows is asked again from the start, a process that started in the pause too.
+    if refusal is not None and refusal.code == 'could not read' and processes.look_again():
+        refusal = _processes_refusal(processes, path, sid, project, newest)
+    return refusal
+
+
+def _hidden_unread(processes):
+    """The user's hidden processes nothing can be said of: not a helper that hides on purpose (HIDDEN_OK), not a root
+    daemon's helper (ROOT_HELPERS), not a system service's own tunnel (Proc.system_service), and without a readable ancestor."""
+    return [p for p in processes.own if p.hidden and p.name not in HIDDEN_OK
+            and not (p.forked_by_root and p.name in ROOT_HELPERS) and p.system_service is None
+            and _judged_by(p, processes.own) is None]
+
+
+def _processes_refusal(processes, path, sid, project, newest):
+    """session_alive's questions to the process list: a refusal, or None."""
     if processes.uses(path):
         return Refusal('session alive', 'a process works in it, has a file or folder in it open, or names its path')
     if processes.names(sid):
         return Refusal('session alive', 'a process names its id (command line or environment)')
     # A hidden process with a readable ancestor is that ancestor's: the ancestor's command line, environment, working
     # folder and open files were asked above and are asked below, like every other process.
-    unread = [p for p in processes.own if p.hidden and p.name not in HIDDEN_OK
-              and not (p.forked_by_root and p.name in ROOT_HELPERS)
-              and _judged_by(p, processes.own) is None]
+    unread = _hidden_unread(processes)
     if unread:
         return Refusal('could not read', f'process {unread[0].pid} ({unread[0].name or "?"}) of this user does not '
                                          'show its open files or environment')
-    newest = max(look.newest if look is not None else 0.0, said or 0.0)
     for p in processes.own:
         for where in sorted(p.paths):
             if where.endswith(DELETED):
