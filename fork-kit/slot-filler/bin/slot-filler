@@ -1188,8 +1188,8 @@ def restore(repo_dir, iid, out=None):
     checkout of the repo on a machine that can push it: fetches the branch, checks each bundle in it, and pushes the
     item's own branch only (the one RECOVERY_SH named in the recovery commit), never forced: a branch that moved on
     meanwhile is left to a person. Any other branch in a bundle, and the repo's default branch even when named, is
-    refused and not pushed. Then deletes the recovery branch. 0 done, 1 not (the reason printed; the recovery branch
-    is kept)."""
+    refused and not pushed. Then deletes the recovery branch. 0 the item's branch pushed (the recovery branch kept
+    when a bundle held another branch too), 1 not (the reason printed; the recovery branch is kept)."""
     out = out or sys.stdout
     git = ['git', '-C', repo_dir]
 
@@ -1252,11 +1252,15 @@ def restore(repo_dir, iid, out=None):
                     return 1
                 print(f'restore {iid}: pushed {branch} at {sha[:12]}', file=out)
                 pushed = True
-    if refused or not pushed:
+    if not pushed:
         print(f'restore {iid}: ' + (f'not pushed, not the item\'s branch {branch}: {", ".join(refused)}. '
                                     if refused else f'no bundle holds {branch}. ') +
               f'{ref} kept for a person', file=out)
         return 1
+    if refused:
+        print(f'restore {iid}: done, {branch} pushed; not pushed, not the item\'s branch: {", ".join(refused)}. '
+              f'{ref} kept for a person', file=out)
+        return 0
     r = run('push', '-q', f'--force-with-lease={ref}:{tip}', 'origin', f':{ref}')
     print(f'restore {iid}: deleted {ref}' if r.returncode == 0 else
           f'restore {iid}: work pushed; {ref} not deleted ({why(r)[:200]})', file=out)
@@ -2910,9 +2914,10 @@ class Filler:
                 if n.endswith('.json'):
                     try:
                         r = read_json(os.path.join(self.started_dir, n))
-                        out[r.get('taskId')] = r
                     except (OSError, ValueError):
-                        pass
+                        continue
+                    if isinstance(r, dict):     # one that is not an object: the recovery check says so
+                        out[r.get('taskId')] = r
         return out
 
     def count(self, children):
@@ -3182,10 +3187,11 @@ class Filler:
 
     def check_recoveries(self):
         """While a writer started on a linked machine lately, GitHub's recovery/<id> branches. One for an item this
-        filler started is a writer's refused push (its task text tells it to make one): logged, the item's
-        parent told once per branch tip, and the machine's record marked refused (`refusedAt`; on a linked machine
-        with the token fingerprint its facts name then), so workflow items go there only after it is measured again
-        (this machine) or with another token or after CAPS_TTL_S (a linked one)."""
+        filler started is a writer's refused push (its task text tells it to make one): the machine's record marked
+        refused once per branch tip (`refusedAt`; on a linked machine with the token fingerprint its facts name then),
+        so workflow items go there only after it is measured again (this machine) or with another token or after
+        CAPS_TTL_S (a linked one), and the item's parent told once per tip (tell: one T3 did not take is tried again
+        next run). recovery.json keeps the tips marked, written after the mark, so a stop in between marks again."""
         repo = self.cfg.get('repo')
         now = self.w.now().timestamp()
         if not repo or not self.recent_remote_writer(now):
@@ -3202,7 +3208,7 @@ class Filler:
         except Exception as e:  # noqa: BLE001 - gh down: asked again next run
             self.note('recovery/gh', f'recovery branches: gh could not list them ({str(e)[:160]})')
             return
-        st, todo = {'seen': {}}, []
+        st, ours = {'seen': {}}, []
         for r in refs if isinstance(refs, list) else []:
             r = r if isinstance(r, dict) else {}
             ref, sha = str(r.get('ref') or ''), (r.get('object') or {}).get('sha')
@@ -3212,17 +3218,14 @@ class Filler:
                     and os.path.isfile(rec_path)):
                 continue                       # not ours: another writer's or a person's
             st['seen'][iid] = sha
-            if seen.get(iid) != sha:
-                try:
-                    rec = read_json(rec_path)
-                except (OSError, ValueError):
-                    rec = {}
-                todo.append((iid, sha, rec if isinstance(rec, dict) else {}))
-        if st['seen'] != seen:
-            write_json(path, st)               # first: a stop after it never tells twice
-        for iid, sha, rec in todo:
+            try:
+                rec = read_json(rec_path)
+            except (OSError, ValueError):
+                rec = {}
+            ours.append((iid, sha, rec if isinstance(rec, dict) else {}))
+        for iid, sha, rec in ours:
             machine = rec.get('machine')
-            if machine in self.cfg['machines']:
+            if seen.get(iid) != sha and machine in self.cfg['machines']:
                 c = dict(self.caps_record(machine), refusedAt=now)
                 if self.cfg['machines'][machine].get('environmentId'):
                     r = self.reading(machine)
@@ -3234,17 +3237,13 @@ class Filler:
                     caps = {}
                 write_json(self.caps_path, dict(caps if isinstance(caps, dict) else {}, **{machine: c}))
                 self.workflow_caps.pop(machine, None)
-            text = (f'[slot filler] {iid} on {machine}: a push was refused, and its work is in branch '
-                    f'{RECOVERY_PREFIX}{iid}. On a machine that can push it, run `slot-filler restore {iid}` in a '
-                    'checkout of the repo.')
-            self.log(text)
-            parent = rec.get('parentThreadId') or self.cfg['parentThreadId']
-            try:
-                ans = self.w.api.notify(parent, f'recovery:{iid}:{sha[:12]}', text)
-                if not (isinstance(ans, dict) and ans.get('state') == 'sent'):
-                    self.log(f'recovery note NOT delivered to {parent}: {str(ans)[:160]}')
-            except ApiError as e:
-                self.log(f'recovery note NOT delivered to {parent}: {e}')
+        if st['seen'] != seen:
+            write_json(path, st)               # after the marks: a stop before it marks again, never skips one
+        for iid, sha, rec in ours:
+            self.tell(f'recovery:{iid}:{sha[:12]}', rec.get('parentThreadId') or self.cfg['parentThreadId'],
+                      f'[slot filler] {iid} on {rec.get("machine")}: a push was refused, and its work is in branch '
+                      f'{RECOVERY_PREFIX}{iid}. On a machine that can push it, run `slot-filler restore {iid}` in a '
+                      'checkout of the repo.')
 
     def warn_in_thread(self, items):
         """Autostep items of another repository that no allowed machine can start: a machine without environmentId
