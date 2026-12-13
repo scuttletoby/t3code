@@ -1,0 +1,15 @@
+{
+  "why": "Fork CI flake (#2052): upstream's test \"keeps a held side popup in place when its trigger moves as the pointer enters the popup\" hovers the badge at its resting place, while the row's hover (group-hover:mr-24) moves the badge aside, out from under the pointer. In fork CI (one shard, GitHub-hosted) the row's CSS :hover was at times never applied at all, though pointer events arrived (the popup opened): the popup was then placed beside the resting badge and the first check failed (3 of 3 runs on the catch-up; with the row hovered first, 2 of 8 runs, once through 68 hovers in 10 s). The fork lines move the badge on the row's pointerenter/pointerleave as well (the same 6rem as mr-24), put the pointer on the row first and wait until the badge has moved aside; then upstream's steps run unchanged. Without holdPositionOnExit the test still fails. Drop this seam when upstream's test reaches the row first and fork CI applies :hover reliably.",
+  "added": [
+    "// Fork: reach the row before the badge, so the badge has moved aside when the pointer lands on it.",
+    "// Fork CI's Chromium at times never applies the row's :hover, so its pointer events move it too.",
+    "const row = trigger.element().parentElement!;",
+    "const badgeStyle = trigger.element().style;",
+    "row.addEventListener(\"pointerenter\", () => badgeStyle.setProperty(\"margin-right\", \"6rem\"));",
+    "row.addEventListener(\"pointerleave\", () => badgeStyle.removeProperty(\"margin-right\"));",
+    "const restingLeft = trigger.element().getBoundingClientRect().left;",
+    "await userEvent.hover(row, { position: { x: 4, y: 4 } });",
+    "const movedAside = () => trigger.element().getBoundingClientRect().left < restingLeft;",
+    "await vi.waitFor(() => expect(movedAside()).toBe(true));"
+  ]
+}
