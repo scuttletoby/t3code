@@ -1445,7 +1445,20 @@ check "push: a stopped follow keeps upstream's commit on no branch or tag, so no
 # --- a prepared series: the input series_ref -------------------------------------------------------
 # The series conflicts with v0.1.10 (u3.txt; own.txt is the fork's), so a person rebased it on the branch `prepared`. The plan takes
 # that branch, adds what main gained, and the run tests, releases and moves main as after a rebase.
-land() { SERIES_REF="${1:-prepared}" plan; }
+# approval_commit LINE...: main plus .github/fork-follow-approved.txt holding LINEs, not on main: the
+# run's commit (RUN_SHA), whose approval list the plan reads, as the workflow's commit on main is.
+approval_commit() {
+  (cd "$root/work" && export GIT_INDEX_FILE="$root/approval.index" && rm -f "$GIT_INDEX_FILE" && git read-tree main \
+    && git update-index --add --cacheinfo "100644,$(printf '%s\n' "$@" | git hash-object -w --stdin),.github/fork-follow-approved.txt" \
+    && git commit-tree "$(git write-tree)" -p main -m "fork: approve")
+}
+# land [REF [SHA [SYNCED]]]: the plan with series_ref REF (prepared) and series_sha SHA (its head),
+# which the run's commit approves as up to date with main at SYNCED (main now).
+land() {
+  local ref="${1:-prepared}" sha synced
+  sha="${2-$(series "$ref")}" synced="${3:-$(git -C "$root/work" rev-parse main)}"
+  RUN_SHA="$(approval_commit "$sha $synced test")" SERIES_REF="$ref" SERIES_SHA="$sha" plan
+}
 gain() { work git checkout -q main && fork_commit "$@"; } # gain MESSAGE CMD...: a pull request merged to main
 on_prepared() { # on_prepared CMD...: CMD on the branch, pushed; main checked out again
   (cd "$root/work" && git checkout -q prepared && eval "$*" && git push -q --force origin prepared; git checkout -q main) > /dev/null 2>&1
@@ -1559,14 +1572,14 @@ check "land: a partial clone brings the branch up to date" \
 # No such branch, a name that is none, a tag or commit id, and a branch that would go back.
 prepared_series
 note_state
-land gone
+land gone "$prepared_was"
 check "land: a branch that is not there is refused, nothing moved" \
   eval 'not_planned && has "Could not fetch the prepared series, the branch gone" "$root/report.md" && has "without series_ref" "$root/report.md"'
 land 'a..b'
 check "land: a name git does not allow is refused" eval 'not_planned && has "is not a branch name" "$root/report.md"'
 fork_tag v9.9.9 prepared
 for ref in v9.9.9 "$prepared_was"; do
-  land "$ref"
+  land "$ref" "$prepared_was"
   check "land: only a branch can be landed, not ${ref/$prepared_was/a commit id}" eval 'not_planned && has "Could not fetch the prepared series" "$root/report.md"'
 done
 new_upstream
@@ -1582,6 +1595,38 @@ on_prepared 'for f in .github/scripts/*; do echo "require(\"node:fs\").writeFile
 rm -f "$root/branch-ran"
 land
 check "land: the series' own checks judge the branch, never the branch's copies" eval 'action_is rebase && [[ ! -e "$root/branch-ran" ]]'
+# The jobs with the push token check out only the series branch's commits (the run's, the series head,
+# the one the plan read), never the candidate, so none of the branch's files runs with the token.
+token_jobs() { # "<job> <its checkout REF>" for each job of fork-follow.yml that gets FORK_PUSH_TOKEN, and the job's git checkouts
+  awk '/^  [a-z_-]+:$/ { job = $1 } job && /^ +REF: / && !(job in ref) { r = $0; sub(/^ +REF: /, "", r); ref[job] = r }
+    job && /git (checkout|switch)/ { n[job]++ } /secrets\.FORK_PUSH_TOKEN/ { tok[job] = 1 }
+    END { for (j in tok) print j, n[j] + 0, ref[j] }' "$dir/../workflows/fork-follow.yml" | sort
+}
+check "land: the jobs holding the push token never check out the candidate, so its scripts never run with the token" \
+  eval '[[ "$(token_jobs)" == "advance: 1 \${{ needs.plan.outputs.previous_head }}"$'"'"'\n'"'"'"guard: 1 \${{ github.sha }}"$'"'"'\n'"'"'"plan: 1 \${{ env.SERIES_BRANCH }}" ]]'
+
+# Only the approved head lands: series_sha must be the branch head, and the run's commit must approve it.
+prepared_series
+note_state
+land prepared "$main_was"
+check "land: a branch head other than series_sha is refused, nothing moved" \
+  eval 'not_planned && has "not at series_sha" "$root/report.md"'
+SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: a head no approval names is refused, nothing moved" \
+  eval 'not_planned && has "No review approved the prepared series prepared" "$root/report.md"'
+
+# A commit the branch took from a pull request, amended before it merged (same author, date and
+# subject): after the main commit the approval names, it is added, never matched to the old copy.
+prepared_series
+synced_at="$(series)"
+(cd "$root/work" && git checkout -q -b pr main && echo first > amended.txt && git add amended.txt && git commit -q -m "fork: amended later" \
+  && git checkout -q prepared && git cherry-pick pr && git push -q --force origin prepared \
+  && git checkout -q pr && echo second > amended.txt && git commit -q -a --amend --no-edit \
+  && git checkout -q main && git cherry-pick pr && git push -q origin main) > /dev/null 2>&1
+note_state
+land prepared "$prepared_was" "$synced_at"
+check "land: a main commit amended after the branch took it is not skipped: it stops the plan, nothing moved" \
+  eval 'not_planned && has "stopped at: [0-9a-f]* fork: amended later" "$root/report.md" && has "^    amended.txt$" "$root/report.md"'
 unset FORK_PUSH_TOKEN
 
 # --- guard: fork-follow-guard.sh -----------------------------------------------------------------

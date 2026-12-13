@@ -13,6 +13,11 @@
 # contains has landed: the run goes on as one without SERIES_REF. Nothing on the branch is run here
 # (the checks are the series' own copies, and the series is checked out again at the end), because
 # the workflow's next steps hold the push token.
+# It lands only what a review approved: SERIES_SHA (the input series_sha) must be the branch head,
+# and the approval list of this run's own commit (RUN_SHA, a commit of the series branch, which
+# only a merged pull request changes) must name that commit, with the series commit the branch was
+# brought up to date with (approved_series). The series' commits after that one are always added,
+# never matched: a commit amended after the branch took it then stops the plan or is brought in.
 #
 # Nightly: the series may sit on a commit of upstream's default branch that no nightly tag marks
 # (it was made from that branch). Its base is then that commit, and the plan rebases it onto the
@@ -22,7 +27,7 @@
 # at the series head instead, fork-follow-config.sh), UPSTREAM_URL (git URL of upstream,
 # default GitHub), ORIGIN (git remote or URL of this fork, default origin), RUN_SHA (the commit
 # this run's workflow files come from, default HEAD), REPOSITORY (owner/name of this fork, for the
-# advice in reports), SERIES_REF (above; empty for none), REPORT (file that receives the reason when the run cannot go on).
+# advice in reports), SERIES_REF and SERIES_SHA (above; empty for none), REPORT (file that receives the reason when the run cannot go on).
 #
 # Output, key=value lines to $GITHUB_OUTPUT (stdout without it):
 #   action         none     the series head is the newest fork release of its base already
@@ -45,7 +50,7 @@
 #                  written before the rebase, so a plan that stops after it still names them: the
 #                  workflow then keeps that commit as refs/fork-follow/upstream/<tag> for a hand
 #                  rebase (fork-follow-push.sh upstream)
-#   series_ref     the prepared branch the candidate was made from (only then)
+#   series_ref, series_sha  the prepared branch the candidate was made from, and its approved head (only then)
 #   new_workflows  upstream workflow files added or changed between the series' old base and the
 #                  new one (','-separated; empty without a new base). The branch move refuses while
 #                  one of them is not listed by GitHub yet, so it cannot be disabled before main has
@@ -243,21 +248,34 @@ files_to_resolve() {
 }
 
 # --- a prepared series (SERIES_REF) ---------------------------------------------------------------
-# own_log COMMIT OTHER: the fork's own commits COMMIT has and OTHER does not, oldest first, as
+# own_log COMMIT OTHER...: the fork's own commits COMMIT has and no OTHER has, oldest first, as
 # "<commit><tab><author date, author, subject>".
 own_log() {
-  git log --reverse --topo-order --format='%H%x09%at%x09%an%x09%ae%x09%s' "$1" --not "$2" refs/upstream-head --glob='refs/upstream-tags/*'
+  git log --reverse --topo-order --format='%H%x09%at%x09%an%x09%ae%x09%s' "$1" --not "${@:2}" refs/upstream-head --glob='refs/upstream-tags/*'
 }
-# missing_commits: the series' commits the prepared branch lacks, oldest first. Counted, not only
-# looked up: a change reverted and then picked again keeps its author, date and subject, and the
-# later copy is still missing when the branch has only the first.
-missing_commits() {
-  own_log "$prepared" "$main_head" > "$logs/prepared.own"
-  own_log "$main_head" "$prepared" > "$logs/series.own"
+# unmatched HAVE WANT: the commits of the own_log file WANT that no line of HAVE matches by author,
+# author date and subject. Counted, not only looked up: a change reverted and then picked again
+# keeps its author, date and subject, and the later copy is still missing when HAVE has only the first.
+unmatched() {
   awk '{ key = substr($0, index($0, "\t") + 1) }
     FILENAME == ARGV[1] { have[key]++; next }
     have[key] > 0 { have[key]--; next }
-    { print substr($0, 1, index($0, "\t") - 1) }' "$logs/prepared.own" "$logs/series.own" > "$logs/missing"
+    { print substr($0, 1, index($0, "\t") - 1) }' "$1" "$2"
+}
+# missing_commits: the series' commits the prepared branch lacks, oldest first: those up to $synced
+# (the series commit the approval says the branch was brought up to date with) that it has no match
+# for, then every one after $synced. A commit after it may match one of the branch by its key and
+# still differ: amended before a rebase merge, after the branch picked the first version. Added, it
+# conflicts or brings the difference in; matched, it would be lost without a word.
+# Also writes $logs/extra: the branch's own commits that match none of the series, what the landing
+# brings beyond the series (for the run's summary).
+missing_commits() {
+  own_log "$prepared" "$main_head" > "$logs/prepared.own"
+  own_log "$synced" "$prepared" > "$logs/series.own"
+  own_log "$main_head" "$synced" "$prepared" > "$logs/series.after"
+  { unmatched "$logs/prepared.own" "$logs/series.own"; cut -f1 "$logs/series.after"; } > "$logs/missing"
+  own_log "$main_head" "$prepared" > "$logs/series.all"
+  unmatched "$logs/series.all" "$logs/prepared.own" > "$logs/extra"
 }
 # take_prepared: checks out the prepared series with the commits it lacks on top. All of them are
 # merged outside the checkout first, so a conflict is reported with every file and changes nothing.
@@ -298,8 +316,8 @@ take_prepared() {
       "Nothing was moved. The branch lacks these commits of the series, oldest first:" \
       "$(quoted "$(git log --no-walk=unsorted --format='%h %s' "${picks[@]}")")" "" \
       "On the branch, \`git cherry-pick\` each one, resolve, run the tests and push the branch. Keep each commit's author, date and subject (a cherry-pick does): they are how this plan sees that the branch has it." \
-      "For a commit the branch leaves out on purpose, add \`git commit --allow-empty -C <commit>\`. Then start the follow workflow with it again:" \
-      "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF\`"
+      "For a commit the branch leaves out on purpose, add \`git commit --allow-empty -C <commit>\`. Then approve the new head with the series commit it is now up to date with ($approval_file, by a pull request), and start the follow workflow with it again:" \
+      "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=<the new head>\`"
   fi
   # The checks of the series, not the branch's copies of them (fork-follow.sh's header).
   rm -rf "$logs/series-scripts"
@@ -317,20 +335,55 @@ take_prepared() {
   fi
   head="$(git rev-parse HEAD)"
 }
+# have_run_sha: this run's commit is here (fetched if the checkout lacks it: a re-run, or main moved).
+have_run_sha() {
+  git cat-file -e "$run_sha^{commit}" 2> /dev/null && return 0
+  git_retry fetch --quiet --no-tags "$ORIGIN" "$run_sha" > "$logs/fetch.log" 2>&1 \
+    || fail "This run's commit $run_sha is not in the fork, so the plan cannot read its release workflows or its approvals." \
+      "Start a new run (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`) instead of re-running this one."
+}
+# approved_series: fails unless the approval list of this run's commit names the prepared head; sets
+# synced, the series commit it names with it. The list is reviewed: it reaches the series branch
+# only by a merged pull request, and the run's commit is the series branch's (the Environment that
+# holds the push token deploys to that branch only). Lines: "<prepared head> <series commit it is up
+# to date with> <note>"; '#' starts a comment. A line that is not of that form stops the plan.
+approval_file=.github/fork-follow-approved.txt
+approved_series() {
+  local list line bad
+  have_run_sha
+  list="$(git show "$run_sha:$approval_file" 2> /dev/null)" || list=""
+  bad="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' <<< "$list" | grep -vE '^[0-9a-f]{40}[[:space:]]+[0-9a-f]{40}([[:space:]]|$)' || true)"
+  [[ -z "$bad" ]] || fail "$approval_file (at this run's commit ${run_sha:0:12}) has lines that are not \"<prepared head> <series commit> <note>\" (two full commit ids):" \
+    "$(quoted "$bad")" "" "It cannot be read, so the prepared series $SERIES_REF was not approved. Nothing was moved."
+  line="$(sed 's/#.*//' <<< "$list" | awk -v s="$prepared" '$1 == s { print $2; exit }')"
+  [[ -n "$line" ]] || fail "No review approved the prepared series $SERIES_REF at ${prepared:0:12}: $approval_file at this run's commit (${run_sha:0:12}) does not name it." \
+    "A prepared series lands only once a review has read it. Add the line \`$prepared <series commit the branch is up to date with> <note>\` to $approval_file by a pull request;" \
+    "once it has merged, start the follow workflow again with the same series_ref and series_sha. Nothing was moved."
+  synced="$line"
+  git cat-file -e "$synced^{commit}" 2> /dev/null && git merge-base --is-ancestor "$synced" "$main_head" \
+    || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) says it is up to date with the series at ${synced:0:12}, which the series (at ${main_head:0:12}) does not contain." \
+      "The series was rewritten since, or the line names a wrong commit. Bring the branch up to date with the series again and approve its new head. Nothing was moved."
+}
 tools=.github/scripts
 landing="" # whether the candidate is a prepared series
 landed_summary=()
 if [[ -n "${SERIES_REF:-}" ]]; then
   git check-ref-format "refs/heads/$SERIES_REF" \
     || fail "series_ref is not a branch name, so there is no prepared series to land: '$SERIES_REF'. Nothing was planned."
+  [[ "${SERIES_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
+    || fail "series_sha must be the approved head of $SERIES_REF, a full commit id (40 hex digits), not '${SERIES_SHA:-}'. Nothing was planned."
   # refs/heads only: a tag, a commit id or a pull request's head is never landed.
   git_retry fetch --quiet --no-tags "$ORIGIN" "+refs/heads/$SERIES_REF:refs/fork-follow-prepared" > "$logs/fetch.log" 2>&1 \
     || fail "Could not fetch the prepared series, the branch $SERIES_REF of this fork:" "$(quoted "$(tail -n 20 "$logs/fetch.log")")" "" \
       "Nothing was moved. If it landed earlier and the branch was deleted, start the follow workflow without series_ref."
   prepared="$(git rev-parse "refs/fork-follow-prepared^{commit}")"
+  [[ "$prepared" == "$SERIES_SHA" ]] \
+    || fail "The prepared series $SERIES_REF is at ${prepared:0:12}, not at series_sha ${SERIES_SHA:0:12}: it moved after it was approved, or series_sha names another commit." \
+      "Nothing was moved. Approve the head the branch has now, then start the follow workflow with it as series_sha."
   if git merge-base --is-ancestor "$prepared" "$main_head"; then
     echo "The series already contains the prepared series $SERIES_REF (${prepared:0:12}): nothing to land, so this run follows upstream as usual." >&2
   else
+    approved_series
     find_base "$main_head"
     main_base="$base" main_base_tag="$base_tag"
     landing=1
@@ -608,11 +661,7 @@ new_workflows() { # new_workflows FROM TO: sets new_list, the upstream workflow 
 # The release job runs the reusable workflows of this run's commit (RUN_SHA), not the candidate's.
 # They differ after upstream changed them, and on a re-run (or a queued run) of a run whose commit
 # is older than the series. Building then would mix two versions of the release steps.
-if ! git cat-file -e "$run_sha^{commit}" 2> /dev/null; then
-  git_retry fetch --quiet --no-tags "$ORIGIN" "$run_sha" > "$logs/fetch.log" 2>&1 \
-    || fail "This run's commit $run_sha is not in the fork, so the plan cannot compare its release workflows with the candidate's." \
-      "Start a new run (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`) instead of re-running this one."
-fi
+have_run_sha
 called() { # the release workflow and every local workflow it calls, at commit $1, one per line
   local queue=(.github/workflows/fork-release.yml) seen="" file used
   while ((${#queue[@]})); do
@@ -694,7 +743,7 @@ hand_over() {
     echo "candidate=$candidate"
     echo "released_tag=${released_tag:-}"
     echo "dropped=$dropped"
-    [[ -z "$landing" ]] || echo "series_ref=$SERIES_REF"
+    [[ -z "$landing" ]] || printf '%s\n' "series_ref=$SERIES_REF" "series_sha=$prepared"
     echo "own_workflows=$own_list"
     echo "new_workflows=$new_list"
   } >> "$OUTPUT"
@@ -703,9 +752,34 @@ hand_over() {
     printf '%s\n' "${lowered_summary[@]}" >> "$GITHUB_STEP_SUMMARY"
   fi
   if [[ -n "$landing" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-    ((${#landed_summary[@]})) || landed_summary=("- it has every commit of the series already")
-    printf '%s\n' "### Prepared series $SERIES_REF (${prepared:0:12}), brought up to date" "" "${landed_summary[@]}" "" >> "$GITHUB_STEP_SUMMARY"
+    landing_summary >> "$GITHUB_STEP_SUMMARY"
   fi
+}
+# landing_summary: what the landing brings, for the run's summary: the approval, the series' commits
+# added on top, the branch's commits the series does not have (the review's subject), and the
+# branch's changes to the seam list, which the branch's own list judged (a raised count is the
+# owner's review).
+seam_lists=(.github/fork-seams.json docs/fork/seams)
+landing_summary() {
+  local seam_diff
+  ((${#landed_summary[@]})) || landed_summary=("- it has every commit of the series already")
+  printf '%s\n' "### Prepared series $SERIES_REF (${prepared:0:12}), brought up to date" "" \
+    "Approved in $approval_file at this run's commit ${run_sha:0:12}, up to date with the series at ${synced:0:12}; every series commit after that one was added, not matched." "" \
+    "${landed_summary[@]}" "" "#### Commits of the branch that the series does not have"
+  if [[ -s "$logs/extra" ]]; then
+    quoted "$(git log --no-walk=unsorted --format='%h %an: %s' $(cat "$logs/extra"))"
+  else
+    printf '%s\n' "" "None: each of its commits matches one of the series."
+  fi
+  seam_diff="$(git diff --no-color --unified=0 "$main_head" "$prepared" -- "${seam_lists[@]}" | grep -E '^[-+][^-+]' | head -n 200 || true)"
+  printf '%s\n' "" "#### Seam list changes of the branch against the series"
+  if [[ -n "$seam_diff" ]]; then
+    printf '%s\n' "" "A raised count here was judged by the branch's own list; raising one is the owner's review."
+    quoted "$seam_diff"
+  else
+    printf '%s\n' "" "None."
+  fi
+  printf '\n'
 }
 
 # Nightly: the newest nightly must contain the series' base. A nightly tag moved or added to an older
@@ -957,7 +1031,8 @@ if ((!rebase_ok)); then
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`" \
     "and, if the report below says this run kept $target_tag's commit on the fork, the fetch it names (your push then sends only the series' own commits)," \
     "\`git rebase --onto $target_tag $base_tag <a new branch at the series>\`, resolve, run the tests, push that branch (not the series branch)," \
-    "and start the follow workflow once with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch>\`):" \
+    "get its head approved (a pull request adds \`<head> <series commit it is up to date with> <note>\` to $approval_file)," \
+    "and once that merged start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`):" \
     "it adds what the series gained meanwhile, tests and releases the result, then moves the series to it and keeps the old one as a tag."
 fi
 # Each file resolved from the net merge must end as that merge has it, mode and content: a later
@@ -972,7 +1047,7 @@ if ((${#differs[@]})); then
     "$(quoted "$(printf '%s\0' "${differs[@]}" | LC_ALL=C sort -zu | tr '\0' '\n')")" "" \
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`," \
     "\`git rebase --onto $target_tag $base_tag <a new branch at the series>\`, resolve, run the tests, push that branch (not the series branch)," \
-    "and start the follow workflow once with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch>\`)."
+    "get its head approved in $approval_file by a pull request, and start the follow workflow with it (\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=<that branch> -f series_sha=<its head>\`)."
 fi
 # Upstream brought back a listed file where no fork patch deletes it any more (the deleting patch
 # became empty and was dropped once upstream had deleted the file itself): delete it again.
