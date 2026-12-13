@@ -253,6 +253,58 @@ class PostTest(Case):
                      f"gh api repos/o/private/generate -f name=copy -f description='{FAKE_PLACE}'", cwd=pub)
         self.passes(f"gh issue create -t t -b '{FAKE_PLACE}' -Ro/private", cwd=pub)
 
+    def test_a_gh_command_that_names_its_repo_goes_there_wherever_the_flag_stands(self):
+        """Bug (code): `gh run rerun ID --failed -R o/x` to a listed private repo was refused (a pattern matches the
+        repo's own name), while its `gh api` form passed. Does every spelling and place of `-R`/`--repo` name the
+        repo as the API path does, and is each still read for a repo that is not listed (also one named by
+        --branch-repo or hidden in a brace)?"""
+        listed, other = f'o/{FAKE_PLACE}', f'pub-org/{FAKE_PLACE}'
+        self.private(listed)
+        flags = ('-R {0}', '-R{0}', '-R={0}', '--repo {0}', '--repo={0}')
+        forms = ['gh api -X POST repos/{0}/actions/runs/1/rerun-failed-jobs']
+        for f in flags:
+            forms += [f'gh run rerun 1 --failed {f}', f'gh run rerun 1 {f} --failed', f'gh run {f} rerun 1 --failed',
+                      f'gh {f} run rerun 1 --failed']
+        self.passes(*(f.format(listed) for f in forms))
+        self.refused(*(f.format(other) for f in forms))
+        # every repo named counts, an option that takes a value may take the flag, and gh api has no -R
+        self.refused(f'gh -R {listed} run rerun 1 --failed -R {other}', f'gh run rerun 1 --job -R {listed}',
+                     f'gh -R {listed} api -X POST repos/{other}/actions/runs/1/rerun',
+                     f'gh -R=repos/{listed} api -X POST repos/{other}/actions/runs/1/rerun',
+                     f'gh -R repos/{listed} api -X POST repos/{other}/actions/runs/1/rerun',
+                     f'gh -R {listed} gist create {FAKE_PLACE}.md')
+        # security r1: --branch-repo names where `issue develop` makes its branch; a brace bash expands may hide a -R;
+        # -c/-d take a value in some commands (`issue close -c TEXT`), and that value is no repo
+        self.refused(f'gh -R {listed} issue develop 1 --branch-repo {other} --name {FAKE_PLACE}',
+                     f'gh issue develop 1 --name {FAKE_PLACE} --branch-repo {other} --checkout -R {listed}',
+                     f'gh issue develop 1 --branch-repo={other} --name {FAKE_PLACE} -R {listed}',
+                     f'gh -R {listed} pr comment 1 -b {FAKE_PLACE} {{-R{other},}}',
+                     f'gh pr comment 1 -R {listed} -b {FAKE_PLACE} {{"-R{other}",}}',
+                     f"bash -c 'gh pr comment 1 -R {listed} -b {FAKE_PLACE} {{-R{other},}}'",
+                     f'gh label create {FAKE_PLACE} -d -R{listed}', f'gh issue close 1 -c -R {listed}',
+                     f'gh pr close 1 --comment -R{listed}')
+        self.passes(f'gh -R {listed} issue develop 1 --branch-repo={listed} --name {FAKE_PLACE} --checkout',
+                    f"gh pr comment 1 -R {listed} -b '{{a,-R{other}}} {FAKE_PLACE}'", f'gh pr review 1 -c -R {listed}')
+        # security r2: --branch-repo does not replace the issue's own repo, here the folder's one remote or the URL's;
+        # the old --issue-repo/-i names that repo, and makes -R the branch repo
+        pub = self.checkout('pub', remotes=(('origin', 'https://github.com/o/public.git'),))
+        priv = self.checkout('priv', remotes=(('origin', f'https://github.com/{listed}.git'),))
+        url = 'https://github.com/{}/issues/1'
+        develop = [f'gh issue develop 1 --name {FAKE_PLACE} --branch-repo {listed}',
+                   f'gh issue develop 1 --name {FAKE_PLACE} --branch-repo={listed} --checkout',
+                   f'gh --branch-repo {listed} issue develop 1 --name {FAKE_PLACE}']
+        self.refused(*develop, f'gh issue develop {url.format("o/public")} --name x --branch-repo {listed}', cwd=pub)
+        self.refused(*develop)   # no checkout: the issue's repo is not known
+        self.refused(f'gh issue develop 1 --name {FAKE_PLACE} --branch-repo {other}', cwd=priv)
+        for i in ('--issue-repo o/public', '--issue-repo=o/public', '-i o/public', '-io/public', '-ci o/public'):
+            self.refused(f'gh issue develop 1 --name {FAKE_PLACE} {i}',
+                         f'gh issue develop 1 --name {FAKE_PLACE} {i} -R {listed}', cwd=priv)
+        self.passes(*develop, f'gh issue develop 1 --issue-repo {listed} --name {FAKE_PLACE}', cwd=priv)
+        self.passes(f'gh issue develop {url.format(listed)} --branch-repo {listed} --name {FAKE_PLACE}', cwd=pub)
+        # gh copilot and an extension may post anywhere, whatever repo they are given
+        self.refused(f'gh copilot -R {listed} -p {FAKE_PLACE}', f'gh -R {listed} copilot -p {FAKE_PLACE}',
+                     f'gh extension exec x -R {listed} {FAKE_PLACE}', cwd=priv)
+
     def test_a_post_is_judged_by_where_gh_sends_it(self):
         """Bug (code, state): a private repo's name posted to that private repo was refused, and agents routed around
         it with `gh api repos/{owner}/{repo}/...`. Does a post to a private repo pass and the same text into a
