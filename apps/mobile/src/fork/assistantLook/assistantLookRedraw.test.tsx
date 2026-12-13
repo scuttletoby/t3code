@@ -207,6 +207,10 @@ vi.mock("../../state/entities", () => ({
   useEnvironmentPreviewTunnelOff: () => false,
 }));
 vi.mock("../../state/peerLinks", () => ({ useLinkedEnvironments: () => new Map() }));
+// Upstream's subagent group asks where a delegated thread runs, which pulls in the real connection.
+vi.mock("../../state/linkedThread", () => ({
+  useLinkedThreadReach: () => ({ ownConnection: () => undefined, isLinked: () => false }),
+}));
 vi.mock("../../features/threads/useOpenThreadLink", () => ({ useOpenThreadLink: () => vi.fn() }));
 vi.mock("../../state/use-thread-selection", () => ({
   useThreadSelection: () => ({ selectedThread: null }),
@@ -298,6 +302,9 @@ vi.mock("react-native-reanimated", () => {
 vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0 }),
 }));
+// Upstream's feed reaches the native highlighter and the keyboard directly now.
+vi.mock("react-native-nitro-modules", () => ({ NitroModules: { hasHybridObject: () => false } }));
+vi.mock("react-native-keyboard-controller", () => ({}));
 vi.mock("expo-haptics", () => ({ selectionAsync: async () => {} }));
 vi.mock("expo-image", () => ({ Image: () => null }));
 vi.mock("expo/fetch", () => ({}));
