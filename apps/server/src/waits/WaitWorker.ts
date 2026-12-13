@@ -8,6 +8,7 @@ import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -15,6 +16,7 @@ import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
 import * as ContinuationSlot from "../fork/continuationSlot.ts";
+import * as ForkSupervisorDryRun from "../fork/supervise/dryRun.ts";
 import * as LimitResumeSlot from "../fork/limitResumeSlot.ts";
 import * as LensStartServer from "../fork/reviewRules/lensStartServer.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -108,6 +110,10 @@ export const layer = Layer.effect(
       slots: yield* SlotGate.SlotGate,
       // lens_start {afterCi}: starts the head's lenses once its wake is in the thread.
       action: lensStart.action,
+      // Fork (supervisor, issue 1627): wait_list shows the dry run's rows about the caller.
+      supervisor: ForkSupervisorDryRun.readDryRun(
+        path.join(config.stateDir, ForkSupervisorDryRun.DRY_RUN_FILE),
+      ).pipe(Effect.provideService(FileSystem.FileSystem, yield* FileSystem.FileSystem)),
     });
     yield* forkParked(
       Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
