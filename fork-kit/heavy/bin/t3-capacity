@@ -44,6 +44,8 @@ cache folder keeps it in t3-capacity-hold.json). Held or NOT OK, the caller (its
 keeps a place in that question's line, and a held question lets the first in line in once it has waited 20 s,
 one turn per 20 s (README: the line of waiters), so many askers at a check that flips never starve. A NOT OK with stdout
 not a terminal also says on stderr that a pipe would hide the exit status.
+T3_CAPACITY_BOX=<slice> (a job that runs in a slice of its own, #1711): that slice's memory room and CPU pressure
+count too (README: A job's own slice). sbin/t3-capacity-pack makes this command one file (README: One file).
 --reservations: every line of this user's reserve.d as one JSON object (lib/heavy_facts.py reservation_listing:
 state active, expired, ignored or unreadable, with its end); reads only, no capacity reading. Exit 0, 1 when it
 cannot read them. The gardener's `reservations` check reads it for the daily reminder.
