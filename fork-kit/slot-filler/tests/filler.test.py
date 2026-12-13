@@ -221,9 +221,12 @@ class FakeWorld:
         if len(args) > 1 and '/actions/runs?' in args[1]:
             if self.runs_down:
                 raise RuntimeError(self.runs_down if isinstance(self.runs_down, str) else 'gh: HTTP 502')
-            since = urllib.parse.parse_qs(args[1].split('?', 1)[1])['created'][0].removeprefix('>=')
+            query = urllib.parse.parse_qs(args[1].split('?', 1)[1])
+            since = query['created'][0].removeprefix('>=')
+            size = query.get('per_page', [''])[0]
+            size = min(int(size), 100) if size.isdigit() else 30    # GitHub ignores a value that is no number
             got = sorted((t for t in self.runs if t >= since), reverse=True)
-            return {'total': len(got), 'created': got[:100]}
+            return {'total': len(got), 'created': got[:size]}
         prs = self.prs_of(args)
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
@@ -424,6 +427,14 @@ class Caps(Base):
                 counts = [c for c in self.w.gh_calls if '/actions/runs?' in c[1]]
                 self.assertEqual(len(counts), 1)          # one count a pass, only once a writer is ready
                 self.assertTrue(counts[0][1].startswith('repos/example/app/actions/runs?'))
+
+    def test_a_10_minute_cap_above_30_holds_writer_starts(self):
+        # 30 is GitHub's page size when per_page is not a number: the cap needs the full page of 100 (#1858)
+        self.cfg['runCap'] = {'maxRunsPer10Minutes': 40}
+        self.w.runs = [sf.iso(NOW - datetime.timedelta(minutes=1))] * 52
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
 
     def test_the_run_cap_counts_the_writers_started_in_the_last_10_minutes(self):
         # they push minutes later: a pass 15 s after the last one gets no fresh room (#1858)
@@ -4746,6 +4757,9 @@ MUTATIONS = {
     'run cap: a writer started in the last 10 minutes takes room': (
         "cap['maxRunsPerHour'] - hour) - begun,", "cap['maxRunsPerHour'] - hour),",
         'Caps.test_the_run_cap_counts_the_writers_started_in_the_last_10_minutes'),
+    'run cap: the runs list is read as a full page of 100': (
+        "'per_page': 100})", "'per_page': RUN_CAP_MOST})",
+        'Caps.test_a_10_minute_cap_above_30_holds_writer_starts'),
     'run cap: a writer held by a failed count is no work for the idle alarm': (
         "if why and isinstance(self.run_rooms[self.item_repo(it)], str) else [])", "if False else [])",
         'IdleAlarm.test_the_alarm_says_that_a_failed_run_count_holds_the_ready_writers'),

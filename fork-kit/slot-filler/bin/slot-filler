@@ -3092,7 +3092,7 @@ class Filler:
         if repo not in self.run_rooms:
             now, cap = self.w.now(), self.run_cap()
             query = urllib.parse.urlencode({'created': f'>={iso(now - datetime.timedelta(hours=1))}',
-                                            'per_page': RUN_CAP_MOST})
+                                            'per_page': 100})
             try:
                 got = self.w.gh(['api', f'repos/{repo}/actions/runs?{query}', '--jq',
                                  '{total: .total_count, created: [.workflow_runs[].created_at]}'])
