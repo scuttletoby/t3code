@@ -751,10 +751,17 @@ class Review:
         (REPOST) first in its reason when there is one."""
         return self.scan_posts(pr)[3]
 
+    def round_history(self, pr):
+        """lens_scan's history with each post's body: [(lens name, sha or None, body or None)], body None when the post
+        reads nothing (edited, hidden, flags unread): its findings cannot be trusted. review_judge.fix_rounds counts the
+        fix rounds by it (a read counts when the round before it had a blocker or major)."""
+        return self.scan_posts(pr)[4]
+
     def scan_posts(self, pr):
-        """(entries, history, not lens reports, unmarked held): lens_scan, not_lens_reports and unmarked_held in one
-        pass. Each comment that is not a lens report is logged once per Review."""
-        found, history, notes, held = {}, [], [], []
+        """(entries, history, not lens reports, unmarked held, round history): lens_scan, not_lens_reports,
+        unmarked_held and round_history in one pass. Each comment that is not a lens report is logged once per
+        Review."""
+        found, history, notes, held, said = {}, [], [], [], []
         for when, i, post in self.lens_posts(pr):
             where = post.get('url') or f'by {(post.get("author") or {}).get("login") or "?"} at {when or "?"}'
             if not self.counts(post):   # the author first: a stranger's text is only ever read in part, for the log
@@ -790,11 +797,12 @@ class Review:
                 continue
             history.append(header)
             key = lens_key(header[0])
+            why = FLAGS_UNREAD if post.get(UNREAD) else HIDDEN if self.hidden(post) \
+                else EDITED if post.get('includesCreatedEdit') is not False else None
+            said.append((*header, None if why else post.get('body') or ''))
             if key not in found or (when, i) >= found[key][0]:
-                why = FLAGS_UNREAD if post.get(UNREAD) else HIDDEN if self.hidden(post) \
-                    else EDITED if post.get('includesCreatedEdit') is not False else None
                 found[key] = ((when, i), None, why, post) if why else ((when, i), header[1], None, post)
-        return found, history, notes, held
+        return found, history, notes, held, said
 
     def lens_reads(self, pr):
         """{lens key: (sha, gap, override)}: what each lens of lens_entries counts as reading, the one rule reviewed_head
