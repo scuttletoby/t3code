@@ -66,7 +66,8 @@ minor: <a small thing>; <another>
   which names no round number. The gate counts fix rounds from the different changes lenses read (SKILL.md, "How
   the gate counts rounds"); a numbered marker higher than the reads says a read was deleted, and then every read
   counts and the marker if higher. A marker is not part of the lens's name (`data-1 r2` and `data-1 re-check` are lens
-  `data-1`).
+  `data-1`). The count only plans rounds: the gate never holds a head for it, and a later report of the head with
+  `blocker: none` and `major: none` (a confirm read too) clears older reports of earlier changes (owner 12-13).
 - **A recap of an earlier round** must not look like an open finding: `round 1, fixed: <what>`, never
   `Major 1: fixed` (that reads as an open major).
 - **One lens per comment**, never edited after posting (an edited or hidden comment reads nothing: post a new one).

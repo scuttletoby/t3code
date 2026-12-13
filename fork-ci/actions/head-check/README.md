@@ -34,10 +34,14 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   or an author of type Bot. `gh` gives only the login, without `[bot]`
   (`coderabbitai`, not `coderabbitai[bot]`), so list every bot that comments
   in `bot_logins`. Bots usually have no lens author association either.
-- **The same change** (`pr_queue.holds`): the head is the commit read, or the
-  base merged into it cleanly, byte for byte (a queue update, up to three in a
-  row). A push after the review, a conflict resolution or an extra change in a
-  merge is not the same change.
+- **The same change** (`same_change`): the head is the commit read, or the
+  base merged into it cleanly, byte for byte (`pr_queue.holds`: a queue
+  update, up to three in a row), or the read change rebased (`rebased`, owner
+  12-13): the head lands on the base exactly the tree that the read's own
+  commits land there, after the commits the base already holds (a stacked
+  parent that squash-merged). Exact trees from `git merge-tree`, no patch-id.
+  A push after the review, a conflict resolved another way or any hunk the
+  read change does not hold is not the same change.
 - **The config** is the queue's own JSON file (`config.py`). It is read from
   the base commit that the run's merge commit tests, never from the pull
   request's copy, so a pull request cannot change whose comments count for its
@@ -58,12 +62,15 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   the head until a later round of that lens clears it or a person's override
   newer than the report covers it (`findings: true`); a report with no findings
   section (a blocker label and a major label, `none` allowed) fails too. A person is a login in `override_authors`; none
-  listed (the default) means no override clears a finding or passes the cap
-  (issue #78). A round is a read of a different own change (`own_change`: a
+  listed (the default) means no override clears a finding (issue #78). A
+  later lens report that reads the head (or the same change) with no blocker
+  or major clears every older report of another change, of any lens: the
+  latest reads decide (owner 12-13). A round is a read of a different own change (`own_change`: a
   head that only merges the base in is no new round); from round
-  `rounds.approach_at` the approach lens is required; a round past
-  `rounds.max` fails the head until a person's override for it, newer than
-  every lens comment, lets it through on its own. In `shadow` the summary only
+  `rounds.approach_at` the approach lens is required; `rounds.max` only plans
+  how many rounds start and never fails a head by itself (owner 12-13). A
+  person's override for the head, newer than every lens comment, lets it
+  through on its own. In `shadow` the summary only
   adds a row "they would have said: ...". Comments that cannot be judged fail
   the head, in either mode.
 
@@ -71,8 +78,8 @@ It passes when:
 
 - every lens read the head, or a newer override vouches for it, and every
   required lens (`required-lenses`, and in `enforce` the path rules' and the
-  approach lens) is among them, with no open blocker or major and no round past
-  the cap (`enforce` only);
+  approach lens) is among them, with no open blocker or major (`enforce`
+  only);
 - the pull request has no lens comments and no lens is required: there is
   nothing to compare (the queue then vouches only for the head it found);
 - it is a draft and `pass-drafts` is `true`.
