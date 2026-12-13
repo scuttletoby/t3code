@@ -2,5 +2,6 @@
   "mcpToolListJsonBytes": 6340,
   "upstreamToolForkInputJsonBytes": 750,
   "laneToolsJsonBytesWhenLanesOn": 1503,
+  "hostToolsJsonBytesWhenAllowed": 1467,
   "workflowGuidanceBytes": 133
 }
