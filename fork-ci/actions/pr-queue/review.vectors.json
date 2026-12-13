@@ -3937,7 +3937,7 @@
       }
     },
     {
-      "name": "a finding at the last round says no more rounds",
+      "name": "a finding at the last round asks for a fixed head, as in any round",
       "config": "basic",
       "history": [
         ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
@@ -3957,13 +3957,13 @@
         "over_cap": false,
         "findings": [["code", "major", "major: still racy"]],
         "problems": [
-          "lens code reported a major that no later round cleared (issue #99): 'major: still racy'; this is round 4 of 4: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+          "lens code reported a major that no later round cleared (issue #99): 'major: still racy'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 4 of 4, approach lens approach required from round 3; lens code reported a major that no later round cleared (issue #99): 'major: still racy'; this is round 4 of 4: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "text": "round 4 of 4, approach lens approach required from round 3; lens code reported a major that no later round cleared (issue #99): 'major: still racy'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     },
     {
-      "name": "a round past the cap stops with no person listed",
+      "name": "a round past the cap holds nothing by itself (owner 12-13: the cap only plans rounds)",
       "config": "basic",
       "history": [
         ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
@@ -3983,14 +3983,12 @@
         "approach": true,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 5 of 4, approach lens approach required from round 3; review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 5 of 4, approach lens approach required from round 3; no blocker or major open"
       }
     },
     {
-      "name": "a round past the cap names the listed people",
+      "name": "a round past the cap holds nothing by itself, with people listed too",
       "config": "basic",
       "history": [
         ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
@@ -4011,10 +4009,8 @@
         "approach": true,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or an override comment `override for head <head sha>: <why>` for this head by a-person or b-person, newer than every lens comment. A person's override alone is enough, also for a required approach lens that never posted"
-        ],
-        "text": "round 5 of 4, approach lens approach required from round 3; review round 5 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or an override comment `override for head <head sha>: <why>` for this head by a-person or b-person, newer than every lens comment. A person's override alone is enough, also for a required approach lens that never posted"
+        "problems": [],
+        "text": "round 5 of 4, approach lens approach required from round 3; no blocker or major open"
       }
     },
     {
@@ -4120,10 +4116,8 @@
         "approach": true,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 12 of 4, approach lens approach required from round 3; review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 12 of 4, approach lens approach required from round 3; no blocker or major open"
       }
     },
     {
@@ -4139,10 +4133,8 @@
         "approach": true,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 12 of 4, approach lens approach required from round 3; review round 12 is past the cap of 4 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 12 of 4, approach lens approach required from round 3; no blocker or major open"
       }
     },
     {
@@ -4212,7 +4204,7 @@
       }
     },
     {
-      "name": "with approach_at null round 3 is past the cap of 2 and still names no approach lens",
+      "name": "with approach_at null round 3 is past the cap of 2, holds nothing by itself and names no approach lens",
       "config": "no-approach",
       "history": [
         ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
@@ -4230,10 +4222,8 @@
         "approach": false,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 3 of 2; no blocker or major open"
       }
     },
     {
@@ -4366,7 +4356,7 @@
       }
     },
     {
-      "name": "fix rounds: a third read after two rounds with a major is past the cap of 2",
+      "name": "fix rounds: a third read after two rounds with a major is round 3 of 2, which holds nothing by itself",
       "config": "no-approach",
       "history": [
         [
@@ -4396,10 +4386,8 @@
         "approach": false,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 3 of 2; no blocker or major open"
       }
     },
     {
@@ -4442,10 +4430,8 @@
         "approach": false,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 3 of 2; no blocker or major open"
       }
     },
     {
@@ -4479,10 +4465,8 @@
         "approach": false,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 3 of 2; no blocker or major open"
       }
     },
     {
@@ -4508,10 +4492,8 @@
         "approach": false,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 3 of 2; no blocker or major open"
       }
     },
     {
@@ -4540,10 +4522,8 @@
         "approach": false,
         "over_cap": true,
         "findings": [],
-        "problems": [
-          "review round 4 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
-        ],
-        "text": "round 4 of 2; review round 4 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "problems": [],
+        "text": "round 4 of 2; no blocker or major open"
       }
     },
     {
@@ -4587,7 +4567,7 @@
       }
     },
     {
-      "name": "fix rounds: a major at the last counted round says no more rounds",
+      "name": "fix rounds: a major at the last counted round is held until fixed (the cap plans rounds only)",
       "config": "no-approach",
       "history": [
         [
@@ -4613,9 +4593,9 @@
         "over_cap": false,
         "findings": [["code", "major", "major: two writers race"]],
         "problems": [
-          "lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; this is round 2 of 2: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+          "lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
-        "text": "round 2 of 2; lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; this is round 2 of 2: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        "text": "round 2 of 2; lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
     }
   ],
