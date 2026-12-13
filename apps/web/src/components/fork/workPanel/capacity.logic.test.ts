@@ -1,5 +1,6 @@
 // Fork (machines): each machine's capacity line in the fleet activity view. Each test names the
 // question it answers.
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { EnvironmentId, ForkWorkPanelAnswer } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -60,14 +61,21 @@ describe("machineCapacity", () => {
 
 describe("fleetMachineStatus", () => {
   const answered = { kind: "answered", answer: answer({ used: 1, total: 4 }) } as const;
-  it("a machine on its first connect (page load) is waiting, not offline; one known unreachable is offline", () => {
-    for (const phase of ["connecting", "available", undefined] as const) {
-      expect(fleetMachineStatus(phase, () => answered)).toEqual({ kind: "pending" });
+  const status = (phase: EnvironmentConnectionPhase, enabled = true) =>
+    fleetMachineStatus({ entry: { enabled }, connection: { phase } }, () => answered);
+
+  it("a machine switched off here is offline (it never connects); one switched on and on its first connect is waiting", () => {
+    // Switched off, the supervisor parks it in "available" for good; switched on, the same phase
+    // is only the moment before it starts connecting.
+    expect(status("available", false)).toEqual({ kind: "unreachable" });
+    expect(status("connected", false)).toEqual({ kind: "unreachable" });
+    for (const phase of ["connecting", "available"] as const) {
+      expect(status(phase)).toEqual({ kind: "pending" });
     }
     for (const phase of ["offline", "reconnecting", "error", "unsupported"] as const) {
-      expect(fleetMachineStatus(phase, () => answered)).toEqual({ kind: "unreachable" });
+      expect(status(phase)).toEqual({ kind: "unreachable" });
     }
-    expect(fleetMachineStatus("connected", () => answered)).toBe(answered);
+    expect(status("connected")).toBe(answered);
   });
 });
 
