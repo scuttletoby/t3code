@@ -26,7 +26,8 @@ TEMPLATE = '''{
     "backupDir": "/path/to/the/backups",
     "stateDir": "/path/to/the/kit/state",
     "freeFloorMb": 2048,
-    "quietCommand": "/path/to/a/quiet/check",
+    "quietCommand": "/usr/local/libexec/t3-golive/current/bin/t3-golive-quiet",
+    "alwaysOnThreads": ["the-orchestrator-thread-id"],
     "preHooks": ["/path/to/pause/background/jobs"],
     "postHooks": ["/path/to/resume/background/jobs"]
   }
@@ -52,6 +53,11 @@ def _quiet_wait(value):
     return None if value >= MIN_QUIET_WAIT else f'must be a whole number >= {MIN_QUIET_WAIT} (two samples, 60 s apart)'
 
 
+def _thread_ids(value):
+    bad = [v for v in value if not (isinstance(v, str) and re.fullmatch(r'[^\s,]+', v))]
+    return f'every entry must be a thread id (no spaces or commas; not {bad[0]!r})' if bad else None
+
+
 def _positive(value):
     return None if value > 0 else 'must be a whole number > 0'
 
@@ -74,6 +80,8 @@ SPEC = {
     'freeFloorMb': (int, DEFAULT_FREE_FLOOR_MB, _not_negative),
     # Same contract as the fork setting automaticUpdatesQuietCommand: absolute path, no arguments, exit 0 = quiet.
     'quietCommand': (str, None, _absolute),
+    # The kit's own quiet command (bin/t3-golive-quiet): threads whose turns do not hold the window (orchestrators).
+    'alwaysOnThreads': (list, (), _thread_ids),
     # Run in order, no arguments, before T3 stops (pre) and after it runs again (post); each must be safe twice.
     'preHooks': (list, (), _absolute_list),
     'postHooks': (list, (), _absolute_list),
@@ -101,6 +109,7 @@ class Config:
         self.state_dir = os.path.normpath(values['stateDir'])
         self.free_floor_mb = values['freeFloorMb']
         self.quiet_command = values['quietCommand']
+        self.always_on_threads = tuple(values['alwaysOnThreads'])
         self.pre_hooks, self.post_hooks = tuple(values['preHooks']), tuple(values['postHooks'])
         self.quiet_wait_seconds = values['quietWaitSeconds']
         self.stop_limit_seconds = values['stopLimitSeconds']
