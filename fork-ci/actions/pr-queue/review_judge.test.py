@@ -1271,10 +1271,12 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 GATE_KITS = ('gh-apps', 'review')
 OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blindspot', 'checkout-cleanup', 'ci-lane',
               'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab',
-              'labels', 'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'schedule-kick', 'slot-filler',
+              'labels', 'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'purpose-map', 'schedule-kick',
+              'slot-filler',
               'toolfit', 'turn-end-guard', 'unit-watch', 'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
-# nor holds its keys, so it stays normal with the code lens.
+# nor holds its keys, so it stays normal with the code lens. purpose-map (#2034) is the same: a checker of a project
+# adapter's output that writes a report, read by no part of the gate.
 
 
 class ForkConfig(unittest.TestCase):

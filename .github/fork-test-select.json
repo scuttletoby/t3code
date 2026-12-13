@@ -188,6 +188,7 @@
     "fork-kit/pc-agents/tests/setup.test.py",
     "fork-kit/pc-agents/tests/update.test.py",
     "fork-kit/placement-facts/tests/scripts.test.py",
+    "fork-kit/purpose-map/tests/purpose-map.test.py",
     "fork-kit/review/tests/comments.test.py",
     "fork-kit/review/tests/eval.test.py",
     "fork-kit/review/tests/merge.test.py",
@@ -1092,6 +1093,11 @@
         "fork-kit/slot-filler/**"
       ],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/purpose-map/**",
+      "reads": ["fork-kit/purpose-map/**"],
+      "why": "the kit itself: purpose_map.py, its README and adapter.example.json"
     },
     {
       "test": "fork-kit/toolfit/**",
