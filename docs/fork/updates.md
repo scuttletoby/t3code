@@ -370,7 +370,9 @@ its settings say; that is the hard "never update this machine" switch.
 
 fork-follow (`.github/workflows/fork-follow.yml`) rebases the fork onto upstream's newest nightly
 once a day, tests, and publishes only when the tests are green. On a conflict, a red test or a schema
-change, or a fork line beyond the seams, it stops and opens one issue. Then:
+change, or a fork line beyond the seams, it stops and opens one issue. A conflict makes that issue
+`prio:high`, and its text is always the newest report: it lists every file to resolve, not only the
+ones of the first patch that stopped. Then:
 
 1. Rebase by hand as the workflow's report says. Never take upstream's side of a fork setting's
    default: keep the fork's value (and the `Fork:` comment of the inline `automaticUpdates`).
