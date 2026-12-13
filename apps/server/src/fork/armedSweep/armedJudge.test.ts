@@ -45,6 +45,7 @@ const tracked = (overrides: Partial<Tracked> = {}): Tracked => ({
   failedAt: null,
   rerunSince: null,
   missingSince: null,
+  pushes: [],
   ...overrides,
 });
 
@@ -265,6 +266,41 @@ describe("judgePull", () => {
       reason: "red",
       detail: "failing: lint, test",
     });
+  });
+
+  it("a check red on 3 pushes in a row goes round in circles; a green head starts again", () => {
+    // Each head is swept twice (a red head is judged again every sweep): one push each.
+    const noGrace = { ...settings, rerunGraceMinutes: 0 };
+    let previous: Tracked | undefined;
+    const sweep = (head: string, checks: ArmedCheck[]) => {
+      let judged = judgePull({
+        pull: pull({ head, checks }),
+        previous,
+        nowMs: NOW,
+        settings: noGrace,
+      });
+      judged = judgePull({
+        pull: pull({ head, checks }),
+        previous: judged.next!,
+        nowMs: NOW,
+        settings: noGrace,
+      });
+      previous = judged.next!;
+      return judged.verdict.type === "wake" ? judged.verdict.detail : judged.verdict.type;
+    };
+    expect(sweep("a".repeat(40), [failed("test", 0)])).toBe("failing: test");
+    expect(sweep("b".repeat(40), [failed("lint", 0), failed("test", 0)])).toBe(
+      "failing: lint, test",
+    );
+    expect(sweep("c".repeat(40), [failed("test", 0)])).toBe(
+      "failing: test; going round in circles: test is red on 3 pushes in a row (aaaaaaa, bbbbbbb, ccccccc). Find the cause by hand or change the approach, not another fix round like the last ones",
+    );
+    expect(previous?.pushes.map((push) => push.head[0])).toEqual(["a", "b", "c"]);
+    // Its re-run passes: the head's green replaces its red, and the count starts again.
+    expect(sweep("c".repeat(40), [{ name: "test", state: "success", completedAt: NOW }])).toBe(
+      "green",
+    );
+    expect(sweep("d".repeat(40), [failed("test", 0)])).toBe("failing: test");
   });
 
   it("a zero re-run grace wakes a red at once", () => {

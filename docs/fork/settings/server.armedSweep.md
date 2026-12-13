@@ -18,7 +18,12 @@ that owns it within 10 minutes, once per head, with nothing registered.
   - `red`: every check ended and one failed, `rerunGraceMinutes` (default 12) after the last failure
     ended, so the fork-ci re-run ([fork-ci-rerun.md](../../../.github/fork-ci-rerun.md), every 10
     minutes) has had its one try ([#160](https://github.com/scuttletoby/t3code/issues/160)); a
-    re-run starts the checks again, which is not red. Use 0 in a project without that re-run;
+    re-run starts the checks again, which is not red. Use 0 in a project without that re-run.
+    When the pull request goes round in circles, its red wake says so and why: the same check red
+    on 3 pushes in a row, or 3 pushes since its best head with no fewer failed checks (the loop
+    detector of [#860](https://github.com/scuttletoby/t3code/issues/860); a green head starts the
+    count again, and a re-run's result replaces its head's). The wake asks for the cause found by
+    hand or a new approach, not another fix round like the last ones;
   - `stalled`: not green (checks pending, or none) for `stallMinutes` (default 30) on one head; a
     re-run after a failure gets its own `stallMinutes`, counted from the sweep that first saw it
     running, so a flaky first run is never `stalled` while its one re-run runs;
@@ -41,7 +46,9 @@ that owns it within 10 minutes, once per head, with nothing registered.
   `project` every one of the caller's project.
 - `dry`: the same lists and a log line for each wake it would send; it sends nothing and marks
   nothing sent, so turning it `on` sends what is due then.
-- State: `fork-armed-sweep.json` in the server's state directory, written atomically. A wake is
+- State: `fork-armed-sweep.json` in the server's state directory, written atomically. Each
+  followed pull request keeps its last 10 heads whose checks all ended (green, or red and which
+  checks failed), for the loop check above; a file without them starts that count empty. A wake is
   written as pending before its send and settled from the engine's receipt after, so a sweep that
   stops half-way neither loses nor repeats one. A missing or unreadable file starts empty (a red
   already there wakes once); a file of a newer T3 stops the sweep and is never overwritten. A

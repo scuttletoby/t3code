@@ -746,15 +746,24 @@ describe("ArmedSweep", () => {
         w.open = [red(1)];
         yield* sweepAt(w, T0);
         const good = stateOf(w);
+        const pushes = good.tracked.PR_1!.pushes;
+        expect(pushes).toEqual([{ head: HEAD, result: "red", failures: ["test"] }]);
+        // An earlier head's push is kept across sweeps; a bad push is dropped alone.
+        const older = { head: "b".repeat(40), result: "green", failures: [] };
         w.state = JSON.stringify({
           version: STATE_VERSION,
-          tracked: { ...good.tracked, PR_9: { id: "PR_9" } },
+          tracked: {
+            ...good.tracked,
+            PR_1: { ...good.tracked.PR_1, pushes: [{ head: 7, result: "red" }, older, ...pushes] },
+            PR_9: { id: "PR_9" },
+          },
           sent: { ...good.sent, bad: "yesterday" },
           pending: [{ commandId: 4 }],
         });
         yield* sweepAt(w, T0 + 5 * MIN);
         expect(w.sent).toHaveLength(1);
         expect(Object.keys(stateOf(w).tracked)).toEqual(["PR_1"]);
+        expect(stateOf(w).tracked.PR_1!.pushes).toEqual([older, ...pushes]);
       }),
     );
   });
