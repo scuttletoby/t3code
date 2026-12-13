@@ -105,7 +105,13 @@ start sample, a reboot in between, a file the runner cannot see.
    the pull request's concurrency group and cancel that run (the
    `fork:merge-ready` label's full run), or put a cheap-tier result over it. A
    newer run whose jobs all skipped (a `labeled` run for another label) does
-   not count.
+   not count, nor does a cheap run that has ended after a full one (a run with
+   a `full_run_job` job): re-running the red full run cancels nothing and
+   reports the stronger result. The newer runs are read again right before the
+   re-run request, after the tracking comment, so a run started meanwhile
+   (the label added) is left too; only the moment between that read and
+   GitHub taking the request is left, and a full run cancelled there fails
+   closed (the head stays held until a re-label).
 7. With `CI_RUNNERS=fleet` (`skip_when`), a run that qualifies is reported, once
    (one comment, one error annotation), and not re-run: a re-run of failed jobs
    keeps its fleet labels and would wait for fleet runners that refuse the
