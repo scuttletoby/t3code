@@ -796,6 +796,53 @@ class HoldFiles(Base):
         line = [l for l in self.log_lines() if 'waiting n1' in l][0]
         self.assertIn('antigravity out of usage until 2026-11-21T13:00:00Z (hold file)', line)
 
+    def test_a_held_neon_lens_runs_as_opus_high_and_other_kinds_still_wait(self):
+        # owner 12-13: a review never waits for Neon's week to end; work Claude refused (a writer) still waits
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z', 'why': 'quota reached'}))
+        self.item('l1', kind='lens', account='antigravity', model='gemini-4-neon', effort='high')
+        self.item('w1', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        target = self.w.api.starts[0]['task']['target']
+        self.assertEqual((target['providerInstanceId'], target['model'], target['options']),
+                         ('claudeAgent', 'claude-opus-5-5', [{'id': 'effort', 'value': 'high'}]))
+        self.assertTrue(any('l1 runs as claudeAgent claude-opus-5-5/high: antigravity has no usage left' in l
+                            for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.cfg['usageFallback'] = {}                  # turned off: a lens waits as before
+        self.item('l2', kind='lens', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+
+    def test_only_offline_machines_with_the_account_do_not_count_as_no_usage_left(self):
+        # Q: does a Neon lens wait for an offline machine that has Neon, and still fall back when Neon is held everywhere?
+        self.cfg['machines']['local']['accounts'] = {'antigravity': None}
+        self.cfg['machines']['north']['offline'] = True
+        self.item('l1', kind='lens', account='antigravity', model='gemini-4-neon')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertFalse([l for l in self.log_lines() if 'l1 runs as' in l])
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+
+    def test_a_fallback_keeps_the_items_machines_unless_it_lists_its_own(self):
+        self.hold('antigravity', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        envs = lambda: [b['task']['target'].get('environmentId') for b in self.w.api.starts]
+        self.item('l1', kind='lens', account='antigravity', model='gemini-4-neon', machines=['north'])
+        self.run_filler()
+        self.assertEqual(envs(), ['env-north'])
+        self.cfg['usageFallback'] = {'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=['local'])}
+        self.item('l2', kind='lens', account='antigravity', model='gemini-4-neon', machines=['north'])
+        self.run_filler()
+        self.assertEqual(envs(), ['env-north', None])
+
+    def test_a_fallback_with_a_machine_that_is_no_name_is_a_config_error(self):
+        for machines in ([['local']], ['south'], []):
+            with self.subTest(machines=machines), self.assertRaises(sf.ConfigError):
+                sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, usageFallback={
+                    'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=machines)}))))
+
     def test_a_hold_also_stops_a_metered_account(self):
         self.hold('claudeAgent', json.dumps({'until': '2026-11-21T13:00:00Z'}))
         self.item('w1')
@@ -1895,6 +1942,41 @@ class AddItem(Base):
         self.assertEqual((rc, out), (3, ''))
         self.assertIn('a start of w9 is in flight', err)
         self.assertEqual(self.snapshot(), before)
+
+    def test_a_retry_after_a_usage_fallback_start_is_the_same_item(self):
+        # Q: is a retried add fine after its item started as the usage fallback (also when that start first had no
+        # clear answer and was asked again from its marker), and is other content under that id still refused?
+        self.write('state/holds/antigravity.json', json.dumps({'until': '2026-11-21T13:00:00Z'}))
+        self.cfg['usageFallback'] = {'antigravity': dict(sf.DEFAULT_USAGE_FALLBACK['antigravity'], machines=['local'])}
+        self.cfg['machines']['north']['providers'] = {'antigravity': 'antigravity'}
+        cases = (('f1', {'account': 'antigravity'}, False), ('f2', {'account': ['antigravity']}, True),
+                 ('f3', {'provider': 'antigravity'}, False))
+        for iid, names, unclear in cases:
+            with self.subTest(iid=iid):
+                it = self.spec(iid, kind='lens', model='gemini-4-neon', effort='high', machines=['north'], **names)
+                self.assertEqual(self.add(it)[0], 0)
+                if unclear:
+                    self.w.api.refuse_next = [('orchestration_error', 'no answer')]
+                    self.run_filler()
+                    self.assertNotIn(iid, self.started_ids())
+                    self.assertTrue(os.path.exists(os.path.join(self.state, 'inflight', iid + '.json')))
+                    self.assertEqual(self.add(it)[0], 0)               # in flight: the same item
+                    self.w.now = lambda: NOW + datetime.timedelta(minutes=5)      # past its backoff
+                self.run_filler()
+                self.assertIn(iid, self.started_ids())
+                rec = sf.read_json(os.path.join(self.q, 'started', iid + '.json'))
+                self.assertEqual((rec['account'], rec['chosenModel']['model'], rec['machine'], rec['fellBackFrom']),
+                                 ('claudeAgent', 'claude-opus-5-5', 'local', 'antigravity'))    # what ran
+                before, starts = self.snapshot(), len(self.w.api.starts)
+                rc, out, err = self.add(it)
+                self.assertEqual((rc, err), (0, ''))
+                self.assertIn(f'{iid}: already started, the same item', out)
+                for changed in (dict(it, model='claude-opus-5-5'), dict(it, account='claudeAgent'),
+                                dict(it, machines=['local']), dict(it, title='Another task')):
+                    self.assertEqual(self.add(changed)[0], 3)
+                self.run_filler()
+                self.assertEqual(len(self.w.api.starts), starts)       # no second review
+                self.assertEqual(self.snapshot().keys(), before.keys())
 
     def test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort(self):
         # Q: after a start, is an add that asks for another model or effort under that id refused, while the same
@@ -4797,6 +4879,16 @@ MUTATIONS = {
     'a start records what the item asked for': (
         "        rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}\n", "",
         'AddItem.test_a_retry_after_its_start_must_ask_for_the_same_provider_model_and_effort'),
+    'a usage fallback start keeps the item as it was queued': (
+        "                intent['askedItem'] = asked\n", "                pass\n",
+        'AddItem.test_a_retry_after_a_usage_fallback_start_is_the_same_item'),
+    'an offline machine with the account is not one without usage': (
+        "                    offline = True\n", "                    pass\n",
+        'HoldFiles.test_only_offline_machines_with_the_account_do_not_count_as_no_usage_left'),
+    'a usage fallback keeps the machines of its item': (
+        "        out = {k: v for k, v in it.items() if k != 'provider'}\n",
+        "        out = {k: v for k, v in it.items() if k not in ('provider', 'machines')}\n",
+        'HoldFiles.test_a_fallback_keeps_the_items_machines_unless_it_lists_its_own'),
     'add refuses an item no allowed machine has an account for': (
         "    runs = [m for m in takers if f.accounts_on(m, it)]\n", "    runs = takers\n",
         'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
