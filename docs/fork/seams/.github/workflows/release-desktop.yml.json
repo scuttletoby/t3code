@@ -1,9 +1,17 @@
 {
-  "why": "Without Apple signing secrets the fork's macOS builds are signed ad hoc, so each build's designated requirement names that build's own code hash, and Squirrel.Mac (the in-app updater) refuses every downloaded update because it does not satisfy the running app's requirement. scripts/fork-codesign.cjs signs instead with one fixed self-signed code-signing certificate when FORK_MAC_SIGNING_P12 and FORK_MAC_SIGNING_P12_PASSWORD are set, which gives every build the same requirement. These lines declare those two secrets for workflow_call and pass them into the build step's environment; fork-release.yml passes them to the macOS builds only. The names are not CSC_LINK and CSC_KEY_PASSWORD because build-desktop-artifact.ts removes those for an unsigned build, and setting them would read as Apple signing. Drop this seam when the fork signs with a Developer ID or upstream ships its own way to sign without one.",
+  "why": "Without Apple signing secrets the fork's macOS builds are signed ad hoc, so each build's designated requirement names that build's own code hash, and Squirrel.Mac (the in-app updater) refuses every downloaded update because it does not satisfy the running app's requirement. scripts/fork-codesign.cjs signs instead with one fixed self-signed code-signing certificate when FORK_MAC_SIGNING_P12 and FORK_MAC_SIGNING_P12_PASSWORD are set, which gives every build the same requirement. These lines declare those two secrets for workflow_call and pass them into the build step's environment; fork-release.yml passes them to the macOS builds only. The names are not CSC_LINK and CSC_KEY_PASSWORD because build-desktop-artifact.ts removes those for an unsigned build, and setting them would read as Apple signing. Drop this seam when the fork signs with a Developer ID or upstream ships its own way to sign without one. #1827: fork-release.yml calls release-desktop.yml as a reusable workflow, and its Linux build runs a plain `apt-get update` (patchelf and the desktop build libraries), which reads every apt source on the hosted image; a 403 from a third-party source (packages.microsoft.com, 2026-12-11) fails the Linux build and the release. Both installs need only Ubuntu packages. Upstream's lines stay; the fork's step, right after setup-apt-mirrors, writes an apt config that reads only /etc/apt/sources.list.d/ubuntu.sources (with the mirror list setup-apt-mirrors put there), as fork-tests.yml and fork-release.yml do with -o options since #1825; on an image without that file it writes nothing. Drop this seam when upstream's Linux build reads only Ubuntu sources or fork-release.yml no longer calls this workflow.",
   "added": [
     "FORK_MAC_SIGNING_P12: { required: false }",
     "FORK_MAC_SIGNING_P12_PASSWORD: { required: false }",
     "FORK_MAC_SIGNING_P12: ${{ secrets.FORK_MAC_SIGNING_P12 }}",
     "FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-12",
+    "added": [
+      "- name: Read only Ubuntu apt sources (fork issue 1827)",
+      "if: ${{ inputs.platform == 'linux' }}",
+      "run: test ! -f /etc/apt/sources.list.d/ubuntu.sources || printf '%s\\n' 'Dir::Etc::sourcelist \"/etc/apt/sources.list.d/ubuntu.sources\";' 'Dir::Etc::sourceparts \"/dev/null\";' | sudo tee /etc/apt/apt.conf.d/99-fork-ubuntu-sources-only > /dev/null"
+    ]
+  }
 }
