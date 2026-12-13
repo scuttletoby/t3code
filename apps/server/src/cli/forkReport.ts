@@ -22,12 +22,24 @@ export const forkReportCommand = Command.make("__fork-report", {
     ),
     Flag.withDefault(false),
   ),
+  alwaysOnThreads: Flag.String("always-on-threads").pipe(
+    Flag.withDescription(
+      "With --activity: comma-separated thread ids whose turns do not make T3 busy (an orchestrator that is always on).",
+    ),
+    Flag.withDefault(""),
+  ),
 }).pipe(
   Command.unlisted,
-  Command.withHandler(({ baseDir, activity }) =>
+  Command.withHandler(({ baseDir, activity, alwaysOnThreads }) =>
     Effect.gen(function* () {
       if (activity) {
-        const reading = yield* Effect.promise(() => readActivityProbe(baseDir));
+        const ids = alwaysOnThreads
+          .split(",")
+          .map((id) => id.trim())
+          .filter((id) => id !== "");
+        const reading = yield* Effect.promise(() =>
+          readActivityProbe(baseDir, undefined, { alwaysOnThreads: ids }),
+        );
         yield* Console.log(formatActivityReading(reading));
         if (!reading.quiet) {
           process.exitCode = 1;

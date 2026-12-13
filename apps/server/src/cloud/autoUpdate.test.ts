@@ -40,7 +40,9 @@ import {
   hookReason,
   initialAutoUpdateState,
   type LauncherRecord,
+  makeActivityBreakdown,
   makeActivityCounter,
+  busyThread,
   makeAutoUpdater,
   nextAutoUpdateStep,
   noActivity,
@@ -230,6 +232,62 @@ describe("threadActivity", () => {
       threadActivity(projection({ runs: [run("completed")], providerThreads: [roster] }))
         .backgroundTasks,
     ).toBe(1);
+  });
+});
+
+describe("busyThread", () => {
+  const roster = [
+    { id: "pt-1", pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command" }] },
+  ] as never;
+  const build = {
+    id: "item-1",
+    type: "command_execution",
+    status: "running",
+    title: "npm run build",
+    nativeItemRef: { nativeId: "bg-1" },
+    input: "npm run build",
+  } as never;
+  const entry = (
+    runs: ReadonlyArray<string>,
+    options: {
+      readonly activeProviderThreadId?: string;
+      readonly providerThreads?: ReadonlyArray<never>;
+      readonly turnItems?: ReadonlyArray<never>;
+    } = {},
+  ) =>
+    busyThread("thread-a", {
+      thread: { activeProviderThreadId: options.activeProviderThreadId ?? null } as never,
+      runs: runs.map((status, ordinal) => ({ id: `run-${ordinal}`, ordinal, status })) as never,
+      runtimeRequests: [],
+      providerThreads: options.providerThreads ?? roster,
+      turnItems: options.turnItems ?? [build],
+    });
+
+  it("reports open background work while a turn runs or is queued, where the pending count waits", () => {
+    expect(entry(["running"])).toEqual({
+      threadId: "thread-a",
+      activeRuns: 1,
+      queuedRuns: 0,
+      pendingRequests: 0,
+      backgroundTasks: 0,
+      // The roster task and its turn item are one task.
+      openBackgroundTasks: 1,
+    });
+    expect(entry(["completed", "queued"])).toMatchObject({
+      queuedRuns: 1,
+      backgroundTasks: 0,
+      openBackgroundTasks: 1,
+    });
+    expect(entry(["completed"])).toMatchObject({ backgroundTasks: 1, openBackgroundTasks: 1 });
+    // After a provider hand-off or a scheduled fresh run the old provider thread keeps its session and
+    // its build running while a new provider thread is active: the build still counts.
+    expect(
+      entry(["running"], {
+        activeProviderThreadId: "pt-2",
+        providerThreads: [...roster, { id: "pt-2", pendingBackgroundTasks: [] }] as never,
+        turnItems: [],
+      }),
+    ).toMatchObject({ activeRuns: 1, openBackgroundTasks: 1 });
   });
 });
 
@@ -940,22 +998,46 @@ describe("makeActivityCounter", () => {
       }).pipe(Effect.as(() => {})),
   };
 
-  it.effect("adds every thread's work to the running terminal commands", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const count = yield* makeActivityCounter({
-          projections: projections(["thread-a", "thread-b"]) as never,
-          terminals,
-        });
-        expect(yield* count).toEqual({
-          ...noActivity,
-          activeRuns: 1,
-          queuedRuns: 1,
-          pendingRequests: 1,
-          terminalCommands: 1,
-        });
-      }),
-    ),
+  it.effect(
+    "adds every thread's work to the running terminal commands, and lists the busy threads",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const input = {
+            projections: projections(["thread-a", "thread-b", "thread-c"]) as never,
+            terminals,
+          };
+          const total = {
+            ...noActivity,
+            activeRuns: 1,
+            queuedRuns: 1,
+            pendingRequests: 1,
+            terminalCommands: 1,
+          };
+          expect(yield* yield* makeActivityCounter(input)).toEqual(total);
+          expect(yield* yield* makeActivityBreakdown(input)).toEqual({
+            ...total,
+            busyThreads: [
+              {
+                threadId: "thread-a",
+                activeRuns: 1,
+                queuedRuns: 1,
+                pendingRequests: 0,
+                backgroundTasks: 0,
+                openBackgroundTasks: 0,
+              },
+              {
+                threadId: "thread-b",
+                activeRuns: 0,
+                queuedRuns: 0,
+                pendingRequests: 1,
+                backgroundTasks: 0,
+                openBackgroundTasks: 0,
+              },
+            ],
+          });
+        }),
+      ),
   );
 
   it.effect("counts nothing on a server with no threads and no terminals", () =>
