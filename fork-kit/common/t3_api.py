@@ -10,11 +10,12 @@ through notify(): one message into a T3 thread, queued after that thread's run, 
                                      one message into that thread: {'state': 'sent'} or {'state': 'refused',
                                      'code', 'message'}; the same request id is one message within T3's
                                      30-minute wake window
-  ApiError                           no answer: T3 down, a 5xx, a bad or unreadable token file
+  ApiError                           no answer: T3 down, a 5xx, a bad or unreadable token file; `transient` is True
+                                     when T3 was not reached or said 5xx (a later try can do it)
 
 The token needs the scopes orchestration:read and orchestration:operate (`t3 auth session issue --scopes
 orchestration:read,orchestration:operate --token-only`). Plain Python 3 standard library."""
-import ipaddress, json, os, urllib.error, urllib.parse, urllib.request
+import http.client, ipaddress, json, os, urllib.error, urllib.parse, urllib.request
 
 DEFAULT_URL = 'http://127.0.0.1:3773'
 NOTIFY_PATH = '/api/fork/delegate/notify'
@@ -24,10 +25,12 @@ NOTIFY_MAX = 1500   # the server's NOTIFY_TEXT_MAX (apps/server/src/fork/fillerD
 class ApiError(Exception):
     """No answer from T3 (down, 5xx, unreadable): nothing is known. `code` is the refusal code when T3 answered one
     (`parent_missing`: that thread is gone or archived); `children` what T3 still lists under that gone thread (the
-    slot filler's), or None."""
+    slot filler's), or None. `transient`: T3 was not reached, its answer broke off, or it said 5xx; False for what a
+    retry does not mend (a token T3 does not take, a token file or URL that cannot be used)."""
 
-    def __init__(self, message, code=None, children=None):
+    def __init__(self, message, code=None, children=None, transient=False):
         super().__init__(message)
+        self.transient = transient
         self.code = code
         self.children = children
 
@@ -67,18 +70,26 @@ class Client:
         except urllib.error.HTTPError as e:
             try:
                 data = json.loads(e.read() or b'{}')
-            except ValueError:
+            except (OSError, ValueError, http.client.HTTPException):
                 data = {}
             if e.code in (400, 404, 409) and isinstance(data, dict) and data.get('state') == 'refused':
                 return e.code, data
-            raise ApiError(f'{method} {path}: HTTP {e.code}')
-        except (OSError, ValueError) as e:
-            raise ApiError(f'{method} {path}: {e}')
+            raise ApiError(f'{method} {path}: HTTP {e.code}', transient=e.code >= 500)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise ApiError(f'{method} {path}: {e}', transient=_not_reached(e))
 
     def notify(self, thread, request_id, text):
         """One message into `thread` (queued after its run): {'state': 'sent'} or a refusal. T3 sends one message
         per request id within its 30-minute wake window: a retry inside it is the same message, a later one a new."""
         return self._call('POST', NOTIFY_PATH, {'parentThreadId': thread, 'requestId': request_id, 'text': text})[1]
+
+
+def _not_reached(e):
+    """True for a connection that failed, timed out or broke off; False for a URL that cannot be used (urllib gives
+    its reason as text) or an answer that is not JSON."""
+    if isinstance(e, urllib.error.URLError):
+        e = e.reason
+    return isinstance(e, (OSError, http.client.IncompleteRead, http.client.BadStatusLine))
 
 
 def _loopback(url):
