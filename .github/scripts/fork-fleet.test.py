@@ -17,7 +17,7 @@ fork-fleet.yml and fork-release.yml. Run: python3 <this>. Linux only (the gate a
 import ast, copy, datetime, glob, grp, http.client, importlib.util, io, json, os, pwd, re, shutil, signal, socket, stat
 import posixpath, shlex, subprocess, sys, tempfile, textwrap, time
 import unittest, unittest.mock, urllib.error, urllib.parse
-from contextlib import redirect_stdout, suppress
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from functools import partial
 
 sys.dont_write_bytecode = True   # importing fork-fleet.py must not leave __pycache__ in the tree
@@ -854,6 +854,17 @@ class JobMemory(unittest.TestCase):
         static = copy.deepcopy(GEN)
         static['pools'][-1]['job_memory_mb'] = 4096
         self.assertTrue(any('job_memory_mb' in p for p in ff.check_config(static)))
+
+    def test_biggest_names_the_pools_biggest_job_not_the_files(self):
+        """A host's per-job cap needs to cover the biggest job its pool takes: lint and build (7372) never go to the
+        waiting pool, so a check against the whole file's biggest job refused a host that fits (#1990)."""
+        held = max(MEMORY[k] for k in self.SMALL)
+        self.assertLess(held, max(MEMORY.values()))
+        rc, out = quiet(ff.main, ['biggest', '--pool', WAITING], env={})
+        self.assertEqual((rc, out), (0, f'{held}\n'))
+        with redirect_stderr(io.StringIO()):
+            rc, out = quiet(ff.main, ['biggest', '--pool', 'nope'], env={})
+        self.assertEqual((rc, out), (1, ''))   # nothing a $(...) could take for a number
 
     def test_the_heartbeat_counts_the_biggest_job_the_pool_holds(self):
         """The pool that waits never gets lint or build: its free slots are counted in its biggest job that fits."""
