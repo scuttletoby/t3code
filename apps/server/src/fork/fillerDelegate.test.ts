@@ -357,6 +357,8 @@ interface Store {
   earlier?: ReadonlyArray<Record<string, unknown>>;
   /** T3 refuses to release a held run (the parent's account was switched off). */
   releaseRefused?: boolean;
+  /** This many dispatches fail before anything is stored. */
+  dispatchFails?: number;
   /** The next wake is stored, then its dispatch fails. */
   wakeFailsLate?: boolean;
   /** Runs inside each delegate_task call, before its answer. */
@@ -449,6 +451,10 @@ const layerStore = (store: Store) =>
         } as never),
       dispatch: (command) =>
         Effect.suspend(() => {
+          if ((store.dispatchFails ?? 0) > 0) {
+            store.dispatchFails = store.dispatchFails! - 1;
+            return Effect.fail("store down" as never);
+          }
           store.dispatched.push(command);
           const runs = (store.runs ??= []);
           if (command.type === "prepared-run.release" || command.type === "prepared-run.fail") {
@@ -1299,6 +1305,11 @@ describe("a message to the parent while every agent slot is taken", () => {
         expect(JSON.parse(yield* fs.readFileString(file)).wakes).toHaveLength(1);
 
         store.slotsFull = false;
+        // Its send fails: still held, as the sender was told, and sent at a later pass.
+        store.dispatchFails = 1;
+        yield* TestClock.adjust("5 seconds");
+        expect(wakesOf(store)).toEqual([]);
+        expect(JSON.parse(yield* fs.readFileString(file)).wakes).toHaveLength(1);
         yield* TestClock.adjust("5 seconds");
         expect(wakesOf(store)).toHaveLength(1);
         expect(wakesOf(store)[0]).toMatchObject({
@@ -1310,6 +1321,104 @@ describe("a message to the parent while every agent slot is taken", () => {
         expect(JSON.parse((yield* server.notify(operate, note)).text)).toEqual({ state: "sent" });
         yield* TestClock.adjust("5 seconds");
         expect(wakesOf(store)).toHaveLength(1);
+      }),
+    ),
+  );
+
+  const fullStore = (): Store => ({
+    shell: { activeRunId: null },
+    dispatched: [],
+    calls: [],
+    slotsFull: true,
+  });
+  const serveFull = (store: Store) =>
+    serveWith(Layer.merge(layerStore(store), layerGate(store)), fakeMcp(store));
+  const noteOf = (requestId: string) => ({ parentThreadId: parentId, requestId, text: requestId });
+
+  it.effect.each([
+    { name: "written", broken: (file: string) => `${file}.tmp` },
+    { name: "read", broken: (file: string) => file },
+  ])("a held file that cannot be $name: 503, nothing kept or claimed", ({ broken }) =>
+    provided(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        // A folder in its place fails the write or the read on every system, for root too.
+        yield* fs.makeDirectory(broken(file), { recursive: true });
+        const store = fullStore();
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const server = yield* serveFull(store);
+            const answer = yield* server.notify(operate, noteOf("alert-1"));
+            expect(answer.status).toBe(503);
+            expect(JSON.parse(answer.text)).toMatchObject({
+              state: "refused",
+              code: "orchestration_error",
+            });
+          }),
+        );
+        yield* fs.remove(broken(file), { recursive: true });
+        // Asked again, as a 503 tells its sender to: held now, and sent once after a restart.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const server = yield* serveFull(store);
+            const answer = yield* server.notify(operate, noteOf("alert-1"));
+            expect(JSON.parse(answer.text)).toEqual({ state: "sent", held: true });
+          }),
+        );
+        store.slotsFull = false;
+        yield* serveFull(store);
+        yield* TestClock.adjust("0 seconds");
+        expect(wakesOf(store)).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("a restart sends what was held once, in order; an archived parent's is dropped", () =>
+    provided(
+      Effect.gen(function* () {
+        const store = fullStore();
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const server = yield* serveFull(store);
+            for (const id of ["alert-1", "alert-2"])
+              expect((yield* server.notify(operate, noteOf(id))).status).toBe(200);
+          }),
+        );
+        const archived: Store = { ...fullStore(), slotsFull: false };
+        archived.shell = { activeRunId: null, archived: true };
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const file = path.join(config.stateDir, FillerDelegate.HELD_NOTIFIES_FILE);
+        const heldText = yield* fs.readFileString(file);
+
+        store.slotsFull = false;
+        yield* Effect.scoped(serveFull(store).pipe(Effect.andThen(TestClock.adjust("0 seconds"))));
+        const texts = () => wakesOf(store).map((wake) => (wake as { text: string }).text);
+        expect(texts()).toEqual(["alert-1", "alert-2"]);
+        yield* Effect.scoped(serveFull(store).pipe(Effect.andThen(TestClock.adjust("0 seconds"))));
+        expect(texts()).toEqual(["alert-1", "alert-2"]);
+
+        yield* fs.writeFileString(file, heldText);
+        yield* Effect.scoped(
+          serveFull(archived).pipe(Effect.andThen(TestClock.adjust("0 seconds"))),
+        );
+        expect(wakesOf(archived)).toEqual([]);
+        expect(JSON.parse(yield* fs.readFileString(file)).wakes).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("a request id T3 rejected for good: 503, never held for a later drop", () =>
+    provided(
+      Effect.gen(function* () {
+        const store = fullStore();
+        store.rejected = new Set([`slot-filler:wake:${parentId}:alert-1:0`]);
+        const server = yield* serveFull(store);
+        expect((yield* server.notify(operate, noteOf("alert-1"))).status).toBe(503);
       }),
     ),
   );

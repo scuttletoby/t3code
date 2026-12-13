@@ -78,9 +78,11 @@ browser request (one with `Origin`) gets a plain `404`.
   parent, request id and half hour (asking again with the same id never sends a second). `text` is trimmed and cut
   to 1,500 characters. The slot filler's idle alarm and the host kits' alerts use it. With no agent slot free to give
   the parent a run it is held (in `fork-held-notifies.json` in the state folder, kept over a restart) and sent once
-  a slot frees, so an alert is never dropped for full slots. It answers `200` `{state: "sent"}` (`held: true` when
-  it waits for a slot), or `{state: "refused", code, message}` with `404` (`parent_missing`), `503`
-  (`orchestration_error`: it could not be sent or kept) or `400` (a bad body or no text).
+  a slot frees, oldest first per parent; a send that fails then is kept and tried again. A held one is given up only
+  when its parent is archived or deleted or T3 rejects it for good, each with a log line. It answers `200`
+  `{state: "sent"}` (`held: true` when it is on disk and waits), or `{state: "refused", code, message}` with `404`
+  (`parent_missing`), `503` (`orchestration_error`: not sent and not saved, or too many are held; ask again) or
+  `400` (a bad body or no text).
 - `GET /api/fork/delegate/links` (`orchestration:read`) answers `{links: [{environmentId, label, status}]}`:
   each link's status as `t3_environment_links` works it out (`reachable`, `unreachable`, `expired`), never its
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
