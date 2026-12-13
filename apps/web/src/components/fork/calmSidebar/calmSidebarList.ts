@@ -69,7 +69,7 @@ export function dragKeys(
   },
 ): { readonly draggableThreadKeys?: Set<string> } {
   if (input.forkTop === undefined || input.forkTop.length === 0) return {};
-  const { draggableThreadKeys: top } = resolveSidebarReorderableThreadKeys({
+  const top = resolveSidebarReorderableThreadKeys({
     threads: topThreads(input.forkTop),
     serverConfigs: input.serverConfigs,
     connectedEnvironmentIds: input.connectedEnvironmentIds,
