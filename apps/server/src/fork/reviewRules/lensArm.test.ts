@@ -147,14 +147,16 @@ describe("lens_arm judges rounds as the gate does (the shared `reads` vectors)",
       };
       const sameChange = (read: string) => (v.same as string[]).includes(read);
       const rounds = gateRounds(review, posts, v.head, sameChange, undefined, prefix);
-      const again = rounds.problems
-        .flatMap(
-          (p) =>
-            /^lens (.+?): its newest report (?:reads nothing|has no findings section)/u.exec(
-              p,
-            )?.[1] ?? [],
-        )
-        .toSorted(byCodePoint);
+      const again = [
+        ...new Set(
+          rounds.problems.flatMap(
+            (p) =>
+              /^lens (.+?)(?:: its newest report (?:reads nothing|has no findings section)| reported a (?:blocker|major) at an older commit)/u.exec(
+                p,
+              )?.[1] ?? [],
+          ),
+        ),
+      ].toSorted(byCodePoint);
       const reads = gateReads(posts, prefix);
       const passes =
         gateReadsPass(reads, (v.required as string[]).map(lensKey), v.head, sameChange) &&
@@ -365,16 +367,26 @@ describe("lens_arm arms only a head the gate passes", () => {
     assert.strictEqual(clean.kind, "arm", JSON.stringify(clean));
   });
 
-  it("a later clean read of the head clears an older major of another change", () => {
-    const posts = [
-      post("state", C, "state: fine\nblocker: none\nmajor: lost write"),
-      post("confirm r2", A),
-    ];
-    const plan = arm({
-      posts,
-      base: { review: { ...basic, rounds: { approach_at: null, max: 2 } } },
+  it("only the same lens's clean read of the head clears its older major, not another lens's", () => {
+    const review: ReviewBlock = { ...basic, rounds: { approach_at: null, max: 2 } };
+    const stale = post("state", C, "state: fine\nblocker: none\nmajor: lost write");
+    const q = quick(A, "yes");
+    // the override arm would post vouches for state's read, never for its finding
+    refusedWith(
+      arm({ posts: [stale, post("code", A), q], why: `quick check ${q.where}`, base: { review } }),
+      "findings",
+      /lost write/u,
+    );
+    // Once an agent's override is posted, state is a lens still to read the head (lens_start starts it): the
+    // round step waits for it, it asks no writer to fix what is fixed.
+    const vouched = arm({ posts: [stale, post("code", A), overrideNow(A)], base: { review } });
+    refusedWith(vouched, "findings", /lens state reported a major at an older commit/u);
+    if (vouched.kind === "refused") assert.deepStrictEqual(vouched.judged?.unread, ["state"]);
+    const reread = arm({
+      posts: [stale, post("code", A), post("state r2", A)],
+      base: { review },
     });
-    assert.notMatch(JSON.stringify(plan), /lost write/u);
+    assert.strictEqual(reread.kind, "arm", JSON.stringify(reread));
   });
 });
 

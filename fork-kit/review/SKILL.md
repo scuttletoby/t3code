@@ -119,8 +119,9 @@ Each step is done by another agent than the author.
      prints the project's) the gate requires one more lens, `rounds.approach_lens`, on the same head as the others
      (in `enforce`; `shadow` only reports it). `rounds.max` only plans how many fix rounds to start: the gate never
      holds a head for its round count (owner 12-13). A head passes when its latest reads leave no blocker or major
-     open: a later lens report reading the head with no blocker and no major (a confirm read counts) clears the majors
-     of earlier rounds' reports of other changes. A read names a head also when the head is the same change: the read
+     open: a later report of the same lens with no blocker and no major clears that lens's older report. Another
+     lens's clean read never does, with or without an override: the lens that found it reads the fix (`lens_start`
+     starts it; known gap: any later report of that lens clears it, whatever commit it names, issue #2028). A read names a head also when the head is the same change: the read
      merged with the base, or the read change rebased onto the base, also after a stacked parent squash-merged; any
      hunk the read change does not hold is a new change (owner 12-13).
    - **Which head passes:** the gate passes a head only when every lens's newest read names that head, or an override
