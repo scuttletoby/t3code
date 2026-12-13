@@ -42,6 +42,20 @@ const PROJECT_PAGE = 200;
 /** While off, the settings are read again this often. */
 const OFF_POLL = Duration.seconds(60);
 
+/**
+ * A wake's place in the agent-slot gate's line. The sweep asks for its slot once per sweep
+ * (`intervalSeconds`, 300 s by default), so it stays in line, and a slot kept for it is held,
+ * across the gap to the next sweep (the default 30 s would lose its place between asks).
+ */
+export function armedSendPlace(commandId: string, intervalSeconds: number): SlotGate.SlotPlace {
+  const { staleMs, holdMs } = SlotGate.askedEvery(intervalSeconds * 1000);
+  return {
+    key: `armed-sweep:${commandId}`,
+    staleAfter: Duration.millis(staleMs),
+    holdFor: Duration.millis(holdMs),
+  };
+}
+
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 const worldError = (message: string) => (cause: unknown) =>
@@ -187,12 +201,13 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
       function* (wake) {
         const shell = yield* threads.getThreadShell(wake.threadId);
         if (shell === null || shell.archivedAt !== null) return "retry" as const;
+        const { intervalSeconds } = (yield* settingsService.getSettings).armedSweep;
         const slot = yield* admitSend(gate, {
           callerThreadId: wake.threadId,
           threadId: wake.threadId,
           instanceId: shell.modelSelection.instanceId,
           keepsHeld: true,
-          place: { key: `armed-sweep:${wake.commandId}` },
+          place: armedSendPlace(wake.commandId, intervalSeconds),
         });
         if (slot.type === "refuse") return "retry" as const;
         yield* threads.dispatch({
