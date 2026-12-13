@@ -128,3 +128,21 @@
 [data-fork-look="assistant"] [data-timeline-row-kind="html-render"] > .html-preview-lane::before {
   inset-inline-start: calc(0px - var(--html-preview-lane-offset, 0px));
 }
+
+/*
+ * Quick replies (ForkQuickReplies.tsx): the buttons line up under the bubble, and the closing
+ * `replies` fence they come from is not drawn as a code block too. Outside the look the fence is
+ * upstream's code block and no buttons are drawn.
+ */
+[data-fork-look="assistant"]
+  [data-timeline-row-kind="message"][data-message-role="assistant"]
+  > [data-fork-quick-replies] {
+  margin-inline-start: 2.5rem;
+}
+
+[data-fork-look="assistant"]
+  [data-timeline-row-kind="message"][data-message-role="assistant"]
+  .chat-markdown
+  > [data-language="replies"]:last-child {
+  display: none;
+}
