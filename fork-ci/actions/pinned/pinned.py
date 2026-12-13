@@ -12,7 +12,8 @@ the caller):
 A file is fetched from raw.githubusercontent.com (a public repository: no token) into <cache>/<sha>/<action>/<file>,
 and its blob id is checked on every use: a cached copy that differs (a killed write, a hand edit, another job on the
 runner) is fetched again, and fetched bytes that differ are refused. A file the config does not name, or no network
-and no good copy: FetchError, and the caller fails or falls back to its full answer, never to a guessed one. Each use
+and no good copy: FetchError, and the caller fails or falls back to its full answer, never to a guessed one (a 429 or
+5xx is asked again first: TRIES, WAIT_CAP). Each use
 also removes .part- files older than PART_AGE (a killed fetch), and the folders of other shas that nothing used for
 CACHE_DAYS and the run folders a killed run left that long ago. load() and run run the bytes that were checked, never
 a second read of the cache file, and refuse a file that would load its neighbours (neighbour_loads): those would be
@@ -24,7 +25,8 @@ runs that pinned script (python3 -I) with the arguments after its name, from a p
 prints the "files" map at the config's sha (fetched, not checked): for a pin bump, move "sha" and "tag", paste it.
 README.md next to this file: the Python API and the bootstrap a project copies to load this module.
 """
-import argparse, ast, errno, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types, urllib.request
+import argparse, ast, email.utils, errno, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time, types
+import urllib.error, urllib.request
 try:
     import grp, pwd
 except ImportError:   # no owners (Windows): shared_above checks nothing there
@@ -34,6 +36,8 @@ NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*\Z')   # \Z: no trailing newline
 SHA = re.compile(r'[0-9a-f]{40}')
 PART_AGE = 3600     # seconds: an older .part- file is a killed fetch (a live one takes seconds)
 CACHE_DAYS = 14     # another sha's folder that nothing used for this long goes (a rerun of an old run fetches again)
+TRIES = 4           # a 429 or 5xx from raw.githubusercontent.com is asked again, up to this many tries in all
+WAIT_CAP = 30       # seconds: the longest wait between tries, also for a longer Retry-After
 # modules that load code from a path (site: a .pth file runs code; builtins: its __import__ and exec; the private
 # twins of importlib, imp and ctypes; pydoc.importfile; unittest's discover; doctest.testfile)
 BY_PATH = ('importlib', 'runpy', 'imp', 'zipimport', 'pkgutil', 'site', 'pkg_resources', 'ctypes', 'builtins',
@@ -241,13 +245,35 @@ def blob_id(data):
     return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
 
 
-def fetch(repo, sha, action, name):
-    url = f'https://raw.githubusercontent.com/{repo}/{sha}/fork-ci/actions/{action}/{name}'
+def retry_wait(error, tries):
+    """Seconds to wait before the next try: the answer's Retry-After (seconds or a date), else 2, 4, 8 ...; capped."""
+    after = (error.headers.get('Retry-After') or '').strip() if error.headers else ''
     try:
-        with urllib.request.urlopen(url, timeout=60) as r:
-            return r.read()
-    except OSError as e:   # HTTPError and URLError too
-        raise Unreachable(f'cannot fetch {url}: {e}')
+        wait = float(after)
+    except ValueError:
+        try:
+            wait = email.utils.parsedate_to_datetime(after).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            wait = 2 ** tries
+    return min(max(wait, 0), WAIT_CAP)
+
+
+def fetch(repo, sha, action, name):
+    """The file's bytes. A 429 or 5xx is asked again (TRIES in all, waits capped at WAIT_CAP); any other failure,
+    or the last try, is Unreachable at once, naming the code and the number of tries."""
+    url = f'https://raw.githubusercontent.com/{repo}/{sha}/fork-ci/actions/{action}/{name}'
+    for tries in range(1, TRIES + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if (e.code == 429 or e.code >= 500) and tries < TRIES:
+                time.sleep(retry_wait(e, tries))
+                continue
+            n = f'{tries} tries' if tries > 1 else '1 try'
+            raise Unreachable(f'cannot fetch {url}: HTTP {e.code} {e.reason} ({n})')
+        except OSError as e:   # URLError, a timeout: no answer at all
+            raise Unreachable(f'cannot fetch {url}: {e}')
 
 
 def prune(cache, keep, now=None):
