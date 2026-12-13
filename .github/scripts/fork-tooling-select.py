@@ -5,7 +5,6 @@ A pull request into the default branch runs only the fork tooling tests its chan
 action (fork-ci/actions/test-select) in its declared mode, with the map .github/fork-test-select.json (what each test
 reads, cross-folder reads included). Every other run runs every tooling test, and so does a pull request when:
   - it is not into the default branch (a stacked pull request: its diff is against its parent);
-  - it has the label fork:merge-ready when the run starts (adding the label starts no run);
   - its auto-merge is on when the run starts (GitHub keeps it on after a push and merges the new head on this run's
     green);
   - the repository variable FORK_CI_TOOLING_SELECT is `off` (the kill switch; anything else is on);
@@ -21,13 +20,21 @@ reads, cross-folder reads included). Every other run runs every tooling test, an
     run where it is not there.
 Fail closed: any error here also runs every test.
 
+The tier (#1858: one full run per pull request). A pull request run is `cheap` unless the pull request has
+fork:merge-ready (the label run itself, or a push after the label) or its auto-merge is on when the run starts: the
+cheap tier runs Changes, Lint, the secret scan and the chosen tooling tests of the short jobs (workflows,
+action_tests), and fork-tests.yml skips the app jobs. Its tooling tests are the chosen ones (every test when the rules
+above say so) without the kit tests and the secret scan's tests (the jobs kit_tests, kit_root_tests and the scan's
+tests job, gates `false`). Every other run, and a run with the repository variable FORK_CI_CHEAP_TIER `off`, is `full`.
+Fail closed: a payload that cannot be read, or a list of tests that cannot be, is `full`.
+
 A tooling test the full run runs but the map does not name runs on every pull request, next to the chosen ones, until
 the map names it (tooling_tests(); a list that cannot be read: every test). So a test that lands on the default branch
 without a map entry costs its own run time, and never a red check or a missed test.
 
-Outputs (GITHUB_OUTPUT): `tooling` (`all`, or a JSON list of the chosen test files: FORK_CI_TEST_SELECT of
-fork-ci-tests.cjs) and one gate per job that runs only tooling tests, `true` when it has a chosen test:
-action_tests, kit_tests, kit_root_tests, secret_tests. The jobs that also do other work (workflows, lint) always run
+Outputs (GITHUB_OUTPUT): `tier` (`cheap` or `full`), `tooling` (`all`, or a JSON list of the chosen test files:
+FORK_CI_TEST_SELECT of fork-ci-tests.cjs) and one gate per job that runs only tooling tests, `true` when it has a
+chosen test: action_tests, kit_tests, kit_root_tests, secret_tests. The jobs that also do other work (workflows, lint) always run
 and run only their chosen tests. A gate that wrongly says `false` leaves a chosen test without a record, which fails
 fork-ci-result (the records check), so a mistake here turns the run red, never green.
 
@@ -71,6 +78,7 @@ LIST = '.github/fork-ci-tests.txt'
 ENTRIES = 'docs/fork/ci-tests/'   # one `<test>.txt` per test that is not in LIST
 READY_LABEL = 'fork:merge-ready'
 SWITCH_OFF = 'off'
+CHEAP, FULL = 'cheap', 'full'
 # The parts of fork-tests.yml's jobs that run only tooling tests, as the runner matches them (a path prefix; `run by`
 # entries are not in a part). fork-tooling-select.test.py checks these against the workflow.
 ACTION_PART = ('fork-ci/', '.github/scripts/fork-fleet-walls')
@@ -369,12 +377,10 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
         try:
             with open(event_path, encoding='utf-8') as f:
                 pull = json.load(f)['pull_request']
-            labels = [x.get('name') for x in pull.get('labels') or []]
+            armed = pull.get('auto_merge') is not None
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             raise All(f'cannot read the pull request\'s labels ({type(e).__name__})')
-        if READY_LABEL in labels:
-            raise All(f'the pull request has {READY_LABEL}: the conveyor tests it next')
-        if pull.get('auto_merge') is not None:
+        if armed:
             raise All('the pull request\'s auto-merge is on: GitHub merges it on this run\'s green')
         try:
             with open(changed_path, encoding='utf-8') as f:
@@ -418,6 +424,34 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
         return None, str(e)
     except (Exception, SystemExit) as e:   # anything nobody foresaw (the selector's own load exits): every test
         return None, f'the tooling selection failed ({type(e).__name__}: {e})'
+
+
+def tier(event, switch, event_path):
+    """(CHEAP or FULL, why): what this run is (see the docstring)."""
+    if event != 'pull_request':
+        return FULL, f'a {event or "(no event)"} run'
+    if (switch or '').strip().lower() == SWITCH_OFF:
+        return FULL, 'FORK_CI_CHEAP_TIER is off'
+    try:
+        with open(event_path, encoding='utf-8') as f:
+            pull = json.load(f)['pull_request']
+        labels = [x.get('name') for x in pull.get('labels') or []]
+        armed = pull.get('auto_merge') is not None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return FULL, f'cannot read the pull request\'s labels ({type(e).__name__})'
+    if READY_LABEL in labels:
+        return FULL, f'the pull request has {READY_LABEL}'
+    if armed:
+        return FULL, 'the pull request\'s auto-merge is on'
+    return CHEAP, f'no {READY_LABEL} yet: adding it starts the full run'
+
+
+def cheap_tests(root, chosen):
+    """The cheap tier's tooling tests: the chosen ones (None: every one) without the kit tests and the secret scan's.
+    OSError or ValueError when the list cannot be read."""
+    runs = run_by(root)
+    every = tooling_tests(root) if chosen is None else chosen
+    return [t for t in every if not t.startswith(KIT_PART) and runs.get(t) != SECRET_RUNNER]
 
 
 def job_checkouts(t, runs, outs):
@@ -601,14 +635,21 @@ def main(argv=None):
     chosen, reason = choose(root, e('EVENT_NAME', ''), e('BASE_REF', ''), e('DEFAULT_BRANCH', ''),
                             e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''),
                             e('CHANGED_PATHS') or os.path.join(e('RUNNER_TEMP') or '.', 'changed-paths'))
+    level, why = tier(e('EVENT_NAME', ''), e('FORK_CI_CHEAP_TIER', ''), e('GITHUB_EVENT_PATH', ''))
+    if level == CHEAP:
+        try:
+            chosen, reason = cheap_tests(root, chosen), f'cheap tier, no kit or secret scan test; {reason}'
+        except (OSError, ValueError) as err:
+            level, why = FULL, f'the cheap tier\'s tests cannot be read ({err})'
     if chosen is None:
-        out = {'tooling': 'all', **{g: 'true' for g in GATES}}
+        out = {'tier': level, 'tooling': 'all', **{g: 'true' for g in GATES}}
         print(f'every tooling test: {reason}')
     else:
-        out = {'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, run_by(root))}
+        out = {'tier': level, 'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, run_by(root))}
         print(f'affected tooling tests only: {reason}')
         for t in chosen:
             print(f'  {t}')
+    print(f'tier: {level} ({why})')
     print(' '.join(f'{g}={out[g]}' for g in GATES))
     gh = e('GITHUB_OUTPUT')
     if gh:

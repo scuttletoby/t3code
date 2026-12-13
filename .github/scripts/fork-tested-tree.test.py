@@ -12,6 +12,8 @@ import yaml
 sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+from fork_workflow_expr import gh_eval  # noqa: E402
 WORKFLOW = ROOT / '.github/workflows/fork-tests.yml'
 DAILY = ROOT / '.github/workflows/fork-tests-daily.yml'
 spec = importlib.util.spec_from_file_location('fork_tested_tree', HERE / 'fork-tested-tree.py')
@@ -463,7 +465,7 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'tested_by': '',
          'tested_by_url': '', 'tooling': 'all', 'action_tests': 'true', 'kit_tests': 'true',
-         'kit_root_tests': 'true', 'secret_tests': 'true'}
+         'kit_root_tests': 'true', 'secret_tests': 'true', 'tier': 'full'}
 SUITE = ['workflows', 'action_tests', 'kit_tests', 'kit_root_tests', 'lint', 'build', 'test', 'test_web',
          'test_server']
 
@@ -655,7 +657,10 @@ class Wiring(unittest.TestCase):
             self.assertNotIn('if', s)
         for name in ('Download the fork test records', 'Require a record of every listed fork test'):
             self.assertEqual(step('fork_ci_result', name)['if'], '${{ !needs.changes.outputs.tested_by }}')
-        self.assertEqual(self.jobs['fork_ci_result']['name'], ftt.RESULT_JOB)
+        # Its name is an expression (#1858: another name on a `labeled` run that runs nothing); a push renders it so.
+        push = {'github': {'event_name': 'push', 'event': {}}}
+        self.assertEqual(re.sub(r'\$\{\{(.*?)\}\}', lambda m: str(gh_eval(m[1], push, raw=True)),
+                                self.jobs['fork_ci_result']['name']), ftt.RESULT_JOB)
 
     def test_fork_tests_daily_runs_the_full_suite_on_main(self):
         d = yaml.safe_load(DAILY.read_text())

@@ -78,10 +78,16 @@ def ci_run(n, conclusion='success', app='github-actions'):
             'app': {'slug': app}}
 
 
-def ci(head, *runs):
-    """The route of `head`'s fork-ci-result check runs."""
+# A full run's notices (fork-tests.yml's fork_ci_result posts the main commit it tested; a cheap run posts none).
+FULL_RUN = [{'annotation_level': 'notice', 'title': 'tooling tests', 'message': 'chosen'},
+            {'annotation_level': 'notice', 'title': 'tested main', 'message': 'a' * 40}]
+
+
+def ci(head, *runs, notes=FULL_RUN):
+    """The routes of `head`'s fork-ci-result check runs, and of each run's notices (`notes`)."""
     return {f'repos/{REPO}/commits/{head}/check-runs?check_name={RESULT}&filter=all&per_page=100':
-            {'total_count': len(runs), 'check_runs': list(runs)}}
+            {'total_count': len(runs), 'check_runs': list(runs)},
+            **{f'repos/{REPO}/check-runs/{r["id"]}/annotations?per_page=100': notes for r in runs}}
 def pull(head, state='open', merged=False, auto=None):
     """Pull request #7 as the REST API gives it: what a hold reads to turn auto-merge off, or to find it merged."""
     return {'state': state, 'merged': merged, 'auto_merge': auto, 'head': {'sha': head},
@@ -254,6 +260,25 @@ class Merge(unittest.TestCase):
         head = self.w.commit(base_files(own, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
         code, out, gh = self.run_merge(head, ['code'], routes=ci(head, ci_run(1, 'failure')))
         self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+
+    def test_a_green_check_that_is_no_full_run_holds(self):
+        # #1858: a push runs only the cheap tier, which posts no `tested main`; the label's full run posts it.
+        head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
+        rows = [
+            ('a cheap run', [{'annotation_level': 'notice', 'title': 'tooling tests', 'message': 'chosen'}],
+             'no full run'),
+            ('a warning, not a notice', [{**FULL_RUN[1], 'annotation_level': 'warning'}], 'no full run'),
+            ('no commit in it', [{**FULL_RUN[1], 'message': 'none'}], 'no full run'),
+            ('unreadable notices', answer(1, '', 'HTTP 502'), 'could not read the notices'),
+            ('a full run', FULL_RUN, None),
+        ]
+        for name, notes, says in rows:
+            with self.subTest(name):
+                code, out, gh = self.run_merge(head, ['code'], routes=ci(head, ci_run(1), notes=notes))
+                if says is None:
+                    self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+                else:
+                    self.assertHeld(code, out, gh, says)
 
     # --- a missing or unreadable tier holds ---------------------------------------------------------------------------
     def test_a_base_tip_without_the_config_holds(self):   # no review rules: no tier, so no merge
