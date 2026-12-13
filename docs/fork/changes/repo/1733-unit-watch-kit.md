@@ -2,4 +2,4 @@
 - Why: a job failed on every run for three days and no agent was told (the alert command was journal only, the daily report wakes nobody).
 - Setting: none
 - Default: not installed; installed with the kit's `--timer`, enabled by the T3 user; gardener `unitsCheck` on
-- PR: [#1733](https://github.com/scuttletoby/t3code/pull/1733), [#1875](https://github.com/scuttletoby/t3code/pull/1875)
+- PR: [#1733](https://github.com/scuttletoby/t3code/pull/1733), [#1875](https://github.com/scuttletoby/t3code/pull/1875), [#1952](https://github.com/scuttletoby/t3code/pull/1952)
