@@ -92,14 +92,14 @@ class Case(fx.Case):
     def source(self, name='old-retention', pattern=OLD_PATTERN):
         return {'name': name, 'command': [self.old, 'plan'], 'pattern': pattern}
 
-    def daily(self, cfg, at=None, free=1000, hourly=False, memory=None, budget=None):
+    def daily(self, cfg, at=None, free=1000, hourly=False, memory=None, budget=None, report=None):
         """(exit code, lines) of one start of the timer; `free`: GB free on the disk it reads; `budget`: the run's
         time budget (an engine.Budget; the real one when not given). No alert: that is `alerting`, around it (class
         Alert)."""
         lines = []
-        report = lambda cfg, say, out=None: self.c.report.report(          # noqa: E731
+        report = report or (lambda cfg, say, out=None: self.c.report.report(
             cfg, say, docker=lambda: {}, host='host-1', mounts=lambda: {'/'}, out=out,
-            disk_of=lambda cfg: (1 << 30, 1 << 31, os.stat(cfg.home).st_dev, 1 << 30))
+            disk_of=lambda cfg: (1 << 30, 1 << 31, os.stat(cfg.home).st_dev, 1 << 30)))
         code = self.c.daily.daily(cfg, lines.append, facts=self.facts, systemctl=self.systemctl, report=report,
                                   now=lambda: at or self.now, free=lambda path: free, hourly=hourly, memory=memory,
                                   budget=budget)
@@ -322,6 +322,25 @@ class Daily(Case):
         self.assertNotIn('stoppedEarly', self.status())
         code, lines = self.daily(cfg, at=self.at_hour(2), hourly=True)
         self.assertIn('nothing to do', lines[-1])
+
+    def test_an_early_stop_killed_in_its_report_still_goes_on_at_the_next_start(self):
+        """After an early stop the status is written before the report: the unit's time limit may kill it there."""
+        first, second = self.old_dir('job-1'), self.old_dir('job-2')
+        self.set_units(OFF)
+        cfg = self.daily_cfg('run', ['old-retention.timer'])
+
+        def killed(cfg, say, out=None):
+            raise KeyboardInterrupt         # no Exception: nothing after the report runs, as when systemd kills it
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(1), report=killed)
+        self.assertFalse(os.path.lexists(first))
+        status = self.status()
+        self.assertEqual((status['exit'], status['stoppedEarly']), (0, {'left': 1, 'deleted': 1}))
+        self.assertIn('the report has not ended', status['summary'])
+        code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(os.path.lexists(second))
 
     def test_a_run_out_of_time_with_nothing_deleted_fails(self):
         """Stopping early with nothing deleted is a failure (exit 1, so it alerts): a run that only ever runs out of
@@ -958,7 +977,10 @@ MUTATIONS = {
     'daily: an early stop is not the day\'s run': ('daily', '    if stopped_early(cfg, today):\n        return None',
                                                   '    if False:\n        return None', Daily, EARLY),
     'daily: the status says it stopped early': ('daily', "    if budget.left:\n        status['stoppedEarly']",
-                                                "    if False:\n        status['stoppedEarly']", Daily, EARLY),
+                                                "    if budget.left:\n        status['stopped']", Daily, EARLY),
+    'daily: an early stop writes its status before the report': (
+        'daily', '    if budget.left:\n        _early_status(', '    if False:\n        _early_status(', Daily,
+        'test_an_early_stop_killed_in_its_report_still_goes_on_at_the_next_start'),
     'daily: stopped early with nothing deleted fails': ('daily', '        if not budget.deleted:\n', '        if False:\n',
                                                         Daily, 'test_a_run_out_of_time_with_nothing_deleted_fails'),
     'daily: a start that deletes nothing keeps the early stop': ('daily', "    elif not budget.finished and cfg.daily_mode == 'run':",

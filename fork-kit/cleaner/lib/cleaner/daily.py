@@ -24,9 +24,10 @@ An alert that cannot be sent is one more line and changes no exit code: the run 
 failed. `fork-cleaner plan` checks first that this user can use the channel (`channel_problems`).
 
 A run stops cleanly before the unit's time limit (#1784): after RUN_SECONDS it starts no new delete, ends the one
-in progress and writes its run file, the report and the status file, which says what it left (`stoppedEarly`). Such
-a run is not the day's whole run: the next hourly start goes on (ran_today). Stopping early with deletes done is no
-failure; stopping early with none done ends 1 and alerts, so a run that only ever runs out of time is seen.
+in progress and writes its run file, the status file, which says what it left (`stoppedEarly`), and then the report
+(and the status file again, whole): a run the unit's limit kills in the report still says so. Such a run is not the
+day's whole run: the next hourly start goes on (ran_today). Stopping early with deletes done is no failure; stopping
+early with none done ends 1 and alerts, so a run that only ever runs out of time is seen.
 
 One alert per failure: the timer starts it every hour, and a lasting failure (run mode refused while an old timer is
 on, a low disk that keeps ending 1) would else alert every hour. `alerting` keeps the last alert it sent in outDir
@@ -392,6 +393,18 @@ def _finish(cfg, say, at, lines, final, budget):
     return final
 
 
+def _early_status(cfg, say, at, budget, code, done, unread):
+    """Writes the status of a run that stopped early before its report, which walks every class's sizes: if the unit's
+    time limit kills the run there, the next hourly start still goes on. `_finish` replaces it at the end."""
+    try:
+        write_status(cfg, {'version': STATUS_VERSION, 'at': _stamp(at), 'mode': cfg.daily_mode, 'exit': code,
+                           'summary': f'fork-cleaner daily ({cfg.daily_mode}): {done}; the report has not ended',
+                           'unread': [l for l in unread if l.startswith('  ')][:40],
+                           'stoppedEarly': {'left': budget.left, 'deleted': budget.deleted}})
+    except OSError as ex:       # `_finish` tries again, and fails the run when it cannot
+        say(f'fork-cleaner daily: could not write its status file before the report ({ex.strerror})')
+
+
 def _stamp(seconds):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(seconds))
 
@@ -447,6 +460,8 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget):
     for line in comparing.unread(lines):     # what made the step's exit code 1, path by path (engine.py)
         say(f'fork-cleaner daily ({step}): {line[len("exit 1: "):]}' if line.startswith('exit 1: ') else line)
 
+    if budget.left:
+        _early_status(cfg, say, at, budget, 1 if any(codes) else 0, '; '.join(done), comparing.unread(lines))
     code = report(cfg, say, out=os.path.join(cfg.daily_dir, REPORT_FILE))
     codes.append(code)
     done.append(f'report exit {code}')

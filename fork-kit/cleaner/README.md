@@ -1152,15 +1152,16 @@ and the budget never cuts a delete short: the delete under way is finished. A ru
 then (a slow plan) may still start deletes until 110 minutes (`FIRST_DELETE_SECONDS`), so it deletes
 something; a delete the unit's limit cuts off anyway is finished by the delete journal. The rest is left and
 named in the run file (`left N ... for the next run`, `stopped early: ...`, and `left N` in the total line),
-then the report, the run file and `last.json` (with `stoppedEarly: {left, deleted}`) are written as for any
-run. Such a run is not the day's whole run: the next hourly start runs again, whatever the disk, until a run
-ends without stopping early. A start in between that does not get through its list (refused: the lock is held
-or an old timer is on; or it fails or crashes before or while deleting) keeps `stoppedEarly` in `last.json`,
-so the start after it still goes on. The temp folder's queue (`tmp.maxEntries`) starts the next run at the
-first entry the budget left, not after it. An early stop that deleted something exits 0; one that deleted
-nothing exits 1 (and alerts), so a run that only ever runs out of time stays visible. A run killed by the unit's
-limit anyway works as before: the delete journal finishes or names what was half deleted. A `last.json` from
-before this field, one of another day, a broken one or none reads as before: today's run file decides.
+then the run file, `last.json` (with `stoppedEarly: {left, deleted}`) and the report are written, and `last.json`
+again at the end as for any run: a run killed in its report has already said what it left. Such a run is not the
+day's whole run: the next hourly start runs again, whatever the disk, until a run ends without stopping early. A
+start in between that does not get through its list (refused: the lock is held or an old timer is on; or it
+fails or crashes before or while deleting) keeps `stoppedEarly` in `last.json`, so the start after it still goes
+on. The temp folder's queue (`tmp.maxEntries`) starts the next run at the first entry the budget left, not after
+it. An early stop that deleted something exits 0; one that deleted nothing exits 1 (and alerts), so a run that
+only ever runs out of time stays visible. A run killed by the unit's limit anyway works as before: the delete
+journal finishes or names what was half deleted. A `last.json` from before this field, one of another day, a
+broken one or none reads as before: today's run file decides.
 
 Each whole run writes `outDir/last.json` (whole, by a rename): when, the mode, the exit code, the last line and the
 lines naming what it could not read. A run that crashes (an uncaught error) still writes it (exit 1, the error's class
