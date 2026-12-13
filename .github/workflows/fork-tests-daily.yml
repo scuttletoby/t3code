@@ -42,7 +42,7 @@ jobs:
     needs: tests
     if: ${{ needs.tests.result == 'success' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     # A workflow_dispatch made with the workflow token starts a run (unlike a push it makes).
     permissions:
       actions: write
@@ -57,7 +57,7 @@ jobs:
     needs: [tests, release]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 120
     # Two runs at once (a schedule and a dispatch) would both find no open issue and open two.
     concurrency:
       group: fork-tests-daily-alert

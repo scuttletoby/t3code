@@ -5,7 +5,7 @@ No network, no root.
 
   python3 -I -B fork-kit/agent-guards/tests/kitcmds.test.py
 """
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, shutil, socket, subprocess, sys, tempfile, unittest, unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -303,6 +303,15 @@ class Clone(Base):
         self.assertIn('new branch mine from origin/main', r.stdout)
         dest = os.path.join(self.work, 'b')
         self.assertEqual(git('rev-parse', 'mine', cwd=dest), git('rev-parse', 'origin/main', cwd=dest))
+
+    def test_git_ends_a_transfer_that_is_stuck_by_itself(self):
+        # #1891: clone and fetch have no time limit of ours, so a server that takes the call and sends nothing must
+        # still end it (git's own low-speed limit)
+        with socket.create_server(('127.0.0.1', 0)) as server, unittest.mock.patch.object(kitcmds, 'STALL_SECONDS', 1):
+            url = f'http://127.0.0.1:{server.getsockname()[1]}/x.git'
+            code, _, err = kitcmds._run([kitcmds.GIT, '-c', 'http.proxy=', 'ls-remote', url], timeout=60)
+        self.assertNotIn(code, (0, 124, 127), err)
+        self.assertIn('too slow', err)
 
     def test_a_clone_stopped_half_way_is_made_again(self):
         write(os.path.join(self.work, '.a.partial', 'junk'), 'half a clone\n')
@@ -654,6 +663,18 @@ class Precheck(Base):
         self.assertEqual([c[0] for c in self.calls() if c[0].endswith('.cjs')],
                          ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs'])
         self.assertTrue(all(c[1] == self.repo for c in self.calls() if c[0].endswith('.cjs')))
+
+    def test_a_slow_fork_check_is_never_silent_and_never_cut_off(self):
+        # #1892: no time limit (#1891), so a check that hangs must say so: named at its start, still running every
+        # `every` seconds, a warning once past `stuck`; it still ends with its own exit code and output
+        out, err = io.StringIO(), io.StringIO()
+        cmd = [sys.executable, '-c', 'import sys, time; time.sleep(1.2); print("done"); sys.exit(3)']
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code, stdout, _ = kitcmds._run_check('fork-precheck', 'seam', cmd, self.repo, every=0.3, stuck=0.5)
+        self.assertEqual((code, stdout), (3, 'done\n'))
+        self.assertIn('fork-precheck: running the seam check', out.getvalue())
+        self.assertIn('the seam check is still running', out.getvalue())
+        self.assertEqual(err.getvalue().count('it may be stuck'), 1, err.getvalue())
 
     def test_a_missing_check_script_or_workflow_fails_never_passes(self):
         self.on_main(lambda: git('rm', '-q', '.github/scripts/fork-seam-check.cjs', cwd=self.repo) or
