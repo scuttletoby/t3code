@@ -3,7 +3,7 @@ and no good copy is an error; a killed fetch's .part- file and an old pin's fold
 were checked. The README's bootstrap is run as written. No test reaches the network: every fetch is served here.
 Run: python3 fork-ci/actions/pinned/pinned.test.py
 """
-import contextlib, email.message, errno, importlib.util, io, json, os, re, shutil, stat, struct, subprocess, sys, tempfile
+import ast, contextlib, email.message, errno, importlib.util, io, json, os, re, shutil, stat, struct, subprocess, sys, tempfile
 import time, unittest, urllib.error
 from unittest import mock
 try:
@@ -529,12 +529,21 @@ class Neighbours(Case):
         actions = os.path.dirname(HERE)
         for rel, ok in (('pinned/pinned.py', True), ('docs-scope/docs_scope.py', True),
                         ('gradle-cache/gradle_cache.py', True), ('ci-demand/ci_demand.py', True),
+                        ('ci-demand/scorecard.py', True),
                         ('job-changed/job_changed.py', True), ('pr-queue/pr_queue.py', False),
                         ('head-check/head_check.py', False), ('head-check/head_gate.py', False),
                         ('fleet-watch/fleet_watch.py', False), ('test-select/test_select.py', False),
                         ('test-select/trace_check.py', False)):
             with self.subTest(rel), open(os.path.join(actions, rel), 'rb') as f:
-                self.assertEqual(pinned.neighbour_loads(f.read()) == [], ok)
+                data = f.read()
+                self.assertEqual(pinned.neighbour_loads(data) == [], ok)
+                if ok:   # neighbour_loads does not see a bare `import ci_demand`; run would stop on it (fails closed)
+                    near = {n[:-3] for n in os.listdir(os.path.dirname(f.name)) if n.endswith('.py')}
+                    tree = ast.walk(ast.parse(data))
+                    used = {n.split('.')[0] for node in tree for n in (
+                        [a.name for a in node.names] if isinstance(node, ast.Import)
+                        else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])}
+                    self.assertEqual(used & near, set(), 'a module of its own folder')
 
 
 class Above(Case):
