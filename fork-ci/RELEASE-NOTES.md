@@ -13,6 +13,12 @@ nothing.
 
 ## After ci/v14
 
+### ci-demand: `scorecard.py`, time and cost per delivered change
+
+A second command beside `ci_demand.py`, which is unchanged. It reads the pages `ci_demand.py` saved and exported rows
+(events, releases, agent runs), and writes a private snapshot per day. It needs a `ciDemand.scorecard` section in the
+project's config; without one nothing changes.
+
 ### pr-queue: the right way out for an older failed head check or commit status (#1709)
 
 When GitHub kept an up-to-date pull request blocked on an older failed run of a required check, the queue's notice gave
