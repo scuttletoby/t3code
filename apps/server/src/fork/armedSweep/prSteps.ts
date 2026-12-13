@@ -217,6 +217,8 @@ export function judgeState(input: Listed, rules: StepRules, nowMs: number): Step
     return { type: "rebase", why: "conflicts with its base", conflicting: true };
   }
   if (rules.config === null) return skip(`no queue config: ${rules.configProblem}`);
+  // No check required but the gate's own: no CI to wait for, so the lenses decide (as lens_start).
+  if (ciChecksOf(rules.config).length === 0) return null;
   const judged = judgePull({
     pull: { ...pull, armed: true, checks: ciChecks(pull, ciChecksOf(rules.config)) },
     previous: undefined,
@@ -231,7 +233,13 @@ export function judgeState(input: Listed, rules: StepRules, nowMs: number): Step
   const { verdict } = judged;
   if (verdict.type === "green") return null;
   if (verdict.type === "wake" && verdict.reason === "red") {
-    return { type: "fix", failing: input.failedRuns };
+    // The failed runs (any name: their pages), and every required check the judge called red that
+    // is not among them (a status context, a stale run), so the fix writer is never given none.
+    const red = latestChecks(ciChecks(pull, ciChecksOf(rules.config)))
+      .filter((check) => check.state === "failure")
+      .filter((check) => !input.failedRuns.some((run) => run.name === check.name))
+      .map((check): FailedRun => ({ name: check.name, url: null }));
+    return { type: "fix", failing: [...input.failedRuns, ...red] };
   }
   if (verdict.type === "waiting") return wait(verdict.detail);
   return wait(verdict.type === "wake" ? verdict.detail : verdict.type);
@@ -327,17 +335,40 @@ const OVER_CAP = "past the round cap";
 
 const REVIEWER_RE = /\breviewer\s*:\s*([^\n]*?)\s*(?:[·—,]|\bread[\s-]*at\b|$)/iu;
 
-/** The reviewer a lens report names: a known tag (one only), else `?` and its words (no tag). */
-function reviewerOf(body: string, tags: ReadonlyArray<string>): string {
-  const first = body.split(/\r\n|\r|\n/u).find((line) => line.trim() !== "") ?? "";
-  const field = REVIEWER_RE.exec(first)?.[1] ?? "";
-  const words = field
+const wordsOf = (text: string) =>
+  text
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean);
-  const hits = [...new Set(tags.map((tag) => tag.toLowerCase()))].filter((tag) =>
-    words.includes(tag),
+
+/**
+ * The reviewer a lens report names: a known tag (one only), else `?` and its words (no tag). A tag
+ * is matched whole, as its words in a row (`opus-2` is `opus` then `2`), and a longer tag's match
+ * hides a shorter one inside it (`opus-2` is never also `opus`).
+ */
+function reviewerOf(body: string, tags: ReadonlyArray<string>): string {
+  const first = body.split(/\r\n|\r|\n/u).find((line) => line.trim() !== "") ?? "";
+  const words = wordsOf(REVIEWER_RE.exec(first)?.[1] ?? "");
+  const matches: Array<{ readonly tag: string; readonly from: number; readonly to: number }> = [];
+  for (const tag of new Set(tags.map((one) => one.toLowerCase()))) {
+    const run = wordsOf(tag);
+    if (run.length === 0) continue;
+    for (let from = 0; from + run.length <= words.length; from += 1) {
+      if (run.every((word, index) => words[from + index] === word)) {
+        matches.push({ tag, from, to: from + run.length });
+      }
+    }
+  }
+  const whole = matches.filter(
+    (match) =>
+      !matches.some(
+        (other) =>
+          other.to - other.from > match.to - match.from &&
+          other.from <= match.from &&
+          other.to >= match.to,
+      ),
   );
+  const hits = [...new Set(whole.map((match) => match.tag))];
   return hits.length === 1 ? hits[0]! : `?${words.join(" ")}`;
 }
 

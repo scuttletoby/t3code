@@ -106,15 +106,21 @@ once-per-head record.
   "fork:merge-blocked", skip: ["do-not-touch"]}`, and `do-not-touch` always stays in `skip`;
   `reviewers` to `{critical: ["opus", "neon"], normal: ["opus"], light: ["opus"]}`, reviewer tags,
   two or more for `critical`) answers `200` `{state: "ok", contract: 2, sweptAt, cut, steps: [{number, url,
-  title, head, step}]}`, or `{state: "refused", code, message}` with `400` (a bad body) or `502`
-  (GitHub refused or gave part of an answer: nothing is judged then). `cut`: more than 200 open pull
+  title, head, step}]}`, or `{state: "refused", code, message}` with `400` (a bad body), `403` (a
+  repository that is no project's of this T3 and no thread links a pull request of, as the armed
+  sweep reads them: the server's `gh` login never reads another) or `502` (a GraphQL read failed or
+  gave part of an answer: nothing is judged then). `cut`: more than 200 open pull
   requests, or a node GitHub gave that is no pull request read whole: the list is not whole.
 - One sweep is two kinds of `gh api graphql` request: the list (50 per page, with each head's checks,
   labels, label events, draft and cross-repository flags, and the queue config) and, for the green
   and the `ready`-labelled heads only, their last 100 comments and reviews, their inline review
   comments and their files (5 pull requests per request); then, per such pull request, GitHub's
-  compare of its base with its head and with each read commit (at most 8), for its own change. The
-  same request within two minutes gets the kept answer, and one sweep runs at a time.
+  compare of its base with its head and with each read commit (at most 8, taken only from the posts
+  the gate counts: an outsider's comment never names one), for its own change, 6 at a time; an
+  answer is kept an hour. A compare GitHub does not answer (a timeout, a rate limit, a 5xx) makes
+  that pull request `wait` (asked again next sweep), never `unlabel`; a 404 or 422, or a change of
+  300 files or more, is known as a change of its own. The same request within two minutes gets the
+  kept answer, and one sweep runs at a time.
 - The rule throughout: anything unknown, missing, cut at a page or unreadable is a `skip` or a
   `wait` that says why, never `label`. A page with more after it (labels, checks, comments, reviews,
   inline threads) is a `skip`; a check run that finished without a passing conclusion is never green.
@@ -127,14 +133,17 @@ once-per-head record.
   a commit with the same own change (the head only merged its base), is `wait` (the conveyor has
   it); anything else is `unlabel` (the filler takes the label off), but past the round cap a
   person's label stays only while a valid override comment (`<override prefix> <head sha>:`)
-  names this exact head (never by commit date: whoever commits sets it). A conflict: `rebase`. Then the
+  names this exact head (never by commit date: whoever commits sets it). A `ready`-labelled head
+  that is red or conflicts is `wait` too: the conveyor has it, and one it cannot merge gets the
+  `blocked` label from it, which then answers `rebase`. A conflict: `rebase`. Then the
   config's required checks but its head check, judged by the armed sweep's judge: running or not
   started, or red inside the re-run grace: `wait`; red after it: `fix` with the failed check runs
-  and their pages.
+  and their pages (and each red required check without such a run, with no page). A config that
+  requires no check but its head check has no CI to wait for: the lenses decide.
 - A green head goes to the review rules of the config (the gate's ports), when the gate is enforced
   (`mode: "enforce"`, else `skip`): the lenses of its files. A report counts as the gate counts it
   (a lens author, no bot) and is keyed by lens and reviewer (its `reviewer:` field naming one known
-  tag): one reviewer's newer report never stands for another's. A post the gate reads as a broken
+  tag, matched whole: `opus-2` is never also `opus`): one reviewer's newer report never stands for another's. A post the gate reads as a broken
   report (`NO_HEADER`: a prose first line, then a header) or a newest report that was edited or
   hidden is a `skip` (a person reads it). The round counts each own change once: a head that only
   merged its base (a rebase or catch-up merge) is no new round. Past `rounds.max` it is a `skip` (a

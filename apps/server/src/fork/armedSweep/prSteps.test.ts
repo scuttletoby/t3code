@@ -199,7 +199,24 @@ describe("pull request steps: CI", () => {
         }),
       });
     expect(red(3)).toMatchObject({ type: "wait" });
-    expect(red(13)).toEqual({ type: "fix", failing: failedRuns });
+    expect(red(13)).toEqual({
+      type: "fix",
+      failing: [...failedRuns, { name: "ci-result", url: null }],
+    });
+  });
+
+  it("lets the lenses decide when the config requires no check but its head check", () => {
+    const only = parseQueueConfig(JSON.stringify({ ...CONFIG, required_checks: ["head_check"] }));
+    if (typeof only === "string") throw new Error(only);
+    expect(step({ pull: pull({ checks: [] }) }, { config: only }).type).toBe("lens");
+  });
+
+  it("names every required check the judge calls red, even one with no failed run listed", () => {
+    const checks = [{ name: "ci-result", state: "failure" as const, completedAt: NOW - 30 * MIN }];
+    expect(step({ failedRuns: [], pull: pull({ checks }) })).toEqual({
+      type: "fix",
+      failing: [{ name: "ci-result", url: null }],
+    });
   });
 });
 
@@ -407,6 +424,17 @@ describe("pull request steps: every reviewer of a critical change", () => {
 
   it("labels a critical head only once each of its reviewers reported each lens clean", () => {
     expect(step({ changes: CRITICAL, posts: both() })).toMatchObject({ type: "label" });
+  });
+
+  it("matches a reviewer tag with a dash whole, never as the shorter tag inside it", () => {
+    const tags = { critical: ["opus", "opus-2"], normal: ["opus"], light: ["opus"] };
+    const posts = ["merge-path", "state"].flatMap((lens, i) => [
+      report(lens, HEAD, undefined, "Claude Opus 5.5 (high)", i),
+      report(lens, HEAD, undefined, "opus-2", 10 + i),
+    ]);
+    expect(step({ changes: CRITICAL, posts }, { reviewers: tags })).toMatchObject({
+      type: "label",
+    });
   });
 
   it("asks the missing reviewer of a critical head instead of labelling on one reviewer", () => {

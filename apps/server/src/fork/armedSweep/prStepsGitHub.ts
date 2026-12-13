@@ -90,25 +90,32 @@ const nodesOf = (value: unknown): ReadonlyArray<unknown> =>
 
 const FAILED = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
 
-/** The failed check runs of the head, one per name (the newest page GitHub lists last wins). */
+/**
+ * The failed check runs of the head, one per name: as the judge picks a name's run (latestChecks),
+ * a running one wins, else the one that ended last, whatever order GitHub lists them in.
+ */
 function failedRunsOf(raw: Record<string, unknown>): ReadonlyArray<FailedRun> {
-  const byName = new Map<string, FailedRun>();
+  const byName = new Map<
+    string,
+    { readonly running: boolean; readonly at: number; readonly failed: FailedRun | null }
+  >();
   for (const commit of nodesOf(raw.commits)) {
     const rollup =
       isRecord(commit) && isRecord(commit.commit) ? commit.commit.statusCheckRollup : null;
     for (const run of nodesOf(isRecord(rollup) ? rollup.contexts : null)) {
       if (!isRecord(run) || run.__typename !== "CheckRun" || typeof run.name !== "string") continue;
-      if (run.status === "COMPLETED" && FAILED.has(String(run.conclusion))) {
-        byName.set(run.name, {
-          name: run.name,
-          url: typeof run.detailsUrl === "string" ? run.detailsUrl : null,
-        });
-      } else {
-        byName.delete(run.name);
-      }
+      const running = run.status !== "COMPLETED" || typeof run.conclusion !== "string";
+      const at = running ? 0 : (timeOf(run.completedAt) ?? 0);
+      const seen = byName.get(run.name);
+      if (seen !== undefined && (seen.running || (!running && at < seen.at))) continue;
+      const failed =
+        !running && FAILED.has(String(run.conclusion))
+          ? { name: run.name, url: typeof run.detailsUrl === "string" ? run.detailsUrl : null }
+          : null;
+      byName.set(run.name, { running, at, failed });
     }
   }
-  return [...byName.values()];
+  return [...byName.values()].flatMap((entry) => (entry.failed === null ? [] : [entry.failed]));
 }
 
 export type Listed = Omit<StepPull, "posts" | "changes" | "changeOf"> & {

@@ -4,12 +4,25 @@
  * queue config at the default branch.
  */
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
+
+import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 
 import { DEFAULT_LABELS, DEFAULT_REVIEWERS } from "./prSteps.ts";
 import { buildListRequest, parseDetailAnswer, parseListAnswer } from "./prStepsGitHub.ts";
 import { StepsError, sweepSteps, type StepsWorld } from "./prStepsSweep.ts";
-import { STEPS_CONTRACT, ownChangeKey, readStepsRequest } from "./prStepsRoute.ts";
+import {
+  STEPS_CONTRACT,
+  makeHandler,
+  ownChangeKey,
+  readCompare,
+  readStepsRequest,
+} from "./prStepsRoute.ts";
 
 const HEAD = "a".repeat(40);
 const NOW = Date.parse("2026-11-29T12:00:00Z");
@@ -217,6 +230,29 @@ describe("pull request steps: GitHub reads", () => {
       },
     );
     expect("pulls" in answer && answer.pulls[0]!.failedRuns).toEqual([]);
+  });
+
+  it("reads a check's newest run by its end time, whatever order GitHub lists them in", () => {
+    const at = (r: object, completedAt: string) => ({ ...r, completedAt });
+    const answer = parseListAnswer(
+      { repository: "acme/app", query: "q", after: null },
+      {
+        data: {
+          s0: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              node(1, [
+                at(run("test", "FAILURE"), "2026-11-29T11:30:00Z"),
+                at(run("test", "SUCCESS"), "2026-11-29T11:00:00Z"),
+              ]),
+            ],
+          },
+        },
+      },
+    );
+    expect("pulls" in answer && answer.pulls[0]!.failedRuns).toEqual([
+      { name: "test", url: "https://x.test/test" },
+    ]);
   });
 
   it("does not plan a pull request with a rename, too many files, or a pending review", () => {
@@ -453,4 +489,145 @@ describe("pull request steps: a pull request's own change", () => {
     expect(ownChangeKey({ files: [{ filename: "a.ts", status: "modified" }] })).toBeNull();
     expect(ownChangeKey({})).toBeNull();
   });
+});
+
+describe("pull request steps: a labelled head that only merged main", () => {
+  const R1 = "1".repeat(40);
+  const ready = { labels: { totalCount: 1, nodes: [{ name: DEFAULT_LABELS.ready }] } };
+  const clean = {
+    ...lensComment,
+    body: `lens: code · reviewer: opus · read at: ${R1}\nblocker: none\nmajor: none`,
+  };
+  const outsider = (index: number) => ({
+    ...lensComment,
+    createdAt: `2026-11-29T11:4${index}:00Z`,
+    body: `lens: code · reviewer: opus · read at: ${String(index + 3).repeat(40)}\nblocker: none`,
+    url: `https://github.com/acme/app/pull/1#x${index}`,
+    authorAssociation: "NONE",
+    author: { login: `someone${index}`, __typename: "User" },
+  });
+  /** The head and R1 have the same own change (a merge of main); `head` answers the head's compare. */
+  const sweep = (posts: ReadonlyArray<object>, head: Effect.Effect<string | null, StepsError>) =>
+    Effect.gen(function* () {
+      const { world } = fakeGitHub([node(1, [run("ci-result", "SUCCESS")], ready)], {
+        PR_1: detail("PR_1", { comments: { ...whole, nodes: posts } }),
+      });
+      const asked: string[] = [];
+      const answer = yield* sweepSteps(
+        {
+          ...world,
+          ownChange: (_repository, _base, sha) => {
+            asked.push(sha);
+            return sha === HEAD ? head : Effect.succeed(sha === R1 ? "change:same" : null);
+          },
+        },
+        request,
+        NOW,
+      );
+      return { step: answer.steps[0]!.step, asked };
+    });
+
+  it.effect("keeps the label while the report's commit has the same own change", () =>
+    Effect.gen(function* () {
+      const { step } = yield* sweep([clean], Effect.succeed("change:same"));
+      expect(step).toMatchObject({ type: "wait", why: expect.stringContaining("conveyor") });
+    }),
+  );
+
+  it.effect("waits, never unlabels, when GitHub does not answer a compare", () =>
+    Effect.gen(function* () {
+      const { step } = yield* sweep(
+        [clean],
+        Effect.fail(new StepsError({ message: "gh api compare exited 1: HTTP 403" })),
+      );
+      expect(step).toMatchObject({ type: "wait", why: expect.stringContaining("asked again") });
+    }),
+  );
+
+  it.effect("never lets an outsider's comments push the real report's commit out", () =>
+    Effect.gen(function* () {
+      const posts = [clean, ...Array.from({ length: 7 }, (_, index) => outsider(index))];
+      const { step, asked } = yield* sweep(posts, Effect.succeed("change:same"));
+      expect(step).toMatchObject({ type: "wait", why: expect.stringContaining("conveyor") });
+      expect(asked.toSorted()).toEqual([R1, HEAD]);
+    }),
+  );
+
+  it("reads only a 404 or 422 compare as an answer; a timeout, rate limit or 5xx is none", () => {
+    const out = (code: number, stderr: string, stdout = "") => ({
+      timedOut: false,
+      code,
+      stdout,
+      stderr,
+    });
+    expect(readCompare(out(1, "gh: Not Found (HTTP 404)"))).toEqual({ key: null });
+    expect(readCompare(out(1, "gh: No common ancestor (HTTP 422)"))).toEqual({ key: null });
+    for (const stderr of ["gh: API rate limit exceeded (HTTP 403)", "gh: (HTTP 502)", "dns"]) {
+      expect(typeof readCompare(out(1, stderr))).toBe("string");
+    }
+    expect(typeof readCompare({ ...out(0, ""), timedOut: true })).toBe("string");
+    expect(typeof readCompare(out(0, "", "not json"))).toBe("string");
+    expect(readCompare(out(0, "", JSON.stringify({ files: [] })))).toMatchObject({
+      key: expect.stringMatching(/^change:/u),
+    });
+  });
+});
+
+describe("pull request steps: the route", () => {
+  /** `authorization: Bearer <scopes, comma separated>`; no header is no session. */
+  const auth = {
+    authenticateHttpRequest: (request: {
+      readonly headers: Record<string, string | undefined>;
+    }) => {
+      const header = request.headers["authorization"];
+      return header === undefined
+        ? Effect.fail("no session")
+        : Effect.succeed({ scopes: header.replace("Bearer ", "").split(",") });
+    },
+  } as unknown as Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">;
+
+  it.effect(
+    "asks a read session, refuses other repositories, and asks GitHub once in two minutes",
+    () =>
+      Effect.gen(function* () {
+        const { world, documents } = fakeGitHub([node(1, [run("ci-result", null)])], {});
+        let failing = false;
+        const handler = yield* makeHandler(
+          auth,
+          {
+            graphql: (document) =>
+              failing ? Effect.fail(new StepsError({ message: "down" })) : world.graphql(document),
+          },
+          Effect.succeed(["Acme/App"]),
+        );
+        const services = yield* Layer.build(
+          HttpRouter.serve(HttpRouter.add("POST", "/api/fork/pr-steps", handler), {
+            disableListenLog: true,
+            disableLogger: true,
+          }).pipe(Layer.provideMerge(NodeHttpServer.layerTest)),
+        );
+        const client = Context.get(services, HttpClient.HttpClient);
+        const post = (body: object, headers: Record<string, string>) =>
+          client.execute(
+            HttpClientRequest.post("/api/fork/pr-steps").pipe(
+              HttpClientRequest.setHeaders(headers),
+              HttpClientRequest.bodyJsonUnsafe(body),
+            ),
+          );
+        const read = { authorization: `Bearer ${AuthOrchestrationReadScope}` };
+        const body = { repository: "acme/app", configPath: ".github/pr-queue.json" };
+        expect((yield* post(body, { ...read, origin: "https://x.test" })).status).toBe(404);
+        expect((yield* post(body, {})).status).toBe(401);
+        expect((yield* post(body, { authorization: "Bearer other" })).status).toBe(403);
+        expect((yield* post({ ...body, repository: "other/private" }, read)).status).toBe(403);
+        expect(documents).toHaveLength(0);
+        const first = yield* post(body, read);
+        expect(first.status).toBe(200);
+        expect(yield* first.json).toMatchObject({ state: "ok", contract: STEPS_CONTRACT });
+        failing = true;
+        expect((yield* post(body, read)).status).toBe(200);
+        expect(documents).toHaveLength(1);
+        expect((yield* post({ ...body, rerunGraceMinutes: 5 }, read)).status).toBe(502);
+      }).pipe(Effect.scoped),
+  );
 });

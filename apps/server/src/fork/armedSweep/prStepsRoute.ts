@@ -14,10 +14,15 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ProcessRunner from "../../processRunner.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { sweptRepoOf } from "../reviewRules/lensRepo.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the own-change key must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
@@ -58,6 +63,8 @@ const CHANGE_CACHE_MAX = 2_000;
 const CHANGE_CACHE_MS = 60 * 60_000;
 /** GitHub's compare lists at most this many files: at this many the change is not known whole. */
 const COMPARE_FILES_MAX = 300;
+/** Projects read per page when the route lists the repositories it may sweep. */
+const PROJECT_PAGE = 200;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -143,8 +150,16 @@ const json = (status: number, body: unknown) =>
 
 type Auth = Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">;
 
-/** The route over a world (tests give a fake GraphQL call). */
-const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (auth: Auth, world: StepsWorld) {
+/**
+ * The route over a world (tests give a fake GraphQL call) and the repositories it may sweep (this
+ * T3's projects', as the armed sweep reads them): a request for any other is refused before GitHub
+ * is asked, so a read token never makes the server's gh login read another repository.
+ */
+export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
+  auth: Auth,
+  world: StepsWorld,
+  repositories: Effect.Effect<ReadonlyArray<string>>,
+) {
   const one = yield* Semaphore.make(1);
   const cache = new Map<string, { readonly at: number; readonly answer: StepsAnswer }>();
   return Effect.gen(function* () {
@@ -166,6 +181,15 @@ const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (auth: Auth, worl
     });
     if (typeof input === "string") {
       return json(400, { state: "refused", code: "bad_request", message: input });
+    }
+    const allowed = yield* repositories;
+    const asked = input.repository.toLowerCase();
+    if (!allowed.some((repository) => repository.toLowerCase() === asked)) {
+      return json(403, {
+        state: "refused",
+        code: "not_a_project_repository",
+        message: `${input.repository} is no repository of this T3's projects`,
+      });
     }
     // The request is plain JSON data (readStepsRequest built it): one key per request.
     const key = [
@@ -231,11 +255,37 @@ export function ownChangeKey(answer: unknown): string | null {
   return `change:${NodeCrypto.createHash("sha256").update(parts.join("\u0001")).digest("hex")}`;
 }
 
+/** What `gh api` printed for a compare, as ProcessRunner gives it. */
+export interface CompareRun {
+  readonly timedOut: boolean;
+  readonly code: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+/**
+ * A compare's own-change key (null: GitHub answered, not whole), or why GitHub did not answer. Only
+ * a 404 (no such commit) or 422 (no common history) is an answer without a key; a timeout, a rate
+ * limit (403/429), a 5xx or an unreadable body is no answer, so the pull request waits and is asked
+ * again, never judged as if its head changed.
+ */
+export function readCompare(out: CompareRun): { readonly key: string | null } | string {
+  if (out.timedOut) return "gh timed out";
+  if (out.code !== 0) {
+    const status = /\(HTTP (\d{3})\)/u.exec(out.stderr)?.[1];
+    if (status === "404" || status === "422") return { key: null };
+    return `gh api compare exited ${String(out.code)}: ${out.stderr.trim().slice(0, 200)}`;
+  }
+  const parsed = decodeJson(out.stdout);
+  if (Option.isNone(parsed)) return "gh api compare printed no JSON";
+  return { key: ownChangeKey(parsed.value) };
+}
+
 /** `gh api graphql` as the server's own gh login. */
 const liveWorld = Effect.gen(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const config = yield* ServerConfig;
-  const changes = new Map<string, { readonly at: number; readonly key: string }>();
+  const changes = new Map<string, { readonly at: number; readonly key: string | null }>();
   const world: StepsWorld = {
     graphql: Effect.fn("PrSteps.graphql")(function* (document: string) {
       const out = yield* runner
@@ -289,26 +339,70 @@ const liveWorld = Effect.gen(function* () {
           timeout: GH_TIMEOUT,
           timeoutBehavior: "timedOutResult",
         })
-        .pipe(Effect.option);
-      if (Option.isNone(out) || out.value.timedOut || out.value.code !== 0) return null;
-      const parsed = decodeJson(out.value.stdout);
-      const key = Option.isSome(parsed) ? ownChangeKey(parsed.value) : null;
-      // Only a known key is kept: an unknown one is asked again next sweep.
-      if (key !== null) {
-        changes.set(id, { at: now, key });
-        while (changes.size > CHANGE_CACHE_MAX) changes.delete(changes.keys().next().value!);
-      }
-      return key;
+        .pipe(
+          Effect.mapError(
+            (error) => new StepsError({ message: `gh could not run: ${error.message}` }),
+          ),
+        );
+      const read = readCompare(out);
+      // No answer is kept nowhere: it is asked again next sweep; an answer (a key or none) is kept.
+      if (typeof read === "string") return yield* new StepsError({ message: read });
+      changes.set(id, { at: now, key: read.key });
+      while (changes.size > CHANGE_CACHE_MAX) changes.delete(changes.keys().next().value!);
+      return read.key;
     }),
   };
   return world;
+});
+
+/**
+ * The repositories the armed sweep sweeps: this T3's projects' GitHub repositories (or their
+ * review-rules repository) and those a thread links a pull request of.
+ */
+const projectRepositories = Effect.gen(function* () {
+  const projects = yield* ProjectService.ProjectService;
+  const settings = yield* ServerSettingsService;
+  const sql = yield* SqlClient.SqlClient;
+  const linked = sql<{ repository: string | null }>`
+    SELECT DISTINCT json_extract(link.value, '$.repository') AS repository
+    FROM orchestration_v2_projection_threads AS t
+    JOIN json_each(t.payload_json, '$.pullRequests') AS link
+    WHERE t.deleted_at IS NULL AND json_extract(link.value, '$.host') = 'github.com'
+  `.pipe(NodeSqliteClient.readOnly);
+  return Effect.gen(function* () {
+    const found: string[] = [];
+    for (const row of yield* linked) {
+      if (typeof row.repository === "string") found.push(row.repository);
+    }
+    const overrides = (yield* settings.getSettings).projectSettingsOverrides;
+    let cursor: number | null = 0;
+    while (cursor !== null) {
+      const page: Effect.Success<ReturnType<typeof projects.listPage>> = yield* projects.listPage({
+        cursor,
+        limit: PROJECT_PAGE,
+      });
+      for (const project of page.projects) {
+        const identity = project.repositoryIdentity;
+        const repository = sweptRepoOf(
+          identity?.provider === "github" && identity.owner && identity.name
+            ? `${identity.owner}/${identity.name}`
+            : null,
+          overrides[project.id]?.reviewRulesRepo,
+        );
+        if (repository !== null) found.push(repository);
+      }
+      cursor = page.nextCursor;
+    }
+    return found;
+    // Unreadable: no repository is ours, so the request is refused (fail closed).
+  }).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 });
 
 /** The route in the server's routes (fork/forkLayers.ts). */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const handler = yield* makeHandler(auth, yield* liveWorld);
+    const handler = yield* makeHandler(auth, yield* liveWorld, yield* projectRepositories);
     return HttpRouter.add("POST", PR_STEPS_PATH, handler);
   }),
 );

@@ -6,7 +6,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { parseQueueConfig, type QueueConfig } from "../reviewRules/lensStartRun.ts";
+import { lensPosts, parseQueueConfig, type QueueConfig } from "../reviewRules/lensStartRun.ts";
 import type { SearchCursor } from "./armedGitHub.ts";
 import {
   judgeState,
@@ -32,6 +32,8 @@ const LIST_PAGES_MAX = 4;
 const DETAIL_CHUNK = 5;
 /** Read commits per pull request whose own change is asked (the head and the newest reports'). */
 const CHANGES_MAX = 8;
+/** Compare calls at once: a cold sweep (after a restart, many green heads) ends inside the filler's wait. */
+const COMPARE_CONCURRENCY = 6;
 const FULL_SHA = /\bread[\s-]*at\b\s*:?\s*([0-9a-f]{40})\b/iu;
 
 export class StepsError extends Schema.TaggedError<StepsError>()("StepsError", {
@@ -42,14 +44,15 @@ export interface StepsWorld {
   readonly graphql: (document: string) => Effect.Effect<unknown, StepsError>;
   /**
    * What the pull request itself changes at a commit (its diff from its merge base with `base`):
-   * a key equal for two commits with the same own change; null: not known (a change of its own).
-   * Absent: every commit is a change of its own.
+   * a key equal for two commits with the same own change; null: GitHub answered, but not whole (a
+   * change of its own). A failure: GitHub did not answer (timeout, rate limit, 5xx): that pull
+   * request waits and is asked again next sweep. Absent: every commit is a change of its own.
    */
   readonly ownChange?: (
     repository: string,
     base: string,
     sha: string,
-  ) => Effect.Effect<string | null>;
+  ) => Effect.Effect<string | null, StepsError>;
 }
 
 export interface StepsRequest {
@@ -124,24 +127,43 @@ export const sweepSteps = Effect.fn("PrSteps.sweep")(function* (
     if ("error" in answer) return yield* fail(answer.error);
     for (const [id, detail] of answer) details.set(id, detail);
   }
-  const changes = new Map<string, ReadonlyMap<string, string>>();
+  // The commits whose own change is asked: the head and the newest reports' read commits, from
+  // the posts the gate counts only (a lens author, no bot): on a public repository anyone can
+  // comment, and an outsider's made-up `read at` must never push the real report's commit out.
+  const asks: Array<{ readonly id: string; readonly base: string; readonly sha: string }> = [];
   for (const item of green) {
     const detail = details.get(item.pull.id);
     if (world.ownChange === undefined || detail === undefined || item.base === null) continue;
     const shas = new Set([item.pull.head.toLowerCase()]);
-    const posts = typeof detail.posts === "string" ? [] : detail.posts;
+    const posts =
+      typeof detail.posts === "string" || detail.posts === null || rules.config === null
+        ? []
+        : lensPosts(detail.posts, rules.config).filter((post) => post.overrideOnly !== true);
     for (const post of posts.toReversed()) {
       if (shas.size >= CHANGES_MAX) break;
       const first = post.body.split(/\r\n|\r|\n/u).find((line) => line.trim() !== "") ?? "";
       const sha = FULL_SHA.exec(first)?.[1];
       if (sha !== undefined) shas.add(sha.toLowerCase());
     }
-    const keys = new Map<string, string>();
-    for (const sha of shas) {
-      const key = yield* world.ownChange(request.repository, item.base, sha);
-      if (key !== null) keys.set(sha, key);
-    }
-    changes.set(item.pull.id, keys);
+    for (const sha of shas) asks.push({ id: item.pull.id, base: item.base, sha });
+  }
+  const changes = new Map<string, Map<string, string>>();
+  /** Pull requests whose own change GitHub did not answer: they wait (never judged on part of it). */
+  const unanswered = new Map<string, string>();
+  const ownChange = world.ownChange;
+  if (ownChange !== undefined) {
+    const answers = yield* Effect.forEach(
+      asks,
+      (ask) => Effect.result(ownChange(request.repository, ask.base, ask.sha)),
+      { concurrency: COMPARE_CONCURRENCY },
+    );
+    asks.forEach((ask, index) => {
+      const answer = answers[index]!;
+      const keys = changes.get(ask.id) ?? new Map<string, string>();
+      changes.set(ask.id, keys);
+      if (answer._tag === "Failure") unanswered.set(ask.id, answer.failure.message);
+      else if (answer.success !== null) keys.set(ask.sha, answer.success);
+    });
   }
   const steps = listed.map((item): StepRow => {
     const detail = details.get(item.pull.id);
@@ -152,10 +174,16 @@ export const sweepSteps = Effect.fn("PrSteps.sweep")(function* (
       changes: detail?.changes ?? null,
       ...(changeOf === undefined ? {} : { changeOf }),
     };
+    const failed = unanswered.get(item.pull.id);
     const step: Step =
       detail !== undefined && detail.head !== item.pull.head
         ? { type: "wait", why: "its head moved while it was read" }
-        : judgeStep(full, rules, nowMs);
+        : failed !== undefined
+          ? {
+              type: "wait",
+              why: `GitHub did not answer its own change (${failed.slice(0, 200)}): asked again next sweep`,
+            }
+          : judgeStep(full, rules, nowMs);
     return {
       number: item.pull.number,
       url: item.pull.url,
