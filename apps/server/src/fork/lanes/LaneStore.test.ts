@@ -13,6 +13,7 @@ import type { ServerSettings } from "@t3tools/contracts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import * as LaneStore from "./LaneStore.ts";
 import { NOTES_PER_LANE } from "./laneState.ts";
+import { withAccessDenied } from "../../testUtils/forkFileAccess.ts";
 
 const PROJECT = ProjectId.make("project-1");
 const OTHER_PROJECT = ProjectId.make("project-2");
@@ -396,13 +397,13 @@ it.layer(NodeServices.layer)("LaneStore", (it) => {
 
   it.effect("says a failed write is a write failure, and changes nothing", () =>
     Effect.gen(function* () {
-      const { start, fs, directory, readFile } = yield* harness;
+      const { start, directory, readFile } = yield* harness;
       const store = yield* start;
       yield* store.startLane(PROJECT, "pr-queue", A, OWNER);
       const before = yield* readFile;
-      yield* fs.chmod(directory, 0o500);
-      const exit = yield* Effect.exit(store.claim(PROJECT, actor("pr-queue", 1, A), PR));
-      yield* fs.chmod(directory, 0o700);
+      const exit = yield* Effect.exit(
+        withAccessDenied(directory, "write", store.claim(PROJECT, actor("pr-queue", 1, A), PR)),
+      );
       assert.strictEqual(reasonOf(exit), "store-unwritable");
       assert.strictEqual(yield* readFile, before);
       assert.isNull(yield* store.ownerOf(PROJECT, PR));

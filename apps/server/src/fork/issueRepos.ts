@@ -56,13 +56,17 @@ class NotReadable {
 
 // The file comes with any clone, so its place may hold anything git keeps. A symbolic link is
 // refused (it may point anywhere, a device or a FIFO among them); the open never blocks, and
-// only a regular file of at most MAX_ISSUES_CONFIG_BYTES is read, never more than that.
+// only a regular file of at most MAX_ISSUES_CONFIG_BYTES is read, never more than that. Windows has
+// no O_NOFOLLOW (its open follows the link), so there the link is looked for first.
 const OPEN_FLAGS =
   NodeFS.constants.O_RDONLY |
   (NodeFS.constants.O_NONBLOCK ?? 0) |
   (NodeFS.constants.O_NOFOLLOW ?? 0);
 
 const readSmallRegularFile = async (file: string): Promise<string | NotReadable> => {
+  if (NodeFS.constants.O_NOFOLLOW === undefined && (await NodeFSP.lstat(file)).isSymbolicLink()) {
+    return new NotReadable("It is a symbolic link.", "symbolic link");
+  }
   const handle = await NodeFSP.open(file, OPEN_FLAGS);
   try {
     const stat = await handle.stat();

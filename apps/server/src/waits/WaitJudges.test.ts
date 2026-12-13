@@ -252,6 +252,8 @@ describe("WaitJudges: the check judge runs a command from settings", () => {
 });
 
 describe("WaitJudges: the unit judge reads systemd", () => {
+  // quarantine: #1838 systemd is Linux's, and Windows runs no `#!/bin/sh` stand-in for it.
+  const WINDOWS = HostProcess.Platform.defaultValue() === "win32";
   /** A fake `systemctl`: a shell script that prints what a test gives it. */
   const fakeSystemctl = (body: string) =>
     Effect.gen(function* () {
@@ -269,7 +271,7 @@ describe("WaitJudges: the unit judge reads systemd", () => {
       return yield* makeUnitJudge({ command });
     });
 
-  it.live(
+  it.live.skipIf(WINDOWS)(
     "a unit systemd does not know counts as ended; inactive and failed are met; active is not yet",
     () =>
       Effect.gen(function* () {
@@ -296,7 +298,7 @@ describe("WaitJudges: the unit judge reads systemd", () => {
       }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
   );
 
-  it.live(
+  it.live.skipIf(WINDOWS)(
     "at registration a unit systemd does not know is refused, unless the wait asked missing ended",
     () =>
       Effect.gen(function* () {
@@ -328,43 +330,47 @@ describe("WaitJudges: the unit judge reads systemd", () => {
       }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
   );
 
-  it.live("without systemd the answer is a permanent 'not available', never met", () =>
-    Effect.gen(function* () {
-      const notBooted = yield* judgeWith(
-        "echo 'System has not been booted with systemd as init system (PID 1).' >&2\n" +
-          "printf 'ActiveState=inactive\\n'\nexit 1",
-      );
-      const missing = yield* makeUnitJudge({ command: "/nonexistent/wait-systemctl" });
-      for (const judge of [notBooted, missing]) {
-        const answer = yield* judge(unitTarget("x.service"), context);
-        assert.isTrue(answer.type === "failed" && answer.permanent, JSON.stringify(answer));
+  it.live.skipIf(WINDOWS)(
+    "without systemd the answer is a permanent 'not available', never met",
+    () =>
+      Effect.gen(function* () {
+        const notBooted = yield* judgeWith(
+          "echo 'System has not been booted with systemd as init system (PID 1).' >&2\n" +
+            "printf 'ActiveState=inactive\\n'\nexit 1",
+        );
+        const missing = yield* makeUnitJudge({ command: "/nonexistent/wait-systemctl" });
+        for (const judge of [notBooted, missing]) {
+          const answer = yield* judge(unitTarget("x.service"), context);
+          assert.isTrue(answer.type === "failed" && answer.permanent, JSON.stringify(answer));
+          assert.include(failedText(answer), "not available");
+        }
+        // Off Linux nothing is run at all.
+        const elsewhere = yield* makeUnitJudge({ command: "/nonexistent/wait-systemctl" }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        const answer = yield* elsewhere(unitTarget("x.service"), context);
+        assert.isTrue(answer.type === "failed" && answer.permanent);
         assert.include(failedText(answer), "not available");
-      }
-      // Off Linux nothing is run at all.
-      const elsewhere = yield* makeUnitJudge({ command: "/nonexistent/wait-systemctl" }).pipe(
-        Effect.provideService(HostProcess.Platform, "darwin"),
-      );
-      const answer = yield* elsewhere(unitTarget("x.service"), context);
-      assert.isTrue(answer.type === "failed" && answer.permanent);
-      assert.include(failedText(answer), "not available");
-    }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
+      }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
   );
 
-  it.live("an answer systemctl cannot give is a failed read that is tried again", () =>
-    Effect.gen(function* () {
-      const broken = yield* judgeWith(
-        "echo 'Failed to connect to bus: No medium found' >&2\nexit 1",
-      );
-      const answer = yield* broken(unitTarget("x.service"), context);
-      assert.isTrue(answer.type === "failed" && !answer.permanent);
-      assert.include(failedText(answer), "Failed to connect to bus");
-      const empty = yield* judgeWith("exit 0");
-      const nothing = yield* empty(unitTarget("x.service"), context);
-      assert.isTrue(nothing.type === "failed" && !nothing.permanent);
-      const loud = yield* judgeWith("yes ActiveState=inactive | head -c 3000000");
-      const tooMuch = yield* loud(unitTarget("x.service"), context);
-      assert.isTrue(tooMuch.type === "failed" && !tooMuch.permanent);
-    }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
+  it.live.skipIf(WINDOWS)(
+    "an answer systemctl cannot give is a failed read that is tried again",
+    () =>
+      Effect.gen(function* () {
+        const broken = yield* judgeWith(
+          "echo 'Failed to connect to bus: No medium found' >&2\nexit 1",
+        );
+        const answer = yield* broken(unitTarget("x.service"), context);
+        assert.isTrue(answer.type === "failed" && !answer.permanent);
+        assert.include(failedText(answer), "Failed to connect to bus");
+        const empty = yield* judgeWith("exit 0");
+        const nothing = yield* empty(unitTarget("x.service"), context);
+        assert.isTrue(nothing.type === "failed" && !nothing.permanent);
+        const loud = yield* judgeWith("yes ActiveState=inactive | head -c 3000000");
+        const tooMuch = yield* loud(unitTarget("x.service"), context);
+        assert.isTrue(tooMuch.type === "failed" && !tooMuch.permanent);
+      }).pipe(Effect.scoped, Effect.provide(runnerLayer)),
   );
 });
 
