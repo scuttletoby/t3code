@@ -5,7 +5,7 @@ import { redactTokenShapes } from "./hostRedact.ts";
 
 /** A reply longer than this is refused before it is parsed. */
 export const HOST_OBSERVE_MAX_REPLY_CHARS = 4 * 1024 * 1024;
-export const HOST_OBSERVE_MAX_WINDOWS = 500;
+const HOST_OBSERVE_MAX_WINDOWS = 500;
 /** §6.2: the size cap of one window's snapshot or diff. */
 export const HOST_OBSERVE_SNAPSHOT_TOKENS = 6000;
 /** How a snapshot's size is counted against the cap (the engine counts the same way). */
@@ -88,6 +88,7 @@ export type HostObserveResult =
     }
   | { readonly ok: false; readonly reason: string };
 
+// @effect-diagnostics-next-line extendsNativeError:off - a pure check with no Effect runtime; Malformed is a local throw sentinel.
 class Malformed extends Error {}
 const fail = (reason: string): never => {
   throw new Malformed(reason);
