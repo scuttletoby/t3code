@@ -214,6 +214,7 @@ const makeWorld = (waitFor: { readonly enabled: boolean } = { enabled: true }) =
                       .map(([commandId]) => commandId),
                   ].filter((id) => id.startsWith(prefix)),
             ),
+          supervisedTasks: () => Effect.succeed([]),
           // As the real read: the text of each of the thread's messages asked for.
           messageTexts: (threadId, ids) =>
             Effect.sync(() =>
