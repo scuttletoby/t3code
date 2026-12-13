@@ -907,17 +907,6 @@ def load_config(path):
                 raise ConfigError(f'config {path}: "machines.{name}.inlinePreamble" must map kinds (or "default") '
                                   'to files')
             m['inlinePreamble'] = {k: expand(v) for k, v in pre.items()}
-    mem = c.get('memory')
-    if mem is not None:
-        if not isinstance(mem, dict):
-            raise ConfigError(f'config {path}: "memory" must be an object ({{"floorMb", "settleSeconds", "costMb"}})')
-        for k in ('floorMb', 'settleSeconds'):
-            if k in mem and (whole_mb(mem[k]) is None or mem[k] < 0):
-                raise ConfigError(f'config {path}: "memory.{k}" must be a whole number, 0 or more')
-        cost = mem.get('costMb')
-        if cost is not None and not (isinstance(cost, dict) and all(
-                k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
-            raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
     hosts = c.get('hosts')
     if hosts is not None and not isinstance(hosts, dict):
         raise ConfigError(f'config {path}: "hosts" must map a host to {{"maxAgents": N, "maxWriters": N}}')
@@ -937,6 +926,17 @@ def load_config(path):
             if k in wake and (whole_mb(wake[k]) is None or wake[k] < 1):
                 raise ConfigError(f'config {path}: "wake.{k}" must be a whole number of seconds, 1 or more')
         wake['files'] = [expand(x) for x in files]
+    mem = c.get('memory')
+    if mem is not None:
+        if not isinstance(mem, dict):
+            raise ConfigError(f'config {path}: "memory" must be an object ({{"floorMb", "settleSeconds", "costMb"}})')
+        for k in ('floorMb', 'settleSeconds'):
+            if k in mem and (whole_mb(mem[k]) is None or mem[k] < 0):
+                raise ConfigError(f'config {path}: "memory.{k}" must be a whole number, 0 or more')
+        cost = mem.get('costMb')
+        if cost is not None and not (isinstance(cost, dict) and all(
+                k in COLD_COST_MB and whole_mb(v) is not None and v > 0 for k, v in cost.items())):
+            raise ConfigError(f'config {path}: "memory.costMb" must map "writer" and/or "light" to whole MB above 0')
     sp = c.get('serverOnlyPaths')
     if sp is not None and not (isinstance(sp, list) and all(isinstance(x, str) and x for x in sp)):
         raise ConfigError(f'config {path}: "serverOnlyPaths" must list folders whose files only this machine has')

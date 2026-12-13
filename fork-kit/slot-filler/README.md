@@ -599,7 +599,11 @@ instead of 45 seconds.
     }
   },
   "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } },
-  "wake": { "files": ["<T3 home>/userdata/agent-ended.json"], "waitSeconds": 60, "reconcileSeconds": 300 }
+  "wake": {
+    "files": ["<T3 home>/userdata/agent-ended.json"],
+    "waitSeconds": 60,
+    "reconcileSeconds": 300
+  }
 }
 ```
 
