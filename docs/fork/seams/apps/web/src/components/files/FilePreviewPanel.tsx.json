@@ -1,8 +1,4 @@
 {
-  "why": "A chat file link with a line number naming another environment opens in the fork's files viewer (components/chat/forkEnvironmentFilePanel.tsx), which reveals the line with this file's line reveal instead of a copy of it. Announced: one export line at the end of the file that names the existing useFileLineReveal hook for the fork, so no upstream line changes.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-13",
-    "added": ["export { useFileLineReveal as useForkFileLineReveal }; // Fork"]
-  }
+  "why": "A chat file link with a line number naming another environment opens in the fork's files viewer (components/chat/forkEnvironmentFilePanel.tsx), which reveals the line with this file's line reveal instead of a copy of it. One export line at the end of the file that names the existing useFileLineReveal hook for the fork, so no upstream line changes.",
+  "added": ["export { useFileLineReveal as useForkFileLineReveal }; // Fork"]
 }
