@@ -346,6 +346,43 @@ export function accountDigest(contents: string): string {
   return NodeCrypto.createHash("sha256").update(identity).digest("hex");
 }
 
+/** The profile's folder of run homes, next to the ACP folder's own files. */
+const RUNS_FOLDER = "usage-runs";
+const RUN_PREFIX = "usage-home-";
+
+/**
+ * Removes the homes, sign-in copies included, of runs a crash or a kill ended before their scope
+ * closed. A run ends at its timeout, so a home younger than `olderThanMs` may belong to a run that
+ * is still going (another instance's on the same profile) and stays.
+ */
+const removeCrashedRuns = Effect.fn("ForkAntigravityLimits.removeCrashedRuns")(function* (
+  runsDirectory: string,
+  olderThanMs: number,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const now = yield* Clock.currentTimeMillis;
+  const entries = yield* fileSystem
+    .readDirectory(runsDirectory)
+    .pipe(Effect.orElseSucceed((): Array<string> => []));
+  yield* Effect.forEach(
+    entries.filter((entry) => entry.startsWith(RUN_PREFIX)),
+    (entry) => {
+      const folder = path.join(runsDirectory, entry);
+      return fileSystem.stat(folder).pipe(
+        Effect.flatMap((info) => {
+          const changed = Option.getOrUndefined(info.mtime)?.getTime();
+          return changed !== undefined && now - changed > olderThanMs
+            ? fileSystem.remove(folder, { recursive: true, force: true })
+            : Effect.void;
+        }),
+        Effect.ignore,
+      );
+    },
+    { discard: true },
+  );
+});
+
 /**
  * One `/usage` run with the driver's executable. Print mode ignores `GEMINI_HOME` and
  * `--gemini-dir` and reads `$HOME/.gemini/antigravity-cli`, so the run gets a throwaway `HOME`
@@ -357,7 +394,7 @@ export const makeCliRun = Effect.fn("ForkAntigravityLimits.cliRun")(
     processEnvironment: NodeJS.ProcessEnv,
     settings: Pick<AntigravitySettings, "authMethod">,
     context: RunContext,
-    _timeout: Duration.Input = RUN_TIMEOUT,
+    timeout: Duration.Input = RUN_TIMEOUT,
   ) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -401,15 +438,18 @@ export const makeCliRun = Effect.fn("ForkAntigravityLimits.cliRun")(
         : skip("keyringSignIn", MESSAGES.keyringSignIn);
     }
     const account: RunAccount = { signIn, digest: accountDigest(contents.value) };
-    // The run's home, cwd and temp, in the profile: private to the server's user and cleared by the
-    // driver at each start, so a crash leaves no sign-in copy for long. The spawn plan names no
-    // temp folder, and an inherited one may be shared or missing.
-    const runsDirectory = path.join(folders.acpDirectory, "tmp");
+    // The run's home, cwd and temp, in the profile and private to the server's user. The spawn plan
+    // names no temp folder, and an inherited one may be shared or missing. Not the profile's ACP
+    // `tmp`: the driver retires that folder whole at each start, a running probe's home with it.
+    const runsDirectory = path.join(folders.acpDirectory, RUNS_FOLDER);
     yield* fileSystem.makeDirectory(runsDirectory, { recursive: true, mode: 0o700 });
+    // makeDirectory leaves an existing folder's mode as it was.
+    yield* fileSystem.chmod(runsDirectory, 0o700);
+    yield* removeCrashedRuns(runsDirectory, Duration.toMillis(timeout) * 2);
     // Its own folder, removed with this run.
     const home = yield* fileSystem.makeTempDirectoryScoped({
       directory: runsDirectory,
-      prefix: "usage-home-",
+      prefix: RUN_PREFIX,
     });
     const cliDirectory = path.join(home, ".gemini", "antigravity-cli");
     yield* fileSystem.makeDirectory(cliDirectory, { recursive: true, mode: 0o700 });

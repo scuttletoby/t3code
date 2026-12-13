@@ -24,6 +24,8 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import {
@@ -37,6 +39,7 @@ import {
   SIGN_IN_FILE,
   STOPPED_MARKER,
 } from "./antigravityLimits.ts";
+import { retireAntigravityRuntimeTempDirs } from "../../provider/acp/AntigravitySessionFiles.ts";
 import { buildAntigravityAcpSpawnInput } from "../../provider/antigravityAuthSupport.ts";
 import { usageReport } from "./usageReport.fixture.ts";
 import { MESSAGES, parseUsageReport, type UsageOutcome } from "./usageReport.ts";
@@ -575,7 +578,7 @@ describe("Antigravity /usage run", () => {
     const sharedTemp = path.join(directory, "shared-tmp");
     const profile = path.join(directory, "profile");
     const acp = path.join(profile, "antigravity-acp");
-    const runsDirectory = path.join(acp, "tmp");
+    const runsDirectory = path.join(acp, "usage-runs");
     const realHome = path.join(directory, "real-home");
     const globalCli = path.join(realHome, ".gemini", "antigravity-cli");
     for (const folder of [sharedTemp, acp, globalCli]) {
@@ -589,6 +592,8 @@ describe("Antigravity /usage run", () => {
     const command = path.join(directory, "antigravity");
     const argsFile = path.join(directory, "args");
     const reportFile = path.join(directory, "report.json");
+    const started = path.join(directory, "started");
+    const go = path.join(directory, "go");
     yield* fs.writeFileString(reportFile, usageReport());
     yield* fs.writeFileString(command, `#!/bin/sh\n${script}\n`);
     yield* fs.chmod(command, 0o755);
@@ -605,7 +610,14 @@ describe("Antigravity /usage run", () => {
             browserCommand: "true",
           },
           cwd,
-          baseEnv: { ...baseEnv, PATH: HOST_PATH, ARGS: argsFile, REPORT: reportFile },
+          baseEnv: {
+            ...baseEnv,
+            PATH: HOST_PATH,
+            ARGS: argsFile,
+            REPORT: reportFile,
+            STARTED: started,
+            GO: go,
+          },
         }),
       });
     const calls = fs
@@ -626,6 +638,8 @@ describe("Antigravity /usage run", () => {
     return {
       prepareSpawn,
       command,
+      started,
+      go,
       calls,
       leftovers,
       markerWritten,
@@ -721,10 +735,14 @@ describe("Antigravity /usage run", () => {
               'cat "$REPORT"',
             ].join("\n"),
           );
+        // A runs folder left with a wider mode (an older build, a hand-made one).
+        yield* fs.makeDirectory(runsDirectory);
+        yield* fs.chmod(runsDirectory, 0o755);
         const outcome = yield* outcomeOf(
           makeCliRun(prepareSpawn, serverEnvironment, personal, known),
         );
         expect(outcome).toEqual(reading);
+        expect((yield* fs.stat(runsDirectory)).mode & 0o777).toBe(0o700);
         const [home, geminiHome, xdgConfig, ssh, copyMode] = (yield* calls).trim().split("\n");
         expect(path.dirname(home!)).toBe(runsDirectory);
         expect(geminiHome).toBe("unset");
@@ -735,7 +753,7 @@ describe("Antigravity /usage run", () => {
         expect(copyMode).toBe("-rw-------");
         // The instance's own file and the real home are as they were.
         expect(yield* fs.readFileString(path.join(acp, SIGN_IN_FILE))).toBe("instance-account");
-        expect((yield* fs.readDirectory(acp)).toSorted()).toEqual([SIGN_IN_FILE, "tmp"]);
+        expect((yield* fs.readDirectory(acp)).toSorted()).toEqual([SIGN_IN_FILE, "usage-runs"]);
         expect(yield* fs.readDirectory(runsDirectory)).toEqual([]);
         expect(yield* fs.readFileString(path.join(globalCli, SIGN_IN_FILE))).toBe("global-account");
         expect((yield* fs.readDirectory(realHome, { recursive: true })).toSorted()).toEqual([
@@ -782,20 +800,57 @@ describe("Antigravity /usage run", () => {
   );
 
   it.live.skipIf(IS_WINDOWS)(
-    "removes the run folder and the sign-in copy after a run and after a timeout",
+    "removes the run folder and the sign-in copy after a run, a timeout and a crash",
     () =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
         const done = yield* fakeCli('cat "$REPORT"');
+        // A home a crashed run left long ago, and one a run still going made just now.
+        for (const name of ["usage-home-crashed", "usage-home-running"]) {
+          const cli = path.join(done.runsDirectory, name, ".gemini", "antigravity-cli");
+          yield* fs.makeDirectory(cli, { recursive: true });
+          yield* fs.writeFileString(path.join(cli, SIGN_IN_FILE), "instance-account");
+        }
+        const longAgo = 1_767_225_600; // 2026-01-01, in seconds
+        yield* fs.utimes(path.join(done.runsDirectory, "usage-home-crashed"), longAgo, longAgo);
         expect(yield* outcomeOf(makeCliRun(done.prepareSpawn, {}, personal, known))).toEqual(
           reading,
         );
-        expect(yield* done.leftovers).toEqual([[], []]);
+        expect(yield* done.leftovers).toEqual([["usage-home-running"], []]);
         const slow = yield* fakeCli("exec sleep 30");
         expect(
           yield* outcomeOf(makeCliRun(slow.prepareSpawn, {}, personal, known, "300 millis")),
         ).toEqual({ _tag: "failed", message: MESSAGES.timedOut });
         expect(yield* slow.leftovers).toEqual([[], []]);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(IS_WINDOWS)("a driver start during a run leaves the run's home alone", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      // The CLI writes its refreshed sign-in into its home late in the run. Two pipes hold it
+      // between its start and that write.
+      const { prepareSpawn, started, go, acp, leftovers } = yield* fakeCli(
+        [
+          'echo started > "$STARTED"',
+          'read -r _ < "$GO"',
+          'echo refreshed > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || exit 1',
+          'cat "$REPORT"',
+        ].join("\n"),
+      );
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      expect(yield* spawner.exitCode(ChildProcess.make("mkfifo", [started, go]))).toBe(0);
+      const run = yield* Effect.forkChild(outcomeOf(makeCliRun(prepareSpawn, {}, personal, known)));
+      expect(yield* fs.readFileString(started)).toBe("started\n");
+      // What the driver does with the profile's ACP temp folder at each start.
+      const removeRetired = yield* retireAntigravityRuntimeTempDirs(path.join(acp, "tmp"));
+      yield* removeRetired;
+      yield* fs.writeFileString(go, "go\n");
+      expect(yield* Fiber.join(run)).toEqual(reading);
+      expect(yield* leftovers).toEqual([[], []]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect.skipIf(IS_WINDOWS)("does not start a personal account's CLI without its sign-in", () =>
