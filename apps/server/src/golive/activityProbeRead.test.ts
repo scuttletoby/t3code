@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
+import { activityReason, busyThread } from "../cloud/autoUpdate.ts";
 import { ACTIVITY_PROBE_PATH, ACTIVITY_PROBE_VERSION } from "../fork/activityProbe.ts";
 import { type ActivityProbeReadDeps, readActivityProbe } from "./activityProbeRead.ts";
 
@@ -52,6 +53,51 @@ const answer = (overrides: Record<string, unknown> = {}) => ({
   },
   ...overrides,
 });
+
+const thread = (threadId: string, counts: Record<string, number> = {}) => ({
+  threadId,
+  activeRuns: 1,
+  queuedRuns: 0,
+  pendingRequests: 0,
+  backgroundTasks: 0,
+  openBackgroundTasks: 0,
+  ...counts,
+});
+
+/** What the server lists for the overseer with a build in the background while its latest turn is `status`. */
+const overseerWithBuild = (status: "running" | "queued") =>
+  busyThread("overseer", {
+    thread: { activeProviderThreadId: null } as never,
+    runs: (status === "queued" ? ["completed", "queued"] : ["running"]).map((each, ordinal) => ({
+      id: `run-${ordinal}`,
+      ordinal,
+      status: each,
+    })) as never,
+    runtimeRequests: [],
+    providerThreads: [
+      { id: "pt-1", pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command" }] },
+    ] as never,
+    turnItems: [],
+  });
+
+/** A busy answer from a server that lists its busy threads. */
+const busy = (busyThreads: ReadonlyArray<unknown>, counts: Record<string, number>) => {
+  const activity = { ...answer().activity, ...counts };
+  const reason = activityReason(activity);
+  return answer({ quiet: reason === null, reason, activity: { ...activity, busyThreads } });
+};
+
+/** A busy answer whose counts are the sums of the server-made thread entries. */
+const busyFrom = (busyThreads: ReadonlyArray<ReturnType<typeof busyThread>>) =>
+  busy(
+    busyThreads,
+    Object.fromEntries(
+      (["activeRuns", "queuedRuns", "pendingRequests", "backgroundTasks"] as const).map((key) => [
+        key,
+        busyThreads.reduce((sum, each) => sum + each[key], 0),
+      ]),
+    ),
+  );
 
 const deps = (
   reply: (url: string) => Promise<Response>,
@@ -105,6 +151,108 @@ describe("readActivityProbe", () => {
       quiet: false,
       state: "busy",
       reason: "1 running turn, 1 pending approval or question",
+    });
+  });
+
+  describe("with always-on threads (an orchestrator's turns do not hold the window)", () => {
+    const ALWAYS_ON = ["overseer", "orchestrator"];
+    const rows: ReadonlyArray<{
+      readonly row: string;
+      readonly reply: () => Promise<Response>;
+      readonly state: string;
+      readonly reason?: string;
+    }> = [
+      // The probe counts turns, not processes: T3's own launcher and monitor are never in it.
+      {
+        row: "nothing working but T3's own processes",
+        reply: () => json(answer()),
+        state: "quiet",
+      },
+      {
+        row: "only the overseer's and the orchestrator's turns running or waiting",
+        reply: () =>
+          json(
+            busy([thread("overseer"), thread("orchestrator", { pendingRequests: 1 })], {
+              activeRuns: 2,
+              pendingRequests: 1,
+            }),
+          ),
+        state: "quiet",
+        reason: "only always-on threads are working",
+      },
+      {
+        row: "one child thread's turn running beside the overseer's",
+        reply: () => json(busy([thread("overseer"), thread("child")], { activeRuns: 2 })),
+        state: "busy",
+        reason: "1 running turn",
+      },
+      // As the server counts it: while a turn runs or is queued, `backgroundTasks` is 0 for that
+      // thread (the pending list waits for the turn to settle); `openBackgroundTasks` is not.
+      {
+        row: "the overseer's own background build while its turn runs",
+        reply: () => json(busyFrom([overseerWithBuild("running")])),
+        state: "busy",
+        reason: "1 running turn",
+      },
+      {
+        row: "the overseer's own background build while its next turn is queued",
+        reply: () => json(busyFrom([overseerWithBuild("queued")])),
+        state: "busy",
+        reason: "1 queued turn",
+      },
+      {
+        row: "a server that lists the threads but not their open background work",
+        reply: () =>
+          json(
+            busy([{ ...thread("overseer"), openBackgroundTasks: undefined }], { activeRuns: 1 }),
+          ),
+        state: "busy",
+        reason: "1 running turn",
+      },
+      {
+        row: "a busy reason its counts do not explain",
+        reply: () =>
+          json(
+            answer({
+              quiet: false,
+              reason: "1 running turn",
+              activity: { ...answer().activity, busyThreads: [] },
+            }),
+          ),
+        state: "busy",
+        reason: "1 running turn (its counts do not explain it)",
+      },
+      {
+        row: "a terminal command running",
+        reply: () => json(busy([thread("overseer")], { activeRuns: 1, terminalCommands: 1 })),
+        state: "busy",
+        reason: "1 running terminal command",
+      },
+      {
+        row: "an older server that does not list the threads",
+        reply: () =>
+          json(
+            answer({
+              quiet: false,
+              reason: "1 running turn",
+              activity: { ...answer().activity, activeRuns: 1 },
+            }),
+          ),
+        state: "busy",
+        reason: "cannot be left out",
+      },
+      {
+        row: "the server cannot be asked",
+        reply: () => Promise.reject(new TypeError("fetch failed: ECONNREFUSED")),
+        state: "unreachable",
+      },
+    ];
+    it.each(rows)("$state with $row", async ({ reply, state, reason }) => {
+      const reading = await readActivityProbe(makeHome(record()), deps(reply), {
+        alwaysOnThreads: ALWAYS_ON,
+      });
+      expect(reading).toMatchObject({ quiet: state === "quiet", state });
+      if (reason !== undefined) expect(reading.reason).toContain(reason);
     });
   });
 
@@ -200,6 +348,12 @@ describe("readActivityProbe", () => {
       // Quiet needs counts, all of them 0.
       () => json(answer({ activity: null })),
       () => json(answer({ activity: { ...answer().activity, backgroundTasks: 1 } })),
+      // A thread list that does not add up to the counts, or names a thread twice.
+      () => json(busy([thread("child", { activeRuns: 2 })], { activeRuns: 1 })),
+      () => json(busy([thread("child"), thread("child")], { activeRuns: 2 })),
+      () => json(busy([thread("child", { openBackgroundTasks: -1 })], { activeRuns: 1 })),
+      // An empty list beside busy counts.
+      () => json(busy([], { activeRuns: 1 })),
     ];
     for (const reply of replies) {
       const reading = await readActivityProbe(makeHome(record()), deps(reply));
