@@ -15,7 +15,8 @@
   gardener repair list --project NAME [--all]
   gardener repair set --project NAME KEY [--owner WHO] [--issue N]
   gardener repair fixed --project NAME KEY --pr N       that merged pull request fixed the test: ends its holds
-  gardener repair release --project NAME KEY            the hold is wrong: ends it, every pull request may try again
+  gardener repair release --project NAME KEY            the hold is wrong: ends it, every pull request may try again,
+                                                        and nobody is held for that test on that base any more
   gardener brief --project NAME
       what a new session has to know now, at most 15 KB: holds, what comes next, what is open, where the rest is.
       Reads the state folder only. For T3's handoff `command`; private, never post it.
@@ -26,7 +27,7 @@ The config is the machine file's "gardener" section. Exit codes: 0 fine, 1 a pro
 the next tick) or its report issue could not be written (the next ticks try the issue alone, MAX_REPORT_TRIES a
 day), 2 the config is refused, 3 (repair ask) held.
 """
-import datetime, errno, fcntl, json, os, re, subprocess, sys
+import datetime, errno, fcntl, json, os, re, subprocess, sys, time
 
 from gardener import brief, config, judge, repairs, report, runner
 
@@ -36,6 +37,8 @@ STATE_VERSION = 1
 MAX_REPORT_TRIES = 3         # writes of one day's report issue: the run's own and two on later ticks
 PULL_TIMEOUT = 300           # seconds for the root's `git pull` ("pull": true)
 NOT_PULLED = 'gardener.root-not-pulled'
+WAKE_SECONDS = 60            # all wakes of one look; what is left is sent at the next
+ASK_SECONDS = 20             # wakes of a `repair ask` end this long after it began: the slot filler stops it at 60
 
 
 def now():
@@ -84,7 +87,8 @@ def day_and_window(project, t):
 
 class State:
     """<stateDir>/<project>/state.json: {"version": 1, "doneDay": "YYYY-MM-DD", "issue": N, "lastRun": ISO,
-    "findings": N, "reportPending": bool, "reportTries": N, "reportRepo": "OWNER/REPO"}. A reportRepo other
+    "findings": N, "reportPending": bool, "reportTries": N, "reportListed": {record key: why} of the saved part,
+    "reportRepo": "OWNER/REPO"}. A reportRepo other
     than the config's (changed by hand) is not done today: the day runs again for the new repository, so a part
     rendered for one repository never goes to another. Missing, broken or of an older version: read as empty,
     with a note in the report. Of a NEWER version (a downgraded kit): `newer` is set and a run refuses, so the newer
@@ -258,9 +262,10 @@ def run_project(cfg, project, args, t, gh_factory):
         # The done marker before the issue write: a stop or a GitHub error from here on never runs the checks (and
         # their fixes) again today; the next ticks send the saved issue part alone (send_report).
         state.save(doneDay=today, lastRun=t.isoformat(timespec='seconds'), findings=len(findings),
-                   reportPending=bool(project['reportRepo']), reportTries=0, reportRepo=project['reportRepo'])
+                   reportPending=bool(project['reportRepo']), reportListed=repairs.listed(findings),
+                   reportTries=0, reportRepo=project['reportRepo'])
         if not project['reportRepo']:
-            told(store, today)
+            told(store, state)
             say(f'{name}: {len(findings)} finding(s); report {report_path}')
             return 0
         return send_report(cfg, project, state, folder, gh_factory, store)
@@ -286,9 +291,11 @@ def compare(project, store, findings, today, checks, complete, dry_run):
         return merged(records)
 
 
-def told(store, today):
+def told(store, state):
+    """The saved part is out: mark what it listed."""
+    part = state.data.get('reportListed')
     with store.change() as records:
-        repairs.mark_reported(records, today)
+        repairs.mark_reported(records, state.done_day(), part if isinstance(part, dict) else {})
 
 
 def tend(cfg, project, store, gh_factory, t):
@@ -302,13 +309,16 @@ def tend(cfg, project, store, gh_factory, t):
         say(f'{project["name"]}: the holds could not be looked at: {type(e).__name__}: {e}')
 
 
-def wake(cfg, store, t):
-    """Deliver the due wakes through T3 (none without "t3" in the config: the brief lists them)."""
+def wake(cfg, store, t, seconds=WAKE_SECONDS):
+    """Deliver the due wakes through T3 (none without "t3" in the config: the brief lists them), for at most about
+    this many seconds."""
     if not cfg['t3']:
         return []
     client = t3_api.Client(cfg['t3']['serverUrl'], config.expand(cfg['t3']['tokenFile'][len('file:'):]), 30)
+    end = time.monotonic() + seconds
 
     def notify(thread, request_id, text):
+        client.timeout = max(1.0, min(30.0, end - time.monotonic()))
         try:
             got = client.notify(thread, request_id, text)
         except t3_api.ApiError as e:
@@ -318,7 +328,7 @@ def wake(cfg, store, t):
         if not isinstance(got, dict) or got.get('state') != 'sent':
             raise RuntimeError('refused')
         return 'sent'
-    return repairs.deliver(store, notify, t)
+    return repairs.deliver(store, notify, t, lambda: end - time.monotonic() >= 1)
 
 
 def repair(cfg, project, args, t, gh_factory):
@@ -367,17 +377,23 @@ def repair(cfg, project, args, t, gh_factory):
 
 
 def repair_ask(cfg, project, store, args, t, gh_factory):
-    """One JSON line. Whatever goes wrong is "go": a hold never comes from not knowing."""
+    """One JSON line. Whatever goes wrong is "go": a hold never comes from not knowing. The wakes come after the answer
+    and cannot change it."""
+    began = time.monotonic()
     try:
         if not project['repo']:
             raise repairs.Unclear('the project has no "repo"')
         got = repairs.ask(store, gh_factory(cfg['gh']), project['repo'], args.pr, args.head, t,
                           project['repair']['holdHours'], args.follower or (), args.thread or '', report.GitHubError)
-        wake(cfg, store, t)
     except Exception as e:  # noqa: BLE001
         got = {'verdict': 'go', 'why': f'not certain, so nothing is held: {type(e).__name__}: {str(e)[:200]}',
                'advice': [], 'holds': []}
-    print(json.dumps(got, ensure_ascii=False))
+    print(json.dumps(got, ensure_ascii=False), flush=True)
+    try:
+        for problem in wake(cfg, store, t, ASK_SECONDS - (time.monotonic() - began)):
+            print(f'gardener: {problem}', file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - still due: the next look sends them
+        print(f'gardener: the wakes could not be sent: {type(e).__name__}: {e}', file=sys.stderr)
     return 3 if got['verdict'] == 'held' else 0
 
 
@@ -506,7 +522,7 @@ def send_report(cfg, project, state, folder, gh_factory, store):
             (f'the next tick tries the issue again ({MAX_REPORT_TRIES - tries} more today)' if tries < MAX_REPORT_TRIES
              else 'no more tries today'))
         return 1
-    told(store, state.done_day() or '')        # before the marker: a stop between them sends the same report again
+    told(store, state)                         # before the marker: a stop between them sends the same report again
     state.save(issue=number, reportPending=False, reportTries=0)
     say(f'{name}: {state.count("findings")} finding(s); report {project["reportRepo"]}#{number} ({how})')
     return 0

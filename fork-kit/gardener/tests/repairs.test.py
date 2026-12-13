@@ -107,7 +107,7 @@ class Case(gf.Temp):
         with self.at(days=days, hours=hours):
             code, out = self.run_cli('repair', 'ask', '--project', 'example', '--pr', str(pr), '--head', head(pr, n),
                                      '--follower', 'result', *more)
-        got = json.loads(out.splitlines()[-1])
+        got = json.loads(out.splitlines()[0])                 # what the wakes say comes after it
         self.assertEqual(code, 3 if got['verdict'] == 'held' else 0)
         return got
 
@@ -178,6 +178,27 @@ class Report(Case):
         self.run_cli('run')
         self.gh.fail = None
         self.assertIn('row 3 is 31 days old (new)', self.day(1))
+
+    def test_a_report_without_the_unsent_finding_does_not_mark_it_reported(self):
+        self.find(self.A)
+        self.gh.fail = 'create'
+        self.run_cli('run')
+        self.gh.fail = None
+        with open(os.path.join(self.tmp, 'found'), 'w') as f:
+            f.write('junk\n')
+        self.assertNotIn('demo.stale', self.day(1))           # the check failed: this report goes out without it
+        self.find(self.A)
+        self.assertIn('row 3 is 31 days old (new)', self.day(2))
+        self.assertNotIn('demo.stale', self.day(3))
+
+    def test_a_finding_that_gets_more_severe_is_listed_again_once(self):
+        for day, (was, now) in enumerate((('info', 'warn'), ('info', 'error'), ('warn', 'error'))):
+            with self.subTest(f'{was} to {now}'):
+                self.find(dict(self.A, severity=was, where=f'docs/{day}.md'))
+                self.day(day * 3)
+                self.find(dict(self.A, severity=now, where=f'docs/{day}.md'))
+                self.assertIn('row 3 is 31 days old (regressed', self.day(day * 3 + 1))
+                self.assertNotIn('demo.stale', self.day(day * 3 + 2))
 
     def test_a_check_that_fails_or_reads_an_old_tree_fixes_nothing(self):
         self.find(self.A)
@@ -307,6 +328,44 @@ class Hold(Case):
         self.two_red()
         self.assertEqual(self.run_cli('repair', 'release', '--project', 'example', KEY)[0], 0)
         self.assertIn('ended by hand', self.sent[0][2])
+        self.gh.red(14)                                       # nor is one held that did not wait yet
+        self.assertEqual([self.ask(pr)['verdict'] for pr in (13, 14, 12)], ['go'] * 3)
+
+    def test_every_pull_request_on_a_base_nobody_fixes_gets_its_go(self):
+        prs = range(11, 20)
+        for pr in prs:
+            self.gh.red(pr)
+        first = {pr: self.ask(pr)['verdict'] for pr in prs}
+        self.assertEqual([pr for pr in prs if first[pr] == 'go'], [11])
+        self.assertEqual({pr: self.ask(pr, 1, 0, 7)['verdict'] for pr in prs if pr != 11}, dict.fromkeys(prs[1:], 'go'))
+        for pr in prs[1:]:
+            self.gh.red(pr, 2, base=NEWER)                    # a newer base that is still broken holds none of them
+        self.assertEqual({self.ask(pr, 2, 0, 8)['verdict'] for pr in prs[1:]}, {'go'})
+        self.gh.red(20)                                       # one that did not wait yet still waits, once
+        self.assertEqual([self.ask(20, 1, 0, h)['verdict'] for h in (8, 20)], ['held', 'go'])
+
+    def test_wakes_to_a_hanging_t3_end_in_time_and_leave_the_answer(self):
+        self.two_red()
+        for pr in (14, 15, 16):
+            self.gh.red(pr)
+            self.ask(pr, 1, 0, 0, '--thread', f'thread-{pr}')
+        self.t3_down = True
+        self.run_cli('repair', 'release', '--project', 'example', KEY)
+        self.gh.red(17, name='other'), self.gh.red(18, name='other')
+        self.ask(17)
+        clock = [0.0]
+
+        def hang(client, *args):
+            clock[0] += client.timeout
+            raise cli.t3_api.ApiError('timed out', transient=True)
+        with mock.patch.object(cli.t3_api.Client, 'notify', hang), \
+                mock.patch.object(cli, 'time', mock.Mock(monotonic=lambda: clock[0])):
+            self.assertEqual(self.ask(18)['verdict'], 'held')
+        self.assertGreater(clock[0], 0)
+        self.assertLessEqual(clock[0], cli.ASK_SECONDS)       # the slot filler stops the command after 60 s
+        self.t3_down = False
+        self.run_cli('run', '--timer')
+        self.assertEqual({s[0] for s in self.sent}, {f'thread-{pr}' for pr in (13, 14, 15, 16)})
 
 
 class Brief(Case):
@@ -334,11 +393,48 @@ class Brief(Case):
             {'path': notes, 'title': 'State', 'include': 12000}]})
         self.find(*({'id': 'demo.x', 'where': f'docs/{i}.md', 'text': 'é' * 200} for i in range(150)))
         self.day(0)
+        with open(os.path.join(self.tmp, 'found'), 'a') as f:
+            f.write(json.dumps({'id': 'demo.x', 'severity': 'warn', 'where': 'docs/newest.md', 'text': 'é'}) + '\n')
+        self.day(1)
         text = self.brief()
         self.assertLessEqual(len(text.encode()), 15000)
+        self.assertIn('docs/newest.md', text)                 # the cap drops the oldest
         for part in ('more: `gardener repair list', '- Rules: https://example.invalid/rules', 'report.md',
                      'what the last session decided'):
             self.assertIn(part, text)
+
+    def test_a_file_cut_inside_a_character_says_so(self):
+        notes = os.path.join(self.tmp, 'state.md')
+        # the one byte read past include is the first half of an é: after whole lines, and in one long line
+        for body in ('ab\n' * 100 + 'é', 'é' * 400):
+            with open(notes, 'w') as f:
+                f.write(body)
+            self.machine_file(brief={'rules': [], 'files': [{'path': notes, 'title': 'State', 'include': 300}]})
+            shown = self.brief().split('## State\n\n')[1]
+            self.assertIn('[cut here: read the rest in', shown)
+            self.assertNotIn('\ufffd', shown)
+            self.assertTrue(shown.startswith(body[:2]))
+
+    def test_a_hold_that_cannot_be_read_is_left_out_with_a_warning(self):
+        self.gh.red(12), self.gh.red(13)
+        self.ask(12), self.ask(13)
+        path = os.path.join(self.state_dir, 'example', 'repairs.json')
+        with open(path) as f:
+            data = json.load(f)
+        good = data['records'][KEY]['holds'][0]
+        for bad in (dict(good, waiting={'14': 5}), dict(good, waiting={'x': {}}), dict(good, state='what'),
+                    dict(good, state=[]), 7):
+            with self.subTest(bad=bad):
+                data['records'][KEY]['holds'] = [bad, good]
+                with open(path, 'w') as f:
+                    json.dump(data, f)
+                text = self.brief()
+                self.assertIn('1 hold(s) could not be read and were left out', text.split('## Holds')[0])
+                self.assertIn('#12 fixes it', text)
+        self.assertEqual(self.ask(13)['verdict'], 'held')     # the next change writes the record without it
+        self.day(0)
+        self.assertNotIn('could not be read', self.brief())
+        self.assertTrue(os.path.exists(path + '.broken'))
 
     def test_old_or_missing_sources_send_the_reader_to_the_full_rules(self):
         index = os.path.join(self.tmp, 'index.md')
@@ -367,6 +463,18 @@ MUTATIONS = {
     'news that never reached the issue stays news': (
         'repairs', "if due and (not due.get('sent') or ", 'if due and (',
         'Report.test_what_never_reached_the_issue_is_still_new_the_next_day'),
+    'more severe is news': (
+        'repairs', 'if was and RANK.index', "if was == 'warn' and RANK.index",
+        'Report.test_a_finding_that_gets_more_severe_is_listed_again_once'),
+    'who waited is not held again': (
+        'repairs', "            freed = pr in (r.get('freed') or [])", '            freed = False',
+        'Hold.test_every_pull_request_on_a_base_nobody_fixes_gets_its_go'),
+    'a released base holds nobody': (
+        'repairs', "if not before or red['base'] in (r.get('unheld') or []):", 'if not before:',
+        'Hold.test_a_wrong_hold_is_released_by_hand'),
+    'wakes end in time': (
+        'cli', ', lambda: end - time.monotonic() >= 1)', ')',
+        'Hold.test_wakes_to_a_hanging_t3_end_in_time_and_leave_the_answer'),
     'only a complete check fixes': (
         'repairs', "        elif r['check'] in complete:", '        else:',
         'Report.test_a_check_that_fails_or_reads_an_old_tree_fixes_nothing'),

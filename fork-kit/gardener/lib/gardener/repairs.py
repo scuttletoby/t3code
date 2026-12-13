@@ -8,7 +8,7 @@ check that words its finding anew keeps its record, its owner and its issue.
 Two writers: the daily run (merge, mark_reported) and `gardener repair ask` (ask), which a tool calls before it starts
 another try on a red pull request. Every change is one read, change and rename under repairs.lock, held for no GitHub
 or T3 call. What cannot be read never holds a retry: an unclear answer is "go"."""
-import contextlib, datetime, errno, fcntl, hashlib, json, os, re, time
+import contextlib, datetime, errno, fcntl, hashlib, json, os, re, shutil, time
 
 from gardener import failures
 
@@ -63,8 +63,15 @@ class Store:
             if v != VERSION or not isinstance(data.get('records'), dict):
                 raise ValueError('not a repair record')
             records = {k: r for k, r in data['records'].items() if _usable(r)}
-            if len(records) < len(data['records']):
-                self.note = f'{len(data["records"]) - len(records)} repair record(s) could not be read and were dropped'
+            lost, bad = len(data['records']) - len(records), 0
+            for r in records.values():
+                good = [h for h in r.get('holds') or [] if _usable_hold(h)]
+                if len(good) < len(r.get('holds') or []):
+                    bad += len(r['holds']) - len(good)
+                    r['holds'] = good
+            if lost or bad:
+                self.note = ' and '.join(([f'{lost} repair record(s)'] if lost else []) +
+                                         ([f'{bad} hold(s)'] if bad else [])) + ' could not be read and were left out'
             return records
         except FileNotFoundError:
             return {}
@@ -94,8 +101,8 @@ class Store:
             after = json.dumps(records, sort_keys=True)
             if after != before or self.note:
                 if self.note:
-                    with contextlib.suppress(OSError):
-                        os.replace(self.path, self.path + '.broken')
+                    with contextlib.suppress(OSError):      # a copy: a stop before the write loses nothing
+                        shutil.copy2(self.path, self.path + '.broken')
                 _write(self.path, json.dumps({'version': VERSION, 'records': records}, indent=1, sort_keys=True))
         finally:
             os.close(fd)
@@ -105,12 +112,25 @@ def _usable(r):
     return (isinstance(r, dict) and r.get('state') in ('open', 'fixed') and isinstance(r.get('firstSeen'), str)
             and isinstance(r.get('lastSeen'), str) and isinstance(r.get('check'), str)
             and isinstance(r.get('title'), str) and isinstance(r.get('texts', []), list)
+            and isinstance(r.get('where'), str) and r.get('severity') in (None, *RANK)
             and all(isinstance(r.get(k), (dict, type(None))) for k in ('due', 'fixed'))
             and isinstance(r.get('holds', []), list)
-            and all(isinstance(h, dict) and isinstance(h.get('waiting'), dict) and type(h.get('owner')) is int
-                    and isinstance(h.get('state'), str) and isinstance(h.get('base'), str) and when(h.get('until'))
-                    and when(h.get('since')) for h in r.get('holds', []))
+            and all(type(n) is int for n in _list(r, 'freed')) and all(isinstance(b, str) for b in _list(r, 'unheld'))
             and isinstance(r.get('seen', []), list) and all(isinstance(s, dict) for s in r.get('seen', [])))
+
+
+def _list(r, name):
+    got = r.get(name, [])
+    return got if isinstance(got, list) else [None]        # no list: its one entry is not usable
+
+
+def _usable_hold(h):
+    return (isinstance(h, dict) and h.get('state') in ('holding', *WAKE) and type(h.get('owner')) is int
+            and isinstance(h.get('base'), str) and when(h.get('since')) and when(h.get('until'))
+            and isinstance(h.get('waiting'), dict)
+            and all(re.fullmatch('[0-9]+', pr) and isinstance(w, dict) and isinstance(w.get('thread', ''), str)
+                    and (w.get('wake') != 'due' or (w.get('thread') and h['state'] in WAKE))
+                    for pr, w in h['waiting'].items()))
 
 
 def _write(path, text):
@@ -133,6 +153,7 @@ def new_record(check, title, where, day):
 
 
 HOLD = 'repairs.hold'
+RANK = ('error', 'warn', 'info')
 
 
 # --- the daily run ---------------------------------------------------------------------------------------------------
@@ -152,9 +173,10 @@ def _hash(text):
 
 def merge(records, findings, today, checks, complete, overdue_days):
     """Put the day's findings in the records and return [(finding, why)]: why is 'new', 'regressed' (it was fixed, or is
-    an error now), 'overdue' (still open overdue_days after it was last reported), or None (open and reported before).
-    What was due and never reached a report stays due. checks: every check of the project; complete: those whose findings
-    are all here, so a record of theirs that is missing is fixed. Any other missing record stays as it was."""
+    more severe now), 'overdue' (still open overdue_days after it was last reported), or None (open and reported
+    before). What was due and never reached a report stays due. checks: every check of the project; complete: those
+    whose findings are all here, so a record of theirs that is missing is fixed. Any other missing record stays as it
+    was."""
     groups = {}
     for f in findings:
         groups.setdefault(key_of(f), []).append(f)
@@ -162,7 +184,7 @@ def merge(records, findings, today, checks, complete, overdue_days):
     for key, group in groups.items():
         info = all(f['severity'] == 'info' for f in group)
         texts = [_hash(f['text'] if info else failures.steady(f['text'])) for f in group]
-        r, why, which, fresh = records.get(key), None, set(texts), set()
+        r, why, which, fresh, worse = records.get(key), None, set(texts), set(), set()
         if r is None:
             title = key.split('::', 1)[-1] if key.startswith('test:') else group[0]['id']
             r = records[key] = new_record(group[0]['check'], title or group[0]['id'], group[0].get('where') or '', today)
@@ -184,17 +206,19 @@ def merge(records, findings, today, checks, complete, overdue_days):
             # another finding in the same place is news; the same number of findings in new words is not
             if old and (info or len(texts) > r.get('count', 1) or set(texts) & old):
                 fresh = set(texts) - old
-            if not info and r.get('severity') == 'warn' and any(f['severity'] == 'error' for f in group):
-                why, which = 'regressed', {t for t, f in zip(texts, group) if f['severity'] == 'error'}
-            if fresh:
-                why, which = why or 'new', which | fresh if why else fresh
+            was = r.get('severity')
+            worse = {t for t, f in zip(texts, group) if was and RANK.index(f['severity']) < RANK.index(was)}
+            if fresh or worse:
+                which = (which if why else set()) | fresh | worse
+                why = why or ('regressed' if worse else 'new')
         if not why and not info and (days_between(r.get('reported') or r['firstSeen'], today) or 0) >= overdue_days:
             why = 'overdue'
         if group[0]['id'] != HOLD:                     # that one tells of the record, nobody saw the test fail
             r.update(lastSeen=max(today, r['lastSeen']), detail=_detail(group))
         r.update(texts=sorted(set(texts)), count=len(group), where=group[0].get('where') or '', finding=group[0]['id'],
-                 severity=min((f['severity'] for f in group), key=('error', 'warn', 'info').index))
-        if why and ((r.get('due') or {}).get('day'), (r.get('due') or {}).get('why')) != (today, why):
+                 severity=min((f['severity'] for f in group), key=RANK.index))
+        due = r.get('due') or {}
+        if why and (fresh or worse or (due.get('day'), due.get('why')) != (today, why)):
             r['due'] = {'day': today, 'why': why, 'texts': sorted(which), 'sent': False}
         for f, t in zip(group, texts):
             out[id(f)] = why if t in which else None
@@ -222,14 +246,21 @@ def _detail(group):
 
 
 def close(r, today, by=None, sha=''):
-    r.update(state='fixed', fixed={'day': today, 'by': by, 'sha': sha}, due=None)
+    r.update(state='fixed', fixed={'day': today, 'by': by, 'sha': sha}, due=None, freed=[], unheld=[])
 
 
-def mark_reported(records, today):
-    """The report with what was due is out."""
-    for r in records.values():
-        due = r.get('due')
-        if due and not due.get('sent'):
+def listed(findings):
+    """{key: why} of the findings a report part lists: what mark_reported may mark once that part is out."""
+    return {key_of(f): f['why'] for f in findings if f.get('why')}
+
+
+def mark_reported(records, today, part):
+    """The report of the day today is out. part: its listed(). What was due and is not in it stays due: a finding whose
+    check failed that day, or what `ask` learned after the part was made."""
+    for key, why in part.items():
+        r = records.get(key) or {}
+        due = r.get('due') or {}
+        if not due.get('sent') and (due.get('day'), due.get('why')) == (today, why):
             due['sent'] = True
             r['reported'] = today
 
@@ -351,16 +382,23 @@ WAKE = {
 
 
 def release(r, h, how, now):
+    """End hold h. Without a fix, what waited is free: until the test is fixed it is not held for it again, on any base,
+    so no pull request waits longer than one hold. By hand also means: nobody is held for it on that base any more."""
     h.update(state=how, ended=stamp(now))
+    if how != 'fixed':
+        r['freed'] = sorted({*(r.get('freed') or []), *map(int, h['waiting'])})
+    if how == 'released':
+        r['unheld'] = sorted({*(r.get('unheld') or []), h['base']})
     for pr, w in h['waiting'].items():
         if w.get('thread'):
             w['wake'] = 'due'
 
 
-def deliver(store, notify, now):
-    """Send each due wake to the thread that asked. The request id is the hold's and the pull request's, so a stop
-    between T3's answer and the mark sends the same message, which T3 takes once. [problem]."""
-    problems = []
+def deliver(store, notify, now, left=lambda: True):
+    """Send each due wake to the thread that asked, while left() says there is time; the others stay due. The
+    request id is the hold's and the pull request's, so a stop between T3's answer and the mark sends the same message,
+    which T3 takes once. [problem]."""
+    problems, late = [], 0
     for key, r in store.read().items():
         for h in r.get('holds') or []:
             for pr, w in h['waiting'].items():
@@ -369,6 +407,9 @@ def deliver(store, notify, now):
                 ended = when(h.get('ended'))
                 if not ended or (now - ended).total_seconds() > WAKE_DAYS * 86400:
                     got = 'dropped'
+                elif not left():
+                    late += 1
+                    continue
                 else:
                     text = '[gardener] ' + WAKE[h['state']].format(name=r['title'], owner=h['owner'], pr=pr)
                     try:
@@ -380,14 +421,15 @@ def deliver(store, notify, now):
                     for now_h in (records.get(key) or {}).get('holds') or []:
                         if (now_h['base'], now_h['since']) == (h['base'], h['since']) and pr in now_h['waiting']:
                             now_h['waiting'][pr]['wake'] = got
-    return problems
+    return problems + ([f'{late} wake(s) had no time left; sent at the next look'] if late else [])
 
 
 def ask(store, gh, repo, pr, head, now, hold_hours, followers=(), thread='', errors=Exception):
     """May another try on red pull request pr start? {'verdict': 'go' or 'held', 'why', 'advice': [...], 'holds'}.
     'held' only when every failure of this head is one another open pull request already works on: the same test, the
-    same words, the same base commit, in another run. The first one seen is the one that fixes it. Asked again for the
-    same head within OWNER_MINUTES, a held answer is given without a request."""
+    same words, the same base commit, in another run. The first one seen is the one that fixes it. One that waited for
+    the test before, in a hold that ended without a fix, is not held for it again (release). Asked again for the same
+    head within OWNER_MINUTES, a held answer is given without a request."""
     refresh(store, gh, repo, now, errors)
     known = store.read()
     again = [(r, h) for r in known.values() for h in active(r) if _waits(h, pr, head)]
@@ -425,15 +467,16 @@ def ask(store, gh, repo, pr, head, now, hold_hours, followers=(), thread='', err
                 r['seen'] = (r.get('seen') or [])[1 - SIGHTINGS:] + [
                     {'run': f['run'], 'pr': pr, 'head': head, 'base': red['base'], 'sig': f['sig'], 'at': stamp(now)}]
             before = [s for s in same if s.get('run') != f['run']]
-            if not before:
+            if not before or red['base'] in (r.get('unheld') or []):
                 mine.append(key)
                 continue
+            freed = pr in (r.get('freed') or [])
             here = [h for h in r.get('holds') or [] if h['base'] == red['base']]
             h = next((h for h in here if h['state'] == 'holding'), None)
             if not h:
                 past = {h['owner'] for h in here}      # each had its turn
-                owner = next((s['pr'] for s in before if s['pr'] not in past
-                              and (s['pr'] == pr or others.get(s['pr']) == 'open')), pr)
+                owner = pr if freed else next((s['pr'] for s in before if s['pr'] not in past
+                                               and (s['pr'] == pr or others.get(s['pr']) == 'open')), pr)
                 h = {'base': red['base'], 'owner': owner, 'state': 'holding', 'since': stamp(now), 'waiting': {},
                      'checked': stamp(now), 'until': stamp(now + datetime.timedelta(hours=hold_hours))}
                 ended = [x for x in r.get('holds') or [] if x['state'] != 'holding']
@@ -442,6 +485,10 @@ def ask(store, gh, repo, pr, head, now, hold_hours, followers=(), thread='', err
                 mine.append(key)
                 advice.append(f'{f["name"]} failed the same way before on this base: this pull request is the one that '
                               'fixes it. Fix the cause, do not re-run')
+            elif freed:
+                mine.append(key)
+                advice.append(f'{f["name"]} fails the same way in #{h["owner"]}, which works on it too: look there '
+                              'first')
             else:
                 held.append((r, h))
         whole = held and not mine and not red['other'] and not advice

@@ -427,10 +427,11 @@ issue says so):
 A check must still not print secrets. Check authors: with `publicText`, everything your check prints in `text`
 and `fix` (host names, user names, paths not masked above) may be published in the issue.
 
-**Only news is listed.** A finding is in the table when it is _new_, _regressed_ (it was fixed and is back, or is an
-error now) or _overdue_ (open `repair.overdueDays` after it was last listed); notes (info) when their words change. The
-others are one line: how many per check, and how many have neither an owner nor an issue. `report.md` has them all. A
-run that could not write the issue keeps its news for the next one.
+**Only news is listed.** A finding is in the table when it is _new_, _regressed_ (it was fixed and is back, or is
+more severe now) or _overdue_ (open `repair.overdueDays` after it was last listed); notes (info) when their words
+change. The others are one line: how many per check, and how many have neither an owner nor an issue. `report.md` has
+them all. Only what stood in a part that reached the issue counts as listed: other news stays news, also when its check
+fails the next day.
 
 The issue body holds a hidden marker line, `<!-- gardener-report:NAME -->`; everything from the marker down is
 rewritten on each run (a table of findings by severity, notes, the judgment), and text a person writes above the
@@ -485,8 +486,14 @@ in"). These are always `go`: a failed check that names no test (a lint), an anno
 
 **A hold ends** when its pull request merges or closes, after `repair.holdHours`, or by hand (`gardener repair release
 KEY`). Each waiting pull request that gave a `--thread` is then told once what to do, through T3's message route (the
-`t3` section); one T3 did not take is tried again for 3 days. `ask` and every timer tick look for this. The slot filler
-asks by itself ([its README](../slot-filler/README.md), Red PRs).
+`t3` section); one T3 did not take is tried again for 3 days. `ask` and every timer tick look for this, for a
+limited time (an `ask` answers first, then sends wakes until 20 seconds after it began); the rest goes out at the next
+look. The slot filler asks by itself ([its README](../slot-filler/README.md), Red PRs).
+
+**Nobody is held twice.** When a hold ends without a fix, the pull requests that waited are free: until the test is fixed
+they are not held for it again, on any base, so each waits `repair.holdHours` at most. The first of them to ask is the
+next one to fix it, and only a pull request that did not wait yet can wait for it. After a release by hand nobody is held
+for that test on that base.
 
 `gardener repair list|set|fixed|release` show and correct the record (`gardener --help`).
 
@@ -508,7 +515,8 @@ It names local paths: never post it.
 `rules` are the full rules, always linked. `files` are the project's own state files: their age and place are always
 shown, and their first `include` bytes when there is room. When the record or the last run is missing, broken or old,
 a file is older than `maxAgeHours`, or a rules file is gone, the brief starts with **Not certain** and sends the reader to
-the full rules. Lists that do not fit are cut with how many are left out.
+the full rules. Lists that do not fit are cut with how many are left out; of the open findings the most severe, then the
+newest are kept. A file that is longer than what is shown ends with `[cut here: ...]`.
 
 ## Judgment
 
@@ -544,7 +552,8 @@ that does want a paid model can point `endpoint` at an OpenAI-compatible gateway
   search. A state file of a **newer** version (a downgraded kit) is refused and kept: that project fails with
   exit 1 until the kit is upgraded again (`--dry-run` still runs).
 - **The repair record:** the same day again lists the same news. A run stopped before the issue was written keeps it.
-  Missing: every finding is new once. Broken: the same, with a note, and the file is kept as `repairs.json.broken`. Of
+  Missing: every finding is new once. Broken: the same, with a note, and the file is kept as `repairs.json.broken`; one
+  record or hold that cannot be read is left out alone, with the same note and copy. Of
   a newer version: refused and kept, and `repair ask` answers `go`. A stop between T3 taking a wake and the mark sends
   the same request id again, which T3 takes once within its 30-minute window.
 - **Host off for days:** one run for today; days missed are not made up.

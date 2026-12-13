@@ -33,13 +33,14 @@ def hours(then, now):
     return (now - then).total_seconds() / 3600
 
 
-def cut(text, room, path):
-    """Text in at most room bytes, whole lines, naming where the rest is."""
-    if size(text) <= room:
+def cut(text, room, path, more=False):
+    """Text in at most room bytes, whole lines (or whole characters of a single long line), naming where the rest is.
+    more: the text is only the start of its file, so it is marked as cut even when it fits."""
+    if size(text) <= room and not more:
         return text
     note = f'\n[cut here: read the rest in {path}]'
     part = text.encode('utf-8', 'replace')[:max(0, room - size(note))].decode('utf-8', 'ignore')
-    return part.rpartition('\n')[0] + note
+    return (part.rpartition('\n')[0] or part) + note
 
 
 def read_file(f, now):
@@ -53,7 +54,7 @@ def read_file(f, now):
             raw = fh.read(f['include'] + 1) if f['include'] else b''
     except OSError as e:
         return f'{f["title"]}: {path} (missing)', '', f'{f["title"]} could not be read ({type(e).__name__}): {path}'
-    text = cut(raw.decode('utf-8', 'ignore'), f['include'], path)
+    text = cut(raw.decode('utf-8', 'ignore'), f['include'], path, len(raw) > f['include'] > 0)
     old = f'{f["title"]} is {age:.0f} h old (more than {f["maxAgeHours"]} h): {path}' if age > f['maxAgeHours'] else ''
     return f'{f["title"]}: {path} ({age:.0f} h old{", OLD" if old else ""})', text, old
 
@@ -124,12 +125,15 @@ def render(project, state, store, now, folder, rules, files):
     events += sorted(late)[:1]
     if project['schedule']:
         events.append(('~', f'the gardener runs daily after {project["schedule"]}'))
+    # the worst first, then the newest: what does not fit is the oldest of the least severe
+    ranked = sorted(opened.values(), key=lambda r: (r['title'], r['where']))
+    ranked.sort(key=lambda r: r.get('reopened') or r['firstSeen'], reverse=True)
+    ranked.sort(key=lambda r: ORDER.get(r.get('severity') or 'warn', 1))
     listed = [line(f'{r.get("severity", "warn")}: {r["title"]}' + (f' at {r["where"]}' if r.get('where') else '')
                    + (f' ({r["count"]} findings)' if r.get('count', 1) > 1 else '')
                    + f': since {r.get("reopened") or r["firstSeen"]}, last {r["lastSeen"]}, {tracked(r)}. '
                    + (r.get('detail') or ''))
-              for r in sorted(opened.values(), key=lambda r: (ORDER.get(r.get('severity', 'warn'), 1), r['firstSeen'],
-                                                              r['title'], r.get('where') or ''))]
+              for r in ranked]
 
     head = (f'# Brief: {project["name"]}, {repairs.stamp(now)}\n\nFrom the gardener\'s private record'
             + (f', last run {repairs.stamp(last)}' if last else '') + '. Check an item before you act on it. Private: '
