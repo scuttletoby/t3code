@@ -296,8 +296,12 @@ class Merge(unittest.TestCase):
     def test_a_check_only_the_full_run_posts_must_be_green_too(self):
         # #2024: the config's label_run_checks (fork-full-result) finish after fork-ci-result; GitHub's ruleset needs
         # them, so a merge called before (or with none at all: a full run from before the check) is refused every pass.
-        self.assertEqual(json.loads(FORK_CONFIG)['label_run_checks'], [FULL])
-        head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
+        # The repo's own config names it only from the follow-up PR (#2024 split): this test commits its own.
+        cfg = json.loads(FORK_CONFIG)
+        labelled = json.dumps({**cfg, 'required_checks': [*dict.fromkeys([*cfg['required_checks'], FULL])],
+                               'label_run_checks': [FULL]})
+        self.tip = self.w.commit(base_files(labelled))
+        head = self.w.commit(base_files(labelled, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
         rows = [
             ('none yet, or a full run from before the check', [], 'put it back'),
             ('still going', [ci_run(9, None, name=FULL)], 'is in_progress: wait'),
