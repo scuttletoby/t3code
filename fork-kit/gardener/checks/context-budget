@@ -66,7 +66,7 @@ for path in opt.get('memoryIndexes') or []:
     files = {f for f in os.listdir(folder) if f.endswith('.md') and f != os.path.basename(p)}
     for f in sorted(x for x in linked - files if '/' not in x):
         emit('context-budget.missing-memory', 'warn', f'index entry points to a missing file {f}', path,
-             'remove the entry or put the file back')
+             'remove the entry or put the file back', key=f'{path}: {f}')
     for f in sorted(files - linked):
         emit('context-budget.orphan-memory', 'info', f'memory file {f} is not in the index',
              os.path.join(os.path.dirname(path), f), 'add it to the index or delete it')

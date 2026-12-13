@@ -23,7 +23,7 @@ _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isfile(os.path.join(_common, 'machine_file.py'))
                 else os.path.join(os.path.dirname(_kit), 'common'))
-import machine_file  # noqa: E402
+import machine_file, t3_api  # noqa: E402
 
 KIT = 'gardener'
 MACHINE_PATH = None   # tests only; shipped commands read the fixed path
@@ -141,6 +141,24 @@ def check(obj, where):
     return c
 
 
+def brief(obj, where):
+    b = machine_file.fields(obj, {'rules': (list, None, None), 'files': (list, None, None)}, where)
+    b['rules'], b['files'] = b['rules'] or [], b['files'] or []
+    if len(b['rules']) > 10 or not all(isinstance(x, str) and 0 < len(x.encode()) <= 300 and x.isprintable()
+                                       for x in b['rules']):
+        raise MachineFileError(f'{where}.rules: must be at most 10 paths or links, one line of 300 bytes each')
+    if len(b['files']) > 10:
+        raise MachineFileError(f'{where}.files: at most 10')
+    b['files'] = [machine_file.fields(f, {
+        'path': (str, REQ, _path),
+        'title': (str, REQ, lambda v: None if v.strip() and len(v) <= 100 and v.isprintable() else
+                  'must be one line of 1 to 100 characters'),
+        'maxAgeHours': (int, 24, _seconds(1, 8760)),
+        'include': (int, 0, _seconds(0, 12000)),
+    }, f'{where}.files[{i}]') for i, f in enumerate(b['files'])]
+    return b
+
+
 def _name_from_path(path):
     base = re.sub(r'[^a-z0-9._-]+', '-', os.path.basename(path).lower()).strip('-.') or 'check'
     return base[:64]
@@ -160,7 +178,14 @@ def project(obj, where):
         'model': (dict, None, None),
         'checks': (list, REQ, None),
         'thread': (str, '', _thread_or_empty),
+        'repair': (dict, None, None),
+        'brief': (dict, None, None),
     }, where)
+    p['repair'] = machine_file.fields(p['repair'] or {}, {
+        'overdueDays': (int, 14, _seconds(1, 365)),
+        'holdHours': (int, 6, _seconds(1, 72)),
+    }, f'{where}.repair')
+    p['brief'] = brief(p['brief'] or {}, f'{where}.brief')
     if p['pull'] and not p['root']:
         raise MachineFileError(f'{where}.pull: needs "root" (the git checkout to bring up to date)')
     p['model'] = model(p['model'], f'{where}.model') if p['model'] is not None else None
@@ -185,7 +210,14 @@ def parse(section, where):
         'gh': (str, 'gh', _command),
         'projects': (list, REQ, None),
         'unitsCheck': (bool, True, None),
+        't3': (dict, None, None),
     }, where)
+    s['t3'] = s['t3'] if s['t3'] is None else machine_file.fields(s['t3'], {
+        'serverUrl': (str, t3_api.DEFAULT_URL, lambda v: None if re.match(r'^https?://[^\s/]+/?$', v) else
+                      'must be an http:// or https:// origin'),
+        'tokenFile': (str, REQ, lambda v: _path(v[len('file:'):]) if v.startswith('file:') else
+                      'must be "file:PATH", the file that holds the T3 session token'),
+    }, f'{where}.t3')
     s['projects'] = [project(p, f'{where}.projects[{i}]') for i, p in enumerate(s['projects'])]
     if s['unitsCheck'] and s['projects'] and not any(c['name'] == 'units' for p in s['projects']
                                                       for c in p['checks']):
