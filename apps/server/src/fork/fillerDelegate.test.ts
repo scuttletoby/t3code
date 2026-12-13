@@ -1706,7 +1706,12 @@ describe("a slot filler start on the real orchestrator", () => {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
         yield* idleThread(parentId);
-        const slots: Store = { shell: {}, dispatched: [], calls: [], slotsFull: true };
+        const slots: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          slotsFull: true,
+        };
         const sent: Array<OrchestrationV2ServerCommand> = [];
         const server = yield* serveReal(
           sent,
