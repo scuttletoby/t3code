@@ -13,6 +13,7 @@ checkout of the fork.
 | [COMMENTS.md](COMMENTS.md)                         | the lens comment format, with examples checked against the gate's own parser                 |
 | [lens-post-format.md](lens-post-format.md)         | the short format the slot filler adds to every lens task (`lensPostFormat`)                  |
 | [review-kit.example.json](review-kit.example.json) | the kit settings (`.github/review-kit.json` in the project; optional)                        |
+| [review-kit.vectors.json](review-kit.vectors.json) | shared config and runner-assignment vectors for `review_kit.py` and T3's `lens_start`        |
 | [lib/review_kit.py](lib/review_kit.py)             | `plan` (which lenses a change needs), `check` (how the gate reads a comment), `doc`, `merge` |
 | [lens-packet](lens-packet)                         | one Markdown file a lens reads first: PR, issues, diff, context, lens prompt, its rounds     |
 | [eval/](eval/README.md)                            | the model eval: which model and effort finds the confirmed bugs, from one config file        |

@@ -20,7 +20,8 @@ fields out to keep them fixed. Efforts an agent may not use are the model policy
 setting's.
 
 Fields: `runner` and each `lensRunners`, `weightRunners` and `secondReviewers` entry are `{driver,
-model, effort}` (a driver kind, not a provider instance), and a lens name is not a built-in object
+model, effort, effortOption?}` (a driver kind, not a provider instance; `effortOption` names the
+reasoning option id sent to `delegate_task`, such as `thought_level`, defaulting to `effort`), and a lens name is not a built-in object
 key such as `constructor`; `weightRunners` names only `critical`, `normal` or `light` (the weight
 the repo's config gives a change: its heaviest path rule), as the review kit's `weight_runners`. A
 lens runs on its own `lensRunners` entry, else (the approach lens) the `approach` entry, else its
@@ -72,9 +73,17 @@ and "Turn off" buttons; it asks first before a button drops hand-set fields or a
 
 **`lens_start {pr, head?, afterCi?}`** (T3 tool, in the `orchestration` group of MCP profiles)
 starts the review lenses a pull request's head still needs. It reads the config at the base
-(`configPath`), the changed paths and the lens comments, plans with the shared review rules
+(`configPath`), the optional `.github/review-kit.json` at the base (when present, validated against
+the shared `review-kit.vectors.json` rules; a malformed file refuses rather than using wrong
+runners), the changed paths and the lens comments, plans with the shared review rules
 (`apps/server/src/fork/reviewRules/lensStart.ts`) and starts one read-only child per lens through
 `delegate_task` (role `review`), so the agent slot gate, usage pacing and the model policy apply.
+When `.github/review-kit.json` configures an ordered list of runners in `weight_runners` for the
+change's weight, lenses are assigned across that list in rule order before skipping already-read
+lenses (so partial re-runs never shift a lens's slot); if a runner with a `fallback` is refused for
+`usage_pacing_hold` (out of usage) or `provider_unavailable` (signed out or broken login),
+`lens_start` immediately starts that lens on its `fallback` runner under the same request id and
+records a note naming the fallback (policy refusals like `model_unavailable` never fall back).
 The server writes each prompt: the read-only frame, the lens prompt file from the base, the state
 question word for word with "answer it in a line starting `state:`", the `blocker:` / `major:` /
 `minor:` lines and, from round 2, "check each earlier finding first, then the changes since". The

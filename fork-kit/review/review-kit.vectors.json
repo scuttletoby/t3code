@@ -1,0 +1,515 @@
+{
+  "about": "Shared test vectors for `.github/review-kit.json` (fork-kit/review/REVIEW.md, \"Kit settings\"). Both Python (`fork-kit/review/tests/plan.test.py` -> `review_kit.load_settings` and `assign_runners`) and TypeScript (`apps/server/src/fork/reviewRules/reviewKitConfig.test.ts` -> `parseReviewKitConfig` and `assignReviewKitRunners`) replay every case in this file so the two readers cannot drift. `configs`: raw JSON text (or object serialized to JSON) and whether it must `reads: true` or be refused (`reads: false`, with `error_contains` matching a substring when given). `assignments`: a valid config object, a change `weight`, an ordered `lenses` list, and the expected assigned runner object for each lens.",
+  "configs": [
+    {
+      "name": "minimal version 1 uses defaults",
+      "config": { "version": 1 },
+      "reads": true
+    },
+    {
+      "name": "old single-runner config without new keys",
+      "config": {
+        "version": 1,
+        "queue_config": ".github/pr-queue.json",
+        "runner": { "model": "claude-opus-5-5", "effort": "medium" },
+        "weight_runners": { "critical": { "model": "claude-opus-5-5", "effort": "high" } },
+        "lens_runners": {},
+        "audit_runner": { "model": "claude-fable-5-2", "effort": "high" },
+        "forbidden_efforts": ["low", "max"],
+        "lens_rounds": 2,
+        "minors": "same-round",
+        "state_question": "What happens when this runs again, stops half-way, or meets existing/old/empty state?"
+      },
+      "reads": true
+    },
+    {
+      "name": "ordered tier list with driver, effort_option, and fallback",
+      "config": {
+        "version": 1,
+        "runner": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "medium" },
+        "weight_runners": {
+          "critical": [
+            { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }
+            }
+          ]
+        }
+      },
+      "reads": true
+    },
+    {
+      "name": "ordered tier list with single item",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "normal": [
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": {
+                "driver": "claudeAgent",
+                "model": "claude-opus-5-5",
+                "effort": "medium"
+              }
+            }
+          ]
+        }
+      },
+      "reads": true
+    },
+    {
+      "name": "fallback on top-level runner and lens_runners",
+      "config": {
+        "version": 1,
+        "runner": {
+          "driver": "antigravity",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "effort_option": "thought_level",
+          "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "medium" }
+        },
+        "lens_runners": {
+          "security": {
+            "driver": "antigravity",
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "effort_option": "thought_level",
+            "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }
+          }
+        }
+      },
+      "reads": true
+    },
+    {
+      "name": "same model and effort on different driver is a valid fallback",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [
+            {
+              "driver": "antigravity",
+              "model": "shared-model",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": { "driver": "claudeAgent", "model": "shared-model", "effort": "high" }
+            }
+          ]
+        }
+      },
+      "reads": true
+    },
+    {
+      "name": "empty file is refused",
+      "raw": "   \n",
+      "reads": false,
+      "error_contains": "empty"
+    },
+    {
+      "name": "invalid JSON is refused",
+      "raw": "{broken",
+      "reads": false,
+      "error_contains": "not JSON"
+    },
+    {
+      "name": "array root is refused",
+      "raw": "[1]",
+      "reads": false,
+      "error_contains": "JSON object"
+    },
+    {
+      "name": "newer version is refused naming update",
+      "config": { "version": 2 },
+      "reads": false,
+      "error_contains": "update the kit"
+    },
+    {
+      "name": "boolean true as version is refused",
+      "config": { "version": true },
+      "reads": false,
+      "error_contains": "version"
+    },
+    {
+      "name": "missing version is refused",
+      "config": { "runner": { "model": "m", "effort": "high" } },
+      "reads": false,
+      "error_contains": "version"
+    },
+    {
+      "name": "unknown top-level key is refused",
+      "config": { "version": 1, "tier_runners": {} },
+      "reads": false,
+      "error_contains": "unknown key"
+    },
+    {
+      "name": "empty list in weight_runners is refused",
+      "config": { "version": 1, "weight_runners": { "critical": [] } },
+      "reads": false,
+      "error_contains": "weight_runners.critical"
+    },
+    {
+      "name": "weight_runners as list is refused",
+      "config": { "version": 1, "weight_runners": [{ "model": "m", "effort": "high" }] },
+      "reads": false,
+      "error_contains": "weight_runners must be an object"
+    },
+    {
+      "name": "unknown weight in weight_runners is refused",
+      "config": {
+        "version": 1,
+        "weight_runners": { "heavy": [{ "model": "m", "effort": "high" }] }
+      },
+      "reads": false,
+      "error_contains": "heavy"
+    },
+    {
+      "name": "non-object element inside weight_runners list is refused",
+      "config": {
+        "version": 1,
+        "weight_runners": { "critical": [{ "model": "m-1", "effort": "high" }, "neon"] }
+      },
+      "reads": false,
+      "error_contains": "weight_runners.critical[1]"
+    },
+    {
+      "name": "unknown key inside runner object is refused",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [{ "model": "m-1", "effort": "high", "provider": "antigravity" }]
+        }
+      },
+      "reads": false,
+      "error_contains": "weight_runners.critical[0]"
+    },
+    {
+      "name": "whitespace-only model is refused",
+      "config": { "version": 1, "runner": { "model": "   ", "effort": "high" } },
+      "reads": false,
+      "error_contains": "runner"
+    },
+    {
+      "name": "leading or trailing space in model is refused",
+      "config": { "version": 1, "runner": { "model": " claude-opus-5-5", "effort": "high" } },
+      "reads": false,
+      "error_contains": "runner"
+    },
+    {
+      "name": "invalid driver slug is refused",
+      "config": {
+        "version": 1,
+        "runner": { "driver": "anti gravity!", "model": "m", "effort": "high" }
+      },
+      "reads": false,
+      "error_contains": "driver"
+    },
+    {
+      "name": "empty driver is refused",
+      "config": { "version": 1, "runner": { "driver": "", "model": "m", "effort": "high" } },
+      "reads": false,
+      "error_contains": "driver"
+    },
+    {
+      "name": "invalid effort_option with space is refused",
+      "config": {
+        "version": 1,
+        "runner": { "model": "m", "effort": "high", "effort_option": "thought level" }
+      },
+      "reads": false,
+      "error_contains": "effort_option"
+    },
+    {
+      "name": "empty effort_option is refused",
+      "config": {
+        "version": 1,
+        "runner": { "model": "m", "effort": "high", "effort_option": "" }
+      },
+      "reads": false,
+      "error_contains": "effort_option"
+    },
+    {
+      "name": "forbidden effort inside tier list is refused",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [
+            { "model": "claude-opus-5-5", "effort": "high" },
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "max",
+              "effort_option": "thought_level"
+            }
+          ]
+        }
+      },
+      "reads": false,
+      "error_contains": "weight_runners.critical[1]"
+    },
+    {
+      "name": "forbidden effort inside fallback is refused",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "low" }
+            }
+          ]
+        }
+      },
+      "reads": false,
+      "error_contains": "fallback"
+    },
+    {
+      "name": "chained fallback is refused",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": {
+                "driver": "claudeAgent",
+                "model": "claude-opus-5-5",
+                "effort": "high",
+                "fallback": { "driver": "codex", "model": "gpt-5.5", "effort": "high" }
+              }
+            }
+          ]
+        }
+      },
+      "reads": false,
+      "error_contains": "fallback"
+    },
+    {
+      "name": "self-fallback with identical fields is refused",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": {
+                "driver": "antigravity",
+                "model": "gemini-4-neon",
+                "effort": "high",
+                "effort_option": "thought_level"
+              }
+            }
+          ]
+        }
+      },
+      "reads": false,
+      "error_contains": "must differ"
+    },
+    {
+      "name": "self-fallback differing only by omitted vs default effort_option is refused",
+      "config": {
+        "version": 1,
+        "runner": {
+          "driver": "claudeAgent",
+          "model": "claude-opus-5-5",
+          "effort": "high",
+          "fallback": {
+            "driver": "claudeAgent",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+            "effort_option": "effort"
+          }
+        }
+      },
+      "reads": false,
+      "error_contains": "must differ"
+    },
+    {
+      "name": "fallback as non-object is refused",
+      "config": {
+        "version": 1,
+        "runner": { "model": "gemini-4-neon", "effort": "high", "fallback": "claude-opus-5-5" }
+      },
+      "reads": false,
+      "error_contains": "fallback"
+    },
+    {
+      "name": "boolean lens_rounds is refused",
+      "config": { "version": 1, "lens_rounds": true },
+      "reads": false,
+      "error_contains": "lens_rounds"
+    },
+    {
+      "name": "invalid minors is refused",
+      "config": { "version": 1, "minors": "later" },
+      "reads": false,
+      "error_contains": "minors"
+    },
+    {
+      "name": "short state_question is refused",
+      "config": { "version": 1, "state_question": "too short" },
+      "reads": false,
+      "error_contains": "state_question"
+    }
+  ],
+  "assignments": [
+    {
+      "name": "critical pair gets ordered Opus high then Neon high with fallback",
+      "config": {
+        "version": 1,
+        "runner": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "medium" },
+        "weight_runners": {
+          "critical": [
+            { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }
+            }
+          ]
+        }
+      },
+      "weight": "critical",
+      "lenses": ["data-1", "data-2"],
+      "expected": {
+        "data-1": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+        "data-2": {
+          "driver": "antigravity",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "effort_option": "thought_level",
+          "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }
+        }
+      }
+    },
+    {
+      "name": "three critical lenses cycle across the ordered list",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [
+            { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level",
+              "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }
+            }
+          ]
+        }
+      },
+      "weight": "critical",
+      "lenses": ["data-1", "data-2", "code"],
+      "expected": {
+        "data-1": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+        "data-2": {
+          "driver": "antigravity",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "effort_option": "thought_level",
+          "fallback": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }
+        },
+        "code": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }
+      }
+    },
+    {
+      "name": "lens_runners override wins without advancing the tier slot",
+      "config": {
+        "version": 1,
+        "weight_runners": {
+          "critical": [
+            { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level"
+            }
+          ]
+        },
+        "lens_runners": {
+          "approach": { "driver": "claudeAgent", "model": "claude-fable-5-2", "effort": "high" }
+        }
+      },
+      "weight": "critical",
+      "lenses": ["approach", "data-1", "data-2"],
+      "expected": {
+        "approach": { "driver": "claudeAgent", "model": "claude-fable-5-2", "effort": "high" },
+        "data-1": { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+        "data-2": {
+          "driver": "antigravity",
+          "model": "gemini-4-neon",
+          "effort": "high",
+          "effort_option": "thought_level"
+        }
+      }
+    },
+    {
+      "name": "old single-runner weight_runners still gives every critical lens the same runner",
+      "config": {
+        "version": 1,
+        "weight_runners": { "critical": { "model": "claude-opus-5-5", "effort": "high" } }
+      },
+      "weight": "critical",
+      "lenses": ["data-1", "data-2", "code"],
+      "expected": {
+        "data-1": { "model": "claude-opus-5-5", "effort": "high" },
+        "data-2": { "model": "claude-opus-5-5", "effort": "high" },
+        "code": { "model": "claude-opus-5-5", "effort": "high" }
+      }
+    },
+    {
+      "name": "partial weight_runners keeps default critical runner and uses top-level runner for normal",
+      "config": {
+        "version": 1,
+        "weight_runners": { "light": { "model": "m-light", "effort": "medium" } }
+      },
+      "weight": "critical",
+      "lenses": ["data-1", "data-2"],
+      "expected": {
+        "data-1": { "model": "claude-opus-5-5", "effort": "high" },
+        "data-2": { "model": "claude-opus-5-5", "effort": "high" }
+      }
+    },
+    {
+      "name": "normal tier uses runner when normal is not in weight_runners",
+      "config": {
+        "version": 1,
+        "runner": { "model": "claude-opus-5-5", "effort": "medium" },
+        "weight_runners": {
+          "critical": [
+            { "driver": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" },
+            {
+              "driver": "antigravity",
+              "model": "gemini-4-neon",
+              "effort": "high",
+              "effort_option": "thought_level"
+            }
+          ]
+        }
+      },
+      "weight": "normal",
+      "lenses": ["code"],
+      "expected": {
+        "code": { "model": "claude-opus-5-5", "effort": "medium" }
+      }
+    }
+  ]
+}

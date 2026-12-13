@@ -1017,3 +1017,273 @@ describe("lens_start: a second reviewer whose provider cannot run it waits (#888
     }),
   );
 });
+
+describe("lens_start: ordered tier runners and fallback from .github/review-kit.json", () => {
+  const OPUS_HIGH = { driver: "claudeAgent", model: "claude-opus-5-5", effort: "high" };
+  const NEON_HIGH = {
+    driver: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+    effort_option: "thought_level",
+    fallback: OPUS_HIGH,
+  };
+  const KIT_WITH_NEON = JSON.stringify({
+    version: 1,
+    runner: { driver: "claudeAgent", model: "claude-opus-5-5", effort: "medium" },
+    weight_runners: { critical: [OPUS_HIGH, NEON_HIGH] },
+  });
+
+  it("delegateInputOf sends the runner's effortOption id when set", () => {
+    const input = delegateInputOf({
+      requestId: `lens/owner/repo#7/${HEAD}/state`,
+      attempt: 1,
+      replaces: [],
+      lens: "state",
+      key: "state",
+      runner: {
+        driver: ProviderDriverKind.make("antigravity"),
+        model: "gemini-4-neon",
+        effort: "high",
+        effortOption: "thought_level",
+      },
+      title: "lens state #7",
+      prompt: "p",
+      prs: [{ number: 7, head: HEAD, round: 1 }],
+    });
+    assert.deepStrictEqual(input.target, {
+      driverKind: ProviderDriverKind.make("antigravity"),
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+  });
+
+  it.effect(
+    "assigns critical lenses across the ordered list and preserves slot on partial re-runs",
+    () =>
+      Effect.gen(function* () {
+        const { w, started } = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: { ".github/review-kit.json": KIT_WITH_NEON },
+        });
+        const first = yield* runLensStart(w, { pr: 7 });
+        assert.strictEqual(first.state, "started");
+        const byLens = new Map(started.map((c) => [c.lens, c]));
+        assert.deepStrictEqual(byLens.get("code")?.runner, {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          model: "claude-opus-5-5",
+          effort: "high",
+        });
+        assert.deepStrictEqual(byLens.get("state")?.runner, {
+          driver: ProviderDriverKind.make("antigravity"),
+          model: "gemini-4-neon",
+          effort: "high",
+          effortOption: "thought_level",
+        });
+        assert.deepStrictEqual(byLens.get("state")?.fallback, {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          model: "claude-opus-5-5",
+          effort: "high",
+        });
+
+        // When `code` (slot 0) already read the head, `state` still gets slot 1 (Neon), not slot 0.
+        const partial = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: { ".github/review-kit.json": KIT_WITH_NEON },
+          pull: { posts: [lensPost("code", HEAD, "2026-12-13T00:00:00Z")] },
+        });
+        const second = yield* runLensStart(partial.w, { pr: 7 });
+        assert.strictEqual(second.state, "started");
+        assert.deepStrictEqual(second.alreadyRead, ["code"]);
+        assert.lengthOf(partial.started, 1);
+        assert.strictEqual(partial.started[0]!.lens, "state");
+        assert.strictEqual(partial.started[0]!.runner.model, "gemini-4-neon");
+        assert.strictEqual(partial.started[0]!.runner.effortOption, "thought_level");
+      }),
+  );
+
+  it.effect.each([
+    [
+      "out of usage",
+      { type: "refused", code: "usage_pacing_hold", message: "antigravity weekly 100%" },
+    ],
+    [
+      "broken login",
+      {
+        type: "refused",
+        code: "provider_unavailable",
+        message: "antigravity is not authenticated",
+      },
+    ],
+  ] as ReadonlyArray<readonly [string, StartAnswer]>)(
+    "immediately uses fallback when primary runner fails with %s, never waiting",
+    ([, refusal]) =>
+      Effect.gen(function* () {
+        const asked: LensStartChild[] = [];
+        const { w, started, children } = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: { ".github/review-kit.json": KIT_WITH_NEON },
+          start: (child) => {
+            asked.push(child);
+            if (child.runner.driver === "antigravity") return refusal;
+            return {
+              type: "started",
+              taskId: `task-${child.lens}-${child.runner.model}`,
+              childThreadId: null,
+            };
+          },
+        });
+        const result = yield* runLensStart(w, { pr: 7 });
+        assert.strictEqual(result.state, "started");
+        assert.deepStrictEqual(result.waiting, []);
+        assert.deepStrictEqual(result.refused, []);
+        assert.lengthOf(started, 2);
+        const stateStarted = started.find((c) => c.lens === "state")!;
+        assert.strictEqual(stateStarted.runner.driver, "claudeAgent");
+        assert.strictEqual(stateStarted.runner.model, "claude-opus-5-5");
+        assert.strictEqual(stateStarted.runner.effort, "high");
+        assert.strictEqual(stateStarted.requestId, `lens/owner/repo#7/${HEAD}/state`);
+        // Explicit note (never a quiet fallback).
+        assert.isTrue(
+          result.notes.some(
+            (n) => n.includes("lens state") && n.includes("started on fallback runner"),
+          ),
+          result.notes.join("\n"),
+        );
+        // Same requestId stored in children -> re-run while running returns running child, never duplicates.
+        assert.lengthOf(children, 2);
+        const rerun = yield* runLensStart(w, { pr: 7 });
+        assert.strictEqual(rerun.state, "nothing");
+        assert.lengthOf(rerun.running, 2);
+        assert.lengthOf(started, 2);
+      }),
+  );
+
+  it.effect(
+    "primary runner dies out of usage half-way: attempt 2 falls back without duplicating comments",
+    () =>
+      Effect.gen(function* () {
+        const stored: StoredChild[] = [
+          {
+            requestId: `lens/owner/repo#7/${HEAD}/state`,
+            key: "state",
+            prs: [{ number: 7, head: HEAD }],
+            taskId: "task-neon-died",
+            childThreadId: "child-neon",
+            parentThreadId: "p",
+            startedAt: "2026-12-13T00:00:00Z",
+          },
+        ];
+        const { w, started } = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: { ".github/review-kit.json": KIT_WITH_NEON },
+          pull: { posts: [lensPost("code", HEAD, "2026-12-13T00:01:00Z")] },
+          children: stored,
+          running: () => false,
+          start: (child) =>
+            child.runner.driver === "antigravity"
+              ? { type: "refused", code: "usage_pacing_hold", message: "quota reached" }
+              : { type: "started", taskId: "task-opus-fb", childThreadId: null },
+        });
+        const retry = yield* runLensStart(w, { pr: 7 });
+        assert.strictEqual(retry.state, "started");
+        assert.lengthOf(started, 1);
+        assert.strictEqual(started[0]!.attempt, 2);
+        assert.strictEqual(started[0]!.requestId, `lens/owner/repo#7/${HEAD}/state/again-2`);
+        assert.strictEqual(started[0]!.runner.model, "claude-opus-5-5");
+        assert.isTrue(retry.notes.some((n) => n.includes("started on fallback runner")));
+
+        // Once the fallback child posts its comment, a re-run sees both alreadyRead and starts nothing.
+        const afterPost = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: { ".github/review-kit.json": KIT_WITH_NEON },
+          pull: {
+            posts: [
+              lensPost("code", HEAD, "2026-12-13T00:01:00Z"),
+              lensPost("state", HEAD, "2026-12-13T00:05:00Z"),
+            ],
+          },
+        });
+        const done = yield* runLensStart(afterPost.w, { pr: 7 });
+        assert.strictEqual(done.state, "nothing");
+        assert.deepStrictEqual(done.alreadyRead.toSorted(), ["code", "state"]);
+        assert.lengthOf(afterPost.started, 0);
+      }),
+  );
+
+  it.effect(
+    "does not fall back on model_unavailable (policy refusal), and refuses when fallback also fails",
+    () =>
+      Effect.gen(function* () {
+        const policyRefused = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: { ".github/review-kit.json": KIT_WITH_NEON },
+          start: (child) =>
+            child.runner.driver === "antigravity"
+              ? { type: "refused", code: "model_unavailable", message: "model policy refused" }
+              : { type: "started", taskId: "task-code", childThreadId: null },
+        });
+        const r1 = yield* runLensStart(policyRefused.w, { pr: 7 });
+        assert.lengthOf(policyRefused.started, 1);
+        assert.lengthOf(r1.refused, 1);
+        assert.include(r1.refused[0]!, "model policy refused");
+
+        const bothFailed = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: { ".github/review-kit.json": KIT_WITH_NEON },
+          start: (child) =>
+            child.lens === "state"
+              ? child.runner.driver === "antigravity"
+                ? { type: "refused", code: "usage_pacing_hold", message: "neon empty" }
+                : { type: "refused", code: "usage_pacing_hold", message: "opus also full" }
+              : { type: "started", taskId: "task-code", childThreadId: null },
+        });
+        const r2 = yield* runLensStart(bothFailed.w, { pr: 7 });
+        assert.lengthOf(r2.refused, 1);
+        assert.include(r2.refused[0]!, "neon empty");
+        assert.include(r2.refused[0]!, "opus also full");
+      }),
+  );
+
+  it.effect(
+    "refuses malformed .github/review-kit.json and keeps old single-runner configs working",
+    () =>
+      Effect.gen(function* () {
+        const broken = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: {
+            ".github/review-kit.json": JSON.stringify({
+              version: 1,
+              weight_runners: { critical: [] },
+            }),
+          },
+        });
+        const rBad = yield* runLensStart(broken.w, { pr: 7 });
+        assert.strictEqual(rBad.state, "refused");
+        assert.include(rBad.refused[0]!, ".github/review-kit.json");
+        assert.lengthOf(broken.started, 0);
+
+        const legacy = world({
+          changes: [["M", ".github/ci.yml"]],
+          files: {
+            ".github/review-kit.json": JSON.stringify({
+              version: 1,
+              runner: { model: "claude-opus-5-5", effort: "medium" },
+              weight_runners: { critical: { model: "claude-opus-5-5", effort: "high" } },
+            }),
+          },
+        });
+        const rOld = yield* runLensStart(legacy.w, { pr: 7 });
+        assert.strictEqual(rOld.state, "started");
+        assert.lengthOf(legacy.started, 2);
+        assert.isTrue(
+          legacy.started.every(
+            (c) =>
+              c.runner.driver === "claudeAgent" &&
+              c.runner.model === "claude-opus-5-5" &&
+              c.runner.effort === "high" &&
+              c.fallback === undefined,
+          ),
+        );
+      }),
+  );
+});
