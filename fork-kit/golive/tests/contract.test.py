@@ -145,7 +145,7 @@ UPSTREAM = [
      'handoff.Gap.starting: the launcher takes the serving lock before it starts its server'),
 ]
 
-# The commands and flags `rehearse` runs (R1-R5). Each file is in the kit_tests and workflows jobs' sparse checkouts
+# The commands and flags `rehearse` runs (R1-R5). Each file is in the tooling_tests and workflows jobs' sparse checkouts
 # (.github/workflows/fork-tests.yml); a missing one fails, never skips.
 REHEARSE_UPSTREAM = [
     ('apps/server/src/cli/servicePreflight.ts', 'Command.make("__service-preflight", {', 'R1/R5 preflight'),

@@ -21,7 +21,7 @@ def in_kit_checkout(path):
     """Whether the Fork kit job's sparse checkout (.github/workflows/fork-tests.yml) has `path`."""
     with open(os.path.join(REPO, '.github', 'workflows', 'fork-tests.yml'), encoding='utf-8') as f:
         workflow = f.read()
-    job = workflow[:workflow.index('- name: Fork kit tests')]
+    job = workflow[:workflow.index('- name: Fork kit, action and fleet walls tests')]
     listed = job[job.rindex('sparse-checkout: |'):].splitlines()[1:]
     entries = [line.strip() for line in listed if line.strip().startswith('/')]
     return any(e == f'/{path}' or (e.endswith('/') and f'/{path}'.startswith(e)) for e in entries)

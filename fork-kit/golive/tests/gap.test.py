@@ -1263,7 +1263,7 @@ class Marker(unittest.TestCase):
         node = NODE
         if node is None:
             self.skipTest('no node')
-        # In the kit_tests sparse checkout (.github/workflows/fork-tests.yml): a missing file fails, never skips.
+        # In the tooling_tests sparse checkout (.github/workflows/fork-tests.yml): a missing file fails, never skips.
         tunnel = os.path.join(fx.KIT, '..', '..', 'packages', 'ssh', 'src', 'tunnel.ts')
         with open(tunnel, encoding='utf-8') as f:
             text = f.read()
