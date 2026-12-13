@@ -1,0 +1,5 @@
+- Change: A delegated task that stops on a usage limit still wakes its parent, but the account and its reset are explained once per parent, account and reset window; later tasks that stop on that account before the reset say so in one line that names the task that reported it.
+- Why: Every sub-agent that ran out on one account told its parent the same "out of usage" news in full.
+- Setting: `server.limitReportOnce`
+- Default: off
+- PR: [#1993](https://github.com/scuttletoby/t3code/pull/1993)
