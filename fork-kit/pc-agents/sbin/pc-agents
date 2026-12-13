@@ -576,7 +576,9 @@ def t3_ended(c):
 
 def stays_up():
     """Why T3 did not stay up for k.SETTLE seconds after a start (it can exit on a policy it cannot apply a moment
-    after it started), or None: active all along, the same main process, no automatic restart."""
+    after it started), or None: active all along, the same main process, no automatic restart. It looks at least
+    twice, k.SETTLE_STEP apart, even when one look takes longer than k.SETTLE (a loaded machine): one look is not
+    "stayed up". k.SETTLE 0 is one look (the tests' no_watch())."""
     first, end = None, time.monotonic() + k.SETTLE
     while True:
         r = k.run(['/usr/bin/systemctl', 'show', '-p', 'ActiveState,MainPID,NRestarts', k.UNIT])
@@ -586,9 +588,9 @@ def stays_up():
             return f'T3 is {now[0] or "unknown"}'
         if first and now != first:
             return f'T3 restarted (main process {first[1]} then {now[1]}, restarts {first[2]} then {now[2]})'
-        first = first or now
-        if time.monotonic() >= end:
+        if time.monotonic() >= end and (first or not k.SETTLE):
             return None
+        first = first or now
         time.sleep(k.SETTLE_STEP)
 
 
