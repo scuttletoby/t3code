@@ -4280,8 +4280,10 @@ class Filler:
 
     def stop_malformed(self, mk, intent, why):
         """A malformed marker whose item is gone can never be looked up. Once its claim ends it is `stopped`: it holds
-        no slot (a task of it is a live child in T3), its parent is told once, and a person deletes it."""
-        if isinstance(intent.get('stopped'), dict) or self.claimed(mk, intent):
+        no slot (a task of it is a live child in T3), its parent is told once, and a person deletes it. A machine no
+        longer in the config never comes back for it, so it is stopped at once."""
+        if isinstance(intent.get('stopped'), dict) or (
+                intent['machine'] in self.cfg['machines'] and self.claimed(mk, intent)):
             return
         write_json(mk, dict(intent, stopped={'code': MALFORMED_MARKER, 'message': why, 'at': iso(self.w.now())}))
 
@@ -4472,6 +4474,8 @@ class Filler:
                 self.note(f'inflight/{n}', f'held malformed intent marker {n}: invalid item.id or machine; '
                           f'inspect {path} before deleting it')
                 continue
+            if machine in self.offline:
+                self.claimed(path, intent)     # before every skip below: the claim holds also while it is still queued
             raw_parent, frm = intent.get('parentThreadId'), intent.get('from')
             fault = ('missing or invalid requestId' if not isinstance(intent.get('requestId'), str)
                      or not intent['requestId'] else

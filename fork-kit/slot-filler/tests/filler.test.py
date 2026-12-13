@@ -1829,6 +1829,43 @@ class OfflineMachines(Base):
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertEqual(self.started_ids(), [])
 
+    def test_the_claim_of_a_still_queued_item_does_not_count_time_its_machine_is_offline(self):
+        for case in ('parent archived', 'cancelled before it is back', 'stopped, then cancelled'):
+            with self.subTest(case):
+                self.setUp()
+                self.pin_to_north()
+                path, marker = os.path.join(self.q, 'w1.json'), os.path.join(self.state, 'inflight', 'w1.json')
+                if case.startswith('stopped'):
+                    self.write('state/inflight/w1.json', json.dumps(dict(sf.read_json(marker), stopped={
+                        'code': 'bad_request', 'message': 'x', 'at': '2026-11-21T12:00:00Z'})))
+                self.w.api.link_status = {'env-north': 'unreachable'}
+                self.w.now = lambda: NOW + datetime.timedelta(seconds=2 * sf.CLAIM_S)
+                self.run_filler()                             # offline, and the item still waits in its file
+                if case == 'parent archived':
+                    self.w.api.gone, self.w.api.own = {'thread-orch'}, {'thread-new': []}
+                    self.cfg['parentThreadId'] = 'thread-new'
+                else:
+                    os.remove(path)
+                self.w.api.link_status = {}
+                self.w.now = lambda: NOW + datetime.timedelta(seconds=3 * sf.CLAIM_S - 1)
+                self.run_filler()                             # back: no task yet, its late record can still come
+                self.assertTrue(os.path.exists(marker))
+                self.w.api.by_request[self.to_north()[0]['requestId']] = 'late-task'
+                self.run_filler()
+                self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'late-task')
+                self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+
+    def test_a_malformed_marker_whose_item_and_machine_are_gone_is_stopped_and_its_parent_is_told_once(self):
+        self.pin_to_north()
+        os.remove(os.path.join(self.q, 'w1.json'))
+        del self.cfg['machines']['north']
+        marker = os.path.join(self.state, 'inflight', 'w1.json')
+        self.write('state/inflight/w1.json', json.dumps(dict(sf.read_json(marker), requestId=None)))
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(sf.read_json(marker)['stopped']['code'], sf.MALFORMED_MARKER)      # kept: its id stays taken
+        self.assertEqual([(p, f'delete {marker}' in t) for p, _, t in self.w.api.notified], [('thread-orch', True)])
+
     def test_an_unreachable_machine_is_not_asked_and_logged_once_each_way(self):
         self.pin_to_north()
         self.w.api.link_status = {'env-north': 'unreachable'}
@@ -5528,6 +5565,9 @@ MUTATIONS = {
     'an offline machine is not asked': (
         "            if machine in self.offline:\n                continue", "            if False:\n                continue",
         'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),
+    'offline time does not count toward the claim of an item still queued': (
+        "                self.claimed(path, intent)     # before every skip", "                pass     # before every skip",
+        'OfflineMachines.test_the_claim_of_a_still_queued_item_does_not_count_time_its_machine_is_offline'),
     'offline is logged once each way': (
         "        if off != before:\n            write_json(self.offline_path, off)\n", "",
         'OfflineMachines.test_an_unreachable_machine_is_not_asked_and_logged_once_each_way'),

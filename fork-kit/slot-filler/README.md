@@ -878,11 +878,13 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   marker is dropped when T3 clearly answers that the request has no task, 15 minutes or more after the last real start
   (`askedAt` in the marker; a marker without it counts from when its item was first seen gone), also when its parent was
   archived meanwhile. Time its machine is offline does not count: each run while it is offline moves `askedAt` to now,
+  also while the item is still queued (its parent can be archived, or the item cancelled, before the machine is back),
   so the 15 minutes start again when it is back and a task recorded late is still found. A lookup that failed answers
   `orchestration_error`, never `not_found`, so the marker stays (a T3 from before this rule answers `not_found` for a
   failed read too). Until then `add` refuses that id as in flight: for the same work wait, since a new id could run it
-  twice. A marker too malformed to be looked up is stopped after those 15 minutes: it stays and keeps its id taken, but
-  holds no slot, and its parent is told once which file to check and delete.
+  twice. A marker too malformed to be looked up is stopped after those 15 minutes (at once when its
+  machine is no longer in the config): it stays and keeps its id taken, but holds no slot, and its parent is told once
+  which file to check and delete.
 - **An unclear answer:** a refusal T3 gives before it dispatches (`slots_full`, `parent_not_active`,
   `usage_pacing_hold`, `provider_unavailable`, ...) means nothing started. Any other answer (`orchestration_error`,
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not
