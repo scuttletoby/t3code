@@ -100,8 +100,9 @@ def command(hook, bin_dir=BIN, python='/usr/bin/python3'):
                  if hook in FAST_HOOKS else ('', f'{python} -IB "$g"'))
     if hook in CLOSED:
         run = f'{SECONDS_ENV}={CLOSED_SECONDS} {run}'
+        # exit 2 is the guard's own refusal (its message says why); any other non-zero code is a failure, refused too
         return (f'g={path}; [ -r "$g" ] && [ -s "$g" ] || {{ echo "{hook}: $g is missing or empty: {WHAT_IS_LOST[hook]}" >&2; exit 2; }}; '
-                f'{fast}{run} || {{ echo "{hook}: the guard failed (exit $?): the command is refused" >&2; '
+                f'{fast}{run} || {{ c=$?; [ "$c" = 2 ] || echo "{hook}: the guard failed (exit $c): the command is refused" >&2; '
                 'exit 2; }')
     return (f'g={path}; [ -r "$g" ] || {{ echo "{hook}: $g is missing: {WHAT_IS_LOST[hook]}" >&2; exit 1; }}; '
             f'{fast}exec {run}')
