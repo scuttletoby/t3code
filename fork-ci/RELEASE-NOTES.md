@@ -35,6 +35,26 @@ installed fork-kit copy on each machine that plans and merges reviews. Add it in
 pin move: the gate reads the key from the base only. Before a release without the key is pinned again, or an older app
 or kit comes back, take the key out.
 
+### pr-queue: a rebased head keeps auto-merge on; a stuck GitHub call no longer leaves it off
+
+The queue and head-check now share one answer for "does this head still carry the review" (`pr_queue.carries`).
+Before, the queue accepted only a head that merged the base in, so a head that head-check passed as the read change
+rebased (a stacked parent that squash-merged) had auto-merge turned off at the next base move and left off. A `gh`
+call that gives no answer within its time (exit 124) on a disarm, update or arm is now read back: the queue goes on
+from what GitHub shows, keeps its plan when that is unknown, and never drops the plan or leaves auto-merge off because
+a clock ran out.
+
+**Upgrade**: re-arm by hand any pull request an older pin left off with "not the change read" although head-check
+passed it.
+
+### head-check: `time-limit` input
+
+A new `time-limit` input (seconds, default `0`: none) bounds the fetch of a read commit and the rebased-change search,
+so the check ends with a reason before the job's `timeout-minutes` kills it.
+
+**Upgrade**: a caller whose job has a `timeout-minutes` cap passes `time-limit` (that cap less a margin, such as `540`
+for 11 minutes).
+
 ### check-record: `write` and `plan` create the folder of `--out`
 
 Before, an `--out` in a folder nothing had made yet (such as `$RUNNER_TEMP/check-record/record.json`) failed the step
@@ -50,6 +70,21 @@ pull request could otherwise pass. `compare` puts a record's part names on one l
 README now asks for the record writer's own job on every event, not only on a dispatch.
 
 **Upgrade**: nothing. A caller that writes records outside a job of their own should move `write` into one.
+
+### head-check and pr-queue: another lens's clean read no longer clears a finding (#888)
+
+Only a later report of the same lens clears that lens's blocker or major (or a listed person's override, as before).
+Since ci/v82 a clean read of the head by any lens cleared every older report of another change. Where an agent's
+override stood in for the stale lens's read, the head passed though the lens that found the blocker never read the fix.
+An override still vouches for a stale read with no finding, but not for an older report with no findings section. No
+round count or rebased head is held by this. A report of an older commit with a finding that only an agent's override
+covers is now judged STALE: the gate names that lens, and T3's `lens_start` starts it on the head (before, it counted the
+override as that lens's read and started nothing, so the head waited for good). The TypeScript port (`lens_arm`,
+`lens_start`) and `review.vectors.json` follow. Still open: a later report of the same lens clears its finding whatever
+commit it names (#2028).
+
+**Upgrade**: nothing to change in a config. An open pull request that passed only this way is held until the lens that
+reported the finding reads the fixed head. Skip ci/v82 if you still pin an older release.
 
 ### pr-queue and head-check: `small_change`, no lens for a small change off the critical paths (#1966)
 

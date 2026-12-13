@@ -36,12 +36,14 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   in `bot_logins`. Bots usually have no lens author association either.
 - **The same change** (`same_change`): the head is the commit read, or the
   base merged into it cleanly, byte for byte (`pr_queue.holds`: a queue
-  update, up to three in a row), or the read change rebased (`rebased`, owner
-  12-13): the head lands on the base exactly the tree that the read's own
-  commits land there, after the commits the base already holds (a stacked
-  parent that squash-merged). Exact trees from `git merge-tree`, no patch-id.
-  A push after the review, a conflict resolved another way or any hunk the
-  read change does not hold is not the same change.
+  update, up to three in a row), or the read change rebased
+  (`pr_queue.rebased`, owner 12-13): the head lands on the base exactly the
+  tree that the read's own commits land there, after the commits the base
+  already holds (a stacked parent that squash-merged). Exact trees from `git
+  merge-tree`, no patch-id. A push after the review, a conflict resolved
+  another way or any hunk the read change does not hold is not the same
+  change. The check asks `pr_queue.carries`, the queue's own answer, so the
+  queue re-arms exactly the heads this check passes.
 - **The config** is the queue's own JSON file (`config.py`). It is read from
   the base commit that the run's merge commit tests, never from the pull
   request's copy, so a pull request cannot change whose comments count for its
@@ -62,10 +64,12 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   the head until a later round of that lens clears it or a person's override
   newer than the report covers it (`findings: true`); a report with no findings
   section (a blocker label and a major label, `none` allowed) fails too. A person is a login in `override_authors`; none
-  listed (the default) means no override clears a finding (issue #78). A
-  later lens report that reads the head (or the same change) with no blocker
-  or major clears every older report of another change, of any lens: the
-  latest reads decide (owner 12-13). A round is a read of a different own change (`own_change`: a
+  listed (the default) means no override clears a finding (issue #78). Another
+  lens's clean read of the head clears nothing either: the lens that reported
+  the finding reads the fix itself (owner 12-04), and `lens_start` starts it
+  there when an agent's override covers its older read. Known gap: today any
+  later report of that lens clears its finding, whatever commit it names
+  (issue #2028). A round is a read of a different own change (`own_change`: a
   head that only merges the base in is no new round); from round
   `rounds.approach_at` the approach lens is required; `rounds.max` only plans
   how many rounds start and never fails a head by itself (owner 12-13). A
@@ -201,6 +205,13 @@ default branch and posted by an App that only the default branch can use.
 | `pr`              | `github.event.pull_request.number` | the pull request                                                                                    |
 | `repo`            | `github.repository`                | owner/name                                                                                          |
 | `token`           | `github.token`                     | reads the pull request's comments and reviews (`pull-requests: read`)                               |
+| `time-limit`      | `0`                                | seconds the job gives the check (its `timeout-minutes` less a margin); `0` is no limit, see below   |
+
+`time-limit` bounds the slow parts, the fetch of a read commit that is not
+in the checkout and the search for a rebased change: past it the check fails
+with a reason that says so (run it again), instead of the job being killed
+with no reason. Without it a fetch may take up to 15 minutes. Set it when the
+job has a `timeout-minutes` cap, for example `540` for an 11-minute job.
 
 `required-lenses` takes one lens name per line; blanks around a name and
 empty lines are skipped. Never separate names with commas: a lens name may

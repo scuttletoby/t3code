@@ -10,8 +10,9 @@ queue's own rules, imported, never copied:
     hidden lens comment, a short sha and a comment that only looks like a lens report read nothing. A review's edited
     and hidden flags come from the queue's own query (pr_queue.review_flags), never from gh pr view; the same query
     reads the inline review comments (on a line of the diff), which count like any other comment.
-  - pr_queue.holds: the head is that commit, or a clean merge of the base into it, byte for byte (a queue update);
-    or rebased: the head lands on the base exactly what the read change lands there, the parts of it the base already
+  - pr_queue.carries, the queue's own answer (so the queue re-arms after an update exactly the heads this passes):
+    pr_queue.holds: the head is that commit, or a clean merge of the base into it, byte for byte (a queue update);
+    or pr_queue.rebased: the head lands on the base exactly what the read change lands there, the parts of it the base already
     holds aside (a rebase, or a stacked parent that squash-merged since: owner 12-13).
 The config is the queue's own JSON file (config.py), read from the base commit, so the check and the queue read the
 same people and override, and a pull request cannot change them for its own check. The config the merge would leave is
@@ -25,8 +26,8 @@ optional `pin_only` key, also the two sides of a change of pin and review-kit li
 change it cannot judge (no merge base, a failed diff) is refused, never passed. The same block judges the review itself
 (review_judge.judge_rounds, review_rounds): in `enforce` a lens's newest report with a blocker or major finding that
 no later round or person cleared fails the head (`findings: true`), and so does a report with no findings section;
-a later read of the head with neither (any lens, a confirm read too) clears every report of another change older
-than it (owner 12-13: the latest reads decide). The approach lens is required from round `rounds.approach_at`. A
+only a later report of the same lens with neither clears it, never another lens's read or an override that is no
+person's (owner 12-04). The approach lens is required from round `rounds.approach_at`. A
 round past `rounds.max` never fails the head by itself: the cap only plans how many lens rounds start (owner 12-13).
 A person's override (a login in `override_authors`; none listed: no override is a person's, issue #78, and the fork
 lists none until agents post under their own App identity, issue #916) clears every lens report older than it,
@@ -44,6 +45,7 @@ commit into the job's own checkout aside) and posts nothing: a re-run on the sam
 run stopped half-way leaves nothing behind.
 Exit codes: 0 pass, 1 fail, 2 refused to start (every reason printed at once).
     head_check.py --repo OWNER/NAME --pr N --config FILE [--path DIR] [--required-lenses TEXT] [--pass-drafts]
+                  [--time-limit SECONDS]
     head_check.py ... --bare --path BARE_REPO --base SHA --head SHA [--remote URL]
 Bare mode is the same rules on a bare repository the gate (head_gate.py) fetched the base tip and the head into by sha,
 for a check that runs where nothing of the pull request is ever checked out (fork-head-gate.yml); only where base and
@@ -80,8 +82,12 @@ class Checkout:
       objects only: no work tree, no hooks, no submodules, and nothing of the pull request's is ever checked out. Base
       and head are the shas the gate read from GitHub's API."""
 
-    def __init__(self, path, run=None, bare=None, remote='origin'):
+    def __init__(self, path, run=None, bare=None, remote='origin', limit=None):
         self.bare = tuple(bare) if bare else None
+        # --time-limit: seconds the caller's job gives the check (its timeout-minutes, less a margin). Past it the
+        # fetch and the rebase search stop and the check fails saying so, instead of the job being killed silently.
+        self.limit = limit
+        self.until = time.monotonic() + limit if limit else None
         self.git_dir = os.path.abspath(path) if self.bare else os.path.join(os.path.abspath(path), '.git')
         self.run, self.remote = run, remote
         self.holder = 'the gate fetched' if self.bare else 'the checkout merges'
@@ -131,16 +137,23 @@ class Checkout:
         line = r.stdout.split() if r.returncode == 0 else []
         return (line[1], line[2]) if len(line) == 3 and all(SHA.fullmatch(s) for s in line) else None
 
+    def late(self):
+        """The caller's --time-limit has run out."""
+        return self.until is not None and time.monotonic() >= self.until
+
     def has(self, sha):
         return self.git('cat-file', '-e', sha + '^{commit}').returncode == 0
 
     def fetch(self, sha):
         """A read commit no ref of the repository reaches (a force-push dropped it; GitHub keeps it), from origin with the
         credentials the checkout stored or the gate's environment gives (none: a private repository then fails). A fetch
-        that takes over FETCH_SECONDS failed."""
+        that takes over FETCH_SECONDS, or past the caller's --time-limit, failed."""
+        timeout = FETCH_SECONDS if self.until is None else min(FETCH_SECONDS, self.until - time.monotonic())
+        if timeout <= 0:
+            return False
         try:
             done = self.git('fetch', '-q', '--no-tags', '--no-recurse-submodules', self.remote, sha, fetch=True,
-                            timeout=FETCH_SECONDS).returncode == 0
+                            timeout=timeout).returncode == 0
         except subprocess.TimeoutExpired:
             return False
         return done and self.has(sha)
@@ -190,7 +203,8 @@ def read_pr(repo, n, gh, sleep):
 
 
 def same_change(checkout, head, read):
-    """(True, how) when the checkout's merge commit merges `head` and head holds `read`'s change (pr_queue.holds),
+    """(True, how) when the checkout's merge commit merges `head` and head carries `read`'s change (pr_queue.carries,
+    the queue's own answer: the queue re-arms exactly the heads this passes),
     else (False, why). Only the checkout's own commits and GitHub's (a fetch of a missing read) are looked at. cli
     refuses a checkout that is no merge commit before this runs (base_config); the check here is for other callers."""
     parents = checkout.merge_parents()
@@ -203,61 +217,22 @@ def same_change(checkout, head, read):
     if head == read:
         return True, f'{head[:12]} is the commit read'
     if not (checkout.has(read) or checkout.fetch(read)):
+        if checkout.late():
+            return False, (f'the read commit {read[:12]} is not in the repository and could not be fetched within the '
+                           f'time the caller gives (--time-limit {checkout.limit} s): run the check again')
         return False, (f'the read commit {read[:12]} is not in the repository and could not be fetched from origin '
                        '(GitHub no longer has it, or the fetch had no credentials: persist-credentials: false)')
-    if pr_queue.holds(checkout.git, head, read, pr_queue.UPDATES, base):
+    how = pr_queue.carries(checkout.git, head, read, base, until=checkout.until)   # the queue's own answer
+    if how and how[0] == 'merged':
         return True, f'{head[:12]} is {read[:12]} merged with the base, nothing else'
-    start = rebased(checkout, base, head, read)
-    if start:
+    if how:
         return True, (f'{head[:12]} is the change read at {read[:12]}, rebased: it lands on the base exactly what the '
-                      f'read commits after {start[:12]} land there, and the base holds the rest')
+                      f'read commits after {how[1][:12]} land there, and the base holds the rest')
+    if checkout.late():
+        return False, (f'{head[:12]} could not be checked against the change read at {read[:12]} within the time the '
+                       f'caller gives (--time-limit {checkout.limit} s): run the check again')
     return False, (f'{head[:12]} is not the change read at {read[:12]}: neither that change merged with the base, nor '
                    'that change rebased (it would land something else on the base)')
-
-
-REBASE_COMMITS = 100   # rebased() tries at most this many commits of the read change; more: not the same change
-
-
-def rebased(checkout, base, head, read):
-    """The commit X where `read`'s own change starts when `head` is that change rebased onto `base`, else None (owner
-    12-13: a rebase that gives a new commit must not hold a pull request). X is read's merge base with `base`, or a
-    commit on read's first-parent line that `base` does not reach (a stacked parent's commit that squash-merged since)
-    whose whole change is in `base` already: merging X into base gives base's tree. head is that change when what it
-    lands on base (`git merge-tree base head`) is byte for byte what read's commits after X land there (`git
-    merge-tree --merge-base X base read`), both clean. So a hunk the read change does not hold, a hunk dropped that the
-    base does not hold, or a conflict resolved another way is never the same change. Exact trees, no patch-id: patch-id
-    ignores whitespace, which changes Python. More than one merge base, more than REBASE_COMMITS commits, git output
-    that is not UTF-8 or a failed git call: None (unknown is not the same change). Writes only git objects."""
-    try:
-        return _rebased(checkout, base, head, read)
-    except UnicodeDecodeError:
-        return None
-
-
-def _merged_tree(checkout, *sides):
-    """The tree of git's clean merge (pr_queue.merge_tree's flags, as GitHub merges), or None on a conflict or error."""
-    r = checkout.git('-c', 'merge.directoryRenames=false', 'merge-tree', '--write-tree', *sides)
-    first = r.stdout.split('\n', 1)[0].strip() if r.returncode == 0 else ''
-    return first if SHA.fullmatch(first) else None
-
-
-def _rebased(checkout, base, head, read):
-    lands = _merged_tree(checkout, base, head)
-    r = checkout.git('merge-base', '--all', base, read)
-    bases = r.stdout.split() if r.returncode == 0 else []
-    if lands is None or len(bases) != 1 or not SHA.fullmatch(bases[0]):
-        return None
-    r = checkout.git('rev-list', '--first-parent', f'--max-count={REBASE_COMMITS + 1}', read, '^' + base)
-    own = r.stdout.split() if r.returncode == 0 else []
-    if not own or len(own) > REBASE_COMMITS or not all(SHA.fullmatch(c) for c in own):
-        return None
-    base_tree = checkout.git('rev-parse', '--verify', '-q', base + '^{tree}').stdout.strip()
-    for start in bases + own[1:]:   # the merge base is in base; a later start must have landed there (base_tree)
-        if _merged_tree(checkout, f'--merge-base={start}', base, read) != lands:
-            continue
-        if start == bases[0] or (SHA.fullmatch(base_tree) and _merged_tree(checkout, base, start) == base_tree):
-            return start
-    return None
 
 
 def verdict(pr, review, checkout, required=None, pass_drafts=False, rules_name_lenses=False):
@@ -609,10 +584,11 @@ def review_rounds(rules, review, pr, checkout, prefix):
     or major, so a confirm read of a clean round, a merge-in check after it too, is no round). Each lens's newest entry
     is judged as review_judge says (REPORT ...): a person's override (an override comment by a login in
     review.override_authors that vouches for this head: its sha or the same change, same_change) newer than the entry
-    clears it; any other override clears no finding. A lens report that reads the head (same_change) with a findings
-    section and no blocker or major (any lens, a confirm read too) clears every lens report of another change older
-    than it (owner 12-13: the latest reads decide); a report of the head's own change is never cleared by another
-    lens's read of it. Any error is a why, never a pass."""
+    clears it; any other override clears no finding (owner 12-04). Only the same lens's later report clears a lens's
+    report: entries holds each lens's newest one, so a re-read replaces the older. Another lens's clean read clears
+    nothing: an override may stand in for the stale lens's read (lens_reads), so the head would pass with a finding no
+    one re-read. Such a report of an older commit is STALE: its findings hold the head, and lens_start starts that
+    lens again (its problem names it). Any error is a why, never a pass."""
     try:
         head = str(pr.get('headRefOid') or '').lower()
         parents = checkout.merge_parents()
@@ -641,27 +617,13 @@ def review_rounds(rules, review, pr, checkout, prefix):
             elif key.startswith(lens.NO_HEADER):
                 how = review_judge.LOOSE if newest is not None and at < newest else review_judge.NOT_JUDGED
             elif lens.FULL_SHA.fullmatch(sha or ''):
-                how = review_judge.REPORT
+                # an override that is no person's stands in for an older read, not for its findings (STALE, #888)
+                stale = newest is not None and at < newest and sha != head \
+                    and not same_change(checkout, head, sha)[0]
+                how = review_judge.STALE if stale else review_judge.REPORT
             else:
                 how = review_judge.UNREAD if newest is not None and at < newest else review_judge.NOT_JUDGED
             reports[key] = (how, post.get('body') or '')
-        of_head = {}
-
-        def reads_head(sha):
-            if sha not in of_head:
-                of_head[sha] = sha == head or same_change(checkout, head, sha)[0]
-            return of_head[sha]
-
-        def clean(body):
-            said, section = review_judge.read_findings(body)
-            return section and not said
-
-        latest = max((at for key, (at, sha, _, post) in entries.items() if reports[key][0] == review_judge.REPORT
-                      and clean(post.get('body') or '') and reads_head(sha.lower())), default=None)
-        for key, (at, sha, _, post) in entries.items():
-            if latest is not None and at < latest and reports[key][0] == review_judge.REPORT \
-                    and not reads_head(sha.lower()):
-                reports[key] = (review_judge.CLEARED, reports[key][1])
         decided = person is not None and all(at < person for at, _, _, _ in entries.values())
         return review_judge.judge_rounds(rules, history, reports, decided, own_change(checkout, parents[0]),
                                          prefix), None
@@ -696,6 +658,9 @@ def cli(argv=None, env=None, gh=gh_run, sleep=time.sleep, git=None, out=print):
     p.add_argument('--head', default='', help='with --bare: the head GitHub named when the base was read')
     p.add_argument('--remote', help='with --bare: where a missing read commit is fetched from (default origin): a '
                    'remote name, a path or a URL; not plain http, not empty')
+    p.add_argument('--time-limit', type=int, default=0, help="seconds the caller's job gives this check (its "
+                   'timeout-minutes, less a margin; default none): past it a fetch of the read commit and the search for '
+                   'a rebased read change stop, and the head fails saying so (a re-run checks again)')
     a = p.parse_args(argv)
     required, problems = argument_problems(a.repo, a.pr, a.required_lenses)
     bare = None
@@ -709,7 +674,10 @@ def cli(argv=None, env=None, gh=gh_run, sleep=time.sleep, git=None, out=print):
         problems.append("--remote needs --bare (a checkout fetches from its own origin)")
     elif a.remote is not None and (why := pr_queue.remote_problem(a.remote)):   # an empty one is no "origin"
         problems.append(f'--remote: {why}')
-    checkout = Checkout(a.path, git, bare=bare, remote='origin' if a.remote is None else a.remote)
+    if a.time_limit < 0:
+        problems.append(f'--time-limit {a.time_limit} is below 0 (0: no limit)')
+    checkout = Checkout(a.path, git, bare=bare, remote='origin' if a.remote is None else a.remote,
+                        limit=max(a.time_limit, 0) or None)
     if git is None:
         problems += filter(None, [pr_queue.git_problem(), checkout.problem()])
     code, ok, reason, rows = decide(a.repo, a.pr, a.config, checkout, required, a.pass_drafts, gh, sleep, out, problems)

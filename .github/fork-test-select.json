@@ -153,6 +153,8 @@
     "fork-kit/gardener/tests/run.test.py",
     "fork-kit/labels/tests/labels.test.py",
     "fork-kit/labels/tests/status.test.py",
+    "fork-kit/matched-views/tests/matched-views.test.mjs",
+    "fork-kit/blind-review/tests/blind-review.test.mjs",
     "fork-kit/golive/tests/back.test.py",
     "fork-kit/golive/tests/check.test.py",
     "fork-kit/golive/tests/contract.test.py",
@@ -188,6 +190,7 @@
     "fork-kit/pc-agents/tests/setup.test.py",
     "fork-kit/pc-agents/tests/update.test.py",
     "fork-kit/placement-facts/tests/scripts.test.py",
+    "fork-kit/purpose-map/tests/purpose-map.test.py",
     "fork-kit/review/tests/comments.test.py",
     "fork-kit/review/tests/eval.test.py",
     "fork-kit/review/tests/merge.test.py",
@@ -820,6 +823,16 @@
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
     },
     {
+      "test": "fork-kit/matched-views/**",
+      "reads": ["fork-kit/matched-views/**"],
+      "why": "its own folder: the kit reads nothing else (Node's standard library only)"
+    },
+    {
+      "test": "fork-kit/blind-review/**",
+      "reads": ["fork-kit/blind-review/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and matched-views, whose file import, content hashes and PNG reader it uses"
+    },
+    {
       "test": "fork-kit/golive/**",
       "reads": [
         "apps/server/src/auth/EnvironmentAuth.ts",
@@ -1092,6 +1105,11 @@
         "fork-kit/slot-filler/**"
       ],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/purpose-map/**",
+      "reads": ["fork-kit/purpose-map/**"],
+      "why": "the kit itself: purpose_map.py, its README and adapter.example.json"
     },
     {
       "test": "fork-kit/toolfit/**",
