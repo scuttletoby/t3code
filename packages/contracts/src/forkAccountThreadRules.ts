@@ -53,11 +53,16 @@ export const AccountThreadRulesFromSettingsFile = Schema.Unknown.pipe(
     Schema.Record(Schema.String, AccountThreadRule),
     SchemaTransformation.transformEffect({
       decode: Effect.fn("AccountThreadRulesFromSettingsFile.decode")(function* (raw: unknown) {
+        if (raw !== undefined && raw !== null && !isRecord(raw)) {
+          yield* Effect.logWarning(
+            "settings: accountThreadRules is not a map of thread ids to rules, so it reads as no rules (every thread follows the account order)",
+          );
+        }
         const entries = Object.entries(isRecord(raw) ? raw : {}).filter(
           ([, rule]) => rule !== null && rule !== undefined,
         );
         const unread = entries.filter(([, rule]) => !isRule(rule)).map(([threadId]) => threadId);
-        if (unread.length > 0 || (raw !== undefined && raw !== null && !isRecord(raw))) {
+        if (unread.length > 0) {
           yield* Effect.logWarning(
             "settings: accountThreadRules entries that are not follow, pin or pause read as pin (the thread stays on its account); the next settings save writes them back as pin",
             { threads: unread },
