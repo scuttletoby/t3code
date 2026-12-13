@@ -1,0 +1,5 @@
+- Change: `POST /api/fork/pr-steps` answers each open pull request's next step (wait, rebase, fix, lens, fix round, label), judged from its state on GitHub by the merge gate's own rules. The slot filler's `autostep` asks it.
+- Why: The slot filler already asked for these steps, but the server had no such route.
+- Setting: none (only a caller with a session token asks it; the slot filler does with `autostep` in its config)
+- Default: always
+- PR: [#1995](https://github.com/scuttletoby/t3code/pull/1995)
