@@ -18,6 +18,7 @@ import {
 } from "@t3tools/contracts";
 
 import {
+  REVIEW_KIT_PATH,
   type ReviewKitBaseRunner,
   type ReviewKitConfig,
   type ReviewKitRunner,
@@ -459,9 +460,9 @@ const toRunnerPair = (
 });
 
 /**
- * Resolve one lens's primary runner and optional fallback from `.github/review-kit.json` (when
- * present) over T3's review rules. `lens_runners` wins without advancing an ordered tier list; an
- * explicit tier list in `weight_runners[weight]` advances `nextSlot` across the remaining lenses.
+ * A lens's runner and fallback: kit `lens_runners`, T3's lens runners, an explicit kit `weight_runners`
+ * (a list advances `nextSlot`), else T3's weight runner. The kit's top-level `runner` is only for lenses
+ * started by hand, so an old kit (`runner` at medium) cannot lower T3's runner here.
  */
 function resolveLensRunner(
   rules: OnRules,
@@ -490,10 +491,36 @@ function resolveLensRunner(
     const picked = Array.isArray(tier) ? tier[nextSlot() % tier.length]! : tier;
     return toRunnerPair(picked, rules.runner.driver);
   }
-  if (kit.explicitRunner && !Object.hasOwn(rules.weightRunners, weight)) {
-    return toRunnerPair(kit.runner, rules.runner.driver);
-  }
   return { runner: reviewWeightRunner(rules, weight) };
+}
+
+/** Effort names in rising order; an effort not listed is never compared. */
+const EFFORT_ORDER: ReadonlyArray<string> = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/**
+ * A note when the kit's runner (or its fallback) for a lens runs below the effort T3's own rules give
+ * that lens, so a kit never lowers a review's effort without saying so; null: not lower.
+ */
+function kitBelowT3Note(
+  pr: number,
+  name: string,
+  picked: RunnerPair,
+  t3: ReviewRunner,
+): string | null {
+  const t3Rank = EFFORT_ORDER.indexOf(t3.effort);
+  if (t3Rank < 0) return null;
+  const lower = [picked.runner, ...(picked.fallback === undefined ? [] : [picked.fallback])].filter(
+    (r) => {
+      const rank = EFFORT_ORDER.indexOf(r.effort);
+      return rank >= 0 && rank < t3Rank;
+    },
+  );
+  if (lower.length === 0) return null;
+  return (
+    `#${pr}: lens ${name} runs on ${lower.map((r) => `${r.model} ${r.effort}`).join(" / fallback ")} from ` +
+    `${REVIEW_KIT_PATH} at the base, below T3's ${t3.model} ${t3.effort} for it: the kit's ` +
+    "`lens_runners` / `weight_runners` win over T3's runners; raise the kit's effort to keep T3's"
+  );
 }
 
 /** What one pull request needs: the lenses still to read its head, by key, or why it is refused. */
@@ -806,19 +833,22 @@ function readPull(
       runners.set(key, { runner: second });
       continue;
     }
-    const info = known.get(key);
-    runners.set(
+    const approach = known.get(key)?.approach === true;
+    const picked = resolveLensRunner(
+      rules,
+      kit,
+      name,
       key,
-      resolveLensRunner(
-        rules,
-        kit,
-        name,
-        key,
-        info?.approach === true,
-        plan.weight,
-        () => tierSlot++,
-      ),
+      approach,
+      plan.weight,
+      () => tierSlot++,
     );
+    runners.set(key, picked);
+    if (kit !== null && need.some((lens) => lens.key === key)) {
+      const t3 = lensRunner(rules, key, approach, plan.weight);
+      const note = kitBelowT3Note(pull.number, name, picked, t3);
+      if (note !== null) notes.push(note);
+    }
   }
   return {
     read: { number: pull.number, head, round: rounds.round },
@@ -1049,6 +1079,16 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
       });
       continue;
     }
+    // readPull assigns a runner to every required lens and `need` is drawn from them, so a lens without
+    // one is a T3 bug: refused, rather than silently putting it on the first slot of a tier list.
+    const unassigned = got.need.filter((lens) => !got.runners.has(lens.key));
+    if (unassigned.length > 0) {
+      refused.push({
+        pr: number,
+        reason: `no runner was assigned to lens ${unassigned.map((l) => l.name).join(", ")}: a T3 bug`,
+      });
+      continue;
+    }
     notes.push(...got.notes);
     for (const lens of got.need) {
       // A child still running that reads this lens on this head is returned, never started twice.
@@ -1063,18 +1103,7 @@ export function planLensStart(input: LensStartInput): LensStartPlan {
         continue;
       }
       const text = prompts(lens)[lens.prompt]!;
-      const picked =
-        got.runners.get(lens.key) ??
-        resolveLensRunner(
-          rules,
-          base.reviewKit ?? null,
-          lens.name,
-          lens.key,
-          lens.approach,
-          got.weight,
-          () => 0,
-        );
-      const { runner, fallback } = picked;
+      const { runner, fallback } = got.runners.get(lens.key)!;
       const id = JSON.stringify([lens.key, lens.name, text, runner, fallback ?? null]);
       const group = groups.get(id) ?? {
         key: lens.key,

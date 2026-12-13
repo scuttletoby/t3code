@@ -3,12 +3,14 @@
 // and Python `review_kit.py` in lockstep on every config and runner-assignment rule.
 import * as NodeFS from "node:fs";
 import { assert, describe, it } from "@effect/vitest";
+import type { ReviewWeight } from "@t3tools/contracts";
 
 import {
-  assignReviewKitRunners,
   parseReviewKitConfig,
   type ReviewKitBaseRunner,
+  type ReviewKitConfig,
   type ReviewKitRunner,
+  type ReviewKitWeightEntry,
 } from "./reviewKitConfig.ts";
 
 interface VectorConfigCase {
@@ -46,6 +48,38 @@ const toRawRunner = (runner: ReviewKitBaseRunner | ReviewKitRunner): Record<stri
     ? { fallback: toRawRunner(runner.fallback) }
     : {}),
 });
+
+const isRunnerList = (entry: ReviewKitWeightEntry): entry is ReadonlyArray<ReviewKitRunner> =>
+  Array.isArray(entry);
+
+/**
+ * Test-only: `review_kit.assign_runners` (kit-only, for `plan`). lens_start puts T3's own lens,
+ * approach and second-reviewer runners first (`resolveLensRunner`), so this pins the kit's half only.
+ */
+function assignReviewKitRunners(
+  config: ReviewKitConfig,
+  lenses: ReadonlyArray<string>,
+  weight: ReviewWeight,
+): Map<string, ReviewKitRunner> {
+  const tier = Object.hasOwn(config.weightRunners, weight)
+    ? config.weightRunners[weight]
+    : undefined;
+  const out = new Map<string, ReviewKitRunner>();
+  let slot = 0;
+  for (const name of lenses) {
+    if (Object.hasOwn(config.lensRunners, name)) {
+      out.set(name, config.lensRunners[name]!);
+    } else if (tier !== undefined && isRunnerList(tier)) {
+      out.set(name, tier[slot % tier.length]!);
+      slot += 1;
+    } else if (tier !== undefined) {
+      out.set(name, tier);
+    } else {
+      out.set(name, config.runner);
+    }
+  }
+  return out;
+}
 
 describe("reviewKitConfig: shared review-kit.vectors.json", () => {
   it("parses and refuses every config vector identically to review_kit.py", () => {

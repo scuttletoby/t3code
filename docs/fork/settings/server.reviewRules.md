@@ -84,6 +84,11 @@ lenses (so partial re-runs never shift a lens's slot); if a runner with a `fallb
 `usage_pacing_hold` (out of usage) or `provider_unavailable` (signed out or broken login),
 `lens_start` immediately starts that lens on its `fallback` runner under the same request id and
 records a note naming the fallback (policy refusals like `model_unavailable` never fall back).
+The file's `lens_runners` entry beats this setting's `lensRunners`, and its explicit
+`weight_runners.<weight>` beats `weightRunners` and `runner` for lenses this setting gives no lens
+runner; the file's top-level `runner` is never used, so this setting's `runner` stays the default. A
+file runner below the effort this setting gives a lens is used and said in a `lens_start` note
+(fork-kit/review/REVIEW.md has the full order).
 The server writes each prompt: the read-only frame, the lens prompt file from the base, the state
 question word for word with "answer it in a line starting `state:`", the `blocker:` / `major:` /
 `minor:` lines and, from round 2, "check each earlier finding first, then the changes since". The

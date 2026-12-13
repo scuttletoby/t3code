@@ -1286,4 +1286,57 @@ describe("lens_start: ordered tier runners and fallback from .github/review-kit.
         );
       }),
   );
+  it.effect(
+    "an old kit's top-level runner (Opus medium) never lowers T3's runner; a lower per-weight kit runner is said",
+    () =>
+      Effect.gen(function* () {
+        // SkyRPG's kit as it was before ordered lists: `runner` at medium for hand-started lenses.
+        const oldKit = {
+          version: 1,
+          queue_config: ".github/pr-queue.json",
+          runner: { model: "claude-opus-5-5", effort: "medium" },
+          weight_runners: { critical: { model: "claude-opus-5-5", effort: "high" } },
+          lens_runners: {},
+          audit_runner: { model: "claude-fable-5-2", effort: "high" },
+          forbidden_efforts: ["low", "max"],
+          lens_rounds: 2,
+          minors: "same-round",
+        };
+        // A normal change (src/x.ts) under the recommended preset (runner Opus high, no weight runners).
+        const normal = world({ files: { ".github/review-kit.json": JSON.stringify(oldKit) } });
+        const rNormal = yield* runLensStart(normal.w, { pr: 7 });
+        assert.strictEqual(rNormal.state, "started");
+        assert.lengthOf(normal.started, 1);
+        assert.deepStrictEqual(normal.started[0]!.runner, {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          model: "claude-opus-5-5",
+          effort: "high",
+        });
+        assert.isFalse(
+          rNormal.notes.some((n) => n.includes("below T3's")),
+          rNormal.notes.join("\n"),
+        );
+
+        // A kit that writes a lower runner for the weight on purpose wins, and lens_start says so.
+        const lowered = world({
+          files: {
+            ".github/review-kit.json": JSON.stringify({
+              ...oldKit,
+              weight_runners: { normal: { model: "claude-opus-5-5", effort: "medium" } },
+            }),
+          },
+        });
+        const rLowered = yield* runLensStart(lowered.w, { pr: 7 });
+        assert.strictEqual(rLowered.state, "started");
+        assert.strictEqual(lowered.started[0]!.runner.effort, "medium");
+        assert.isTrue(
+          rLowered.notes.some(
+            (n) =>
+              n.includes("#7: lens code runs on claude-opus-5-5 medium") &&
+              n.includes("below T3's claude-opus-5-5 high"),
+          ),
+          rLowered.notes.join("\n"),
+        );
+      }),
+  );
 });

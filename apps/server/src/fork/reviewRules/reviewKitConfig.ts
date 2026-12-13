@@ -56,9 +56,12 @@ export interface ReviewKitConfig {
   readonly lensRounds: number;
   readonly minors: "same-round" | "issue";
   readonly stateQuestion: string;
-  /** Weights written explicitly in the file's `weight_runners` object. */
+  /**
+   * Weights written explicitly in the file's `weight_runners` object. lens_start uses only these: the
+   * default critical runner kept in `weightRunners` (as `review_kit.py` keeps it for `plan`) never
+   * replaces T3's runner, nor does the top-level `runner`.
+   */
   readonly explicitWeights: ReadonlySet<ReviewWeight>;
-  readonly explicitRunner: boolean;
   readonly explicitLensRunners: boolean;
 }
 
@@ -186,8 +189,7 @@ export function parseReviewKitConfig(
   }
   const forbidden = new Set(forbiddenList);
 
-  const explicitRunner = Object.hasOwn(raw, "runner");
-  const parsedRunner = explicitRunner
+  const parsedRunner = Object.hasOwn(raw, "runner")
     ? parseRunner(raw.runner, "runner", forbidden, true)
     : { runner: DEFAULT_RUNNER };
   if ("problem" in parsedRunner) problems.push(parsedRunner.problem);
@@ -324,40 +326,6 @@ export function parseReviewKitConfig(
     minors: minors as "same-round" | "issue",
     stateQuestion: stateQuestion as string,
     explicitWeights,
-    explicitRunner,
     explicitLensRunners,
   };
-}
-
-const isRunnerList = (entry: ReviewKitWeightEntry): entry is ReadonlyArray<ReviewKitRunner> =>
-  Array.isArray(entry);
-
-/**
- * Assign each lens in `lenses` (in rule order) to its runner from `config`, matching
- * `review_kit.assign_runners`: `lens_runners` wins without advancing the tier slot; an ordered list
- * in `weight_runners[weight]` cycles across the remaining lenses.
- */
-export function assignReviewKitRunners(
-  config: ReviewKitConfig,
-  lenses: ReadonlyArray<string>,
-  weight: ReviewWeight,
-): Map<string, ReviewKitRunner> {
-  const tier = Object.hasOwn(config.weightRunners, weight)
-    ? config.weightRunners[weight]
-    : undefined;
-  const out = new Map<string, ReviewKitRunner>();
-  let slot = 0;
-  for (const name of lenses) {
-    if (Object.hasOwn(config.lensRunners, name)) {
-      out.set(name, config.lensRunners[name]!);
-    } else if (tier !== undefined && isRunnerList(tier)) {
-      out.set(name, tier[slot % tier.length]!);
-      slot += 1;
-    } else if (tier !== undefined) {
-      out.set(name, tier);
-    } else {
-      out.set(name, config.runner);
-    }
-  }
-  return out;
 }
