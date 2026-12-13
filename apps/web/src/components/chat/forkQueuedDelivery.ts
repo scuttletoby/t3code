@@ -3,11 +3,8 @@
 // steer parked for the turn's next step (upstream's `steerWhenReadyRunId`) is not queued for the
 // turn's end: the server sends it into the next step (server fork/steerIn.ts). A row of a held
 // queue says it is paused, why, and what starts it (issue 1499 S5).
-import type {
-  OrchestrationV2ProviderCapabilities,
-  OrchestrationV2ThreadProjection,
-  RunId,
-} from "@t3tools/contracts";
+import type { OrchestrationV2ProviderCapabilities, RunId } from "@t3tools/contracts";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { QueuedThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
@@ -47,7 +44,7 @@ const RESUMES_HELD = "Resume thread or Send now starts it.";
  * does not show reads as the general one.
  */
 export function heldQueueReason(
-  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems" | "thread">,
+  projection: Pick<ThreadStructure, "runs" | "turnItems" | "thread">,
 ): string {
   const last = latestExecutedRun(projection.runs);
   if (last?.status === "failed") {
