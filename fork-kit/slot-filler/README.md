@@ -30,7 +30,8 @@ uses):
   can take a child) T3 gives an idle parent one short message and starts the task in that run. All of `delegate_task`'s checks apply (slot gate, environments, providers). The route looks the
   `requestId` up first: one that already started returns its task whatever the parent's state now, so asking
   again never starts a second one. One whose start was refused for good answers `request_rejected` (use a new id).
-  With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet), and never starts.
+  With `lookupOnly: true` it only answers what the id started (`not_found` when nothing yet, `orchestration_error` when
+  the look-up itself failed), and never starts.
   `GET` on a gone parent answers 404 `parent_missing`; for an archived or deleted thread the answer still lists
   its children, so their slots stay counted until each ends.
 - `POST /api/fork/delegate/notify` `{parentThreadId, requestId, text}` sends the parent one message
@@ -514,7 +515,8 @@ the last alarm). It exits 1 when T3 does not answer (the rest is still printed).
 ### Told once
 
 Three things the filler cannot clear itself are sent to the parent in the run that sees them, one message each: a new
-stopped marker (a start whose retry was refused `bad_request`, [below](#the-state-question)), to its item's parent; a
+stopped marker (a start whose retry was refused `bad_request`, or the malformed marker of an item that left the queue,
+[below](#the-state-question)), to its item's parent; a
 PR past `fixRed.maxRuns`, once per red head; and an item that can never start (see [Idle alarm](#idle-alarm)), to its
 parent, unless autostep queued it and is on (its next sweep cancels it). The item stays queued. When that parent is
 settled or gone, the config's `parentThreadId` gets it. The request ids T3 took are in `stateDir/told.json`, so a
@@ -874,9 +876,12 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **An item cancelled or deleted while its start has no answer:** T3 may have made its task, so the marker stays and
   the request is only looked up (`lookupOnly`), never started. A task found is recorded in `started/` as any other. The
   marker is dropped when T3 clearly answers that the request has no task, 15 minutes or more after the last real start
-  (`askedAt` in the marker; a marker without it counts from when its item was first seen gone). A lookup that failed
-  says nothing, so the marker stays, as it does while its machine is offline. Until then `add` refuses that id as in
-  flight: for the same work wait, since a new id could run it twice.
+  (`askedAt` in the marker; a marker without it counts from when its item was first seen gone), also when its parent was
+  archived meanwhile. A lookup that failed answers `orchestration_error`, never `not_found`, so the marker stays, as it
+  does while its machine is offline (a T3 from before this rule answers `not_found` for a failed read too). Until then
+  `add` refuses that id as in flight: for the same work wait, since a new id could run it twice. A marker too malformed to
+  be looked up is stopped after those 15 minutes: it stays and keeps its id taken, but holds no slot, and its parent is
+  told once which file to check and delete.
 - **An unclear answer:** a refusal T3 gives before it dispatches (`slots_full`, `parent_not_active`,
   `usage_pacing_hold`, `provider_unavailable`, ...) means nothing started. Any other answer (`orchestration_error`,
   such as a linked machine that stopped answering after it launched the thread, or a code the filler does not
@@ -899,7 +904,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stop and then a handover:** the marker and request file keep their parent. A left-over start whose parent is
   not the configured one is only looked up there (`lookupOnly`). It is never started again: when it is not found,
   the item waits with a note to check that thread's children and then delete the marker. When that old thread is
-  gone or archived and the lookup finds no task, the marker is dropped and the item starts under the current one. If the started record was written before the stop, it only finishes the
+  gone or archived and the lookup finds no task, the marker is dropped, 15 minutes or more after the last real start, and
+  the item starts under the current one. If the started record was written before the stop, it only finishes the
   move. The queue file moves only after T3 returned a task id. Every file it writes is written atomically.
 - **T3 down or the token bad:** the run stops at its first call, logs why, and keeps everything. One such run is a
   skipped tick (exit 0); from the second in a row on it exits 1. When T3 answers
@@ -993,7 +999,7 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   parent is only looked up (`lookupOnly`) on its machine with its request id: a task its first try made is found
   and recorded in `started/`, and when none is found the marker stays and nothing starts under that parent (the
   log line names the marker to delete). Its queued items wait. A parent gone or archived: when the lookup finds
-  no task, the marker is dropped ("dropped the intent for `<id>` ... is gone or archived") and the item waits in
+  no task 15 minutes or more after the last real start, the marker is dropped ("dropped the intent for `<id>` ... is gone or archived") and the item waits in
   its file, so giving it another `parentThreadId` starts it there. When the parent is unsettled, or the items name another, they start. A marker of an item
   without its own parent, after the config's `parentThreadId` changed, is only looked up, as after a handover.
 - **An old item without `parentThreadId`:** it reports to the config's `parentThreadId`, as before. Old markers,

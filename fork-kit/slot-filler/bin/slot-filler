@@ -101,6 +101,7 @@ TMP_STALE_S = 300       # a half-written <file>.tmp-<pid> older than this is fro
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 15 * 60
 CLAIM_S = 15 * 60       # how long after its last ask an unanswered start whose item left the queue is kept
+MALFORMED_MARKER = 'malformed_marker'   # the `stopped` code of a marker whose request can never be looked up
 REFUSED_TELL_S = 60     # a refused file is told to its parent once it is this old (someone may still be writing it)
 WAKE_FILE = 'wake.json'
 WAKE_WAIT_S, WAKE_RECONCILE_S = 60, 300   # `run --if-due`: the longest gap while something waits, and while nothing does
@@ -4104,7 +4105,8 @@ class Filler:
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
         id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up, and
-        'not_found' when T3 says clearly that the request has no task ('unknown': it did not say)."""
+        'not_found' when T3 says clearly that the request has no task ('unknown': it did not say). 'malformed': a
+        left-over marker whose saved target is unusable, so nothing was asked."""
         mk = self.marker(it['id'])
         current = self.parent_of(it)
         retry = os.path.exists(mk)
@@ -4154,7 +4156,7 @@ class Filler:
                     self.note(f'inflight/{it["id"]}',
                               f'held incomplete intent for {it["id"]} on {machine}: {why}; inspect {mk} and that '
                               f'machine\'s children before deleting {mk}')
-                    return 'unknown'
+                    return 'malformed'
             elif isinstance(intent['item'].get('provider'), str) and intent['item'].get('provider') in SUPPORTED_PROVIDERS:
                 dk_ok = (saved_target.get('driverKind') is None
                          or (isinstance(saved_target.get('driverKind'), str)
@@ -4165,7 +4167,7 @@ class Filler:
                     self.note(f'inflight/{it["id"]}',
                               f'held incomplete intent for {it["id"]} on {machine}: missing or invalid saved target; '
                               f'inspect {mk} and that machine\'s children before deleting {mk}')
-                    return 'unknown'
+                    return 'malformed'
             elif saved_target is not None:
                 dk_raw = saved_target.get('driverKind') if isinstance(saved_target, dict) else None
                 dk_ok = dk_raw is None or (isinstance(dk_raw, str) and dk_raw in PROVIDER_BY_DRIVER_KIND)
@@ -4175,7 +4177,7 @@ class Filler:
                     self.note(f'inflight/{it["id"]}',
                               f'held malformed intent for {it["id"]} on {machine}: invalid saved target; '
                               f'inspect {mk} and that machine\'s children before deleting {mk}')
-                    return 'unknown'
+                    return 'malformed'
         # Reconcile a possible launch while usage is held, without dispatching new work or switching models.
         if retry and saved_target is not None and parent == current and not hold:
             saved_tier = intent.get('tierChoice') if isinstance(intent.get('tierChoice'), dict) else {}
@@ -4222,8 +4224,10 @@ class Filler:
                 self.log(f'dropped the intent for {it["id"]} under the old parent {parent}: refused there for good, '
                          'nothing started')
                 return code
-            if code == 'parent_missing' or (code == 'not_found' and self.ask_parent(parent)['gone']):
-                # Nothing starts under a gone parent, and this id has no task there: the item waits in its file.
+            if ((code == 'parent_missing' or (code == 'not_found' and self.ask_parent(parent)['gone']))
+                    and not self.claimed(mk, intent)):
+                # Nothing starts under a gone parent, and this id has no task there: the item waits in its file. Not
+                # sooner than the claim ends: under another parent it gets a new request id, and could run twice.
                 os.remove(mk)
                 self.log(f'dropped the intent for {it["id"]} on {machine}: its parent thread {parent} is gone or '
                          f'archived and request {rid} has no task there ({code}); the item stays queued')
@@ -4257,6 +4261,36 @@ class Filler:
         self.note(key, f'no clear answer for {it["id"]} on {machine}: {code}: {msg}; it may have started there: '
                   f'asking again there with request {rid}, no other machine meanwhile; {then}')
         return 'unknown'
+
+    def claimed(self, mk, intent):
+        """Whether T3 may still record a task for this unanswered start, so that its id must stay taken: for CLAIM_S
+        after the last real ask, and while its machine is offline."""
+        now, asked = self.w.now().timestamp(), parse_time(intent.get('askedAt'))
+        if asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
+            # A marker from before askedAt, or a clock set back: the last ask is not known, so it counts from now.
+            asked = self.w.now()
+            intent['askedAt'] = iso(asked)
+            write_json(mk, intent)
+        ends = asked.timestamp() + CLAIM_S
+        if now < ends:
+            self.wakes.append((ends, f'the claim of {os.path.basename(mk)[:-5]} on {intent["machine"]} ends'))
+            return True
+        return intent['machine'] in self.offline
+
+    def stop_malformed(self, mk, intent, why):
+        """A malformed marker whose item is gone can never be looked up. Once its claim ends it is `stopped`: it holds
+        no slot (a task of it is a live child in T3), its parent is told once, and a person deletes it."""
+        if isinstance(intent.get('stopped'), dict) or self.claimed(mk, intent):
+            return
+        write_json(mk, dict(intent, stopped={'code': MALFORMED_MARKER, 'message': why, 'at': iso(self.w.now())}))
+
+    @staticmethod
+    def stop_words(st):
+        """(why a marker is stopped, what its deletion does) for a person."""
+        why = str(st.get('message'))[:200]
+        if st.get('code') == MALFORMED_MARKER:
+            return f'its start marker is malformed ({why}), so it can never be looked up', ''
+        return f'its retry was refused {st.get("code")}: {why}', ' (it then starts again with the same request id)'
 
     def stopped_line(self, iid, intent, mk, daily=False):
         st = intent['stopped']
@@ -4402,10 +4436,10 @@ class Filler:
                 item = read_json(path)['item']
             except (OSError, ValueError, KeyError):
                 continue                  # deleted just now
+            why, then = self.stop_words(st)
             self.tell(f'stopped:{iid}:{int(at.timestamp()) if at else 0}', self.parent_of(item),
-                      f'[slot filler] {iid} on {machine}: its retry was refused {st.get("code")}: '
-                      f'{str(st.get("message"))[:200]}. Its first try may have started it, so it is not asked again: '
-                      f'check {machine}\'s children, then delete {path} (it then starts again with the same request id).')
+                      f'[slot filler] {iid} on {machine}: {why}. Its first try may have started it, so it is not asked '
+                      f'again: check {machine}\'s children, then delete {path}{then}.')
 
     def markers(self):
         """The intent markers: inflight/<id>.json only. A write a stop cut short leaves <id>.json.tmp-<pid>
@@ -4437,18 +4471,16 @@ class Filler:
                 self.note(f'inflight/{n}', f'held malformed intent marker {n}: invalid item.id or machine; '
                           f'inspect {path} before deleting it')
                 continue
-            if not isinstance(intent.get('requestId'), str) or not intent['requestId']:
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: missing or invalid '
-                          f'requestId; inspect {path} before deleting {path}')
-                continue
-            raw_parent = intent.get('parentThreadId')
-            if raw_parent is not None and not thread_id_ok(raw_parent):
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid parentThreadId; '
+            raw_parent, frm = intent.get('parentThreadId'), intent.get('from')
+            fault = ('missing or invalid requestId' if not isinstance(intent.get('requestId'), str)
+                     or not intent['requestId'] else
+                     'invalid parentThreadId' if raw_parent is not None and not thread_id_ok(raw_parent) else
+                     'invalid source path' if frm is not None and not isinstance(frm, str) else None)
+            if fault:
+                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: {fault}; '
                           f'inspect {path} before deleting {path}')
-                continue
-            if intent.get('from') is not None and not isinstance(intent.get('from'), str):
-                self.note(f'inflight/{iid}', f'held malformed intent for {iid} on {machine}: invalid source path; '
-                          f'inspect {path} before deleting {path}')
+                if isinstance(frm, (str, type(None))) and not os.path.exists(self.source(intent)):
+                    self.stop_malformed(path, intent, fault)
                 continue
             done = os.path.join(self.started_dir, iid + '.json')
             src = self.source(intent)
@@ -4505,18 +4537,11 @@ class Filler:
             os.remove(path)
             self.log(f'dropped the intent for {iid}: {what}, and {machine} is not in the config')
             return
-        now, asked = self.w.now().timestamp(), parse_time(intent.get('askedAt'))
-        if asked is None or asked.timestamp() - now > FUTURE_SKEW_S:
-            # A marker from before askedAt, or a clock set back: the last ask is not known, so it counts from now.
-            asked = self.w.now()
-            write_json(path, dict(intent, askedAt=iso(asked)))
-        ends = asked.timestamp() + CLAIM_S
+        claimed = self.claimed(path, intent)
         got = self.start(intent['item'], machine, hold=what)
-        if got not in ('not_found', 'unknown'):
-            return                  # found and recorded, or dropped: refused for good, or its parent is gone
-        if now < ends:
-            self.wakes.append((ends, f'the claim of {iid} on {machine} ends'))
-        elif got == 'not_found' and machine not in self.offline:      # offline: it may still tell of its task
+        if got == 'malformed':
+            self.stop_malformed(path, intent, 'invalid saved target')
+        elif got == 'not_found' and not claimed:
             os.remove(path)
             self.log(f'dropped the intent for {iid} on {machine}: {what}, and request {intent["requestId"]} has no task')
 
@@ -4866,10 +4891,7 @@ class Filler:
         machine it waits for, so backlog work does not take it for a whole run. Usage waits and refusals that
         never clear keep none (see hold_on)."""
         for it, name in backing:
-            c = counts.setdefault(name, {'agents': 0, 'writers': 0})
-            c['agents'] += 1
-            if it['kind'] == 'writer':
-                c['writers'] += 1
+            self.take_slot(counts, name, it['kind'])
             self.note(f'hold/{it["id"]}', f'keeping a slot on {name} for {it["id"]} while it backs off there: '
                       'backlog work does not take it')
 
@@ -5253,8 +5275,8 @@ def status(cfg, world=None, out=None):
     print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
           f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)
     for iid, (m, s, p) in sorted(f.pinned(stopped=True).items()):
-        print(f'stopped: {iid} on {m}: its retry was refused {s.get("code")}: {str(s.get("message"))[:200]}; '
-              f'check {m}\'s children, then delete {p} (it then starts again with the same request id)', file=out)
+        why, then = f.stop_words(s)
+        print(f'stopped: {iid} on {m}: {why}; check {m}\'s children, then delete {p}{then}', file=out)
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError, OverflowError):
         w = read_json(os.path.join(f.state, WAKE_FILE))
         at = iso(datetime.datetime.fromtimestamp(w['nextAt'], datetime.timezone.utc))

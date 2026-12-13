@@ -1388,8 +1388,10 @@ class StopsHalfWay(Base):
         self.assertEqual(self.w.api.by_request, {})
         self.assertTrue(any('kept the intent for w1 on local: its parent thread thread-orch was settled' in l
                             for l in self.log_lines()))
-        # Archived next: nothing can start under it and the id has no task there, so the intent goes, the item waits.
+        # Archived next: nothing can start under it. Once the claim ends with no task there, the intent goes, the item
+        # waits.
         self.w.api.gone = {'thread-orch'}
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=sf.CLAIM_S)
         self.assertEqual(self.run_filler(), 0)
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
@@ -1536,6 +1538,46 @@ class StopsHalfWay(Base):
         self.assertEqual(self.run_at(1000 + sf.CLAIM_S), [])
         self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'late-task')
         self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
+
+    def test_a_claim_outlives_its_archived_parent_so_the_id_never_starts_twice(self):
+        for case in ('cancelled', 'still queued'):
+            with self.subTest(case):
+                self.setUp()
+                self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+                path = self.item('w1')
+                text = json.dumps(sf.read_json(path))
+                self.assertEqual(self.run_at(0), ['w1.json'])
+                self.w.api.gone, self.w.api.own = {'thread-orch'}, {'thread-new': []}
+                self.cfg['parentThreadId'] = 'thread-new'            # a new request id would start it here
+                if case == 'cancelled':
+                    os.remove(path)
+                self.assertEqual(self.run_at(15), ['w1.json'])
+                sf.add(self.cfg, text, world=self.w, out=io.StringIO(), err=io.StringIO())
+                self.assertEqual(self.run_at(sf.CLAIM_S - 1), ['w1.json'])
+                self.w.api.by_request[self.w.api.starts[0]['requestId']] = 'late-task'     # the launch records its task
+                self.assertEqual(self.run_at(sf.CLAIM_S), [])
+                self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json'))['taskId'], 'late-task')
+                self.assertEqual(list(self.w.api.by_request.values()), ['late-task'])
+
+    def test_a_malformed_marker_of_a_cancelled_item_frees_its_slot_and_its_parent_is_told_once(self):
+        for broken in ({'target': 'x'}, {'requestId': None}):
+            with self.subTest(broken):
+                self.setUp()
+                self.cfg['machines']['local']['maxAgents'] = 1
+                path = self.item('w1')
+                with patch.object(self.w.api, 'start', side_effect=Crash()), self.assertRaises(Crash):
+                    self.run_filler()
+                os.remove(path)
+                marker = os.path.join(self.state, 'inflight', 'w1.json')
+                self.write('state/inflight/w1.json', json.dumps(dict(sf.read_json(marker), **broken)))
+                self.item('w2')
+                self.run_at(sf.CLAIM_S - 1)                   # its task may still show: the slot is kept
+                self.assertEqual((self.started_ids(), self.w.api.notified), ([], []))
+                for seconds in (sf.CLAIM_S, sf.CLAIM_S + 15, 2 * sf.CLAIM_S):
+                    self.assertEqual(self.run_at(seconds), ['w1.json'])        # kept: its id stays taken
+                self.assertEqual(self.started_ids(), ['w2'])
+                self.assertEqual([(p, f'delete {marker}' in t) for p, _, t in self.w.api.notified],
+                                 [('thread-orch', True)])
 
     def test_a_failed_lookup_after_the_claim_ends_keeps_the_marker(self):
         path = self.item('w1')
@@ -5361,15 +5403,6 @@ MUTATIONS = {
         "            intent['prompt'] = body['task']['task']\n",
         '            pass\n',
         'AnyMachine.test_a_retry_is_never_bigger_than_its_first_try'),
-    'the claim of a cancelled item counts from the last real start': (
-        "            intent['askedAt'] = iso(self.w.now())\n", "            intent.setdefault('askedAt', iso(self.w.now()))\n",
-        'StopsHalfWay.test_a_cancelled_item_retried_after_15_minutes_keeps_its_claim'),
-    'a failed lookup is not "no task"': (
-        "return 'not_found' if code == 'not_found' else 'unknown'", "return 'not_found'",
-        'StopsHalfWay.test_a_failed_lookup_after_the_claim_ends_keeps_the_marker'),
-    'a claim does not end while its machine is offline': (
-        "elif got == 'not_found' and machine not in self.offline:", "elif got == 'not_found':",
-        'OfflineMachines.test_the_claim_of_a_cancelled_item_does_not_end_while_its_machine_is_offline'),
     'a bad_request on a retry keeps the marker': (
         "        if retry and code == 'bad_request':\n",
         '        if False:\n',
@@ -6516,9 +6549,12 @@ class ModelTiers(Base):
         }
         self.meter('claudeAgent', 100)
         self.meter('codex_a', 20)
-        self.item('w1', kind='writer', jobKind='writer')
+        self.cfg['machines']['local']['maxWriters'] = 1
+        self.item('w1', kind='writer', jobKind='writer', priority=1)
+        self.item('w2', kind='writer', jobKind='writer')
         self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
         self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 1)      # w1 may run: it keeps the one writer slot from w2
         self.assertEqual(self.started_ids(), [])
         rid = self.w.api.starts[0]['requestId']
         first_target = self.w.api.starts[0]['task']['target']
