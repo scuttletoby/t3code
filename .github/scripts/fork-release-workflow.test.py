@@ -64,19 +64,22 @@ linux = [(job.get("with") or {}).get("runner") for job in jobs.values()
 check("Linux-built desktop jobs run on ubuntu-24.04", linux and all(r == "ubuntu-24.04" for r in linux),
       ", ".join(map(str, linux)))
 
-# Named secrets only: the signing secrets release-desktop.yml declares, nothing inherited.
+# Named secrets only: the signing secrets release-desktop.yml declares, nothing inherited. The fork's
+# macOS certificate goes to the macOS builds only.
 declared = set(desktop[True]["workflow_call"]["secrets"])
+mac_only = {"FORK_MAC_SIGNING_P12", "FORK_MAC_SIGNING_P12_PASSWORD"}
 inherit = [j for j, job in jobs.items() if job.get("secrets") == "inherit"]
 check("no job passes secrets: inherit", not inherit, ", ".join(inherit))
 wrong = []
 for job_id, job in jobs.items():
     if job.get("uses") == "./.github/workflows/release-desktop.yml":
         passed = job.get("secrets")
-        if not isinstance(passed, dict) or set(passed) != declared or any(
+        expected = declared if (job.get("with") or {}).get("platform") == "mac" else declared - mac_only
+        if not isinstance(passed, dict) or set(passed) != expected or any(
             v != "${{ secrets.%s }}" % k for k, v in passed.items()
         ):
             wrong.append(job_id)
-check("release-desktop.yml gets exactly the secrets it declares", not wrong, ", ".join(wrong))
+check("release-desktop.yml gets exactly the secrets it declares", mac_only <= declared and not wrong, ", ".join(wrong))
 check("FORK_PUSH_TOKEN appears nowhere", "FORK_PUSH_TOKEN" not in text)
 
 # actions/checkout fails on upstream's gitlinks without .gitmodules once it cleans up credentials;
@@ -174,6 +177,15 @@ check("verify_mac_signature unpacks each macOS zip and dmg and runs codesign --v
       and "macos" in str(verify_mac.get("runs-on", ""))
       and "ditto -x -k" in verify_runs and "hdiutil attach" in verify_runs
       and "codesign --verify --deep --strict" in verify_runs)
+# Once the variable is set, a build that fell back to ad hoc ("# designated => cdhash ...") fails:
+# only the signed form's line is compared, and every app is compared.
+verify_env = [s.get("env", {}) for s in steps(verify_mac) if s.get("id") == "verify"]
+check("verify_mac_signature requires FORK_MAC_DESIGNATED_REQUIREMENT of each app once it is set",
+      verify_env == [{"DESIGNATED_REQUIREMENT": "${{ vars.FORK_MAC_DESIGNATED_REQUIREMENT }}"}]
+      and 'requirements="$(codesign -d -r- "${apps[0]}" 2>&1)"' in verify_runs
+      and "got=\"$(sed -n 's/^designated => //p' <<< \"$requirements\")\"" in verify_runs
+      and 'if [[ "$got" != "$want" ]]; then' in verify_runs
+      and 'if [[ -n "$want" ]]; then' in verify_runs)
 check("verify_mac_signature holds no token and detaches each dmg on any exit",
       verify_mac.get("permissions") == {}
       and "trap 'hdiutil detach \"$mount\" -force" in verify_runs)

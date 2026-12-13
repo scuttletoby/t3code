@@ -20,6 +20,18 @@ review) and stores each finished part under the versions it was made from. After
 the report is the one an uninterrupted run writes. Stale, unknown and surviving cases are separate numbers. Nothing
 uses it until a project adds a config and a step.
 
+### pr-queue: the right way out for an older failed head check or commit status (#1709)
+
+When GitHub kept an up-to-date pull request blocked on an older failed run of a required check, the queue's notice gave
+the wrong way out for two kinds of check. Nothing that merges, holds or is re-run changes:
+
+- A `head_check` that is a plain Actions job (no `head_check_app`) was told that the head gate refuses a re-run. The
+  notice now says to re-run it by hand in Actions or push.
+- A failed commit status with a newer green check run of the same name was told to re-run it in Actions, which has no
+  run for a status. The notice now says to run the project's job that posts it again on the head, or push, and names the
+  status's `https://` page. `notify_command` gets that page as its link only when it is a page of the repository on
+  github.com, else the pull request, as for every notice.
+
 ### pr-queue and head-check: `pin_only.replaces`, the project's own rules a pin bump does not keep (#1776)
 
 A rule of the project's own that matches a changed file keeps its lenses in a pin-only change, so a project with a rule
@@ -114,6 +126,14 @@ repository has no anonymous sync check to make). Otherwise the route step and th
 and the run's jobs take the caller's fallback label ([fleet-route README](actions/fleet-route/README.md), step 3):
 if your step 3 names a self-hosted label (the README example used to), drop the block before moving the pin, or those
 pushes, the upstream sync's code included, run self-hosted.
+
+### pressure-note: a new action for a job's memory pressure numbers (#880)
+
+`pressure-note` runs the release's `.github/scripts/fork-ci-pressure.py` (now in every release commit): `phase: start`
+after the checkout, `phase: end` as the job's last step with `if: always()` and `job-status`. A job that did not
+succeed leaves the numbers as the notice the one automatic re-run reads. It never fails the job: each failure is a
+warning that starts `fork-ci-pressure:`, so the re-run then reads no note of that job. `time-limit` (default 40) must
+be the re-run config's `probe_limit_seconds`. Nothing changes for a project that does not use it.
 
 ### root-cause: a new action for bug-fix pull request bodies (#864)
 
