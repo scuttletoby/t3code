@@ -68,7 +68,14 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       depends on where the tool was started) or GIT_COMMITTER_NAME/EMAIL, passed to git explicitly, never
       guessed: with no email, nothing is committed (an error, below). None of the caller's GIT_* variables reaches
       git (every one is unset; git sees only the ones the tool sets; the push authenticates with the credential
-      helpers of the host's config). CI runs again on the push. Its replay is never
+      helpers of the host's config). CI runs again on the push, so a timer run asks the run cap first (RUN_CAP,
+      #1858): before its first push, two small runs-list calls count the runs the repository started (every
+      workflow, every event) in the last 10 minutes and the last hour. It pushes only while both stay under
+      `runCap.maxRunsPer10Minutes` (20) and `runCap.maxRunsPerHour` (100), each push of its own counted as
+      RUNS_PER_PUSH runs. The other PRs are held for a later run, the one held longest first. A PR held
+      `runCap.maxHoldMinutes` (30) is pushed although the cap is reached, one such PR a run and only when the run
+      pushed nothing else. A failed count holds like a reached cap, with the same longest hold. `--pr` never asks
+      the cap (a merge waits for it); its runs show in the next count. Its replay is never
       used (not pushed, and a writer item gets the "do not replay" brief, also when it does not merge cleanly):
       no tag covers the PR's fork point (the base from main is an old upstream point under some tag's series,
       or there is no tag at all; the base from a tag is on main too), or one of the PR's own commits (on its
@@ -88,7 +95,8 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       markers. Our queued item whose PR is closed, merged or MERGEABLE is moved to `<cancelledDir>` (under the
       lock) and its record dropped; while any of ours waits in the queue, each run reads the PR list for that;
  3. marks the catch-up done when no PR is still to try (GitHub says UNKNOWN, a writer works on it, its head moved
-    or its push was refused), or after `pendingHours`.
+    or its push was refused), or after `pendingHours`; a PR still to try that the run cap holds, or first held
+    less than `pendingHours` ago, keeps it pending past that.
 `catch-up-rebase --pr N` does step 2 for one PR now, with no catch-up needed (for the conveyor or by hand). On a
 PR GitHub calls MERGEABLE it acts only when the head carries an old series (a writer merged the rewritten main
 into the old branch): with the current main in it, it becomes one commit on main with the same tree; after an
@@ -97,7 +105,8 @@ replay that conflicts queues a writer marked `keepWhenMergeable`, which the time
 conflicts" (it does once the PR's head moved: nothing else would replace it). It
 exits 0 when something was done now (pushed, queued, or a record of its head written) and 3 when nothing was
 (not open, left alone, not CONFLICTING, a writer works on it, tried again later, another run holds the lock, or
-already handled for this head and this main: logged "nothing done").
+already handled for this head and this main: logged "nothing done"; the last log line goes to stderr too).
+`catch-up-rebase --status` prints the run cap, the PRs it holds and the pending catch-ups, from the state file alone.
 `--dry-run` logs what it would do and writes, pushes and posts nothing (nor works out the content check's paths,
 whose rename diff fetches blobs: a dry run never gets that far).
 
@@ -121,6 +130,12 @@ state):
   item and before the state write, the next run finds the item and records it; killed after cancelling an older
   item and before queueing the new one, the next run queues it. A killed clone or fetch is fetched again; a
   clone that git cannot read is moved aside and cloned again; a series cache file is written atomically.
+- The run cap: the counts are never kept, each run counts again. `held.<n>.since` is when the cap first held PR n
+  (kept when its head moves, dropped once it is pushed, handled, closed or no longer conflicts), written at once,
+  so a run that stops half-way loses no waiting time; a missing or unreadable time, or one in the future, starts
+  the hold now. `runCap` is the last run's line for `--status`. A state without them (from before) holds nothing; a
+  config without `runCap`, or without one of its keys, gets the defaults; an empty run list is full room; a failed
+  count (GitHub down, an answer without a number) holds, says so in the line, and is asked again next run.
 - A PR that already merged main: its head has main. Ours (a run stopped after the push) is recorded; one that
   carries an old series is replaced by one commit on main with its own tree (when CONFLICTING, or by `--pr`);
   otherwise "has main", nothing done. A PR on an older backup or fork-follow tip than the newest: every tag is a
@@ -137,7 +152,7 @@ state):
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
-import sys, tempfile, time
+import sys, tempfile, time, urllib.parse
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
@@ -155,6 +170,12 @@ SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
 LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
 FILLER_LOCK_WAIT_S = 30   # the filler holds filler.lock for most of a busy minute: wait this long for it
+# The run cap (#1858): a timer run pushes only while the repository has started fewer runs than these, counted over
+# every workflow and event (GitHub blocked the whole fork's Actions for its compute, not one workflow's). The names,
+# defaults and bounds are those of schedule-kick's `heads` (#1909); a PR held maxHoldMinutes is pushed anyway.
+RUN_CAP = {'maxRunsPer10Minutes': 20, 'maxRunsPerHour': 100, 'maxHoldMinutes': 30}
+RUN_CAP_MOST = {'maxRunsPer10Minutes': 100, 'maxRunsPerHour': 100, 'maxHoldMinutes': 24 * 60}
+RUNS_PER_PUSH = 5    # what one push adds to the counts of its own run: a push to a PR starts 4 to 5 runs here
 DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'landingTagPrefix': 'backup/main-pre-', 'branch': 'main',
             'maxAgeHours': 24, 'pendingHours': 6, 'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6,
             'protectedBranches': ['main']}
@@ -219,6 +240,11 @@ def load_config(path):
         return cfg, None
     if not isinstance(cu, dict):
         raise Refused('config: catchUp is not an object')
+    rc = cfg.get('runCap')
+    if rc is not None and not (isinstance(rc, dict) and all(
+            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k] for k, v in rc.items())):
+        raise Refused('config: "runCap" may hold only whole numbers: ' +
+                      ', '.join(f'"{k}" (1 to {most})' for k, most in RUN_CAP_MOST.items()))
     cu = {**DEFAULTS, **cu}
     for key in ('stateDir', 'queueDir', 'repo'):
         if not isinstance(cfg.get(key), str) or not cfg[key]:
@@ -269,9 +295,16 @@ class Tool:
         self._live = {}
         self._briefs = {}
         self._user_cfg = None
+        self.cap = {**RUN_CAP, **(cfg.get('runCap') or {})}
+        self._runs = None   # the repository's [runs in the last 10 minutes, in the last hour], or why not counted
+        self._pushes = 0    # this run's pushes: RUNS_PER_PUSH runs each on top of _runs
+        self.only_pr = None
+        self._held = {}     # PR number -> since when the run cap holds it, for the PRs held in this run
+        self.last_log = ''
 
     # --- small helpers -------------------------------------------------------------------------------
     def log(self, msg):
+        self.last_log = msg
         line = f'{iso(self.now)} catch-up: {"(dry run) " if self.dry else ""}{msg}'
         if self.out is not None:
             self.out.append(line)
@@ -888,8 +921,85 @@ class Tool:
                     return 'retry'
             return act()
 
+    def run_count(self, minutes):
+        """GitHub's total_count of the repository's runs (every workflow, every event) created in the last `minutes`."""
+        query = urllib.parse.urlencode({'created': f'>={iso(self.now - datetime.timedelta(minutes=minutes))}',
+                                        'per_page': 1})
+        total = self.gh(['api', f'repos/{self.repo}/actions/runs?{query}', '--jq', '.total_count'])
+        if type(total) is not int or total < 0:
+            raise RuntimeError('an answer without total_count')
+        return total
+
+    def run_cap_reached(self):
+        """Whether the cap leaves no room for a push now. Counted once a run, at its first push; a failed count is
+        no room."""
+        if self._runs is None:
+            try:
+                self._runs = [self.run_count(m) for m in (10, 60)]
+            except (RuntimeError, ValueError) as e:
+                self._runs = ' '.join(str(e).split())[:200]
+        return isinstance(self._runs, str) or any(
+            got + self._pushes * RUNS_PER_PUSH >= self.cap[key]
+            for got, key in zip(self._runs, ('maxRunsPer10Minutes', 'maxRunsPerHour')))
+
+    def run_cap_text(self):
+        if isinstance(self._runs, str):
+            return f'(its runs could not be counted: {self._runs})'
+        own = f'; plus {self._pushes} push(es) of this run, {RUNS_PER_PUSH} runs each' if self._pushes else ''
+        return (f'({self._runs[0]} runs in the last 10 minutes, at most {self.cap["maxRunsPer10Minutes"]}; '
+                f'{self._runs[1]} in the last hour, at most {self.cap["maxRunsPerHour"]}{own})')
+
+    def held_since(self, st, n):
+        """When the run cap first held PR n (`held` in the state), else None. Unreadable or in the future: now."""
+        held = st.get('held')
+        rec = held.get(str(n)) if isinstance(held, dict) else None
+        if rec is None:
+            return None
+        try:
+            since = datetime.datetime.strptime(rec['since'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+        except (TypeError, KeyError, ValueError):
+            return self.now
+        return min(since, self.now)
+
+    def run_cap_holds(self, st, n):
+        """Whether PR n's push waits for the run cap. One PR a run goes past it: held maxHoldMinutes or more, and the
+        run pushed nothing yet (run() takes the PRs held longest first)."""
+        if not self.run_cap_reached():
+            return False
+        since = self.held_since(st, n)
+        most = self.cap['maxHoldMinutes']
+        if since is not None and not self._pushes and self.now - since >= datetime.timedelta(minutes=most):
+            self.log(f'#{n}: goes although the run cap is reached {self.run_cap_text()}: it was held {most} minutes '
+                     f'or more')
+            return False
+        self._held[n] = since or self.now
+        if not isinstance(st.get('held'), dict):
+            st['held'] = {}
+        st['held'][str(n)] = {'since': iso(self._held[n])}
+        self.save(st)
+        return True
+
+    def note_held(self, st, to_try):
+        """The end of a timer run: `held` keeps the PRs still to try, and one line (the log, `--status`) says what
+        the run cap holds and why."""
+        st['held'] = {str(n): {'since': iso(self.held_since(st, n))} for n in to_try
+                      if self.held_since(st, n) is not None}
+        if not self._held:
+            st.pop('runCap', None)
+            return
+        line = (f'{len(self._held)} PR(s) held by the run cap {self.run_cap_text()}: '
+                f'{" ".join(f"#{n}" for n in self._held)}, the oldest for '
+                f'{int((self.now - min(self._held.values())).total_seconds() // 60)} minutes (after '
+                f'{self.cap["maxHoldMinutes"]} one goes anyway)')
+        st['runCap'] = {'at': iso(self.now), 'line': line}
+        self.log(line)
+
     def locked_push(self, st, pr, main, base, tree, why, own_id, tags, one):
         n = pr['number']
+        if self.only_pr is not None:   # one PR a merge may wait for: never held (its runs show in the next count)
+            self.log(f'#{n}: --pr: its push does not ask the run cap')
+        elif self.run_cap_holds(st, n):   # before the slow content check: a held PR is judged again on a later run
+            return 'retry'
         # The content check's paths (its rename diff fetches blobs) before the lock: the filler waits for nothing.
         # Not for a PR push() refuses as "no own change" first, nor in a dry run (push() stops before the check).
         stray = [] if self.dry or self.no_own_change(pr['headRefOid'], main, tree, tags, one) else \
@@ -931,6 +1041,7 @@ class Tool:
                                f'it has no commit of its own (all are on {self.branch} or on an old series tip)')
         if self.dry:
             self.log(f'#{n}: would push {what} {self.branch} {main[:12]} (own changes from {base[:12]})')
+            self._pushes += 1
             return None
         if not self.committer_email():
             raise NoCommitter('no committer email: user.email is in neither the system nor the global git config '
@@ -979,6 +1090,7 @@ class Tool:
         if r.returncode != 0:
             self.log(f'#{n}: push refused ({(r.stderr or r.stdout).strip()[:200]}); next run reads its head again')
             return 'retry'
+        self._pushes += 1   # it starts runs GitHub's count does not have yet (run_cap_reached)
         return self.record(st, n, {'head': head, 'against': main, 'result': 'pushed', 'commit': commit,
                                    'base': base, 'main': main, 'one': one, 'commented': False, 'at': iso(self.now)},
                            f'#{n}: pushed {commit[:12]} onto {branch} ({what} main {main[:12]}, own changes from '
@@ -1359,7 +1471,20 @@ class Tool:
         hit = sorted(names & set(self.cu.get('skipLabels') or []))
         return f'labelled {hit[0]}' if hit else None
 
+    def status(self):
+        """`--status`: what the state file says, no lock and no GitHub call."""
+        st = self.read_state() or {}
+        cap = self.cap
+        print(f'run cap: a run pushes while {self.repo} started fewer than {cap["maxRunsPer10Minutes"]} runs in '
+              f'10 minutes and {cap["maxRunsPerHour"]} in an hour; a PR is held at most {cap["maxHoldMinutes"]} min')
+        rec = st.get('runCap')
+        print(f'held: {rec.get("line")} (run of {rec.get("at")})' if isinstance(rec, dict) else 'held: none (last run)')
+        pending = sorted(n for n, t in st.get('tags', {}).items() if t.get('state') == 'pending')
+        print(f'pending catch-ups: {", ".join(pending) or "none"}')
+        return 0
+
     def run(self, only_pr=None):
+        self.only_pr = only_pr
         st = self.read_state()
         fresh = st is None
         st = st or {}
@@ -1391,6 +1516,9 @@ class Tool:
         due = [n for n, rec in sorted((st.get('errors') or {}).items())
                if isinstance(rec, dict) and rec.get('due') and rec.get('reported') is False]
         pending = sorted(n for n, t in st['tags'].items() if t.get('state') == 'pending')
+        if not pending:   # the timer pushes nothing now: no PR waits for the run cap
+            for key in ('held', 'runCap'):
+                changed = st.pop(key, None) is not None or changed
         if only_pr is None and not pending and not self.own_queued() and not due:
             if changed:
                 self.save(st)
@@ -1412,7 +1540,8 @@ class Tool:
         handled = False
         why = (f'{self.branch} was rewritten onto a new base (catch-up {", ".join(pending)})' if pending else
                f'{self.branch} moved')
-        for pr in prs:
+        # The PRs the run cap held longest first, so no other PR takes the room one of them waits for.
+        for pr in sorted(prs, key=lambda p: (self.held_since(st, p['number']) or self.now, p['number'])):
             if only_pr is not None and pr['number'] != only_pr:
                 continue
             skip = self.skip_reason(pr)
@@ -1422,6 +1551,8 @@ class Tool:
                 continue
             m = pr.get('mergeable')
             if m == 'UNKNOWN':
+                if only_pr is not None:
+                    self.log(f'#{only_pr}: GitHub calls it UNKNOWN: nothing done, try again')
                 unknown.append(pr['number'])
                 continue
             if m != 'CONFLICTING' and (only_pr is None or m != 'MERGEABLE'):
@@ -1451,12 +1582,20 @@ class Tool:
                 handled = True
         if only_pr is not None and not any(p['number'] == only_pr for p in prs):
             self.log(f'#{only_pr}: not an open PR on {self.branch}')
+        if only_pr is None:
+            self.note_held(st, unknown)
+        elif only_pr not in unknown and isinstance(st.get('held'), dict):
+            st['held'].pop(str(only_pr), None)
+        # A PR the run cap holds, or held within pendingHours, is not given up with the catch-up: the cap delayed it.
+        since = [self.held_since(st, u) for u in unknown]
+        delayed = bool(self._held) or any(
+            t is not None and (self.now - t).total_seconds() / 3600 <= self.cu['pendingHours'] for t in since)
         for name in pending if only_pr is None else []:   # one PR by hand says nothing about the others
             t = st['tags'][name]
             seen = datetime.datetime.strptime(t['seenAt'], '%Y-%m-%dT%H:%M:%SZ').replace(
                 tzinfo=datetime.timezone.utc)
             late = (self.now - seen).total_seconds() / 3600 > self.cu['pendingHours']
-            if unknown and not late:
+            if unknown and (not late or delayed):
                 continue
             t['state'] = 'done'
             t['doneAt'] = iso(self.now)
@@ -1474,6 +1613,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--config', default=os.environ.get('SLOT_FILLER_CONFIG', '~/.config/slot-filler/config.json'))
     ap.add_argument('--pr', type=int, help='handle this one PR now (no catch-up needed)')
+    ap.add_argument('--status', action='store_true', help='print what the run cap holds and the pending catch-ups')
     ap.add_argument('--dry-run', action='store_true', help='log only: no state, push, comment or queue item')
     a = ap.parse_args(argv)
     try:
@@ -1485,6 +1625,12 @@ def main(argv=None):
         print('catch-up-rebase: off (no catchUp block, or enabled: false)')
         return 0
     tool = Tool(cfg, cu, dry=a.dry_run)
+    if a.status:
+        try:
+            return tool.status()
+        except Refused as e:
+            print(f'catch-up-rebase: refused: {e}', file=sys.stderr)
+            return 1
     os.makedirs(tool.state_dir, exist_ok=True)
     with open(os.path.join(tool.state_dir, 'catch-up.lock'), 'w') as lock:
         try:
@@ -1495,7 +1641,10 @@ def main(argv=None):
                 return SKIPPED
             return 0
         try:
-            return tool.run(only_pr=a.pr)
+            code = tool.run(only_pr=a.pr)
+            if code == SKIPPED:   # why nothing was done: the caller sees the output, not the filler's log
+                print(f'catch-up-rebase: {tool.last_log}', file=sys.stderr)
+            return code
         except Refused as e:
             why = f'refused: {e}'
         except (RuntimeError, subprocess.SubprocessError, OSError) as e:
