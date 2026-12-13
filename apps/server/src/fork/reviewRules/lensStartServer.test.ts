@@ -219,13 +219,25 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           undefined,
           setup,
         ).server;
-        const world = yield* worldOf(built).pipe(
-          Effect.provide(
-            Logger.layer([Logger.make(({ message }) => logged.push(message))], {
-              mergeWithExisting: false,
-            }),
-          ),
-        );
+        const ciAsked: Array<unknown> = [];
+        const world = yield* built
+          .worldFor({
+            threadId: THREAD,
+            projectId: PROJECT,
+            start: () => Effect.succeed({ type: "refused", code: "x", message: "unused" }),
+            waitForCi: (ask) => {
+              ciAsked.push(ask);
+              return Effect.succeed({ type: "waiting", waitId: "w_aaaaaaaaaa" });
+            },
+          })
+          .pipe(
+            Effect.provide(
+              Logger.layer([Logger.make(({ message }) => logged.push(message))], {
+                mergeWithExisting: false,
+              }),
+            ),
+          );
+        yield* world.waitForCi!({ number: 7, head: HEAD, checks: ["ci-result"] });
         yield* world.checkout(HEAD);
         const gitAsked = asked.some((call) => call[0] === "git");
         const started: Array<unknown> = [];
@@ -239,7 +251,7 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           },
           { pr: 7 },
         );
-        return { world, gitAsked, lensStart, started, log: JSON.stringify(logged), built };
+        return { world, gitAsked, ciAsked, lensStart, started, log: JSON.stringify(logged), built };
       });
 
     it.effect(
@@ -276,6 +288,8 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
       Effect.gen(function* () {
         const found = yield* lookup({ settings: projectRepo("OWNER/Repo") });
         assert.deepStrictEqual([found.world.repo, found.gitAsked], ["owner/repo", true]);
+        // The CI wait reads the remote itself.
+        assert.deepStrictEqual(found.ciAsked, [{ number: 7, head: HEAD, checks: ["ci-result"] }]);
       }),
     );
 
@@ -286,6 +300,16 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
           settings: projectRepo("code-owner/code"),
         });
         assert.deepStrictEqual([found.world.repo, found.gitAsked], ["code-owner/code", false]);
+        // No remote to give the CI wait its pull request: the repo and its host are named.
+        assert.deepStrictEqual(found.ciAsked, [
+          {
+            number: 7,
+            head: HEAD,
+            checks: ["ci-result"],
+            repository: "code-owner/code",
+            host: "github.com",
+          },
+        ]);
       }),
     );
 
