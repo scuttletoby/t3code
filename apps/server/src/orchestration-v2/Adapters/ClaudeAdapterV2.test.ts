@@ -5239,6 +5239,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.deepStrictEqual((yield* opened()).env, {
             PATH: "/usr/bin",
             CLAUDE_CODE_ENABLE_CFC: "1",
+            CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1", // Fork: claudeModelDowngrade turns it off
           });
           assert.deepStrictEqual(sharedEnvironment, { PATH: "/usr/bin" });
           assert.isUndefined((yield* opened({ browserAccess: false })).env?.CLAUDE_CODE_ENABLE_CFC);
