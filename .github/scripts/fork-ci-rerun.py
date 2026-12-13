@@ -35,7 +35,9 @@ THE rules, in one place (the facts, patterns and numbers are CONFIG's, .github/f
   seconds fit the runner's own times of the probe's start and end steps (a note printed earlier cannot know them).
   One failed job without a sign (a test failure, no note, a garbled note, two notes) leaves the run red: fail
   closed. GitHub's "canceled by" (signs.cancelled_by) on any failed job leaves it red: a person's cancel stands.
-  A run whose branch has moved on, or is gone, is not re-run.
+  A run whose branch has moved on, or is gone, is not re-run. Nor is a pull request run with a newer run of the workflow
+  on the same commit that is queued, running or ran a job (#1858): its re-run would join the pull request's concurrency
+  group and cancel that run (the fork:merge-ready label's full run), or put a cheap-tier result over it.
 - With CONFIG skip_when (fleet mode), a run that qualifies is only reported, once.
 Visible and durable: every re-run (and every fleet-mode report) is first a comment on one tracking issue (CONFIG
 notice: opened once, by github-actions, then a comment per re-run with the run, the signs and the numbers), then a
@@ -100,8 +102,8 @@ def check_config(cfg):
     out = []
     if not isinstance(cfg, dict):
         return ['not a JSON object']
-    known = {'_doc', 'trust', 'workflow', 'followers', 'list_hours', 'catch_up_minutes', 'window_hours', 'skip_when',
-             'hosted_runner_groups', 'probe_start_step', 'probe_end_step', 'limit_slack_seconds',
+    known = {'_doc', 'trust', 'workflow', 'followers', 'full_run_job', 'list_hours', 'catch_up_minutes', 'window_hours',
+             'skip_when', 'hosted_runner_groups', 'probe_start_step', 'probe_end_step', 'limit_slack_seconds',
              'note_slack_seconds', 'annotation_cap', 'probe_limit_seconds', 'signs', 'stalled', 'memory_full',
              'notice'}
     out += [f'unknown key {k!r}' for k in sorted(set(cfg) - known)]
@@ -112,6 +114,8 @@ def check_config(cfg):
         out.append('workflow must be a workflow file name')
     if not names(cfg.get('followers'), empty=True):
         out.append('followers must be a list of job names')
+    if not (isinstance(cfg.get('full_run_job'), str) and cfg['full_run_job']):
+        out.append('full_run_job must be the name of the job only a full run has')
     for key in ('list_hours', 'catch_up_minutes', 'window_hours', 'limit_slack_seconds', 'note_slack_seconds',
                 'annotation_cap', 'probe_limit_seconds'):
         if not number(cfg.get(key)) or cfg[key] <= 0:
@@ -560,6 +564,33 @@ def current(gh, run):
     return (branch.get('commit') or {}).get('sha') == run.get('head_sha')
 
 
+def full_run(cfg, jobs):
+    """Did this run run the full tier? Only a full run has a job named cfg['full_run_job'] (#1858)."""
+    return any(j.get('name') == cfg['full_run_job'] for j in jobs)
+
+
+def newer_run(cfg, gh, run, jobs):
+    """A pull request run's newer run of the workflow on the same commit that its re-run would cancel (same concurrency
+    group: queued or running) or put an older kind of result over (a cheap-tier run over the label's full run, #1858):
+    'run <id> (<state>)' or None. `jobs`: the run's own. A newer run whose jobs all skipped (a `labeled` run for another
+    label) ran nothing and does not count, nor does a completed cheap run after a full one: the full run's re-run
+    cancels nothing and reports the stronger result (else that red full run would stay red until a re-label)."""
+    if run.get('event') != 'pull_request':
+        return None
+    rid, sha = int(run['id']), urllib.parse.quote(str(run.get('head_sha') or ''), safe='')
+    full = full_run(cfg, jobs)
+    for r in gh.pages(f'actions/workflows/{cfg["workflow"]}/runs?event=pull_request&head_sha={sha}', 'workflow_runs'):
+        if int(r.get('id') or 0) <= rid:
+            continue
+        if r.get('status') != 'completed':
+            return f'run {r["id"]} ({r.get("status")})'
+        ran = [j for j in gh.pages(f'actions/runs/{int(r["id"])}/jobs?filter=latest', 'jobs')
+               if j.get('conclusion') != 'skipped']
+        if ran and (full_run(cfg, ran) or not full):
+            return f'run {r["id"]} ({r.get("conclusion")})'
+    return None
+
+
 def decide(cfg, gh, run, env):
     """('quiet', None) for a run that is no candidate, ('leave', why), ('report', evidence) or ('rerun', evidence)."""
     rid, attempt = int(run['id']), int(run.get('run_attempt') or 1)
@@ -588,6 +619,10 @@ def decide(cfg, gh, run, env):
         evidence.append(f'{j.get("name")} ({j.get("conclusion")}): {sign}: {why}')
     if not current(gh, run):
         return 'leave', f'{run.get("head_branch")!r} has moved on or is gone; it qualified: ' + ' | '.join(evidence)
+    newer = newer_run(cfg, gh, run, jobs)
+    if newer:
+        return 'leave', (f'{newer} is newer on the same commit: a re-run would cancel it or report over it; it '
+                         'qualified: ' + ' | '.join(evidence))
     skip = cfg['skip_when']
     if (env.get(skip['variable']) or '').strip() in skip['is']:
         return 'report', ' | '.join(evidence)
@@ -713,14 +748,20 @@ def quoted(text):
             .replace('<', '&lt;').replace('>', '&gt;'))
 
 
-def rerun(gh, run, record):
+def rerun(gh, run, record, newer=lambda: None):
     """GitHub's own re-run of failed jobs (and the jobs after them), once: (True, how) when this pass asked for it.
-    record() writes the durable notice first, so a reply lost after GitHub took the request still leaves the why."""
+    record() writes the durable notice first, so a reply lost after GitHub took the request still leaves the why.
+    newer() is asked again right before the request: a run started since the decision (fork:merge-ready added
+    meanwhile, #1858) would be cancelled by the re-run, so the run is left (its notice says a missing attempt means the
+    request did not go through)."""
     rid, attempt = int(run['id']), int(run.get('run_attempt') or 1)
     fresh = gh.call(f'actions/runs/{rid}')
     if int(fresh.get('run_attempt') or 1) != attempt or fresh.get('status') != 'completed':
         return False, f'already re-run or running again (attempt {fresh.get("run_attempt")}, {fresh.get("status")})'
     record()
+    started = newer()
+    if started:
+        return False, f'left red: {started} started on the same commit since the decision; a re-run would cancel it'
     try:
         gh.call(f'actions/runs/{rid}/rerun-failed-jobs', method='POST')
     except urllib.error.HTTPError as e:
@@ -787,7 +828,8 @@ def sweep(cfg, env, gh, now=time.time, run_id=None, out=None):
             def record():
                 if not notice.has(rid, attempt, 'rerun'):
                     notice.add(run, 'rerun', text)
-            done, how = rerun(gh, run, record)
+            done, how = rerun(gh, run, record, lambda: newer_run(
+                cfg, gh, run, gh.pages(f'actions/runs/{int(run["id"])}/jobs?filter=latest', 'jobs')))
             if done:
                 asked += 1
                 say(f'::warning title=fork-ci re-run::{where} re-run once ({how}, {notice.where()}), '
