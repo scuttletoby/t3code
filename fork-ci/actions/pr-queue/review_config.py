@@ -54,7 +54,13 @@ KEYS = ('version', 'mode', 'rules', 'lenses', 'min_lenses', 'rounds', 'findings'
 # pin_only.replaces (optional, issue #1776): names of the consumer's own rules (a `.github/**` rule) whose lenses the
 # pin_only lenses replace too, only in a change already proven pin-only. Every other change, the weight and what counts
 # as pin-only stay as they are. Left out or []: every rule of the consumer's own keeps its lenses.
-OPTIONAL = ('override_authors', 'pin_only')
+# small_change (owner decision, issue #1966 A): {"max_lines": N}. A change of at most N changed lines (added plus
+# deleted, git diff --numstat from the merge base) whose every path counts only for rules that are not critical and
+# that touches no built-in protected path needs no lens (review_judge.small_problem says what counts). A binary file,
+# a line count the caller could not read or a critical rule hit leaves the path judgement. Left out: no such class.
+OPTIONAL = ('override_authors', 'pin_only', 'small_change')
+SMALL_KEYS = ('max_lines',)
+MAX_SMALL_LINES = 10000
 PIN_ONLY_KEYS = ('lenses', 'links', 'replaces')
 MAX_PIN_LINKS = 20   # globs in pin_only.links
 LOGIN_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}')
@@ -120,6 +126,7 @@ class ReviewRules:
     pin_only: 'tuple | None' = None   # the pin-only class's lens names; None: no such class (the key is left out)
     pin_links: tuple = ()   # pin_only.links: globs of the files whose review-kit links move with the pin
     pin_replaces: tuple = ()   # pin_only.replaces: names of the rules whose lenses a pin-only change does not keep
+    small_lines: 'int | None' = None   # small_change.max_lines; None: no small class (the key is left out)
 
     def lens(self, name):
         return next((x for x in self.lenses if x.name == name), None)
@@ -507,6 +514,7 @@ def parse_review(obj, where='review'):
         pin_only, pin_links = _pin_only(obj['pin_only'], declared, problems)
         if isinstance(obj['pin_only'], dict):
             pin_replaces = _pin_replaces(obj['pin_only'].get('replaces', []), obj.get('rules'), rules, problems)
+    small = _small_change(obj['small_change'], problems) if 'small_change' in obj else None
     # Rule order: refused in enforce (the rules decide), a warning in shadow (they only say what they would have said).
     order = _shadowed(rules)
     warnings = tuple(f'{w}; {SWITCH}' for w in order) if obj.get('mode') == 'shadow' else ()
@@ -516,7 +524,18 @@ def parse_review(obj, where='review'):
         raise ConfigError(f'{where}: ' + '; '.join(problems))
     return ReviewRules(obj['version'], obj['mode'], rules, tuple(Lens(n, p) for n, p in lenses.items()), mins,
                        rounds, obj['findings'], obj['state_line'], warnings, tuple(order), authors, pin_only,
-                       pin_links, pin_replaces)
+                       pin_links, pin_replaces, small)
+
+
+def _small_change(raw, problems):
+    """small_change.max_lines: a whole number 1-MAX_SMALL_LINES, or None (problems named)."""
+    if not _keys(raw, SMALL_KEYS, 'small_change', problems):
+        return None
+    n = raw.get('max_lines')
+    if 'max_lines' in raw and not _int(n, 1, MAX_SMALL_LINES):
+        problems.append(f'small_change.max_lines is {_show(n)}: must be a whole number 1-{MAX_SMALL_LINES}')
+        return None
+    return n if 'max_lines' in raw else None
 
 
 def _pin_only(raw, declared, problems):

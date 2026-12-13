@@ -539,11 +539,35 @@ it.layer(NodeServices.layer)("lens_start's server reads", (it) => {
         }),
       );
       const world = yield* worldOf(yield* server);
-      assert.deepStrictEqual(yield* world.readChanges("main", HEAD), [
-        ["A", "a.ts"],
-        ["R100", "old.ts", "b.ts"],
-        ["M", "c.ts"],
-      ]);
+      const read = yield* world.readChanges("main", HEAD);
+      assert.deepStrictEqual(
+        [...read],
+        [
+          ["A", "a.ts"],
+          ["R100", "old.ts", "b.ts"],
+          ["M", "c.ts"],
+        ],
+      );
+      // No patch on a file (a rename, a binary file): the line count is unknown, so never small.
+      assert.strictEqual(read.lines, null);
+      const patched = (filename: string, additions: number, deletions: number) => ({
+        filename,
+        status: "modified",
+        additions,
+        deletions,
+        patch: "@@",
+      });
+      current.current = compare({ files: [patched("a.ts", 3, 2), patched("b.ts", 10, 0)] });
+      assert.strictEqual((yield* world.readChanges("main", HEAD)).lines, 15);
+      // GitHub counts only a moved file's edits (the gate the whole file), and a submodule move as 2 lines.
+      const submodule = `@@ -1 +1 @@\n-Subproject commit ${"1".repeat(40)}\n+Subproject commit ${"2".repeat(40)}`;
+      for (const hides of [
+        { ...patched("b.ts", 1, 1), status: "renamed", previous_filename: "b.test.ts" },
+        { ...patched("vendor/lib", 1, 1), patch: submodule },
+      ]) {
+        current.current = compare({ files: [patched("a.ts", 3, 2), hides] });
+        assert.strictEqual((yield* world.readChanges("main", HEAD)).lines, null);
+      }
       const many = Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}`, status: "added" }));
       current.current = compare({ files: many });
       assert.include(

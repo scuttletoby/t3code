@@ -278,7 +278,11 @@ class FakeWorld:
 
 
 def green(head=HEAD):
-    return {'state': 'OPEN', 'headRefOid': head, 'checks': [{'id': 2, 'status': 'completed', 'conclusion': 'success'}]}
+    """An open pull request whose CI and body issue check passed on `head`. No head_check run: most projects' merge
+    command judges the head and posts none."""
+    return {'state': 'OPEN', 'headRefOid': head, 'checks': [
+        {'id': 2, 'status': 'completed', 'conclusion': 'success'},
+        {'id': 3, 'name': 'Issues named', 'status': 'completed', 'conclusion': 'success'}]}
 
 
 class Base(unittest.TestCase):
@@ -361,6 +365,90 @@ class Base(unittest.TestCase):
                 with open(p, 'rb') as f:
                     out[p] = (f.read(), st.st_mtime_ns)
         return out
+
+
+class DispatchCheck(Base):
+    """fork issue #888 (review and context): one check before a lens or writer starts and before the ready label;
+    each refusal is said once to the parent, never only logged."""
+
+    def told(self):
+        return [text for _, _, text in self.w.api.notified]
+
+    def test_a_lens_on_a_merged_or_closed_pull_request_never_starts(self):   # no retro lens
+        self.w.prs = {5: dict(green(), state='MERGED'), 6: dict(green(), state='CLOSED')}
+        self.item('lens-5', kind='lens', pr=5)
+        self.item('lens-6', kind='lens', prs=[6], readyWhen={'type': 'pr-merged', 'pr': 5})
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.told()), 2, self.told())   # once each, not every run
+        self.assertIn('PR #5 is merged: a lens never reads a merged or closed pull request', self.told()[0])
+        self.assertIn('PR #6 is closed', self.told()[1])
+
+    def test_a_writer_waiting_for_a_merge_is_no_retro_lens(self):   # its readyWhen PR is not one it is for
+        self.w.prs = {5: dict(green(), state='MERGED')}
+        self.item('w1', readyWhen={'type': 'pr-merged', 'pr': 5})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_lens_waits_while_the_body_issue_check_fails_on_the_head(self):
+        self.cfg['dispatchCheck'] = {'repos': {'Example/App': {'issueCheck': 'Issues named'}}}   # case ignored
+        self.w.prs = {5: green()}
+        self.w.prs[5]['checks'][1]['conclusion'] = 'failure'
+        self.item('lens-5', kind='lens', pr=5)
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.told()), 1, self.told())
+        self.assertIn("Issues named is failure on a1b2c3d: the gate refuses that head", self.told()[0])
+        self.w.prs[5]['checks'][1]['conclusion'] = 'success'   # the body is fixed: it starts by itself
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['lens-5'])
+
+    def test_a_lens_or_writer_past_the_round_cap_never_starts(self):
+        self.cfg['dispatchCheck'] = {'roundCap': 2}
+        self.w.prs = {5: green()}
+        self.item('lens-r3', kind='lens', pr=5, round=3)
+        self.item('fix-r3', pr=5, round=3)
+        self.item('lens-r2', kind='lens', pr=5, round=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['lens-r2'])
+        self.assertEqual(sorted(t.split(':')[0] for t in self.told()),
+                         ['[slot filler] not starting fix-r3', '[slot filler] not starting lens-r3'])
+        self.assertIn('round 3, past the round cap 2', self.told()[0])
+        self.cfg['dispatchCheck'] = {'roundCap': 2, 'repos': {'example/app': {'roundCap': 3}}}   # its own rounds.max
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-r3', 'lens-r2', 'lens-r3'])
+
+    def test_no_check_name_or_round_cap_of_one_project_applies_to_another(self):
+        # Check names and rounds.max are project facts: none by default, and a repos entry is that repository's only.
+        self.w.prs = {5: green()}
+        self.w.prs[5]['checks'][1]['conclusion'] = 'failure'
+        self.cfg['dispatchCheck'] = {'repos': {'example/other': {'issueCheck': 'Issues named', 'roundCap': 2}}}
+        self.item('lens-r3', kind='lens', pr=5, round=3)
+        self.item('fix-r3', pr=5, round=3)
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.told()), (['fix-r3', 'lens-r3'], []))
+
+    def test_a_lens_starts_with_its_role_profile_and_is_told_not_to_run_tests(self):
+        self.cfg['roleProfiles'] = {'lens': 'review-readonly'}
+        self.w.prs = {5: green()}
+        self.item('lens-5', kind='lens', pr=5)
+        self.item('w1')
+        self.run_filler()
+        by_id = {b['task']['title']: b['task'] for b in self.w.api.starts}
+        self.assertEqual(by_id['Task lens-5'].get('narrowMcpProfile'), 'review-readonly')
+        self.assertIn(sf.LENS_NO_TESTS, by_id['Task lens-5']['task'])
+        self.assertNotIn('narrowMcpProfile', by_id['Task w1'])   # a writer keeps its tools
+        self.assertNotIn(sf.LENS_NO_TESTS, by_id['Task w1']['task'])
+
+    def test_a_bad_dispatch_check_or_role_profile_config_is_refused(self):
+        for key, value in (('dispatchCheck', {'roundCap': 0}), ('dispatchCheck', {'issues': 'x'}),
+                           ('roleProfiles', {'lens': ''}), ('roleProfiles', {'reviewer': 'x'})):
+            with self.subTest(key=key, value=value):
+                path = self.write('cfg.json', json.dumps(dict(self.cfg, **{key: value})))
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(path)
 
 
 class SlotCounting(Base):
@@ -1507,7 +1595,7 @@ class ReadyWhen(Base):
         self.item('l2', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1', 'l2', 'w1'])
-        # one pr view, one check-runs read (and the run cap's one count, as the writer is ready)
+        # one pr view and one CI read: no issue check is named (and the run cap's one count, as the writer is ready)
         self.assertEqual(len([c for c in self.w.gh_calls if '/actions/runs?' not in c[1]]), 2)
 
 
@@ -3123,6 +3211,14 @@ class Lenses(Base):
                                               'lens-7-security-a1b2c3d', 'lens-7-security-bbbbbbb'])
         self.assertTrue(any('not rendering lens-7-code-ccccccc: 2 rounds' in l for l in self.log_lines()))
 
+    def test_an_entrys_own_max_rounds_wins_over_the_round_cap(self):
+        self.cfg['dispatchCheck'] = {'roundCap': 2}
+        self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}], 'maxRounds': 3}))
+        for h in (HEAD, HEAD2, HEAD3):
+            self.w.prs[7] = green(h)
+            self.run_filler()
+        self.assertEqual(self.started_ids(), ['lens-7-code-a1b2c3d', 'lens-7-code-bbbbbbb', 'lens-7-code-ccccccc'])
+
     def test_a_broken_watch_file_or_missing_rules_is_refused(self):
         self.write('queue/lens-watch/bad.json', '{"pr": "seven"}')
         os.remove(self.rules)
@@ -3954,6 +4050,53 @@ class Autostep(Base):
         self.at(10)
         self.run_filler()
         self.assertEqual(len(self.w.api.steps_calls), 2)
+        self.assertEqual(len(self.label_calls()), 1)
+
+    def test_no_label_until_the_gate_head_check_passed_on_the_head(self):   # #888: lens reads at the current head
+        self.cfg['dispatchCheck'] = {'headCheck': 'head_check'}
+        self.w.prs[7] = green()
+        self.w.prs[7]['checks'].append({'id': 4, 'name': 'head_check', 'status': 'completed', 'conclusion': 'failure'})
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'lens round 1 clean on this head'})]
+        self.run_filler()
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(self.label_calls(), [])
+        told = lambda: [text for _, rid, text in self.w.api.notified if rid.startswith('label:')]   # noqa: E731
+        self.assertEqual(len(told()), 1, told())   # once per head, not every sweep
+        self.assertIn('PR #7 not labelled fork:merge-ready on a1b2c3d: head_check is failure', told()[0])
+        self.w.prs[7]['checks'][2]['status'] = 'in_progress'   # a run still going only waits, untold
+        self.at(20)
+        self.run_filler()
+        self.assertEqual((self.label_calls(), len(told())), ([], 1))
+        self.w.prs[7]['checks'][2].update(status='completed', conclusion='success')
+        self.at(30)
+        self.run_filler()
+        self.assertEqual(len(self.label_calls()), 1)
+
+    def test_a_check_that_passed_as_github_counts_it_lets_the_label_on(self):   # one rule with the lens start
+        self.cfg['dispatchCheck'] = {'issueCheck': 'Issues named'}
+        self.w.prs[7] = green()
+        self.w.prs[7]['checks'][1]['conclusion'] = 'skipped'
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'})]
+        self.run_filler()
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(len(self.label_calls()), 1)
+
+    def test_a_label_waiting_for_a_check_nobody_posts_is_told_once_then_goes_on(self):   # never blocked silently
+        self.w.prs[7] = green()
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'})]
+        self.cfg['dispatchCheck'] = {'headCheck': 'head_check'}   # named, but this repository posts no such run
+        self.run_filler()
+        self.at(10)
+        self.run_filler()
+        told = [text for _, rid, text in self.w.api.notified if rid.startswith('label:')]
+        self.assertEqual((self.label_calls(), len(told)), ([], 1), told)
+        self.assertIn('head_check has no run on a1b2c3d', told[0])
+        self.assertIn('"dispatchCheck": {"repos": {"example/app": {"headCheck": null}}}', told[0])
+        del self.cfg['dispatchCheck']   # the default does not wait for one
+        self.at(20)
+        self.run_filler()
         self.assertEqual(len(self.label_calls()), 1)
 
     def test_a_label_that_fails_is_tried_again_next_sweep(self):
@@ -5567,6 +5710,42 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'dispatch: a lens never starts on a merged or closed pull request': (
+        "            if p['state'] != 'OPEN':\n                state = str(p['state']).lower()",
+        "            if False:\n                state = str(p['state']).lower()",
+        'DispatchCheck.test_a_lens_on_a_merged_or_closed_pull_request_never_starts'),
+    'dispatch: a lens waits while the body issue check fails': (
+        "and newest.get('conclusion') not in CHECK_PASSED:",
+        "and newest.get('conclusion') == 'never':",
+        'DispatchCheck.test_a_lens_waits_while_the_body_issue_check_fails_on_the_head'),
+    'dispatch: the round cap': (
+        'and not isinstance(rnd, bool) and rnd > cap:', 'and not isinstance(rnd, bool) and rnd > cap + 9:',
+        'DispatchCheck.test_a_lens_or_writer_past_the_round_cap_never_starts'),
+    'dispatch: no label before the gate head check passed': (
+        "for name in (dc['issueCheck'], dc['headCheck']):", 'for name in ():',
+        'Autostep.test_no_label_until_the_gate_head_check_passed_on_the_head'),
+    'dispatch: no head check is waited for unless the config names one': (
+        "'headCheck': None, 'roundCap': None}", "'headCheck': 'head_check', 'roundCap': None}",
+        'Autostep.test_a_clean_lens_on_a_green_mergeable_head_adds_the_ready_label_once'),
+    'dispatch: no issue check or round cap unless the config names one': (
+        "{'issueCheck': None, 'headCheck'", "{'issueCheck': 'Issues named', 'headCheck'",
+        'DispatchCheck.test_no_check_name_or_round_cap_of_one_project_applies_to_another'),
+    'dispatch: a repository\'s own entry wins': (
+        '            out.update(v)', '            pass',
+        'DispatchCheck.test_a_lens_or_writer_past_the_round_cap_never_starts'),
+    'dispatch: a check passed as GitHub counts it lets the label on': (
+        "            if newest.get('conclusion') not in CHECK_PASSED:", "            if newest.get('conclusion') != 'success':",
+        'Autostep.test_a_check_that_passed_as_github_counts_it_lets_the_label_on'),
+    'dispatch: a check with no run is told, never only logged': (
+        "the label goes on by itself once the check passes or is off'), True",
+        "the label goes on by itself once the check passes or is off'), False",
+        'Autostep.test_a_label_waiting_for_a_check_nobody_posts_is_told_once_then_goes_on'),
+    'dispatch: lens-watch maxRounds wins over the round cap': (
+        "if 'maxRounds' not in lw:", 'if True:',
+        'Lenses.test_an_entrys_own_max_rounds_wins_over_the_round_cap'),
+    'dispatch: a lens starts with its role profile': (
+        "task['narrowMcpProfile'] = profile", 'pass',
+        'DispatchCheck.test_a_lens_starts_with_its_role_profile_and_is_told_not_to_run_tests'),
     'run cap: the longest hold ends': (
         "if self.overdue(it['id']) and not self.past_cap_lately():", "if False:",
         'Caps.test_a_writer_held_for_the_longest_hold_starts_anyway_one_every_5_minutes_the_oldest_first'),
@@ -7484,6 +7663,7 @@ class ModelTiers(Base):
                 {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium', 'family': 'claude'},
             ],
         }
+        self.w.prs[42] = green()   # a lens starts only on an open pull request
         self.item('rev-42', kind='lens', jobKind='normal-review', pr=42)
         self.run_filler()
         with open(os.path.join(self.q, 'started', 'rev-42.json'), encoding='utf-8') as f:
@@ -8159,7 +8339,7 @@ class FocusAndAreas(Base):
         self.w.prs[5].update(state='MERGED', files=['src/a'])
         self.lens('l1', 1, priority=9)
         self.lens('l2', 2, readyWhen={'type': 'pr-merged', 'pr': 5})
-        self.lens('several', 2, prs=[2, 5])                          # names two: it runs alone
+        self.lens('several', 2, prs=[1, 2])                          # names two (open ones): it runs alone
         path = self.item('nameless', kind='lens', lens='code', readyWhen={'type': 'pr-merged', 'pr': 5}, area='ci')
         self.assertTrue(path)
         self.run_filler()

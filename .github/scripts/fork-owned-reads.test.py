@@ -101,6 +101,8 @@ NOT_READS = {
     ("apps/server/src/fork/workPanel/gardenerRuns.ts", "fork-kit/machine.json"): "the machine's file, not the repo's",
     ("apps/web/src/components/settings/fork/PlacementSettings.tsx", "fork-kit/placement-facts"):
         "help text that points a person at the example facts commands; no code or test opens the folder",
+    # planReview compares a pull request's changed paths with the gate's pin file names (review_judge.PIN_FILES).
+    ("apps/server/src/fork/reviewRules/plan.ts", ".github/fork-ci.json"): "a name compared, the file is never opened",
 }
 
 

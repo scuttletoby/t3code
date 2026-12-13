@@ -879,6 +879,27 @@ checkout:
   file keeps the project's lens items queued ("waiting <id>: the lens post format file ... is empty; kept") instead
   of starting a lens whose report would not count; its other items start as usual. The format and the lens names
   are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
+- `dispatchCheck` (optional; `false` turns it off): the check before a `lens` or `writer` item starts and before
+  autostep's ready label (fork issue #888). Keys: `issueCheck` (the check run of the pull request body's issue
+  check), `headCheck` and `roundCap` (the merge gate's `rounds.max`); each is off (null) unless the config names it.
+  They are project facts: set them for every repository at the top, or per repository under `"repos":
+  {"owner/name": {...}}` (case ignored; an entry's keys win for that repository only), e.g. `{"repos":
+  {"owner/app": {"issueCheck": "Issues named", "roundCap": 2}}}`. T3's own step already caps rounds by each
+  project's `rounds.max`. A check run passes as GitHub counts a required check (success, neutral or skipped), the
+  same rule before a lens starts and before the label. A lens never starts on a merged or closed pull request (the
+  ones its `pr`, `prs`, readyWhen and autostep mark name; a readyWhen `pr-merged` PR is one it waits for, not one it
+  reads), nor while `issueCheck` failed on the head (it starts by itself once the check passes). A lens or writer
+  whose `round` (an item field; autostep sets it, and lens-watch when its entry has no `maxRounds` of its own) is past
+  `roundCap` never starts. The ready label goes on only when `issueCheck` passed on the head, and `headCheck` too when
+  it is set: name the gate's check run there (`"head_check"`: every required lens read that head, findings and rounds
+  judged by the gate) only in a project that posts one as a check run; where only the merge command judges the head,
+  leave it out. Each refusal is told to the item's parent once (per item and reason, per head for a label), never only
+  logged, and so is a label that waits for a check with no run on the head at all; a check still running, or GitHub
+  unreadable, only waits.
+- `roleProfiles` (optional): `{"<kind>": "<MCP profile name>"}`. Each child of that kind starts with that profile
+  (`narrowMcpProfile` of delegate_task; T3 refuses one wider than the parent's, so it can only take tools away). Set
+  `lens` to a read-only profile (GitHub reads and the repository); writers keep theirs. Every lens task also says
+  that CI runs the tests, so a lens runs no test suite.
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
