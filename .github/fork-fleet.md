@@ -54,11 +54,16 @@ In every mode a job goes only to a pool that holds it: a pool with `job_memory_m
 (the most one job may use there, the launcher's MemoryHigh) never gets a job whose
 `memory_mb` is bigger, or unknown. Such a job takes the next pool with a free slot,
 and when none holds it (in `fleet` mode: the pool that waits does not either), it
-runs GitHub-hosted with a log line. A pool without `job_memory_mb` holds every job.
-`vm`'s is 6656, below the 7372 of `lint` and `build`: they never run there.
-`pc` has none yet. Before `CI_RUNNERS` goes back to `auto`, give it its launcher's
-MemoryHigh: a desk with about 13 GB of memory has about 6 GB there, so `lint` and
-`build` would be slowed on it as they were on `vm`.
+runs GitHub-hosted with a log line. A pool without `job_memory_mb` holds every job,
+and its heartbeat counts its free slots in the biggest job of all (7372): with less
+free than that it reports `free: 0` and gets no job, not even a 4096 MB test job.
+`vm` and `pc` both have 6656, below the 7372 of `lint` and `build`: they never run
+there and run GitHub-hosted. For `vm` it is its measured MemoryHigh. A desk's
+MemoryHigh is at most that too (`desk.jobMemoryHighMb` 6656, or the launcher's
+default: about 6 GB on a desk with about 13 GB, a 6144 MB reserve and one runner
+user, less with more runner users, as `job_limits` divides by them). A desk set up
+with less than a job's `memory_mb` must lower `pc`'s `job_memory_mb` to its own
+MemoryHigh, or that job runs slowed there.
 
 ## The trust rule
 
@@ -91,7 +96,11 @@ follows has the owner as actor and would pass every check above. So
 for the commit it moves `main` to, and moves `main` only when that push
 worked. The rule asks this repository, anonymously
 (`git ls-remote --exit-code`), whether the pushed commit has that tag: if it
-has, or if the answer cannot be read, the run is untrusted. An upstream commit
+has, or if the answer cannot be read, the run is untrusted. Only the
+dispatcher asks again: it reads each run's trust anew on every pass. When
+`route` cannot read the answer, the whole run goes GitHub-hosted, and when the
+gate cannot, it kills the job; neither is tried again.
+An upstream commit
 cannot fake its way past this: only a holder of push rights here (the owner,
 the sync's token) can make a tag in this repository, and nothing in a commit
 (its message, author, files) or upstream (its branches, tags, pull requests)
@@ -287,7 +296,10 @@ Two more things limit what a job can do:
   drop-in, or as systemd's own default (`system.conf`: the first of `/etc`,
   `/run`, `/usr/local/lib` and `/usr/lib`, and every `system.conf.d`) while a
   job unit an older launcher started is still loaded (an endless one of a
-  unit's own fails too). The launcher checks the outcome as well (issues #365,
+  unit's own fails too); and a `DefaultOOMScoreAdjust=` below 0 in those
+  files (a job unit sets no score of its own, and one root sets is also the
+  lowest the job may set, so a job could go below the host's own processes).
+  The launcher checks the outcome as well (issues #365,
   #636): right after `systemd-run` it reads what systemd applies to the unit
   (`systemctl show`): `TimeoutStopUSec` and `TimeoutAbortUSec` at most 5
   minutes, `RuntimeMaxUSec` at most `MAX_SECONDS`, `RuntimeRandomizedExtraUSec`

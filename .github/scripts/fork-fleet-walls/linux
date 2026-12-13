@@ -186,7 +186,7 @@ OOM_DEFAULT = 'DefaultOOMScoreAdjust'
 # The sha256 of the launcher (fork-fleet-launch.sh) these walls ship with, whose start() gives every job unit its own
 # stop timeouts (launcher_shipped). The kit's one pin: fork-fleet-walls/wsl2 reads it from here (issue #365 item 2).
 # A changed launcher must change it (fork-fleet-walls.test.py checks it against the launcher in the repo).
-LAUNCHER_SHA256 = '30be2b5cc9d53cb470485208769bfe8fed73a8cd38d0e9877e906a1c4c1ff183'
+LAUNCHER_SHA256 = 'b1bd7124be6e7777dcd6b6b31bbaf199f1746fff25204975412504f3abe65be9'
 # Where systemd ends a line of a unit file, and what it strips as blank (its WHITESPACE; issue #226).
 UNIT_LINE_END = re.compile(r'\r\n|[\n\r\0]')
 UNIT_BLANKS = ' \t\n\r'

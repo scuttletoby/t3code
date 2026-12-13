@@ -47,6 +47,8 @@ WAITING = next(p for p in CFG['pools'] if p['waits'])['name']
 KEYS = [k for k, _ in ff.job_keys(CFG)]
 MEMORY = {k: j['memory_mb'] for k, j in ff.job_keys(CFG)}
 HELD = [k for k, j in ff.job_keys(CFG) if ff.holds(POOLS[WAITING], j)]   # the jobs route may send the waiting pool
+# CFG with its first pool's job_memory_mb taken out: a pool without one holds every job.
+UNCAPPED = {**CFG, 'pools': [{k: v for k, v in CFG['pools'][0].items() if k != 'job_memory_mb'}, *CFG['pools'][1:]]}
 HOSTED = CFG['hosted']
 NONCE = '0123456789abcdef'
 NEWEST_RUNNER = '2.330.0'
@@ -419,6 +421,15 @@ class Gate(unittest.TestCase):
         self.assertIn('not started by the dispatcher', ff.made_for(env()))
         self.assertIn('attempt 1, not run 5 attempt 2', ff.made_for(env(GITHUB_RUN_ATTEMPT='2', **self.MADE)))
 
+    def test_stop_job_escapes_what_the_runner_would_read_in_its_error_line(self):
+        """Issue #1660 item 3: the runner reads %0A in a ::error:: message as a line break (and %25 as %), so a reason
+        that holds a % (git's stderr in made_by_the_sync's) says it as it is, on one line."""
+        _, log = quiet(ff.stop_job, "cannot be told (git ls-remote exit 128: fatal: 'a%0Ab%25c')",
+                       kill=lambda pid, sig: None, find=lambda: 1, pause=lambda s: None)
+        line, = [x for x in log.splitlines() if x.startswith('::error::')]
+        self.assertIn("fatal: 'a%250Ab%2525c') (.github/fork-fleet.md)", line)
+        self.assertEqual(ff.command_text('100%\r\nx'), '100%25%0D%0Ax')
+
     def test_stop_job_kills_the_worker(self):
         kills = []
         got, log = quiet(ff.stop_job, 'why', kill=lambda pid, sig: kills.append((pid, sig)), find=lambda: 4321,
@@ -583,6 +594,18 @@ class UpstreamSync(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(words, self.call(sha, code, error, stderr)[0])
         self.assertLessEqual(len(self.call(SHA, 128, stderr='x' * 1000)[0]), 300)   # one short line, whatever git says
+
+    def test_the_reason_is_gits_fatal_or_error_line_not_a_warning_before_it(self):
+        """Issue #1660 item 1: real git can say a `warning:` line before the `fatal:` one that tells why it failed."""
+        cases = {'warning, then fatal': ('warning: redirecting to x\nfatal: unable to access x: 401\n',
+                                         'exit 128: fatal: unable to access x: 401)'),
+                 'warning, then error': ('\nwarning: a\n  error: RPC failed\nfatal: later\n',
+                                         'exit 128: error: RPC failed)'),
+                 'only a warning': ('warning: just this\n', 'exit 128: warning: just this)'),
+                 'neither word': ('remote: hello\nsecond\n', 'exit 128: remote: hello)')}
+        for name, (stderr, words) in cases.items():
+            with self.subTest(name):
+                self.assertTrue(self.call(SHA, 128, stderr=stderr)[0].endswith(words))
         for sha in (None, '', SHA[:12], SHA.upper(), SHA + '0', '-' + SHA[1:], f'{SHA[:39]}\n'):
             with self.subTest(sha=sha):
                 why, calls = self.call(sha)
@@ -614,11 +637,11 @@ def beacon(free, at=T0):
 
 
 class Route(unittest.TestCase):
-    def route(self, mode='auto', beacons=None, gates=None, e=None, event=PUSH, now=T0, nonce=NONCE):
+    def route(self, mode='auto', beacons=None, gates=None, e=None, event=PUSH, now=T0, nonce=NONCE, cfg=CFG):
         e = dict(e or env())
         for name, value in (beacons or {}).items():
             e[POOLS[name]['beacon']] = value
-        (got_mode, out), log = quiet(ff.route, CFG, e, event, mode, gates, now=lambda: now, nonce=nonce)
+        (got_mode, out), log = quiet(ff.route, cfg, e, event, mode, gates, now=lambda: now, nonce=nonce)
         return got_mode, out, log
 
     def fleet(self, out):
@@ -676,9 +699,9 @@ class Route(unittest.TestCase):
         gates['build'] = 'true'
         running = [k for k, j in ff.job_keys(CFG) if ff.runs(j, gates)]
         self.assertEqual(running, ['build', 'lint'])   # lint has no gates: it always runs
-        _, out, _ = self.route('fleet', beacons={FIRST: beacon(5)}, gates=gates)
+        _, out, _ = self.route('fleet', beacons={FIRST: beacon(5)}, gates=gates, cfg=UNCAPPED)   # one that holds both
         self.assertEqual(self.fleet(out), {'build': labels(FIRST, 'build'), 'lint': labels(FIRST, 'lint')})
-        _, out, _ = self.route(beacons={FIRST: beacon(2)}, gates=gates)
+        _, out, _ = self.route(beacons={FIRST: beacon(2)}, gates=gates, cfg=UNCAPPED)
         self.assertEqual(self.fleet(out), {'build': labels(FIRST, 'build'), 'lint': labels(FIRST, 'lint')})
 
     def test_untrusted_runs_are_hosted_in_every_mode(self):
@@ -696,6 +719,13 @@ class Route(unittest.TestCase):
                 self.assertEqual(set(out.values()), {HOSTED})
                 self.assertIn(f'::notice::fork-fleet: GitHub-hosted for every job: commit {SYNCED[:12]} was pushed '
                               'by the upstream sync', log)
+
+    def test_an_untrusted_runs_notice_escapes_its_reason(self):
+        """Issue #1660 item 3: the reason goes inside ::notice::, where the runner reads %0A as a line break."""
+        with unittest.mock.patch.object(ff, 'refused', return_value='git said 50%0A done'):
+            _, out, log = self.route('auto', beacons={FIRST: beacon(5)})
+        self.assertEqual(set(out.values()), {HOSTED})
+        self.assertIn('for every job: git said 50%250A done (only trusted runs', log)
 
     def test_each_run_gets_labels_of_its_own_that_the_dispatcher_reads_back(self):
         _, a, _ = self.route('fleet', nonce=None)
@@ -761,11 +791,15 @@ class JobMemory(unittest.TestCase):
         (_, out, _), log = quiet(ff.route_all, cfg, e, PUSH, mode, gates, now=lambda: T0, nonce=NONCE, rerun=got)
         return out, log, got
 
-    def test_the_repository_keeps_lint_and_build_off_the_pool_that_waits(self):
-        """12-05: Lint sat at the waiting pool's MemoryHigh until its timeout cancelled it."""
+    def test_the_repository_keeps_lint_and_build_off_every_fleet_pool_and_test_jobs_on(self):
+        """12-05: Lint sat at the waiting pool's MemoryHigh until its timeout cancelled it. A desk's MemoryHigh is no
+        bigger, and a pool without a cap would count its slots in lint's 7372 MB: a desk with room for a 4096 MB test
+        job would report none free (PR #1990 round 2)."""
         self.assertIsNotNone(self.CAP)
         self.assertEqual(sorted(self.BIG), ['build', 'lint'])
-        self.assertNotIn('job_memory_mb', POOLS[FIRST])   # a pool without one holds every job, as before
+        for pool in CFG['pools']:
+            with self.subTest(pool['name']):
+                self.assertEqual(sorted(k for k, j in ff.job_keys(CFG) if not ff.holds(pool, j)), ['build', 'lint'])
 
     def test_a_job_above_a_pools_job_memory_is_hosted_in_every_mode(self):
         for mode in ('auto', 'fleet'):
@@ -777,8 +811,8 @@ class JobMemory(unittest.TestCase):
                                       rf'{self.CAP} MB')
         out, log, _ = self.route(mode='fleet')   # no free slot anywhere: fleet mode queues only what the pool holds
         self.assertEqual({k: out[k] for k in self.BIG}, {k: HOSTED for k in self.BIG})
-        self.assertIn(f'GitHub-hosted, no fleet pool holds it: build, lint', log)
-        out, _, _ = self.route(beacons={FIRST: beacon(len(KEYS)), SECOND: beacon(len(KEYS))})
+        self.assertIn(f'GitHub-hosted, the pool fleet mode waits on does not hold it: build, lint', log)
+        out, _, _ = self.route(UNCAPPED, beacons={FIRST: beacon(len(KEYS)), SECOND: beacon(len(KEYS))})
         self.assertEqual(out['lint'], labels(FIRST, 'lint'))   # a pool without a cap still takes it
         cfg = {**copy.deepcopy(CFG), 'reruns': WAITING}   # nor may a person's re-run ask for that pool
         _, _, got = self.route(cfg, beacons={SECOND: beacon(1)})
@@ -796,7 +830,7 @@ class JobMemory(unittest.TestCase):
         self.assertEqual(out['lint'], labels(WAITING, 'lint'))
 
     def test_a_missing_memory_mb_or_cap_is_refused_and_never_routed_to_a_capped_pool(self):
-        cfg = copy.deepcopy(CFG)
+        cfg = copy.deepcopy(UNCAPPED)
         lint = next(j for j in cfg['jobs'] if j['job'] == 'lint')
         for name, change in {'missing': lambda: lint.pop('memory_mb', None),
                              'not a number': lambda: lint.__setitem__('memory_mb', '512')}.items():
@@ -1531,6 +1565,13 @@ class Dispatch(unittest.TestCase):
         self.dispatch()
         self.assertEqual(json.loads(self.gh.variables[POOLS[WAITING]['beacon']])['free'], 0)
 
+    def test_a_desk_with_room_for_one_test_job_reports_one_free_slot(self):
+        """PR #1990 round 2: lint and build grew to 7372 MB; a desk counting its slots in them told route 0 with room
+        for 4096 to 7371 MB, where main told 1, and got no job at all."""
+        self.fake[FIRST].memory_ok = lambda mb: mb <= max(MEMORY.values()) - 1
+        self.dispatch()
+        self.assertEqual(json.loads(self.gh.variables[POOLS[FIRST]['beacon']])['free'], 1)
+
     def test_free_counts_how_many_of_the_biggest_job_fit_not_only_whether_one_does(self):
         """Fix 1: a pool with slots for 4 but memory for 2 tells route 2. Route hands a pool up to `free` jobs of a
         run; a job routed there that never fits waits until the watch cancels the run and re-runs it hosted."""
@@ -2072,6 +2113,24 @@ class Launcher(unittest.TestCase):
                     self.assertEqual((int(now), err), (500, ''))
                 # The minimum stays where it was: the job sets its starting score again (an agent's lower one, #1635).
                 self.assertEqual(int(back), start)
+
+    @staticmethod
+    def systemd_would_change(word):
+        """What in an ExecStart word systemd itself expands before the job's bash reads it: ${NAME} (and $NAME as a
+        word of its own), $$ (one $) and % specifiers (%n, %%, ...)."""
+        return re.findall(r'\$\{|\$\$|%|^\$[A-Za-z_][A-Za-z0-9_]*$', word)
+
+    def test_systemd_leaves_the_job_wrapper_as_written(self):
+        """Issue #1665 item 3: the test above runs OOM_RAISE straight in bash, not through systemd-run. systemd expands
+        ${NAME}, $$ and % specifiers in a unit's command words, so a later edit of the wrapper that adds one of them
+        would run something else in a real unit than in that test. Every word start() hands systemd-run after -- that
+        is the launcher's own text holds none."""
+        self.assertEqual(self.systemd_would_change(OOM_RAISE), [])
+        self.assertEqual(self.systemd_would_change('fork-fleet-job'), [])
+        for bad in ('echo "${1}" >/proc/self/oom_score_adj', 'kill -0 $$', 'echo 50%', '$HOME'):
+            with self.subTest(bad):
+                self.assertNotEqual(self.systemd_would_change(bad), [])   # the check sees each kind
+
     def test_start_kills_a_unit_whose_applied_stop_timeouts_are_over_stop_max(self):
         """Issues #365 item 1, #636: start reads what systemd really applies to the unit it just started (a drop-in or a
         default can change what it asked for) and kills the unit, stops it and refuses the start when either stop
