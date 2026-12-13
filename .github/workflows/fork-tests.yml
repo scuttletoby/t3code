@@ -102,6 +102,9 @@ concurrency:
 # never goes green on an outside pull request that nothing tested. A head repository GitHub no
 # longer knows reads as "another fork". Test: fork-contracts.test.py.
 #
+# Each of these conditions (the two too) also needs `github.repository` to be this repository, so a
+# copy of the fork whose owner turns Actions on runs nothing (#1858; rule `home` of the same test).
+#
 # This condition stops only honest pull requests. Under pull_request GitHub runs the pull request's
 # own copy of this file, so an outside pull request can delete the condition, or add a workflow of
 # its own, and its code runs as soon as a maintainer approves the run. The real protection here is
@@ -112,7 +115,7 @@ jobs:
   # Fails on purpose: an outside pull request is not tested here, see above.
   outside_pr:
     name: Outside pull request
-    if: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    if: ${{ github.repository == 'scuttletoby/t3code' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}
@@ -124,7 +127,7 @@ jobs:
 
   changes:
     name: Changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # pull-requests: read for a head run's pull request lookup (the resolve step); actions: read for the run and job
@@ -443,7 +446,7 @@ jobs:
   fleet_watch:
     name: Fleet watch
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.fleet_watch == 'true') }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.fleet_watch == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 125
     permissions:
@@ -470,7 +473,7 @@ jobs:
   # upstream changed since the copy was last recorded.
   workflows:
     name: Workflow lint and upstream drift
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -673,7 +676,7 @@ jobs:
   # is CPU-bound (all tests at once on the runner's cores), so `workflows` took 3 to 6 minutes.
   action_tests:
     name: Fork action and fleet walls tests
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.action_tests != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.action_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -771,7 +774,7 @@ jobs:
   # add a number here; nothing else names them.
   kit_tests:
     name: Fork kit tests
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_tests != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.kit_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     # One job, no shards, since the fork CI cleanup (#1858): the three shards each paid setup for a few minutes of tests.
@@ -867,7 +870,7 @@ jobs:
   # change the machine (users, sudoers, linger), and beside the shards they add no time.
   kit_root_tests:
     name: Fork kit tests as root
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.kit_root_tests != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.kit_root_tests != 'false' && !needs.changes.outputs.tested_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -940,7 +943,7 @@ jobs:
   # head unscanned.
   secrets:
     name: Secret scan
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}
     needs: changes
     uses: ./.github/workflows/fork-secret-scan.yml
     with:
@@ -951,7 +954,7 @@ jobs:
   lint:
     name: Lint
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['lint'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['lint'][0], fromJSON(needs.changes.outputs.runners || '{}')['lint'][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -1143,7 +1146,7 @@ jobs:
   build:
     name: Build and Typecheck
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['build'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['build'][0], fromJSON(needs.changes.outputs.runners || '{}')['build'][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 20
@@ -1367,7 +1370,7 @@ jobs:
   test:
     name: Test ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1609,7 +1612,7 @@ jobs:
   test_web:
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1741,7 +1744,7 @@ jobs:
   test_server:
     name: Test Server ${{ matrix.shard }}
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1946,7 +1949,7 @@ jobs:
   mobile_native_static_analysis:
     name: Mobile Native Static Analysis
     needs: changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.tested_by) }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -1985,7 +1988,7 @@ jobs:
     name: fork-ci-result
     # Runs on every pull request, outside ones too, so that it fails there (its first step; it checks out only for the
     # fork-checks steps, which never run on an outside pull request).
-    if: ${{ always() }}
+    if: ${{ github.repository == 'scuttletoby/t3code' && always() }}
     needs:
       [
         outside_pr,
@@ -2019,7 +2022,7 @@ jobs:
           # A release run (the secret scan may skip: the commit was scanned on its way to main). Not a head
           # run on a pull request's branch: that is the pull request's run, and `secrets` runs there.
           RELEASE_RUN: ${{ inputs.ref != '' && !(inputs.head && github.ref_name != github.event.repository.default_branch) }}
-          OUTSIDE_PR: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+          OUTSIDE_PR: ${{ github.repository == 'scuttletoby/t3code' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           # A jq program: $release is jq's variable, not the shell's.
@@ -2307,7 +2310,7 @@ jobs:
       # a slow fetch fail as a timed-out step, not as a job cancelled before the script's message.
       # The checkout and the base fetch use no token, so this works only in a public repository.
       - name: Checkout
-        if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
         shell: bash
         timeout-minutes: 3
         env:
@@ -2367,13 +2370,13 @@ jobs:
           git checkout -q --detach FETCH_HEAD
 
       - name: Require fork-checks to pass on the head commit
-        if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: ${{ (github.repository == 'scuttletoby/t3code' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          OUTSIDE_PR: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+          OUTSIDE_PR: ${{ github.repository == 'scuttletoby/t3code' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           HEAD_RUN: ${{ inputs.head == true }}
           GITHUB_TOKEN: ${{ github.token }}

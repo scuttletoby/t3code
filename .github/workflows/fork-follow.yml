@@ -84,6 +84,7 @@ jobs:
   # organisation secret. Only whether it is empty reaches the step, never the value.
   guard:
     name: Guard the token
+    if: github.repository == 'scuttletoby/t3code'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -419,6 +420,7 @@ jobs:
     environment: fork-push
     needs: [guard, plan, release]
     if: >-
+      github.repository == 'scuttletoby/t3code' &&
       !cancelled() && needs.plan.result == 'success' &&
       needs.guard.outputs.attempt == github.run_attempt &&
       (needs.plan.outputs.action == 'advance' ||
@@ -565,7 +567,7 @@ jobs:
   report:
     name: Report
     needs: [guard, plan, release, advance]
-    if: always()
+    if: github.repository == 'scuttletoby/t3code' && always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
