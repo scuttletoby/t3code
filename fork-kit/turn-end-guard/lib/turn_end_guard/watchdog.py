@@ -30,9 +30,12 @@ A list not read for LIST_UNREAD seconds, however slow or failing, fails the run 
 `watchdog-lists.json` beside the state keeps both per project, and only a run that reads the list clears them (a
 missing, broken or old file: none).
 
-  run(paths, client=None, now=None, dry_run=False) -> (exit code, [log line])
+T3 not reached (down, a timeout, a 5xx) is never a failed run: the wake is kept as "sending", one line says why, and
+the next run sends it. Every other error fails the run, and main() prints its reason first, whatever it is.
+
+  run(paths, client=None, now=None, dry_run=False, log=None) -> (exit code, [log line])
 """
-import datetime, fcntl, hashlib, json, os, sys, time
+import datetime, fcntl, hashlib, json, os, sys, time, traceback
 
 from . import guard
 
@@ -106,7 +109,8 @@ def settings(cfg, home):
 def read_state(paths, log):
     """The woken ends: {key: {"at", "result"}}. A missing file is empty; a broken one or one of the wrong shape is
     kept beside as watchdog.json.broken and read as empty (a wait end may be woken for again: a repeat, never a
-    silence); one of a newer version raises Unusable and is left as it is."""
+    silence), and an entry without a time is dropped, for the same reason; one of a newer version raises Unusable and
+    is left as it is."""
     path = paths.watchdog()
     try:
         with open(path, encoding='utf-8') as f:
@@ -123,7 +127,7 @@ def read_state(paths, log):
     woken = data.get('woken')
     if not isinstance(woken, dict) or not all(isinstance(v, dict) for v in woken.values()):
         return set_aside(path, 'not this kit\'s shape', log)
-    return woken
+    return {k: v for k, v in woken.items() if dated(v)}
 
 
 def set_aside(path, why, log):
@@ -152,11 +156,14 @@ def read_strikes(paths):
             {k: v for k, v in unread.items() if type(v) in (int, float)} if isinstance(unread, dict) else {})
 
 
+def dated(v):
+    return isinstance(v.get('at'), (int, float)) and not isinstance(v['at'], bool)
+
+
 def pruned(woken, now):
     """The woken ends younger than KEEP_DAYS (an entry without a time goes too)."""
     keep = now - KEEP_DAYS * 86400
-    return {k: v for k, v in woken.items() if isinstance(v.get('at'), (int, float)) and not isinstance(v['at'], bool)
-            and v['at'] >= keep}
+    return {k: v for k, v in woken.items() if dated(v) and v['at'] >= keep}
 
 
 def save_state(paths, woken, now):
@@ -243,13 +250,15 @@ def request_id(thread, keys):
 
 # -- the run ---------------------------------------------------------------------------------------------------------
 
-def run(paths, client=None, now=None, dry_run=False):
-    """(exit code, [log line]). 0: nothing due, everything due sent, or only "no slot free" or "no wait store yet"
-    (logged; tried again next run); 1: a wake not sent now (T3 down, its token unusable, a wait list that failed
-    LIST_STRIKES times or was not read for LIST_UNREAD seconds), or one not delivered for guard.SENDING_ALARM seconds
-    (escalated once): tried again next run; 2: the config or the state cannot be used (nothing sent)."""
+def run(paths, client=None, now=None, dry_run=False, log=None):
+    """(exit code, [log line]). 0: nothing due, everything due sent, or only "no slot free", "T3 not reached" or "no
+    wait store yet" (logged; tried again next run); 1: a wake T3's client cannot send (its token unusable), a ledger
+    that cannot be read, a wait list that failed LIST_STRIKES times or was not read for LIST_UNREAD seconds, or a wake
+    with no slot free for guard.SENDING_ALARM seconds: tried again next run; 2: the config or the state cannot be used
+    (nothing sent). A wake not delivered for guard.SENDING_ALARM seconds, whatever the reason, is escalated once.
+    `log`: the caller's list, which then holds the lines so far when this raises."""
     now = time.time() if now is None else now
-    log = []
+    log = [] if log is None else log
     try:
         cfg, more = read_config(paths)
         log += more
@@ -304,7 +313,12 @@ def _run(paths, cfg, woken, client, now, dry_run, log):
         # woken for, never taken as ended
         for err in errs:
             log.append(f'{thread}: waits not read ({err}): the other sources are checked; this one again next run')
-        ends = [e for e in due(thread, project, paths, waits, now) if e[0] not in woken]
+        try:
+            ends = [e for e in due(thread, project, paths, waits, now) if e[0] not in woken]
+        except Exception as e:  # noqa: BLE001 - one thread's bad file or record never holds back the other threads
+            log.append(f'{thread}: its ledger or waits cannot be used ({type(e).__name__}: {guard.clip(e)}): no new '
+                       'wait end is woken for')
+            ends, code = [], 1
         pending = resends(woken, thread)
         if not ends and not pending:
             continue
@@ -331,9 +345,11 @@ def _run(paths, cfg, woken, client, now, dry_run, log):
                 except OSError as e:
                     return 2, log + [f'{paths.watchdog()} not written ({e}): nothing sent, tried again next run']
             result = send(client, thread, rid, len(keys), text, log)
-            if result in (None, 'later'):   # T3 not reached, or no slot free: the same message next run
-                if result is None or overdue(paths, woken, thread, name, keys, text, now, log):
-                    code = max(code, 1)     # no slot for a while is a fault too: T3 says that for any dispatch error
+            if result in (None, 'later', 'unreached'):      # kept as "sending": the same message next run
+                late = overdue(paths, woken, thread, name, keys, text, now, log)
+                # no slot for a while is a fault too: T3 says that for any dispatch error. T3 not reached never is one
+                if result is None or late and result == 'later':
+                    code = max(code, 1)
                 continue
             for k in keys:
                 woken[k] = {'at': woken[k]['at'], 'result': result}
@@ -412,14 +428,14 @@ def overdue(paths, woken, thread, project, keys, text, now, log):
 
 
 def send(client, thread, rid, count, text, log):
-    """'sent', a lasting refusal ('gone: ...', 'refused: ...'), 'later' (no slot free: the same message next run, no
-    fault), or None (T3 not reached: tried again next run)."""
+    """'sent', a lasting refusal ('gone: ...', 'refused: ...'), or, with the same message next run, 'later' (no slot
+    free: no fault), 'unreached' (T3 down, a timeout, a 5xx: no fault) or None (an error a retry does not mend)."""
     from t3_api import ApiError
     try:
         answer = client.notify(thread, rid, text)
     except ApiError as e:
         log.append(f'{thread}: not sent ({e}): tried again next run')
-        return None
+        return 'unreached' if e.transient else None
     state = answer.get('state') if isinstance(answer, dict) else None
     if state == 'sent':
         log.append(f'{thread}: woken for {count} wait end(s)')
@@ -441,7 +457,13 @@ def main(argv, environ):
     if argv not in ([], ['--dry-run']):
         sys.stderr.write('usage: turn-end-guard watchdog [--dry-run]\n')
         return 2
-    code, log = run(guard.Paths(environ), dry_run=dry)
+    log = []
+    try:
+        code, log = run(guard.Paths(environ), dry_run=dry, log=log)
+    except Exception as e:  # noqa: BLE001 - never a failed run without its reason, on one line
+        at = traceback.extract_tb(e.__traceback__)[-1]
+        code = 1
+        log.append(f'failed ({type(e).__name__}: {guard.clip(e)}) at {os.path.basename(at.filename)}:{at.lineno}')
     for line in log:
         print(f'turn-end-guard watchdog: {line}', file=sys.stderr if code else sys.stdout)
     return code
