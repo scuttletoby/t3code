@@ -34,7 +34,9 @@ const OPTIONAL = ["override_authors", "pin_only", "small_change"];
 const MAX_SMALL_LINES = 10000;
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/u;
 const MAX_OVERRIDE_AUTHORS = 20;
-const RULE_KEYS = ["name", "weight", "paths", "lenses"];
+const RULE_KEYS = ["name", "weight", "paths", "lenses", "except_rules"];
+/** review_config.RULE_OPTIONAL: except_rules, names of rules further down whose paths this rule leaves to them. */
+const RULE_OPTIONAL = ["except_rules"];
 const ROUND_KEYS = ["approach_at", "max", "approach_lens"];
 const MAX_LENSES = 10;
 const MAX_ROUNDS = 20;
@@ -279,7 +281,7 @@ function rulesOf(
   raw.forEach((r: unknown, i) => {
     let where = `rules[${i}]`;
     const before = problems.length;
-    if (!keysOk(r, RULE_KEYS, where, problems)) return;
+    if (!keysOk(r, RULE_KEYS, where, problems, RULE_OPTIONAL)) return;
     if (has(r, "name")) {
       if (!isText(r.name))
         problems.push(`${where}.name is ${show(r.name)}: must be a non-empty line`);
@@ -339,6 +341,7 @@ function rulesOf(
         }
       }
     }
+    if (has(r, "except_rules")) exceptRulesOk(r.except_rules, i, raw, where, problems);
     if (problems.length === before) {
       rules.push({
         name: r.name as string,
@@ -353,6 +356,60 @@ function rulesOf(
   }
   if (!raw.some((r) => isRecord(r) && r.weight === "critical")) problems.push("no critical rule");
   return rules;
+}
+
+/** review_config._catch_all_index: the first raw rule with a valid glob that matches every path, or -1. */
+function catchAllIndex(raw: ReadonlyArray<unknown>): number {
+  return raw.findIndex(
+    (r) =>
+      isRecord(r) &&
+      Array.isArray(r.paths) &&
+      r.paths.some((g) => typeof g === "string" && globProblem(g) === null && matchesEveryPath(g)),
+  );
+}
+
+/**
+ * review_config._except_rules: a list of rule names, each once, each of a rule after rule i that is not the catch-all
+ * rule and has no except_rules of its own.
+ */
+function exceptRulesOk(
+  names: unknown,
+  i: number,
+  raw: ReadonlyArray<unknown>,
+  where: string,
+  problems: string[],
+): void {
+  if (!Array.isArray(names)) {
+    problems.push(
+      `${where}.except_rules is ${show(names)}: must be a list of rule names ([] = none)`,
+    );
+    return;
+  }
+  const index = new Map<string, number>();
+  raw.forEach((r, k) => {
+    if (isRecord(r) && typeof r.name === "string" && !index.has(r.name)) index.set(r.name, k);
+  });
+  const every = catchAllIndex(raw);
+  const seen = new Set<unknown>();
+  for (const n of names) {
+    const k = typeof n === "string" ? index.get(n) : undefined;
+    const at = `${where}.except_rules: ${JSON.stringify(n)}`;
+    if (!isText(n)) problems.push(`${where}.except_rules: ${show(n)} must be a rule name`);
+    else if (k === undefined) problems.push(`${at} is no rule in rules`);
+    else if (k === i) problems.push(`${at} is this rule itself`);
+    else if (k < i)
+      problems.push(
+        `${at} comes before this rule, so it takes its paths first and leaves this rule nothing to leave out: name only rules further down`,
+      );
+    else if (k === every)
+      problems.push(`${at} is the catch-all rule: this rule would match no path`);
+    else if (has(raw[k] as Record<string, unknown>, "except_rules"))
+      problems.push(
+        `${at} has except_rules of its own: name the rules it leaves paths to instead (one level)`,
+      );
+    else if (seen.has(n)) problems.push(`${at} is written twice`);
+    seen.add(n);
+  }
 }
 
 /** review_config._rounds: approach_at a round 1-20, or null for no approach lens (approach_lens then optional). */
