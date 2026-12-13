@@ -17,7 +17,7 @@ Fail closed: the merge runs only after a pass. Anything else holds the pull requ
 be read, the pull request is not open, a draft, into another branch or at another head than the caller named, the
 running code is not the base tip's, the config at the base tip is missing or the gate refuses it, the path rules cannot
 judge the change, a required lens has not read the head, a finding or round is open, the newest fork-ci-result on the
-head is not green (ci_problem), the head or the base tip moved between the judgement and the merge call. A hold also
+head is not green or is no full run (ci_problem), the head or the base tip moved between the judgement and the merge call. A hold also
 turns GitHub's auto-merge off when it is on (or when GitHub does not say), since an armed auto-merge would merge the
 held head once CI is green. The merge itself is pinned to the judged head (`gh pr merge --match-head-commit`), so a push
 after the judgement is refused by GitHub, and it is no auto-merge: GitHub's required checks must already pass, or GitHub
@@ -51,9 +51,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 CODE_DIRS = ('fork-kit/review/lib', 'fork-ci/actions/head-check', 'fork-ci/actions/pr-queue')
 
 # The fork's CI result. GitHub's required check holds a red head too, but a login the ruleset lets bypass merges past
-# it, so the conveyor reads the check itself (#1873). Any green run counts, a pull request's changed-files run too
-# (#1858); a config that does not require the check asks for none.
+# it, so the conveyor reads the check itself (#1873). A green full run counts, one of only the changed parts too
+# (#1858); a config that does not require the check asks for none. A full run is one that posted TESTED_MAIN (the main
+# commit it tested, a notice of fork-tests.yml's fork_ci_result): a pull request's push runs only the cheap tier, whose
+# green says nothing about the app jobs and posts none (#1858: fork:merge-ready starts the full run). How old that main
+# commit may be is the conveyor's call (fork-merge-skip.cjs), not this command's.
 CI_CHECK = 'fork-ci-result'
+TESTED_MAIN = 'tested main'
 
 
 def gh_run(*a, stdin=None):
@@ -172,9 +176,10 @@ def judge_at(repo, number, branch, tip, settings, required_text, work, remote, g
 
 
 def ci_problem(repo, sha, required_checks, gh):
-    """None when the newest CI_CHECK run on `sha` is green and by GitHub Actions, or when the config does not require
-    that check; else why the pull request is held. Only the newest counts: a newer red or unfinished run holds, whatever
-    an older one said, and a green re-run after a red one merges."""
+    """None when the newest CI_CHECK run on `sha` is green, by GitHub Actions and a full run (it posted TESTED_MAIN), or
+    when the config does not require that check; else why the pull request is held. Only the newest counts: a newer red
+    or unfinished run holds, whatever an older one said, a green re-run after a red one merges, and a newer cheap run
+    holds after a full one (a push after the label starts a full run of the new head)."""
     if CI_CHECK not in required_checks:
         return None
     data, why, _ = head_gate.api(
@@ -190,6 +195,13 @@ def ci_problem(repo, sha, required_checks, gh):
         return f'{CI_CHECK} on {sha[:12]} is {state}, not green: wait for it, or fix it'
     if (runs[0].get('app') or {}).get('slug') != 'github-actions':
         return f'{CI_CHECK} on {sha[:12]} is not by GitHub Actions'
+    notes, why, _ = head_gate.api(gh, f'repos/{repo}/check-runs/{runs[0]["id"]}/annotations?per_page=100')
+    if not isinstance(notes, list):
+        return f'could not read the notices of {CI_CHECK} on {sha[:12]}: {why or "not a list"}'
+    if not any(isinstance(n, dict) and n.get('annotation_level') == 'notice' and n.get('title') == TESTED_MAIN
+               and pr_queue.SHA.fullmatch(str(n.get('message') or '').strip()) for n in notes):
+        return (f'{CI_CHECK} on {sha[:12]} is green but no full run (no `{TESTED_MAIN}` notice): a push runs only the '
+                f'cheap tier, and fork:merge-ready starts the full run; wait for it')
     return None
 
 

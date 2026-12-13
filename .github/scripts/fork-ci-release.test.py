@@ -794,7 +794,12 @@ check("workflow: release is the script's release with the required check, of the
 daily = yaml.safe_load((root / cfg["requiredWorkflow"]).read_text())
 tests_wf = yaml.safe_load((root / ".github/workflows/fork-tests.yml").read_text())
 caller = [j for j in daily["jobs"].values() if j.get("uses") == "./.github/workflows/fork-tests.yml"]
-derived = f"{caller[0]['name']} / {tests_wf['jobs']['fork_ci_result']['name']}" if len(caller) == 1 else None
+# fork_ci_result's name is an expression (#1858): what a called run of the daily (a schedule) renders it to.
+sys.path.insert(0, str(root / ".github/scripts"))
+from fork_workflow_expr import gh_eval  # noqa: E402
+result_name = re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(gh_eval(m[1], {"github": {"event_name": "schedule", "event": {}}},
+                                                           raw=True)), tests_wf["jobs"]["fork_ci_result"]["name"])
+derived = f"{caller[0]['name']} / {result_name}" if len(caller) == 1 else None
 check("config: requiredCheck is the check Fork tests daily makes", cfg["requiredCheck"] == derived, str(derived))
 start = daily["jobs"].get("release", {})
 check("daily: a green run on main starts the release of exactly the commit it tested",
