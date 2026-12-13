@@ -248,6 +248,23 @@ const peaksFileSavesIn = (baseDir: string, saved: Queue.Queue<boolean>) =>
     }),
   ).pipe(Layer.provide(peaksFileIn(baseDir)));
 
+/** `self` on the current clock with its wall time `ahead` and its monotonic time unchanged. */
+const wallClockAhead =
+  (ahead: Duration.Duration) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>) =>
+    Clock.clockWith((clock) => {
+      const aheadMs = Duration.toMillis(ahead);
+      const wallMs = () => clock.currentTimeMillisUnsafe() + aheadMs;
+      const wallNanos = () => clock.currentTimeNanosUnsafe() + BigInt(aheadMs) * 1_000_000n;
+      return Effect.provideService(self, Clock.Clock, {
+        ...clock,
+        currentTimeMillisUnsafe: wallMs,
+        currentTimeMillis: Effect.sync(wallMs),
+        currentTimeNanosUnsafe: wallNanos,
+        currentTimeNanos: Effect.sync(wallNanos),
+      });
+    });
+
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
 );
@@ -2111,7 +2128,7 @@ describe("SlotGate enforce mode", () => {
   );
 
   it.effect(
-    "any running agent settles 600 s after its run was first read; a new run starts over",
+    "any running agent settles 600 s after its run was first read on the monotonic clock; a wall-clock jump does not settle it; a new run starts over",
     () =>
       Effect.gen(function* () {
         // Three agents the gate did not start (no kind: writers) use 100 MB each. A light start
@@ -2134,15 +2151,17 @@ describe("SlotGate enforce mode", () => {
           Effect.gen(function* () {
             yield* warmUp;
             const young = yield* askLight;
+            // The wall clock steps 600 s ahead (a resume, an NTP step); the monotonic clock does not.
+            const jumped = yield* askLight.pipe(wallClockAhead(Duration.seconds(600)));
             yield* TestClock.adjust(Duration.seconds(600));
             const settled = yield* askLight;
             // c's run ended and the next one started between two readings.
             world.threads[2] = { id: "c", unit: "c.scope", run: "run:c-2" };
             const resumed = yield* askLight;
-            return [young, settled, resumed];
+            return [young, jumped, settled, resumed];
           }),
         );
-        assert.deepStrictEqual(answers, ["refuse", "allow", "refuse"]);
+        assert.deepStrictEqual(answers, ["refuse", "refuse", "allow", "refuse"]);
       }),
   );
 

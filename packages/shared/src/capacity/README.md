@@ -52,8 +52,8 @@ A piece is admitted, in this order:
      is settled: its demand is a trusted reading and its `runSeconds` is at least `growthRoom.agentSettledSeconds`.
      A fan-out read seconds after its start sits at boot memory and still grows; a reading without a run time (the
      server's unread agents, another user's) is never settled. The server's `runSeconds` is the time since the
-     agent's demand was first read in its current run (any running agent; a new run of the thread starts over);
-     the kit's is its own agent scope's age.
+     agent's demand was first read in its current run (any running agent; a new run of the thread starts over),
+     on the monotonic clock, so a wall-clock step does not settle young agents; the kit's is its own agent scope's age.
 
    Unused is `mb - useMb`, without `owedMb` taken off: this piece does not pay most debts, so they free no
    reservation. If more agents do grow in full, they grow into the margin and then into swap; the pressure level
