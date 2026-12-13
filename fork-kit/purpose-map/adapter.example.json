@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "ids": ["welcome", "open-map", "quiet-hall", "find-room", "goodbye"],
+  "edges": [
+    ["welcome", "open-map"],
+    ["open-map", "quiet-hall"],
+    ["quiet-hall", "find-room"],
+    ["find-room", "goodbye"]
+  ],
+  "entries": [
+    {
+      "id": "welcome",
+      "question": "Notice that the guide speaks only when the visitor taps a room",
+      "action": "Tap the first room on the screen",
+      "help": "The room pulses once",
+      "consequence": "The room's story starts playing",
+      "recovery": "Tapping anywhere else shows the pulse again",
+      "laterCheck": "find-room",
+      "time": 30
+    },
+    {
+      "id": "open-map",
+      "question": "Decide which room to visit next from the map",
+      "action": "Open the map and pick a room",
+      "help": "An arrow points to the map button",
+      "consequence": "The chosen room is marked on the map",
+      "recovery": "Closing the map keeps the last pick",
+      "laterCheck": "find-room",
+      "time": "unknown"
+    },
+    {
+      "id": "quiet-hall",
+      "kind": "pause",
+      "question": "Feel that nothing is asked here: the visitor can just look",
+      "time": "none"
+    },
+    {
+      "id": "find-room",
+      "question": "Decide on a room without the arrow",
+      "action": "Open the map and pick a room unaided",
+      "help": "none",
+      "consequence": "The chosen room is marked on the map",
+      "recovery": "After a minute the arrow comes back",
+      "laterCheck": "none",
+      "time": 60
+    }
+  ]
+}
