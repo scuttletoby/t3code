@@ -219,13 +219,42 @@ class Report(Case):
         with open(path, 'w') as f:
             f.write('{"version": 1, "rec')
         self.assertIn('the repair record could not be read', self.day(1))
-        self.assertTrue(os.path.exists(path + '.broken'))
+        with open(path + '.broken') as f:
+            first = f.read()
+        with open(path, 'w') as f:
+            f.write('{"version": 1, "rec2')
+        self.day(2)
+        with open(path + '.broken') as f:
+            self.assertEqual(f.read(), first)                 # an older copy is never replaced
+        self.assertTrue(os.path.exists(path + '.broken.1'))
         with open(path, 'w') as f:
             f.write('{"version": 2}')
-        with self.at(days=2):
+        with self.at(days=3):
             self.assertEqual(self.run_cli('run')[0], 1)
         with open(path) as f:
             self.assertEqual(f.read(), '{"version": 2}')
+
+    def test_a_record_the_system_cannot_read_is_refused_and_kept(self):
+        self.find(self.A)
+        self.day(0)
+        path = os.path.join(self.state_dir, 'example', 'repairs.json')
+        with open(path, 'rb') as f:
+            kept = f.read()
+        real = open
+
+        def no_permission(file, *args, **kwargs):           # mode 000 is no test as root: the same error, by hand
+            if file == path and 'w' not in (args[0] if args else kwargs.get('mode', 'r')):
+                raise PermissionError(13, 'Permission denied', file)
+            return real(file, *args, **kwargs)
+        with mock.patch('builtins.open', no_permission), self.at(days=1):
+            self.assertEqual(self.run_cli('run')[0], 1)
+            self.gh.red(12)
+            got = self.ask(12, 1, 1)
+            self.assertIn('Not certain', self.brief(1))
+        self.assertEqual((got['verdict'], got['why'][:13]), ('go', 'not certain, '))
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), kept)
+        self.assertFalse(os.path.exists(path + '.broken'))
 
 
 class Hold(Case):
@@ -415,6 +444,21 @@ class Brief(Case):
             self.assertNotIn('\ufffd', shown)
             self.assertTrue(shown.startswith(body[:2]))
 
+    def test_a_record_or_failure_with_a_wrong_field_is_left_out_not_an_error(self):
+        self.gh.red(12), self.gh.red(13)
+        self.ask(12), self.ask(13)
+        path = os.path.join(self.state_dir, 'example', 'repairs.json')
+        with open(path) as f:
+            data = json.load(f)
+        data['records']['other'] = dict(data['records'][KEY], count='2')
+        del data['records'][KEY]['seen'][0]['pr']           # a hand edit
+        with open(path, 'w') as f:
+            json.dump(data, f)
+        self.assertIn('1 repair record(s) and 1 failure(s) could not be read', self.brief())
+        self.gh.red(14)
+        self.assertNotIn('not certain', self.ask(14)['why'])
+        self.assertIn(14, [s['pr'] for s in self.records()[KEY]['seen']])
+
     def test_a_hold_that_cannot_be_read_is_left_out_with_a_warning(self):
         self.gh.red(12), self.gh.red(13)
         self.ask(12), self.ask(13)
@@ -497,6 +541,16 @@ MUTATIONS = {
     'a hold ends in time': (
         'repairs', "                elif now >= when(h['until']):", '                elif False:',
         'Hold.test_a_hold_ends_after_its_time_and_the_next_one_fixes_it'),
+    'a record the system cannot read is refused': (
+        'repairs', '        except OSError as e:\n            raise Unreadable',
+        '        except ZeroDivisionError as e:\n            raise Unreadable',
+        'Report.test_a_record_the_system_cannot_read_is_refused_and_kept'),
+    'an older copy is never replaced': (
+        'repairs', 'shutil.copy2(self.path, _aside(self.path))', "shutil.copy2(self.path, self.path + '.broken')",
+        'Report.test_a_broken_record_starts_empty_is_kept_aside_and_a_newer_one_is_refused'),
+    'a failure without its pull request is left out': (
+        'repairs', "return isinstance(s, dict) and type(s.get('pr')) is int", 'return isinstance(s, dict)',
+        'Brief.test_a_record_or_failure_with_a_wrong_field_is_left_out_not_an_error'),
     'the brief is cut': (
         'brief', '        if size(row) > left:', '        if False:',
         'Brief.test_it_stays_under_15_kb_and_keeps_rules_and_details'),

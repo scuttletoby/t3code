@@ -15,7 +15,7 @@ from gardener import failures
 VERSION = 1
 KEEP_FIXED_DAYS = 90        # a fixed record is kept this long, so the same thing coming back is a regression
 QUIET_DAYS = 14             # a test no run saw fail for this long counts as fixed (one quiet day proves nothing)
-WINDOW_DAYS = 3             # the flakes check still lists a failure of before the fix this long
+WINDOW_DAYS = 3             # the flakes check still lists a failure of before the fix this long (its `days` + 1)
 SIGHTINGS = 20              # failures kept per test
 OWNER_MINUTES = 10          # a hold's pull request is read from GitHub at most this often
 WAKE_DAYS = 3               # a wake T3 did not take is tried for this long
@@ -24,8 +24,16 @@ MAX_CHECKS = 20             # failed checks whose annotations one ask reads
 HOLDS = 5                   # ended holds kept per record
 
 
-class Newer(Exception):
-    """The record file is of a newer gardener: never read as empty, never overwritten."""
+class Refused(Exception):
+    """The record file is there but must not be read as empty: never overwritten; the run fails, `ask` answers go."""
+
+
+class Newer(Refused):
+    """The record file is of a newer gardener."""
+
+
+class Unreadable(Refused):
+    """The record file could not be read for a reason of the system (no permission, a disk error), not its content."""
 
 
 def stamp(t):
@@ -52,7 +60,8 @@ class Store:
         self.note = None
 
     def read(self):
-        """{key: record}. A missing file is empty; a broken one is empty with a note; a newer one raises Newer."""
+        """{key: record}. A missing file is empty; broken JSON is empty with a note; a newer file raises Newer and one
+        the system cannot read (no permission, a disk error) raises Unreadable: neither is ever replaced."""
         self.note = None
         try:
             with open(self.path, encoding='utf-8') as f:
@@ -64,25 +73,36 @@ class Store:
                 raise ValueError('not a repair record')
             records = {k: r for k, r in data['records'].items() if _usable(r)}
             lost, bad = len(data['records']) - len(records), 0
+            seen = 0
             for r in records.values():
                 good = [h for h in r.get('holds') or [] if _usable_hold(h)]
                 if len(good) < len(r.get('holds') or []):
                     bad += len(r['holds']) - len(good)
                     r['holds'] = good
-            if lost or bad:
+                good = [s for s in r.get('seen') or [] if _usable_sighting(s)]
+                if len(good) < len(r.get('seen') or []):
+                    seen += len(r['seen']) - len(good)
+                    r['seen'] = good
+            if lost or bad or seen:
                 self.note = ' and '.join(([f'{lost} repair record(s)'] if lost else []) +
-                                         ([f'{bad} hold(s)'] if bad else [])) + ' could not be read and were left out'
+                                         ([f'{bad} hold(s)'] if bad else []) +
+                                         ([f'{seen} failure(s)'] if seen else [])) + \
+                    ' could not be read and were left out'
             return records
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError, RecursionError) as e:
+        except OSError as e:
+            raise Unreadable(f'the repair record could not be read ({type(e).__name__}: {e.strerror or e}): refused, '
+                             'nothing changed; make it readable for the gardener\'s user') from e
+        except (ValueError, RecursionError) as e:
             self.note = f'the repair record could not be read ({type(e).__name__}): started from an empty one'
             return {}
 
     @contextlib.contextmanager
     def change(self):
         """The records, locked; what the block leaves in them is written when it ends without an error. A file that
-        could not be read is kept beside the new one (repairs.json.broken)."""
+        could not be read is first copied beside the new one (repairs.json.broken, then .broken.1, ...: an older copy is
+        never replaced); no copy, no write."""
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
         fd = os.open(os.path.join(self.folder, 'repairs.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
@@ -100,12 +120,18 @@ class Store:
             yield records
             after = json.dumps(records, sort_keys=True)
             if after != before or self.note:
-                if self.note:
-                    with contextlib.suppress(OSError):      # a copy: a stop before the write loses nothing
-                        shutil.copy2(self.path, self.path + '.broken')
+                if self.note and os.path.exists(self.path):    # a copy: a stop before the write loses nothing
+                    shutil.copy2(self.path, _aside(self.path))
                 _write(self.path, json.dumps({'version': VERSION, 'records': records}, indent=1, sort_keys=True))
         finally:
             os.close(fd)
+
+
+def _aside(path):
+    n = 0
+    while os.path.lexists(path + '.broken' + (f'.{n}' if n else '')):
+        n += 1
+    return path + '.broken' + (f'.{n}' if n else '')
 
 
 def _usable(r):
@@ -116,7 +142,12 @@ def _usable(r):
             and all(isinstance(r.get(k), (dict, type(None))) for k in ('due', 'fixed'))
             and isinstance(r.get('holds', []), list)
             and all(type(n) is int for n in _list(r, 'freed')) and all(isinstance(b, str) for b in _list(r, 'unheld'))
-            and isinstance(r.get('seen', []), list) and all(isinstance(s, dict) for s in r.get('seen', [])))
+            and isinstance(r.get('seen', []), list) and type(r.get('count', 1)) is int
+            and all(isinstance(r.get(k, ''), (str, type(None))) for k in ('detail', 'reopened', 'owner')))
+
+
+def _usable_sighting(s):
+    return isinstance(s, dict) and type(s.get('pr')) is int       # the one field `ask` indexes
 
 
 def _list(r, name):
@@ -171,12 +202,12 @@ def _hash(text):
     return hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:12]
 
 
-def merge(records, findings, today, checks, complete, overdue_days):
+def merge(records, findings, today, checks, complete, overdue_days, window_days=WINDOW_DAYS):
     """Put the day's findings in the records and return [(finding, why)]: why is 'new', 'regressed' (it was fixed, or is
     more severe now), 'overdue' (still open overdue_days after it was last reported), or None (open and reported
     before). What was due and never reached a report stays due. checks: every check of the project; complete: those
     whose findings are all here, so a record of theirs that is missing is fixed. Any other missing record stays as it
-    was."""
+    was. window_days: how long after a fix a failure of before it may still be listed (the flakes check's days + 1)."""
     groups = {}
     for f in findings:
         groups.setdefault(key_of(f), []).append(f)
@@ -190,7 +221,7 @@ def merge(records, findings, today, checks, complete, overdue_days):
             r = records[key] = new_record(group[0]['check'], title or group[0]['id'], group[0].get('where') or '', today)
             why = 'new'
         elif r['state'] == 'fixed' and key.startswith('test:') and (r.get('fixed') or {}).get('by') and \
-                (days_between(r['fixed'].get('day'), today) or 0) <= WINDOW_DAYS:
+                (days_between(r['fixed'].get('day'), today) or 0) <= window_days:
             out.update((id(f), None) for f in group)
             continue
         elif r['state'] == 'fixed':

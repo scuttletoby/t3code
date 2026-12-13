@@ -79,7 +79,7 @@ def render(project, state, store, now, folder, rules, files):
         records = store.read()
         if store.note:
             unsure.append(store.note)
-    except repairs.Newer as e:
+    except repairs.Refused as e:
         records = {}
         unsure.append(str(e))
     last = state.data.get('lastRun')

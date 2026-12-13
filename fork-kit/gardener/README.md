@@ -477,11 +477,14 @@ what the report may show anyway reaches an issue.
 **Key.** `test:<file>::<name>` for a test, whoever saw it fail; else `<check>:<finding id>:<where, without :LINE>`. The
 text is in it (numbers aside) only for a finding that names no place, so a check that words its findings anew keeps its
 records. Several findings of one id in one place
-share a record (another one there is news); a check can give such findings a `key` of their own.
+share a record (another one there is news); a check can give such findings a `key` of their own. One finding there
+replaced by a different one, with the same count, is not news until it is overdue (`repair.overdueDays`): give such
+findings a `key` when that matters.
 
 **Fixed** means looked for and not there: a check that failed, stopped early (`*.partial`, `gardener.more-findings`) or
 read a root that could not be pulled closes nothing. A test counts as fixed when the pull request that had its fix
-merged (for 3 days the flakes check may still list a failure of before the fix), or after 14 days without a failure. A fixed record is kept 90 days, so what comes back is a regression and
+merged (for the flakes check's `days` + 1, at least 3, it may still list a failure of before the fix), or after 14
+days without a failure. A fixed record is kept 90 days, so what comes back is a regression and
 keeps its owner and issue.
 
 **Before another try on a red pull request**, a tool asks:
@@ -527,7 +530,8 @@ It names local paths: never post it.
 ```
 
 `rules` are the full rules, always linked. `files` are the project's own state files: their age and place are always
-shown, and their first `include` bytes when there is room. When the record or the last run is missing, broken or old,
+shown, and their first `include` bytes when there is room (the start of the file: keep what matters most at the top,
+or a file that grows at the bottom shows its oldest lines). When the record or the last run is missing, broken or old,
 a file is older than `maxAgeHours`, or a rules file is gone, the brief starts with **Not certain** and sends the reader to
 the full rules. Lists that do not fit are cut with how many are left out; of the open findings the most severe, then the
 newest are kept. A file that is longer than what is shown ends with `[cut here: ...]`.
@@ -566,9 +570,12 @@ that does want a paid model can point `endpoint` at an OpenAI-compatible gateway
   search. A state file of a **newer** version (a downgraded kit) is refused and kept: that project fails with
   exit 1 until the kit is upgraded again (`--dry-run` still runs).
 - **The repair record:** the same day again lists the same news. A run stopped before the issue was written keeps it.
-  Missing: every finding is new once. Broken: the same, with a note, and the file is kept as `repairs.json.broken`; one
-  record or hold that cannot be read is left out alone, with the same note and copy. Of
-  a newer version: refused and kept, and `repair ask` answers `go`. A stop between T3 taking a wake and the mark sends
+  Missing: every finding is new once. Broken (not JSON, not a record): the same, with a note, and the file is first
+  copied to `repairs.json.broken` (then `.broken.1`, ...: an older copy is never replaced; no copy, no write); one
+  record, hold or failure that cannot be read is left out alone, with the same note and copy. Of a newer version, or
+  one the system cannot read (no permission, say left root-owned by a `sudo` run, or a disk error): refused and kept,
+  the run fails for that project, `repair ask` answers `go` and the brief says **Not certain**.
+  A stop between T3 taking a wake and the mark sends
   the same request id again, which T3 takes once within its 30-minute window.
 - **Host off for days:** one run for today; days missed are not made up.
 - **One project fails** (a broken state folder, a GitHub error, any error inside the gardener): the others still

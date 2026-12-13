@@ -189,7 +189,7 @@ def run_project(cfg, project, args, t, gh_factory):
         store = repairs.Store(folder)
         try:
             store.read()
-        except repairs.Newer as e:
+        except repairs.Refused as e:
             if not args.dry_run:
                 say(f'{name}: {e}; refused, nothing changed')
                 return 1
@@ -277,10 +277,13 @@ def run_project(cfg, project, args, t, gh_factory):
 def compare(project, store, findings, today, checks, complete, dry_run):
     """The findings with what the repair record knows: why each is news (None: it is not), since when, its owner and
     its issue. A dry run compares and writes nothing."""
+    days = [c['options'].get('days', 2) for c in project['checks'] if c['name'] == 'flakes']
+    window = max([d + 1 for d in days if type(d) is int] + [repairs.WINDOW_DAYS])
     def merged(records):
         everything = findings + repairs.hold_findings(records, {repairs.key_of(f) for f in findings})
         out = []
-        for f, why in repairs.merge(records, everything, today, checks, complete, project['repair']['overdueDays']):
+        for f, why in repairs.merge(records, everything, today, checks, complete, project['repair']['overdueDays'],
+                                         window):
             r = records[repairs.key_of(f)]
             out.append(dict(f, why=why, since=r.get('reopened') or r['firstSeen'], owner=r.get('owner') or '',
                             issue=r.get('issue')))
@@ -368,7 +371,7 @@ def repair(cfg, project, args, t, gh_factory):
                     h['owner'] = args.pr if args.what == 'fixed' else h['owner']
                 if args.what == 'fixed':
                     repairs.close(r, t.date().isoformat(), args.pr, sha)
-    except (repairs.Newer, repairs.Unclear, report.GitHubError, OSError) as e:
+    except (repairs.Refused, repairs.Unclear, report.GitHubError, OSError) as e:
         print(f'gardener: {e}', file=sys.stderr)
         return 1
     for problem in wake(cfg, store, t):
