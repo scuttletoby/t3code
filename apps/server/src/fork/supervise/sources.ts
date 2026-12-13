@@ -71,6 +71,7 @@ export interface SourceWait {
 /** A pull request a thread links, with the watch upstream's PR watch keeps on it. */
 export interface SourcePullRequest {
   readonly thread: string;
+  readonly host: string;
   /** `<repository>#<number>`. */
   readonly pr: string;
   /** The link's source: `created` or `agent` means the thread pushed it. */
@@ -87,6 +88,8 @@ export interface SourcePullRequest {
     readonly conflicting: boolean;
     /** Absent on a watch not read since the field existed. */
     readonly checksPending?: boolean;
+    /** Checks of the head that wait for a person to approve their run. */
+    readonly awaitingApproval?: ReadonlyArray<string>;
   };
 }
 
@@ -100,20 +103,32 @@ export interface SourceInput {
   readonly threads: ReadonlyArray<SourceThread>;
   readonly runs: ReadonlyArray<SourceRun>;
   readonly tasks: ReadonlyArray<SourceTask>;
-  readonly waits: ReadonlyArray<SourceWait>;
-  readonly pullRequests: ReadonlyArray<SourcePullRequest>;
+  /** Null: the waits could not be read, so no thread is judged as holding none. */
+  readonly waits: ReadonlyArray<SourceWait> | null;
+  /** Null: the pull requests could not be read; their watches are waits too. */
+  readonly pullRequests: ReadonlyArray<SourcePullRequest> | null;
   /** Null: the links could not be read, so no thread is judged by its machine on this tick. */
   readonly links: ReadonlyArray<SourceLink> | null;
   /** Threads here with a live provider session. */
   readonly liveSessions: ReadonlySet<string>;
   readonly samples: ReadonlyArray<ProgressSample>;
   readonly silenceTicks: Readonly<Record<string, number>>;
+  /** Threads that exist but could not be read on this tick. */
+  readonly unreadThreads?: ReadonlySet<string>;
 }
 
 const ACTIVE_RUN = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 /** A run in these has its provider session; one still queued or starting has none yet. */
 const IN_SESSION_RUN = new Set(["running", "waiting"]);
 const SETTLED_DELIVERY = new Set(["acknowledged", "delivered", "disposed"]);
+/**
+ * GitHub shows a check on every head whose repository runs CI (the pull request reader's
+ * `checksAlwaysReport`, which a stored watch does not keep). On any other host no check can mean no CI.
+ */
+const alwaysReportsChecks = (host: string) => {
+  const name = host.toLowerCase();
+  return name === "github.com" || name.endsWith(".ghe.com");
+};
 const NOT_STARTED_TASK = new Set(["idle", "pending"]);
 const SETTLED_TASK = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
@@ -188,6 +203,7 @@ export function buildSnapshot(input: SourceInput): {
   readonly snapshot: SupervisorSnapshot;
   readonly projectOf: ReadonlyMap<string, string>;
 } {
+  const sourcePullRequests = input.pullRequests ?? [];
   const projectOf = new Map(input.threads.map((thread) => [thread.id, thread.projectId]));
   const runsOf = groupBy(input.runs, (run) => run.thread);
   const tasksByChild = groupBy(input.tasks, (task) => task.child ?? task.remote?.threadId ?? "");
@@ -218,6 +234,7 @@ export function buildSnapshot(input: SourceInput): {
     thread: run.thread,
     status: runStatus(run.status),
     finalMessage: run.finalMessage,
+    task: run.task,
   }));
 
   const tasks: TaskRecord[] = [];
@@ -287,13 +304,13 @@ export function buildSnapshot(input: SourceInput): {
   });
 
   // PR watches, and one record per PR from the newest read of any thread that links it.
-  const prWatches = input.pullRequests.flatMap((entry) =>
+  const prWatches = sourcePullRequests.flatMap((entry) =>
     entry.watch === undefined
       ? []
       : [{ id: `${entry.thread}:${entry.pr}`, watcher: entry.thread, pr: entry.pr }],
   );
   const pullRequests: PullRequestRecord[] = [];
-  for (const [pr, entries] of groupBy(input.pullRequests, (entry) => entry.pr)) {
+  for (const [pr, entries] of groupBy(sourcePullRequests, (entry) => entry.pr)) {
     const read = entries.toSorted((a, b) => (a.syncedAt < b.syncedAt ? 1 : -1));
     const watched = read.find((entry) => entry.watch !== undefined);
     const newest = read[0]!;
@@ -327,10 +344,15 @@ export function buildSnapshot(input: SourceInput): {
         conflicting: true,
       }),
       // Upstream's watch stops counting a head as pending once it showed no check for its grace
-      // time (PULL_REQUEST_WATCH_NO_CHECKS_MS): no check is coming.
-      ...(watch !== undefined &&
-        watch.checksPending === false &&
-        checks.length === 0 && { noChecks: true }),
+      // time (PULL_REQUEST_WATCH_NO_CHECKS_MS), and while its checks only await an approval.
+      ...(watched !== undefined &&
+        watch?.checksPending === false &&
+        checks.length === 0 && {
+          noChecks:
+            (watch.awaitingApproval ?? []).length === 0 && alwaysReportsChecks(watched.host)
+              ? ("missing" as const)
+              : ("quiet" as const),
+        }),
     });
   }
 
@@ -338,7 +360,7 @@ export function buildSnapshot(input: SourceInput): {
   // itself, so it stays open here until the wait leaves the store.
   const known = new Set(pullRequests.map((pr) => pr.id));
   const targets: OtherTarget[] = [];
-  const waits: WaitRecord[] = input.waits.map((wait) => {
+  const waits: WaitRecord[] = (input.waits ?? []).map((wait) => {
     if (wait.kind === "pr" && wait.pr !== undefined && known.has(wait.pr)) {
       return { id: wait.id, waiter: wait.threadId, target: { kind: "pr", id: wait.pr } };
     }
@@ -360,6 +382,8 @@ export function buildSnapshot(input: SourceInput): {
       links,
       samples: input.samples,
       silenceTicks: input.silenceTicks,
+      waitsUnread: input.waits === null || input.pullRequests === null,
+      ...(input.unreadThreads === undefined ? {} : { unreadThreads: input.unreadThreads }),
     },
     projectOf,
   };

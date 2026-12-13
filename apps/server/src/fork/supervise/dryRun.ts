@@ -7,7 +7,7 @@ import {
   type ForkSupervisorDryRun,
   ForkSupervisorDryRun as DryRunSchema,
   type ForkSupervisorRow,
-  type ForkSupervisorSilence,
+  ForkSupervisorSilence,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -46,6 +46,8 @@ export interface TickContext {
   readonly tickedAt: number;
   /** Threads whose newest run is running. */
   readonly running: ReadonlySet<string>;
+  /** Threads that could not be read on this tick: they may be running. */
+  readonly unreadThreads: ReadonlySet<string>;
   /** The waiter of each `wait:` and `watch:` subject. */
   readonly waiterOf: ReadonlyMap<string, string>;
   readonly projectOf: ReadonlyMap<string, string>;
@@ -54,8 +56,9 @@ export interface TickContext {
 }
 
 /**
- * The ledger of ticks in a row per key, in memory only. After a restart every key starts again
- * at one tick, so a row would be sent later, never twice: step 5 keeps the sent keys.
+ * The ledger of ticks in a row per key, in memory only. After a restart, or a tick in between that
+ * judged nothing (it failed, or the setting was off), every key starts again at one tick, so a row
+ * would be sent later, never twice: step 5 keeps the sent keys.
  */
 export function makeDryLedger() {
   let seen = new Map<string, number>();
@@ -68,6 +71,7 @@ export function makeDryLedger() {
   ): ForkSupervisorDryRun => {
     // The same tick twice (a retried tick) gives the same rows, counted once.
     if (context.tick === lastTick && last !== undefined) return last;
+    if (context.tick !== lastTick + 1) seen = new Map();
     const next = new Map<string, number>();
     const rows: ForkSupervisorRow[] = events.map((event) => {
       const ticks = (seen.get(event.key) ?? 0) + 1;
@@ -83,11 +87,13 @@ export function makeDryLedger() {
         ...new Set(threads.flatMap((id) => context.projectOf.get(id) ?? [])),
       ].toSorted();
       const held =
-        event.notify !== undefined &&
-        HELD_WHILE_RUNNING.has(event.kind) &&
-        context.running.has(event.notify)
-          ? `${event.notify} is running; its turn's end reads its results`
-          : undefined;
+        event.notify === undefined || !HELD_WHILE_RUNNING.has(event.kind)
+          ? undefined
+          : context.running.has(event.notify)
+            ? `${event.notify} is running; its turn's end reads its results`
+            : context.unreadThreads.has(event.notify)
+              ? `${event.notify} could not be read on this tick; it may be running`
+              : undefined;
       return {
         kind: event.kind,
         subject: event.subject,
@@ -120,6 +126,29 @@ export function makeDryLedger() {
 const decode = Schema.decodeUnknownOption(Schema.fromJsonString(DryRunSchema));
 /** The dry run as the file's text. */
 export const encodeDryRun = Schema.encodeEffect(Schema.fromJsonString(DryRunSchema));
+
+const decodeSilence = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ silence: Schema.Array(ForkSupervisorSilence) })),
+);
+
+/**
+ * The gaps measured before this start, to seed the sampler. None without a file or from one this
+ * version cannot decode; a file that is there but cannot be read fails, so that the caller tries
+ * again and does not write over gaps it never saw.
+ */
+export const readMeasuredSilence = Effect.fn("SupervisorDryRun.readMeasuredSilence")(function* (
+  filePath: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const text = yield* fs.readFileString(filePath).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed(""),
+    ),
+  );
+  const stored = decodeSilence(text);
+  return stored._tag === "None" ? [] : stored.value.silence;
+});
 
 /** The file's dry run, marked stale when its tick is old; undefined when absent or unreadable. */
 export function parseDryRun(

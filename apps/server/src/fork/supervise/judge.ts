@@ -23,6 +23,8 @@ export interface RunRecord {
   readonly status: "running" | "completed" | "failed" | "cancelled" | "interrupted";
   /** The run stored a final message: its report, deliverable again. */
   readonly finalMessage: boolean;
+  /** The delegated task the run served, also one that is not in the snapshot; null or absent: none known. */
+  readonly task?: string | null;
 }
 
 /**
@@ -35,9 +37,9 @@ export interface TaskRecord {
   readonly child: string;
   /**
    * The task's creation point among its child's runs: the first run that served it. The task's runs
-   * are that one up to the next task's first run on the same child, so an older task's run is never
+   * are that one up to the next run of another task on the same child, so an older task's run is never
    * the newest task's report. `null`: no run has served it yet. Absent: not known; the child's newest
-   * run is the task's, unless its receipt went to another task.
+   * run is the task's, unless it served another task or its receipt went to one.
    */
   readonly firstRun?: string | null;
 }
@@ -85,8 +87,12 @@ export interface PullRequestRecord {
   readonly checks: ReadonlyArray<CheckRun>;
   /** The forge says the head conflicts with its base; CI that runs on the merge never starts. */
   readonly conflicting?: boolean;
-  /** The forge showed no check on the head for the source's grace time; none is coming. */
-  readonly noChecks?: boolean;
+  /**
+   * No check on the head is running or will start by itself. `missing`: the forge always reports
+   * checks, yet showed none for the source's grace time. `quiet`: nothing is wrong (its checks await
+   * a person's approval, or the repository may have no CI), so no event.
+   */
+  readonly noChecks?: "missing" | "quiet";
 }
 
 /** A target the judge cannot read itself (a shell, an owner prompt, a slot, a usage reset). */
@@ -138,6 +144,10 @@ export interface SupervisorSnapshot {
    * history. A kind with no whole number of at least 1 here is never silent.
    */
   readonly silenceTicks: Readonly<Record<string, number>>;
+  /** The waits or the PR watches could not be read: any thread may hold one not listed here. */
+  readonly waitsUnread?: boolean;
+  /** Threads that exist but could not be read: a missing record of one proves nothing. */
+  readonly unreadThreads?: ReadonlySet<string>;
 }
 
 export type SubjectState =
@@ -229,7 +239,7 @@ const checksPending = (pr: PullRequestRecord | undefined) =>
   (headChecks(pr).newest.some((run) => run.status === "pending") ||
     (pr.state === "open" &&
       pr.conflicting !== true &&
-      pr.noChecks !== true &&
+      pr.noChecks === undefined &&
       !pr.checks.some((run) => run.head === pr.head)));
 
 /**
@@ -297,7 +307,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
       why: `PR ${id} head ${pr.head} conflicts with its base, so its CI does not run`,
     };
   }
-  if (pr.noChecks === true && !pr.checks.some((run) => run.head === pr.head)) {
+  if (pr.noChecks === "missing" && !pr.checks.some((run) => run.head === pr.head)) {
     return {
       kind: "target_failed",
       episode: `${id}@${pr.head}:no-checks`,
@@ -340,6 +350,8 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
   const links = new Map(snapshot.links.map((link) => [link.machine, link]));
   const receipts = new Set(snapshot.receipts.map((receipt) => `${receipt.task}\n${receipt.run}`));
   const openWaits = new Set(snapshot.waits.map((wait) => wait.id));
+  const unreadThread = (id: string | undefined) =>
+    id !== undefined && snapshot.unreadThreads?.has(id) === true;
 
   const lastRun = new Map<string, RunRecord>();
   for (const run of snapshot.runs) lastRun.set(run.thread, run);
@@ -380,6 +392,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
   const holdsWait = (id: string) => {
     const record = threads.get(id);
     if (record === undefined || record.status !== "open" || !record.session) return false;
+    if (snapshot.waitsUnread === true) return true;
     return (edgesOf.get(id) ?? []).some((edge) => {
       if (edge.target.kind !== "pr") return true;
       const pr = pullRequests.get(edge.target.id);
@@ -399,13 +412,14 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
 
   /**
    * The task's newest run. With a creation point: the last run from its first run up to the next
-   * task's first run on the child. Without: the child's newest run, unless its receipt went to
-   * another task (then this task has none yet).
+   * run of another task on the child. Without: the child's newest run, unless it served another
+   * task or its receipt went to one (then this task has none known).
    */
   const runFor = (task: TaskRecord): RunRecord | undefined => {
     if (task.firstRun === null) return undefined;
     if (task.firstRun === undefined) {
       const run = lastRun.get(task.child);
+      if (run?.task != null && run.task !== task.id) return undefined;
       return snapshot.receipts.some((entry) => entry.run === run?.id && entry.task !== task.id)
         ? undefined
         : run;
@@ -481,7 +495,8 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       const record = child === undefined ? undefined : threads.get(child);
       const task = kind === "task" ? tasks.get(id) : undefined;
       const run = record === undefined ? undefined : task ? runFor(task) : lastRun.get(record.id);
-      if (record === undefined) {
+      if (record === undefined && unreadThread(child)) verdict = undefined;
+      else if (record === undefined) {
         verdict = {
           kind: "target_gone",
           episode: `${id}@missing`,
@@ -536,7 +551,11 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     }
 
     const waiter = threads.get(edge.waiter);
-    if (waiter === undefined || waiter.status !== "open" || !waiter.session) {
+    if (
+      waiter === undefined
+        ? !unreadThread(edge.waiter)
+        : waiter.status !== "open" || !waiter.session
+    ) {
       const why =
         waiter === undefined
           ? "has no record"
@@ -690,7 +709,10 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     if (run.status === "running") {
       const threshold = snapshot.silenceTicks[record.kind];
       const silent =
-        threshold !== undefined && Number.isInteger(threshold) && threshold >= 1
+        snapshot.waitsUnread !== true &&
+        threshold !== undefined &&
+        Number.isInteger(threshold) &&
+        threshold >= 1
           ? flatSince(samplesOf.get(run.id) ?? [])
           : undefined;
       if (silent !== undefined && silent.flat >= threshold!) {
@@ -715,12 +737,13 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
 
 /**
  * The indexes in `runs` (one child's, in start order) of a task's runs: from its first run up to the
- * next first run of another task on that child (`others`: every task's first run there).
+ * next first run of another task on that child (`others`: every task's first run there), or the next
+ * run tagged with another task, which need not be one that was read.
  */
 export function taskWindow(
   firstRun: string,
   others: ReadonlyArray<string | null | undefined>,
-  runs: ReadonlyArray<{ readonly id: string }>,
+  runs: ReadonlyArray<{ readonly id: string; readonly task?: string | null }>,
 ): ReadonlyArray<number> {
   const start = runs.findIndex((run) => run.id === firstRun);
   if (start < 0) return [];
@@ -728,6 +751,13 @@ export function taskWindow(
   for (const other of others) {
     if (typeof other !== "string" || other === firstRun) continue;
     const at = runs.findIndex((run) => run.id === other);
+    if (at > start && at < end) end = at;
+  }
+  const own = runs[start]!.task ?? null;
+  if (own !== null) {
+    const at = runs.findIndex(
+      (run, index) => index > start && run.task != null && run.task !== own,
+    );
     if (at > start && at < end) end = at;
   }
   return Array.from({ length: end - start }, (_, index) => start + index);

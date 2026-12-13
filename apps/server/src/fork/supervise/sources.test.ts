@@ -100,11 +100,45 @@ describe("supervisor sources", () => {
     assert.deepStrictEqual(reportRuns(parts.tasks, parts.runs), [{ thread: "c", run: "c-r1" }]);
   });
 
+  it("ends a task's runs at a run of another task that was not read", () => {
+    // Task t2 settled before the window, so only its run's own tag says that c-r2 is not task t's.
+    const parts = {
+      threads: [thread("p"), thread("c")],
+      runs: [run("p-r1", "p"), run("c-r1", "c", { task: "t" }), run("c-r2", "c", { task: "t2" })],
+      tasks: [task("t", { delivery: "pending" })],
+    };
+    assert.deepStrictEqual(keys(parts), ["report_undelivered:thread:c:t@c-r1"]);
+    assert.deepStrictEqual(reportRuns(parts.tasks, parts.runs), [{ thread: "c", run: "c-r1" }]);
+    // Task t's own runs are no longer among those read: the other task's run is still not its report.
+    assert.deepStrictEqual(keys({ ...parts, runs: [parts.runs[0]!, parts.runs[2]!] }), []);
+  });
+
+  it("claims nothing from waits or threads that could not be read", () => {
+    const parts = {
+      threads: [thread("p"), thread("c")],
+      runs: [run("p-r1", "p"), run("c-r1", "c", { task: "t" })],
+      tasks: [task("t", { delivery: "pending" })],
+    };
+    assert.deepStrictEqual(keys(parts), ["report_undelivered:thread:c:t@c-r1"]);
+    // The child may have ended its turn on an open wait or a watch.
+    assert.deepStrictEqual(keys({ ...parts, waits: null }), []);
+    assert.deepStrictEqual(keys({ ...parts, pullRequests: null }), []);
+    // A failed run is no turn that ended on a wait.
+    const failed = [parts.runs[0]!, run("c-r1", "c", { task: "t", status: "failed" })];
+    assert.deepStrictEqual(keys({ ...parts, runs: failed, waits: null }), [
+      "report_undelivered:thread:c:t@c-r1",
+    ]);
+    const orphan = { waits: [{ id: "x", threadId: "gone", kind: "check" as const }] };
+    assert.deepStrictEqual(keys(orphan), ["wait_orphaned:wait:x:gone@missing"]);
+    assert.deepStrictEqual(keys({ ...orphan, unreadThreads: new Set(["gone"]) }), []);
+  });
+
   it("reads a PR head with a conflict, or no check after the watch's grace time, as not pending", () => {
     const watched = (
       watch: Partial<NonNullable<SourcePullRequest["watch"]>>,
     ): SourcePullRequest => ({
       thread: "w",
+      host: "github.com",
       pr: "o/r#7",
       source: "created",
       state: "open",
@@ -132,6 +166,22 @@ describe("supervisor sources", () => {
     assert.deepStrictEqual(keys(parts(watched({ checksPending: false }))), [
       "target_failed:watch:w:o/r#7:o/r#7@h2:no-checks",
     ]);
+    // A check that awaits an approval is a check, and on another host no check can mean no CI: no
+    // event, and no CI to wait for either, so the watcher's own report is due.
+    const child = {
+      threads: [thread("p"), thread("w")],
+      runs: [run("w-r1", "w", { task: "t" })],
+      tasks: [task("t", { child: "w", delivery: "pending" })],
+    };
+    for (const pr of [
+      watched({ checksPending: false, awaitingApproval: ["ci"] }),
+      { ...watched({ checksPending: false }), host: "git.example.org" },
+    ]) {
+      assert.deepStrictEqual(keys(parts(pr)), []);
+      assert.deepStrictEqual(keys({ ...child, pullRequests: [pr] }), [
+        "report_undelivered:thread:w:t@w-r1:o/r#7@h2",
+      ]);
+    }
     // A wait on a PR no watch knows is the wait service's own: open, no event.
     assert.deepStrictEqual(
       keys({

@@ -210,7 +210,7 @@ it.layer(layer)("DelegatedResultsStore", (it) => {
     }),
   );
 
-  it.effect("supervisedTasks: open, owing and recent tasks, a linked one with its run there", () =>
+  it.effect("supervisedTasks: open and recent tasks, a linked one with its run there", () =>
     Effect.gen(function* () {
       const store = yield* DelegatedResultsStore.DelegatedResultsStore;
       // The layer is shared with the tests above, so only this test's own rows ("s-") are checked.
@@ -226,7 +226,24 @@ it.layer(layer)("DelegatedResultsStore", (it) => {
         updatedAt: OLD,
         prompt: "Act as the writer sub-agent for this task. Fix it.",
       });
-      yield* insert({ id: "s-owed", thread: "p", updatedAt: OLD, completedAt: OLD });
+      yield* insert({ id: "s-owed", thread: "p" });
+      // Ended before the window and never settled (owed, or from before delivery states): the thread
+      // was abandoned, and no tick would ever settle it.
+      yield* insert({ id: "s-old-owed", thread: "p", updatedAt: OLD, completedAt: OLD });
+      yield* insert({
+        id: "s-old-null",
+        thread: "p",
+        delivery: null,
+        updatedAt: OLD,
+        completedAt: OLD,
+      });
+      // An empty payload (migration 075 met such rows) fails neither the read nor its own columns.
+      yield* insert({ id: "s-broken", thread: "p" });
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents SET payload_json = ''
+        WHERE subagent_id = 's-broken'
+      `;
       yield* insert({ id: "s-recent", thread: "p", delivery: "delivered" });
       yield* insert({
         id: "s-remote",
@@ -248,6 +265,7 @@ it.layer(layer)("DelegatedResultsStore", (it) => {
       yield* insert({ id: "s-nochild", thread: "p", childThreadId: null, delivery: null });
       const rows = own(yield* store.supervisedTasks(SINCE));
       assert.deepStrictEqual(rows.map((row) => row.id).toSorted(), [
+        "s-broken",
         "s-open",
         "s-owed",
         "s-recent",

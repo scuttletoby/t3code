@@ -62,8 +62,9 @@ export class DelegatedResultsStore extends Context.Service<
       messageIds: ReadonlyArray<string>,
     ) => Effect.Effect<ReadonlyMap<string, string> | null>;
     /**
-     * Fork (supervisor, issue 1627): every delegated task that is open, still owes its result, or
-     * ended at or after `sinceIso`, in creation order. Null: unreadable now.
+     * Fork (supervisor, issue 1627): every delegated task that is open or ended at or after
+     * `sinceIso`, in creation order. An older ended one is left out even if its result is still
+     * owed: like the reminder, it belongs to an abandoned thread. Null: unreadable now.
      */
     readonly supervisedTasks: (
       sinceIso: string,
@@ -189,18 +190,21 @@ const make = Effect.gen(function* () {
         child_thread_id AS child,
         status,
         completion_delivery_state AS delivery,
-        json_extract(payload_json, '$.remoteChild.environmentId') AS environment_id,
-        json_extract(payload_json, '$.remoteChild.threadId') AS remote_thread_id,
-        json_extract(payload_json, '$.remoteChild.runId') AS remote_run_id,
-        json_type(payload_json, '$.result') = 'text' AS has_result,
-        substr(json_extract(payload_json, '$.prompt'), 1, 400) AS prompt
-      FROM orchestration_v2_projection_subagents
-      WHERE origin = 'app_owned'
-        AND (
-          status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
-          OR COALESCE(completion_delivery_state, '') IN ('pending', 'claimed', '')
-          OR COALESCE(completed_at, updated_at) >= ${sinceIso}
-        )
+        json_extract(payload, '$.remoteChild.environmentId') AS environment_id,
+        json_extract(payload, '$.remoteChild.threadId') AS remote_thread_id,
+        json_extract(payload, '$.remoteChild.runId') AS remote_run_id,
+        json_type(payload, '$.result') = 'text' AS has_result,
+        substr(json_extract(payload, '$.prompt'), 1, 400) AS prompt
+      FROM (
+        -- One broken payload must not fail the whole read.
+        SELECT *, CASE WHEN json_valid(payload_json) THEN payload_json END AS payload
+        FROM orchestration_v2_projection_subagents
+        WHERE origin = 'app_owned'
+          AND (
+            status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+            OR COALESCE(completed_at, updated_at) >= ${sinceIso}
+          )
+      )
       ORDER BY COALESCE(started_at, updated_at), subagent_id
     `.pipe(
       Effect.map((rows) =>

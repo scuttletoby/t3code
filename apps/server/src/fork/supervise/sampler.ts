@@ -1,7 +1,8 @@
 /**
  * Fork (supervisor step 4, issue 1627): the progress sampler. A kind becomes silent only past its
- * largest measured real gap plus a margin, so no timeout is typed in. In memory: after a restart the
- * gaps are measured again, so a silence notice comes later, never earlier.
+ * largest measured real gap plus a margin, so no timeout is typed in. The measured gaps only grow and
+ * outlive a restart (the dry run file holds them, see `seed`); the samples do not, so after a restart
+ * a silence notice comes later, never earlier.
  */
 import type { ForkSupervisorSilence } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -18,13 +19,17 @@ export interface ProgressReading {
 }
 
 export interface BookOptions {
-  /** Samples kept per run: enough to see a flat streak past the largest threshold. */
+  /** Samples kept per run; more where its kind's threshold needs a longer flat streak. */
   readonly keep: number;
   /** Real gaps a kind needs before it can be silent. */
   readonly minGaps: number;
 }
 
-const DEFAULT_BOOK_OPTIONS: BookOptions = { keep: 240, minGaps: 5 };
+/**
+ * After n gaps the next one is the longest yet about once in n + 1 times, so a kind with few gaps
+ * has a threshold its next normal gap can pass.
+ */
+const DEFAULT_BOOK_OPTIONS: BookOptions = { keep: 240, minGaps: 50 };
 
 /** The flat ticks that make a run silent: the largest real gap plus half of it, at least 2. */
 export const silentAfter = (largestGap: number) =>
@@ -55,6 +60,17 @@ export function makeProgressBook(options: BookOptions = DEFAULT_BOOK_OPTIONS) {
   const gaps = new Map<string, { count: number; largest: number }>();
   let lastTick = -1;
 
+  /** Takes over gaps measured before a restart. The same ones twice change nothing. */
+  const seed = (measured: ReadonlyArray<ForkSupervisorSilence>) => {
+    for (const { kind, gaps: count, largestGap } of measured) {
+      const seen = gaps.get(kind) ?? { count: 0, largest: 0 };
+      gaps.set(kind, {
+        count: Math.max(seen.count, count),
+        largest: Math.max(seen.largest, largestGap),
+      });
+    }
+  };
+
   /**
    * One tick's readings, by run id. A run not read this tick is forgotten (it ended, or its counters
    * could not be read: no reading, no sample, so it is never silent on guesses). The same tick twice
@@ -72,7 +88,8 @@ export function makeProgressBook(options: BookOptions = DEFAULT_BOOK_OPTIONS) {
       const book = runs.get(id) ?? { kind, samples: [], flat: 0 };
       runs.set(id, book);
       book.samples.push({ run: id, tick, awake, ...reading });
-      if (book.samples.length > options.keep) book.samples.shift();
+      const reach = silentAfter(gaps.get(book.kind)?.largest ?? 0) + 1;
+      if (book.samples.length > Math.max(options.keep, reach)) book.samples.shift();
       if (!awake) continue;
       if (book.last !== undefined && same(book.last, reading)) book.flat += 1;
       else {
@@ -109,7 +126,7 @@ export function makeProgressBook(options: BookOptions = DEFAULT_BOOK_OPTIONS) {
       ),
     );
 
-  return { record, samples, silence, silenceTicks };
+  return { seed, record, samples, silence, silenceTicks };
 }
 
 /**

@@ -702,7 +702,7 @@ const rows: ReadonlyArray<Row> = [
       runs: [run("queue-r1", "queue", { status: "completed" })],
       prWatches: [{ id: "watch-1", watcher: "queue", pr: "pr-9" }],
       pullRequests: [
-        { id: "pr-9", state: "open", head: "h2", blocked: "no", checks: [], noChecks: true },
+        { id: "pr-9", state: "open", head: "h2", blocked: "no", checks: [], noChecks: "missing" },
       ],
     }),
     states: { queue: { kind: "waiting-on", on: [{ kind: "pr", id: "pr-9" }] } },

@@ -25,6 +25,7 @@ const context = (tick: number, extra: Partial<TickContext> = {}): TickContext =>
   tick,
   tickedAt: tick * 60_000,
   running: new Set(),
+  unreadThreads: new Set(),
   waiterOf: new Map([["wait:w1", "gone"]]),
   projectOf: new Map([
     ["c", "proj"],
@@ -57,8 +58,10 @@ describe("supervisor dry run", () => {
     // The condition cleared for a tick: the key starts again.
     ledger.update([], context(3));
     assert.strictEqual(ledger.update([report], context(4)).rows[0]!.ticks, 1);
+    // Ticks 5 and 6 judged nothing (the setting was off, or they failed): not two in a row.
+    assert.strictEqual(ledger.update([report], context(7)).rows[0]!.ticks, 1);
     // A restart is a new ledger: every key starts at one tick, so nothing is sent twice.
-    assert.isFalse(makeDryLedger().update([report], context(5)).rows[0]!.wouldSend);
+    assert.isFalse(makeDryLedger().update([report], context(8)).rows[0]!.wouldSend);
   });
 
   it("holds a report while the thread to wake is running: its turn's end reads its results", () => {
@@ -67,6 +70,9 @@ describe("supervisor dry run", () => {
     const row = ledger.update([report], context(2, { running: new Set(["p"]) })).rows[0]!;
     assert.isFalse(row.wouldSend);
     assert.include(row.held ?? "", "p is running");
+    const unread = ledger.update([report], context(3, { unreadThreads: new Set(["p"]) })).rows[0]!;
+    assert.isFalse(unread.wouldSend);
+    assert.include(unread.held ?? "", "p could not be read");
   });
 
   it("shows a reader only its own rows, and marks an old file stale", () => {

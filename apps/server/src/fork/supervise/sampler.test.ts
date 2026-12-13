@@ -1,7 +1,7 @@
 /**
  * Fork (supervisor step 4): the progress sampler. A kind is silent only past its largest measured
  * real gap plus a margin; a tick the machine slept through neither counts nor breaks; the same tick
- * twice counts once; a restart (a new book) starts with no threshold, so a notice comes later.
+ * twice counts once; a restart (a new book) takes over the measured gaps, so a notice comes later.
  */
 import { assert, describe, it } from "@effect/vitest";
 
@@ -46,5 +46,36 @@ describe("progress sampler", () => {
     book.record(2, true, new Map());
     assert.deepStrictEqual(book.samples(), []);
     assert.deepStrictEqual(makeProgressBook().silenceTicks(), {});
+  });
+
+  it("never lowers a threshold by a restart, and gives none after a few short gaps", () => {
+    const options = { keep: 10, minGaps: 5 };
+    /** Runs a book through these flat streaks, each ended by progress; returns its next tick. */
+    const play = (book: ReturnType<typeof makeProgressBook>, gaps: ReadonlyArray<number>) => {
+      let tick = 0;
+      gaps.forEach((gap, index) => {
+        for (let flat = 0; flat <= gap; flat += 1) tickOf(book, (tick += 1), index);
+      });
+      tickOf(book, (tick += 1), gaps.length);
+      return tick;
+    };
+    const before = makeProgressBook(options);
+    play(before, [1, 1, 44, 1, 1]);
+    assert.deepStrictEqual(before.silenceTicks(), { writer: 66 });
+
+    const after = makeProgressBook(options);
+    after.seed(before.silence());
+    after.seed(before.silence());
+    assert.deepStrictEqual(after.silence(), before.silence());
+    const last = play(after, [1, 1, 1, 1, 1]);
+    assert.deepStrictEqual(after.silenceTicks(), { writer: 66 });
+    // A threshold past `keep` can still be reached: the flat streak's samples are kept.
+    for (let flat = 1; flat <= 100; flat += 1) tickOf(after, last + flat, 5);
+    assert.strictEqual(after.samples().length, 67);
+
+    // A first start has nothing to take over: a few short gaps do not make a threshold.
+    const first = makeProgressBook();
+    play(first, [1, 1, 1, 1, 1]);
+    assert.deepStrictEqual(first.silenceTicks(), {});
   });
 });

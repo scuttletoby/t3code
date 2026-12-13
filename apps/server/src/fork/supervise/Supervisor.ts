@@ -2,6 +2,7 @@
  * Fork (supervisor step 4, issue 1627): each tick reads the records, samples progress, judges and
  * writes what step 5 would send to the dry run file. DRY RUN: it sends nothing, wakes nobody and
  * changes nothing. A source that cannot be read is named in `unread`; nothing is guessed for it.
+ * The one thing it takes from its own file is the measured gaps, once, at its first tick.
  */
 import { RunId, ThreadId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -24,8 +25,15 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
 import * as WaitStore from "../../waits/WaitStore.ts";
 import * as WorkAdmission from "../../workAdmission.ts";
+import { REMINDER_MAX_AGE_MS } from "../delegatedResults/delegatedResults.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
-import { DRY_RUN_FILE, encodeDryRun, makeDryLedger, TICK_INTERVAL_MS } from "./dryRun.ts";
+import {
+  DRY_RUN_FILE,
+  encodeDryRun,
+  makeDryLedger,
+  readMeasuredSilence,
+  TICK_INTERVAL_MS,
+} from "./dryRun.ts";
 import { judgeSupervision } from "./judge.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
@@ -40,13 +48,11 @@ import {
   taskKind,
 } from "./sources.ts";
 
-/** Settled tasks this recent are read too: their runs bound a reused child's newer task. */
-const SETTLED_TASKS_FOR = Duration.days(1);
 /** Runs read per thread: a task's first run is among them while it is open. */
 const RUNS_PER_THREAD = 40;
 const CGROUP_ROOT = "/sys/fs/cgroup";
 
-const make = Effect.fn("Supervisor.make")(function* (
+export const make = Effect.fn("Supervisor.make")(function* (
   options: { readonly interval: Duration.Input } = { interval: Duration.millis(TICK_INTERVAL_MS) },
 ) {
   const config = yield* ServerConfig;
@@ -69,6 +75,7 @@ const make = Effect.fn("Supervisor.make")(function* (
   const ledger = makeDryLedger();
   /** A run that ended keeps its final message: read once. */
   const finals = new Map<string, boolean>();
+  let seeded = false;
   let tick = 0;
   let clocks: { readonly wall: number; readonly mono: number } | undefined;
 
@@ -109,21 +116,28 @@ const make = Effect.fn("Supervisor.make")(function* (
           );
 
   const tickOnce = Effect.fn("Supervisor.tick")(function* () {
+    // Counted while the setting is off too, so the ledger sees that ticks are missing.
+    tick += 1;
     const enabled = yield* settings.getSettings.pipe(
       Effect.map((current) => current.waitFor.enabled),
       quiet(false),
     );
     if (!enabled) return;
-    tick += 1;
+    if (!seeded) {
+      book.seed(
+        yield* readMeasuredSilence(filePath).pipe(Effect.provideService(FileSystem.FileSystem, fs)),
+      );
+      seeded = true;
+    }
     const wall = yield* Clock.currentTimeMillis;
     const mono = performance.now();
     const awake =
       clocks === undefined || awakeTick(wall - clocks.wall, mono - clocks.mono, intervalMs);
     clocks = { wall, mono };
     const unread: string[] = [];
-    const sinceIso = DateTime.formatIso(
-      DateTime.makeUnsafe(wall - Duration.toMillis(SETTLED_TASKS_FOR)),
-    );
+    // Ended tasks no older than the reminder's: an owed one, and a settled one whose runs bound the
+    // newer task of a reused child.
+    const sinceIso = DateTime.formatIso(DateTime.makeUnsafe(wall - REMINDER_MAX_AGE_MS));
 
     const taskRows = yield* tasksStore.supervisedTasks(sinceIso);
     if (taskRows === null) unread.push("tasks");
@@ -133,9 +147,9 @@ const make = Effect.fn("Supervisor.make")(function* (
       .load({ nowMs: wall, repair: false })
       .pipe(quiet({ _tag: "Unreadable" } as const));
     if (loaded._tag !== "Loaded") unread.push("waits");
-    const waits: SourceWait[] =
+    const waits: SourceWait[] | null =
       loaded._tag !== "Loaded"
-        ? []
+        ? null
         : loaded.waits
             .filter((wait) => wait.state === "waiting" || wait.state === "delivering")
             .map((wait) => ({
@@ -150,38 +164,45 @@ const make = Effect.fn("Supervisor.make")(function* (
     const linked: ReadonlyArray<ProjectionStore.ProjectionThreadPullRequests> | undefined =
       yield* projections.getThreadsWithPullRequests().pipe(quiet(undefined));
     if (linked === undefined) unread.push("pull requests");
-    const pullRequests: SourcePullRequest[] = (linked ?? []).flatMap((thread) =>
-      (thread.pullRequests ?? []).flatMap((link) =>
-        link.snapshot === null
-          ? []
-          : [
-              {
-                thread: thread.id,
-                pr: `${link.repository}#${link.number}`.toLowerCase(),
-                source: link.source,
-                state: link.snapshot.state,
-                syncedAt: link.snapshot.syncedAt,
-                ...(link.snapshot.mergeability === undefined
-                  ? {}
-                  : { mergeability: link.snapshot.mergeability }),
-                ...(link.watch === undefined
-                  ? {}
-                  : {
-                      watch: {
-                        headSha: link.watch.headSha,
-                        failedChecks: link.watch.failedChecks,
-                        passedChecks: link.watch.passedChecks,
-                        passed: link.watch.passed,
-                        conflicting: link.watch.conflicting,
-                        ...(link.watch.checksPending === undefined
-                          ? {}
-                          : { checksPending: link.watch.checksPending }),
-                      },
-                    }),
-              },
-            ],
-      ),
-    );
+    const pullRequests: SourcePullRequest[] | null =
+      linked === undefined
+        ? null
+        : linked.flatMap((thread) =>
+            (thread.pullRequests ?? []).flatMap((link) =>
+              link.snapshot === null
+                ? []
+                : [
+                    {
+                      thread: thread.id,
+                      host: link.host,
+                      pr: `${link.repository}#${link.number}`.toLowerCase(),
+                      source: link.source,
+                      state: link.snapshot.state,
+                      syncedAt: link.snapshot.syncedAt,
+                      ...(link.snapshot.mergeability === undefined
+                        ? {}
+                        : { mergeability: link.snapshot.mergeability }),
+                      ...(link.watch === undefined
+                        ? {}
+                        : {
+                            watch: {
+                              headSha: link.watch.headSha,
+                              failedChecks: link.watch.failedChecks,
+                              passedChecks: link.watch.passedChecks,
+                              passed: link.watch.passed,
+                              conflicting: link.watch.conflicting,
+                              ...(link.watch.checksPending === undefined
+                                ? {}
+                                : { checksPending: link.watch.checksPending }),
+                              ...(link.watch.awaitingApproval === undefined
+                                ? {}
+                                : { awaitingApproval: link.watch.awaitingApproval }),
+                            },
+                          }),
+                    },
+                  ],
+            ),
+          );
 
     // The threads to read: anything that may run, task parents and children here, waiters.
     const index = yield* threads.listActiveShellIndex().pipe(quiet(undefined));
@@ -189,22 +210,33 @@ const make = Effect.fn("Supervisor.make")(function* (
     const ids = new Set<string>([
       ...(index ?? []).filter((entry) => entry.mayBeLive).map((entry) => entry.id),
       ...tasks.flatMap((task) => [task.parent, ...(task.child === null ? [] : [task.child])]),
-      ...waits.map((wait) => wait.threadId),
-      ...pullRequests.filter((entry) => entry.watch !== undefined).map((entry) => entry.thread),
+      ...(waits ?? []).map((wait) => wait.threadId),
+      ...(pullRequests ?? [])
+        .filter((entry) => entry.watch !== undefined)
+        .map((entry) => entry.thread),
     ]);
 
     const shells: SourceThread[] = [];
+    const unreadThreads = new Set<string>();
     const runs: Array<Omit<SourceRun, "finalMessage">> = [];
     yield* Effect.forEach(
       [...ids].toSorted(),
       (id) =>
         Effect.gen(function* () {
-          const shell = yield* threads.getThreadShell(ThreadId.make(id)).pipe(quiet(null));
-          if (shell === null || shell.deletedAt !== null) return;
-          const records = yield* threads
-            .getThreadRecords(ThreadId.make(id), ["runs"], { latestRunLimit: RUNS_PER_THREAD })
-            .pipe(quiet(undefined));
-          if (records === undefined) return;
+          const shell = yield* threads.getThreadShell(ThreadId.make(id)).pipe(quiet(undefined));
+          if (shell === null || (shell !== undefined && shell.deletedAt !== null)) return;
+          const records =
+            shell === undefined
+              ? undefined
+              : yield* threads
+                  .getThreadRecords(ThreadId.make(id), ["runs"], {
+                    latestRunLimit: RUNS_PER_THREAD,
+                  })
+                  .pipe(quiet(undefined));
+          if (shell === undefined || records === undefined) {
+            unreadThreads.add(id);
+            return;
+          }
           shells.push({
             id,
             projectId: shell.projectId,
@@ -222,6 +254,12 @@ const make = Effect.fn("Supervisor.make")(function* (
         }),
       { concurrency: 4, discard: true },
     );
+    if (unreadThreads.size > 0) {
+      unread.push(`${unreadThreads.size} of ${ids.size} threads`);
+      yield* Effect.logWarning("supervisor: threads cannot be read", {
+        threadIds: [...unreadThreads].toSorted(),
+      });
+    }
     // Runs in start order per thread (forEach may finish threads out of order; each thread's own
     // runs stay in order).
     const newest = new Map<string, Omit<SourceRun, "finalMessage">>();
@@ -317,6 +355,7 @@ const make = Effect.fn("Supervisor.make")(function* (
       liveSessions: live,
       samples: book.samples(),
       silenceTicks: book.silenceTicks(),
+      unreadThreads,
     });
     const judged = judgeSupervision(snapshot);
     const waiterOf = new Map([
@@ -329,6 +368,7 @@ const make = Effect.fn("Supervisor.make")(function* (
       running: new Set(
         snapshot.runs.filter((run) => run.status === "running").map((run) => run.thread),
       ),
+      unreadThreads,
       waiterOf,
       projectOf,
       unread,

@@ -46,7 +46,7 @@ export type ForkSupervisorRow = typeof ForkSupervisorRow.Type;
 /** Per thread kind: the measured largest real gap, and the flat ticks that make a run silent. */
 export const ForkSupervisorSilence = Schema.Struct({
   kind: Schema.String,
-  /** Flat streaks of this kind that ended in progress, measured since the server started. */
+  /** Flat streaks of this kind that ended in progress; kept across restarts, so it only grows. */
   gaps: NonNegativeInt,
   largestGap: NonNegativeInt,
   /** Absent until enough gaps are measured: a kind without it is never silent. */
@@ -62,7 +62,7 @@ export const ForkSupervisorDryRun = Schema.Struct({
   tick: NonNegativeInt,
   /** The tick is older than a few intervals: the supervisor stopped or the server is busy. */
   stale: Schema.optionalKey(Schema.Boolean),
-  /** Sources that could not be read on this tick, e.g. `links`; their records were left out. */
+  /** Sources that could not be read on this tick, e.g. `links`; nothing is claimed from them. */
   unread: Schema.Array(Schema.String),
   rows: Schema.Array(ForkSupervisorRow),
   silence: Schema.Array(ForkSupervisorSilence),
