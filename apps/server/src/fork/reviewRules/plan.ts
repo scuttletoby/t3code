@@ -18,6 +18,8 @@ export interface ReviewBlock {
     readonly weight: ReviewWeight;
     readonly paths: ReadonlyArray<string>;
     readonly lenses: ReadonlyArray<string>;
+    /** Names of rules further down: a path one of their globs matches goes on down the list (review_judge.first_rule). */
+    readonly except_rules?: ReadonlyArray<string>;
   }>;
   readonly lenses: Readonly<Record<string, { readonly prompt: string }>>;
   /** approach_at null: no round requires the approach lens, which may then go unnamed (left out is refused). */
@@ -91,6 +93,28 @@ function matchesEveryPath(glob: string): boolean {
   return rest.length < segs.length && rest.length <= 1 && rest.every(any);
 }
 
+/**
+ * review_judge.first_rule: the first rule a glob of which matches `path` and no glob of a rule its except_rules names
+ * does. Each rule's globs are matched once.
+ */
+function firstRule(review: ReviewBlock, path: string): ReviewBlock["rules"][number] | undefined {
+  const byName = new Map(review.rules.map((r) => [r.name, r]));
+  const hit = new Map<string, boolean>();
+  const matches = (r: ReviewBlock["rules"][number]) => {
+    let m = hit.get(r.name);
+    if (m === undefined) hit.set(r.name, (m = r.paths.some((g) => globMatches(g, path))));
+    return m;
+  };
+  return review.rules.find(
+    (r) =>
+      matches(r) &&
+      !(r.except_rules ?? []).some((n) => {
+        const named = byName.get(n);
+        return named !== undefined && matches(named);
+      }),
+  );
+}
+
 const catchAll = (review: ReviewBlock) => review.rules.find((r) => r.paths.some(matchesEveryPath));
 
 /**
@@ -161,7 +185,7 @@ export function planReview(
     counted.set(rule.name, null);
   }
   for (const p of paths) {
-    const rule = review.rules.find((r) => r.paths.some((g) => globMatches(g, p)));
+    const rule = firstRule(review, p);
     if (!rule) refuse(`no rule matches the changed path ${JSON.stringify(p)}`);
     counted.get(rule.name)!.push(p);
     if (exact.has(p) || globMatches(WORKFLOWS, p)) {
