@@ -6,7 +6,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
 import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, time
-import unittest
+import unittest, urllib.parse
 from unittest.mock import patch
 
 # RedCheck loads a copied filler outside its normal kit directory.
@@ -238,7 +238,8 @@ class FakeWorld:
                     'labels': [{'name': x} for x in p.get('labels', [])]}
         for n, p in prs.items():
             if f'/commits/{p["headRefOid"]}/' in args[1]:
-                return p.get('checks', [])
+                name = urllib.parse.parse_qs(urllib.parse.urlsplit(args[1]).query).get('check_name', [''])[0]
+                return [c for c in p.get('checks', []) if c.get('name', 'fork-ci-result') == name]
         return []
 
     def gh_text(self, args):
@@ -1076,6 +1077,26 @@ class OtherRepos(Base):
         self.assertIn(['pr', 'view', '7', '-R', 'example/lib', '--json', 'state,headRefOid,isDraft,labels'],
                       self.w.gh_calls)
 
+    def test_a_parents_ci_check_is_its_repos_check_and_a_missing_run_says_so(self):
+        self.cfg['machines']['north']['maxAgents'] = 3
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib', 'ciCheck': 'CI / test'}]
+        named = lambda pr: dict(pr, checks=[dict(c, name='CI / test') for c in pr['checks']])  # noqa: E731
+        self.w.prs[7] = green()                                  # example/app#7: fork-ci-result green
+        self.w.repos['example/lib'] = {7: named(green(HEAD2))}
+        self.w.repos['example/doc'] = {7: named(green())}        # no "parents" entry: fork-ci-result, none ran
+        self.item('app7', readyWhen={'type': 'pr-green', 'pr': 7})
+        self.item('lib7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='Example/Lib')
+        self.item('doc7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='example/doc')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['app7', 'lib7'])
+        asked = [a[1] for a in self.w.gh_calls if '/check-runs?' in a[1]]
+        self.assertIn(f'repos/example/lib/commits/{HEAD2}/check-runs?check_name=CI%20%2F%20test&filter=latest'
+                      '&per_page=20', asked)
+        self.assertTrue(any(a.startswith('repos/example/app/') and 'check_name=fork-ci-result' in a for a in asked))
+        self.assertTrue(any('waiting doc7: PR example/doc#7 has no fork-ci-result run on a1b2c3d yet (another name? '
+                            'set "ciCheck" on the "parents" entry with "repo": "example/doc")' in l
+                            for l in self.log_lines()))
+
     def test_a_repo_gh_cannot_read_holds_only_its_item_and_is_logged_once(self):
         self.w.unreadable.add('example/private')
         self.item('p1', readyWhen={'type': 'pr-merged', 'pr': 7}, repo='example/private')
@@ -1723,7 +1744,12 @@ class BrokenQueueFiles(Base):
         r = subprocess.run([sys.executable, '-I', '-B', BIN, '--config', cfg], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertIn('"stateDir" is required', r.stderr)
-        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}}):
+        lib = {'id': 'thread-lib', 'repo': 'example/lib', 'ciCheck': 'CI / test'}
+        for bad in ({'parents': [{'name': 'no id'}]}, {'parents': 'thread-a'}, {'idleAlarm': {'to': 'thread-a'}},
+                    {'parents': [{'id': 'thread-lib', 'ciCheck': 'CI / test'}]},             # a name without its repo
+                    {'parents': [dict(lib, ciCheck=' ')]},
+                    {'parents': [lib, dict(lib, id='thread-lib2', ciCheck='build')]},         # one repo, two names
+                    {'parents': [dict(lib, repo='Example/App')]}):                     # not the config's own name
             with self.subTest(bad=bad):
                 with self.assertRaises(sf.ConfigError):
                     sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, **bad))))
@@ -4218,8 +4244,11 @@ class FixRed(Base):
 
     def test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours(self):
         self.cfg['machines']['north'].update(maxAgents=2, projects={'example/lib': 'project-lib'})
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib', 'ciCheck': 'build'}]
         self.w.prs[7] = green()                                  # example/app#7: green
-        self.w.repos['example/lib'] = {7: red()}                 # example/lib#7: red
+        lib = red()
+        lib['checks'][0]['name'] = 'build'                       # example/lib's own check name
+        self.w.repos['example/lib'] = {7: lib}                   # example/lib#7: red
         self.item('lib7', readyWhen={'type': 'pr-green', 'pr': 7}, repo='example/lib')
         self.item('w-fix-7')                                     # works on example/app#7, not on example/lib#7
         self.run_filler()
@@ -4228,7 +4257,7 @@ class FixRed(Base):
         rec = self.started(iid)
         self.assertEqual((rec['repo'], rec['pr'], rec['title']),
                          ('example/lib', 7, 'Fix the red CI of example/lib#7 (a1b2c3d)'))
-        self.assertIn(') in example/lib.', self.text(rec['brief']))
+        self.assertIn('a1b2c3d, build: failure) in example/lib.', self.text(rec['brief']))
         start = [b for b in self.w.api.starts if b['task']['title'] == rec['title']][0]
         self.assertEqual(start['task']['target']['projectId'], 'project-lib')
         self.assertNotIn('issue', start)                         # #7 of the parent's repo is another PR
