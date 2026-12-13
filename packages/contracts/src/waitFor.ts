@@ -19,6 +19,7 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { ForkSupervisorDryRun } from "./forkSupervisor.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 const positiveIntDefault = (value: number) =>
@@ -609,6 +610,8 @@ export const WaitListResult = Schema.Struct({
       pullRequests: Schema.Array(WaitArmedPullRequest),
     }),
   ),
+  /** Fork (issue 1627): what the supervisor would send about this thread (its project's, with scope "project"); dry run, nothing is sent. */
+  supervisor: Schema.optionalKey(ForkSupervisorDryRun),
 });
 export type WaitListResult = typeof WaitListResult.Type;
 

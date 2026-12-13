@@ -103,6 +103,7 @@ export * from "./forkOwnerQuestionList.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
 export * from "./forkRoleQuestions.ts";
+export * from "./forkSupervisor.ts";
 export * from "./forkWorkPanel.ts";
 export * from "./handoff.ts";
 export * from "./mcpProfile.ts";

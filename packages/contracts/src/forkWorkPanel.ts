@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 
 import { EnvironmentAuthorizationError } from "./auth.ts";
 import { NonNegativeInt, PositiveInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ForkSupervisorDryRun } from "./forkSupervisor.ts";
 
 /** The method name. Not in upstream's `WS_METHODS`: it is the fork's own. */
 export const FORK_WORK_PANEL_METHOD = "fork.workPanel" as const;
@@ -188,6 +189,8 @@ export const ForkWorkPanelAnswer = Schema.Struct({
   slotQueue: Schema.optionalKey(ForkSlotQueue),
   /** With the capacity read only; absent where no gardener is set up (or an older server). */
   gardeners: Schema.optionalKey(Schema.Array(ForkGardenerRun)),
+  /** With the capacity read only: the supervisor's dry run here (fork issue 1627); absent while off. */
+  supervisor: Schema.optionalKey(ForkSupervisorDryRun),
 });
 export type ForkWorkPanelAnswer = typeof ForkWorkPanelAnswer.Type;
 
