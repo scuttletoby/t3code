@@ -82,7 +82,7 @@ export const lensStartCall = Effect.fn("lensStart.call")(function* (input: LensS
     threadId: caller.id,
     projectId: caller.projectId,
     start: server.startInRequest(scope),
-    waitForCi: ({ number, head, checks }) =>
+    waitForCi: ({ number, head, checks, repository, host }) =>
       waits
         .register({
           threadId: caller.id,
@@ -90,10 +90,10 @@ export const lensStartCall = Effect.fn("lensStart.call")(function* (input: LensS
           ...(parentThreadId === null ? {} : { parentThreadId }),
           input: {
             kind: "pr",
-            pr: { number },
+            pr: { number, ...(repository === undefined ? {} : { repository }) },
             note: `lens_start #${number} after CI`,
           },
-          narrow: { checks, head },
+          narrow: { checks, head, ...(host === undefined ? {} : { host }) },
           action: server.waitForCiAction,
         })
         .pipe(
