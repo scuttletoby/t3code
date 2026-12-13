@@ -46,6 +46,7 @@
           ".github/fork-test-select.json",
           ".github/fork-tests-upstream.json",
           ".github/fork-upstream.json",
+          ".github/fork-upstream-files-approvals.json",
           ".github/fork-windows-tests-upstream.json",
           ".github/scripts/fork-schema-check.cjs",
           ".github/scripts/fork-schema-check.test.cjs",
