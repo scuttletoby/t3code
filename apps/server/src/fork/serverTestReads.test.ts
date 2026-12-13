@@ -79,7 +79,7 @@ describe("server test reads by path", () => {
     ).toBe(true);
     expect(
       has(
-        `${S}/orchestration-v2/testkit/ThreadMergeBack.integration.test.ts`,
+        `${S}/orchestration-v2/testkit/fixtures/index.ts`,
         "folder",
         `${S}/orchestration-v2/testkit/fixtures`,
       ),
@@ -93,9 +93,6 @@ describe("server test reads by path", () => {
     // Counted as changed, so vitest picks the test itself and every test that imports a counted testkit.
     expect(counted).toContain(
       "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRecovery.integration.test.ts",
-    );
-    expect(counted).toContain(
-      "apps/server/src/orchestration-v2/testkit/ThreadMergeBack.integration.test.ts",
     );
     expect(counted).toContain("apps/server/src/orchestration-v2/testkit/fixtures/index.ts");
     expect(counted).not.toContain("apps/server/src/fork/continuationSlot.test.ts");

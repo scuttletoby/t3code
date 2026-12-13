@@ -37,12 +37,14 @@ function assistantRowLayout(layout: SidebarRowLayout): SidebarRowLayout {
   return row;
 }
 
+/** The sidebar's row component, or upstream's `memo` of it (`{ type: SortableThreadRow }`). */
+const isThreadRow = (type: unknown) =>
+  type === SortableThreadRow ||
+  (typeof type === "object" && type !== null && "type" in type && type.type === SortableThreadRow);
+
 /** The list's own row for the assistant's thread, drawn with the assistant's layout. */
 export function assistantRow(row: ReactNode): ReactNode {
-  if (
-    !isValidElement<ComponentProps<typeof SortableThreadRow>>(row) ||
-    row.type !== SortableThreadRow
-  ) {
+  if (!isValidElement<ComponentProps<typeof SortableThreadRow>>(row) || !isThreadRow(row.type)) {
     return row;
   }
   return cloneElement(row, {
