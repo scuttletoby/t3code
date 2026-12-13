@@ -126,10 +126,13 @@ class TestedStep(unittest.TestCase):
                           HEAD_RUN='true', RESOLVED=self.repo.main, RUN_SHA=self.repo.main)
         self.assertEqual(o, {'tested_main': self.repo.main})
 
-    def test_release_run_of_main_by_name_records_the_resolved_commit(self):
-        o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', RUN_REF='refs/heads/main', REF='main',
-                          RESOLVED=self.repo.main, RUN_SHA=self.repo.main)
-        self.assertEqual(o, {'tested_main': self.repo.main})
+    def test_release_run_of_main_by_name_or_its_own_commit_records_the_resolved_commit(self):
+        # Fork tests daily calls it with ref = github.sha, the commit it runs on.
+        for ref in ('main', self.repo.main):
+            with self.subTest(ref=ref):
+                o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', RUN_REF='refs/heads/main', REF=ref,
+                                  RESOLVED=self.repo.main, RUN_SHA=self.repo.main)
+                self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_train_or_release_of_another_ref_records_none(self):
         for ref in ('train/20261129T000000Z', self.repo.main, 'v1.0.0'):

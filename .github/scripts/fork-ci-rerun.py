@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fork only: one automatic re-run of a failed Fork tests run, only for a known infrastructure sign.
 
-  python3 -I fork-ci-rerun.py sweep [--run-id N]   .github/workflows/fork-ci-rerun.yml (every 10 minutes, GitHub-hosted,
+  python3 -I fork-ci-rerun.py sweep [--run-id N]   .github/workflows/fork-ci-rerun.yml (hourly, GitHub-hosted,
                                                    actions: write, checks: read, issues: write): each failed trusted run
                                                    that ended in the last catch_up_minutes (or only run N) whose every
                                                    failed job shows a sign gets GitHub's own "re-run failed jobs", once.
