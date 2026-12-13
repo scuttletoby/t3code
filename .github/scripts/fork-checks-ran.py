@@ -25,8 +25,10 @@ checkout: pull_request_target runs the base branch's copy of fork-checks.yml, so
 or file is judged by the names the base branch's copy produces, and cannot edit the config its own check reads.
 Missing or undecodable there: fail.
 
-It polls every poll_seconds for at most wait_seconds (MISSING_SECONDS while there is no such run at all), counted from before the config is read (its git calls count),
-then fails. The job's timeout leaves room for the checkout, the cap, one last poll and a minute for the job's
+It polls every poll_seconds for at most wait_seconds (MISSING_SECONDS while there is no such run at all), counted from
+before the config is read (its git calls count), then fails. While there is no such run it also reads the pull request:
+one merged or closed meanwhile fails at once (GitHub lists only open pull requests on a run, so its run cannot be
+matched any more). The job's timeout leaves room for the checkout, the cap, one last poll and a minute for the job's
 set-up: fork-contracts.test.py checks it with GIT_TIMEOUT, GIT_CALLS, API_TIMEOUT and API_CALLS_PER_POLL below, so
 the message shows. An API error fails closed: a rate limit or a server error is retried within the same cap (and
 named in the failure if it lasts), any other error (403, 404 ...) fails at once. A pull request from another fork
@@ -58,6 +60,7 @@ SHA = re.compile(r'[0-9a-f]{40}')
 NUMBER = re.compile(r'[1-9][0-9]*')
 GIT_TIMEOUT, GIT_CALLS = 60, 3            # seconds per git call; at most cat-file, fetch, show
 API_TIMEOUT, API_CALLS_PER_POLL = 30, 2   # seconds per API call; one poll: the run list, then one run's jobs
+#                                           or (no run of this pull request) the pull request
 # --copy (fork-checks.yml on a title or body edit): its first step's name, and how long it waits for the real check.
 COPY_STEP = 'Copy the newest real check (a title or body edit)'
 COPY_WAIT_SECONDS = 480
@@ -234,6 +237,17 @@ def look(api, sha, name, workflow, repo, number, before=None, real_only=False):
     return None
 
 
+def closed_pull_request(api, number):
+    """None while pull request `number` is open, else how it ended ('merged at ...' or 'closed at ...'). GitHub lists
+    only open pull requests on a run, so once this one is merged or closed while its tests run, its fork-checks run
+    no longer names it and look() finds nothing: without this the wait ran out MISSING_SECONDS later with the policy
+    message, though fork-checks had run."""
+    p = api.get(f'pulls/{number}')
+    if p['state'] == 'open':
+        return None
+    return f'merged at {p["merged_at"]}' if p.get('merged_at') else f'closed at {p.get("closed_at") or "an unknown time"}'
+
+
 def not_a_pull_request(env, say):
     event, ref = env.get('EVENT_NAME', '') or 'no event', env.get('GITHUB_REF', '')
     repo, wf_ref = env.get('GITHUB_REPOSITORY', ''), env.get('GITHUB_WORKFLOW_REF', '')
@@ -332,9 +346,10 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
         f'{cfg["wait_seconds"]} s; config from the base commit {base}).')
     last_error = None
     while True:
-        wait = poll
+        wait, ended = poll, None
         try:
             found = look(api, sha, name, workflow, repo, int(number))
+            ended = closed_pull_request(api, int(number)) if found is None else None
             last_error = None
         except Fatal as e:
             say(f'::error::fork-checks could not be confirmed (failing closed): GitHub API error: {e}. A 404: '
@@ -349,6 +364,11 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
             say(f'::error::fork-checks could not be confirmed (failing closed): unexpected GitHub reply ({e!r})')
             return 1
         state, url = found or (None, '')
+        if state is None and not last_error and ended:
+            say(f'::error::pull request #{number} was {ended}, while this run was going: GitHub lists only open pull '
+                f'requests on a run, so its fork-checks run on {sha} cannot be matched to it any more. Nothing to wait '
+                'for: this run checks nothing now (failing closed, at once). Reopen the pull request to check it again.')
+            return 1
         if state == 'success':
             say(f'ok: fork-checks passed on {sha} (check run "{name}" of {workflow}: {url})')
             return 0
