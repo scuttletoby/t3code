@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the tests make real temp folders for the reader to open.
+// oxlint-disable effecttsgo/node-builtin-import -- the tests make real temp folders for the reader to open.
 /**
  * Fork (host tools, issue 885): the Stage 1 read tools through the real toolkit, in process. The agent machine
  * forwards a call only as its hostTools setting allows; the computer reads only a linked call, only under its own read

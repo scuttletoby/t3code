@@ -5,6 +5,7 @@
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
@@ -28,6 +29,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -119,6 +121,8 @@ const layerOf = (limitReportOnce: boolean) =>
       }),
     ),
     Layer.provide(ProviderTurnStartServiceTestkit.layer),
+    Layer.provide(Layer.mock(HostResources.HostResources)({})),
+    Layer.provide(FetchHttpClient.layer),
     Layer.provide(
       Layer.succeed(ProjectEnrichmentService.ProjectEnrichmentService, {
         peek: () =>

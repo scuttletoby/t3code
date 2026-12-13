@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the marker is named as the server names it, on each system.
+// oxlint-disable effecttsgo/node-builtin-import -- the marker is named as the server names it, on each system.
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";

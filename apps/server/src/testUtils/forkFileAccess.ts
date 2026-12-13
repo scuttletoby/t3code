@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Tests change real permissions, through icacls on Windows.
+// oxlint-disable effecttsgo/node-builtin-import -- Tests change real permissions, through icacls on Windows.
 /**
  * Fork tests: takes the right to read or write a file or folder away. `chmod` cannot do it on
  * Windows, which has no mode bits for it; an access rule does, also for an administrator.

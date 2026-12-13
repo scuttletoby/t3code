@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the computer's read policy file and home folder come from node:fs and node:os.
+// oxlint-disable effecttsgo/node-builtin-import -- the computer's read policy file and home folder come from node:fs and node:os.
 // Fork only (host tools, issue 885, design docs/fork/host-tools.md §9): the wiring of Stage 1's read tools `host_read`,
 // `host_stat` and `host_list`. Each takes a linked computer's `environmentId`; upstream's forwarding sends the call
 // there. Two sides check it:

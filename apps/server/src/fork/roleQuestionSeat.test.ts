@@ -338,8 +338,7 @@ describe("RoleQuestionSeat in the Claude adapter", () => {
           configLayer,
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeCrypto.layer,
-        ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
       ),
     ),
   );
@@ -530,6 +529,6 @@ describe("RoleQuestionSeat in the Codex adapter", () => {
         );
       assert.deepStrictEqual(questionItems(created.threadId), []);
       assert.deepStrictEqual(questionItems(child), ["waiting"]);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
