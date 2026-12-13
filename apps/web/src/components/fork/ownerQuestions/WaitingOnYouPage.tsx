@@ -8,7 +8,18 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
-import { DEFAULT_OWNER_QUESTION_RULE } from "@t3tools/contracts";
+import {
+  type CutScope,
+  DEFAULT_OWNER_QUESTION_RULE,
+  listingGaps,
+  OWNER_QUESTION_LIST_LIMIT,
+  ownerQuestionCandidates,
+  ownerQuestionRuleText,
+  type OwnerQuestionRead,
+  ownerQuestionTargets,
+  readInFull,
+  waitingOnYou,
+} from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { CircleCheckIcon } from "lucide-react";
 import type { ReactNode } from "react";
@@ -44,18 +55,7 @@ import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouSer
 import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
-import {
-  type CutScope,
-  listingGaps,
-  OWNER_QUESTION_LIST_LIMIT,
-  ownerQuestionCandidates,
-  ownerQuestionRuleText,
-  type OwnerQuestionRead,
-  ownerQuestionTargets,
-  readInFull,
-  readOfDetail,
-  waitingOnYou,
-} from "./waitingOnYou.logic";
+import { readOfDetail } from "./waitingOnYou.logic";
 
 const RULE = DEFAULT_OWNER_QUESTION_RULE;
 
