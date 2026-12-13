@@ -394,7 +394,17 @@ def check(body, override_prefix, head=None):
     state line."""
     words = verdict(body, override_prefix, head)
     ok = GOOD <= set(words) and 'not this head' not in words
-    return (0 if ok else 1), ', '.join(words)
+    return (0 if ok else 1), ', '.join(words) + ''.join(contradictions(body) if 'read' in words else [])
+
+
+def contradictions(body):
+    """A line of text for each blocker or major the gate reads (review_judge.read_findings) while another line of the
+    report says there is none of that kind (review_judge.said_none): usually a recap of an earlier round written with
+    the label (`(major 1) x is FIXED`), which the gate counts as an open finding."""
+    none = review_judge.said_none(body)
+    return [f'\ncontradiction: `{line}` reads as an open {kind} while `{none[kind]}` says there is none; recap an '
+            f'earlier round without the words blocker or major (`round 1, fixed: <what>`)'
+            for kind, line in review_judge.read_findings(body)[0] if kind in none]
 
 
 # --- COMMENTS.md: every example reads as it says -----------------------------------------------------------------

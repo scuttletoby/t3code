@@ -156,6 +156,15 @@ class Check(unittest.TestCase):
         body = CLEAN.replace('major: none', 'major: x is cut')
         self.assertEqual(self.m.check(body, 'tool ready --head', SHA)[0], 1)
 
+    def test_a_recap_that_reads_as_a_major_under_major_none_is_named(self):   # a labelled recap counted as open
+        body = CLEAN.replace('state:', '(major 1) the explicit hole is FIXED\nstate:')
+        code, text = self.m.check(body, 'tool ready --head', SHA)
+        self.assertEqual(code, 1)
+        self.assertIn('contradiction: `(major 1) the explicit hole is FIXED` reads as an open major while '
+                      '`major: none` says there is none', text)
+        self.assertNotIn('contradiction', self.m.check(CLEAN.replace('major: none', 'major: x is cut'),
+                                                       'tool ready --head', SHA)[1])   # a real major is no contradiction
+
     def test_no_findings_section_fails(self):
         body = CLEAN.replace('blocker: none\n', '')
         self.assertEqual(self.verdict(body), 'lens code, read, no findings section, state')

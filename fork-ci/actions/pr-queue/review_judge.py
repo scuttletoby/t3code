@@ -966,6 +966,23 @@ def findings(body, unmarked=False):
     return read_findings(body, unmarked)[0]
 
 
+def said_none(body):
+    """{kind: line} of each kind ('blocker', 'major') a line of the report, read on its own as read_findings reads a
+    line (both ways), labels and says nothing for (`major: none`, `findings: none`), with the first such line. Not used
+    by the gate: the review kit's `check` names a finding that contradicts it (a recap like `(major 1) x is FIXED`
+    under `major: none` reads as an open major)."""
+    out, fence = {}, None
+    for raw in (body or '').splitlines():
+        fence, fenced = lens.fence_step(fence, raw)
+        if fenced:
+            continue
+        for narrow in (False, True):
+            got, seen = _read(raw, narrow)
+            for kind in sorted(seen - {k for _, k, _ in got}):
+                out.setdefault(kind, raw.strip())
+    return out
+
+
 def round_marker(name):
     """The highest round marker (`r3`) among the words of a lens name after its first, or 0. Markdown emphasis or
     backticks around the marker are stripped first (`data **r3**` is round 3), and the name is folded (`r３`)."""
