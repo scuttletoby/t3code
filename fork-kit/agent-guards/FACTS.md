@@ -88,7 +88,7 @@ place's table. It does not change the record repos.
 ## The kit's commands
 
 The kit ships one table of its own, [COMMANDS.md](COMMANDS.md): its ready-made commands (`fork-ci-why`, `fork-clone`,
-`fork-precheck`; [README.md](README.md), Ready-made commands). It is read on every machine with the kit, after the
+`fork-precheck`, `fork-quickfix`; [README.md](README.md), Ready-made commands). It is read on every machine with the kit, after the
 configured tables (so their things come first in the session-start context), with the source `kit` in `facts --dirs`.
 It is not read when `FACTS_DIRS` is set (that replaces every place) or when the file is not there (an older copy of
 the kit), and `facts --check` skips it: it changes only with the kit, and its tests keep it.
