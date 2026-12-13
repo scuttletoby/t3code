@@ -9,15 +9,17 @@ OUT: one Python file (mode 0755) that holds the kit files t3-capacity runs, as h
 source (its SOURCE_FILES below bin/, lib/, common/ and capacity/: the capacity rule comes from
 packages/shared/src/capacity). It answers as this source's installed `t3-capacity` does, with the same arguments,
 output and exit codes. How it runs: the first run unpacks those files into a folder named after their hash,
-$XDG_CACHE_HOME/t3-capacity-kit/<hash> (else ~/.cache/...; made 0700, used only when it is this user's and nobody
-else can write it), and every run starts `bin/t3-capacity` there. Where no such folder can be made (a read-only home
-in a sandbox), it unpacks into a new temporary folder ($TMPDIR) for that run and removes it after. Where neither
-works, one line `NOT OK: ...` and exit 1 (never OK). Runs again: the same folder; a newer pack has another hash, so
-two packs never share one. Stops half-way: the folder is unpacked under a temporary name and renamed, so a folder
-with the hash's name is always whole.
+$XDG_CACHE_HOME/t3-capacity-kit/<hash> (else ~/.cache/...; made 0700, used only when it is this user's and no other
+user can write it or swap a folder above it), and every run starts `bin/t3-capacity` there, after it compared every
+file with the packed bytes: a copy that is damaged, cut short, changed or has a file too many is never run, but
+unpacked again. Where no such folder can be had (a read-only home in a sandbox, another caller unpacking right now),
+it unpacks into a new temporary folder ($TMPDIR) for that run and removes it after. Where neither works, one line
+`NOT OK: ...` and exit 1 (never OK). Runs again: the same folder; a newer pack has another hash, so two packs never
+share one. Stops half-way: the folder is unpacked under a temporary name and renamed; what a killed run left there is
+removed by the next run that unpacks.
 Exit 0 written, 1 a source file missing or OUT not written, 2 a wrong call.
 """
-import base64, hashlib, io, os, sys, zipfile
+import base64, hashlib, io, os, sys, tempfile, zipfile
 
 SBIN = os.path.dirname(os.path.realpath(__file__))
 KIT = os.path.dirname(SBIN)
@@ -28,21 +30,34 @@ STUB = r'''#!/usr/bin/python3 -IB
 """t3-capacity as one file, made by fork-kit/heavy/sbin/t3-capacity-pack (#1711): `t3-capacity --help` says how to
 use it. It unpacks the kit files below into $XDG_CACHE_HOME/t3-capacity-kit/<hash> (else ~/.cache/...; else a new
 temporary folder for one run) and runs bin/t3-capacity there with the same arguments."""
-import base64, io, os, shutil, stat, subprocess, sys, tempfile, zipfile
+import base64, fcntl, io, os, shutil, signal, stat, subprocess, sys, tempfile, zipfile
 
 HASH = %(hash)r
 EXECUTABLE = %(executable)r
 FILES = %(files)r
 
 
-def unpack(into):
+def packed():
+    """{name: bytes} of the kit files in this file."""
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(FILES))) as z:
-        for name in z.namelist():
-            path = os.path.join(into, name)
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            with open(path, 'xb') as f:
-                f.write(z.read(name))
-            os.chmod(path, 0o700 if name in EXECUTABLE else 0o600)
+        return {name: z.read(name) for name in z.namelist()}
+
+
+def mode(name):
+    return 0o700 if name in EXECUTABLE else 0o600
+
+
+def unpack(files, into):
+    """The files below the new folder `into`, and read back (not synced: every run compares them, so a power loss that
+    leaves one empty only unpacks again)."""
+    for name, data in files.items():
+        path = os.path.join(into, name)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, 'xb') as f:
+            f.write(data)
+            os.fchmod(f.fileno(), mode(name))
+    if not whole(files, into):
+        raise OSError(f'{into} does not hold what was written to it')
 
 
 def private(path):
@@ -50,38 +65,104 @@ def private(path):
     return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
 
 
-def cached():
-    """The unpacked kit's folder for this hash, unpacking it once; None where no such folder can be had."""
-    base = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+def whole(files, kit):
+    """Whether the folder kit holds exactly the packed files, byte for byte, and only this user can change them."""
+    def stop(e):
+        raise e
+    seen = set()
     try:
-        base = os.path.join(base, 't3-capacity-kit')
+        if not private(kit):
+            return False
+        for folder, dirs, names in os.walk(kit, onerror=stop):
+            if not all(private(os.path.join(folder, d)) for d in dirs):
+                return False
+            for n in names:
+                path = os.path.join(folder, n)
+                name = os.path.relpath(path, kit)
+                with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+                    st = os.fstat(f.fileno())
+                    if (name not in files or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                            or stat.S_IMODE(st.st_mode) != mode(name) or f.read() != files[name]):
+                        return False
+                seen.add(name)
+    except OSError:
+        return False
+    return seen == set(files)
+
+
+def swappable(path):
+    """Whether another user could swap a folder on the way to path: one above it that is not this user's or root's, or
+    that others can write (a sticky one like /tmp is fine: path's own folder there is this user's)."""
+    up = os.path.realpath(path)
+    while up != os.path.dirname(up):
+        up = os.path.dirname(up)
+        st = os.stat(up)
+        if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            return True
+    return False
+
+
+def cached(files):
+    """The unpacked kit's folder for this hash, unpacked when it is missing or not whole; None where it cannot be had:
+    no safe cache folder, or another caller unpacks right now (nobody waits: this run takes a temporary folder)."""
+    base = os.environ.get('XDG_CACHE_HOME') or ''
+    if not os.path.isabs(base):         # the XDG rule: a relative path is not used (it would be the work folder's)
+        base = os.path.join(os.path.expanduser('~'), '.cache')
+    if not os.path.isabs(base):         # no home known
+        return None
+    base = os.path.join(base, 't3-capacity-kit')
+    kit, lock, old_mask = os.path.join(base, HASH), None, os.umask(0o077)
+    try:
         os.makedirs(base, mode=0o700, exist_ok=True)
-        if not private(base):
+        if not private(base) or swappable(base):
             return None
-        kit = os.path.join(base, HASH)
-        if not os.path.lexists(kit):
-            tmp = tempfile.mkdtemp(prefix='.unpack-', dir=base)
-            try:
-                unpack(tmp)
-                os.rename(tmp, kit)
-            except OSError:
-                shutil.rmtree(tmp, ignore_errors=True)
-        return kit if private(kit) and os.path.isfile(os.path.join(kit, 'bin', 't3-capacity')) else None
+        if whole(files, kit):
+            return kit
+        lock = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)        # the kernel drops it when its holder is killed
+        if whole(files, kit):           # another caller made it just now: never moved away under its feet
+            return kit
+        for name in os.listdir(base):   # a killed run's: only the lock's holder unpacks here
+            if name.startswith('.unpack-'):
+                shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+        tmp = tempfile.mkdtemp(prefix='.unpack-', dir=base)
+        try:
+            new = os.path.join(tmp, 'new')
+            os.mkdir(new, 0o700)
+            unpack(files, new)
+            if os.path.lexists(kit):
+                os.rename(kit, os.path.join(tmp, 'old'))
+            os.rename(new, kit)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return kit
     except OSError:
         return None
+    finally:
+        os.umask(old_mask)
+        if lock is not None:
+            os.close(lock)
 
 
 def main(argv):
-    kit = cached()
-    if kit:
-        os.execv(sys.executable, [sys.executable, '-I', '-B', os.path.join(kit, 'bin', 't3-capacity')] + argv)
     tmp = None
     try:
+        files = packed()
+        kit = cached(files)
+        if kit:
+            sys.stdout.flush()
+            os.execv(sys.executable, [sys.executable, '-I', '-B', os.path.join(kit, 'bin', 't3-capacity')] + argv)
+        for s in (signal.SIGTERM, signal.SIGHUP):       # stopped (a CI timeout): remove the folder below too
+            if signal.getsignal(s) != signal.SIG_IGN:   # nohup's stays ignored
+                signal.signal(s, lambda number, _frame: sys.exit(128 + number))
         tmp = tempfile.mkdtemp(prefix='t3-capacity-kit-')
-        unpack(tmp)
-        return subprocess.call([sys.executable, '-I', '-B', os.path.join(tmp, 'bin', 't3-capacity')] + argv)
-    except OSError as e:
-        print(f'NOT OK: t3-capacity cannot unpack its kit ({e.__class__.__name__}: {e})')
+        unpack(files, tmp)
+        code = subprocess.call([sys.executable, '-I', '-B', os.path.join(tmp, 'bin', 't3-capacity')] + argv)
+        if code < 0:
+            print(f'NOT OK: t3-capacity was stopped by signal {-code}')
+        return code if code >= 0 else 1
+    except Exception as e:
+        print(f'NOT OK: t3-capacity cannot unpack and run its kit ({e.__class__.__name__}: {e})')
         return 1
     finally:
         if tmp:
@@ -130,11 +211,18 @@ def main(argv):
     out = argv[0]
     try:
         text = pack()
-        tmp = f'{out}.tmp-{os.getpid()}'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write(text)
-        os.chmod(tmp, 0o755)
-        os.replace(tmp, out)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out) or '.', prefix='.' + os.path.basename(out) + '.',
+                                   suffix='.tmp')       # a new file of a random name: never one planted there
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+                f.flush()
+                os.fchmod(f.fileno(), 0o755)
+                os.fsync(f.fileno())    # an OUT left empty by a power loss would exit 0
+            os.replace(tmp, out)
+        except BaseException:
+            os.unlink(tmp)
+            raise
     except OSError as e:
         print(f't3-capacity-pack: {out} not written ({e.__class__.__name__}: {e})', file=sys.stderr)
         return 1
