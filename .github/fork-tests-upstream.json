@@ -14,7 +14,7 @@
       ]
     },
     "changes": {
-      "header": "8ff211d87838fee8",
+      "header": "46fe9fd92e06eab8",
       "steps": [
         {
           "name": "Checkout",
@@ -71,12 +71,12 @@
         },
         {
           "name": "Check",
-          "digest": "b9e0beb00c16198e"
+          "digest": "ff96b9fbccafaad3"
         }
       ]
     },
     "build": {
-      "header": "7f62c17d569bc89a",
+      "header": "8082603013105ff8",
       "steps": [
         {
           "name": "Checkout",
@@ -88,7 +88,7 @@
         },
         {
           "name": "Start installing browser secret helper build libraries",
-          "digest": "290064f86f52f6b7"
+          "digest": "23f6f1003829e845"
         },
         {
           "name": "Setup Vite+",
@@ -101,10 +101,6 @@
         {
           "name": "Ensure Electron runtime is installed",
           "digest": "154f683f77774ac2"
-        },
-        {
-          "name": "Start typecheck",
-          "digest": "7e2b27816c22c788"
         },
         {
           "name": "Finish installing browser secret helper build libraries",
@@ -149,10 +145,6 @@
         {
           "name": "Boot the built web client",
           "digest": "2d647c22798cb29c"
-        },
-        {
-          "name": "Typecheck",
-          "digest": "97be7ff701d1b8dd"
         }
       ]
     },
@@ -169,7 +161,7 @@
         },
         {
           "name": "Start installing browser secret helper build libraries",
-          "digest": "3b68a19e5e1cf008"
+          "digest": "d98120c5836d9c14"
         },
         {
           "name": "Setup Vite+",
@@ -379,7 +371,7 @@
       "steps": [
         {
           "name": "Require every job to pass",
-          "digest": "d7af266a25bf845d"
+          "digest": "a1ad3563929aa007"
         },
         {
           "name": "Require transfer measurements",
@@ -427,11 +419,7 @@
         },
         {
           "name": "Check",
-          "digest": "b9e0beb00c16198e"
-        },
-        {
-          "name": "Typecheck",
-          "digest": "a6830e957ddbd801"
+          "digest": "78e290334f5e2ac5"
         }
       ]
     },
@@ -513,8 +501,20 @@
           "digest": "7956327a0eceab8a"
         },
         {
+          "name": "Resolve Playwright version",
+          "digest": "c8b4325452a79984"
+        },
+        {
+          "name": "Cache Chromium",
+          "digest": "1f1fc75ded1851fa"
+        },
+        {
           "name": "Install Chromium for server browser integration tests",
-          "digest": "69d36de687d7ae89"
+          "digest": "5d840da7c9817ffb"
+        },
+        {
+          "name": "Install missing Chromium system dependencies",
+          "digest": "15c6e4843d59cb24"
         },
         {
           "name": "Test",
