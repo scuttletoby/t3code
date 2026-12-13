@@ -167,6 +167,7 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
     }).pipe(
       Effect.mapError(
         () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- the message is all the reader may see; the fork kept it so before this rule.
           new OrchestratorMcpFailure({
             code: "orchestration_error",
             message: `${peer.link.label} did not answer whether it applies a carried MCP profile, so the task was not sent.`,

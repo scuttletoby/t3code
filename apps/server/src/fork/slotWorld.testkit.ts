@@ -32,9 +32,12 @@ export const slotWorld = (running: ReadonlyArray<ThreadId> = []): SlotWorld => (
 
 const MB = 1024 * 1024;
 
-/** The server's slot gate over `world`; it still needs the server settings and `NodeServices`. */
+/**
+ * The server's slot gate over `world`; it still needs the server settings and `NodeServices`.
+ * Fresh, as a replay harness in the same test has built a gate of its own.
+ */
 export const slotGateOver = (world: SlotWorld, instanceId: ProviderInstanceId) =>
-  SlotGate.layerOver.pipe(
+  Layer.fresh(SlotGate.layerOver).pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ActiveRunShells.ActiveRunShells)({

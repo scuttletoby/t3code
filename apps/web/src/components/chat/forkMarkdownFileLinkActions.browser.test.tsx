@@ -34,6 +34,7 @@ it("opens the menu once for a long press on a file link with no primary action",
         pathOnly: "/work/readme.md",
       })}
       openInEditorMenuLabel="Open in editor"
+      spoken={false}
     />,
   );
   const button = screen.container.querySelector("button")!;

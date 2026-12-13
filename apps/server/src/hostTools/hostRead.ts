@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the thin real file-system adapter at the end opens handles with node:fs.
+// oxlint-disable effecttsgo/node-builtin-import -- the thin real file-system adapter at the end opens handles with node:fs.
 // Fork only (host tools, design docs/fork/host-tools.md §9): the reader, stage 1.4. The core of `host_read`,
 // `host_stat` and `host_list` (no tool wiring yet). It follows the path layer's contract (hostPath.ts): resolve, decide
 // (every name the walk entered, on success and on refusal: a folder left with `..`, a link by its own name, so nothing

@@ -1,3 +1,4 @@
+import * as ReplaySlots from "../slots/replaySlots.testkit.ts"; // Fork
 import { FetchHttpClient } from "effect/http";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -202,6 +203,7 @@ const layerSourceControlProviderRegistryTest = SourceControlProviderRegistry.lay
 );
 
 const layerPlatformTest = Layer.mergeAll(
+  ReplaySlots.layer, // Fork: no agent slot limit in replays
   layerProjectSetupScriptRunnerNoScript,
   layerSourceControlProviderRegistryTest,
   layerGitVcsDriverTest,
@@ -6075,17 +6077,17 @@ const layerTestAtPath = (dbPath: string) =>
     EffectOutbox.layer,
     ThreadCommandExecutor.layer,
   ).pipe(
+    Layer.provide(layerGitWorkflowTest),
+    Layer.provide(layerProjectServiceTest),
     Layer.provide(McpSessionRegistryTestkit.layer),
     Layer.provide(McpProviderSessions.layer),
     Layer.provideMerge(
       SqlitePersistence.layerFromPath(dbPath).pipe(Layer.provide(NodeServices.layer)),
     ),
     Layer.provide(layerCheckpointStoreTest),
-    Layer.provide(layerServerConfig),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provideMerge(layerServerConfig),
+    Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provide(layerTestProviderInstanceRegistry),
-    Layer.provide(layerGitWorkflowTest),
-    Layer.provide(layerProjectServiceTest),
     Layer.provide(layerPlatformTest),
   );
 

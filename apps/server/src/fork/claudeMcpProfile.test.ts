@@ -299,7 +299,7 @@ describe("makeClaudeMcpProfiles", () => {
    */
   const plansFor = (
     reads: ReadonlyArray<Record<string, unknown> | "fails">,
-    file: string | undefined | "unreadable" = undefined,
+    file?: string | "unreadable",
     policy?: unknown,
     self: LineageThread = thread("t"),
   ) =>
@@ -320,22 +320,18 @@ describe("makeClaudeMcpProfiles", () => {
           getSettings,
         }),
       );
-      const outcomes: Array<string> = [];
-      for (const _ of reads) {
-        outcomes.push(
-          yield* plan(self, {}).pipe(
-            Effect.match({
-              onFailure: (refusal) => refusal.message,
-              // A carried profile cuts an `all` thread without renaming it.
-              onSuccess: (result) =>
-                result.name === "all" && result.servers !== "all"
-                  ? `all cut to ${JSON.stringify(result.servers)}`
-                  : result.name,
-            }),
-          ),
-        );
-      }
-      return outcomes;
+      return yield* Effect.forEach(reads, () =>
+        plan(self, {}).pipe(
+          Effect.match({
+            onFailure: (refusal) => refusal.message,
+            // A carried profile cuts an `all` thread without renaming it.
+            onSuccess: (result) =>
+              result.name === "all" && result.servers !== "all"
+                ? `all cut to ${JSON.stringify(result.servers)}`
+                : result.name,
+          }),
+        ),
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

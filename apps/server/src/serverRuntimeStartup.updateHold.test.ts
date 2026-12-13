@@ -1,4 +1,6 @@
 // Fork-owned: work an automatic update held starts only once the launcher committed the update.
+import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
+import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { DEFAULT_SERVER_SETTINGS, EnvironmentId } from "@t3tools/contracts";
@@ -99,6 +101,8 @@ it.effect.each([
           autoBootstrapProjectFromCwd: false,
         }),
         Layer.mock(Keybindings.Keybindings)({ start: Effect.void }),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(GitWorkflowService.GitWorkflowService)({}),
         Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
           pendingThreadCount: Effect.succeed(0),
           reconcileShells: Effect.succeed(imports),

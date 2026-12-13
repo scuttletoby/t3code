@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads the upstream source to count its fork lines.
+// oxlint-disable effecttsgo/node-builtin-import -- reads the upstream source to count its fork lines.
 /**
  * Fork: the delegation checks' seam. The upstream `OrchestratorMcpService.ts` keeps only the seat
  * calls; this file fails if a fork check is inlined there again. The checks themselves are tested

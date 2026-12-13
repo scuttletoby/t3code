@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - read at one seam step in IssueService's methods, whose callers' context is not ours to widen; a FileSystem requirement would change upstream's layer.
+// oxlint-disable effecttsgo/node-builtin-import -- read at one seam step in IssueService's methods, whose callers' context is not ours to widen; a FileSystem requirement would change upstream's layer.
 /**
  * Fork (`.t3code/issues.json`): the repositories a project names narrow the ones T3 guesses from
  * its git remotes, so a fork checkout never lists or writes its upstream. It only narrows: a name
@@ -266,12 +266,12 @@ const unreadableError = (title: string) =>
 export const namedRepositories =
   (
     project: { readonly id: ProjectId; readonly title: string; readonly workspaceRoot: string },
-    registry: { readonly standalone: ReadonlyArray<{ readonly kind: string }> },
+    registry: { readonly standaloneKinds: ReadonlyArray<string> },
   ) =>
   <B extends Binding>(bindings: ReadonlyArray<B>): Effect.Effect<ReadonlyArray<B>> =>
     readIssuesConfig(project.workspaceRoot).pipe(
       Effect.flatMap((config) => {
-        const standaloneKinds = new Set(registry.standalone.map((tracker) => tracker.kind));
+        const standaloneKinds = new Set(registry.standaloneKinds);
         const applied = applyIssuesConfig(bindings, standaloneKinds, config);
         const annotations = { workspaceRoot: project.workspaceRoot };
         if (config.kind === "unreadable") {

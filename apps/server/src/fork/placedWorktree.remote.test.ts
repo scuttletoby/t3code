@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - reads the launch handler's source to pin its seat.
+// oxlint-disable effecttsgo/node-builtin-import -- reads the launch handler's source to pin its seat.
 /**
  * Fork (placement P7): upstream's remote `delegate_task` with the spread `delegateChecks.ts`
  * adds (placedWorktree.ts). The launch there carries the pinned worktree; with no pin upstream still
