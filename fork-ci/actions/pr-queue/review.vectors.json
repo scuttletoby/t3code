@@ -3695,6 +3695,324 @@
         ],
         "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
       }
+    },
+    {
+      "name": "fix rounds: a confirm read after a round with only minors is no round, so round 2 of 2 passes",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none\nminor: a name could be clearer"
+        ],
+        [
+          "code",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 2,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 2 of 2 (3 reads: a read after a round with no blocker or major is no round); no blocker or major open"
+      }
+    },
+    {
+      "name": "fix rounds: a read after a clean first round is no round",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: none"
+        ],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 1,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 1 of 2 (2 reads: a read after a round with no blocker or major is no round); no blocker or major open"
+      }
+    },
+    {
+      "name": "fix rounds: a third read after two rounds with a major is past the cap of 2",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": false,
+        "over_cap": true,
+        "findings": [],
+        "problems": [
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "fix rounds: a major in any read of the round before makes the next read a fix round",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ],
+        [
+          "state",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ],
+        "state": [
+          "report",
+          "lens: state · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": false,
+        "over_cap": true,
+        "findings": [],
+        "problems": [
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "fix rounds: a read after an old report with no findings section counts, as before",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nlooks fine"
+        ],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nLGTM"
+        ],
+        [
+          "code",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": false,
+        "over_cap": true,
+        "findings": [],
+        "problems": [
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "fix rounds: a read after a report whose body is not read (edited or hidden) counts",
+      "config": "no-approach",
+      "history": [
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null],
+        ["code", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", null],
+        [
+          "code",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": false,
+        "over_cap": true,
+        "findings": [],
+        "problems": [
+          "review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 3 of 2; review round 3 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "fix rounds: a round marker above the reads says a read was deleted, so every read counts",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: none"
+        ],
+        [
+          "code r4",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code r4 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 4,
+        "approach": false,
+        "over_cap": true,
+        "findings": [],
+        "problems": [
+          "review round 4 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 4 of 2; review round 4 is past the cap of 2 rounds (issue #100): no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "fix rounds: a merge-in read of another change after a clean fix round is no round",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ],
+        [
+          "code",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "changes": {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "x",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": "y",
+        "cccccccccccccccccccccccccccccccccccccccc": "z"
+      },
+      "expect": {
+        "round": 2,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 2 of 2 (3 reads: a read after a round with no blocker or major is no round); no blocker or major open"
+      }
+    },
+    {
+      "name": "fix rounds: a major at the last counted round says no more rounds",
+      "config": "no-approach",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: two writers race"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: two writers race"
+        ]
+      },
+      "expect": {
+        "round": 2,
+        "approach": false,
+        "over_cap": false,
+        "findings": [["code", "major", "major: two writers race"]],
+        "problems": [
+          "lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; this is round 2 of 2: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+        ],
+        "text": "round 2 of 2; lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; this is round 2 of 2: no more rounds; a person decides: close the pull request, or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
     }
   ],
   "reads": [
@@ -4403,6 +4721,37 @@
         "reads": {
           "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, holds a lens header line that is not its first plain line (a later line, a code block, quote or table), starts with 'Code read of the fix')": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "again": [],
+        "passes": true
+      }
+    },
+    {
+      "name": "fix rounds: five reads where only the second followed a major are round 2 and pass",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        },
+        {
+          "body": "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none\nminor: a name could be clearer"
+        },
+        {
+          "body": "lens: code · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "lens: code · reviewer: x · read at: dddddddddddddddddddddddddddddddddddddddd\nblocker: none\nmajor: none"
+        },
+        {
+          "body": "lens: code · reviewer: x · read at: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\nblocker: none\nmajor: none"
+        }
+      ],
+      "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
         },
         "again": [],
         "passes": true

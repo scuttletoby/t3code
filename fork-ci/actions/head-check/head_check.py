@@ -521,18 +521,19 @@ def diff_key(checkout, base, sha):
 
 def review_rounds(rules, review, pr, checkout, prefix):
     """(review_judge.Rounds, None) of the pull request's lens comments under the base's `review` rules, or (None, why).
-    The round counts every lens header the check reads now (lens_scan's history: old, edited and hidden ones too;
-    a deleted comment is gone from GitHub, so only the round marker of a later header keeps it counted), each read
-    change once (own_change). Each lens's newest entry is judged as review_judge says (REPORT ...): a person's override
-    (an override comment by a login in review.override_authors that vouches for this head: its sha or that change
-    merged with the base) newer than the entry clears it; any other override clears no finding. Any error is a why,
-    never a pass."""
+    The round counts every lens header the check reads now (round_history: old, edited and hidden ones too; a deleted
+    comment is gone from GitHub, so only the round marker of a later header keeps it counted), each read change once
+    (own_change), and only its fix rounds (review_judge.fix_rounds: a read counts when the round before it had a blocker
+    or major, so a confirm read of a clean round, a merge-in check after it too, is no round). Each lens's newest entry
+    is judged as review_judge says (REPORT ...): a person's override (an override comment by a login in
+    review.override_authors that vouches for this head: its sha or that change merged with the base) newer than the
+    entry clears it; any other override clears no finding. Any error is a why, never a pass."""
     try:
         head = str(pr.get('headRefOid') or '').lower()
         parents = checkout.merge_parents()
         if not parents:
             return None, "HEAD is not GitHub's two-parent merge commit, so the rounds are unknown"
-        entries, history = review.lens_scan(pr)
+        entries, _, _, _, history = review.scan_posts(pr)
         people = {a.lower() for a in rules.override_authors}
         for _, _, post in review.lens_posts(pr):   # listed, but GitHub records another association: it never counts
             login = (post.get('author') or {}).get('login') or ''
