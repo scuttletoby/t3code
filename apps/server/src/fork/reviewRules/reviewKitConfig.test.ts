@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- the test reads the shared vectors file from disk synchronously.
 // Fork: TypeScript replay of `fork-kit/review/review-kit.vectors.json`, keeping `reviewKitConfig.ts`
 // and Python `review_kit.py` in lockstep on every config and runner-assignment rule.
 import * as NodeFS from "node:fs";
