@@ -81,9 +81,9 @@ once.
 | `rules`            | An ordered list of `{"name", "weight", "paths", "lenses"}`. A changed file belongs to the first rule with a matching glob. `weight` is `critical`, `normal` or `light`; `lenses` are names from `lenses`.                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `lenses`           | `{"<lens name>": {"prompt": "<file>"}}`: every lens a rule or `rounds` names, with its prompt file (repo-relative, no `..`, no leading `/`, no glob characters).                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `min_lenses`       | `{"critical", "normal", "light"}`: the fewest different lenses a rule of that weight must list, 0-10, never falling with weight.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` no more rounds start and a person decides: the owner closes the pull request or decides it (an owner question); only a login in `override_authors` decides with an override comment, and with `[]` no override does. `max` is not below `approach_at`. `approach_at` `null`: no round requires the approach lens, and `approach_lens` may be left out.                                                                                                                                                    |
+| `rounds`           | `{"approach_at", "max", "approach_lens"}`: from round `approach_at` the approach lens is required too; after round `max` no more rounds start (planning only: the gate never holds a head for its round count, owner 12-13); a blocker or major still open then is the owner's to decide (an owner question); only a login in `override_authors` decides with an override comment, and with `[]` no override does. `max` is not below `approach_at`. `approach_at` `null`: no round requires the approach lens, and `approach_lens` may be left out.                                                                               |
 | `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78). The change that first lists a login must make the gate ignore that login's overrides posted before the listing (agents have posted overrides as the owner's login).                                                                                                                                                                                                                                                              |
+| `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding). `[]`: no override is a person's, so none does that (issue #78). The change that first lists a login must make the gate ignore that login's overrides posted before the listing (agents have posted overrides as the owner's login).                                                                                                                                                                                                                                                                                    |
 | `pin_only`         | Optional: `{"lenses": [...], "links": [...], "replaces": [...]}`, the lenses of a pin-only change (below, "How the gate judges"), names from `lenses`, at least one, each lens once; `min_lenses` does not apply. `links` (optional): at most 20 globs, each once, of the files that link to the review kit at the pinned tag, none that matches every path or only files CI runs. `replaces` (optional, default `[]`): names from `rules`, each once, not the catch-all rule: the rules whose lenses a pin-only change does not keep. Left out: no such class, and a pin bump is judged by its paths (a workflow file: critical). |
 | `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
@@ -361,7 +361,7 @@ Owner decisions: issue #99 (findings), issue #100 (rounds).
   (`override.author_association`); an override by a listed login with another
   association does not count, and the check output warns about it. An override by any
   other author of the override association covers a lens's read as before, but
-  clears no finding and passes no cap. While agents still post as the owner's
+  clears no finding. While agents still post as the owner's
   login (issue #78) an override from it proves no person, so keep the list
   empty until they no longer do: then no override clears a finding, and a
   finding is fixed or the pull request closed.
@@ -396,11 +396,14 @@ Owner decisions: issue #99 (findings), issue #100 (rounds).
   a later header is what keeps it counted; counting from commits instead would
   count every push, the opposite of a round. From round `rounds.approach_at`
   the lens `rounds.approach_lens` is required as well. Round `rounds.max` is the
-  last: a round past it fails the head with "no more rounds; a person decides":
-  the pull request is closed, or a person's override comment for the head,
-  newer than every lens comment, lets it through on its own (it also waives the
+  last one tools start, but the gate never fails a head for its round count
+  (owner 12-13): a head past it passes when its latest reads leave no blocker
+  or major. A lens report that reads the head (or the same change) with no
+  blocker or major clears every older report of another change, of any lens
+  (a confirm read counts). A person's override comment for the head, newer
+  than every lens comment, lets it through on its own (it also waives the
   approach lens). With `override_authors` empty no override does: the reason
-  says so. At round `rounds.max` a blocker or major says the same.
+  says so.
 - In `shadow` the summary adds a row "findings and rounds (shadow): they would
   have said: ..." and nothing fails. Lens comments that cannot be judged fail
   the head in both modes. Without the `review` key nothing of this runs.
@@ -488,7 +491,7 @@ pull request of its own on the default branch.
      reaches `rounds.approach_at`, then
      `; findings are not judged (findings: false)` with `findings: false`,
      then the blockers and majors still open, a lens report with no findings
-     section or the round cap, or `; no blocker or major open`.
+     section, or `; no blocker or major open`.
 
    Compare them with the real verdict of each pull request that merges. A
    difference means `enforce` would have failed a head that passed (a lens
@@ -564,13 +567,11 @@ pull request of its own on the default branch.
    decides nothing there until one exists.
 
    Until issue 78 is done, two of these rules are not yet a person's
-   decision on the fork. The round cap: rounds count from the lens comments
-   that still exist, and every lens author is the owner's login that agents
-   post from, so an agent can delete old round comments (or open a new pull
-   request) and start again at round 1. A push after the review: an override
-   for the new head lets it pass on the old reads without a listed person
-   (open findings still block). Only clearing a finding and passing the cap
-   need a listed person, and none is listed.
+   decision on the fork. A push after the review: an override for the new
+   head lets it pass on the old reads without a listed person (open findings
+   still block). Only clearing a finding needs a listed person, and none is
+   listed. The round cap holds nothing since owner 12-13; it only plans how
+   many rounds start.
 
 6. **Roll back** in the reverse order: lens names back into an emptied
    input, then `mode` back to `shadow` (or the block out), and only then a
@@ -588,8 +589,7 @@ pull request of its own on the default branch.
    `ForkConfig.test_it_parses_in_enforce_with_the_owners_numbers_and_no_person_yet`
    in `review_judge.test.py`. While the base is in `enforce`, that pull
    request is judged by the enforce rules: it changes the config and
-   `fork-ci/**`, so it needs clean `merge-path` and `state` reports within
-   the round cap. If the gate itself is broken so that every head fails, only
+   `fork-ci/**`, so it needs clean `merge-path` and `state` reports. If the gate itself is broken so that every head fails, only
    the owner step below gets out.
 
 **Stopped half-way, or run again.** Every step leaves a state that works or

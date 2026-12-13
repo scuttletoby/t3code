@@ -153,7 +153,7 @@ export interface LensArmJudged {
   readonly round: number;
   /** The config's `rounds.max`. */
   readonly cap: number;
-  /** The round is past the cap and no person decided. */
+  /** The round is past the cap and no person decided: no more rounds start by themselves (planning only). */
   readonly overCap: boolean;
   /** Each lens that does not read this head yet: required, any other that posted, and this machine's second reviewer. */
   readonly unread: ReadonlyArray<string>;
@@ -208,7 +208,8 @@ function uncountedWhy(
 
 /**
  * head_check.review_rounds on the posts: each lens's newest entry judged as the gate judges it (a person's override
- * for this head newer than it clears it), then review_judge.judge_rounds.
+ * for this head newer than it clears it, and so does a later clean report reading the head when it read another
+ * change), then review_judge.judge_rounds.
  */
 export function gateRounds(
   review: ReviewBlock,
@@ -244,6 +245,28 @@ export function gateRounds(
     else if (sha !== null && SHA.test(sha)) how = REPORT;
     else how = newer(at) ? UNREAD : NOT_JUDGED;
     reports[key] = [how, body];
+  }
+  // A clean report reading the head clears every older report of another change (owner 12-13: the latest reads decide).
+  const readsHead = (sha: string | null) =>
+    sha !== null && (sha.toLowerCase() === headSha || sameChange(sha.toLowerCase()));
+  const clean = (body: string) => {
+    const [said, section] = readFindings(body);
+    return section && said.length === 0;
+  };
+  let latest: PostAt | null = null;
+  for (const [key, { at, sha, body }] of entries) {
+    if (reports[key]![0] !== REPORT || !clean(body) || !readsHead(sha)) continue;
+    if (latest === null || olderThan(latest, at)) latest = at;
+  }
+  for (const [key, { at, sha }] of entries) {
+    if (
+      latest !== null &&
+      olderThan(at, latest) &&
+      reports[key]![0] === REPORT &&
+      !readsHead(sha)
+    ) {
+      reports[key] = [CLEARED, reports[key]![1]];
+    }
   }
   const by: PostAt | null = person;
   const decided = by !== null && [...entries.values()].every(({ at }) => olderThan(at, by));
