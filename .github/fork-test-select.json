@@ -84,6 +84,7 @@
     "fork-ci/actions/pr-queue/review_glob.test.py",
     "fork-ci/actions/pr-queue/review_judge.test.py",
     "fork-ci/actions/pr-queue/tested-base/tested_base.test.py",
+    "fork-ci/actions/resumable-batch/resumable_batch.test.py",
     "fork-ci/actions/root-cause/root_cause.test.py",
     "fork-ci/actions/test-select/test-select.test.py",
     "fork-ci/actions/test-select/trace-check.test.py",
@@ -293,6 +294,11 @@
     {
       "test": "fork-ci/actions/deploy/**",
       "reads": ["fork-ci/actions/deploy/**", "fork-ci/laws/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
+    },
+    {
+      "test": "fork-ci/actions/resumable-batch/**",
+      "reads": ["fork-ci/actions/resumable-batch/**", "fork-ci/actions/git-clean/git_clean.py"],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the action_tests job checks out)"
     },
     {
