@@ -758,6 +758,9 @@ function lensPrompt(
     `You are the \`${lens}\` review lens for ${batch ? "these pull requests" : "pull request"} of ${repo}. ` +
       "Read only: change no file, and never commit or push. Your report comment (below) is the only thing " +
       "you post; never edit or delete a comment.",
+    "Do not run test suites, builds or installs: CI runs them on this head and its results are on the pull " +
+      "request. Read the diff, the code around it and the CI results; run one test file at most, only for one " +
+      "fact a test alone shows.",
     "",
     ...reads.map((r) => {
       const said = `- #${r.number} at head ${r.head}: review round ${r.round}.`;

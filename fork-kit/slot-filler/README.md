@@ -669,6 +669,19 @@ checkout:
   file keeps the project's lens items queued ("waiting <id>: the lens post format file ... is empty; kept") instead
   of starting a lens whose report would not count; its other items start as usual. The format and the lens names
   are project facts: this fork's file is `fork-kit/review/lens-post-format.md`.
+- `dispatchCheck` (optional; `false` turns it off): the check before a `lens` or `writer` item starts and before
+  autostep's ready label (fork issue #888). Keys and defaults: `issueCheck` `"Issues named"`, `headCheck`
+  `"head_check"`, `roundCap` `2` (null turns one off). A lens never starts on a merged or closed pull request (the
+  ones its `pr`, `prs`, readyWhen and autostep mark name; a readyWhen `pr-merged` PR is one it waits for, not one it
+  reads), nor while `issueCheck` failed on the head (it starts by itself once the check passes). A lens or writer
+  whose `round` (an item field; autostep and lens-watch set it) is past `roundCap` never starts. The ready label goes
+  on only when `issueCheck` and `headCheck` both passed on the head (every required lens read that head, findings and
+  rounds judged by the gate). Each refusal is told to the item's parent once (per item and reason, per head for a
+  label), never only logged; a check still running, or GitHub unreadable, only waits.
+- `roleProfiles` (optional): `{"<kind>": "<MCP profile name>"}`. Each child of that kind starts with that profile
+  (`narrowMcpProfile` of delegate_task; T3 refuses one wider than the parent's, so it can only take tools away). Set
+  `lens` to a read-only profile (GitHub reads and the repository); writers keep theirs. Every lens task also says
+  that CI runs the tests, so a lens runs no test suite.
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).

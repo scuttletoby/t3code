@@ -254,7 +254,11 @@ class FakeWorld:
 
 
 def green(head=HEAD):
-    return {'state': 'OPEN', 'headRefOid': head, 'checks': [{'id': 2, 'status': 'completed', 'conclusion': 'success'}]}
+    """An open pull request whose CI, body issue check and gate head check passed on `head`."""
+    return {'state': 'OPEN', 'headRefOid': head, 'checks': [
+        {'id': 2, 'status': 'completed', 'conclusion': 'success'},
+        {'id': 3, 'name': 'Issues named', 'status': 'completed', 'conclusion': 'success'},
+        {'id': 4, 'name': 'head_check', 'status': 'completed', 'conclusion': 'success'}]}
 
 
 class Base(unittest.TestCase):
@@ -337,6 +341,78 @@ class Base(unittest.TestCase):
                 with open(p, 'rb') as f:
                     out[p] = (f.read(), st.st_mtime_ns)
         return out
+
+
+class DispatchCheck(Base):
+    """fork issue #888 (review and context): one check before a lens or writer starts and before the ready label;
+    each refusal is said once to the parent, never only logged."""
+
+    def told(self):
+        return [text for _, _, text in self.w.api.notified]
+
+    def test_a_lens_on_a_merged_or_closed_pull_request_never_starts(self):   # no retro lens
+        self.w.prs = {5: dict(green(), state='MERGED'), 6: dict(green(), state='CLOSED')}
+        self.item('lens-5', kind='lens', pr=5)
+        self.item('lens-6', kind='lens', prs=[6], readyWhen={'type': 'pr-merged', 'pr': 5})
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.told()), 2, self.told())   # once each, not every run
+        self.assertIn('PR #5 is merged: a lens never reads a merged or closed pull request', self.told()[0])
+        self.assertIn('PR #6 is closed', self.told()[1])
+
+    def test_a_writer_waiting_for_a_merge_is_no_retro_lens(self):   # its readyWhen PR is not one it is for
+        self.w.prs = {5: dict(green(), state='MERGED')}
+        self.item('w1', readyWhen={'type': 'pr-merged', 'pr': 5})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_a_lens_waits_while_the_body_issue_check_fails_on_the_head(self):
+        self.w.prs = {5: green()}
+        self.w.prs[5]['checks'][1]['conclusion'] = 'failure'
+        self.item('lens-5', kind='lens', pr=5)
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(len(self.told()), 1, self.told())
+        self.assertIn("Issues named is failure on a1b2c3d: the gate refuses that head", self.told()[0])
+        self.w.prs[5]['checks'][1]['conclusion'] = 'success'   # the body is fixed: it starts by itself
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['lens-5'])
+
+    def test_a_lens_or_writer_past_the_round_cap_never_starts(self):
+        self.w.prs = {5: green()}
+        self.item('lens-r3', kind='lens', pr=5, round=3)
+        self.item('fix-r3', pr=5, round=3)
+        self.item('lens-r2', kind='lens', pr=5, round=2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['lens-r2'])
+        self.assertEqual(sorted(t.split(':')[0] for t in self.told()),
+                         ['[slot filler] not starting fix-r3', '[slot filler] not starting lens-r3'])
+        self.assertIn('round 3, past the round cap 2', self.told()[0])
+        self.cfg['dispatchCheck'] = {'roundCap': 3}
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix-r3', 'lens-r2', 'lens-r3'])
+
+    def test_a_lens_starts_with_its_role_profile_and_is_told_not_to_run_tests(self):
+        self.cfg['roleProfiles'] = {'lens': 'review-readonly'}
+        self.w.prs = {5: green()}
+        self.item('lens-5', kind='lens', pr=5)
+        self.item('w1')
+        self.run_filler()
+        by_id = {b['task']['title']: b['task'] for b in self.w.api.starts}
+        self.assertEqual(by_id['Task lens-5'].get('narrowMcpProfile'), 'review-readonly')
+        self.assertIn(sf.LENS_NO_TESTS, by_id['Task lens-5']['task'])
+        self.assertNotIn('narrowMcpProfile', by_id['Task w1'])   # a writer keeps its tools
+        self.assertNotIn(sf.LENS_NO_TESTS, by_id['Task w1']['task'])
+
+    def test_a_bad_dispatch_check_or_role_profile_config_is_refused(self):
+        for key, value in (('dispatchCheck', {'roundCap': 0}), ('dispatchCheck', {'issues': 'x'}),
+                           ('roleProfiles', {'lens': ''}), ('roleProfiles', {'reviewer': 'x'})):
+            with self.subTest(key=key, value=value):
+                path = self.write('cfg.json', json.dumps(dict(self.cfg, **{key: value})))
+                with self.assertRaises(sf.ConfigError):
+                    sf.load_config(path)
 
 
 class SlotCounting(Base):
@@ -1260,7 +1336,7 @@ class ReadyWhen(Base):
         self.item('l2', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1', 'l2', 'w1'])
-        self.assertEqual(len(self.w.gh_calls), 2)   # one pr view, one check-runs read
+        self.assertEqual(len(self.w.gh_calls), 3)   # one pr view, one CI and one Issues named check-runs read
 
 
 class StopsHalfWay(Base):
@@ -3019,6 +3095,26 @@ class Autostep(Base):
         self.assertEqual(len(self.w.api.steps_calls), 2)
         self.assertEqual(len(self.label_calls()), 1)
 
+    def test_no_label_until_the_gate_head_check_passed_on_the_head(self):   # #888: lens reads at the current head
+        self.w.prs[7] = green()
+        self.w.prs[7]['checks'][2]['conclusion'] = 'failure'
+        self.w.api.steps = [row(7, {'type': 'label', 'why': 'lens round 1 clean on this head'})]
+        self.run_filler()
+        self.at(10)
+        self.run_filler()
+        self.assertEqual(self.label_calls(), [])
+        told = lambda: [text for _, rid, text in self.w.api.notified if rid.startswith('label:')]   # noqa: E731
+        self.assertEqual(len(told()), 1, told())   # once per head, not every sweep
+        self.assertIn('PR #7 not labelled fork:merge-ready on a1b2c3d: head_check is failure', told()[0])
+        self.w.prs[7]['checks'][2]['status'] = 'in_progress'   # a run still going only waits, untold
+        self.at(20)
+        self.run_filler()
+        self.assertEqual((self.label_calls(), len(told())), ([], 1))
+        self.w.prs[7]['checks'][2].update(status='completed', conclusion='success')
+        self.at(30)
+        self.run_filler()
+        self.assertEqual(len(self.label_calls()), 1)
+
     def test_a_label_that_fails_is_tried_again_next_sweep(self):
         self.w.prs[7] = green()
         self.w.api.steps = [row(7, {'type': 'label', 'why': 'clean'})]
@@ -4606,6 +4702,23 @@ class FixRed(Base):
 
 
 MUTATIONS = {
+    'dispatch: a lens never starts on a merged or closed pull request': (
+        "            if p['state'] != 'OPEN':\n                state = str(p['state']).lower()",
+        "            if False:\n                state = str(p['state']).lower()",
+        'DispatchCheck.test_a_lens_on_a_merged_or_closed_pull_request_never_starts'),
+    'dispatch: a lens waits while the body issue check fails': (
+        "and newest.get('conclusion') not in ('success', 'neutral', 'skipped'):",
+        "and newest.get('conclusion') == 'never':",
+        'DispatchCheck.test_a_lens_waits_while_the_body_issue_check_fails_on_the_head'),
+    'dispatch: the round cap': (
+        'and not isinstance(rnd, bool) and rnd > cap:', 'and not isinstance(rnd, bool) and rnd > cap + 9:',
+        'DispatchCheck.test_a_lens_or_writer_past_the_round_cap_never_starts'),
+    'dispatch: no label before the gate head check passed': (
+        "for name in (dc['issueCheck'], dc['headCheck']):", 'for name in ():',
+        'Autostep.test_no_label_until_the_gate_head_check_passed_on_the_head'),
+    'dispatch: a lens starts with its role profile': (
+        "task['narrowMcpProfile'] = profile", 'pass',
+        'DispatchCheck.test_a_lens_starts_with_its_role_profile_and_is_told_not_to_run_tests'),
     'repos: one PR number in two repos is two PRs': (
         'key = (repo.lower(), n)', 'key = n', 'OtherRepos.test_one_pr_number_in_two_repos_is_two_prs'),
     'repos: a machine without the project of the repo is skipped': (
@@ -6375,6 +6488,7 @@ class ModelTiers(Base):
                 {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'medium', 'family': 'claude'},
             ],
         }
+        self.w.prs[42] = green()   # a lens starts only on an open pull request
         self.item('rev-42', kind='lens', jobKind='normal-review', pr=42)
         self.run_filler()
         with open(os.path.join(self.q, 'started', 'rev-42.json'), encoding='utf-8') as f:

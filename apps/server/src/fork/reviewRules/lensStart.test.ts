@@ -516,6 +516,11 @@ describe("lens_start answers the state question", () => {
     assert.deepStrictEqual(lensesOf(plan), ["code"]);
   });
 
+  it("every lens prompt says CI runs the tests: a lens never runs a test suite", () => {
+    const plan = planLensStart(input({ pullList: [pull(1)] }));
+    assert.include(plan.starts[0]!.prompt, "Do not run test suites, builds or installs");
+  });
+
   it("a hidden report of this head is no earlier read in the prompt", () => {
     const hidden = { ...report("code", A), hidden: true };
     const plan = planLensStart(

@@ -70,7 +70,7 @@ made-up paths; a test parses it. Real paths, lens names and prompt files belong
 in the project's own config (below, "Turning it on: release, pin, then
 config").
 
-Every key is required except `override_authors` and `pin_only`, and an unknown key is an
+Every key is required except `override_authors`, `pin_only` and `small_change`, and an unknown key is an
 error, as in the rest of the config. A wrong block makes the whole config invalid, naming every problem at
 once.
 
@@ -85,6 +85,7 @@ once.
 | `findings`         | `true` or `false`: lens comments carry a findings section (`blocker:` and `major:` lines, or headings), and a blocker or major at the head fails the gate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `override_authors` | Optional, default `[]`: the GitHub logins whose override comment is a person's decision (clears a finding, passes the round cap). `[]`: no override is a person's, so none does that (issue #78). The change that first lists a login must make the gate ignore that login's overrides posted before the listing (agents have posted overrides as the owner's login).                                                                                                                                                                                                                                                              |
 | `pin_only`         | Optional: `{"lenses": [...], "links": [...], "replaces": [...]}`, the lenses of a pin-only change (below, "How the gate judges"), names from `lenses`, at least one, each lens once; `min_lenses` does not apply. `links` (optional): at most 20 globs, each once, of the files that link to the review kit at the pinned tag, none that matches every path or only files CI runs. `replaces` (optional, default `[]`): names from `rules`, each once, not the catch-all rule: the rules whose lenses a pin-only change does not keep. Left out: no such class, and a pin bump is judged by its paths (a workflow file: critical). |
+| `small_change`     | Optional: `{"max_lines": N}`, N 1-10000. A change of at most N changed lines (added plus deleted, `git diff --numstat` from the merge base) that counts for no critical rule and touches no built-in protected path needs no lens (owner decision #1966). A binary file or a count the gate could not read is never small. Left out: no such class.                                                                                                                                                                                                                                                                                |
 | `state_line`       | `true` or `false`: a required lens comment needs a `state:` line to count. Not enforced yet.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 The config is refused when:
@@ -128,7 +129,8 @@ means the same thing on both sides.
 lenses of the first critical rule. So a pull request that weakens the rules needs
 the critical lenses, and it is judged by the old rules: the gate reads the config
 from the base tip only. The one exception is the optional pin-only class (below):
-a change of nothing but fork CI pin swaps takes the `pin_only` lenses instead. The config file is named as git names a changed file
+a change of nothing but fork CI pin swaps takes the `pin_only` lenses instead. The small class
+(`small_change`) never covers a protected path: a one-line workflow edit keeps the critical lenses. The config file is named as git names a changed file
 (one leading `./` aside; no empty, `.` or `..` segment): any other character is
 part of its name, glob characters too (`queue[main].json`), as the protected
 paths are compared exactly, never matched as globs.
