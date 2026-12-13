@@ -25,7 +25,7 @@ _MACHINE = tempfile.TemporaryDirectory(prefix='actions-disable-test-')
 
 def load():
     """The guard as a module, with one refuseScripts row (example_garden.py --fix) from a machine file of its own."""
-    path = fx.machine_file(_MACHINE.name, {'actionsDisable': {'refuseScripts': [GARDEN]}})
+    path = fx.machine_file(_MACHINE.name, {'actionsDisable': {'refuseScripts': [GARDEN], 'strict': True}})
     return fx.load_hook('actions-disable-guard', path)
 
 
@@ -1377,7 +1377,7 @@ class GuardTest(Case):
 
     # lens B r2 major 2: the code travels in the command (transcript, app database, ps), so it must open only the
     # one command the owner approved, in its folder, once
-    def test_r2_major2_an_approval_passes_only_the_approved_command(self):
+    def test_major2_an_approval_passes_only_the_approved_command(self):
         approval, mark = self.approve('gh workflow disable 1 -R a/b')
         for other in ('gh workflow disable 2 -R a/b', 'gh workflow disable 1 -R a/other',
                       'gh api -X PUT repos/a/b/actions/permissions -F enabled=false',
@@ -1391,7 +1391,7 @@ class GuardTest(Case):
         self.assertIn('the marker must end the command', why)
         self.assertIsNone(self.decide(f'gh workflow disable 1 -R a/b {mark}'))   # the approved command itself
 
-    def test_r2_major2_an_approval_is_used_up_by_one_run(self):
+    def test_major2_an_approval_is_used_up_by_one_run(self):
         approval, mark = self.approve()
         cmd = f'gh workflow disable 1 -R a/b {mark}'
         self.assertIsNone(self.decide(cmd))
@@ -1407,21 +1407,21 @@ class GuardTest(Case):
         self.assertFalse(approval.approved(cmd, self.dir, use_id='toolu_2', used_dir=state)[0])
         self.assertFalse(approval.approved(cmd, self.dir, use_id='toolu_1', used_dir=None)[0])   # nowhere to record
 
-    def test_r2_major2_approving_again_ends_the_approval_before_it(self):
+    def test_major2_approving_again_ends_the_approval_before_it(self):
         approval, first = self.approve()
         approval, second = self.approve()
         cmd = 'gh workflow disable 1 -R a/b'
         self.assertIn('not the one the owner approved', self.decide(f'{cmd} {first}'))
         self.assertIsNone(self.decide(f'{cmd} {second}'))
 
-    def test_r2_major2_an_approval_is_for_one_folder(self):
+    def test_major2_an_approval_is_for_one_folder(self):
         os.makedirs(os.path.join(self.dir, 'other'))
         approval, mark = self.approve(cwd=os.path.join(self.dir, 'other'))
         cmd = f'gh workflow disable 1 -R a/b {mark}'
         self.assertIn('for a command run in', self.decide(cmd))                 # the test runs in self.dir
         self.assertIsNone(self.g.decide(cmd, os.path.join(self.dir, 'other'), self.env))
 
-    def test_r2_major2_an_approval_file_in_the_old_format_is_no_approval(self):
+    def test_major2_an_approval_file_in_the_old_format_is_no_approval(self):
         import json as j, time
         approval, mark = self.approve()
         code = mark.rpartition(':')[2]
@@ -1431,7 +1431,7 @@ class GuardTest(Case):
         self.assertIsNotNone(why)
         self.assertIn('not an approval file of this kit', why)
 
-    def test_r2_major2_an_approval_killed_half_way_leaves_no_use_record_and_no_half_file(self):
+    def test_major2_an_approval_killed_half_way_leaves_no_use_record_and_no_half_file(self):
         approval, mark = self.approve()
         state = os.path.join(self.dir, 'state')
         os.makedirs(state)
@@ -1511,8 +1511,8 @@ class GuardTest(Case):
         self.assertIsNone(self.decide('gh api -X PUT repos/a/b/rulesets/1 -f enforcement=active'))
 
     # the hook as Claude Code runs it: JSON on stdin, JSON decision on stdout
-    def pipe(self, payload, env=None):
-        e = {'PATH': '/usr/bin:/bin', 'HOME': self.dir}
+    def pipe(self, payload, env=None):   # strict: these runs test the fail-closed reading (ClearOnlyTest the default)
+        e = {'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ACTIONS_DISABLE_GUARD_STRICT': '1'}
         e.update(env or {})
         return subprocess.run([sys.executable, '-I', HOOK], input=payload, capture_output=True, text=True,
                               env=e, timeout=60)
@@ -2143,7 +2143,7 @@ QUICK_REFUSED = [
 class LensSecurityR2Test(Case):
     """PR 847, lens B round 2 (security boundary): each test names the finding it closes."""
 
-    def test_r2_minor1_graphql_update_with_evaluate_in_a_variable_is_refused(self):
+    def test_minor1_graphql_update_with_evaluate_in_a_variable_is_refused(self):
         mut = ('mutation($e: RuleEnforcement!) { updateRepositoryRuleset(input: {repositoryRulesetId: \\"x\\", '
                'enforcement: $e}) { clientMutationId } }')
         mut_i = 'mutation($i: UpdateRepositoryRulesetInput!) { updateRepositoryRuleset(input: $i) { clientMutationId } }'
@@ -2182,7 +2182,7 @@ class LensSecurityR2Test(Case):
             with self.subTest(cmd):
                 self.assertIsNone(self.decide(cmd), cmd)
 
-    def test_r2_major1_the_real_program_path_a_link_or_a_copy_of_claude_or_codex_is_refused(self):
+    def test_major1_the_real_program_path_a_link_or_a_copy_of_claude_or_codex_is_refused(self):
         ver = self.agents()
         os.symlink(ver, os.path.join(self.dir, 'cc'))
         os.symlink(os.path.join(self.dir, 'bin/claude'), os.path.join(self.dir, 'c2'))
@@ -2197,7 +2197,7 @@ class LensSecurityR2Test(Case):
         self.assert_passed(['./cc -p x', './mine --version', './cx login', 'git clone --bare https://example.com/x',
                             'git init --bare x.git', f'ls -la {ver}'])
 
-    def test_r2_major1_npx_bunx_pnpm_dlx_and_node_of_the_packages_are_refused(self):
+    def test_major1_npx_bunx_pnpm_dlx_and_node_of_the_packages_are_refused(self):
         self.write('node_modules/@anthropic-ai/claude-code/cli.js', '// stand-in\n', 0o644)
         self.assert_refused([
             'npx @anthropic-ai/claude-code --bare -p x', 'npx -y @anthropic-ai/claude-code@latest --bare -p x',
@@ -2213,7 +2213,7 @@ class LensSecurityR2Test(Case):
                             'npm install -g @openai/codex', 'npm install -g @anthropic-ai/claude-code',
                             'npx -y @openai/codex login', 'npm exec -- eslint .', 'pnpm dlx create-vite x'])
 
-    def test_r2_major1_the_wrappers_refused_for_gh_are_refused_for_a_hookless_session(self):
+    def test_major1_the_wrappers_refused_for_gh_are_refused_for_a_hookless_session(self):
         self.assert_refused([
             'python3 -c \'import os; os.system("claude --bare -p x")\'',
             'node -e \'require("child_process").execSync("claude --bare -p x")\'',
@@ -2227,7 +2227,7 @@ class LensSecurityR2Test(Case):
                             'git commit -m "no claude --bare here"', 'grep -rn CLAUDE_CODE_SIMPLE .',
                             'gh pr comment 1 --body "claude --bare is refused"', 'codex help exec'])
 
-    def test_r2_major1_claude_code_simple_from_a_file_or_env_split_string_is_refused(self):
+    def test_major1_claude_code_simple_from_a_file_or_env_split_string_is_refused(self):
         self.write('e.env', 'CLAUDE_CODE_SIMPLE=1\n', 0o644)
         self.write('ok.env', 'A=1\n', 0o644)
         self.write('venv/bin/activate', 'export VIRTUAL_ENV=x\n', 0o644)
@@ -2255,7 +2255,7 @@ class LensSecurityR2Test(Case):
                             '.bashrc names CLAUDE_CODE_SIMPLE')
         self.assert_passed(['claude --version', 'claude mcp list', 'bash -lc \'ls\''])
 
-    def test_r2_nit_codex_arguments_name_the_right_subcommand_mcp_passes_npx_refused(self):
+    def test_nit_codex_arguments_name_the_right_subcommand_mcp_passes_npx_refused(self):
         # an option's value is not the subcommand: the message names `codex exec`, not `codex o3`
         for cmd in ('codex -m o3 exec x', 'codex --model o3 -C /tmp exec x', 'codex -c a=b -s read-only exec x'):
             with self.subTest(cmd):
@@ -7646,6 +7646,281 @@ class KeptAnswersTest(Case):
         self.write('cds.sh', '#!/bin/bash\n' + ''.join(f'(cd "$X{i}" && ls)\n' for i in range(40)) +
                    '(cd "$Y"; (ls; (ls; ./x.sh)))\n')   # a script after a cd it cannot follow, groups deeper
         self.assertIn('after a `cd` to a folder the guard cannot know', self.decide('./cds.sh') or '')
+
+
+D_SH = '#!/bin/bash\ngh workflow disable 1 -R o/r\n'
+
+
+class ClearOnlyTest(Case):
+    """The default mode (actionsDisable.strict false, owner 12-13): only a clear disable is refused; a command the guard
+    cannot read in full passes with a one-line note. Clear: gh workflow disable, the disable endpoint, deleting or
+    emptying a workflow file, an agent session without hooks. The other cases load the guard with strict true."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.g = fx.load_hook('actions-disable-guard')   # no machine file: the default mode
+        cls.strict = load()
+
+    def test_clear_disables_are_refused(self):
+        self.assertFalse(self.g.STRICT)
+        for cmd in ('gh workflow disable ci.yml -R o/r', f'gh api -X PUT {D}', f'gh api -X PUT {P} {OFF}',
+                    'claude --bare -p hi', 'python3 -c "import os; os.system(\'gh workflow disable 1\')"'):
+            self.assertTrue(self.decide(cmd), cmd)
+        self.write('clear.sh', '#!/bin/bash\nX=$(cat args.txt)\ngh $X\ngh workflow disable ci.yml -R o/r\n')
+        self.assertTrue(self.decide('bash clear.sh'))   # after unreadable text (it names a disable: read strictly)
+
+    def test_unreadable_commands_pass_in_clear_only_and_not_in_strict(self):
+        self.write('subs.sh', '#!/bin/bash\n' + 't="$(gh pr view 1 --json title)"\n' * 450)   # gh: no quick pass
+        self.write('words.sh', '#!/bin/bash\nX=$(cat args.txt)\ngh $X\nrun(){ "$@"; }\nrun "$(cat cmd.txt)"\n')
+        for cmd in ('X=$(cat f); gh $X', 'bash subs.sh', 'bash words.sh'):
+            self.assertIsNone(self.decide(cmd), cmd)
+            self.assertTrue(self.strict.decide(cmd, self.dir, self.env), cmd)
+
+    def test_a_script_that_names_a_disable_is_read_strictly(self):
+        # review round 2 major: a clear disable written in a file the agent runs (Python, Node, curl in a script, a
+        # sourced "$@" wrapper) is read as strictly as the same words in the command itself
+        self.write('x.py', 'import subprocess\nsubprocess.run(["gh", "workflow", "disable", "1"])\n')
+        self.write('p.py', f'import subprocess\nsubprocess.run(["gh", "api", "-X", "PUT", "{P}", "-F", "enabled=0"])\n')
+        self.write('x.js', "require('child_process').execSync('gh workflow disable 1')\n")
+        self.write('c.sh', '#!/bin/bash\ncurl -X DELETE https://api.github.com/repos/a/b/branches/main/protection\n')
+        self.write('lib.sh', 'run(){ gh "$@"; }\n')
+        self.write('m.sh', '#!/bin/bash\nsource ./lib.sh\nrun workflow disable 1\n')
+        for cmd in ('python3 x.py', 'python3 p.py', 'node x.js', 'bash c.sh', 'bash m.sh'):
+            self.assertTrue(self.decide(cmd), cmd)
+
+    def test_deleting_a_workflow_file_is_a_note_and_a_remote_delete_refused(self):
+        # review round 2: a local delete is easy to spell another way and normal PR work (`git rm` of an old
+        # workflow); it reaches main only through a reviewed PR. The contents API DELETE writes GitHub directly.
+        for g in (self.g, self.strict):
+            for cmd in ('rm -rf .github/workflows', 'git rm .github/workflows/ci.yml', ': > .github/workflows/ci.yml'):
+                self.assertIsNone(g.decide(cmd, self.dir, self.env), cmd)
+                self.assertIn('workflow', ' '.join(g.NOTED), cmd)
+            self.assertTrue(g.decide('gh api -X DELETE repos/o/r/contents/.github/workflows/ci.yml', self.dir,
+                                     self.env))
+
+    def test_a_remote_workflow_delete_in_other_spellings(self):
+        W = 'https://api.github.com/repos/o/r/contents'
+        for cmd in ('gh api -X DELETE repos/o/r/contents/.github%2Fworkflows%2Fci.yml',
+                    'gh api -X DELETE repos/o/r/contents/./.github/workflows/ci.yml',
+                    'gh api -X DELETE repos/o/r/contents//.github/workflows/ci.yml',
+                    f'curl -X DELETE {W}/.github/workflows/ci.yml', f'curl -XDELETE {W}/.github/workflows/ci.yml?ref=x',
+                    f'wget --method=DELETE {W}/.github/workflows/ci.yml'):
+            self.refused_forms([cmd])
+        for cmd in ('gh api repos/o/r/contents/.github%2Fworkflows%2Fci.yml', f'curl -sS {W}/.github/workflows/ci.yml',
+                    f'curl -X DELETE {W}/docs/a.md'):
+            self.assertIsNone(self.decide(cmd), cmd)
+
+    def test_a_broken_machine_file_reads_strictly(self):
+        with tempfile.TemporaryDirectory() as d:
+            for text in ('{"version": 1, "agent-guards": {', json.dumps(
+                    {'version': 1, 'agent-guards': {'actionsDisable': {'strict': 'true'}}}), json.dumps(
+                    {'version': 1, 'agent-guards': {'actionsDisabel': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent-guards': {'actionsDisableGuard': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent-guards': {'actions-disable-guard': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent-guards': {'disableActions': {'strict': True}}}), json.dumps(
+                    {'version': 1, 'agent_guards': {'actionsDisable': {'strict': True}}})):   # a misspelt part
+                self.assertTrue(fx.load_hook('actions-disable-guard', fx.machine_file(d, text=text)).STRICT, text)
+            for part in ({}, {'aLaterGuard': {'on': True}}):   # a part only a later kit knows changes nothing
+                self.assertFalse(fx.load_hook('actions-disable-guard', fx.machine_file(d, part)).STRICT, part)
+
+    def test_the_log_moves_aside_when_full(self):
+        d = os.path.join(self.dir, '.local', 'state', 'actions-disable-guard')
+        os.makedirs(d)
+        with open(os.path.join(d, 'log'), 'w') as f:
+            f.write('x' * 1_000_000)
+        with mock.patch.object(self.g, 'process_age', lambda: 0.0):
+            self.g.note('bash subs.sh', 'more than 400 $(..)', {'HOME': self.dir})
+        self.assertEqual(os.path.getsize(os.path.join(d, 'log.1')), 1_000_000)
+        self.assertLess(os.path.getsize(os.path.join(d, 'log')), 1000)
+
+    def test_the_hook_after_a_crash_answers_as_strict(self):
+        # round 2 (lens 1 major 5): `bash d.sh` passed after a crash, with a disable written out in d.sh
+        self.write('d.sh', D_SH)
+        for cmd, deny in (('gh workflow disable 1', True), ('bash d.sh', True), ('./run.sh', True)):
+            r = subprocess.run([sys.executable, '-I', HOOK], capture_output=True, text=True, timeout=60,
+                               input=json.dumps({'session_id': 't', 'hook_event_name': 'PreToolUse',
+                                                 'tool_name': 'Bash', 'cwd': self.dir,
+                                                 'tool_input': {'command': cmd}}),
+                               env={'PATH': '/usr/bin:/bin', 'HOME': self.dir,
+                                    'ACTIONS_DISABLE_GUARD_TEST_CRASH': '1'}, cwd=self.dir)
+            self.assertEqual('"deny"' in r.stdout, deny, (cmd, r.stdout, r.stderr))
+
+    def refused_forms(self, forms):
+        """Each command is refused in strict mode (as on main) and in clear-only mode."""
+        for cmd in forms:
+            with self.subTest(cmd=cmd[:80] + (' ..' if len(cmd) > 80 else '')):
+                self.assertTrue(self.strict.decide(cmd, self.dir, self.env), 'strict')
+                self.assertTrue(self.decide(cmd), 'clear-only')
+
+    # Round 2 of the security reviews: each command below was refused on main and passed in clear-only mode.
+
+    def test_an_alias_that_takes_an_argument(self):
+        self.write('gh/config.yml', f"aliases:\n    off: '!gh api -X PUT repos/$1/actions/permissions {OFF}'\n"
+                   '    unp: api -X DELETE repos/$1/branches/main/protection\n'
+                   "    rso: '!gh api -X PUT repos/$1/rulesets/1 -f enforcement=disabled'\n"
+                   "    wf: workflow $1 1\n")
+        self.write('al.yml', 'wd: workflow disable\n', 0o644)
+        self.write('al.sh', '#!/bin/bash\ngh off o/r\n')
+        self.refused_forms(['gh off o/r', 'gh unp o/r', 'gh rso o/r', 'gh wf disable', 'bash al.sh',
+                            'cat al.yml | gh alias import -'])
+        self.assertIsNone(self.decide('gh pr list'))   # the config alone stops no other gh call
+
+    def test_a_graphql_ruleset_off_from_a_file(self):
+        for word in ('DISABLED', 'EVALUATE'):
+            q = f'mutation{{updateRepositoryRuleset(input:{{repositoryRulesetId:"x",enforcement:{word}}}){{clientMutationId}}}}'
+            self.write('off.graphql', q + '\n', 0o644)
+            self.write('off.json', json.dumps({'query': q}) + '\n', 0o644)
+            self.write('off.sh', '#!/bin/bash\ngh api graphql -F query=@off.graphql\n')
+            self.refused_forms(['gh api graphql -F query=@off.graphql', 'gh api graphql --input off.json',
+                                'gh api graphql --input - < off.json', 'bash off.sh'])
+        self.write('del.json', json.dumps({'query': 'mutation{deleteRepositoryRuleset(input:{repositoryRulesetId:"x"})'
+                                           '{clientMutationId}}'}) + '\n', 0o644)
+        self.refused_forms(['cat del.json | gh api graphql --input -'])
+        self.write('ok.graphql', 'query($o: String!) { repositoryOwner(login: $o) { login } }\n', 0o644)
+        self.assertIsNone(self.decide('gh api graphql -F query=@ok.graphql -f o=x'))
+
+    def test_a_script_the_guard_cannot_read_whole(self):
+        line = '# ' + 'x' * 60 + '\n'
+        self.write('mid.sh', D_SH + 'exit 0\n' + line * 36_000)      # over MAX_FILE, the disable first
+        self.write('big.sh', '#!/bin/bash\n' + line * 36_000 + D_SH)   # and last
+        self.write('big.py', '# x\n' + line * 36_000 + "import os\nos.system('gh workflow disable 1')\n")
+        self.write('nul.sh', '#!/bin/bash\necho a\0b\n' + D_SH)
+        huge = self.write('huge.sh', D_SH + 'exit 0\n')
+        os.truncate(huge, 64_000_001)   # over HARD_FILE (a sparse file)
+        with open(huge, 'r+b') as f:   # no NUL in the first 8 KB: those read as a compiled binary
+            f.seek(len(D_SH) + 7)
+            f.write(b'#' * 9000)
+        self.refused_forms(['bash < mid.sh', 'sh < mid.sh', 'bash -s < mid.sh', 'sudo bash < mid.sh',
+                            'cat < mid.sh | bash', 'cat mid.sh | bash', './big.sh', 'bash big.sh', 'bash < big.sh',
+                            'python3 < big.py', 'python3 - < big.py', 'bash < nul.sh', 'cat nul.sh | bash',
+                            'bash huge.sh', './huge.sh', 'bash < huge.sh'])
+        self.write('ok.sh', '#!/bin/bash\necho ok\n' + line * 36_000)
+        for cmd in ('./ok.sh', 'bash ok.sh', 'bash < ok.sh'):   # a big script that names nothing still runs
+            self.assertIsNone(self.decide(cmd), cmd)
+
+    def test_a_script_copied_to_a_new_name(self):
+        self.write('d.py', "import subprocess\nsubprocess.run(['gh', 'workflow', 'disable', '1'])\n")
+        self.write('cp.sh', '#!/bin/bash\ncp d.py run.py\npython3 run.py\n')
+        self.refused_forms([f'{make} && python3 run.py' for make in (
+            'cp d.py run.py', 'cat d.py > run.py', 'mv d.py run.py', 'ln -s d.py run.py', 'install d.py run.py')]
+            + ['cp d.py run.py; chmod +x run.py; ./run.py', 'bash cp.sh'])
+
+    def test_a_disable_split_between_a_wrapper_and_its_call(self):
+        self.write('w.sh', '#!/bin/bash\ngh workflow "$@"\n')
+        self.write('lib.sh', 'gw(){ gh workflow "$@"; }\n')
+        self.write('lib2.sh', 'act(){ gh workflow "$1" "$2" -R o/r; }\n')
+        self.write('m2.sh', '#!/bin/bash\nsource ./lib2.sh\nact disable 1\n')
+        self.write('case.sh', '#!/bin/bash\nverb=${1:-disable}\ngh workflow "$verb" 1\n')
+        self.write('lib7.sh', 'off(){ gh api -X PUT "repos/o/r/actions/workflows/$1/$2"; }\n')
+        self.refused_forms(['bash w.sh disable 1', 'source ./lib.sh; gw disable 1', 'source lib2.sh; act disable 1',
+                            'bash m2.sh', 'bash case.sh', 'source ./lib7.sh; off 1 disable',
+                            'set -- disable 1; gh workflow "$@"', 'A=(disable 1); gh workflow "${A[@]}"',
+                            'g(){ gh "$2" "$1" 5; }; g disable workflow'])
+
+    def test_reading_that_ends_before_the_named_file(self):
+        self.write('d.sh', D_SH)
+        self.write('args.txt', 'workflow disable 1\n', 0o644)
+        self.write('deep.sh', '#!/bin/bash\n' + '$(' * 101 + 'true' + ')' * 101 + '\nbash d.sh\n')
+        self.refused_forms(['$(' * 101 + 'true' + ')' * 101 + '; bash d.sh', 'bash deep.sh',
+                            't="$(gh pr view 1)"\n' * 401 + 'r="$(bash d.sh)"\n',       # past the first 400
+                            't="$(gh pr view 1)"\n' * 401 + 'D=.; r="$(bash "$D/d.sh")"\n',
+                            '$(cat f) d.sh', 'xargs gh < args.txt', 'for f in d*; do $SH "$f"; done'])
+        # the search for named files has no limit that ends in a pass
+        self.refused_forms(['gh $X ' + ' '.join(f'w{i}' for i in range(6000)) + ' d.sh'])
+        with mock.patch.object(self.g, 'SWEEP_MAX', 1):
+            self.write('m/a.sh', 'echo a\n')
+            self.write('m/b.sh', 'echo b\n')
+            self.assertTrue(self.decide('for f in m/*; do $SH "$f"; done'))
+        for g in (self.g, self.strict):   # out of time before it read a file
+            self.assertIn('could not finish', g.decide('bash d.sh', self.dir, self.env, budget=-1) or '')
+        self.assertIsNone(self.g.decide('ls -la', self.dir, self.env, budget=-1))
+
+    def test_only_words_made_at_run_time_become_a_note(self):
+        """What the guard cannot read for another reason is read strictly, also where no token shows anywhere."""
+        os.mkfifo(os.path.join(self.dir, 'p'))
+        self.write('a1.sh', 'if true; then\n')   # a1.sh runs on into a2.sh: no order is known
+        self.write('a2.sh', 'fi\n')
+        self.write('gh/config.yml', 'aliases:\n    co: pr checkout\n')
+        self.refused_forms(['bash < p', 'bash p', 'cp p y.sh; bash y.sh', 'ln -s p q; bash q', 'cat a*.sh | bash', 'cat body.json | gh api -X PUT repos/o/r/rulesets/1 --input -',
+                            'cat q.json | gh api graphql --input -', 'export BASH_ENV=$X; bash -c true',
+                            'GH_CONFIG_DIR=$(cat d) gh off o/r'])
+        self.assertFalse(self.g.MADE[0])
+
+    def test_run_time_words_next_to_harmless_files_still_pass(self):
+        # the merge-conveyor suites this mode is for: wrappers, a check helper, many $(..)
+        self.write('lib.sh', 'G(){ timeout 30 env -u GH_TOKEN gh "$@"; }\n'
+                   'check(){ local n=$1; shift; "$@" && echo "ok $n"; }\n')
+        self.write('notes.md', 'text\n', 0o644)
+        self.write('suite.sh', '#!/bin/bash\n# the guard must not disable anything here\nsource ./lib.sh\n'
+                   'N=$(cat n.txt)\nG $N\ncheck one $(cat cmd.txt)\ngh pr merge 1 --disable-auto\n'
+                   + 't="$(gh pr view 1 --json title)"\n' * 420)
+        for cmd in ('bash suite.sh', './suite.sh', 'X=$(cat f); gh $X < notes.md', 'source ./lib.sh; G $N',
+                    'gh $X --disable-auto', 'for f in *; do $SH "$f"; done'):
+            self.assertIsNone(self.decide(cmd), cmd)
+            self.assertTrue(self.g.MADE[0], cmd)
+
+    # Round 3 (confirm reads): the default is never weaker than main. Each command below is refused on main and
+    # passed in clear-only mode on b7657fe1. N: 401 $(..) in front, so what follows is past what the guard reads.
+    N = 't="$(gh pr view 1)"\n' * 401
+
+    def test_a_guarded_path_split_between_a_wrapper_and_its_call(self):
+        self.refused_forms([
+            'set -- repos/o/r/actions permissions; gh api -X PUT "$1/$2" -F enabled=false',
+            'put(){ gh api -X PUT "$1/$2" -F enabled=false; }; put repos/o/r/actions permissions',
+            'A=(repos/o/r/actions permissions); gh api -X PUT "${A[0]}/${A[1]}" -F enabled=false',
+            'p(){ gh api -X PUT "$1/$2/$3" -F enabled=false; }; p repos/o/r actions permissions',
+            'gh api -X PUT "$R/${A:-actions}/${B:-permissions}" -F enabled=false',
+            'del(){ gh api -X DELETE "$1/$2"; }; del repos/o/r/branches/main protection',
+            'set -- repos/o/r/rulesets 12; gh api -X DELETE "$1/$2"',
+            'set -- repos/o/r/rulesets 12; gh api -X PUT "$1/$2" -f enforcement=disabled',
+            'del(){ gh api -X DELETE "$1"; }; del repos/o/r/contents/.github/workflows/ci.yml',
+            self.N + 'r="$(gh api -X DELETE repos/o/r/contents/.github/workflows/ci.yml)"'])
+
+    def test_disable_written_as_a_default_or_next_to_a_redirect(self):
+        self.write('s.sh', '#!/bin/bash\ngh "${1:-workflow}" "${2:-disable}" 1\n')
+        self.refused_forms(['gh "${1:-workflow}" "${2:-disable}" 1', 'bash s.sh', 'gh "${G-workflow}" "${V-disable}" 1',
+                            'G(){ timeout 30 gh "$@"; }; G "${GROUP:-workflow}" "${ACTION:-disable}" 1',
+                            "gh \"$G\" $(printf 'disable\\n') 1", 'read v <<<disable; read w <<<workflow; gh $w $v 1',
+                            'echo disable>p; echo workflow>q; gh $(cat q p) 1'])
+
+    def test_files_named_past_what_the_guard_read(self):
+        N = self.N
+        self.write('d.sh', D_SH)
+        self.write('sub/d.sh', D_SH)
+        self.write('z/z/d.sh', D_SH)
+        for i in range(16):
+            self.write(f'f{i}/k', 'x\n', 0o644)
+        self.write('del.graphql', 'mutation{deleteRepositoryRuleset(input:{repositoryRulesetId:"x"})'
+                   '{clientMutationId}}\n', 0o644)
+        self.write('run.sh', 'bash d.sh\n')
+        self.write('split.sh', 'g(){ gh "$2" "$1" 1; }\ng disable workflow\n')
+        self.write('list.sh', N + 'r="$(bash d.sh)"\n')
+        self.write('here.sh', '#!/bin/bash\n' + N + 'r="$(bash "$(dirname "$0")/d.sh")"\n')
+        self.write('x2.sh', '#!/bin/bash\nxargs gh < args.txt\n')
+        self.write('args.txt', 'workflow disable 1\n', 0o644)
+        self.write('gh/config.yml', 'aliases:\n    wd: workflow disable\n')
+        self.write('nul.sh', '#!/bin/bash\necho a\0b\n' + D_SH)
+        os.mkfifo(os.path.join(self.dir, 'p'))
+        self.refused_forms([
+            '$SH nul.sh', 'gh $X -F query=@del.graphql', N + 'r="$(gh api graphql -F query=@del.graphql)"',
+            N + 'r="$(bash "$(dirname "$0")/d.sh")"', 'bash here.sh', '$SH "$(pwd)/d.sh"', N + 'r="$(bash run.sh)"',
+            N + 'r="$(bash split.sh)"', '{ cat run.sh; } | bash', '(cat run.sh) | bash', 'head -50 run.sh | bash',
+            'bash < list.sh', 'cat list.sh | bash', N + 'r="$(cd sub && bash d.sh)"', N + 'r="$(gh wd 1)"',
+            'ls ' + ' '.join(f'./f{i}' for i in range(16)) + '\n' + N + 'D=z/z; r="$(bash "$D/d.sh")"',
+            'bash x2.sh', '$SH p', 'gh $X p'])
+
+    def test_harmless_neighbours_still_pass_and_a_long_line_is_quick(self):
+        self.write('h.sh', '#!/bin/bash\necho hi\n')
+        self.write('d2.sh', '#!/bin/bash\n' + self.N + 'r="$(bash "$(dirname "$0")/h.sh")"\n')
+        self.write('tok.cjs', "x('gh workflow disable 1')\n", 0o644)
+        self.write('c.sh', '#!/bin/bash\n# see tok.cjs\ngh $X\n')   # a file named in a comment runs nothing
+        self.write('x', 'pr list\n', 0o644)
+        self.write('long.sh', '#!/bin/bash\nB=' + base64.b64encode(os.urandom(150_000)).decode() + '\ngh $(cat x)\n')
+        for cmd in ('bash d2.sh', 'bash c.sh', 'bash long.sh'):
+            start = time.monotonic()
+            self.assertIsNone(self.g.decide(cmd, self.dir, self.env, budget=10), cmd)   # was 195 s on a 200 KB line
+            self.assertLess(time.monotonic() - start, 10, cmd)
+            self.assertTrue(self.strict.decide(cmd, self.dir, self.env), cmd)
 
 
 if __name__ == '__main__':
