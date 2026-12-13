@@ -10,6 +10,7 @@ import {
   type ComposerThreadTarget,
   useComposerDraftStore,
 } from "../../../composerDraftStore";
+import { useClientSettingsHydrated } from "../../../hooks/useSettings";
 import { composerDraftContentChanged } from "../../chat/composerSend.logic";
 import type { ChatComposerProps } from "../../chat/ChatComposer";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
@@ -66,6 +67,7 @@ export function useForkSendWhenReady(input: {
   const targetKey = composerTargetKey(target);
   const held = useForkHeldSendStore((state) => state.byTargetKey[targetKey] !== undefined);
   const retry = useForkHeldSendStore((state) => state.byTargetKey[targetKey]?.retry);
+  const settingsHydrated = useClientSettingsHydrated();
   const hasContent = useComposerDraftStore((state) =>
     composerDraftHasUserContent(state.getComposerDraft(target)),
   );
@@ -77,6 +79,7 @@ export function useForkSendWhenReady(input: {
     preparingWorktree: input.preparingWorktree,
     rewinding: input.rewinding,
     sendingFeedback: input.sendingFeedback,
+    settingsLoading: !settingsHydrated,
   });
   const owner = upstreamOwnerOf({
     approvalPending: input.approvalPending,
