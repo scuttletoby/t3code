@@ -55,6 +55,7 @@ import { ServerActivation } from "../serverActivation.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
 
 const parentId = ThreadId.make("thread:filler-parent");
 const parent = { threadId: parentId, providerInstanceId: ProviderInstanceId.make("claudeAgent") };
@@ -356,6 +357,8 @@ interface Store {
   wakeFailsLate?: boolean;
   /** Runs inside each delegate_task call, before its answer. */
   during?: Effect.Effect<void>;
+  /** The tasks run on a linked machine: the filler's own start needs no active run there. */
+  linked?: boolean;
   /** delegate_task refuses with this code even under a run. */
   refuse?: string;
   /** Tasks delegate_task started, by request id (their ids derived as the server derives them). */
@@ -512,7 +515,9 @@ const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
         : ({ content: [], structuredContent: answer } as never);
     }
     store.calls.push(request.arguments);
-    const code = store.shell?.activeRunId == null ? "parent_not_active" : store.refuse;
+    const underEndedRun = store.linked === true && (yield* FillerParentRun.FillerStart);
+    const code =
+      store.shell?.activeRunId == null && !underEndedRun ? "parent_not_active" : store.refuse;
     if (code !== undefined) {
       // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
       return {
@@ -815,6 +820,29 @@ describe("the slot filler routes in the server's router", () => {
         expect(store.tasks?.size).toBe(1);
         // Looked up first: delegate_task is not asked again.
         expect(store.calls).toHaveLength(calls);
+      }),
+    ),
+  );
+
+  it.effect("a linked start and its repeat under an idle parent send the parent nothing", () =>
+    provided(
+      Effect.gen(function* () {
+        const store: Store = {
+          shell: { activeRunId: null },
+          dispatched: [],
+          calls: [],
+          linked: true,
+          refuse: "orchestration_error",
+        };
+        const server = yield* serve(store);
+        // An older filler still sends a text for the parent.
+        const body = { ...input, wake: "[slot filler] About to start" };
+        expect((yield* server.post(operate, body)).status).toBe(409);
+        delete store.refuse;
+        expect((yield* server.post(operate, body)).status).toBe(200);
+        expect((yield* server.post(operate, body)).status).toBe(200);
+        expect(store.tasks?.size).toBe(1);
+        expect(store.dispatched).toEqual([]);
       }),
     ),
   );

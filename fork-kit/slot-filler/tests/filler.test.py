@@ -385,6 +385,16 @@ class Caps(Base):
         self.assertTrue(any(l.endswith('waiting w2: no machine has room (local has no writer slot (2/2 writers); '
                                        'north has no writer slot (1/1 writers))') for l in self.log_lines()))
 
+    def test_a_start_and_its_retries_have_no_message_for_the_parent(self):
+        self.item('w1', machines=['north'])
+        self.w.api.refuse_next = [('orchestration_error', 'Unable to record the delegated task.')]
+        for minutes in (0, 2):
+            self.w.now = lambda m=minutes: NOW + datetime.timedelta(minutes=m)
+            self.run_filler()
+        self.assertEqual([b.get('wake') for b in self.w.api.starts], [None, None])
+        self.assertEqual(self.w.api.notified, [])
+        self.assertTrue(any('started w1 on north' in l for l in self.log_lines()), self.log_lines())
+
     def test_the_start_asks_for_the_model_effort_parent_and_machine(self):
         self.cfg['machines']['north']['worktreeIsolation'] = True     # opted in: its project is a git checkout
         self.item('w1', machines=['north'], role='worker', isolation='worktree')
@@ -461,7 +471,7 @@ class Caps(Base):
             self.run_filler()
         # tries at 0 s, 61 s (after 60 s) and 181 s (after 120 s); none between
         self.assertEqual(len(self.w.api.starts), 3)
-        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)   # so the wake goes once
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
         req = json.load(open(os.path.join(self.state, 'requests', 'w1.json')))['machines']['north']
         self.assertEqual((req['refusals'], req['lastCode']), (3, 'provider_unavailable'))
         self.assertTrue(any('north backing off after 1 refusal(s) (last: provider_unavailable) until '

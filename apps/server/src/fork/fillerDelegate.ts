@@ -1,8 +1,7 @@
 /**
- * Fork: POST/GET /api/fork/delegate start and list a parent thread's children for a program (the slot filler)
- * through this server's own delegate_task (docs/fork/README.md). A session token only, no browser. A requestId is
- * looked up before any refusal, so a retry returns its task. An idle parent is woken, at most START_WAKES_MAX times per
- * request and WAKE_WINDOW; its run is held until the child is in, and one left held is let go at the next start.
+ * Fork: POST/GET /api/fork/delegate start and list a parent's children for the slot filler through delegate_task
+ * (docs/fork/README.md). A requestId is looked up before any refusal, so a retry returns its task. A start on a linked
+ * machine wakes nobody (fillerParentRun.ts); one here wakes an idle parent, its run held until the child is in.
  */
 import {
   AuthOrchestrationOperateScope,
@@ -38,6 +37,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 
 export const FILLER_DELEGATE_PATH = "/api/fork/delegate";
@@ -984,6 +984,7 @@ const makeWorld = (
             ),
           ),
         ),
+        Effect.provideService(FillerParentRun.FillerStart, true),
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, serverClient),
       );
