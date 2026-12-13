@@ -69,6 +69,7 @@ Each action's README has a full example, every input and output, and what happen
 | [fleet-watch](actions/fleet-watch/README.md)         | re-runs, once, a run that a dispatcher pool's runner cut off                                           | `config`, `verb`, `run-id`, `attempt`     | `rerun`, `pending`                                | the fleet config (its `watch` section)                    |
 | [handoff-put](actions/handoff-put/README.md)         | hands a file to a later job of the same run, keyed on the commit                                       | `name`, `path`, `retention-days`          | `ok`, `artifact`, `sha`, `reason`                 | none                                                      |
 | [handoff-get](actions/handoff-get/README.md)         | takes that file only when the commit inside it is this checkout's HEAD                                 | `name`, `path`                            | `ok`, `sha`, `reason`                             | none                                                      |
+| [pressure-note](actions/pressure-note/README.md)     | leaves a failed job's memory pressure numbers as a notice, for the one automatic re-run                | `phase`, `job-status`, `time-limit`       | none                                              | none                                                      |
 | [git-clean](actions/git-clean/README.md)             | empties a reused self-hosted workspace, refuses a .git config it does not know                         | `path`                                    | none                                              | none                                                      |
 | [checkout-state](actions/checkout-state/README.md)   | fails a workflow whose jobs could leave a sparse or partial clone on a self-hosted runner              | `config`, `root`                          | none                                              | `.github/checkout-state.json` (optional: reviews)         |
 | [head-check](actions/head-check/README.md)           | fails a pull request head that is not the change its review read                                       | `config`, `required-lenses`, `token`      | `result`                                          | the pr-queue config                                       |
@@ -111,7 +112,8 @@ for this say which names callers may import in their README's "Python API" secti
 
 [`actions/ci-demand`](actions/ci-demand/README.md) is such a command only: a read-only measure of a repository's CI
 per day (CI hours, runs per workflow, queue wait per runner label, cancelled and failed share), for a before/after
-record of a CI change.
+record of a CI change. Its second command, `scorecard.py`, joins those runs with exported events, releases and agent
+runs into time and cost per delivered change.
 
 ### Test lanes
 

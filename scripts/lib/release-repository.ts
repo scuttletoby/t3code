@@ -43,3 +43,12 @@ export function releaseRepositoryDefine(
 ): Record<string, string> {
   return { __T3CODE_RELEASE_REPOSITORY__: JSON.stringify(resolveReleaseRepository(env)) };
 }
+
+/**
+ * Adds that entry to a build config's own `define` object. apps/desktop/vite.config.ts calls it on
+ * two lines of their own above its `export default`, away from the object and the imports upstream
+ * edits, so the fork's lines do not conflict when fork-follow replays them.
+ */
+export function addReleaseRepository(define: Record<string, string>): void {
+  Object.assign(define, releaseRepositoryDefine());
+}

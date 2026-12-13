@@ -33,11 +33,17 @@
   "gardener": {
     "stateDir": "~/.local/state/gardener",
     "gh": "gh",
+    "t3": { "tokenFile": "file:~/.config/slot-filler/token" },
     "projects": [
       {
         "name": "example",
         "repo": "example-owner/example-repo",
         "reportRepo": "example-owner/example-repo",
+        "repair": { "overdueDays": 14, "holdHours": 6 },
+        "brief": {
+          "rules": ["/srv/example/repo/AGENTS.md"],
+          "files": [{ "path": "/srv/example/state.md", "title": "Current state", "include": 4000 }]
+        },
         "reportLabels": ["type:ops"],
         "root": "/srv/example/repo",
         "schedule": "03:00",
@@ -80,7 +86,8 @@
     "backupDir": "/srv/example/golive/backups",
     "stateDir": "/srv/example/golive/state",
     "freeFloorMb": 2048,
-    "quietCommand": "/srv/example/golive/bin/quiet",
+    "quietCommand": "/usr/local/libexec/t3-golive/current/bin/t3-golive-quiet",
+    "alwaysOnThreads": ["example-orchestrator-thread-id"],
     "preHooks": ["/srv/example/golive/bin/pause-jobs"],
     "postHooks": ["/srv/example/golive/bin/resume-jobs"],
     "quietWaitSeconds": 7200,
@@ -202,6 +209,16 @@
       ]
     },
     "pollLoop": { "enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5 },
+    "overseerGuard": {
+      "logOnly": true,
+      "callCapSeconds": 30,
+      "turnBudgetSeconds": 120,
+      "turnWallSeconds": 600,
+      "passTools": [],
+      "editDirs": ["~/.local/state/example-orch"],
+      "refuseCommands": [{ "match": "guest-run\\b", "why": "runs a VM guest script" }],
+      "stateDir": "~/.local/state/overseer-guard"
+    },
     "readSize": { "enabled": true, "maxChars": 20000 },
     "batchNudge": {
       "enabled": true,

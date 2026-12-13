@@ -27,6 +27,9 @@ git config --global init.defaultBranch main
 git config --global advice.detachedHead false
 unset GITHUB_STEP_SUMMARY GITHUB_OUTPUT UPSTREAM UPSTREAM_URL RUNNER_TEMP GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML OLD_HEADS SCANNED_GONE OLD_HEADS_FILE SCANNED_GONE_FILE DELETED_TIPS DELETED_TIPS_FILE PUSH_REF
 export CONFIG_BRANCH=main
+# git_retry's waits between tries (5, 10 and 20 s) are for real networks; here every fetch is local, so a fetch that
+# keeps failing (e.g. "contents that cannot be fetched after the clone") still makes every try, without 35 s of sleep.
+export GIT_RETRY_WAITS="0 0 0"
 
 if [[ -n "${GITLEAKS_BIN:-}" ]]; then
   gitleaks="$(realpath "$GITLEAKS_BIN")"

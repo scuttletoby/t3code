@@ -40,6 +40,11 @@ import { WorktreeToolkit } from "../mcp/toolkits/worktree/tools.ts";
 import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import { MCP_T3_TOOL_NOT_ALLOWED, mcpT3ToolGroup, mcpT3ToolNarrowGroups } from "./mcpProfile.ts";
 import { installFillerDelegateServer } from "./fillerDelegate.ts";
+import {
+  HANDOFF_ID_REFUSED,
+  HandoffIdRefused,
+  unsafeHandoffImport,
+} from "./handoff/handoffImportId.ts";
 import { LENS_ARM_OFF, LENS_ARM_TOOL } from "./reviewRules/lensArmTool.ts";
 import { LENS_REPORT_OFF, LENS_REPORT_TOOL } from "./reviewRules/lensReport.ts";
 import { installLensStartServer } from "./reviewRules/lensStartServer.ts";
@@ -55,6 +60,12 @@ import {
   lensStartSearchable,
   makeLensStartOn,
 } from "./reviewRules/lensStartVisibility.ts";
+import { HOST_READ_TOOLS } from "../hostTools/hostReadTools.ts";
+import {
+  HOST_TOOLS_OFF,
+  hostToolsSearchable,
+  makeHostToolsOn,
+} from "../hostTools/hostToolsVisibility.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { installT3ToolSearchCheck } from "./mcpT3ToolFilter.ts";
 import {
@@ -205,13 +216,16 @@ const searchable = (threadId: string, name: string) =>
   // Fork (review rules): off means off, also for a search.
   (!LENS_TOOLS.has(name) || lensStartSearchable(threadId)) &&
   // Fork (lanes): off means off, also for a search.
-  (!LANE_TOOLS.has(name) || laneToolsSearchable());
+  (!LANE_TOOLS.has(name) || laneToolsSearchable()) &&
+  // Fork (host tools): only for a thread whose project may use them, also for a search.
+  (!HOST_READ_TOOLS.has(name) || hostToolsSearchable(threadId));
 
 /** The rule's check of one tool for one request, as {@link layer} runs it. */
 const makeVisible = Effect.gen(function* () {
   const profileById = yield* makeThreadMcpProfilesById;
   const lensStartOn = yield* makeLensStartOn;
   const laneToolsOn = yield* makeLaneToolsOn;
+  const hostToolsOn = yield* makeHostToolsOn;
   /** Worked out now from the settings: kept when it applies, reused briefly when refused. */
   const workedOut = Effect.fnUntraced(function* (threadId: ThreadId) {
     const now = yield* Clock.currentTimeMillis;
@@ -264,8 +278,12 @@ const makeVisible = Effect.gen(function* () {
     return t3ToolSetFor(threadId) ?? (yield* workedOut(threadId));
   });
   // Untraced: it runs once per tool on every list request.
-  return Effect.fnUntraced(function* ({ method, target }: McpServer.MiddlewareOptions) {
+  return Effect.fnUntraced(function* ({ method, target, payload }: McpServer.MiddlewareOptions) {
     if (method !== "tools/list" && method !== "tools/call") return true;
+    // Fork (handoff): a linked environment's import is no thread here, so this comes first.
+    if (method === "tools/call" && unsafeHandoffImport(target, payload)) {
+      return yield* new HandoffIdRefused({ message: HANDOFF_ID_REFUSED });
+    }
     const thread = callerThread(
       yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
     );
@@ -277,11 +295,20 @@ const makeVisible = Effect.gen(function* () {
     }
     // Fork (lanes): a search reads the setting as it is now, so lanes turned off since the last
     // list are not found.
-    if (method === "tools/call" && target === TOOL_SEARCH) yield* laneToolsOn;
+    if (method === "tools/call" && target === TOOL_SEARCH) {
+      yield* laneToolsOn;
+      // Fork (host tools): the same for a project no longer allowed.
+      yield* hostToolsOn(thread.threadId);
+    }
     // Fork (lanes): the lane tools only while lanes are on.
     if (LANE_TOOLS.has(target) && !(yield* laneToolsOn)) {
       if (method === "tools/list") return false;
       return yield* new T3ToolOutsideProfile({ message: LANE_TOOLS_OFF(target) });
+    }
+    // Fork (host tools): host_read, host_stat and host_list only where the thread's project may use them.
+    if (HOST_READ_TOOLS.has(target) && !(yield* hostToolsOn(thread.threadId))) {
+      if (method === "tools/list") return false;
+      return yield* new T3ToolOutsideProfile({ message: HOST_TOOLS_OFF(target) });
     }
     // Fork (review rules): lens_start, lens_report and lens_arm only where the thread's project has review rules on.
     if (!LENS_TOOLS.has(target) || (yield* lensStartOn(thread.threadId))) return true;

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "checkout-cleanup": {
+    "roots": [
+      { "path": "~/.t3/worktrees", "depth": 2 },
+      { "path": "~/.t3/scratch", "depth": 2 }
+    ],
+    "days": 2,
+    "t3Databases": ["~/.t3/userdata/state*.sqlite"],
+    "minFreeGB": 50
+  }
+}

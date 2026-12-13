@@ -1,7 +1,7 @@
 /**
  * Fork: a remote task's record under a settled parent run while a background subagent of its instance
  * runs (also once the parent's next turns started, or settled, during the launch, while a subagent of
- * that run runs), refused without one; a record under an active run reads no shell. Harness:
+ * that run runs), refused without one, except the slot filler's own start; a record under an active run reads no shell. Harness:
  * upstream's RemoteDelegatedTask.test.ts.
  */
 import { assert, it } from "@effect/vitest";
@@ -35,6 +35,8 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
+import * as ForkRemoteParentRunRecord from "./remoteParentRunRecord.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const driver = ProviderDriverKind.make("codex");
@@ -389,6 +391,78 @@ it.layer(layerTest)("a remote task after its parent's run settled", (it) => {
       const exit = yield* Effect.exit(orchestrator.dispatch(requestFor(parent)));
       assert.isTrue(Exit.isFailure(exit));
       assert.equal((yield* orchestrator.getThreadProjection(parent.threadId)).subagents.length, 0);
+    }),
+  );
+
+  it.effect("is recorded for the slot filler, and its result then wakes the idle parent", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("filler-idle");
+      yield* settle(parent, false);
+      const recorded = orchestrator
+        .dispatch(requestFor(parent))
+        .pipe(Effect.provideService(FillerParentRun.FillerStart, true));
+      yield* recorded;
+      yield* recorded;
+      const { subagents } = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.deepEqual(
+        subagents.map((task) => task.runId),
+        [parent.runId],
+      );
+      const offers = yield* Offers;
+      const wakes = Ref.get(offers).pipe(
+        Effect.map((seen) => seen.filter((offer) => offer.threadId === parent.threadId).length),
+      );
+      assert.equal(yield* wakes, 0);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("command:complete:filler-idle"),
+        parentThreadId: parent.threadId,
+        taskId: subagents[0]!.id,
+        status: "completed",
+        result: "Done there.",
+      });
+      assert.equal(yield* wakes, 1);
+    }),
+  );
+
+  it.effect("is recorded for the slot filler when that run ended during the launch", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("filler-next-turn");
+      yield* settle(parent, false);
+      yield* startNext(parent, 2);
+      yield* orchestrator
+        .dispatch(requestFor(parent))
+        .pipe(Effect.provideService(FillerParentRun.FillerStart, true));
+      const { subagents } = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.equal(subagents[0]?.runId, parent.runId);
+    }),
+  );
+
+  it.effect("is not for the slot filler under a run the idle parent was stopped after", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const parent = yield* seedLiveParent("filler-stopped-idle");
+      yield* settle(parent, false);
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("command:stop:filler-stopped-idle"),
+        threadId: parent.threadId,
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(parent.threadId);
+      // Stop leaves the ended run as it was, but for its stop request.
+      assert.equal(runs[0]?.status, "completed");
+      const asFiller = Effect.provideService(FillerParentRun.FillerStart, true);
+      const chosen = yield* FillerParentRun.endedRun(orchestrator, runs, instanceId).pipe(asFiller);
+      assert.deepEqual(chosen, []);
+      // Stopped while the task launched: the refused record finds the run no longer qualifies, so the parent is woken.
+      const qualifies = yield* ForkRemoteParentRunRecord.settledRunQualifies(
+        orchestrator,
+        runs[0]!,
+        runs,
+      ).pipe(asFiller);
+      assert.isFalse(qualifies);
     }),
   );
 

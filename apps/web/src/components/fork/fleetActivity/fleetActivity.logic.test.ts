@@ -1,5 +1,6 @@
 // Fork (fleet activity): what an orchestrator's side panel shows in place of the lineage panel.
 // Each test names the question it answers.
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-roles";
 import { EnvironmentId, ProjectId, ProviderDriverKind, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
@@ -12,6 +13,7 @@ import {
   fleetRemoteTasks,
   gardenerRunText,
 } from "./fleetActivity.logic";
+import { fleetMachineStatus } from "../workPanel/capacity.logic";
 
 const here = EnvironmentId.make("env-here");
 const off = EnvironmentId.make("env-off");
@@ -210,6 +212,41 @@ describe("fleetActivityView", () => {
       "2 item files over 64 KB left out. 4 more queued, not listed.",
     );
   });
+
+  it("lists what the machine's supervisor would send about this project, would-send first", () => {
+    const row = (key: string, wouldSend: boolean, projects: ReadonlyArray<string>) => ({
+      kind: "ended_no_report" as const,
+      subject: "thread:writer",
+      evidence: `${key}: ended without a report.`,
+      key,
+      ticks: wouldSend ? 2 : 1,
+      wouldSend,
+      threads: ["writer"],
+      projects: [...projects],
+    });
+    const machine = (supervisor: FleetMachineInput["supervisor"]) =>
+      fleetActivityView({
+        open: { environmentId: here, threadId: ThreadId.make("lead") },
+        shells: SHELLS,
+        roles: ROLES,
+        machines: [{ environmentId: here, label: "home", online: true, supervisor }],
+      })?.machines[0]?.supervisor;
+    const shown = machine({
+      dryRun: true,
+      tickedAt: 0,
+      tick: 2,
+      unread: ["links"],
+      rows: [row("a", false, [game]), row("b", true, [game]), row("c", true, ["project-other"])],
+      silence: [],
+    });
+    expect(shown?.wouldSend).toBe(1);
+    expect(shown?.rows.map((entry) => [entry.key, entry.status])).toEqual([
+      ["b", "would send"],
+      ["a", "seen on 1 tick"],
+    ]);
+    expect(shown?.note).toBe("Not read on its last tick: links.");
+    expect(machine(undefined)).toBeUndefined();
+  });
 });
 
 describe("a task on an offline machine (fork issue 1599)", () => {
@@ -256,6 +293,32 @@ describe("a task on an offline machine (fork issue 1599)", () => {
       machine.environmentId === off ? { ...machine, online: true } : machine,
     );
     expect(shown(back)?.offline).toEqual([]);
+  });
+
+  it("is listed while its machine is switched off here (fork issue 1853), and not while that machine first connects", () => {
+    const tasks = fleetRemoteTasks([remote("stuck", "running")], () => claude);
+    // As the fleet view reads each machine: online unless its status is unreachable.
+    const offlineRows = (phase: EnvironmentConnectionPhase, enabled: boolean) =>
+      fleetActivityView({
+        open: { environmentId: here, threadId: ThreadId.make("lead") },
+        shells: SHELLS,
+        roles: ROLES,
+        machines: MACHINES.map((machine) =>
+          machine.environmentId === off
+            ? {
+                ...machine,
+                online:
+                  fleetMachineStatus({ entry: { enabled }, connection: { phase } }, () => ({
+                    kind: "pending",
+                  })).kind !== "unreachable",
+              }
+            : machine,
+        ),
+        remoteTasks: tasks,
+      })?.offline.map((row) => row.tasks.map((task) => task.threadId));
+    expect(offlineRows("available", false)).toEqual([[ThreadId.make("stuck")]]);
+    expect(offlineRows("available", true)).toEqual([]);
+    expect(offlineRows("connecting", true)).toEqual([]);
   });
 
   it("keeps only each thread's latest record, so a reopened then finished task leaves", () => {
