@@ -1813,6 +1813,10 @@ def agent_learned(rule, learned):
             if isinstance(v, dict) and rule['kinds'].get(k, {}).get('group') == 'agent'}
 
 
+# the rule's reasons an ask inside its own job's held room may pass: memory alone, never a count or the cores (#1694)
+OWN_ROOM_REASONS = ('fits', 'floor', 'budget')
+
+
 def own_job_room(facts, d, held_mb):
     """#1683: the room a caller's own heavy job still holds that is its own whatever the other pieces owe (held_mb:
     its cost less its use), as far as the machine really has it above the margin and the reservations' holds; None
@@ -1859,8 +1863,10 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         own_room = own_job_room(readings['facts'], d, held_mb)
         free_mb = free_mb if own_room is None or free_mb is None else max(free_mb, own_room)
     basic = readings['tier'] not in ('full', 'machine')
-    # #1683: an ask inside the room its own job still holds is free at level ok however the others' debts stand
-    within = own_room is not None and d['level'] == 'ok' and d['costMb'] <= own_room
+    # #1683: an ask inside the room its own job still holds is free at level ok however the others' debts stand.
+    # #1694: only those debts (a refusal for the budget): the job ceiling, a kind's maxAtOnce and the cores still hold
+    within = (own_room is not None and d['level'] == 'ok' and d['reason'] in OWN_ROOM_REASONS
+              and d['costMb'] <= own_room)
     # the rule alone decides: for a kind with its floor (a declared size is already a floor of the cost), for MB alone
     # as for a job of that size without it (_mb_rule)
     roomy = not basic and (within or d['admit'])

@@ -4453,9 +4453,29 @@ class OwnJob(Case):
         self.assertEqual(self.facts('--mb', '3921')[0], hf.EXIT_FREE)
         self.assertEqual(self.facts('--mb', '3922')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
         self.assertEqual(self.facts('--kind', 'job-test')[0], hf.EXIT_FREE, 'a job-* kind within it too')
+        self.assertGreater(self.cost('job-typecheck'), held)
+        self.assertEqual(self.facts('--kind', 'job-typecheck')[0], hf.EXIT_FREE, 'a job-* kind past it: the rule')
         self.assertEqual(self.facts('--kind', WRITER)[0], hf.EXIT_BUSY, 'never an agent')
         self.inside(self.PLAIN, '/sub')              # a cgroup below it (no nested heavy there) gets nothing
         self.assertEqual(self.facts('--mb', '2048')[0], hf.EXIT_BUSY)
+
+    def test_its_own_room_skips_only_the_others_debts_never_a_kind_limit(self):
+        # #1694: inside a build job that holds about 4 GB, a second typecheck still waits for the running one
+        # (maxAtOnce), and a job past the ceiling of the others still waits, however much its own job holds
+        self.m.write('/sys/devices/system/cpu/online', '0-63\n')        # the cores never stop the next job here
+        self.job(4096, 96)
+        self.m.job('typecheck', self.cost('job-typecheck'), demand_mb=96, scope='heavy-sh-00000001.scope')
+        self.inside(self.J)
+        code, d = self.facts('--kind', 'job-typecheck', '--fresh')
+        self.assertLessEqual(self.cost('job-typecheck'), d['ownJob']['heldMb'], d)
+        self.assertEqual(code, hf.EXIT_BUSY, d)
+        self.assertIn('kind-limit', d.get('reason', ''), d)
+        for n in range(2, RULE['ceilings']['job'] + 1):
+            self.job(64, 64, n)
+        code, d = self.facts('--kind', 'job-test', '--fresh')
+        self.assertLessEqual(d['memory']['costMb'], d['ownJob']['heldMb'], d)
+        self.assertEqual(code, hf.EXIT_BUSY, d)
+        self.assertIn('ceiling', d.get('reason', ''), d)
 
     def test_its_own_room_is_only_what_the_machine_really_has_and_only_at_level_ok(self):
         d0 = self.overdrawn(avail=3000)              # 3000 MB less the margin: less than the job's 3071
