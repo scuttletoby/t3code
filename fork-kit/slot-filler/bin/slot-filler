@@ -250,6 +250,13 @@ DEFAULT_REVIEWERS = {
                  {'tag': 'neon', 'account': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}],
 }
 SUPPORTED_PROVIDERS = ('claude', 'codex', 'antigravity')
+# An item that names only an account with no usage left anywhere it may run starts as this account and model instead
+# of waiting for the week to end (owner 12-13: Opus 5.5 high replaces Neon at once for reviews; work Claude refused
+# still waits). A config's "usageFallback" replaces this map ({} turns it off); each value: {"account", "model",
+# "effort", "kinds" (the item kinds it applies to), optional "machines"}.
+DEFAULT_USAGE_FALLBACK = {
+    'antigravity': {'account': 'claudeAgent', 'model': 'claude-opus-5-5', 'effort': 'high', 'kinds': ['lens']},
+}
 DRIVER_KIND_BY_PROVIDER = {'claude': 'claudeAgent', 'codex': 'codex', 'antigravity': 'antigravity'}
 PROVIDER_BY_DRIVER_KIND = {v: k for k, v in DRIVER_KIND_BY_PROVIDER.items()}
 CANONICAL_FAMILIES = ('claude', 'openai', 'google')
@@ -838,6 +845,21 @@ def load_config(path):
     elif lpf is not None:
         raise ConfigError(f'config {path}: "lensPostFormat" must be a file, or map repositories (owner/name) to '
                           'files')
+    ufb = c.get('usageFallback', DEFAULT_USAGE_FALLBACK)
+    if not isinstance(ufb, dict):
+        raise ConfigError(f'config {path}: "usageFallback" must map an account to {{"account", "model", "effort"}}')
+    for k, v in ufb.items():
+        if not (isinstance(v, dict) and isinstance(v.get('account'), str) and v['account'] and v['account'] != k
+                and isinstance(v.get('model'), str) and v['model'] and isinstance(v.get('effort'), str)
+                and v['effort'] and set(v) <= {'account', 'model', 'effort', 'kinds', 'machines'}
+                and isinstance(v.get('kinds'), list) and v['kinds'] and all(x in KINDS for x in v['kinds'])
+                and (v.get('machines') is None or (isinstance(v['machines'], list) and v['machines']
+                                                   and all(isinstance(x, str) and x in c['machines']
+                                                           for x in v['machines'])))):
+            raise ConfigError(f'config {path}: "usageFallback.{k}" must be {{"account", "model", "effort", "kinds"}} '
+                              '(another account; kinds from ' + ', '.join(KINDS) + '; "machines", if given, names '
+                              'machines of this config)')
+    c['usageFallback'] = ufb
     c.setdefault('log', os.path.join(c['stateDir'], 'filler.log'))
     c.setdefault('backlogDir', os.path.join(os.path.dirname(c['queueDir'].rstrip('/')) or '.', 'backlog'))
     c.setdefault('defaults', {})
@@ -3525,10 +3547,10 @@ class Filler:
             return f'usage reading for {meter} is {age:.0f} min old'
         return None
 
-    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
-        """None when the account has usage left on that machine, else why not (as usage-guard decides). A hold file
-        `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds the account on every machine until then, also
-        for accounts no meter covers (an unreadable one holds too: fail closed)."""
+    def hold_file(self, account):
+        """Why the account's hold file `<stateDir>/holds/<account>.json` {"until": ISO, "why"} holds it now, or None.
+        It holds the account on every machine until then, also for accounts no meter covers (an unreadable one holds
+        too: fail closed)."""
         hold = os.path.join(self.state, 'holds', account + '.json')
         if os.path.exists(hold):
             try:
@@ -3538,6 +3560,14 @@ class Filler:
                 return f'{account} hold file {hold} unreadable'
             if active:
                 return f'{account} out of usage until {iso(until)} (hold file)'
+        return None
+
+    def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
+        """None when the account has usage left on that machine, else why not (its hold file, then as usage-guard
+        decides)."""
+        hold = self.hold_file(account)
+        if hold:
+            return hold
         eff_provider = provider or ('codex' if codex_target is not None else None)
         if eff_provider is None and not account.startswith('claude'):
             if account == 'antigravity' or account.startswith('antigravity_'):
@@ -4017,11 +4047,12 @@ class Filler:
         return intent.get('from') or os.path.join(self.q, intent['item']['id'] + '.json')
 
     def start(self, it, name, account=None, skipped=None, src=None, keep=False, hold=None, target=None,
-              tier_choice=None):
+              tier_choice=None, asked=None):
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
-        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up."""
+        id to another account. `hold`: why its parent takes no start now (settled, gone): only looked up. `asked`:
+        the item as it was queued when `it` is its usage fallback; the marker keeps it for the started record."""
         mk = self.marker(it['id'])
         current = self.parent_of(it)
         retry = os.path.exists(mk)
@@ -4049,6 +4080,8 @@ class Filler:
             intent = {'requestId': self.request_of(it['id'], current)['requestId'], 'parentThreadId': current,
                       'machine': name, 'at': iso(self.w.now()),
                       'item': dict(it, account=account) if account else it}
+            if asked is not None:
+                intent['askedItem'] = asked
             if skipped:
                 intent['skipped'] = skipped
             if src:
@@ -4247,6 +4280,12 @@ class Filler:
         # What the item itself asked for (before the picks below may replace it): `add` tells a retry of the same
         # item from another one under that id by these (same_started).
         rec[ITEM_ASKED] = {k: it[k] for k in ITEM_ASKED_FIELDS if k in it}
+        asked = intent.get('askedItem')      # a usage fallback ran as another account and model: the item as queued
+        if isinstance(asked, dict):
+            rec[ITEM_ASKED] = {k: asked[k] for k in ITEM_ASKED_FIELDS + ('account',) if k in asked}
+            rec.pop('machines', None)
+            if 'machines' in asked:
+                rec['machines'] = asked['machines']
         if tc is not None or ans_inst is not None or ans_model is not None or ans_options is not None:
             rec['account'] = instance
             rec['provider'] = provider
@@ -4587,6 +4626,7 @@ class Filler:
                 else:
                     waits(it)
                 continue
+            asked, it = it, self.usage_fallback(it)
             allowed = it.get('machines') or list(self.cfg['machines'])
             for name in allowed:
                 if name not in self.offline and self.takes(name, it['kind']) and not (
@@ -4643,7 +4683,7 @@ class Filler:
                 if r:
                     reasons.append(r)
                     continue
-                got = self.start(it, name, account, skipped, src, keep)
+                got = self.start(it, name, account, skipped, src, keep, asked=asked if asked is not it else None)
                 if got == 'started':
                     counts.setdefault(name, {'agents': 0, 'writers': 0})['agents'] += 1
                     if it['kind'] == 'writer':
@@ -4668,6 +4708,51 @@ class Filler:
                 if backed:
                     backing.append((it, backed))
         return backing
+
+    def usage_fallback(self, it):
+        """The item as it starts: itself, or, when it names one account of `usageFallback` (by "account" or
+        "provider"), its kind is one of the fallback's, and that account has no usage left on any online machine that
+        could run the item (or no machine has the account at all), a copy that runs as the fallback's account, model
+        and effort, on the fallback's machines when it lists some, else on the item's own. An offline machine says
+        nothing about usage, except that a hold file holds there too: when only offline machines have the account and
+        it is not held, the item waits for them. Never for a tiered item (its tier lists its models) or one whose
+        start is already asked (its marker keeps the account it asked with)."""
+        fbs = self.cfg.get('usageFallback', DEFAULT_USAGE_FALLBACK)
+        if not fbs or job_kind_of(it) is not None or os.path.exists(self.marker(it['id'])):
+            return it
+        prov = it.get('provider')
+        accts = [prov] if prov in SUPPORTED_PROVIDERS else (account_list(it['account']) if it.get('account') else [])
+        if len(accts or []) != 1 or accts[0] not in fbs or it['kind'] not in fbs[accts[0]]['kinds']:
+            return it
+        fb = fbs[accts[0]]
+        out_of_usage, no_account, offline = [], [], False
+        for name in it.get('machines') or list(self.cfg['machines']):
+            if not self.takes(name, it['kind']) or self.project_on(name, it)[1]:
+                continue                  # it could not run there anyway
+            runs = self.accounts_on(name, it)
+            if name in self.offline:
+                holds = [self.hold_file(a) for a in runs]      # holds there too; a meter says nothing while offline
+                if holds and all(holds):
+                    out_of_usage.extend(holds)
+                elif holds:
+                    offline = True
+                continue
+            if self.lacks(name, it):
+                continue
+            account, why = self.pick_account(name, it)
+            if account is not None:
+                return it
+            (out_of_usage if runs else no_account).append(why)
+        whys = out_of_usage or ([] if offline else no_account)
+        if not whys:
+            return it
+        out = {k: v for k, v in it.items() if k != 'provider'}
+        out.update(account=fb['account'], model=fb['model'], effort=fb['effort'], fellBackFrom=accts[0])
+        if fb.get('machines'):
+            out['machines'] = list(fb['machines'])
+        self.note(f'fallback/{it["id"]}', f'{it["id"]} runs as {fb["account"]} {fb["model"]}/{fb["effort"]}: '
+                  f'{accts[0]} has no usage left ({"; ".join(dict.fromkeys(whys))})')
+        return out
 
     def fill_tiered(self, it, key, src, keep, ranked, counts, full, reasons, backing, backed):
         """Route a tiered item (`jobKind`/`tier`) best-first through its allowed models. Never downgrades to an
@@ -5486,7 +5571,8 @@ def same_started(path, it):
     it (defaults filled in), except those the start may have picked (START_PICKS: `account` must still be one of the
     item's, or a default) and `parentThreadId` when the item gives none (the start records the config's). Of those
     picks, `provider`, `model` and `effort` are compared with what the item asked for, which a start records
-    (ITEM_ASKED); only a record from before that skips them."""
+    (ITEM_ASKED); only a record from before that skips them. A start as a usage fallback (`fellBackFrom`) ran as
+    another account than the item's, so there the account the item asked for is compared too."""
     try:
         rec = read_json(path)
     except (OSError, ValueError):
@@ -5500,6 +5586,8 @@ def same_started(path, it):
     asked = rec.get(ITEM_ASKED)
     if isinstance(asked, dict) and any(asked.get(k, gone) != it.get(k, gone) for k in ITEM_ASKED_FIELDS):
         return False
+    if rec.get('fellBackFrom') is not None and isinstance(asked, dict):
+        return asked.get('account') == it.get('account')
     return it.get('account') is None or rec.get('account') in account_list(it['account'])
 
 
