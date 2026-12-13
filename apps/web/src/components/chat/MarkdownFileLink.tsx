@@ -29,8 +29,7 @@ import {
   shouldUseMarkdownFileBrowserPrimaryAction,
 } from "./MarkdownFileLink.logic";
 import { reportMarkdownActionFailure } from "./markdownActionFailure";
-import { useForkMarkdownFileLongPress } from "./forkMarkdownFileLinkActions"; // Fork
-import { forkMarkdownFileMenu } from "./forkMarkdownFileLinkMenu"; // Fork
+import { forkMarkdownFileMenu, useForkMarkdownFileLongPress } from "./forkMarkdownFileLinkActions";
 import { WorkspaceEntryTooltip } from "./WorkspaceEntryIcon";
 import { focusedClipboard } from "../../threadPopoutStore";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
@@ -455,6 +454,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
       // Draggable links stop Chromium's triple-click line selection unless text stays selectable.
       <a
         {...nativeDrag}
+        {...longPress.handlers}
         href={href}
         className="select-text"
         aria-haspopup={hasPrimaryAction ? undefined : "menu"}
