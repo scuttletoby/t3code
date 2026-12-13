@@ -32,6 +32,10 @@ export const ReviewRunner = Schema.Struct({
   driver: ProviderDriverKind,
   model: TrimmedNonEmptyString,
   effort: TrimmedNonEmptyString,
+  /** Reasoning option id sent to `delegate_task` (for example `thought_level`); absent means `effort`. */
+  effortOption: Schema.optionalKey(
+    TrimmedNonEmptyString.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_./-]{0,63}$/u)),
+  ),
 });
 export type ReviewRunner = typeof ReviewRunner.Type;
 

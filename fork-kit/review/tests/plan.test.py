@@ -152,6 +152,29 @@ class Plan(Project):
         out = self.plan(changes(('M', 'src/storage/wallet.ts')))[1]
         self.assertIn('  data-1: prompt .github/lenses/data.md; runner claude-opus-5-5 medium\n', out)
 
+    def test_ordered_tier_runners_and_fallback_in_plan(self):
+        """An ordered list in `weight_runners.<weight>` assigns lenses in order and cycles, showing optional
+        driver, effort_option and fallback; `lens_runners` wins for its lens without advancing the tier slot."""
+        self.config()
+        opus = {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'effort': 'high'}
+        neon = {'driver': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high',
+                'effort_option': 'thought_level', 'fallback': opus}
+        self.put('.github/review-kit.json', {'version': 1, 'weight_runners': {'critical': [opus, neon]}})
+        code, out, err = self.plan(changes(('M', 'src/storage/wallet.ts'), ('M', 'src/app.ts')))
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('  data-1: prompt .github/lenses/data.md; runner claudeAgent claude-opus-5-5 high\n', out)
+        self.assertIn('  data-2: prompt .github/lenses/data.md; runner antigravity gemini-4-neon high '
+                      '(thought_level=high; fallback: claudeAgent claude-opus-5-5 high)\n', out)
+        self.assertIn('  code: prompt .github/lenses/code.md; runner claudeAgent claude-opus-5-5 high\n', out)
+        # lens_runners pins data-1 without shifting data-2 off slot 0 -> data-2 gets Opus, code gets Neon.
+        self.put('.github/review-kit.json', {'version': 1, 'weight_runners': {'critical': [opus, neon]},
+                                             'lens_runners': {'data-1': {'model': 'm-pin', 'effort': 'high'}}})
+        out = self.plan(changes(('M', 'src/storage/wallet.ts'), ('M', 'src/app.ts')))[1]
+        self.assertIn('  data-1: prompt .github/lenses/data.md; runner m-pin high\n', out)
+        self.assertIn('  data-2: prompt .github/lenses/data.md; runner claudeAgent claude-opus-5-5 high\n', out)
+        self.assertIn('  code: prompt .github/lenses/code.md; runner antigravity gemini-4-neon high '
+                      '(thought_level=high; fallback: claudeAgent claude-opus-5-5 high)\n', out)
+
     def test_a_light_path_needs_none(self):
         self.config()
         code, out, _ = self.plan(changes(('M', 'docs/guide.md')))
@@ -550,6 +573,29 @@ class States(Project):
             with self.subTest(args=args):
                 self.assertIn('exactly one of', self.plain(self.cli(*args)))
 
+    def test_shared_review_kit_vectors(self):
+        """Every case in fork-kit/review/review-kit.vectors.json matches Python `parse_settings` and
+        `assign_runners` (the TypeScript reader replays the exact same file)."""
+        with open(os.path.join(KIT, 'review-kit.vectors.json'), encoding='utf-8') as f:
+            vectors = json.load(f)
+        self.assertGreaterEqual(len(vectors['configs']), 20)
+        self.assertGreaterEqual(len(vectors['assignments']), 5)
+        for case in vectors['configs']:
+            raw = case['raw'] if 'raw' in case else json.dumps(case['config'])
+            with self.subTest(config=case['name']):
+                if case['reads']:
+                    self.m.parse_settings(raw)
+                else:
+                    with self.assertRaises(self.m.Problem) as ctx:
+                        self.m.parse_settings(raw)
+                    if 'error_contains' in case:
+                        self.assertIn(case['error_contains'], str(ctx.exception))
+        for case in vectors['assignments']:
+            with self.subTest(assignment=case['name']):
+                parsed = self.m.parse_settings(json.dumps(case['config']))
+                got = self.m.assign_runners(parsed, case['lenses'], case['weight'])
+                self.assertEqual(got, case['expected'])
+
 
 # rule: (text in lib/review_kit.py, the text that breaks it, (test class, the test that must then fail))
 MUTATIONS = {
@@ -572,17 +618,41 @@ MUTATIONS = {
     'the gate\'s refusal is a plain message': ('    except gate_config.ConfigError as e:\n        raise Problem(',
                                                '    except KeyError as e:\n        raise Problem(',
                                                (States, 'test_a_broken_queue_config')),
-    'per-lens runners': ("r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or "
-                         "settings['runner']", "r = settings['weight_runners'].get(weight) or settings['runner']",
+    'per-lens runners': ("        if name in settings['lens_runners']:\n"
+                         "            out[name] = settings['lens_runners'][name]",
+                         "        if False:\n"
+                         "            out[name] = settings['lens_runners'][name]",
                          (Plan, 'test_settings_change_runners_rounds_and_minors')),
-    'per-weight runners': ("r = settings['lens_runners'].get(name) or settings['weight_runners'].get(weight) or "
-                           "settings['runner']", "r = settings['lens_runners'].get(name) or settings['runner']",
+    'per-weight runners': ("        elif tier is not None:\n"
+                           "            out[name] = tier",
+                           "        elif False:\n"
+                           "            out[name] = tier",
                            (Plan, 'test_a_critical_path_needs_two_independent_lenses')),
+    'ordered tier runner list': ("        elif isinstance(tier, list):\n"
+                                 "            out[name] = tier[slot % len(tier)]\n"
+                                 "            slot += 1",
+                                 "        elif isinstance(tier, list):\n"
+                                 "            out[name] = tier[0]",
+                                 (Plan, 'test_ordered_tier_runners_and_fallback_in_plan')),
+    'empty tier runner list is refused': ("        if not v:\n"
+                                          "            return [f'{where} must be a runner or a non-empty list of runners']",
+                                          "        if False:\n"
+                                          "            return [f'{where} must be a runner or a non-empty list of runners']",
+                                          (States, 'test_shared_review_kit_vectors')),
+    'self-fallback is refused': ("        if _runner_identity(fb) == _runner_identity(v):\n"
+                                 "            return f'{where}.fallback must differ from {where}'",
+                                 "        if False:\n"
+                                 "            return f'{where}.fallback must differ from {where}'",
+                                 (States, 'test_shared_review_kit_vectors')),
+    'chained fallback is refused': ("fb_problem = _runner_problem(fb, f'{where}.fallback', forbidden, allow_fallback=False)",
+                                    "fb_problem = _runner_problem(fb, f'{where}.fallback', forbidden, allow_fallback=True)",
+                                    (States, 'test_shared_review_kit_vectors')),
     'weight_runners merge per weight': ("        s['weight_runners'] = {**DEFAULTS['weight_runners'], **s['weight_runners']}\n",
                                         '',
                                         (Plan, 'test_a_file_that_names_only_light_keeps_critical_lenses_on_high')),
-    'weight_runners are checked': ("problems += [_runner_problem(v, f'weight_runners.{k}', forbidden)",
-                                   "problems += [None and _runner_problem(v, f'weight_runners.{k}', forbidden)",
+    'weight_runners are checked': ("        problems += [p for k, v in s['weight_runners'].items()\n"
+                                   "                     for p in _weight_runner_problems(v, f'weight_runners.{k}', forbidden)]",
+                                   "        problems += []",
                                    (States, 'test_wrong_settings_values_are_all_named')),
     'the state question is in the plan': ("out.append(f'state question (word for word", "(f'state question (word for word",
                                           (Plan, 'test_the_state_question_is_in_every_plan')),
