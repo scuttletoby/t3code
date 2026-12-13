@@ -111,7 +111,7 @@ work on the machine. The settings entry does both (`agent-guards hooks` prints i
 
 ```sh
 # closed
-g=/usr/local/bin/actions-disable-guard; [ -r "$g" ] && [ -s "$g" ] || { echo "actions-disable-guard: $g is missing or empty: every Bash and Monitor command is refused until it is back" >&2; exit 2; }; f=/usr/local/bin/agent-guards-fast; [ -r "$f" ] && [ -s "$f" ] || f=; /usr/bin/python3 -IBS ${f:+"$f"} "$g" || { echo "actions-disable-guard: the guard failed (exit $?): the command is refused" >&2; exit 2; }
+g=/usr/local/bin/actions-disable-guard; [ -r "$g" ] && [ -s "$g" ] || { echo "actions-disable-guard: $g is missing or empty: every Bash and Monitor command is refused until it is back" >&2; exit 2; }; f=/usr/local/bin/agent-guards-fast; [ -r "$f" ] && [ -s "$f" ] || f=; /usr/bin/python3 -IBS ${f:+"$f"} "$g" || { c=$?; [ "$c" = 2 ] || echo "actions-disable-guard: the guard failed (exit $c): the command is refused" >&2; exit 2; }
 # open
 g=/usr/local/bin/capacity-pipe-guard; [ -r "$g" ] || { echo "capacity-pipe-guard: $g is missing: hook skipped, commands are NOT checked" >&2; exit 1; }; f=/usr/local/bin/agent-guards-fast; [ -r "$f" ] && [ -s "$f" ] || f=; exec /usr/bin/python3 -IBS ${f:+"$f"} "$g"
 ```
