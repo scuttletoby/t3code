@@ -42,6 +42,7 @@ class Config:
     notify_command: tuple = ()    # argv the queue runs once per new notice (pr_queue.Queue.notify); () = none
     notify_timeout_seconds: int = 30
     priority_labels: tuple = ()   # label names, earliest first: their PRs are updated first (README.md, "Priority")
+    label_run_checks: tuple = ()  # required checks only the ready label's run posts (README.md, "Config")
 
     def ready(self, n):
         """The command that re-arms PR n after a lens read, as the project writes it."""
@@ -125,6 +126,9 @@ KEYS = {
     'priority_labels': (False, _priority_labels,
                         'a list of distinct label names (ignoring case, at most 50 characters each), earliest first: '
                         'an armed PR carrying an earlier one is updated first (README.md, "Priority")'),
+    'label_run_checks': (False, lambda v: isinstance(v, list) and all(map(_text, v)) and len(set(v)) == len(v),
+                         'a list of distinct check names from required_checks, never head_check: the required checks '
+                         'only the run the ready label starts posts (README.md, "Config")'),
 }
 
 
@@ -159,6 +163,8 @@ def parse(text, where='config'):
                 problems.append(f'{key} is {json.dumps(raw[key])[:80]}: must be {what}')
     if not problems and raw['head_check'] not in raw['required_checks']:
         problems.append(f'head_check {raw["head_check"]!r} is not one of required_checks')
+    if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw['head_check']}):
+        problems.append('label_run_checks names a check that is not one of required_checks, or head_check')
     if not problems and raw.get('poll_seconds', 5) > raw.get('wait_seconds', 60):
         problems.append('poll_seconds is longer than wait_seconds')
     if not problems and 'notify_timeout_seconds' in raw and 'notify_command' not in raw:
@@ -173,6 +179,8 @@ def parse(text, where='config'):
         raw['notify_command'] = tuple(raw['notify_command'])
     if 'priority_labels' in raw:
         raw['priority_labels'] = tuple(raw['priority_labels'])
+    if 'label_run_checks' in raw:
+        raw['label_run_checks'] = tuple(raw['label_run_checks'])
     return Config(required_checks=frozenset(raw.pop('required_checks')), bot_logins=tuple(raw.pop('bot_logins')),
                   lens_author_associations=tuple(raw.pop('lens_author_associations')),
                   override_prefix=override['prefix'], override_association=override['author_association'], **raw)

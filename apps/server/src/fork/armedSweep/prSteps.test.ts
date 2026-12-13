@@ -211,6 +211,51 @@ describe("pull request steps: CI", () => {
     expect(step({ pull: pull({ checks: [] }) }, { config: only }).type).toBe("lens");
   });
 
+  it("never waits for a check only the ready label's run posts (label_run_checks)", () => {
+    const labelRun = parseQueueConfig(
+      JSON.stringify({
+        ...CONFIG,
+        required_checks: ["ci-result", "full-result", "head_check"],
+        label_run_checks: ["full-result"],
+      }),
+    );
+    if (typeof labelRun === "string") throw new Error(labelRun);
+    // A cheap head never gets full-result, and the label that starts the full run follows the lenses.
+    expect(step({}, { config: labelRun }).type).toBe("lens");
+    // Red stays red: the missing full-result is no pending check that hides it behind a wait.
+    const checks = [{ name: "ci-result", state: "failure" as const, completedAt: NOW - 30 * MIN }];
+    expect(step({ pull: pull({ checks }) }, { config: labelRun }).type).toBe("fix");
+    expect(parseQueueConfig(JSON.stringify({ ...CONFIG, label_run_checks: "full-result" }))).toBe(
+      "`label_run_checks` is not a list of check names",
+    );
+  });
+
+  it("gives a cheap-tier head lenses under a queue config shaped like the fork's own", () => {
+    // Inline copy of the fork queue's check shape (a test never reads the repo's real config).
+    const own = parseQueueConfig(
+      JSON.stringify({
+        ...CONFIG,
+        required_checks: [
+          "fork-ci-result",
+          "fork-full-result",
+          "No database schema changes",
+          "Outside pull request",
+          "Issues named",
+          "head_check",
+        ],
+        label_run_checks: ["fork-full-result"],
+        head_check: "head_check",
+      }),
+    );
+    if (typeof own === "string") throw new Error(own);
+    // A pull request push posts these; fork-full-result comes only from the fork:merge-ready label's full run.
+    const checks = own.requiredChecks
+      .filter((name) => name !== own.headCheck && name !== "fork-full-result")
+      .map((name) => ({ name, state: "success" as const, completedAt: NOW - 5 * MIN }));
+    expect(own.requiredChecks).toContain("fork-full-result");
+    expect(step({ pull: pull({ checks }) }, { config: own }).type).toBe("lens");
+  });
+
   it("names every required check the judge calls red, even one with no failed run listed", () => {
     const checks = [{ name: "ci-result", state: "failure" as const, completedAt: NOW - 30 * MIN }];
     expect(step({ failedRuns: [], pull: pull({ checks }) })).toEqual({
