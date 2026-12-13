@@ -21,6 +21,7 @@ import * as WorkAdmission from "../workAdmission.ts";
 import * as ActivityProbe from "./activityProbe.ts";
 import * as AgentSlotsCountFile from "./agentSlotsCountFile.ts";
 import * as ArmedSweep from "./armedSweep/ArmedSweepLayer.ts";
+import * as PrSteps from "./armedSweep/prStepsRoute.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
@@ -37,6 +38,7 @@ import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
+import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
@@ -92,6 +94,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   ),
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
+  // Shadow of a notice digest (one wake per decision): counts, holds nothing.
+  NoticeDigestShadow.layer,
   HeadlessUsageRefresher.layer,
   HandoffService.layer,
   // A thread stopped at its account's limit, its resume armed, resumes now on the next account
@@ -201,6 +205,8 @@ export const layerRoutes = Layer.mergeAll(
   // The supervisor in dry run (issue 1627): judges the wait graph every minute and writes what it
   // would send for wait_list and the work panel; sends nothing. With server.waitFor.
   Supervisor.layer,
+  // POST /api/fork/pr-steps: each open pull request's next step, for the slot filler; a session token only.
+  PrSteps.layer,
 );
 
 /**

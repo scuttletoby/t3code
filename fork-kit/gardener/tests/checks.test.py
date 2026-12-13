@@ -613,6 +613,20 @@ class InstallDrift(Check):
         found = self.run_check('install-drift', self.opts())
         self.assertEqual(self.ids(found), ['install-drift.unreadable'])
 
+    @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
+    def test_a_path_its_record_keeps_from_this_user_is_no_note(self):
+        """#1265: the gh-apps sudoers file (root 440) was a daily note, though its own row says no one else reads it."""
+        os.makedirs(self.prefix + '/etc/sudoers.d')
+        with open(self.prefix + '/etc/sudoers.d/kit-a', 'w') as f:
+            f.write('k')
+        os.chmod(self.prefix + '/etc/sudoers.d', 0)
+        self.addCleanup(os.chmod, self.prefix + '/etc/sudoers.d', 0o755)
+        self.record([('/etc/sudoers.d/kit-a', 'file', 'root', 'root', '440', '0' * 64)])
+        self.assertEqual(self.run_check('install-drift', self.opts()), [])
+        self.record([('/etc/sudoers.d/kit-a', 'file', 'root', 'root', '444', '0' * 64)])  # others may read it
+        found = self.run_check('install-drift', self.opts())
+        self.assertEqual(self.ids(found), ['install-drift.unreadable'])
+
 
 class MachineTools(Check):
     """A made-up machine under a prefix: a kit with its record, a git checkout, hand-made files and units."""
@@ -2466,7 +2480,7 @@ class Contract(unittest.TestCase):
 
     def test_parse_finding(self):
         f = contract.parse_finding('{"id": "a", "severity": "info", "text": "t"}')
-        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': ''})
+        self.assertEqual(f, {'id': 'a', 'severity': 'info', 'text': 't', 'where': '', 'fix': '', 'key': ''})
         for bad in ('', 'x', '[]', '{"id": "", "severity": "info", "text": "t"}',
                     '{"id": "a b", "severity": "info", "text": "t"}', '{"id": "/home/x", "severity": "info", "text": "t"}',
                     '{"id": "a", "severity": "info", "text": "t", "where": 5}'):

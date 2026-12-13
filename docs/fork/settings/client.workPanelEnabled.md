@@ -22,10 +22,10 @@ earlier Work panel showed it on any thread while this setting was on). The part 
   waits. A part with no current answer says unknown (hover for why): a machine that does not
   answer (also after an earlier answer), answers more than three minutes late, or runs a version
   without the capacity read.
-- One line per offline machine (`laptop · offline`): one known unreachable (its link is down,
-  reconnecting or failing), as the lineage row's offline mark reads it. A machine still on its first
-  connect (page load) is not offline: it reads as online with its capacity unknown until it
-  answers. Each comes with the open thread's tasks delegated there
+- One line per offline machine (`laptop · offline`): one switched off on this device or known
+  unreachable (its link is down, reconnecting or failing), as the lineage row's offline mark reads
+  it. A machine switched on and still on its first connect (page load) is not offline: it reads as
+  online with its capacity unknown until it answers. Each comes with the open thread's tasks delegated there
   that have not finished, each with its provider icon from the task record
   ([#1599](https://github.com/scuttletoby/t3code/issues/1599)): a stuck child stays visible while
   its machine cannot be read.

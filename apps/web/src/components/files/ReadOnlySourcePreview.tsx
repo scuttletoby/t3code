@@ -10,6 +10,7 @@ import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 
 import { FILE_LINK_REVEAL_UNSAFE_CSS, isScopedSelectAllEvent } from "./fileSurfaceChrome";
 import { SourceSelection } from "./sourceSelection";
+import { useForkSourcePostRender } from "./forkSourceReveal"; // Fork
 
 function isEditableElement(node: EventTarget) {
   return (
@@ -53,6 +54,7 @@ export default function ReadOnlySourcePreview(props: {
   const defaultWordWrap = useClientSettings((settings) => settings.wordWrap);
   const wordWrap = props.wordWrap ?? defaultWordWrap;
   const { text, onPostRender } = props;
+  const forkPostRender = useForkSourcePostRender(); // Fork
   const wrapper = useRef<HTMLDivElement>(null);
   const [selection] = useState(() => new SourceSelection());
   // CodeView only re-renders a reused item when its version changes; bump it as streaming or
@@ -116,6 +118,7 @@ export default function ReadOnlySourcePreview(props: {
     phase: PostRenderPhase,
   ) => {
     if (phase !== "unmount" && node.shadowRoot) selection.render(node.shadowRoot, text);
+    if (forkPostRender && "file" in instance) forkPostRender(node, instance, phase); // Fork
     if (onPostRender && "file" in instance) return onPostRender(node, instance, phase);
   };
   const items: CodeViewItem<unknown>[] = [

@@ -84,6 +84,9 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `quietHours`              | none                       | `HH:MM-HH:MM` (may wrap past midnight): the timer runs it only inside them                                                                                                                                |
 | `timeZone`                | the machine's              | for the day and the window                                                                                                                                                                                |
 | `thread`                  | none                       | the project's gardener thread id in T3: its fleet activity view shows this project's last run there                                                                                                       |
+| `repair`                  | `{}`                       | `{overdueDays 14, holdHours 6}`: see [Repair record](#repair-record)                                                                                                                                      |
+| `brief`                   | `{}`                       | `{rules, files}`: see [Brief](#brief)                                                                                                                                                                     |
+| `t3` (beside `stateDir`)  | none                       | `{serverUrl, tokenFile "file:PATH"}`: how the wakes of [Repair record](#repair-record) reach T3; none: the brief lists them                                                                               |
 | `model`                   | none                       | `{endpoint, model, timeoutSeconds 120, maxFiles 5, maxFileBytes 20000}`                                                                                                                                   |
 | `checks[].name`           |                            | a general check of this kit (below)                                                                                                                                                                       |
 | `checks[].path`           |                            | a project's own check: an absolute path or `~/...` (exactly one of the two)                                                                                                                               |
@@ -144,7 +147,8 @@ else (notes go to stderr), and exits 0:
 ```
 
 `id`, `severity` (`error`, `warn` or `info`) and `text` are required; `where` (a path relative to the root, or
-`OWNER/REPO: path`, `#N` for a pull request or issue of the project's repository, ...) and `fix` (what a person does about it) are optional. Nothing else. An `id` is a letter or
+`OWNER/REPO: path`, `#N` for a pull request or issue of the project's repository, ...), `fix` (what a person does about it) and `key`
+(its stable name, see [Repair record](#repair-record)) are optional. Nothing else. An `id` is a letter or
 digit, then up to 99 letters, digits, `.`, `_` or `-`. Python checks can use `gardener.contract.read_context()`
 and `emit()`.
 
@@ -437,6 +441,12 @@ issue says so):
 A check must still not print secrets. Check authors: with `publicText`, everything your check prints in `text`
 and `fix` (host names, user names, paths not masked above) may be published in the issue.
 
+**Only news is listed.** A finding is in the table when it is _new_, _regressed_ (it was fixed and is back, or is
+more severe now) or _overdue_ (open `repair.overdueDays` after it was last listed); notes (info) when their words
+change. The others are one line: how many per check, and how many have neither an owner nor an issue. `report.md` has
+them all. Only what stood in a part that reached the issue counts as listed: other news stays news, also when its check
+fails the next day.
+
 The issue body holds a hidden marker line, `<!-- gardener-report:NAME -->`; everything from the marker down is
 rewritten on each run (a table of findings by severity, notes, the judgment), and text a person writes above the
 marker is kept.
@@ -458,6 +468,74 @@ GitHub error, a rate limit too, fails that project's report with exit 1. The don
 the checks do not run again: the next ticks try the issue alone, at most 3 times a day; after that, the next day's
 run. There are no retries inside a run.
 
+## Repair record
+
+`repairs.json` in the state folder (mode 600) holds one record per broken thing: its key, first and last day seen,
+owner, issue, the machine's own detail, and who waits for the repair. Nothing in it but the issue number, the days and
+what the report may show anyway reaches an issue.
+
+**Key.** `test:<file>::<name>` for a test, whoever saw it fail; else `<check>:<finding id>:<where, without :LINE>`. The
+text is in it (numbers aside) only for a finding that names no place, so a check that words its findings anew keeps its
+records. Several findings of one id in one place
+share a record (another one there is news); a check can give such findings a `key` of their own. One finding there
+replaced by a different one, with the same count, is not news until it is overdue (`repair.overdueDays`): give such
+findings a `key` when that matters.
+
+**Fixed** means looked for and not there: a check that failed, stopped early (`*.partial`, `gardener.more-findings`) or
+read a root that could not be pulled closes nothing. A test counts as fixed when the pull request that had its fix
+merged (for the flakes check's `days` + 1, at least 3, it may still list a failure of before the fix), or after 14
+days without a failure. A fixed record is kept 90 days, so what comes back is a regression and
+keeps its owner and issue.
+
+**Before another try on a red pull request**, a tool asks:
+
+```sh
+gardener repair ask --project example --pr 13 --head FULL_SHA --follower ci-result --thread T3_THREAD
+```
+
+It reads the failed checks' annotations, records them, and answers one JSON line. `held` (exit 3) only when **every**
+failure of that head is one another open pull request already works on: the same test, the same words (numbers and
+commit ids aside), the same base commit, another run. The first pull request seen with it fixes it; the others wait.
+Anything else is `go` (exit 0), with `advice` where the record knows something ("fixed by #12: bring the base branch
+in"). These are always `go`: a failed check that names no test (a lint), an annotation without the test's own message
+(the fork test runner's, for Python files, says only which test failed), an unknown base, GitHub not answering.
+`--follower` names a check that only repeats the others' result.
+
+**A hold ends** when its pull request merges or closes, after `repair.holdHours`, or by hand (`gardener repair release
+KEY`). Each waiting pull request that gave a `--thread` is then told once what to do, through T3's message route (the
+`t3` section); one T3 did not take is tried again for 3 days. `ask` and every timer tick look for this, for a
+limited time (an `ask` answers first, then sends wakes until 20 seconds after it began); the rest goes out at the next
+look. The slot filler asks by itself ([its README](../slot-filler/README.md), Red PRs).
+
+**Nobody is held twice.** When a hold ends without a fix, the pull requests that waited are free: until the test is fixed
+they are not held for it again, on any base, so each waits `repair.holdHours` at most. The first of them to ask is the
+next one to fix it, and only a pull request that did not wait yet can wait for it. After a release by hand nobody is held
+for that test on that base.
+
+`gardener repair list|set|fixed|release` show and correct the record (`gardener --help`).
+
+## Brief
+
+`gardener brief --project example` prints what a new session has to know, in at most 15,000 bytes: what is held and by
+whom, what happens next, what is open (key facts, owner, issue, days), then where the rest is. It reads the state folder
+and the files named here only: no network, nothing written, safe to run twice, so it fits T3's handoff `command`
+([handoff](../../docs/fork/handoff.md)), which needs a full path: `/usr/local/bin/gardener brief --project example`.
+It names local paths: never post it.
+
+```json
+"brief": {
+  "rules": ["/srv/example/repo/AGENTS.md", "https://example.invalid/rules"],
+  "files": [{ "path": "/srv/example/state.md", "title": "Current state", "maxAgeHours": 24, "include": 4000 }]
+}
+```
+
+`rules` are the full rules, always linked. `files` are the project's own state files: their age and place are always
+shown, and their first `include` bytes when there is room (the start of the file: keep what matters most at the top,
+or a file that grows at the bottom shows its oldest lines). When the record or the last run is missing, broken or old,
+a file is older than `maxAgeHours`, or a rules file is gone, the brief starts with **Not certain** and sends the reader to
+the full rules. Lists that do not fit are cut with how many are left out; of the open findings the most severe, then the
+newest are kept. A file that is longer than what is shown ends with `[cut here: ...]`.
+
 ## Judgment
 
 Optional. With `model` set, the findings as the issue shows them (nothing from
@@ -478,8 +556,8 @@ that does want a paid model can point `endpoint` at an OpenAI-compatible gateway
 
 `<stateDir>/<name>/`, mode 700: `state.json` (`doneDay`, the report `issue` number, `lastRun`, the finding count,
 `reportPending`, `reportTries` and the `reportRepo` it last reported to), `report.md` (the last full report),
-`issue.md` (the last issue part) and
-`lock`. Each file is written to a temporary file and renamed into place.
+`issue.md` (the last issue part), `repairs.json` (the [repair record](#repair-record)) and the locks (`lock`,
+`repairs.lock`). Each file is written to a temporary file and renamed into place.
 
 - **Runs again** the same day: the done marker; nothing runs and no API call. A changed `reportRepo` runs the
   day again and writes to the new repository (the old issue number is dropped). `--force` runs it again and updates
@@ -491,6 +569,14 @@ that does want a paid model can point `endpoint` at an OpenAI-compatible gateway
 - **Old, broken or missing state:** read as empty, with a note in the report; the issue is found again by a
   search. A state file of a **newer** version (a downgraded kit) is refused and kept: that project fails with
   exit 1 until the kit is upgraded again (`--dry-run` still runs).
+- **The repair record:** the same day again lists the same news. A run stopped before the issue was written keeps it.
+  Missing: every finding is new once. Broken (not JSON, not a record): the same, with a note, and the file is first
+  copied to `repairs.json.broken` (then `.broken.1`, ...: an older copy is never replaced; no copy, no write); one
+  record, hold or failure that cannot be read is left out alone, with the same note and copy. Of a newer version, or
+  one the system cannot read (no permission, say left root-owned by a `sudo` run, or a disk error): refused and kept,
+  the run fails for that project, `repair ask` answers `go` and the brief says **Not certain**.
+  A stop between T3 taking a wake and the mark sends
+  the same request id again, which T3 takes once within its 30-minute window.
 - **Host off for days:** one run for today; days missed are not made up.
 - **One project fails** (a broken state folder, a GitHub error, any error inside the gardener): the others still
   run; the exit code is 1.
@@ -543,7 +629,7 @@ Project, in the project's own repository: its review tiers (the file `tiersFile`
 branch each run) and the queue config's review rules: what the project's CI and reviews follow is what the
 gardener judges by, with no copy on any machine to go stale.
 Machine (the machine file only): which projects, their repositories and folders, their schedule, their budgets,
-where each project's tiers file is (`tiersFile`) and its waiver words, the local checkouts `checkouts` watches and
+where each project's tiers file is (`tiersFile`) and its waiver words, its brief's rules and state files, the local checkouts `checkouts` watches and
 which of them it may fast-forward, and their own checks, given by path. The kit never names a project or a
 project's check.
 
