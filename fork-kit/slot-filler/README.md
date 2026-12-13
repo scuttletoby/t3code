@@ -298,6 +298,13 @@ abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a
   listed in `slot-filler status` ("fix-red: PR #41 red on abc1234: fix-red-41-abc1234 was dropped by hand (...)").
   To undo a drop, delete that cancelled file.
 
+- **Held while another PR fixes it:** with `"repairs": {"project": NAME, "gardener": COMMAND}` (default command
+  `gardener`), the filler asks [`gardener repair ask`](../gardener/README.md#repair-record) before it queues a fix-red
+  writer or autostep's `fix`. `held` queues nothing, says why in the log and `slot-filler status`, and is asked again on
+  later runs; advice ("fixed by #5: bring the base branch in") goes into the writer's brief. No block, no answer or an
+  unclear one: the writer is queued as before. Only for the config's repository; the filler and the gardener run as the
+  same user.
+
 ```json
 "fixRed": {
   "brief": "/abs/path/fix-red-brief.md",

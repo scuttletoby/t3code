@@ -33,11 +33,17 @@
   "gardener": {
     "stateDir": "~/.local/state/gardener",
     "gh": "gh",
+    "t3": { "tokenFile": "file:~/.config/slot-filler/token" },
     "projects": [
       {
         "name": "example",
         "repo": "example-owner/example-repo",
         "reportRepo": "example-owner/example-repo",
+        "repair": { "overdueDays": 14, "holdHours": 6 },
+        "brief": {
+          "rules": ["/srv/example/repo/AGENTS.md"],
+          "files": [{ "path": "/srv/example/state.md", "title": "Current state", "include": 4000 }]
+        },
         "reportLabels": ["type:ops"],
         "root": "/srv/example/repo",
         "schedule": "03:00",
