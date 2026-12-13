@@ -286,6 +286,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "limitReportOnce",
+    default: false,
+    off: true,
+    reason:
+      "Every delegated task that stops on a usage limit wakes its parent with its result, as upstream.",
+    decidedIn: "#881",
+  },
+  {
+    scope: "server",
     key: "lanes",
     default: { enabled: false },
     fields: true,
