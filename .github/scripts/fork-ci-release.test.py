@@ -572,7 +572,8 @@ NO_INSTALLER = {"adopt": "a tool run from a checkout of the fork (#850)",
                 "labels": "a label tool run from a checkout or by a fork-ci action",
                 "matched-views": "a view comparison tool an agent runs from a checkout (#2033)",
                 "slot-filler": "one script and a timer a person sets up from its README",
-                "toolfit": "a skill and a report checker an agent runs from a checkout"}
+                "toolfit": "a skill and a report checker an agent runs from a checkout",
+                "purpose-map": "a checker of a project adapter's output an agent runs from a checkout"}
 # What each kind of failure asks for
 CAUSES = {"path": "add the path(s) to .github/fork-ci-release.json paths",
           "self-test": "the installer's own self-test failed on the release: a file a copied script loads is not in "
