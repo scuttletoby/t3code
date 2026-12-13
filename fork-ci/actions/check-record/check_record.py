@@ -242,6 +242,7 @@ def run_facts(run):
 def write_atomic(path, data):
     """The whole file or none: a run stopped half-way leaves the old record (or no record), never half of one."""
     folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)   # a caller's --out may name a folder nothing made yet ($RUNNER_TEMP/x/record.json)
     fd, tmp = tempfile.mkstemp(prefix='.check-record-', suffix='.tmp', dir=folder)
     try:
         with os.fdopen(fd, 'wb') as f:
