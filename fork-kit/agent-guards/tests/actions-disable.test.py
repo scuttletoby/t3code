@@ -25,7 +25,7 @@ _MACHINE = tempfile.TemporaryDirectory(prefix='actions-disable-test-')
 
 def load():
     """The guard as a module, with one refuseScripts row (example_garden.py --fix) from a machine file of its own."""
-    path = fx.machine_file(_MACHINE.name, {'actionsDisable': {'refuseScripts': [GARDEN]}})
+    path = fx.machine_file(_MACHINE.name, {'actionsDisable': {'refuseScripts': [GARDEN], 'strict': True}})
     return fx.load_hook('actions-disable-guard', path)
 
 
@@ -1511,8 +1511,8 @@ class GuardTest(Case):
         self.assertIsNone(self.decide('gh api -X PUT repos/a/b/rulesets/1 -f enforcement=active'))
 
     # the hook as Claude Code runs it: JSON on stdin, JSON decision on stdout
-    def pipe(self, payload, env=None):
-        e = {'PATH': '/usr/bin:/bin', 'HOME': self.dir}
+    def pipe(self, payload, env=None):   # strict: these runs test the fail-closed reading (ClearOnlyTest the default)
+        e = {'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ACTIONS_DISABLE_GUARD_STRICT': '1'}
         e.update(env or {})
         return subprocess.run([sys.executable, '-I', HOOK], input=payload, capture_output=True, text=True,
                               env=e, timeout=60)
@@ -7651,7 +7651,7 @@ main "$@"
         r = subprocess.run([sys.executable, '-I', HOOK], capture_output=True, text=True, timeout=60, cwd=self.dir,
                            input=json.dumps({'session_id': 't', 'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
                                              'cwd': self.dir, 'tool_input': {'command': self.RUN}}),
-                           env={'PATH': '/usr/bin:/bin', 'HOME': self.dir})
+                           env={'PATH': '/usr/bin:/bin', 'HOME': self.dir, 'ACTIONS_DISABLE_GUARD_STRICT': '1'})
         self.assertEqual(r.returncode, 0, r.stderr)
         return (json.loads(r.stdout).get('hookSpecificOutput') or {}) if r.stdout else {}
 
@@ -8061,6 +8061,54 @@ class KeptAnswersTest(Case):
         self.write('cds.sh', '#!/bin/bash\n' + ''.join(f'(cd "$X{i}" && ls)\n' for i in range(40)) +
                    '(cd "$Y"; (ls; (ls; ./x.sh)))\n')   # a script after a cd it cannot follow, groups deeper
         self.assertIn('after a `cd` to a folder the guard cannot know', self.decide('./cds.sh') or '')
+
+
+class ClearOnlyTest(Case):
+    """The default mode (actionsDisable.strict false, owner 12-13): only a clear disable is refused; a command the guard
+    cannot read in full passes with a one-line note. Clear: gh workflow disable, the disable endpoint, deleting or
+    emptying a workflow file, an agent session without hooks. The other cases load the guard with strict true."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.g = fx.load_hook('actions-disable-guard')   # no machine file: the default mode
+        cls.strict = load()
+
+    def test_clear_disables_are_refused(self):
+        self.assertFalse(self.g.STRICT)
+        for cmd in ('gh workflow disable ci.yml -R o/r', f'gh api -X PUT {D}', f'gh api -X PUT {P} {OFF}',
+                    'claude --bare -p hi', 'python3 -c "import os; os.system(\'gh workflow disable 1\')"'):
+            self.assertTrue(self.decide(cmd), cmd)
+        self.write('clear.sh', '#!/bin/bash\nX=$(cat args.txt)\ngh $X\ngh workflow disable ci.yml -R o/r\n')
+        self.assertIn('gh workflow disable', self.decide('bash clear.sh') or '')   # after unreadable text
+
+    def test_unreadable_commands_pass_in_clear_only_and_not_in_strict(self):
+        self.write('subs.sh', '#!/bin/bash\n' + 't="$(gh pr view 1 --json title)"\n' * 450)   # gh: no quick pass
+        self.write('words.sh', '#!/bin/bash\nX=$(cat args.txt)\ngh $X\nrun(){ "$@"; }\nrun "$(cat cmd.txt)"\n')
+        for cmd in ('X=$(cat f); gh $X', 'bash subs.sh', 'bash words.sh'):
+            self.assertIsNone(self.decide(cmd), cmd)
+            self.assertTrue(self.strict.decide(cmd, self.dir, self.env), cmd)
+
+    def test_deleting_or_emptying_workflow_files_is_refused(self):
+        for cmd in ('rm -rf .github/workflows', 'git rm .github/workflows/ci.yml', 'git -C repo rm -r .github',
+                    'mv .github/workflows/ci.yml .github/workflows/ci.yml.off', ': > .github/workflows/ci.yml',
+                    'gh api -X DELETE repos/o/r/contents/.github/workflows/ci.yml'):
+            self.assertIn('workflow', self.decide(cmd) or '', cmd)
+            self.assertTrue(self.strict.decide(cmd, self.dir, self.env), cmd)
+        for cmd in ('rm -rf /tmp/some-clone', 'mv .github/workflows/ci.yml .github/workflows/main.yml',
+                    'rm -f .github/workflows-notes.txt'):
+            self.assertIsNone(self.decide(cmd), cmd)
+        self.write('sync.sh', '#!/bin/bash\ncd "$1" && git rm -q .github/workflows/old.yml\n')   # a script's: noted
+        self.assertIsNone(self.decide('bash sync.sh /tmp/clone'))
+
+    def test_the_hook_after_a_crash_refuses_only_a_named_disable(self):
+        for cmd, deny in (('gh workflow disable 1', True), ('./run.sh', False), ('x=$(cat f)', False)):
+            r = subprocess.run([sys.executable, '-I', HOOK], capture_output=True, text=True, timeout=60,
+                               input=json.dumps({'session_id': 't', 'hook_event_name': 'PreToolUse',
+                                                 'tool_name': 'Bash', 'cwd': self.dir,
+                                                 'tool_input': {'command': cmd}}),
+                               env={'PATH': '/usr/bin:/bin', 'HOME': self.dir,
+                                    'ACTIONS_DISABLE_GUARD_TEST_CRASH': '1'}, cwd=self.dir)
+            self.assertEqual('"deny"' in r.stdout, deny, (cmd, r.stdout, r.stderr))
 
 
 if __name__ == '__main__':
