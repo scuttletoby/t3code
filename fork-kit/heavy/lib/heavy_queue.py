@@ -44,8 +44,9 @@ Wait log: every admission, give-up and stop is one JSON line in ~/.local/state/h
 few thousand lines); `heavy waits` sums it per day. Peaks: while an admitted job runs, its scope's `used` is
 sampled every few seconds and once more when it ends; the highest sample of every run (failed and killed runs too)
 goes into ~/.local/state/heavy/peaks.json (the last 20 per kind). The reservation is the highest of those x 1.15,
-rounded up to 128 MB, never below the start value, at most 4x it, and a learned value at most the budget minus
-vmReserveMb (one leaky run must not learn a value that is never admitted while other jobs use the slice). Each
+rounded up to 128 MB, never below the start value, at most the capacity rule's learnedBounds.maxPercent of it
+(400: 4x), and a learned value at most the budget minus vmReserveMb (one leaky run must not learn a value that is
+never admitted while other jobs use the slice). Each
 job's step (--step, else its command line) has its own last 20 runs too (the Measurer's memory.peak-based need):
 once one of them exited 0 with that figure, that step reserves its own highest x 1.15, below the start value too; a
 new step gets the kind's value. Sampling can miss a spike shorter than the
