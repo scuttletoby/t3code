@@ -40,6 +40,11 @@ import { WorktreeToolkit } from "../mcp/toolkits/worktree/tools.ts";
 import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import { MCP_T3_TOOL_NOT_ALLOWED, mcpT3ToolGroup, mcpT3ToolNarrowGroups } from "./mcpProfile.ts";
 import { installFillerDelegateServer } from "./fillerDelegate.ts";
+import {
+  HANDOFF_ID_REFUSED,
+  HandoffIdRefused,
+  unsafeHandoffImport,
+} from "./handoff/handoffImportId.ts";
 import { LENS_ARM_OFF, LENS_ARM_TOOL } from "./reviewRules/lensArmTool.ts";
 import { LENS_REPORT_OFF, LENS_REPORT_TOOL } from "./reviewRules/lensReport.ts";
 import { installLensStartServer } from "./reviewRules/lensStartServer.ts";
@@ -264,8 +269,12 @@ const makeVisible = Effect.gen(function* () {
     return t3ToolSetFor(threadId) ?? (yield* workedOut(threadId));
   });
   // Untraced: it runs once per tool on every list request.
-  return Effect.fnUntraced(function* ({ method, target }: McpServer.MiddlewareOptions) {
+  return Effect.fnUntraced(function* ({ method, target, payload }: McpServer.MiddlewareOptions) {
     if (method !== "tools/list" && method !== "tools/call") return true;
+    // Fork (handoff): a linked environment's import is no thread here, so this comes first.
+    if (method === "tools/call" && unsafeHandoffImport(target, payload)) {
+      return yield* new HandoffIdRefused({ message: HANDOFF_ID_REFUSED });
+    }
     const thread = callerThread(
       yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
     );
