@@ -31,7 +31,9 @@ name: Fork follow upstream
 # backwards, or the series sits past it), a red test, a failed build or push: the run fails, and
 # the Report job's summary says why and what the repository holds now (branch heads, release
 # tags, drafts), as read back from it. With Issues enabled it also opens or updates one issue, and
-# closes it again on the next good run.
+# closes it again on the next good run. One exception, open and dated: a conflict in only the files
+# .github/fork-follow-quarantine.json names, until its end date, is a warning and the same report
+# and issue comment, not a failed run; its issue tracks the rebase by hand.
 #
 # Upstream's workflows stay off: after each push, before the series branch moves, and at the end,
 # fork-workflows.sh disables every active workflow the series did not add (a fork-*.yml is always the
@@ -208,8 +210,9 @@ jobs:
       own_workflows: ${{ steps.plan.outputs.own_workflows }}
       new_workflows: ${{ steps.plan.outputs.new_workflows }}
       # Only when the plan step stopped: a later failed step leaves no rebase by hand to report.
-      upstream_tag: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_tag || '' }}
-      upstream_commit: ${{ steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_commit || '' }}
+      upstream_tag: ${{ (steps.plan.outcome == 'failure' || steps.plan.outputs.quarantined) && steps.plan.outputs.upstream_tag || '' }}
+      upstream_commit: ${{ (steps.plan.outcome == 'failure' || steps.plan.outputs.quarantined) && steps.plan.outputs.upstream_commit || '' }}
+      quarantined: ${{ steps.plan.outputs.quarantined }}
       disabled: ${{ steps.sweep_plan.outputs.disabled }},${{ steps.sweep_push.outputs.disabled }}
       cancelled: ${{ steps.sweep_push.outputs.cancelled }}
     steps:
@@ -314,7 +317,7 @@ jobs:
       # contains it.
       - id: push_upstream
         name: Keep the upstream tag on the fork for a rebase by hand
-        if: failure() && steps.plan.outcome == 'failure' && steps.plan.outputs.upstream_commit != ''
+        if: (failure() && steps.plan.outcome == 'failure' || steps.plan.outputs.quarantined) && steps.plan.outputs.upstream_commit != ''
         env:
           FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}
           UPSTREAM_TAG: ${{ steps.plan.outputs.upstream_tag }}
@@ -322,8 +325,10 @@ jobs:
           REPORT: ${{ runner.temp }}/reports/upstream.md
         run: bash .github/scripts/fork-follow-push.sh upstream "$UPSTREAM_TAG" "$UPSTREAM_COMMIT"
 
+      # Not after a quarantined stop: that plan names no workflow files, as a failed one.
       - id: sweep_plan
         name: Disable upstream workflows
+        if: steps.plan.outputs.quarantined == ''
         env:
           GH_TOKEN: ${{ github.token }}
           OWN_WORKFLOWS: ${{ steps.plan.outputs.own_workflows }}
@@ -678,6 +683,7 @@ jobs:
           RELEASED_TAG: ${{ needs.plan.outputs.released_tag }}
           UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
           UPSTREAM_COMMIT: ${{ needs.plan.outputs.upstream_commit }}
+          QUARANTINED: ${{ needs.plan.outputs.quarantined }}
           DROPPED: ${{ needs.plan.outputs.dropped }}
           DISABLED: ${{ needs.plan.outputs.disabled }},${{ needs.advance.outputs.disabled }},${{ steps.sweep.outputs.disabled }}
           CANCELLED: ${{ needs.plan.outputs.cancelled }},${{ needs.advance.outputs.cancelled }},${{ steps.sweep.outputs.cancelled }}

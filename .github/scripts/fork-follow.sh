@@ -35,6 +35,9 @@
 #                  written before the rebase, so a plan that stops after it still names them: the
 #                  workflow then keeps that commit as refs/fork-follow/upstream/<tag> for a hand
 #                  rebase (fork-follow-push.sh upstream)
+#   quarantined    the follow-up issue's number, when the rebase stopped on a conflict that the series
+#                  head's .github/fork-follow-quarantine.json covers (quarantine_issue): the plan then
+#                  writes its report and no action, and ends with 0 and a warning
 #   new_workflows  upstream workflow files added or changed between the series' old base and the
 #                  new one (','-separated; empty without a new base). The branch move refuses while
 #                  one of them is not listed by GitHub yet, so it cannot be disabled before main has
@@ -81,6 +84,23 @@ fail() {
   cat "$REPORT" >&2
   reported=1
   exit 1
+}
+
+# quarantine_issue FILE...: the issue of the series head's quarantine, when it is live today and names every
+# conflicting file; else nothing, with a word on why a file that is there does not count.
+quarantine_file=.github/fork-follow-quarantine.json
+quarantine_issue() {
+  local text
+  text="$(git show "$head:$quarantine_file" 2> /dev/null)" || return 0
+  jq -er --arg today "$(date -u +%F)" '
+    def day: if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") then . + "T00:00:00Z" | fromdate else error("no date") end;
+    ($today | day) as $now
+    | if (.issue | type == "number" and . > 0 and . == floor) and (.reason | type == "string" and length > 0)
+        and (.files | type == "array") and (.until | day) - (.since | day) <= 30 * 86400
+        and (.since | day) <= $now and $now <= (.until | day)
+        and ($ARGS.positional | length > 0) and $ARGS.positional - .files == []
+      then .issue else empty end' --args "$@" <<< "$text" 2> "$logs/quarantine.log" \
+    || echo "$quarantine_file does not cover this stop (another file, ended, or malformed)." >&2
 }
 
 # A command that fails outside fail() (set -e) still leaves a reason that names the step.
@@ -731,13 +751,22 @@ if ((!rebase_ok)); then
   else
     why=("Git stopped with an error, not a conflict: no file is left unmerged.")
   fi
-  fail "Rebasing the series from $base_tag onto $target_tag stopped at: $stopped" "" \
+  advice=("Rebasing the series from $base_tag onto $target_tag stopped at: $stopped" "" \
     "${why[@]}" "" "What git said:" "$(quoted "${said:-(git printed nothing)}")" "" ${aborted[@]+"${aborted[@]}"} \
     "The series was left as it is. To follow by hand: \`git fetch https://github.com/$UPSTREAM.git tag $target_tag\`" \
     "and, if the report below says this run kept $target_tag's commit on the fork, the fetch it names (your push then sends only the series' own commits)," \
     "\`git rebase --onto $target_tag $base_tag <series branch>\`, resolve, run the tests, then push the branch with" \
     "\`--force-with-lease\`, and start the follow workflow once (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`):" \
-    "it releases the series and disables the upstream workflows that push started."
+    "it releases the series and disables the upstream workflows that push started.")
+  files=()
+  while IFS= read -r path; do [[ -z "$path" ]] || files+=("$path"); done <<< "$conflicts"
+  known=""
+  [[ -n "$step_differs" ]] || ((!${#files[@]} || ${#aborted[@]})) || known="$(quarantine_issue "${files[@]}")"
+  [[ -n "$known" ]] || fail "${advice[@]}"
+  (fail "Known and quarantined ($quarantine_file): #$known tracks the rebase by hand." "" "${advice[@]}") || true
+  echo "quarantined=$known" >> "$OUTPUT"
+  echo "::warning title=Fork cannot follow upstream::The rebase onto $target_tag stopped on the conflict #$known tracks; quarantined in $quarantine_file, so this run is not red."
+  exit 0
 fi
 # Each file resolved from the net merge must end as that merge has it, mode and content: a later
 # patch that applied cleanly on top of it could have changed it again. The plan never ships such a

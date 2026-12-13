@@ -1,0 +1,11 @@
+{
+  "//": "A rebase conflict of fork-follow.yml that a person has to resolve: while this is live (until included, at most 30 days after since), a run that stops on a conflict in only these files warns and reports instead of failing. Every other stop stays red. Remove it with the rebase.",
+  "files": [
+    "apps/desktop/vite.config.ts",
+    "apps/web/src/components/chat/MarkdownFileLink.tsx"
+  ],
+  "reason": "Upstream changed the lines these fork patches change; red every night since 2026-12-07.",
+  "issue": 1970,
+  "since": "2026-12-13",
+  "until": "2026-12-27"
+}

@@ -225,6 +225,35 @@ check "plan: a conflict report quotes git's own words" \
 check "plan: a conflict still names the upstream tag and commit, and leaves saying it is kept to the push" \
   eval '[[ "$(out upstream_tag)" == v0.1.10 && "$(out upstream_commit)" =~ ^[0-9a-f]{40}$ ]] && has "says this run kept v0.1.10" "$root/report.md" && hasnt "refs/fork-follow/upstream" "$root/report.md"'
 
+# The quarantine (.github/fork-follow-quarantine.json at the series head): the same conflict, known and dated.
+quarantine() { # quarantine FILES SINCE UNTIL [ISSUE]: the plan of a series that conflicts in u3.txt and has this file
+  new_fork v0.1.9
+  (
+    cd "$root/work"
+    echo fork > u3.txt
+    printf '{"files":%s,"reason":"x","issue":%s,"since":"%s","until":"%s"}\n' "$1" "${4:-12}" "$2" "$3" \
+      > .github/fork-follow-quarantine.json
+    git add -A && git commit -q -m "fork: edit u3" && git push -q origin main
+  ) > /dev/null 2>&1
+  plan
+  plan_status=$?
+}
+stays_red() { ((plan_status)) && [[ -z "$(out quarantined)" && -z "$(out action)" ]] && has "fork: edit u3" "$root/report.md"; }
+today="$(date -u +%F)"
+quarantine '["u3.txt"]' "$today" "$today"
+check "plan: a conflict in only quarantined files ends with a warning, the full report and the issue, and no action" \
+  eval '((!plan_status)) && [[ "$(out quarantined)" == 12 && -z "$(out action)" && "$(out upstream_tag)" == v0.1.10 ]] \
+    && has "::warning title=Fork cannot follow upstream::" "$root/out" && has "quarantined .*#12 tracks" "$root/report.md" \
+    && has "git rebase --onto v0.1.10" "$root/report.md"'
+quarantine '["other.txt"]' "$today" "$today"
+check "plan: a conflict in a file the quarantine does not name stays red" stays_red
+quarantine '["u3.txt"]' 2026-01-01 2026-01-20
+check "plan: an ended quarantine stays red" stays_red
+quarantine '["u3.txt"]' "$today" 2099-01-01
+check "plan: a quarantine of over 30 days counts as none" stays_red
+quarantine '["u3.txt"]' "$today" "$today" null
+check "plan: a quarantine without an issue counts as none" stays_red
+
 # #475: a pick that stops on a git error, not a conflict, leaves no unmerged file. The report names
 # the patch from the rebase's own state and quotes git, never "stopped at: unknown".
 new_fork v0.1.9
@@ -1580,6 +1609,14 @@ check "report: the new issue gets its labels" \
   has "gh issue edit https://github.com/me/t3code/issues/9 --repo me/t3code --add-label type:ops,size:medium,area:release" "$root/api/calls"
 check "report: a repository without the labels still gets its issue" \
   eval 'reset_api true; touch "$root/api/fail_label"; report ACTION= PLAN_RESULT=failure; failed_run && has "Opened https://github.com/me/t3code/issues/9. Could not label it." "$root/summary.md"'
+reset_api true
+echo 7 > "$root/api/issues"
+report ACTION= PLAN_RESULT=success QUARANTINED=12 UPSTREAM_TAG=v0.1.10
+check "report: a quarantined conflict passes the run, keeps its reason and comments on the open issue, never closing it" \
+  eval '! failed_run && has "stopped at" "$root/summary.md" && has "#12" "$root/summary.md" && has "not kept" "$root/summary.md" \
+    && has "issue comment" "$root/api/writes" && hasnt "issue close" "$root/api/writes"'
+report ACTION= PLAN_RESULT=failure QUARANTINED=12
+check "report: a failure beside a quarantined conflict still fails the run" failed_run
 reset_api false
 report ACTION= PLAN_RESULT=failure UPSTREAM_TAG=v0.1.10
 check "report: a stopped plan whose upstream commit is not kept says so" has "Upstream commit of v0.1.10 not kept\*\*" "$root/summary.md"
