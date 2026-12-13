@@ -153,6 +153,11 @@ class SweepTests(unittest.TestCase):
         self.before_open = None
         self.after_send = None
         self.note_dirs = tuple(os.path.join(self.root, d, 'heavy', 'labelled') for d in ('run', 'state'))
+        self.shm = os.path.join(self.root, 'shm dir')       # the fake host's tmpfs (a space: mountinfo's \\040)
+        self.mountinfo = os.path.join(self.root, 'mountinfo')
+        with open(self.mountinfo, 'w') as f:
+            f.write(f'21 1 0:20 / / rw - ext4 /dev/sda1 rw\n'
+                    f'30 21 0:30 / {self.shm.replace(" ", chr(92) + "040")} rw,nosuid - tmpfs tmpfs rw\n')
 
     def write_machine(self, data=None):
         data = data if data is not None else {'version': 1, 'heavy': {'sweep': self.cfg}}
@@ -175,6 +180,7 @@ class SweepTests(unittest.TestCase):
         s._now = lambda: NOW
         # docker-label's notes: this test's folders, never the user's (the fake host's scopes are not the real ones)
         s.note_dirs = self.note_dirs
+        s.mountinfo = self.mountinfo      # never the machine's own tmpfs mounts (a real /dev/shm/.pnpm-store)
         sampled = []
 
         def sleep(_seconds):
@@ -1432,6 +1438,52 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(self.signalled(), [2001, 2002])
 
 
+    def stray_store(self):
+        store = os.path.join(self.shm, '.pnpm-store')
+        os.makedirs(os.path.join(store, 'v11', 'files', '00'))
+        with open(os.path.join(store, 'v11', 'files', '00', 'pkg'), 'w') as f:
+            f.write('x')
+        return store
+
+    def test_a_stray_pnpm_store_in_memory_that_nothing_uses_is_removed(self):
+        # 12-13: /dev/shm/.pnpm-store (4.1 GB) outlived its worktree and filled swap
+        store = self.stray_store()
+        code, out, _ = self.run_sweep('--dry-run')
+        self.assertIn(f'would remove: {store}', out)
+        self.assertTrue(os.path.isdir(store))
+        code, out, _ = self.run_sweep()
+        self.assertEqual(code, 0)
+        self.assertIn(f'removed: {store}', out)
+        self.assertIn('1 pnpm stores removed', out)
+        self.assertFalse(os.path.lexists(store))
+        self.assertTrue(os.path.isdir(self.shm))
+        code, out, _ = self.run_sweep()             # again: nothing left to do
+        self.assertNotIn(store, out)
+
+    def test_a_pnpm_store_in_use_or_not_this_users_is_kept(self):
+        store = self.stray_store()
+        d = os.path.join(self.host.proc, '2001')
+        self.orphan(2001, 'node /usr/lib/pnpm.cjs install')     # pnpm in a worktree on the tmpfs
+        os.symlink(os.path.join(self.shm, 'wt'), os.path.join(d, 'cwd'))
+        code, out, _ = self.run_sweep()
+        self.assertIn(f'report only: {store}', out)
+        self.assertIn('runs pnpm on', out)
+        self.assertTrue(os.path.isdir(store))
+        self.host.kill(2001)
+        self.orphan(2002, 'node build.js')                      # holds a file of the store open (lsof's answer)
+        os.makedirs(os.path.join(self.host.proc, '2002', 'fd'))
+        os.symlink(os.path.join(store, 'v11', 'files', '00', 'pkg'), os.path.join(self.host.proc, '2002', 'fd', '3'))
+        code, out, _ = self.run_sweep()
+        self.assertIn('has a file in it', out)
+        self.assertTrue(os.path.isdir(store))
+        self.host.kill(2002)
+        sweep = self.sweep()
+        sweep.uid = UID + 1                                     # another user's store: not even reported
+        code, out, _ = self.run_sweep(sweep=sweep)
+        self.assertNotIn(store, out)
+        self.assertTrue(os.path.isdir(store))
+
+
 class Label(unittest.TestCase):
     def setUp(self):
         old = os.environ.pop('HEAVY_SCOPE', None)
@@ -1660,6 +1712,10 @@ class RealSignal(unittest.TestCase):
 
 # Each rule broken on purpose in a copy of lib/heavy_sweep.py: (text, broken text, the test that must then fail)
 MUTATIONS = {
+    'a store in use stays': ('            if used is not False:\n', '            if False:\n',
+                             'test_a_pnpm_store_in_use_or_not_this_users_is_kept'),
+    'pnpm between two store files keeps it': ("return f'pid {p.pid} {p.comm} runs pnpm on {mount}'", 'pass',
+                                              'test_a_pnpm_store_in_use_or_not_this_users_is_kept'),
     "a live scope's note stays": ('if not is_heavy_scope(name) or name in known:', 'if not is_heavy_scope(name):',
                                   'test_old_notes_of_gone_scopes_are_removed_and_no_other'),
     'a young note stays': ('and st.st_mtime < before:', ':',

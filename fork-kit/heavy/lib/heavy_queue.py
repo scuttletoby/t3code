@@ -17,7 +17,8 @@ owed     for every admitted job: the part of its reservation it has not used yet
          job that has not grown yet still holds its room, and a job that has grown is counted once
 
 and the slice is not under memory pressure (full avg10 > pressureFull10 or some avg60 > pressureSome60), and the
-machine has swapFreeMinMb of swap free (not checked on a machine without swap), and then the optional admitCommand
+machine has swapFreeMinMb of swap free or, short of that, room in MemAvailable (less vmReserveMb and owed) for the
+job and swapFreeMinMb besides (not checked on a machine without swap), and then the optional admitCommand
 (the machine's own check, argv with {mb} filled in, run under the queue lock with a time limit) exits 0; any other
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it
 by the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of
@@ -572,9 +573,16 @@ class Queue:
         if facts['full10'] > cfg['pressureFull10'] or facts['some60'] > cfg['pressureSome60']:
             return False, (f'the slice is under memory pressure (full avg10 {facts["full10"]:.1f}%, '
                            f'some avg60 {facts["some60"]:.1f}%)'), fig
+        # Low swap alone is cold pages of idle processes (swapped out once, never touched again): it holds jobs
+        # only while memory is tight too, when MemAvailable less vmReserveMb and what admitted jobs owe cannot take
+        # this job and swapFreeMinMb besides (12-13: 214 MB of swap free beside 22 GB available held CI an hour).
+        # Real pressure is the brake above.
         swap_total, swap_free = facts.get('swapTotal'), facts.get('swapFree')
         if cfg['swapFreeMinMb'] and swap_total and swap_free is not None and swap_free < cfg['swapFreeMinMb'] * MB:
-            return False, f'swap free {_mb(swap_free)} MB is under swapFreeMinMb {cfg["swapFreeMinMb"]} MB', fig
+            covered = box_room is not None and box_room >= min(me.mb * MB, budget) + cfg['swapFreeMinMb'] * MB
+            if not covered:
+                return False, (f'swap free {_mb(swap_free)} MB is under swapFreeMinMb {cfg["swapFreeMinMb"]} MB and '
+                               f'available memory does not cover it'), fig
 
         def need(t):
             return min(t.mb * MB, budget)

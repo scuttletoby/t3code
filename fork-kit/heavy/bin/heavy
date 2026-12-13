@@ -61,8 +61,9 @@ slice has no unit or no memory limit. Inside another heavy command it runs the c
 the outer heavy cleans up (HEAVY_KEEP=1 still gets a scope of its own).
 
 The command's environment is exactly heavy's, plus HEAVY_SCOPE (the scope's unit name) and HEAVY_MARKS (which
-folders heavy reads the notes of `heavy docker-label` from, as device:inode). Kept scopes are named
-heavy-keep-<name>-<random>.scope, all others heavy-<name>-<random>.scope (never heavy-keep-...).
+folders heavy reads the notes of `heavy docker-label` from, as device:inode), and, for a command started in a folder
+on tmpfs when the caller set no pnpm store, pnpm_config_store_dir: pnpm's usual store on disk (pin_pnpm_store).
+Kept scopes are named heavy-keep-<name>-<random>.scope, all others heavy-<name>-<random>.scope (never heavy-keep-...).
 
 Settings: /etc/heavy/config.json ({"slice": "heavy.slice", "grace_seconds": 30}), or the file HEAVY_CONFIG names;
 HEAVY_SLICE and HEAVY_GRACE override single values (HEAVY_SYSTEMCTL: another systemctl, HEAVY_QUEUE_ROOT: another
@@ -245,6 +246,56 @@ def caller_environ():
         if sep and key:
             env.setdefault(key, value)     # the first one wins, as for getenv() and os.environ
     return env
+
+
+MOUNTINFO = '/proc/self/mountinfo'
+MEMORY_FS = (b'tmpfs', b'ramfs')
+STORE_KEYS = (b'pnpm_config_store_dir', b'PNPM_CONFIG_STORE_DIR', b'npm_config_store_dir', b'NPM_CONFIG_STORE_DIR')
+
+
+def fs_type(path, mountinfo=MOUNTINFO):
+    """The type of the filesystem `path` (absolute, links resolved) is on: the mount with the longest mount point
+    that holds it, the last such when mounts are stacked. None when the mount list cannot be read."""
+    try:
+        with open(mountinfo, 'rb') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    best, kind = -1, None
+    for line in lines:
+        left, sep, right = line.partition(b' - ')
+        parts, rest = left.split(), right.split()
+        if not sep or len(parts) < 5 or not rest:
+            continue
+        point = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m.group(1), 8)]), parts[4])
+        inside = path == point or path.startswith(point.rstrip(b'/') + b'/')
+        if inside and len(point) >= best:
+            best, kind = len(point), rest[0]
+    return kind
+
+
+def pin_pnpm_store(env, cwd=None, mountinfo=MOUNTINFO):
+    """pnpm keeps its store at the root of the filesystem a project is on when that is not the one of its usual
+    store: an install in a worktree on tmpfs (/dev/shm/x) fills /dev/shm/.pnpm-store, gigabytes of memory that
+    removing the worktree leaves behind and that end up in swap. For a command started in a folder on tmpfs heavy
+    points pnpm (11 and later: pnpm_config_store_dir) at its usual store on disk, unless the caller chose a store;
+    pnpm then copies into the worktree's node_modules, which go with the worktree. Older pnpm read
+    npm_config_store_dir, which heavy leaves alone (npm warns about it)."""
+    if any(k in env for k in STORE_KEYS):
+        return
+    try:
+        here = os.path.realpath(cwd or os.getcwd()).encode()
+    except OSError:
+        return
+    if fs_type(here, mountinfo) not in MEMORY_FS:
+        return
+    home = env.get(b'HOME') or os.path.expanduser('~').encode()
+    if env.get(b'PNPM_HOME'):
+        store = os.path.join(env[b'PNPM_HOME'], b'store')
+    else:
+        store = os.path.join(env.get(b'XDG_DATA_HOME') or os.path.join(home, b'.local', b'share'), b'pnpm', b'store')
+    if store.startswith(b'/') and fs_type(os.path.realpath(store), mountinfo) not in MEMORY_FS + (None,):
+        env[b'pnpm_config_store_dir'] = store
 
 
 def cgroup_pids(cg):
@@ -953,6 +1004,7 @@ def run(argv, cfg, job=None):
     limits = {}
     slice_cg = check_slice(systemctl, cfg['slice'], limits)
     env = caller_environ()
+    pin_pnpm_store(env)
     nested = in_heavy_scope(slice_cg)
     if not keep and nested:     # the outer heavy holds the memory (and its queue place) for this command too
         env[b'HEAVY_SCOPE'] = own_cgroup().rpartition('/')[2].encode()
