@@ -581,8 +581,13 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     for (const command of held.values()) {
       if (waiting.has(command.threadId)) continue;
       // A crash over one message ends neither the pass nor the message: it waits, the others go.
+      // Interrupts are not caught here so a direct `slots.retry` caller can interrupt cleanly
+      // (`keepRetrying` wraps the whole pass in `Effect.uninterruptible`).
       const outcome = yield* retryOne(command).pipe(
-        Effect.catchCause((cause) => tryLater(command, cause)),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          (cause) => tryLater(command, cause),
+        ),
       );
       if (outcome === "waits") waiting.add(command.threadId);
       if (outcome !== "done") continue;

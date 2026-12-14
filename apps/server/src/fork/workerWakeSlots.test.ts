@@ -18,9 +18,11 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -973,6 +975,44 @@ describe("a route's messages: held until a slot frees, each outcome told apart",
       assert.deepStrictEqual(names(state.disk), ["d1"]);
     }).pipe(Effect.provide(logsOf(world)));
   });
+
+  it.effect(
+    "interrupting a direct slots.retry propagates instead of backing off via tryLater",
+    () => {
+      const world = newWorld(0);
+      return Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const slots = yield* WorkerWakeSlots.makeWorkerWakeSlots({
+          orchestrator: {
+            dispatch: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined);
+                return yield* Effect.never;
+              }),
+          },
+          gate: Option.some(yield* SlotGate.SlotGate.pipe(Effect.provide(gateOf(world)))),
+          threadOf: () => Effect.succeed({ instanceId: ProviderInstanceId.make("claudeAgent") }),
+          questionOpen: () => Effect.succeed(true),
+          compactionDue: () => Effect.succeed(false),
+          holds: () => true,
+          kind: "notify message",
+          store: {
+            load: Effect.succeed([]),
+            save: () => Effect.void,
+          },
+        });
+        assert.strictEqual((yield* slots.send(message("d1"))).type, "held");
+        world.free = 99;
+        const fiber = yield* Effect.forkChild(slots.retry);
+        yield* Deferred.await(started);
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* Fiber.await(fiber);
+        assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+        assert.deepStrictEqual(names(slots.held()), ["d1"]);
+        assert.isFalse(world.logs.some((log) => log.includes("tried again later")));
+      }).pipe(Effect.provide(logsOf(world)));
+    },
+  );
 });
 
 /**

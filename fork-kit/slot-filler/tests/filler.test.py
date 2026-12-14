@@ -239,8 +239,11 @@ class FakeWorld:
             return list(rows.values()) if args[1] == 'list' else rows[int(args[2])]
         if args[:2] == ['pr', 'list']:
             want = {'open': ('OPEN',), 'closed': ('CLOSED', 'MERGED')}[args[args.index('--state') + 1]]
-            return [{'number': n, 'state': p['state'], 'title': p.get('title', ''), 'body': p.get('body', '')}
-                    for n, p in prs.items() if p['state'] in want]
+            rows = [{'number': n, 'state': p['state'], 'title': p.get('title', ''), 'body': p.get('body', '')}
+                    for n, p in sorted(prs.items(), reverse=True) if p['state'] in want]
+            if '--limit' in args:
+                rows = rows[:int(args[args.index('--limit') + 1])]
+            return rows
         if args[0] == 'pr':
             if self.files_down and 'files' in args:
                 raise RuntimeError('gh: HTTP 502')
@@ -2670,6 +2673,32 @@ class BrokenQueueFiles(Base):
         self.assertNotIn('badp.r2', self.started_ids())
         self.assertNotIn('badp2.r2', self.started_ids())
 
+        # Non-retry items whose manually chosen ids share a .r<n> stem (foo.r1 vs foo.r2) must not cross-match in
+        # inflight_match(), add_problem(), or retry_run_id_for().
+        f = sf.Filler(self.cfg, self.w)
+        q_r1 = os.path.join(self.q, 'foo.r1.json')
+        q_r2 = os.path.join(self.q, 'foo.r2.json')
+        self.write('state/inflight/foo.r1.json', json.dumps({
+            'item': {'id': 'foo.r1', 'kind': 'writer', 'title': 'Manual r1'},
+            'machine': 'local', 'requestId': 'req-r1', 'parentThreadId': 'thread-orch', 'from': q_r1,
+        }))
+        self.assertIsNone(sf.inflight_match(f.inflight_dir, 'foo.r2', q_r2))
+        self.assertIsNone(sf.inflight_match(f.inflight_dir, 'foo.r2'))
+        self.assertIsNotNone(sf.inflight_match(f.inflight_dir, 'foo.r1'))
+        self.assertEqual(f.retry_run_id_for('foo.r2', q_r2), 'foo.r2.r2')
+        brief = self.write('briefs/foo-r2.md', 'Do work.\n')
+        raw_r2 = json.dumps({'id': 'foo.r2', 'title': 'Manual r2', 'kind': 'writer', 'brief': brief})
+        self.assertEqual(sf.add(self.cfg, raw_r2, check=True, world=self.w, out=io.StringIO(), err=io.StringIO()), 0)
+        # Explicit retryOf marker still matches its root id.
+        self.write('state/inflight/bar.r2.json', json.dumps({
+            'item': {'id': 'bar.r2', 'retryOf': 'bar', 'kind': 'writer', 'title': 'Retry of bar'},
+            'machine': 'local', 'requestId': 'req-bar2', 'parentThreadId': 'thread-orch',
+            'from': os.path.join(self.q, 'bar.json'),
+        }))
+        self.assertIsNotNone(sf.inflight_match(f.inflight_dir, 'bar'))
+        os.remove(os.path.join(self.state, 'inflight', 'foo.r1.json'))
+        os.remove(os.path.join(self.state, 'inflight', 'bar.r2.json'))
+
 
 class RefusedFiles(Base):
     def test_a_refused_hand_written_file_is_told_once_per_content_to_its_parent(self):
@@ -3742,6 +3771,68 @@ class Retired(Base):
         self.run_filler()
         self.assertEqual(sorted(os.listdir(self.retired)), ['p7.json', 'p8.2.json', 'p8.json'])
 
+    def test_retire_waiting_keeps_queue_file_until_notify_delivers_and_uses_readywhen_reason(self):
+        # 1. Refused notify keeps queue/<id>.json until notify succeeds (no lost parent note); crash after notify
+        # before retire finishes on next run without sending a duplicate notification.
+        self.w.prs[7] = dict(pending(), state='CLOSED')
+        self.w.prs[10] = pending()
+        # Open waitsFor + closed readyWhen: retiredReason must name the closed readyWhen PR (#7), not waitsFor (#10).
+        q = self.item('g7', kind='lens', waitsFor=[{'type': 'pr-merged', 'pr': 10}],
+                      readyWhen={'type': 'pr-green', 'pr': 7})
+        self.w.api.notify_refuse = 'slots_full'
+        self.run_filler()
+        self.assertTrue(os.path.exists(q))
+        self.assertFalse(os.path.exists(self.retired))
+        self.assertEqual(self.w.api.notified, [])
+        # Notify now succeeds, but crash right inside retire() before moving the file.
+        self.w.api.notify_refuse = None
+        real_retire = sf.Filler.retire
+        sf.Filler.retire = lambda *a, **kw: (_ for _ in ()).throw(Crash())
+        try:
+            with self.assertRaises(Crash):
+                self.run_filler()
+        finally:
+            sf.Filler.retire = real_retire
+        self.assertTrue(os.path.exists(q))
+        self.assertEqual(len(self.w.api.notified), 1)
+        # Next run sees the request id in told.json, does not notify again, and completes the move with PR #7's reason.
+        self.run_filler()
+        self.assertFalse(os.path.exists(q))
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertEqual(self.gone('g7')['retiredReason'], 'PR #7 is closed')
+
+    def test_retire_parked_skips_held_duplicates_autostep_and_falls_back_past_1000_closed_prs(self):
+        # Keep items in held/ outside focus so hold_unfocused() does not move them back to queue/.
+        self.cfg['focus'] = ['ci']
+        self.cfg['areas'] = {'ci': ['.github/**'], 'app': ['src/**']}
+        # 1. Listing held/ in retire.dirs must not sweep held/ twice with aged=True.
+        held = os.path.join(self.q, 'held')
+        old = (NOW - datetime.timedelta(days=8)).timestamp()
+        self.w.prs[2050] = pending()
+        h_old = self.item('h-old', folder=held, mtime=old, area='app', readyWhen={'type': 'pr-green', 'pr': 2050})
+        self.cfg['retire']['dirs'].append(held)
+        # 2. Autostep item in held/ is skipped by retire_parked while autostep is on (cancel_stale owns it; steps_cut
+        # keeps cancel_stale from cancelling it so this proves retire_parked skips it).
+        self.cfg['autostep'] = {'enabled': True, 'repository': 'example/app', 'cancelledDir': os.path.join(self.tmp, 'can')}
+        self.w.api.steps_cut = True
+        self.w.prs[500] = dict(pending(), state='CLOSED')
+        self.w.prs[501] = dict(pending(), state='CLOSED')
+        for n in range(1001, 2001):
+            self.w.prs[n] = dict(pending(), state='MERGED')
+        h_auto = self.item('auto-501', folder=held, area='app', readyWhen={'type': 'pr-green', 'pr': 501},
+                           autostep={'pr': 501, 'head': HEAD, 'key': f'501:{HEAD}:fix'})
+        # 3. Older closed PR (#500, outside newest 1000 closed PRs #1001..#2000) in held/ falls back to gh pr view,
+        # while recent open PR (#2050 >= oldest 1001) makes no gh pr view call.
+        h_500 = self.item('h-500', folder=held, area='app', readyWhen={'type': 'pr-green', 'pr': 500})
+        self.run_filler()
+        self.assertTrue(os.path.exists(h_old))
+        self.assertTrue(os.path.exists(h_auto))
+        self.assertFalse(os.path.exists(h_500))
+        self.assertEqual(self.gone('h-500')['retiredReason'], 'PR #500 is closed')
+        views = [c for c in self.w.gh_calls if c[:2] == ['pr', 'view']]
+        self.assertTrue(any('500' in c for c in views))
+        self.assertFalse(any('2050' in c for c in views))
+
 
 class IdleAlarm(Base):
     """Free slots with nothing ready for them: one message to the parent after 3 runs in a row, at most every 15
@@ -4079,6 +4170,18 @@ class IdleAlarm(Base):
         self.run_filler()
         self.assertTrue(os.path.exists(blocked_path))
         self.assertIn('dead9.json', sf.read_json(blocked_path))
+
+        # A collect_queue() refusal (missing brief) clears from blocked.json once the brief is created without touching
+        # the queue file's mtime, even while all machines remain full (whereas fill()-stage dead9.json stays preserved).
+        missing_brief = os.path.join(self.tmp, 'briefs', 'appears-later.md')
+        self.item('miss', brief=missing_brief, priority=1)
+        self.run_filler()
+        self.assertIn('miss.json', sf.read_json(blocked_path))
+        self.write('briefs/appears-later.md', 'Now it exists.\n')
+        self.run_filler()
+        blocked_after = sf.read_json(blocked_path)
+        self.assertNotIn('miss.json', blocked_after)
+        self.assertIn('dead9.json', blocked_after)
 
     def test_status_from_the_command_line(self):
         self.cfg['server'] = {'url': 'http://127.0.0.1:9', 'tokenFile': self.write('tok', 'x'), 'timeoutSeconds': 2}
@@ -4785,6 +4888,24 @@ class Autostep(Base):
         self.run_filler()
         self.assertNotIn(iid + '-again', self.ids())
         self.assertNotIn(iid + '-again', self.started_ids())
+
+    def test_retried_autostep_lens_does_not_hold_back_sibling_lens(self):
+        code_id = f'auto-7-{H7}-lens-r1-code-opus'
+        state_id = f'auto-7-{H7}-lens-r1-state-opus'
+        self.write(f'queue/started/{code_id}.json', json.dumps({
+            'id': code_id, 'kind': 'lens', 'taskId': 't1', 'parentThreadId': 'thread-orch',
+        }))
+        self.write(f'queue/started/{code_id}.r2.json', json.dumps({
+            'id': code_id + '.r2', 'retryOf': code_id, 'kind': 'lens', 'pr': 7,
+            'taskId': 't2', 'parentThreadId': 'thread-orch',
+        }))
+        self.w.api.live = [
+            {'taskId': 't1', 'status': 'failed', 'live': False},
+            {'taskId': 't2', 'status': 'running', 'live': True},
+        ]
+        self.w.api.steps = [row(7, critical(['code', 'state'], tags=('opus',)))]
+        self.run_filler()
+        self.assertIn(state_id, self.started_ids())
 
 
 def read(path):
@@ -8758,6 +8879,29 @@ class FocusAndAreas(Base):
         self.assertIn('l2.r2', self.started_ids())
         self.assertEqual(self.record('l2.r2')['batchOf'], 'l1')
         self.assertFalse(os.path.exists(os.path.join(self.q, 'l2.json')))
+
+        # 3. Directly-queued retry lens file (queue/l3.r2.json) normalized to retryOf='l3' and folded into a batch
+        # removes queue/l3.r2.json (not queue/l3.json), records l3.r2 in batched, and strips 'from' from started/.
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (3, 4)}
+        self.lens('l4', 4, priority=9)
+        self.lens('l3.r2', 3)
+        self.write('queue/started/l3.json', json.dumps({
+            'id': 'l3', 'kind': 'lens', 'taskId': 't-l3', 'parentThreadId': 'thread-orch',
+        }))
+        self.write('queue/started/l3.r2.json', json.dumps({
+            'id': 'l3.r2', 'retryOf': 'l3', 'kind': 'lens', 'taskId': 't-l3-r2', 'parentThreadId': 'thread-orch',
+        }))
+        self.w.api.live.extend([
+            {'taskId': 't-l3', 'status': 'failed', 'live': False},
+            {'taskId': 't-l3-r2', 'status': 'failed', 'live': False},
+        ])
+        self.run_filler()
+        self.assertIn('l3.r3', self.started_ids())
+        rec_r3 = self.record('l3.r3')
+        self.assertEqual(rec_r3['batchOf'], 'l4')
+        self.assertEqual(rec_r3['retryOf'], 'l3')
+        self.assertNotIn('from', rec_r3)
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'l3.r2.json')))
 
 
 if __name__ == '__main__':
