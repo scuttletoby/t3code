@@ -1846,15 +1846,16 @@ class ForkConfigRules(unittest.TestCase):
     BARE = False
     FILES = {'apps/server/src/x.ts': lines(), '.github/workflows/ci.yml': lines(), 'fork-ci/actions/x.py': lines(),
              '.github/fork-seams.json': lines(), '.github/fork-ci-tests.txt': lines()}
+    OVER = FORK_RAW['review']['small_change']['max_lines'] + 1   # lines a head adds per file: never a small change
 
     def setUp(self):
         self.w = World(self.BARE)
         self.addCleanup(self.w.close)
         self.p = Posts()
 
-    def pair(self, *changed, mode=None, people=None):
+    def pair(self, *changed, mode=None, people=None, added=OVER):
         """A base with the fork's config (its mode replaced by `mode`, its override_authors by `people`) and a head on
-        it that changes `changed`."""
+        it that changes `changed`, `added` lines in each."""
         raw = json.loads(json.dumps(FORK_RAW))
         if mode:
             raw['review']['mode'] = mode
@@ -1862,7 +1863,7 @@ class ForkConfigRules(unittest.TestCase):
             raw['review']['override_authors'] = people
         self.tree = tree = {FORK_CONFIG_PATH: json.dumps(raw, indent=2) + '\n', **fork_prompts(), **self.FILES}
         base = self.w.commit(tree)
-        return base, self.w.commit({**tree, **{p: lines(30, ['x'], 3) for p in changed or ('apps/server/src/x.ts',)}},
+        return base, self.w.commit({**tree, **{p: lines(30, ['x'] * added, 3) for p in changed or ('apps/server/src/x.ts',)}},
                                    [base])
 
     def check(self, base, head, comments):
@@ -1887,8 +1888,8 @@ class ForkConfigRules(unittest.TestCase):
     def fixed(self, base, *changed):
         """(read, head): a head that changes `changed` on the base, and a fix commit on it that changes them again."""
         tree = self.tree   # the base's own files: the head changes only `changed`
-        read = self.w.commit({**tree, **{p: lines(30, ['x'], 3) for p in changed}}, [base])
-        return read, self.w.commit({**tree, **{p: lines(30, ['y'], 3) for p in changed}}, [read])
+        read = self.w.commit({**tree, **{p: lines(30, ['x'] * self.OVER, 3) for p in changed}}, [base])
+        return read, self.w.commit({**tree, **{p: lines(30, ['y'] * self.OVER, 3) for p in changed}}, [read])
 
     def by(self, name, sha, reviewer, *found):
         return self.p.post(f'{LENS}: {name} · reviewer: {reviewer} · read at: {sha}\n'
@@ -1954,6 +1955,19 @@ class ForkConfigRules(unittest.TestCase):
         code, out = self.check(base, head, [self.said('merge-path', head), self.said('state', head)])
         self.assertEqual(code, 1, out)   # the gate lenses alone never read app code
         self.assertIn('required lens without a read: code', out)
+
+    def test_a_small_change_needs_no_lens_unless_a_critical_rule_covers_it(self):   # owner decision #1966
+        base, head = self.pair('apps/server/src/x.ts', added=self.OVER - 1)   # the last size that is small
+        code, out = self.check(base, head, [])
+        self.assertEqual(code, 0, out)
+        self.assertIn('the path rules decide: small, lenses none (', out)
+        for changed in ('apps/server/src/auth/x.ts', 'apps/server/src/persistence/x.ts', 'fork-kit/slot-filler/bin/x',
+                        'fork-kit/golive/x', 'pnpm-lock.yaml', '.github/workflows/ci.yml'):
+            with self.subTest(changed):
+                base, head = self.pair(changed, added=1)
+                code, out = self.check(base, head, [])
+                self.assertEqual(code, 1, out)
+                self.assertIn('the path rules decide: critical, lenses ', out)
 
     # --- the merge dry run's holds (#1287), as fixtures: a seam-list change takes the code lens (the review policy) ---
     def test_a_seam_list_only_change_needs_the_code_lens(self):   # #1304, #1253
@@ -2131,7 +2145,7 @@ class ForkConfigRules(unittest.TestCase):
     def test_old_reports_without_a_findings_section_count_every_round_as_before(self):   # old state
         base = self.pair()[0]
         read, head = self.fixed(base, 'apps/server/src/x.ts')
-        confirm = self.w.commit({**self.tree, 'apps/server/src/x.ts': lines(30, ['z'], 3)}, [head])
+        confirm = self.w.commit({**self.tree, 'apps/server/src/x.ts': lines(30, ['z'] * self.OVER, 3)}, [head])
         old = [self.said('code', read, 'Looks fine to me.'), self.said('code', head, 'LGTM')]
         code, out = self.check(base, confirm, old + [self.said('code', confirm)])
         self.assertEqual(code, 0, out)   # their findings cannot be read, so each read after them counts; the cap holds nothing

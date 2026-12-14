@@ -53,6 +53,8 @@ PROMPTS = {}
 for _lens in json.loads(FORK_CONFIG)['review']['lenses'].values():
     with open(os.path.join(REPO_ROOT, _lens['prompt']), encoding='utf-8') as _f:
         PROMPTS[_lens['prompt']] = _f.read()
+# One line over the fork's small_change.max_lines: a change of this many lines is never small, so it needs its lenses.
+OVER_SMALL = json.loads(FORK_CONFIG)['review']['small_change']['max_lines'] + 1
 LISTED = f'repos/{REPO}/pulls?state=open&per_page=100&base=main'
 
 
@@ -210,7 +212,7 @@ class Merge(unittest.TestCase):
         self.assertHeld(code, out, gh, 'held')
 
     def test_a_seam_list_only_change_needs_the_code_lens(self):   # docs/fork/updates.md: announce PRs (#1253, #1304)
-        head = self.head(**{'.github/fork-seams.json': '{"announced": []}\n'})
+        head = self.head(**{'.github/fork-seams.json': '{"announced": []}\n' + '\n' * OVER_SMALL})
         code, out, gh = self.run_merge(head, ['merge-path', 'merge-path'])   # #1253: one lens read twice, no code
         self.assertHeld(code, out, gh, 'required lens without a read: code')
         code, out, gh = self.run_merge(head, ['code'])
@@ -223,8 +225,13 @@ class Merge(unittest.TestCase):
         code, out, gh = self.run_merge(head, ['merge-path', 'state', 'code'])
         self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
-    def test_a_normal_change_needs_the_code_lens(self):
+    def test_a_small_change_off_the_critical_paths_merges_with_no_lens(self):   # owner decision #1966
         head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
+        code, out, gh = self.run_merge(head, [])
+        self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+
+    def test_a_normal_change_needs_the_code_lens(self):
+        head = self.head(**{'apps/server/src/x.ts': 'changed\n' * OVER_SMALL})
         code, out, gh = self.run_merge(head, [])
         self.assertHeld(code, out, gh, 'code')
         code, out, gh = self.run_merge(head, ['code'])

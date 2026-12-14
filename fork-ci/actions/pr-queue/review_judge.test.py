@@ -1271,6 +1271,9 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # systemd units; checkout-cleanup: deletes agent checkouts that are over, once a day), and the merge gate reads none of
 # them.
 GATE_KITS = ('gh-apps', 'review')
+# Kits that are no gate setting but critical as a whole: the rules `deploy-and-updates` and `security` (#1966), so a
+# small change there keeps its lenses.
+CRITICAL_KITS = ('adopt', 'agent-guards', 'claude-login', 'golive', 'model-guard', 'update-policy')
 OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'checkout-cleanup',
               'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'direction-board', 'gardener',
               'golive', 'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views', 'model-guard', 'pc-agents',
@@ -1368,11 +1371,12 @@ class ForkConfig(unittest.TestCase):
         changes = [('M', ('README.md',)), ('A', ('docs/user/x.mdx',)), ('D', ('fork-kit/heavy/README.md',))]
         j = rj.judge(self.review, changes, FORK_CONFIG)
         self.assertEqual((j.weight, j.lenses), ('light', ()))
-        self.assertEqual(j.text(), 'light, lenses none (3 changed paths; tests-and-docs (light): README.md, '
-                                   'docs/user/x.mdx, fork-kit/heavy/README.md)')
+        self.assertEqual(j.text().split('; not small: ')[0],   # no line count is read here
+                         'light, lenses none (3 changed paths; tests-and-docs (light): README.md, docs/user/x.mdx, '
+                         'fork-kit/heavy/README.md)')
 
     def test_docs_is_only_pages_and_images(self):   # a script or data file under docs/ is not a doc
-        for path in ('docs/x.ts', 'docs/user/x.json', 'fork-kit/heavy/lib/testing.py', 'fork-kit/golive/bin/test-run'):
+        for path in ('docs/x.ts', 'docs/user/x.json', 'fork-kit/heavy/lib/testing.py', 'fork-kit/desk/bin/test-run'):
             with self.subTest(path):
                 self.assertEqual(self.change(('M', path)), ('normal', ('code',)))
         self.assertEqual(self.change(('M', 'docs/user/a.png'), ('A', 'docs/b.svg')), ('light', ()))
@@ -1381,12 +1385,17 @@ class ForkConfig(unittest.TestCase):
         # They change what agents, review lenses and tools do as soon as they are on main, so they are never light.
         for path in ('AGENTS.md', 'CLAUDE.md', 'apps/mobile-nitro/AGENTS.md', '.agents/skills/x/SKILL.md',
                      'skills/t3-workflows/SKILL.md', 'fork-kit/toolfit/SKILL.md', '.macroscope/approvability.md',
-                     'fork-kit/agent-guards/COMMANDS.md', 'docs/fork/host-tools.md',
+                     'docs/fork/host-tools.md',
                      'docs/fork/seams/apps/web/src/main.tsx.json', 'docs/fork/ci-tests/x.json'):
             with self.subTest(path):
                 j = self.judge(path)
                 self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'agent-instructions'))
-        self.assertEqual(self.change(('M', 'fork-kit/agent-guards/README.md')), ('light', ()))
+        self.assertEqual(self.change(('M', 'fork-kit/heavy/README.md')), ('light', ()))
+        # agent-guards is critical as a whole (#1966's security rule), its command list and README too.
+        for path in ('fork-kit/agent-guards/COMMANDS.md', 'fork-kit/agent-guards/README.md'):
+            with self.subTest(path):
+                j = self.judge(path)
+                self.assertEqual((j.weight, j.hits[0].rule), ('critical', 'security'))
 
     def test_a_test_only_change_needs_no_lens(self):
         self.assertEqual(self.change(
@@ -1396,7 +1405,7 @@ class ForkConfig(unittest.TestCase):
 
     def test_a_test_with_one_source_file_needs_the_code_lens(self):
         test = ('M', 'apps/server/src/x.test.ts')
-        for other in (('M', 'apps/server/src/x.ts'), ('D', 'apps/server/src/x.ts'), ('M', 'package.json'),
+        for other in (('M', 'apps/server/src/x.ts'), ('D', 'apps/server/src/x.ts'), ('M', 'vite.config.ts'),
                       ('R100', 'apps/server/src/x.ts', 'apps/server/src/y.test.ts')):   # the old path counts too
             with self.subTest(other):
                 self.assertEqual(self.change(test, other), ('normal', ('code',)))
@@ -1461,7 +1470,8 @@ class ForkConfig(unittest.TestCase):
                     self.assertIn(name, OTHER_KITS, f'{path} is new: add it to the gate rule of {FORK_CONFIG} and '
                                   'GATE_KITS (it decides what the gate checks or holds its keys, #82), or to '
                                   'OTHER_KITS with why')
-                    self.assertEqual(weight, 'light' if name == 'README.md' else 'normal',
+                    self.assertEqual(weight, 'light' if name == 'README.md' else
+                                     'critical' if name in CRITICAL_KITS else 'normal',
                                      f'{path} is in OTHER_KITS but judged {weight}')
 
     def test_an_app_change_that_lists_a_test_needs_the_code_lens(self):   # the dry run's refusals
