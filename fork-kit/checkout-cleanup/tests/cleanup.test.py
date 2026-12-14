@@ -50,11 +50,12 @@ class Case(unittest.TestCase):
         self.write(os.path.join(seed, '.gitignore'), 'node_modules\n.env\n_\n')
         self.commit(seed, 'a.txt')
         self.git(seed, 'push', '-q', 'origin', 'HEAD:main')
-        self.database = self.at('home', '.t3', 'userdata', 'state.sqlite')
+        self.database = self.at('home', '.t3', 'userdata', 'statev2.sqlite')
         os.makedirs(os.path.dirname(self.database))
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id, payload_json, archived_at, deleted_at)')
             db.execute('CREATE TABLE orchestration_v2_projection_runs (thread_id, status, requested_at, completed_at)')
+            db.execute('CREATE TABLE scheduled_tasks (thread_id, enabled)')
             db.execute('CREATE TABLE projection_projects (workspace_root, deleted_at)')
         self.section = {'roots': [{'path': '~/agents'}], 'minFreeGB': 0}
         self.now = time.time() + 3 * DAY        # everything the test makes is three days old in a run
@@ -95,18 +96,20 @@ class Case(unittest.TestCase):
         self.git(path, 'push', '-q', 'origin', branch)
         return path
 
-    def thread(self, folder, ended=None, run='completed', ran=None):
-        payload = {'worktreePath': folder, 'lineage': {}}
+    def thread(self, folder, ended=None, run='completed', ran=None, key=None, **extra):
+        payload = {'worktreePath': folder, 'lineage': {}, **extra}
         if ended is not None:
             payload.update(settledOverride='settled', settledAt=stamp(ended))
-        key = f't{time.monotonic_ns()}'
+        key = key or f't{time.monotonic_ns()}'
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL)', (key, json.dumps(payload)))
             db.execute('INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)',
                        (key, run, stamp(ran or self.now - 9 * DAY), stamp(ran or self.now - 9 * DAY)))
+        return key
 
     def settings(self, **other):
         path = self.write(self.at('machine.json'), json.dumps({'version': 1, 'checkout-cleanup': self.section, **other}))
+        os.chmod(path, 0o600)
         return tool.Settings(path)
 
     def run_tool(self, really=True, now=None, **other):
@@ -156,13 +159,54 @@ class Deletes(Case):
 
     def test_a_dry_run_names_it_and_changes_nothing(self):
         path = self.clone()
-        self.write(self.at('machine.json'), json.dumps({'version': 1, 'checkout-cleanup': self.section}))
+        cfg = self.write(self.at('machine.json'), json.dumps({'version': 1, 'checkout-cleanup': self.section}))
+        os.chmod(cfg, 0o600)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(tool.time, 'time', return_value=self.now):
-            self.assertEqual(tool.main(['run', '--dry-run', '--config', self.at('machine.json')]), 0)
+            self.assertEqual(tool.main(['run', '--dry-run', '--config', cfg]), 0)
         self.assertIn(f'would delete {path}', out.getvalue())
         self.assertTrue(os.path.isdir(path))
         self.assertFalse(os.path.exists(self.at('home', '.local')))
+
+    def test_nested_unreadable_directories_and_windows_paths_in_remove_tree(self):
+        # Nested 0o000 directories inside a 0o000 directory must keep the error handler on retry (#2083).
+        tree = self.at('remove-me')
+        outer = os.path.join(tree, 'outer')
+        inner = os.path.join(outer, 'inner')
+        self.write(os.path.join(inner, 'f.txt'), 'x')
+        os.chmod(inner, 0o000)
+        os.chmod(outer, 0o000)
+        self.addCleanup(lambda: (os.path.exists(outer) and os.chmod(outer, 0o700),
+                                 os.path.exists(inner) and os.chmod(inner, 0o700)))
+        tool.remove_tree(tree)
+        self.assertFalse(os.path.exists(tree))
+
+        # Windows UNC paths get \\?\UNC\ and case-mismatched retries still chmod inside top (#2083).
+        seen, chmodded = [], []
+
+        def fake_rmtree(target, onexc=None, onerror=None):
+            seen.append(target)
+            handler = onexc or onerror
+            if handler and len(seen) == 2:
+                handler(os.unlink, '\\\\?\\c:\\agents\\one\\sub\\f', PermissionError('ro'))
+
+        def fake_normcase(p):
+            return p.replace('/', '\\').lower()
+
+        with mock.patch.object(tool, 'WINDOWS', True), \
+                mock.patch.object(tool.os, 'sep', '\\'), \
+                mock.patch.object(tool.os.path, 'abspath', side_effect=lambda p: p), \
+                mock.patch.object(tool.os.path, 'normcase', side_effect=fake_normcase), \
+                mock.patch.object(tool.os.path, 'dirname', side_effect=lambda p: p.rsplit('\\', 1)[0]), \
+                mock.patch.object(tool.os.path, 'lexists', return_value=True), \
+                mock.patch.object(tool.os, 'lstat', return_value=mock.Mock(st_mode=0o100444, st_file_attributes=0)), \
+                mock.patch.object(tool.os, 'chmod', side_effect=lambda p, m: chmodded.append(p)), \
+                mock.patch.object(tool.os, 'unlink'), \
+                mock.patch.object(tool.shutil, 'rmtree', side_effect=fake_rmtree):
+            tool.remove_tree('\\\\server\\share\\agents\\one')
+            tool.remove_tree('C:\\Agents\\one')
+        self.assertEqual(seen[0], '\\\\?\\UNC\\server\\share\\agents\\one')
+        self.assertIn('\\\\?\\c:\\agents\\one\\sub\\f', chmodded)
 
 
 class Keeps(Case):
@@ -184,6 +228,12 @@ class Keeps(Case):
                 path = self.clone(name)
                 self.write(os.path.join(path, name), 'mine')
                 self.kept(path, why)
+        # Precious ignored file inside a tracked directory whose name is in REGENERABLE (#2081).
+        path = self.clone('tracked-build')
+        self.commit(path, os.path.join('scripts', 'build', 'run.sh'))
+        self.git(path, 'push', '-q', 'origin', 'HEAD:main')
+        self.write(os.path.join(path, 'scripts', 'build', '.env'), 'SECRET=1')
+        self.kept(path, 'only here')
 
     def test_a_stash_entry(self):
         for make in (self.clone, self.worktree):
@@ -192,6 +242,17 @@ class Keeps(Case):
                 self.write(os.path.join(path, 'a.txt'), 'mine')
                 self.git(path, 'stash')
                 self.kept(path, 'stash entries')
+        # Clone with refs/stash whose stash reflog is missing or expired must stay (#2080).
+        path = self.clone('reflogless-stash')
+        self.write(os.path.join(path, 'a.txt'), 'mine')
+        self.git(path, 'stash')
+        self.git(path, 'reflog', 'expire', '--expire=now', '--all')
+        stash_log = os.path.join(path, '.git', 'logs', 'refs', 'stash')
+        if os.path.exists(stash_log):
+            os.unlink(stash_log)
+        self.assertTrue(self.git(path, 'for-each-ref', 'refs/stash'))
+        self.assertEqual(self.git(path, 'log', '-g', '--format=%gs', 'refs/stash', '--'), '')
+        self.kept(path, 'stash entries')
 
     def test_a_file_changed_less_than_two_days_ago_when_no_thread_is_known(self):
         path = self.clone()
@@ -210,9 +271,82 @@ class Keeps(Case):
         self.thread(self.clone('works'), self.now - 3 * DAY, run='running')
         self.thread(self.clone('ran late'), self.now - 3 * DAY, ran=self.now - DAY)
         self.thread(os.path.dirname(self.clone('scratch/clone')))       # a clone in a live thread's scratch folder
+        # Subagents: an unsettled or pinned subagent never inherits its settled parent (#2082).
+        parent = self.thread(self.clone('parent'), self.now - 3 * DAY)
+        sub = {'parentThreadId': parent, 'relationshipToParent': 'subagent'}
+        self.thread(self.clone('sub-done'), None, lineage=sub)
+        self.thread(self.clone('sub-active'), None, lineage=sub, settledOverride='active')
+        self.thread(self.clone('sub-pinned'), None, lineage=sub, pinnedAt=stamp(self.now - 5 * DAY))
+        # Enabled scheduled task keeps a settled thread; a nested T3 project folder keeps its checkouts.
+        sched = self.thread(self.clone('scheduled'), self.now - 3 * DAY)
+        nested_proj = self.clone('proj/sub')
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute('INSERT INTO scheduled_tasks VALUES (?, 1)', (sched,))
+            db.execute('INSERT INTO projection_projects VALUES (?, NULL)', (os.path.dirname(nested_proj),))
         code, text = self.run_tool()
-        self.assertEqual(sorted(os.listdir(self.root)), ['live', 'one day', 'ran late', 'scratch', 'works'], text)
-        self.assertEqual((code, text.count('has not ended'), text.count('ended under 2')), (0, 3, 2), text)
+        self.assertTrue(os.path.isdir(nested_proj), text)
+        self.assertEqual(sorted(os.listdir(self.root)),
+                         ['live', 'one day', 'proj', 'ran late', 'scheduled', 'scratch', 'sub-active', 'sub-pinned',
+                          'works'], text)
+        self.assertEqual((code, text.count('has not ended'), text.count('ended under 2')), (0, 6, 2), text)
+
+    def test_v1_database_checks_settlement_and_live_runs(self):
+        # Legacy V1 projection_threads must check settled_override, unsettled_at and active sessions/turns (#2082).
+        v1 = self.at('home', '.t3', 'userdata', 'legacy.sqlite')
+        old, recent = stamp(self.now - 3 * DAY), stamp(self.now - DAY)
+        paths = {k: self.clone(k) for k in ('v1-done', 'v1-active', 'v1-reopened', 'v1-session', 'v1-turn')}
+        with contextlib.closing(sqlite3.connect(v1)) as db, db:
+            db.execute('CREATE TABLE projection_threads (thread_id, worktree_path, archived_at, deleted_at, '
+                       'settled_override, settled_at, unsettled_at, updated_at)')
+            db.execute('CREATE TABLE projection_thread_sessions (thread_id, status, active_turn_id, updated_at)')
+            db.execute('CREATE TABLE projection_turns (thread_id, state, requested_at, completed_at)')
+            db.executemany('INSERT INTO projection_threads VALUES (?, ?, NULL, NULL, ?, ?, ?, ?)', [
+                ('t-done', paths['v1-done'], 'settled', old, None, old),
+                ('t-active', paths['v1-active'], 'active', old, None, old),
+                ('t-reopened', paths['v1-reopened'], 'settled', old, recent, old),
+                ('t-session', paths['v1-session'], 'settled', old, None, old),
+                ('t-turn', paths['v1-turn'], 'settled', old, None, old),
+            ])
+            db.executemany('INSERT INTO projection_thread_sessions VALUES (?, ?, ?, ?)', [
+                ('t-done', 'ready', None, old),
+                ('t-session', 'running', None, old),
+            ])
+            db.execute('INSERT INTO projection_turns VALUES (?, ?, ?, ?)', ('t-turn', 'running', old, None))
+        self.section['t3Databases'] = [v1]
+        code, text = self.run_tool()
+        self.assertEqual((code, sorted(os.listdir(self.root))),
+                         (0, ['v1-active', 'v1-reopened', 'v1-session', 'v1-turn']), text)
+
+    def test_frozen_v1_state_beside_statev2_and_missing_statev2(self):
+        # Frozen V1 state.sqlite beside statev2.sqlite must not pin checkouts, and missing statev2.sqlite must fail
+        # closed instead of reading leftover state.sqlite as "no thread known" (#2078).
+        frozen = self.at('home', '.t3', 'userdata', 'state.sqlite')
+        first = self.clone('upgraded')
+        self.thread(first, self.now - 3 * DAY)
+        with contextlib.closing(sqlite3.connect(frozen)) as db, db:
+            db.execute('CREATE TABLE projection_threads (thread_id, worktree_path, archived_at, deleted_at, '
+                       'settled_override, settled_at, updated_at)')
+            db.execute('CREATE TABLE projection_projects (workspace_root, deleted_at)')
+            db.execute('INSERT INTO projection_threads VALUES (?, ?, NULL, NULL, NULL, NULL, ?)',
+                       ('old-t', first, stamp(self.now - 9 * DAY)))
+            db.execute('INSERT INTO projection_projects VALUES (?, NULL)', (first,))
+        # Default t3Databases ignores frozen state.sqlite and deletes the settled V2 checkout.
+        code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(first)), (0, False), text)
+        # Even a legacy state*.sqlite glob ignores frozen state.sqlite when statev2.sqlite sits beside it.
+        second = self.clone('legacy-glob')
+        self.thread(second, self.now - 3 * DAY)
+        with contextlib.closing(sqlite3.connect(frozen)) as db, db:
+            db.execute('INSERT INTO projection_threads VALUES (?, ?, NULL, NULL, NULL, NULL, ?)',
+                       ('old-t2', second, stamp(self.now - 9 * DAY)))
+        self.section['t3Databases'] = ['~/.t3/userdata/state*.sqlite']
+        code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(second)), (0, False), text)
+        # Missing statev2.sqlite with stale state.sqlite left behind must fail closed (Unreadable, exit 1).
+        del self.section['t3Databases']
+        os.unlink(self.database)
+        third = self.clone('v2-missing')
+        self.kept(third, 'no T3 database', code=1)
 
     def test_a_clone_others_need(self):
         lender, borrower = self.clone('lender'), os.path.join(self.root, 'borrower')
