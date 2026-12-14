@@ -2443,10 +2443,11 @@ class Filler:
         kept RETIRE_PRS_TTL_S in state/closed-prs.json for the parked folders."""
         return self.closed_prs_row(repo)[2]['prs']
 
-    def parked_pr_state(self, repo, n, budget):
+    def parked_pr_state(self, repo, n, budget, failed=None):
         """State of PR `n` in `repo` for retire_parked(): 'CLOSED', 'MERGED', 'OPEN', or None when not closed/skipped.
         Uses closed_prs()'s cached 1000-PR list first; if that list hit the 1000-PR cap and `n` is older than its
-        oldest entry, falls back to self.pr(n, repo) (cached in closed-prs.json for the same TTL, capped by budget)."""
+        oldest entry, falls back to self.pr(n, repo) (cached in closed-prs.json for the same TTL, capped by budget).
+        Repo-wide closed_prs_row() errors propagate; per-PR lookup errors are noted and return None."""
         path, st, row = self.closed_prs_row(repo)
         sn = str(n)
         if sn in row['prs']:
@@ -2455,20 +2456,34 @@ class Filler:
         if not cut:
             return None
         oldest = row.get('oldest')
-        if not isinstance(oldest, int) and row['prs']:
-            oldest = min(int(k) for k in row['prs'] if k.isdigit())
+        if isinstance(oldest, bool) or not isinstance(oldest, int):
+            oldest = min((int(k) for k in row['prs'] if isinstance(k, str) and k.isdigit()), default=None)
         if oldest is not None and n >= oldest:
             return None
         checked = row.get('checked') if isinstance(row.get('checked'), dict) else {}
         if sn in checked:
             return checked[sn]
+        fk = (repo.lower(), n)
+        if failed is not None and fk in failed:
+            return None
         if budget[0] <= 0:
             return None
         budget[0] -= 1
-        state = self.pr(n, repo)['state']
-        checked[sn] = state
-        row['checked'] = checked
-        write_json(path, st)
+        try:
+            state = self.pr(n, repo)['state']
+        except Exception as e:  # noqa: BLE001 - deleted PR, issue number, or per-PR error: keep retiring the repo
+            if failed is not None:
+                failed.add(fk)
+            self.note(f'retire/{repo.lower()}/{n}',
+                      f'retire: PR {self.pr_label(n, repo)} unreadable ({str(e)[:120]}); asked again next run')
+            return None
+        if state in ('OPEN', 'CLOSED', 'MERGED'):
+            checked[sn] = state
+            row['checked'] = checked
+            try:
+                write_json(path, st)
+            except OSError:
+                pass
         return state
 
     def retire_parked(self):
@@ -2488,7 +2503,7 @@ class Filler:
                 seen.add(rx)
                 folders.append((x, True))
         autostep_on = bool(self.autostep_cfg()[0])
-        budget = [20]
+        budget, failed_prs = [20], set()
         for folder, aged in folders:
             for path in self.queue_files(folder):
                 try:
@@ -2506,10 +2521,13 @@ class Filler:
                 if isinstance(rw, dict) and rw.get('type') in ('pr-green', 'pr-merged', 'pr-red') \
                         and pr_number_ok(rw.get('pr')):
                     repo = self.item_repo(it)
-                    try:
-                        state = self.parked_pr_state(repo, rw['pr'], budget) if repo not in unread else None
-                    except Exception as e:  # noqa: BLE001 - GitHub down: nothing is known, ask next run
-                        unread[repo], state = str(e)[:120], None
+                    if repo in unread:
+                        state = None
+                    else:
+                        try:
+                            state = self.parked_pr_state(repo, rw['pr'], budget, failed_prs)
+                        except Exception as e:  # noqa: BLE001 - GitHub down: nothing is known, ask next run
+                            unread[repo], state = str(e)[:120], None
                     if state == 'CLOSED' or state == 'MERGED' and rw['type'] != 'pr-merged':
                         reason = f'PR {self.pr_label(rw["pr"], repo)} is {state.lower()}'
                 if not reason and aged and days and not it.get('repeat') and self.waited_s(it, mtime) > days * 86400:

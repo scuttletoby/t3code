@@ -3833,6 +3833,73 @@ class Retired(Base):
         self.assertTrue(any('500' in c for c in views))
         self.assertFalse(any('2050' in c for c in views))
 
+    def test_retire_parked_per_pr_error_does_not_block_repo_and_handles_bad_oldest(self):
+        self.cfg['focus'] = ['ci']
+        self.cfg['areas'] = {'ci': ['.github/**'], 'app': ['src/**']}
+        held = os.path.join(self.q, 'held')
+        for n in range(1001, 2001):
+            self.w.prs[n] = dict(pending(), state='MERGED')
+        self.w.prs[500] = dict(pending(), state='CLOSED')
+        # PR #100 is absent from self.w.prs so gh pr view 100 raises (deleted PR / issue number).
+        # Alphabetically 'a-bad' runs before 'b-500' and 'c-1500' in held/ and before parked/ items.
+        h_bad = self.item('a-bad', folder=held, area='app', readyWhen={'type': 'pr-green', 'pr': 100})
+        h_500 = self.item('b-500', folder=held, area='app', readyWhen={'type': 'pr-green', 'pr': 500})
+        h_1500 = self.item('c-1500', folder=held, area='app', readyWhen={'type': 'pr-green', 'pr': 1500})
+        p_1600 = self.item('p-1600', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 1600})
+        p_bad2 = self.item('p-bad2', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 100})
+        self.run_filler()
+        self.assertTrue(os.path.exists(h_bad))
+        self.assertTrue(os.path.exists(p_bad2))
+        self.assertFalse(os.path.exists(h_500))
+        self.assertFalse(os.path.exists(h_1500))
+        self.assertFalse(os.path.exists(p_1600))
+        self.assertEqual(self.gone('b-500')['retiredReason'], 'PR #500 is closed')
+        self.assertEqual(self.gone('c-1500')['retiredReason'], 'PR #1500 is merged')
+        self.assertEqual(self.gone('p-1600')['retiredReason'], 'PR #1600 is merged')
+        # Per-PR note logged once, repo-wide unread note NOT logged, and #100 only queried once this run.
+        pr100_notes = [l for l in self.log_lines() if 'retire: PR #100 unreadable' in l]
+        self.assertEqual(len(pr100_notes), 1)
+        self.assertFalse(any('closed PRs of example/app unreadable' in l for l in self.log_lines()))
+        views_100 = [c for c in self.w.gh_calls if c[:3] == ['pr', 'view', '100']]
+        self.assertEqual(len(views_100), 1)
+        # Running again does not duplicate the per-PR note and still retires new parked items.
+        p_1700 = self.item('p-1700', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 1700})
+        self.run_filler()
+        self.assertFalse(os.path.exists(p_1700))
+        self.assertEqual(len([l for l in self.log_lines() if 'retire: PR #100 unreadable' in l]), 1)
+
+        # Repo-wide closed_prs_row failure still lands in unread[repo] and notes once.
+        self.w.unreadable = {'other/repo'}
+        p_other = self.item('p-other', folder=self.parked, repo='other/repo', readyWhen={'type': 'pr-green', 'pr': 10})
+        self.run_filler()
+        self.assertTrue(os.path.exists(p_other))
+        self.assertTrue(any('closed PRs of other/repo unreadable' in l for l in self.log_lines()))
+        self.w.unreadable = set()
+        os.remove(p_other)
+        os.remove(h_bad)
+        os.remove(p_bad2)
+
+        # Corrupted closed-prs.json: missing oldest with no digit keys must not raise ValueError.
+        closed_path = os.path.join(self.state, 'closed-prs.json')
+        sf.write_json(closed_path, {'example/app': {'at': sf.iso(NOW), 'prs': {'bad': 'CLOSED'}, 'cut': True}})
+        p_nodigit = self.item('p-nodigit', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 500})
+        self.run_filler()
+        self.assertFalse(os.path.exists(p_nodigit))
+        self.assertEqual(self.gone('p-nodigit')['retiredReason'], 'PR #500 is closed')
+
+        # Corrupted closed-prs.json: bool oldest must be ignored and inferred from digit keys in prs.
+        self.w.gh_calls.clear()
+        self.w.prs[2050] = pending()
+        sf.write_json(closed_path, {
+            'example/app': {'at': sf.iso(NOW), 'prs': {'1001': 'MERGED', '1002': 'MERGED'}, 'cut': True, 'oldest': True}
+        })
+        p_bool_old = self.item('p-bool-old', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 500})
+        p_bool_new = self.item('p-bool-new', folder=self.parked, readyWhen={'type': 'pr-green', 'pr': 2050})
+        self.run_filler()
+        self.assertFalse(os.path.exists(p_bool_old))
+        self.assertTrue(os.path.exists(p_bool_new))
+        self.assertFalse(any(c[:3] == ['pr', 'view', '2050'] for c in self.w.gh_calls))
+
 
 class IdleAlarm(Base):
     """Free slots with nothing ready for them: one message to the parent after 3 runs in a row, at most every 15
