@@ -19,8 +19,9 @@ export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,119}$/;
 
 export class InputError extends Error {}
 
-const fmt = (n) => Number(n).toLocaleString("en-US");
-const kb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1024).toFixed(1)} KB`);
+export const fmt = (n) => Number(n).toLocaleString("en-US");
+export const kb = (n) =>
+  n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1024).toFixed(1)} KB`;
 export const sha256 = (buf) => NodeCrypto.createHash("sha256").update(buf).digest("hex");
 
 export function readJson(file, what) {
