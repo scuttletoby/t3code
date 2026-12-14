@@ -101,25 +101,60 @@ function opensRound(read: HistoryRead): boolean {
 }
 
 /**
- * review_judge.fix_rounds: [fix rounds, reads]. A read counts only when the round before it had a blocker or major
- * (or unknown findings); a round marker above the reads (a deleted read) makes every read count, and the marker.
- * changeOf(sha): the pull request's own change at that commit; without it each different sha is one change.
+ * review_judge.fix_rounds: [fix rounds, reads], walked chronologically. Round markers set a floor at their position;
+ * no-sha reports count no read, but their markers set a floor and open/unknown findings open a fix round for the next
+ * change. changeOf(sha): the pull request's own change at that commit; without it each different sha is one change.
  */
 function fixRounds(
   history: ReadonlyArray<HistoryRead>,
   changeOf: (sha: string) => string = (sha) => sha,
 ): readonly [number, number] {
   const opens = new Map<string, boolean>();
+  const marked = new Map<string, number>();
+  const beforeOpen = new Map<string, boolean>();
+  const beforeMarker = new Map<string, number>();
+  let pendingOpen = false;
+  let pendingMarker = 0;
   for (const read of history) {
+    const m = roundMarker(read[0]);
     const sha = read[1];
-    if (!sha) continue;
-    const change = changeOf(sha.toLowerCase());
-    opens.set(change, (opens.get(change) ?? false) || opensRound(read));
+    if (sha) {
+      const change = changeOf(sha.toLowerCase());
+      if (!opens.has(change)) {
+        opens.set(change, false);
+        marked.set(change, 0);
+        beforeOpen.set(change, pendingOpen);
+        beforeMarker.set(change, pendingMarker);
+        pendingOpen = false;
+        pendingMarker = 0;
+      }
+      opens.set(change, (opens.get(change) ?? false) || opensRound(read));
+      if (m > (marked.get(change) ?? 0)) marked.set(change, m);
+    } else {
+      if (m > pendingMarker) pendingMarker = m;
+      if (opensRound(read)) pendingOpen = true;
+    }
   }
-  const marker = history.reduce((most, [name]) => Math.max(most, roundMarker(name)), 0);
-  if (marker > opens.size) return [marker, opens.size];
-  const before = [...opens.values()].slice(0, -1);
-  return [(opens.size > 0 ? 1 : 0) + before.filter(Boolean).length, opens.size];
+  let r = 0;
+  let prevOpens = false;
+  let i = 0;
+  for (const [change, doesOpen] of opens) {
+    const bm = beforeMarker.get(change) ?? 0;
+    const bo = beforeOpen.get(change) ?? false;
+    if (i === 0) {
+      r = Math.max(1, bm) + (bo ? 1 : 0);
+    } else {
+      if (prevOpens) r += 1;
+      if (bm > r) r = bm + (bo ? 1 : 0);
+      else if (bo && !prevOpens) r += 1;
+    }
+    const cm = marked.get(change) ?? 0;
+    if (cm > r) r = cm;
+    prevOpens = doesOpen;
+    i += 1;
+  }
+  if (pendingMarker > r) r = pendingMarker;
+  return [r, opens.size];
 }
 
 export interface Rounds {

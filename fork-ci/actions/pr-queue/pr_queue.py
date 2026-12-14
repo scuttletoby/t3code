@@ -313,6 +313,103 @@ def _merged(merge, p, side, merge_base=None):
     return first if SHA.fullmatch(first) else None
 
 
+HUNK_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+
+
+def _diff_tree(git, a, b):
+    """{path: (old_mode, new_mode, old_oid, new_oid)} of git diff-tree between commits a and b, or None on error."""
+    r = git('diff-tree', '-r', '--raw', '--no-renames', '--no-abbrev', '-z', a, b)
+    if r.returncode != 0:
+        return None
+    if not r.stdout:
+        return {}
+    parts = r.stdout.split('\0')
+    if parts[-1] != '' or (len(parts) - 1) % 2 != 0:
+        return None
+    out = {}
+    for i in range(0, len(parts) - 1, 2):
+        meta, path = parts[i], parts[i + 1]
+        fields = meta[1:].split() if meta.startswith(':') else []
+        if len(fields) != 5 or not path:
+            return None
+        out[path] = (fields[0], fields[1], fields[2], fields[3])
+    return out
+
+
+def _diff_hunks(git, a, b, path):
+    """[(old_count, new_start, new_count)] of git diff -U0 on `path`, 'binary' for a binary diff, or None on error."""
+    r = git('diff', '--no-ext-diff', '--no-textconv', '--no-relative', '--ignore-submodules=none',
+            '--no-color', '--no-renames', '-U0', a, b, '--', path)
+    if r.returncode != 0:
+        return None
+    hunks = []
+    for line in r.stdout.splitlines():
+        if not hunks and line.startswith('Binary files ') and line.endswith(' differ'):
+            return 'binary'
+        m = HUNK_RE.match(line)
+        if m:
+            old_c = 1 if m.group(2) is None else int(m.group(2))
+            new_s = int(m.group(3))
+            new_c = 1 if m.group(4) is None else int(m.group(4))
+            hunks.append((old_c, new_s, new_c))
+    return hunks
+
+
+def _no_silent_revert(git, b0, start, read, until):
+    """Whether `start..read` changes only paths, modes and hunks that `b0..read` also changed (issue #2088).
+    Rejects any intermediate `start` whose change `read` undid back to `b0` (invisible in `b0..read` when reviewed,
+    so replaying `start..read` onto a `base` that landed `start` would silently revert `base`). Fails closed to False
+    on any git error or time limit."""
+    sr = _diff_tree(git, start, read)
+    br = _diff_tree(git, b0, read)
+    bs = _diff_tree(git, b0, start)
+    if sr is None or br is None or bs is None:
+        return False
+    for path, (s_old_m, s_new_m, s_old_o, s_new_o) in sr.items():
+        if path not in br:
+            return False
+        b_old_m, b_new_m, b_old_o, b_new_o = br[path]
+        if s_old_m != s_new_m and b_old_m == b_new_m:
+            return False
+        if s_old_o != s_new_o and b_old_o == b_new_o:
+            return False
+        if path not in bs or s_old_o == s_new_o or s_new_m == '000000':
+            continue
+        if any(m in ('160000', '120000') for m in (s_old_m, s_new_m, b_old_m, b_new_m)):
+            continue
+        if until is not None and time.monotonic() >= until:
+            return False
+        sr_hunks = _diff_hunks(git, start, read, path)
+        br_hunks = _diff_hunks(git, b0, read, path)
+        if sr_hunks is None or br_hunks is None:
+            return False
+        if sr_hunks == 'binary' or br_hunks == 'binary':
+            if sr_hunks == 'binary' and br_hunks != 'binary':
+                return False
+            continue
+        intervals = []
+        for _, new_s, new_c in sorted(br_hunks, key=lambda h: h[1]):
+            if new_c <= 0:
+                continue
+            lo, hi = new_s, new_s + new_c - 1
+            if intervals and lo <= intervals[-1][1] + 1:
+                intervals[-1] = (intervals[-1][0], max(intervals[-1][1], hi))
+            else:
+                intervals.append((lo, hi))
+        del_gaps = {new_s for old_c, new_s, new_c in br_hunks if old_c > 0 and new_c == 0}
+        for _, s_new_s, s_new_c in sr_hunks:
+            if s_new_c > 0:
+                hi = s_new_s + s_new_c - 1
+                if not any(lo <= s_new_s and hi <= end for lo, end in intervals):
+                    return False
+            elif s_new_s not in del_gaps and not any(
+                old_c > 0 and new_c > 0 and new_s - 1 <= s_new_s <= new_s + new_c - 1
+                for old_c, new_s, new_c in br_hunks
+            ):
+                return False
+    return True
+
+
 def _rebased(git, base, head, read, merge, until):
     lands = _merged(merge, base, head)
     r = git('merge-base', '--all', base, read)
@@ -329,7 +426,8 @@ def _rebased(git, base, head, read, merge, until):
             return None
         if _merged(merge, base, read, start) != lands:
             continue
-        if start == bases[0] or (SHA.fullmatch(base_tree) and _merged(merge, base, start) == base_tree):
+        if start == bases[0] or (SHA.fullmatch(base_tree) and _merged(merge, base, start) == base_tree
+                                 and _no_silent_revert(git, bases[0], start, read, until)):
             return start
     return None
 

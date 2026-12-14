@@ -2645,8 +2645,8 @@
         }
       ],
       "history": [
-        ["code", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
-        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["code", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
       ],
       "entries": {
         "code": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", null]
@@ -2703,8 +2703,8 @@
         }
       ],
       "history": [
-        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
-        ["code", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+        ["code", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
       ],
       "entries": {
         "code": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null],
@@ -2729,8 +2729,8 @@
         }
       ],
       "history": [
-        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
-        ["code", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+        ["code", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        ["code", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
       ],
       "entries": {
         "code": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null]
@@ -4891,6 +4891,121 @@
         "findings": [],
         "problems": [],
         "text": "round 1 of 4; no blocker or major open"
+      }
+    },
+    {
+      "name": "fix rounds: a clean read after a round-marker gap keeps the marker round",
+      "config": "basic",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code r3",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ],
+        [
+          "code",
+          "dddddddddddddddddddddddddddddddddddddddd",
+          "lens: code · reviewer: x · read at: dddddddddddddddddddddddddddddddddddddddd\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: dddddddddddddddddddddddddddddddddddddddd\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": true,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 3 of 4, approach lens approach required from round 3; no blocker or major open"
+      }
+    },
+    {
+      "name": "fix rounds: a fix read after a marked major advances past the marker",
+      "config": "basic",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        ],
+        [
+          "code r3",
+          "cccccccccccccccccccccccccccccccccccccccc",
+          "lens: code r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: still racy"
+        ],
+        [
+          "code",
+          "dddddddddddddddddddddddddddddddddddddddd",
+          "lens: code · reviewer: x · read at: dddddddddddddddddddddddddddddddddddddddd\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: dddddddddddddddddddddddddddddddddddddddd\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 4,
+        "approach": true,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 4 of 4, approach lens approach required from round 3; no blocker or major open"
+      }
+    },
+    {
+      "name": "fix rounds: a no-sha report with a major opens a fix round for the next read",
+      "config": "basic",
+      "history": [
+        [
+          "code",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: none"
+        ],
+        ["state", null, "lens: state · reviewer: x\nblocker: none\nmajor: two writers race"],
+        [
+          "code",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      ],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 2,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 2 of 4; no blocker or major open"
+      }
+    },
+    {
+      "name": "fix rounds: a bare round marker with no sha still sets the round floor",
+      "config": "basic",
+      "history": [["code r3", null, "lens: code r3 · reviewer: x\nblocker: none\nmajor: none"]],
+      "reports": {},
+      "expect": {
+        "round": 3,
+        "approach": true,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 3 of 4, approach lens approach required from round 3; no blocker or major open"
       }
     }
   ],

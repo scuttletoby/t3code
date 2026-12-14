@@ -390,9 +390,11 @@ Owner decisions: issue #99 (findings), issue #100 (rounds).
   reads the head (the lenses still have to read it) but is no round; the check
   summary then says `round N of M (K reads: ...)`. A merge that resolves a
   conflict after a round with a major is a fix round: git cannot tell a
-  resolution from a fix. A round marker higher than the reads seen says a read
-  was deleted, whose findings are unknown: then every read counts, the marker
-  too (`review_judge.fix_rounds`; T3's port: `rounds.ts` `fixRounds`).
+  resolution from a fix. A round marker sets a floor at that point in the
+  chronological history, so a later clean read never drops below a seen marker
+  and a fix after a marked finding advances past it; a no-sha report counts no
+  read of its own, but its open or unknown findings still open a fix round for
+  the next change (`review_judge.fix_rounds`; T3's port: `rounds.ts` `fixRounds`).
   The reads are the different own changes the counted lens headers read: for each
   read sha, `git diff -U0 --binary` from its merge base with the base to it,
   the hunk headers (line numbers, function names) and `index` lines dropped
@@ -404,11 +406,13 @@ Owner decisions: issue #99 (findings), issue #100 (rounds).
   gate cannot fetch, or one with several merge bases, counts as a read of its
   own (unknown counts more, never fewer). A round marker in a lens name
   (`code r3`, `code-r3`, `code_r3`, also `**r3**`) counts as that round when it is higher. The count
-  comes from the lens comments the gate reads now: hidden and edited ones count
+  comes from the lens comments the gate reads now, in chronological `(when, index)`
+  order across comments, reviews and inline comments: hidden and edited ones count
   too, so hiding or editing old rounds does not lower it. A deleted comment is
-  gone from GitHub, and only lens authors can delete one, so the round marker of
-  a later header is what keeps it counted; counting from commits instead would
-  count every push, the opposite of a round. From round `rounds.approach_at`
+  gone from GitHub (including when only the comment with a finding is deleted while
+  another lens's clean comment on that round remains), and only lens authors can
+  delete one, so the round marker of a later header is what keeps it counted;
+  counting from commits instead would count every push, the opposite of a round. From round `rounds.approach_at`
   the lens `rounds.approach_lens` is required as well. Round `rounds.max` is the
   last one tools start, but the gate never fails a head for its round count
   (owner 12-13): a head past it passes when its latest reads leave no blocker

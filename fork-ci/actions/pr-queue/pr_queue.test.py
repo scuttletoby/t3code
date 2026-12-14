@@ -3182,6 +3182,41 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
         self.assertTrue(Q.rebased(run, m2, self.up2, self.read))
         self.assertIsNone(Q.rebased(run, m2, self.up2, self.read, until=time.monotonic() - 1))
 
+    def test_a_rebased_head_that_silently_reverts_a_base_commit_stays_off(self):   # #2088
+        def run(*a, **kw):
+            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
+                                  env={**os.environ, **GIT_ENV}, **kw)
+        w = self.w
+        # Whole-file silent revert: B0 has auth=OLD, P fixes auth=FIXED, read reverts auth=OLD & edits docs.
+        # B0..read touches only docs; main lands B1 (auth=FIXED); head on B1 reverts auth=OLD & edits docs.
+        b0 = w.commit({'auth.ts': 'OLD\n', 'docs.ts': 'base\n'})
+        p = w.commit({'auth.ts': 'FIXED\n', 'docs.ts': 'base\n'}, [b0])
+        read = w.commit({'auth.ts': 'OLD\n', 'docs.ts': 'edited\n'}, [p])
+        b1 = w.commit({'auth.ts': 'FIXED\n', 'docs.ts': 'base\n'}, [b0], 'security fix on main')
+        head = w.commit({'auth.ts': 'OLD\n', 'docs.ts': 'edited\n'}, [b1])
+        self.assertIsNone(Q.rebased(run, b1, head, read))
+        # Through the queue's hash-checked Copy repo too (holds_checked): stays OFF.
+        w.set('refs/heads/main', b1)
+        b2 = w.commit({'auth.ts': 'FIXED\n', 'docs.ts': 'base\n', 'other.txt': 'main\n'}, [b1])
+        w.set('refs/heads/main', b2)
+        up = w.merge(head, b2)
+        f = self.fake('up2', h1=head, comments=[lens_at('correctness', read, 't1'), lens_at('di', read, 't2')])
+        f.up = up
+        code, out = self.update(f)
+        self.assertEqual((code, f.armed, len(f.comments)), (0, None, 1), out)
+        self.assertIn('is not exactly the change read', f.comments[0])
+        # Same-file partial-hunk silent revert: line 1 OLD->FIXED->OLD while line 21 legitimately edits old->new.
+        base_f = 'checkAuth = false\n' + lines(20) + 'comment = old\n'
+        fixed_f = 'checkAuth = true\n' + lines(20) + 'comment = old\n'
+        read_f = 'checkAuth = false\n' + lines(20) + 'comment = new\n'
+        b0_h = w.commit({'auth.ts': base_f})
+        p_h = w.commit({'auth.ts': fixed_f}, [b0_h])
+        read_h = w.commit({'auth.ts': read_f}, [p_h])
+        b1_h = w.commit({'auth.ts': fixed_f}, [b0_h], 'security fix on main')
+        head_h = w.commit({'auth.ts': read_f}, [b1_h])
+        self.assertNotEqual(b1_h, p_h)
+        self.assertIsNone(Q.rebased(run, b1_h, head_h, read_h))
+
 
 class StuckWritesAreReadBack(Base):
     """ci/v85 second review, major 2: a gh write that gave no answer in GH_SECONDS (exit STUCK) went to leave_off,

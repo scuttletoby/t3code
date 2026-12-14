@@ -736,14 +736,16 @@ class Review:
 
     def lens_posts(self, pr):
         """[(when, index, post)] of the PR's comments, reviews and inline review comments (REVIEW_COMMENTS), bots
-        skipped. Reviews carry the flags read for them (review_post). Every rule reads all three alike: an inline
+        skipped, in chronological (when, index) order (ties break by list index: comments, then reviews, then inline
+        comments). Reviews carry the flags read for them (review_post). Every rule reads all three alike: an inline
         comment can be a lens read, a lens that read nothing, or an override, and resolving its thread changes nothing
         (a resolved thread is not a hidden comment)."""
         flags = pr.get(REVIEW_FLAGS)
         posts = [(c.get('createdAt') or '', c) for c in pr.get('comments') or []]
         posts += [(r.get('submittedAt') or '', self.review_post(r, flags)) for r in pr.get('reviews') or []]
         posts += [(c.get('createdAt') or '', c) for c in pr.get(REVIEW_COMMENTS) or []]
-        return [(when, i, post) for i, (when, post) in enumerate(posts) if not self.is_bot(post)]
+        return sorted(((when, i, post) for i, (when, post) in enumerate(posts) if not self.is_bot(post)),
+                      key=lambda p: (p[0], p[1]))
 
     def lens_entries(self, pr):
         """{lens key: ((when, index), sha or None, why or None)}: lens_scan's entries without their posts."""
@@ -760,10 +762,11 @@ class Review:
         hidden (minimized) reads nothing until that lens posts a new comment; so does a review whose flags were not read
         (FLAGS_UNREAD). A lens-looking post that does not count is logged (log only, never a comment), so a wrong
         lens_author_associations shows in the run. review_judge.judge_rounds reads the newest report's findings from the
-        entry's post. history: [(lens name, sha or None)] of EVERY counted post with a valid lens header, in list order,
-        older rounds and edited or hidden ones too (review_judge.judge_rounds counts the rounds by it: hiding an old
-        round must not lower the count). A comment that looks like a report but carries no lens marker is no entry and
-        no history (not_lens_reports), unless it holds an open finding: then it is such an entry (report_problem)."""
+        entry's post. history: [(lens name, sha or None)] of EVERY counted post with a valid lens header, in
+        chronological (when, index) order, older rounds and edited or hidden ones too (review_judge.judge_rounds counts
+        the rounds by it: hiding an old round must not lower the count). A comment that looks like a report but carries
+        no lens marker is no entry and no history (not_lens_reports), unless it holds an open finding: then it is such
+        an entry (report_problem)."""
         return self.scan_posts(pr)[:2]
 
     def not_lens_reports(self, pr):

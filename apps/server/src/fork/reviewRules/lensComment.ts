@@ -489,11 +489,11 @@ export interface LensPost {
 /** A post's age as the gate orders it: [when, list index], `when` by code point first. */
 export type PostAt = readonly [when: string, index: number];
 
+/** Compare two PostAt keys as Python compares `(when, index)` tuples. */
+const comparePostAt = (a: PostAt, b: PostAt): number => byCodePoint(a[0], b[0]) || a[1] - b[1];
+
 /** a is older than b (Python's tuple `<`). */
-export const olderThan = (a: PostAt, b: PostAt): boolean => {
-  const by = byCodePoint(a[0], b[0]);
-  return by < 0 || (by === 0 && a[1] < b[1]);
-};
+export const olderThan = (a: PostAt, b: PostAt): boolean => comparePostAt(a, b) < 0;
 
 export interface LensEntry {
   readonly at: PostAt;
@@ -522,8 +522,9 @@ export interface LensScan {
 
 /**
  * lens.Review.lens_scan with each entry's age: the newest post per lens key by [when, index], `index` the post's place
- * in `posts`. `skip` leaves a post out (an override) but keeps its index. History stays in list order. A post the
- * rules cannot read as Python does throws PyTextError naming that post (`where`).
+ * in `posts`. `skip` leaves a post out (an override) but keeps its index. History, roundHistory, headers and notLens
+ * are ordered chronologically by [when, index] (matching lens.Review.lens_posts). A post the rules cannot read as
+ * Python does throws PyTextError naming that post (`where`).
  */
 export function lensEntries(
   posts: ReadonlyArray<LensPost>,
@@ -538,7 +539,7 @@ export function lensEntries(
   roundHistory: Array<RoundRead>;
   entries: Map<string, LensEntry>;
   notLens: Array<[string, string]>;
-  /** Every post with a lens header, as its entry would be, with its lens key, in post order: the newest is in `entries`. */
+  /** Every post with a lens header, as its entry would be, with its lens key, in [when, index] order: the newest is in `entries`. */
   headers: Array<LensEntry & { readonly key: string }>;
 } {
   const history: Array<[string, string | null]> = [];
@@ -546,9 +547,11 @@ export function lensEntries(
   const entries = new Map<string, LensEntry>();
   const headers: Array<LensEntry & { readonly key: string }> = [];
   const notLens: Array<[string, string]> = [];
-  posts.forEach((post, i) => {
-    if (skip(post)) return;
-    const at: PostAt = [post.when, i];
+  const ordered = posts
+    .map((post, i) => ({ post, at: [post.when, i] as PostAt }))
+    .toSorted((a, b) => comparePostAt(a.at, b.at));
+  for (const { post, at } of ordered) {
+    if (skip(post)) continue;
     const { body } = post;
     const hidden = !post.unread && post.hidden;
     let got: [string, ReportKind] | null;
@@ -565,23 +568,23 @@ export function lensEntries(
     }
     if (got?.[1] === "notLens") {
       notLens.push([post.where, got[0]]);
-      return;
+      continue;
     }
     if (got) {
       key = `${NO_HEADER} (${post.where}, ${got[0]}${hidden ? ", hidden" : ""})`;
       entries.set(key, { at, sha: null, why: null, name: null, body });
-      return;
+      continue;
     }
-    if (!header) return;
+    if (!header) continue;
     history.push(header);
     const why = post.unread ? FLAGS_UNREAD : hidden ? HIDDEN : post.edited ? EDITED : null;
     roundHistory.push([header[0], header[1], why ? null : body]);
     const entry: LensEntry = { at, sha: why ? null : header[1], why, name: header[0], body };
     headers.push({ ...entry, key });
     const was = entries.get(key);
-    if (was && olderThan(at, was.at)) return;
+    if (was && olderThan(at, was.at)) continue;
     entries.set(key, entry);
-  });
+  }
   return { history, roundHistory, entries, notLens, headers };
 }
 
