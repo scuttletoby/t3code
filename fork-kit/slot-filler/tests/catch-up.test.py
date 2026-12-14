@@ -214,6 +214,7 @@ class Base(unittest.TestCase):
         self.drafts = set()
         self.extra = []
         self.live = {}   # parentThreadId -> live taskIds (None: T3 cannot be asked)
+        self.children = {}  # parentThreadId -> [child dicts] (optional: overrides live_children when set)
         self.notes = []  # (text, requestId) of each note to the writers' parent thread
 
     def list_prs(self, heads=None):
@@ -235,7 +236,20 @@ class Base(unittest.TestCase):
 
         class Live(tool_cls or cu.Tool):
             def live_children(self, parent):
+                if parent in test.children:
+                    rows = test.children[parent]
+                    if rows is None:
+                        return None
+                    return {c.get('taskId') for c in rows
+                            if c.get('live', c.get('status') not in ('completed', 'failed', 'cancelled', 'interrupted'))}
                 return test.live.get(parent)
+
+            def children_by_task(self, parent):
+                if parent in test.children:
+                    rows = test.children[parent]
+                    return None if rows is None else {c['taskId']: c for c in rows if c.get('taskId')}
+                live = test.live.get(parent)
+                return None if live is None else {t: {'taskId': t, 'status': 'running', 'live': True} for t in live}
 
             def notify(self, text, request_id):
                 test.notes.append((text, request_id))
@@ -1148,6 +1162,151 @@ class CatchUp(Base):
         self.live = {'p': set()}   # finished
         self.run_tool()
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_a_blocked_queued_item_does_not_count_as_a_working_writer(self):
+        # 1. Queued item next to a started record whose task completed (filler refuses it): not a working writer.
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'completed', 'live': False}]}
+        out = self.run_tool()
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+        blocked_lines = [line for line in out if '#1: queued w-rebase-1 is blocked' in line]
+        self.assertEqual(len(blocked_lines), 1, out)
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 2. Queued item refused in filler's notes.json (no started record): not a working writer.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        with open(os.path.join(self.state, 'notes.json'), 'w') as f:
+            json.dump({'item/w-rebase-1.json': 'refused w-rebase-1.json: brief missing; kept'}, f)
+        out = self.run_tool()
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+        blocked_lines = [line for line in out if '#1: queued w-rebase-1 is blocked' in line]
+        self.assertEqual(len(blocked_lines), 1, out)
+        self.assertIn('brief missing', blocked_lines[0])
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 3. Queued item next to a failed started record (filler will retry it): still counts as a queued writer.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'failed', 'live': False}]}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_retryable_after_live_retry_refusal_and_blocked_state_edge_cases(self):
+        # 1. Prior block named started/w-rebase-1.r2.json (was live); once .r2 fails, queued item is ready to retry
+        # and MUST count as a working writer (not stay stuck as blocked).
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.put('w-rebase-1.r2', {'id': 'w-rebase-1.r2', 'retryOf': 'w-rebase-1', 'kind': 'writer', 'pr': 1,
+                                   'taskId': 't2', 'parentThreadId': 'p'}, started=True)
+        mtime_ns = os.stat(qpath).st_mtime_ns
+        with open(os.path.join(self.state, 'blocked.json'), 'w') as f:
+            json.dump({'w-rebase-1.json': {
+                'mtimeNs': mtime_ns,
+                'why': 'started/w-rebase-1.r2.json exists (already started; task t2 is still live); use a new id',
+            }}, f)
+        with open(os.path.join(self.state, 'notes.json'), 'w') as f:
+            json.dump({'item/w-rebase-1.json': (
+                'refused w-rebase-1.json: started/w-rebase-1.r2.json exists (already started; task t2 is still live); '
+                'use a new id; kept'
+            )}, f)
+        self.children = {'p': [
+            {'taskId': 't1', 'status': 'failed', 'live': False},
+            {'taskId': 't2', 'status': 'failed', 'live': False},
+        ]}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertFalse(any('is blocked' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 2. T3 status-read error/timeout (children=None) on a started/ collision fails closed (counted as running).
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': None}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (started w-rebase-1' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 3. Running started task on a started/ collision counts as running (not blocked).
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'running', 'live': True}]}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (started w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 4. state/blocked.json with matching mtimeNs blocks; editing the queue file (new mtimeNs) unblocks it.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        mtime_ns = os.stat(qpath).st_mtime_ns
+        with open(os.path.join(self.state, 'blocked.json'), 'w') as f:
+            json.dump({'w-rebase-1.json': {'mtimeNs': mtime_ns, 'why': 'brief missing'}}, f)
+        out = self.run_tool()
+        self.assertTrue(any('#1: queued w-rebase-1 is blocked' in line for line in out), out)
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        # Fresh catch-up with edited queue file (different mtimeNs) ignores stale blocked.json entry.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        mtime_ns = os.stat(qpath).st_mtime_ns
+        with open(os.path.join(self.state, 'blocked.json'), 'w') as f:
+            json.dump({'w-rebase-1.json': {'mtimeNs': mtime_ns - 10_000_000, 'why': 'brief missing'}}, f)
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 5. notes.json fallback (no blocked.json) unblocks when queue file mtime is newer than notes.json.
+        self.setUp()
+        self.repo.catch_up()
+        notes_path = os.path.join(self.state, 'notes.json')
+        with open(notes_path, 'w') as f:
+            json.dump({'item/w-rebase-1.json': 'refused w-rebase-1.json: brief missing; kept'}, f)
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        os.utime(notes_path, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(qpath, ns=(2_000_000_000, 2_000_000_000))
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_inflight_retry_marker_prevents_cancel(self):
+        self.repo.catch_up()
+        self.mergeable = {1: 'UNKNOWN', 2: 'CONFLICTING'}
+        self.run_tool()
+        first = self.ours(2)[0]
+        iid = first[:-5]
+        qpath = os.path.join(self.queue, first)
+        os.makedirs(os.path.join(self.state, 'inflight'), exist_ok=True)
+        with open(os.path.join(self.state, 'inflight', f'{iid}.r2.json'), 'w') as f:
+            json.dump({'item': {'id': f'{iid}.r2', 'retryOf': iid, 'kind': 'writer'}, 'from': qpath}, f)
+        moved = self.repo.commit({'app.txt': lines('a1 by B later', *APP[1:])}, 'B later',
+                                 parent=self.repo.pr_heads[2])
+        self.repo.push_pr(2, moved, branch='pr2')
+        out = self.run_tool()
+        self.assertEqual(self.ours(2), [first])
+        cdir = os.path.join(self.tmp, 'cancelled')
+        self.assertEqual(os.listdir(cdir) if os.path.isdir(cdir) else [], [])
+        self.assertTrue(any(f'{iid} is being started; left alone' in line for line in out), out)
 
     def test_new_head_while_writer_queued(self):
         self.repo.catch_up()
