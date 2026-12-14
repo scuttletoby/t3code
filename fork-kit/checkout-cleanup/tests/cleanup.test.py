@@ -208,6 +208,99 @@ class Deletes(Case):
         self.assertEqual(seen[0], '\\\\?\\UNC\\server\\share\\agents\\one')
         self.assertIn('\\\\?\\c:\\agents\\one\\sub\\f', chmodded)
 
+    def test_remove_tree_handles_0o400_dirs_and_fails_closed_on_other_errors(self):
+        # 0o400 and 0o600 directories (readable, not searchable) must delete cleanly without stranding
+        # .checkout-cleanup-deleting-* or following symlinks (#2089 follow-up).
+        outside = self.write(self.at('outside-target.txt'), 'keep')
+        path = self.clone('ro-dirs')
+        ro400 = os.path.join(path, '.git', 'ro400')
+        nested = os.path.join(ro400, 'nested')
+        ro600 = os.path.join(path, '.git', 'ro600')
+        self.write(os.path.join(ro400, 'f.txt'), 'x')
+        self.write(os.path.join(nested, 'g.txt'), 'x')
+        self.write(os.path.join(ro600, 'h.txt'), 'x')
+        os.symlink(outside, os.path.join(ro400, 'link'))
+        os.chmod(nested, 0o400)
+        os.chmod(ro400, 0o400)
+        os.chmod(ro600, 0o600)
+        self.addCleanup(lambda: [os.chmod(p, 0o700) for p in (ro400, nested, ro600) if os.path.exists(p)])
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+        self.assertTrue(os.path.isfile(outside))
+        self.assertEqual(self.run_tool(), (0, 'total: deleted 0, kept 0'))
+
+        # Non-FileNotFoundError must surface even when lstat raises PermissionError (which lexists hides),
+        # os.lstat failures on regular files unlink instead of calling rmtree, and FileNotFoundError returns cleanly.
+        target = self.at('fail-closed')
+        leaf = self.write(os.path.join(target, 'leaf.txt'), 'x')
+
+        def fake_rmtree_err(err, func=os.unlink, item=None):
+            def _run(p, onexc=None, onerror=None):
+                handler = onexc or onerror
+                exc = err if onexc else (type(err), err, None)
+                handler(func, item or os.path.join(p, 'x'), exc)
+            return _run
+
+        with mock.patch.object(tool.shutil, 'rmtree', side_effect=fake_rmtree_err(PermissionError('denied'))), \
+                mock.patch.object(tool.os, 'lstat', side_effect=PermissionError('denied')), \
+                self.assertRaises(PermissionError):
+            tool.remove_tree(target)
+        with mock.patch.object(tool.shutil, 'rmtree', side_effect=fake_rmtree_err(OSError('io'))), \
+                self.assertRaises(OSError):
+            tool.remove_tree(target)
+        with mock.patch.object(tool.shutil, 'rmtree', side_effect=fake_rmtree_err(PermissionError('ro'), os.lstat, leaf)):
+            tool.remove_tree(target)
+        self.assertFalse(os.path.exists(leaf))
+        with mock.patch.object(tool.shutil, 'rmtree', side_effect=fake_rmtree_err(FileNotFoundError('gone'))):
+            tool.remove_tree(target)
+
+        # An unfixable delete error fails closed (exit 1, FAILED) and a rerun reports the leftover deleting dir.
+        self.clone('stranded')
+        with mock.patch.object(tool, 'remove_tree', side_effect=PermissionError('stuck')):
+            code, text = self.run_tool()
+        half = os.path.join(self.root, tool.DELETING + 'stranded')
+        self.assertEqual(code, 1, text)
+        self.assertIn('FAILED', text)
+        self.assertTrue(os.path.isdir(half))
+        self.kept(half, 'half deleted', code=1)
+
+    def test_worktree_admin_junction_is_not_deleted_or_followed(self):
+        # Run.delete must check is_link(os.lstat(admin)) so Windows junctions are not deleted or followed (#2089).
+        path = self.worktree('wt-junc', branch='wt-junc')
+        admin = self.at('home', 'main', '.git', 'worktrees', 'wt-junc')
+        real_lstat, real_remove, removed = os.lstat, tool.remove_tree, []
+
+        def lstat_with_junction(p, *args, **kwargs):
+            st = real_lstat(p, *args, **kwargs)
+            if os.path.normpath(p) == os.path.normpath(admin):
+                return mock.Mock(st_mode=st.st_mode, st_ino=st.st_ino, st_dev=st.st_dev, st_file_attributes=0x400)
+            return st
+
+        def spy_remove(p):
+            removed.append(os.path.normpath(p))
+            return real_remove(p)
+
+        with mock.patch.object(tool.os, 'lstat', side_effect=lstat_with_junction), \
+                mock.patch.object(tool, 'remove_tree', side_effect=spy_remove):
+            code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(path)), (0, False), text)
+        self.assertNotIn(os.path.normpath(admin), removed)
+        self.assertTrue(os.path.isdir(admin), 'junction admin dir should not be removed')
+
+        # Missing admin dir (e.g. already removed) during cleanup must not fail the delete.
+        path2 = self.worktree('wt-gone-admin', branch='wt-gone-admin')
+        admin2 = self.at('home', 'main', '.git', 'worktrees', 'wt-gone-admin')
+        real_remove = tool.remove_tree
+
+        def remove_and_drop_admin(p):
+            real_remove(p)
+            if os.path.exists(admin2):
+                shutil.rmtree(admin2)
+
+        with mock.patch.object(tool, 'remove_tree', side_effect=remove_and_drop_admin):
+            code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(path2)), (0, False), text)
+
 
 class Keeps(Case):
     def test_an_unpushed_commit_on_any_branch(self):
@@ -253,6 +346,19 @@ class Keeps(Case):
         self.assertTrue(self.git(path, 'for-each-ref', 'refs/stash'))
         self.assertEqual(self.git(path, 'log', '-g', '--format=%gs', 'refs/stash', '--'), '')
         self.kept(path, 'stash entries')
+        # Worktree with reflog-less refs/stash must keep its branch's worktree via the log -1 fallback,
+        # while a worktree on another branch can still go (#2089 follow-up).
+        main = self.at('home', 'main')
+        wt = os.path.join(self.root, 'tree')
+        other = self.worktree('other-wt', branch='other-branch')
+        self.git(main, 'reflog', 'expire', '--expire=now', '--all')
+        main_stash_log = os.path.join(main, '.git', 'logs', 'refs', 'stash')
+        if os.path.exists(main_stash_log):
+            os.unlink(main_stash_log)
+        self.assertTrue(self.git(wt, 'for-each-ref', 'refs/stash'))
+        self.assertEqual(self.git(wt, 'log', '-g', '--format=%gs', 'refs/stash', '--'), '')
+        self.kept(wt, 'stash entries made on work')
+        self.assertFalse(os.path.exists(other))
 
     def test_a_file_changed_less_than_two_days_ago_when_no_thread_is_known(self):
         path = self.clone()
