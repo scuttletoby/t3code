@@ -1,0 +1,19 @@
+{
+  "mapping": [
+    {
+      "output": "pack.zip!textures/stone.png",
+      "source": "layers/base/stone.png",
+      "priority": 0,
+      "copy": true
+    },
+    {
+      "output": "pack.zip!textures/stone.png",
+      "source": "layers/top/stone.png",
+      "priority": 10,
+      "copy": true
+    },
+    { "output": "pack.zip!models/lamp.json", "source": "models/lamp.yml", "role": "input" },
+    { "output": "pack.zip!models/lamp.json", "source": "models/shared-light.yml", "role": "input" },
+    { "output": "app/strings.txt", "source": "text/strings.src.txt" }
+  ]
+}
