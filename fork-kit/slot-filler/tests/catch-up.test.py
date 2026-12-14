@@ -492,12 +492,42 @@ class CatchUp(Base):
         self.assertIn('- u.txt\n', brief)
         self.assertIn(f'--merge-base={self.repo.old_main}', brief)
         self.assertNotIn('fork-ci-tests', brief)
-        # main was rewritten: ONE commit on main with a count check and a lease, never a merge of main.
+        # Always replay onto origin/main with a count check, lease, and range-diff; never a merge of main.
         self.assertIn('Do NOT merge main into the branch', brief)
         self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief)
         self.assertIn(f'--force-with-lease=refs/heads/pr2:{self.repo.pr_heads[2]}', brief)
+        self.assertIn(f'git range-diff {self.repo.old_main}..{self.repo.pr_heads[2]} origin/main..HEAD', brief)
         self.assertNotIn('merge --no-ff', brief)
+        self.assertNotIn('Merge main into', brief)
+        self.assertNotIn('plain fast-forward', brief)
         self.assertIn('- B\n', brief)   # its own commit, for the message
+
+        # Ordinary conflict on current main (no old series carried): same no-merge brief, never contradicting header.
+        mine = self.repo.commit({'u.txt': lines('u1', 'u2', 'u3', 'u4 up', 'u5 pr6', 'u6 up', 'u7 up', *U0[7:])},
+                                'P conflict', parent=self.repo.new_main)
+        main2 = self.repo.commit({'u.txt': lines('u1', 'u2', 'u3', 'u4 up', 'u5 main2', 'u6 up', 'u7 up', *U0[7:])},
+                                 'M conflict', parent=self.repo.new_main)
+        self.repo.g('push', '-q', 'origin', f'{main2}:refs/heads/main')
+        self.repo.push_pr(6, mine, 'pr6')
+        self.mergeable[6] = 'CONFLICTING'
+        self.run_tool(only_pr=6)
+        self.assertEqual(self.code, 0)
+        item6_id = self.item_id(6, mine)
+        with open(os.path.join(self.queue, f'{item6_id}.json')) as f:
+            item6 = json.load(f)
+        with open(item6['brief']) as f:
+            brief6 = f.read()
+        self.assertIn('- u.txt\n', brief6)
+        self.assertIn(f'--merge-base={self.repo.new_main}', brief6)
+        self.assertIn('Do NOT merge main into the branch', brief6)
+        self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief6)
+        self.assertIn(f'--force-with-lease=refs/heads/pr6:{mine}', brief6)
+        self.assertIn(f'git range-diff {self.repo.new_main}..{mine} origin/main..HEAD', brief6)
+        self.assertNotIn('merge --no-ff', brief6)
+        self.assertNotIn('Merge main into', brief6)
+        self.assertNotIn('never rebase', brief6)
+        self.assertNotIn('plain fast-forward', brief6)
+        self.assertIn('- P conflict\n', brief6)
 
     def test_runs_again_does_nothing_and_asks_github_nothing(self):
         self.repo.catch_up()
