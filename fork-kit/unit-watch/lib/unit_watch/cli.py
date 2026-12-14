@@ -25,6 +25,9 @@ SCOPES = ('user', 'system')
 OWN = re.compile(r'unit-watch@.*\.service')       # this kit's own runs: their failure is a queued message, below
 TRANSIENT = re.compile(r'run-u[0-9]+\.[a-z]+')    # systemd-run's run-u<N> names (gardener's units check: the same)
 PROPS = ('Id', 'Names', 'LoadState', 'ActiveState', 'Result', 'ExecMainStatus', 'StateChangeTimestamp')
+TIMER_PROPS = ('Id', 'UnitFileState', 'ActiveState', 'SubState', 'NextElapseUSecRealtime', 'NextElapseUSecMonotonic',
+               'Unit', 'StateChangeTimestamp', 'LastTriggerUSec', 'TimersMonotonic', 'TimersCalendar')
+UNIT_ACTIVE = ('active', 'activating', 'reloading')
 LINE_MAX = 200          # characters of one journal line in a message
 SYSTEMD_TIMEOUT = 30    # seconds for one systemctl or journalctl call
 UNIT_SUCCESS = '7ad2d189f7e94e70a38c781354912448'   # sd-messages.h SD_MESSAGE_UNIT_SUCCESS: a run that ended well
@@ -199,13 +202,91 @@ def failed_units(cfg, world, scope):
     return {n: got.get(n, {}) for n in names}
 
 
+def _parse_show(text):
+    """List of (props, multi) dicts from `systemctl show` output (chunks separated by blank lines)."""
+    out = []
+    for chunk in text.strip().split('\n\n'):
+        if not chunk.strip():
+            continue
+        props, multi = {}, {}
+        for line in chunk.splitlines():
+            if '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            props[k] = v
+            if k in ('TimersMonotonic', 'TimersCalendar'):
+                multi.setdefault(k, []).append(v)
+        if props:
+            out.append((props, multi))
+    return out
+
+
+def _completed_oneshot_timer(props, multi):
+    """Whether an elapsed timer is a one-shot boot/startup/active timer that already fired once (no OnCalendar, no
+    OnUnitActive/OnUnitInactive, non-empty LastTriggerUSec): normal for e.g. a boot-only timer."""
+    if props.get('LastTriggerUSec', '').strip() in ('', 'n/a', '0'):
+        return False
+    mono = multi.get('TimersMonotonic') or []
+    if multi.get('TimersCalendar') or not mono:
+        return False
+    return not any('OnUnitActiveUSec=' in t or 'OnUnitInactiveUSec=' in t for t in mono)
+
+
+def stuck_timers(cfg, world, scope):
+    """{name: facts} of enabled active timers in `scope` that are stuck (SubState=elapsed, no next realtime or
+    monotonic elapse, and not a one-shot boot/startup timer that already ran) while the unit they trigger is not
+    running. Reads all timers in one `systemctl show` call, and checks candidate triggered units in one batched call."""
+    out = world.systemctl(scope, 'show', '--property=' + ','.join(TIMER_PROPS), '--', '*.timer')
+    candidates = []
+    for p, multi in _parse_show(out):
+        name = p.get('Id', '')
+        if not name.endswith('.timer'):
+            continue
+        if not cfg['transient'] and TRANSIENT.fullmatch(name):
+            continue
+        if allowed(cfg, judge.key(scope, name)):
+            continue
+        if p.get('UnitFileState') not in ('enabled', 'enabled-runtime'):
+            continue
+        if p.get('ActiveState') != 'active' or p.get('SubState') != 'elapsed':
+            continue
+        if p.get('NextElapseUSecRealtime', '').strip() not in ('', 'n/a'):
+            continue
+        if p.get('NextElapseUSecMonotonic', '').strip() != 'infinity':
+            continue
+        if _completed_oneshot_timer(p, multi):
+            continue
+        target = p.get('Unit', '').strip() or (name[:-len('.timer')] + '.service')
+        candidates.append((name, target, p))
+    if not candidates:
+        return {}
+    targets = sorted({target for _, target, _ in candidates if target})
+    states = {}
+    if targets:
+        shown = world.systemctl(scope, 'show', '--property=Id,Names,ActiveState', '--', *targets)
+        for p, _ in _parse_show(shown):
+            st = p.get('ActiveState', '')
+            for alias in [p.get('Id', '')] + p.get('Names', '').split():
+                if alias:
+                    states.setdefault(alias, st)
+    stuck = {}
+    for name, target, p in candidates:
+        unit_state = states.get(target, '')
+        if unit_state in UNIT_ACTIVE:
+            continue
+        stuck[name] = {'stuck': True, 'unit': target, 'unitState': unit_state or 'inactive',
+                       'result': 'elapsed', 'status': '', 'failedAt': p.get('StateChangeTimestamp') or ''}
+    return stuck
+
+
 def read_failed(cfg, world, say):
-    """({key: facts}, judged scopes, own failed runs, problems): the failed units to judge; a scope systemd does not
-    answer for is left out of the judged ones, so nothing kept of it is called recovered."""
+    """({key: facts}, judged scopes, own failed runs, problems): the failed units and stuck timers to judge; a scope
+    systemd does not answer for is left out of the judged ones, so nothing kept of it is called recovered."""
     failed, judged, own, problems = {}, [], [], []
     for scope in cfg['scopes']:
         try:
             units = failed_units(cfg, world, scope)
+            stuck = stuck_timers(cfg, world, scope)
         except Broken as ex:
             problems.append(str(ex))
             continue
@@ -221,6 +302,8 @@ def read_failed(cfg, world, say):
                 continue
             failed[k] = {'result': p.get('Result') or '', 'status': p.get('ExecMainStatus') or '',
                          'failedAt': p.get('StateChangeTimestamp') or ''}
+        for name, facts in stuck.items():
+            failed.setdefault(judge.key(scope, name), facts)
     return failed, judged, own, problems
 
 
@@ -255,7 +338,7 @@ def merged(reads, n):
 
 
 def add_journal(cfg, world, facts, k):
-    if cfg['journalLines'] <= 0:
+    if cfg['journalLines'] <= 0 or facts.get('stuck'):
         return facts
     scope, unit = k.split(':', 1)
     n = cfg['journalLines']
@@ -366,7 +449,8 @@ def enqueue(state, texts, now, say, events=(), fold=None):
     failed goes unnamed."""
     outbox = list(state['outbox'])
     seq, outbox = _add(outbox, state['seq'], texts, now, say,
-                       [[kind, k, facts, {'since': kept.get('since')}] for kind, k, facts, kept in events], 1)
+                       [[kind, k, facts, {'since': kept.get('since'), **({'stuck': True} if kept.get('stuck') else {})}]
+                        for kind, k, facts, kept in events], 1)
     folded = [m for m in outbox[1:] if _batch_has_events(outbox[1:], m.get('batch'))]
     if fold and len({m.get('batch') for m in folded}) > 1:
         events = _merge([e for m in folded for e in m.get('events') or []])
@@ -598,7 +682,8 @@ def hold(cfg, world, state, failed, judged, now, say):
     out = {}
     for k, facts in failed.items():
         h = held.get(k)
-        if seconds <= 0 or k in state['units']:
+        if seconds <= 0 or k in state['units'] or facts.get('stuck'):
+            held.pop(k, None)
             out[k] = facts
         elif h is None and k in one_offs:
             out[k] = dict(facts, oneOffAt=one_offs.pop(k)[-1])
@@ -638,7 +723,7 @@ def still_running(cfg, world, state, failed, judged):
     line each run."""
     out = dict(failed)
     for k, kept in state['units'].items():
-        if k in failed or k.split(':', 1)[0] not in judged or allowed(cfg, k):
+        if k in failed or kept.get('stuck') or k.split(':', 1)[0] not in judged or allowed(cfg, k):
             continue
         if not ended_well(world, k, kept.get('seenAt', kept.get('alertedAt'))):
             out[k] = {'result': '', 'status': '', 'failedAt': kept.get('failedAt') or '', 'running': True}
@@ -648,7 +733,7 @@ def still_running(cfg, world, state, failed, judged):
 def _again(world, kept, facts, k):
     """`facts`, with again=True when the kept unit failed again after a run that ended well since a scan last saw
     it failed (it flapped between two scans): a new failure, not the same streak."""
-    if not kept or not facts.get('failedAt') or facts['failedAt'] == kept.get('failedAt'):
+    if not kept or facts.get('stuck') or not facts.get('failedAt') or facts['failedAt'] == kept.get('failedAt'):
         return facts
     scope, unit = k.split(':', 1)
     seen = kept.get('seenAt', kept.get('alertedAt'))
@@ -689,14 +774,18 @@ def status(cfg, world, say=print):
         say(f'one-off: {k} at {judge.when(times[-1])}: its next failure within {ONE_OFF_WINDOW // 3600} h is alerted '
             'at once')
     for k, u in sorted(state['units'].items()):
-        say(f'kept: {k} failing since {judge.when(u.get("since"))}, {u.get("alerts")} alert(s), last '
-            f'{judge.when(u.get("alertedAt"))}')
+        say(f'kept: {k} {"stuck" if u.get("stuck") else "failing"} since {judge.when(u.get("since"))}, '
+            f'{u.get("alerts")} alert(s), last {judge.when(u.get("alertedAt"))}')
     for m in state['outbox']:
         say(f'queued: {m["id"]} since {judge.when(m["queuedAt"])}, {m["tries"]} tries, {m["error"] or "not tried"}')
     failed, _, own, problems = read_failed(cfg, world, say)
     for why in problems:
         say(f'now: {why}')
-    say('now failed: ' + (', '.join(sorted(failed)) or 'none') + (f'; own failed runs: {", ".join(own)}' if own else ''))
+    stuck_now = sorted(k for k, f in failed.items() if f.get('stuck'))
+    failed_now = sorted(k for k, f in failed.items() if not f.get('stuck'))
+    say('now failed: ' + (', '.join(failed_now) or 'none')
+        + (f'; now stuck: {", ".join(stuck_now)}' if stuck_now else '')
+        + (f'; own failed runs: {", ".join(own)}' if own else ''))
     return 0
 
 
