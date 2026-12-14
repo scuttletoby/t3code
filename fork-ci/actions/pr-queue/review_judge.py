@@ -1149,10 +1149,44 @@ def said_none(body):
 
 
 def round_marker(name):
-    """The highest round marker (`r3`) among the words of a lens name after its first, or 0. Markdown emphasis or
-    backticks around the marker are stripped first (`data **r3**` is round 3), and the name is folded (`r３`)."""
-    words = [w.strip('*_`') for w in fold(name).lower().split()[1:]]
-    return max((int(m.group(1)) for w in words for m in [ROUND_RE.fullmatch(w)] if m), default=0)
+    """The highest round marker (`r3`, `-r3`, `_r3`) in a lens name, or 0: any word after the first that is `rN`, plus
+    any trailing `-rN`/`_rN` suffix lens_key strips (before trailing `rN`/`lens`/`re-check` words). Markdown emphasis
+    or backticks around the marker are stripped first (`data **r3**`, `**code-r3**`), and the name is folded (`r３`)."""
+    words = [w.strip('*_`') for w in fold(name).lower().split()]
+    lo = 0
+    while lo < len(words) and not words[lo]:
+        lo += 1
+    words = words[lo:]
+    most = max((int(m.group(1)) for w in words[1:] for m in [ROUND_RE.fullmatch(w)] if m), default=0)
+    hi = len(words)
+    while hi > 0:
+        w = words[hi - 1]
+        end = len(w)
+        while end > 0:
+            if w[end - 1] in '*_`':
+                end -= 1
+                continue
+            j = end
+            while j > 0 and w[j - 1].isdecimal():
+                j -= 1
+            if j < end and j >= 2 and w[j - 1] == 'r' and w[j - 2] in '-_' and (hi >= 2 or j > 2):
+                if end - j <= 9:
+                    most = max(most, int(w[j:end]))
+                end = j - 2
+                continue
+            break
+        w = w[:end]
+        if not w:
+            hi -= 1
+            continue
+        if hi >= 2 and re.fullmatch(r'r\d+|lens|re-?check', w):
+            m = ROUND_RE.fullmatch(w)
+            if m:
+                most = max(most, int(m.group(1)))
+            hi -= 1
+            continue
+        break
+    return most
 
 
 def review_round(history, change_of=None):
