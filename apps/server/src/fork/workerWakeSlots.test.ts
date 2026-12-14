@@ -18,9 +18,11 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -973,6 +975,97 @@ describe("a route's messages: held until a slot frees, each outcome told apart",
       assert.deepStrictEqual(names(state.disk), ["d1"]);
     }).pipe(Effect.provide(logsOf(world)));
   });
+
+  it.effect(
+    "interrupting a direct slots.retry propagates instead of backing off via tryLater",
+    () => {
+      const world = newWorld(0);
+      return Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const slots = yield* WorkerWakeSlots.makeWorkerWakeSlots({
+          orchestrator: {
+            dispatch: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined);
+                return yield* Effect.never;
+              }),
+          },
+          gate: Option.some(yield* SlotGate.SlotGate.pipe(Effect.provide(gateOf(world)))),
+          threadOf: () => Effect.succeed({ instanceId: ProviderInstanceId.make("claudeAgent") }),
+          questionOpen: () => Effect.succeed(true),
+          compactionDue: () => Effect.succeed(false),
+          holds: () => true,
+          kind: "notify message",
+          store: {
+            load: Effect.succeed([]),
+            save: () => Effect.void,
+          },
+        });
+        assert.strictEqual((yield* slots.send(message("d1"))).type, "held");
+        world.free = 99;
+        const fiber = yield* Effect.forkChild(slots.retry);
+        yield* Deferred.await(started);
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* Fiber.await(fiber);
+        assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+        assert.deepStrictEqual(names(slots.held()), ["d1"]);
+        assert.isFalse(world.logs.some((log) => log.includes("tried again later")));
+      }).pipe(Effect.provide(logsOf(world)));
+    },
+  );
+
+  it.effect(
+    "interrupting a direct slots.retry after an earlier delete still saves the removal on the next pass",
+    () => {
+      const world = newWorld(0);
+      return Effect.gen(function* () {
+        let disk: ReadonlyArray<Message> = [];
+        const startedSecond = yield* Deferred.make<void>();
+        const slots = yield* WorkerWakeSlots.makeWorkerWakeSlots({
+          orchestrator: {
+            dispatch: (command: OrchestrationV2ServerCommand) => {
+              if (command.type === "message.dispatch" && command.commandId === "notify:d1") {
+                world.sent.push(command);
+                return Effect.succeed({ sequence: world.sent.length, storedEvents: [] });
+              }
+              return Effect.gen(function* () {
+                yield* Deferred.succeed(startedSecond, undefined);
+                return yield* Effect.never;
+              });
+            },
+          },
+          gate: Option.some(yield* SlotGate.SlotGate.pipe(Effect.provide(gateOf(world)))),
+          threadOf: () => Effect.succeed({ instanceId: ProviderInstanceId.make("claudeAgent") }),
+          questionOpen: () => Effect.succeed(true),
+          compactionDue: () => Effect.succeed(false),
+          holds: () => true,
+          kind: "notify message",
+          store: {
+            load: Effect.sync(() => disk),
+            save: (messages) =>
+              Effect.sync(() => {
+                disk = messages;
+              }),
+          },
+        });
+        assert.strictEqual((yield* slots.send(message("d1"))).type, "held");
+        assert.strictEqual((yield* slots.send(message("d2"))).type, "held");
+        assert.deepStrictEqual(names(disk), ["d1", "d2"]);
+        world.free = 99;
+        const fiber = yield* Effect.forkChild(slots.retry);
+        yield* Deferred.await(startedSecond);
+        yield* Fiber.interrupt(fiber);
+        const exit = yield* Fiber.await(fiber);
+        assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+        assert.deepStrictEqual(names(world.sent), ["d1"]);
+        assert.deepStrictEqual(names(slots.held()), ["d2"]);
+        // Next pass with no free slot changes nothing in memory, yet flushes the earlier deletion.
+        world.free = 0;
+        yield* slots.retry;
+        assert.deepStrictEqual(names(disk), ["d2"]);
+      }).pipe(Effect.provide(logsOf(world)));
+    },
+  );
 });
 
 /**
