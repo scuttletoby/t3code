@@ -1207,59 +1207,35 @@ def opens_round(entry):
 
 def fix_rounds(history, change_of=None):
     """(rounds, reads). reads: how many different changes the lens headers read. rounds: how many of those reads are fix
-    rounds (issue #100): the first read, and each later one whose round before had a blocker or major (opens_round),
-    walked in chronological order. A round marker (`r3`) sets a floor at that point in the history, so a later clean
-    read never drops below it and a later fix after a marked finding advances past it. A no-sha report counts no read of
-    its own, but its round marker sets a floor and its open or unknown findings open a fix round for the next change.
+    rounds (issue #100): the first read, and each later new change after a report with a blocker or major (opens_round),
+    walked in one chronological pass. A round marker (`r3`) raises the floor at its chronological position (never
+    back-propagated to an earlier read of the same change), so a later clean read never drops below it and a later fix
+    after a marked finding advances past it. A no-sha report counts no read of its own, but its round marker sets a
+    floor at that point and its open or unknown findings open a fix round for the next new change.
     history: [(lens name, sha or None) or (lens name, sha or None, body or None)] of every lens header that counts
     (lens.Review.round_history), in chronological (when, index) order, old, edited and hidden ones too, a short sha
     too. change_of(sha): what the pull request changes at that commit (head_check.own_change: the diff from its merge
     base with the base, so a commit that only merges the base in, or another lens's read of the same change, is the same
-    round); without it each different sha is one. A round's reads are ordered by its first read. (0, 0): no lens header
-    yet."""
+    round); without it each different sha is one. (0, 0): no lens header yet."""
     change_of = change_of or (lambda sha: sha)
-    opens = {}          # each read change, in first-read order: whether it opens a fix round
-    marked = {}         # each read change: highest round marker seen on it
-    before_open = {}    # each read change: a no-sha entry before its first read opened a fix round
-    before_marker = {}  # each read change: highest round marker on a no-sha entry before its first read
-    pending_open = False
-    pending_marker = 0
+    seen = set()
+    r, open_now = 0, False
     for entry in history:
         m = round_marker(entry[0])
         if entry[1]:
             change = change_of(entry[1].lower())
-            if change not in opens:
-                opens[change] = False
-                marked[change] = 0
-                before_open[change] = pending_open
-                before_marker[change] = pending_marker
-                pending_open = False
-                pending_marker = 0
-            opens[change] = opens[change] or opens_round(entry)
-            if m > marked[change]:
-                marked[change] = m
-        else:
-            if m > pending_marker:
-                pending_marker = m
-            if opens_round(entry):
-                pending_open = True
-    r, prev_opens = 0, False
-    for i, change in enumerate(opens):
-        if i == 0:
-            r = max(1, before_marker[change]) + (1 if before_open[change] else 0)
-        else:
-            if prev_opens:
-                r += 1
-            if before_marker[change] > r:
-                r = before_marker[change] + (1 if before_open[change] else 0)
-            elif before_open[change] and not prev_opens:
-                r += 1
-        if marked[change] > r:
-            r = marked[change]
-        prev_opens = opens[change]
-    if pending_marker > r:
-        r = pending_marker
-    return r, len(opens)
+            if change not in seen:
+                if not seen:
+                    r = max(r, 1)
+                if open_now:
+                    r += 1
+                    open_now = False
+                seen.add(change)
+        if m > r:
+            r = m
+        if opens_round(entry):
+            open_now = True
+    return r, len(seen)
 
 
 # How judge_rounds reads each lens's newest entry (head_check.review_rounds says which one it is):

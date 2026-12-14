@@ -771,14 +771,14 @@ class Review:
 
     def not_lens_reports(self, pr):
         """[(where, why)] of the counted posts that look like a lens report but carry no lens marker and hold no open
-        finding (report_problem), in list order: no lens report, so neither a read nor a block; the head check names
-        each in its summary."""
+        finding (report_problem), in chronological (when, index) order: no lens report, so neither a read nor a block;
+        the head check names each in its summary."""
         return self.scan_posts(pr)[2]
 
     def unmarked_held(self, pr):
         """[(where, why)] of the counted posts without the lens marker that block because they hold an open finding
-        (report_problem), in list order: each is also a NO_HEADER entry of lens_scan. The head check puts the fix
-        (REPOST) first in its reason when there is one."""
+        (report_problem), in chronological (when, index) order: each is also a NO_HEADER entry of lens_scan. The head
+        check puts the fix (REPOST) first in its reason when there is one."""
         return self.scan_posts(pr)[3]
 
     def round_history(self, pr):

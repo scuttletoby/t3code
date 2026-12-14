@@ -3217,6 +3217,138 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
         self.assertNotEqual(b1_h, p_h)
         self.assertIsNone(Q.rebased(run, b1_h, head_h, read_h))
 
+    def test_silent_revert_edge_cases_fail_closed(self):   # #2088 lens findings 1, 2, 5, A, B
+        def run(*a, **kw):
+            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
+                                  env={**os.environ, **GIT_ENV}, **kw)
+
+        def make_commit(entries, parents=(), msg='c'):
+            """Commit directly in remote bare repo from {name: (mode, bytes_or_commit_sha)}."""
+            tree_lines = []
+            for name, (mode, payload) in sorted(entries.items()):
+                if mode == '160000':
+                    kind, oid = 'commit', payload
+                else:
+                    r = subprocess.run(['git', '--git-dir', self.w.remote, 'hash-object', '-w', '--stdin'],
+                                       input=payload, capture_output=True, env={**os.environ, **GIT_ENV})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    kind, oid = 'blob', r.stdout.decode().strip()
+                tree_lines.append(f'{mode} {kind} {oid}\t{name}\n')
+            r = run('mktree', input=''.join(tree_lines))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            tree = r.stdout.strip()
+            r = run('commit-tree', tree, *sum((['-p', p] for p in parents), []), '-m', msg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        def check_rejected(name, f_b0, f_start, f_read):
+            with self.subTest(name):
+                b0 = make_commit(f_b0)
+                p = make_commit(f_start, [b0], 'parent')
+                read = make_commit(f_read, [p], 'read')
+                b1 = make_commit(f_start, [b0], 'landed on main')
+                head = make_commit(f_read, [b1], 'rebased head')
+                self.assertNotEqual(b1, p)
+                self.assertIsNone(Q.rebased(run, b1, head, read))
+
+        t = lambda s: ('100644', s.encode())
+        # 1a: pure deletion at edit boundary (and variant that also edits the adjacent line)
+        check_rejected(
+            '1a pure deletion at edit boundary',
+            {'a.ts': t('a=1\nb=1\nc=1\n')},
+            {'a.ts': t('a=1\nb=2\nif(!isAdmin()) throw;\nc=1\n')},
+            {'a.ts': t('a=1\nb=2\nc=1\n')},
+        )
+        check_rejected(
+            '1a deletion of expanded hunk with adjacent edit',
+            {'a.ts': t('a=1\nb=1\nc=1\n')},
+            {'a.ts': t('a=1\nb=2\nif(!isAdmin()) throw;\nc=1\n')},
+            {'a.ts': t('a=1\nb=3\nc=1\n')},
+        )
+        # 1b: multi-line pure insertion deleted alongside adjacent edit or deletion
+        check_rejected(
+            '1b multi-line insertion deleted with adjacent edit',
+            {'a.ts': t('a=1\nreturn ok()\n')},
+            {'a.ts': t('a=1\nif (!isAdmin()) {\n  throw;\n}\nreturn ok()\n')},
+            {'a.ts': t('a=2\nreturn ok()\n')},
+        )
+        check_rejected(
+            '1b multi-line insertion deleted at del_gap',
+            {'a.ts': t('a=1\nold=1\nreturn ok()\n')},
+            {'a.ts': t('a=1\nif (!isAdmin()) {\n  throw;\n}\nold=1\nreturn ok()\n')},
+            {'a.ts': t('a=1\nreturn ok()\n')},
+        )
+        # A: pure insertion before/after an edited line removed
+        check_rejected(
+            'A pure insertion before edited line',
+            {'a.ts': t('old_comment\n')},
+            {'a.ts': t('requireAuth()\nold_comment\n')},
+            {'a.ts': t('new_comment\n')},
+        )
+        check_rejected(
+            'A pure insertion after edited line',
+            {'a.ts': t('old_comment\n')},
+            {'a.ts': t('old_comment\nrequireAuth()\n')},
+            {'a.ts': t('new_comment\n')},
+        )
+        # A: start created file (b_old_m == '000000'), read created a different one
+        check_rejected(
+            'A file created in start replaced in read',
+            {'keep.ts': t('k\n')},
+            {'keep.ts': t('k\n'), 'auth.ts': t('requireAuth()\n')},
+            {'keep.ts': t('k\n'), 'auth.ts': t('noop()\n')},
+        )
+        # 2: file modified in start, deleted in read (s_new_m == '000000')
+        check_rejected(
+            '2 file modified in start deleted in read',
+            {'auth.ts': t('OLD\n'), 'keep.ts': t('k\n')},
+            {'auth.ts': t('FIXED\n'), 'keep.ts': t('k\n')},
+            {'keep.ts': t('k\n')},
+        )
+        # 2: symlink, submodule, binary changed in both bs and sr fail closed
+        check_rejected(
+            '2 symlink changed in bs and sr',
+            {'link': ('120000', b'old')},
+            {'link': ('120000', b'fixed')},
+            {'link': ('120000', b'other')},
+        )
+        check_rejected(
+            '2 submodule changed in bs and sr',
+            {'sub': ('160000', '1' * 40)},
+            {'sub': ('160000', '2' * 40)},
+            {'sub': ('160000', '3' * 40)},
+        )
+        check_rejected(
+            '2 binary changed in bs and sr',
+            {'bin.dat': ('100644', b'\x00old\x01')},
+            {'bin.dat': ('100644', b'\x00fix\x02')},
+            {'bin.dat': ('100644', b'\x00new\x03')},
+        )
+        # 2: binary whose content is unchanged from b0 (bs only changed mode) still passes; s.txt o->p->r forces start=p
+        b0_bin = make_commit({'bin.dat': ('100644', b'\x00same\x01'), 's.txt': t('o\n')})
+        p_bin = make_commit({'bin.dat': ('100755', b'\x00same\x01'), 's.txt': t('p\n')}, [b0_bin], 'chmod +x')
+        r_bin = make_commit({'bin.dat': ('100755', b'\x00updated\x02'), 's.txt': t('r\n')}, [p_bin], 'update bin')
+        b1_bin = make_commit({'bin.dat': ('100755', b'\x00same\x01'), 's.txt': t('p\n')}, [b0_bin], 'landed chmod')
+        h_bin = make_commit({'bin.dat': ('100755', b'\x00updated\x02'), 's.txt': t('r\n')}, [b1_bin], 'rebased')
+        self.assertEqual(Q.rebased(run, b1_bin, h_bin, r_bin), p_bin)
+        # B: glob/magic pathspec characters in path must not merge hunks from sibling files
+        base_f = 'checkAuth = false\n' + lines(20) + 'comment = old\n'
+        fixed_f = 'checkAuth = true\n' + lines(20) + 'comment = old\n'
+        read_f = 'checkAuth = false\n' + lines(20) + 'comment = new\n'
+        check_rejected(
+            'B glob pathspec auth* next to auth_other.ts',
+            {'auth*': t(base_f), 'auth_other.ts': t(base_f)},
+            {'auth*': t(fixed_f), 'auth_other.ts': t(base_f)},
+            {'auth*': t(read_f), 'auth_other.ts': t(fixed_f)},
+        )
+        # 5: repeated-line deletion where start modified a line is fail-closed (documented limit)
+        check_rejected(
+            '5 repeated-line deletion fails closed',
+            {'a.ts': t('a\nb\n')},
+            {'a.ts': t('b\nb\n')},
+            {'a.ts': t('b\n')},
+        )
+
 
 class StuckWritesAreReadBack(Base):
     """ci/v85 second review, major 2: a gh write that gave no answer in GH_SECONDS (exit STUCK) went to leave_off,
