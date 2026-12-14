@@ -28,9 +28,9 @@ def step(state, failed, judged_scopes, now, remind_seconds, allowed):
     units, events = dict(state['units']), []
     for k, facts in sorted(failed.items()):
         kept = units.get(k)
-        if kept is None or facts.get('again'):
+        if kept is None or facts.get('again') or bool(kept.get('stuck')) != bool(facts.get('stuck')):
             units[k] = {'since': now, 'failedAt': facts.get('failedAt') or '', 'alertedAt': now, 'alerts': 1,
-                        'seenAt': now}
+                        'seenAt': now, **({'stuck': True} if facts.get('stuck') else {})}
             events.append(('failed', k, facts, units[k]))
             continue
         kept = dict(kept, failedAt=facts.get('failedAt') or kept.get('failedAt') or '', seenAt=now)
@@ -71,8 +71,16 @@ def look(scope, unit):
 def block(kind, k, facts, kept, now, lines=True):
     scope, unit = k.split(':', 1)
     if kind == 'recovered':
-        return (f'- {scope} unit {unit} recovered: no longer failed (failed from {when(kept.get("since"))}, '
+        what = 'stuck' if kept.get('stuck') else 'failed'
+        return (f'- {scope} unit {unit} recovered: no longer {what} ({what} from {when(kept.get("since"))}, '
                 f'{span(now - kept.get("since", now))}).')
+    if facts.get('stuck'):
+        trg = f'; triggers {facts["unit"]} ({facts.get("unitState") or "?"})' if facts.get('unit') else ''
+        since = f' since {facts["failedAt"]}' if facts.get('failedAt') else ''
+        head = (f'- {scope} unit {unit} STUCK (active/elapsed, no next run{trg}){since}.' if kind == 'failed' else
+                f'- {scope} unit {unit} STILL STUCK (active/elapsed, no next run{trg}), stuck since '
+                f'{when(kept.get("since"))} ({span(now - kept.get("since", now))}).')
+        return f'{head}\n  Look: {look(scope, unit)}'
     what = f'{facts.get("result") or "failed"}, exit status {facts.get("status") or "?"}'
     again = ' again, after a run that ended well' if facts.get('again') else ''
     if facts.get('noGoodRun'):
@@ -95,12 +103,18 @@ def block(kind, k, facts, kept, now, lines=True):
 
 
 def _names(events):
-    """'failed: a.service, system:b.service; recovered: c.service': every unit, by kind (user units bare)."""
+    """'failed: a.service, system:b.service; stuck: t.timer; recovered: c.service': every unit, by kind (user units
+    bare)."""
+    buckets = (('failed', 'failed', False), ('failed', 'stuck', True),
+               ('reminder', 'still failed', False), ('reminder', 'still stuck', True),
+               ('recovered', 'recovered', None))
     groups = []
-    for kind in KINDS:
-        names = [k.split(':', 1)[1] if k.startswith('user:') else k for e_kind, k, *_ in events if e_kind == kind]
+    for kind, label, is_stuck in buckets:
+        names = [k.split(':', 1)[1] if k.startswith('user:') else k
+                 for e_kind, k, facts, *_ in events
+                 if e_kind == kind and (is_stuck is None or bool(facts.get('stuck')) is is_stuck)]
         if names:
-            groups.append(f'{"still failed" if kind == "reminder" else kind}: {", ".join(names)}')
+            groups.append(f'{label}: {", ".join(names)}')
     return '; '.join(groups)
 
 
@@ -122,15 +136,28 @@ def message(events, machine, now, remind_hours, limit, waited=None):
     the later units are named on one "+N more" line; when even the names do not fit one text, they go on in more
     texts. Every unit is named."""
     events = sorted(events, key=lambda e: KINDS.index(e[0]))
-    n_failed = sum(1 for e in events if e[0] != 'recovered')
+    n_stuck = sum(1 for e in events if e[0] != 'recovered' and e[2].get('stuck'))
+    n_failed = sum(1 for e in events if e[0] != 'recovered' and not e[2].get('stuck'))
+    n_alerts = n_failed + n_stuck
     lead = f'[unit-watch] {machine}: '
     if waited:
         lead += (f'{waited[0]} messages waited while T3 could not take them (the first from {when(waited[1])}); '
                  'here they are as one (each one\'s whole text is in the journal of unit-watch@*). ')
-    head = lead + (f'{n_failed} systemd unit{"s" if n_failed != 1 else ""} failed. Find out why and fix it (or '
-                   'allowlist a unit that fails on purpose).' if n_failed else 'units recovered.')
-    foot = (f'\n(One alert per failure, a reminder every {remind_hours} h while it stays failed. A recovery alone sends '
-            'nothing.)' if n_failed else '')
+    if n_failed and n_stuck:
+        summary = (f'{n_failed} systemd unit{"s" if n_failed != 1 else ""} failed, '
+                   f'{n_stuck} timer{"s" if n_stuck != 1 else ""} stuck. Find out why and fix it (or allowlist a '
+                   'unit that is like that on purpose).')
+    elif n_stuck:
+        summary = (f'{n_stuck} systemd timer{"s" if n_stuck != 1 else ""} stuck (no next run). Find out why and fix '
+                   'it (or allowlist a timer that is one-shot on purpose).')
+    elif n_failed:
+        summary = (f'{n_failed} systemd unit{"s" if n_failed != 1 else ""} failed. Find out why and fix it (or '
+                   'allowlist a unit that fails on purpose).')
+    else:
+        summary = 'units recovered.'
+    head = lead + summary
+    foot = (f'\n(One alert per {"streak" if n_stuck else "failure"}, a reminder every {remind_hours} h while it stays '
+            f'{"so" if n_stuck else "failed"}. A recovery alone sends nothing.)' if n_alerts else '')
     full = [block(*e, now) for e in events]
     bare = [block(*e, now, lines=False) for e in events]
 
