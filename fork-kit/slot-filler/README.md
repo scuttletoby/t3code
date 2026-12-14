@@ -1413,7 +1413,7 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   pushed. Any failed check: nothing is pushed, the branch is left, the record says `refused: <why>`, and the
   parent thread is woken and a "## Rebase" comment says so (once per head and kind). A head with no tagged commit
   whose commits over main are not its commits since its fork point (main already has some of them through another
-  merge: a criss-cross) is refused the same way before any replay (never merged, never a "merge main" brief).
+  merge: a criss-cross) is refused the same way before any replay (never merged, never queued for replay).
   Git runs without the host's global and system config (only its credential helpers and name and email are
   passed on, includes followed, read in an empty folder outside any repository so an `includeIf` never depends on
   where the tool was started, and `user.useConfigOnly`) and without ANY of the caller's `GIT_*` variables (every
