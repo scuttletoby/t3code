@@ -6,6 +6,7 @@ to a stand-in that writes it down.
 import contextlib, io, os, plistlib, shutil, subprocess, tempfile, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 loader = SourceFileLoader('user_install', os.path.join(KIT, 'bin', 'checkout-cleanup-user-install'))
@@ -43,6 +44,7 @@ class Install(unittest.TestCase):
                                ('darwin', ('Library', 'LaunchAgents', 'fork-kit.checkout-cleanup.plist')),
                                ('win32', None)):
             with self.subTest(platform):
+                self.calls.clear()
                 self.install(platform)
                 self.install(platform)      # again: the same files, no error
                 if platform == 'linux':
@@ -60,12 +62,25 @@ class Install(unittest.TestCase):
                     tool.uninstall(self.home, platform, self.run_command)
                 self.assertFalse(os.path.exists(self.copy))
                 self.assertFalse(name and os.path.exists(os.path.join(self.home, *name)))
+                if platform == 'linux':
+                    self.assertEqual(self.calls[-1], ['systemctl', '--user', 'daemon-reload'])
 
     def test_settings_the_tool_refuses_install_nothing(self):
         self.dry = 2
         with self.assertRaisesRegex(tool.Refused, 'bad settings'):
             self.install('linux')
         self.assertFalse(os.path.exists(self.home))
+
+    def test_tilde_config_and_darwin_job_without_getuid(self):
+        with mock.patch.dict(os.environ, {'HOME': self.home}), contextlib.redirect_stdout(io.StringIO()):
+            tool.install('~/m.json', self.home, 'linux', self.run_command, '/opt/x:/bin')
+        self.assertIn(os.path.join(self.home, 'm.json'), self.calls[0])
+        with mock.patch.object(tool, 'os', mock.Mock(wraps=os, getuid=None)) as fake_os:
+            del fake_os.getuid
+            files, start, stop = tool.job('darwin', self.home, ['python'], '/bin')
+        self.assertEqual(len(files), 1)
+        self.assertEqual(start[0][2], 'gui/0')
+        self.assertEqual(stop[0][2], f'gui/0/{tool.LABEL}')
 
 
 if __name__ == '__main__':
