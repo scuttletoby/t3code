@@ -8,6 +8,8 @@ import { ReviewPlanError, type ReviewBlock, type ReviewPlan } from "./plan.ts";
 import { byCodePoint, digitValue, repr, split, stripChars } from "./pyText.ts";
 
 const ROUND_RE = /^r(\p{Nd}{1,9})$/u;
+const MARKER_RE = /^(?:r\p{Nd}+|lens|re-?check)$/u;
+const DECIMAL = /^\p{Nd}$/u;
 
 /** How each lens's newest entry is read (the gate's head_check.review_rounds says which one it is). */
 export const REPORT = "report";
@@ -25,12 +27,53 @@ export type EntryHow =
   | typeof CLEARED
   | typeof NOT_JUDGED;
 
-/** The highest round marker (`r3`, also `**r3**` or `r３`) among a lens name's words after its first, or 0. */
+/** The highest round marker (`r3`, `-r3`, `_r3`, also `**r3**` or `r３`) in a lens name, or 0. */
 export function roundMarker(name: string): number {
+  const words = split(fold(name).toLowerCase()).map((w) => stripChars(w, "*_`"));
   let most = 0;
-  for (const word of split(fold(name).toLowerCase()).slice(1)) {
-    const m = ROUND_RE.exec(stripChars(word, "*_`"));
+  for (const word of words.slice(1)) {
+    const m = ROUND_RE.exec(word);
     if (m) most = Math.max(most, Number(Array.from(m[1]!, digitValue).join("")));
+  }
+  let hi = words.length;
+  while (hi > 0) {
+    const chars = Array.from(words[hi - 1]!);
+    let end = chars.length;
+    while (end > 0) {
+      const ch = chars[end - 1]!;
+      if (ch === "*" || ch === "_" || ch === "`") {
+        end--;
+        continue;
+      }
+      let j = end;
+      while (j > 0 && DECIMAL.test(chars[j - 1]!)) j--;
+      if (
+        j < end &&
+        j >= 2 &&
+        chars[j - 1] === "r" &&
+        (chars[j - 2] === "-" || chars[j - 2] === "_") &&
+        (hi >= 2 || j > 2)
+      ) {
+        if (end - j <= 9) {
+          most = Math.max(most, Number(chars.slice(j, end).map(digitValue).join("")));
+        }
+        end = j - 2;
+        continue;
+      }
+      break;
+    }
+    const w = end === chars.length ? words[hi - 1]! : chars.slice(0, end).join("");
+    if (!w) {
+      hi--;
+      continue;
+    }
+    if (hi >= 2 && MARKER_RE.test(w)) {
+      const m = ROUND_RE.exec(w);
+      if (m) most = Math.max(most, Number(Array.from(m[1]!, digitValue).join("")));
+      hi--;
+      continue;
+    }
+    break;
   }
   return most;
 }

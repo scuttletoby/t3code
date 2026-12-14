@@ -3874,6 +3874,25 @@
       }
     },
     {
+      "name": "a deleted older round still counts by a hyphenated round marker",
+      "config": "basic",
+      "history": [["code-r3", "cccccccccccccccccccccccccccccccccccccccc"]],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code-r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": true,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 3 of 4, approach lens approach required from round 3; no blocker or major open"
+      }
+    },
+    {
       "name": "reads of one change are one round",
       "config": "basic",
       "history": [
@@ -5662,6 +5681,31 @@
       "expect": {
         "reads": {
           "code": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        "again": [],
+        "passes": true
+      }
+    },
+    {
+      "name": "hyphenated round markers (code-r3, code-r4) count as rounds of code and clear earlier findings",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        },
+        {
+          "body": "lens: code-r3 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: still races on retry"
+        },
+        {
+          "body": "lens: code-r4 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        }
+      ],
+      "head": "cccccccccccccccccccccccccccccccccccccccc",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "cccccccccccccccccccccccccccccccccccccccc"
         },
         "again": [],
         "passes": true

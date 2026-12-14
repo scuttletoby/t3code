@@ -668,6 +668,20 @@ class ProjectRules(unittest.TestCase):
         self.assertEqual((reviewed, sha), (True, None))
         self.assertIn('did not all read one head', why)
 
+    def test_hyphen_and_underscore_round_markers_share_one_lens_key(self):
+        for name, want in (('code-r3', 'code'), ('code-r4', 'code'), ('code_r3', 'code'),
+                           ('merge-path-r2', 'merge-path'), ('data-integrity DI-1-r2', 'data-integrity di-1'),
+                           ('code-r3-r4', 'code'), ('code-r3 re-check', 'code'), ('code -r3', 'code'),
+                           ('**code-r3**', 'code'), ('di-1', 'di-1'), ('data-2', 'data-2'),
+                           ('merge-path', 'merge-path'), ('r4', 'r4'), ('-r3', '-r3'),
+                           ('code-r', 'code-r'), ('code-r3a', 'code-r3a'), ('code-r3-extra', 'code-r3-extra')):
+            self.assertEqual(lens.lens_key(name), want, name)
+        p = pr(post(f'lens: code · reviewer: x · read at: {SHA_A}', when='2026-01-01T00:00:00Z'),
+               post(f'lens: code-r3 · reviewer: x · read at: {SHA_B}', when='2026-01-02T00:00:00Z'),
+               post(f'lens: code-r4 · reviewer: x · read at: {SHA_C}', when='2026-01-03T00:00:00Z'),
+               head=SHA_C, commits=(SHA_A, SHA_B, SHA_C))
+        self.assertEqual(SOURCE.reviewed_head(p), (True, SHA_C, 'every lens read it'))
+
 
 class WhoCounts(unittest.TestCase):
     """Only posts GitHub records as written by a configured lens association, shown and never edited, are reads."""
@@ -735,7 +749,7 @@ class WhoCounts(unittest.TestCase):
         shapes = ('lens: a' + ' ' * 65536 + 'b',                                   # FIELD_RE: one blank run per start
                   f'lens: a · read at: {SHA_A}\nread at' + ' ' * 65536 + 'x',      # READ_AT_RE: \\s*:?\\s* split a run
                   f'lens: a · read at: {SHA_A}\nread at' + '\u00a0' * 65536 + 'x',
-                  'lens: a' + ' r1' * 21000, 'lens: a' + ' lens' * 13000)           # lens_key: one pass per marker
+                  'lens: a' + ' r1' * 21000, 'lens: a' + '-r1' * 21000, 'lens: a' + ' lens' * 13000)           # lens_key: one pass per marker
         for body in shapes:
             start = time.monotonic()
             self.head(post(body))

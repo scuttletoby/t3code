@@ -335,10 +335,28 @@ def opens_plain(line):
     return not re.match(r' {4}|\t|[ ]{0,3}(>|`{3}|~{3})', line)
 
 
+def _strip_word_tail(word, can_empty):
+    """Strip trailing Markdown emphasis (`*_``) and attached `-rN`/`_rN` round markers in one O(len) pass. When
+    can_empty is False (the only remaining word), never strip an attached marker down to an empty stem."""
+    end = len(word)
+    while end > 0:
+        if word[end - 1] in '*_`':
+            end -= 1
+            continue
+        j = end
+        while j > 0 and word[j - 1].isdecimal():
+            j -= 1
+        if j < end and j >= 2 and word[j - 1] == 'r' and word[j - 2] in '-_' and (can_empty or j > 2):
+            end = j - 2
+            continue
+        break
+    return word[:end]
+
+
 def lens_key(name):
     """One key per lens across rounds: the whole name, only case and whitespace normalised, minus a trailing round
-    marker (`r2`, `re-check`, `lens`) and Markdown emphasis around it. Everything else is the lens's identity:
-    'data-integrity (DI-1)' and 'data-integrity (DI-2)' are different lenses; 'data-integrity DI-1 r2' =
+    marker (`r2`, `-r2`, `_r2`, `re-check`, `lens`) and Markdown emphasis around it. Everything else is the lens's
+    identity: 'data-integrity (DI-1)' and 'data-integrity (DI-2)' are different lenses; 'data-integrity DI-1 r2' =
     'Data-integrity DI-1'."""
     # The old loop (join the words, strip `*_\`` from both ends, drop one trailing ` <marker>`, until nothing changes)
     # copied the whole name per pass: minutes for a 64 KB name of 13 K markers. The same steps on a word list, where a
@@ -355,7 +373,7 @@ def lens_key(name):
             return 'unnamed'
         before = (words[lo], words[hi - 1], hi)
         words[lo] = words[lo].lstrip('*_`')
-        words[hi - 1] = words[hi - 1].rstrip('*_`')
+        words[hi - 1] = _strip_word_tail(words[hi - 1], hi - lo >= 2)
         if hi - lo >= 2 and words[hi - 1] and re.fullmatch(r'r\d+|lens|re-?check', words[hi - 1]):
             hi -= 1
         if (words[lo], words[hi - 1], hi) == before:

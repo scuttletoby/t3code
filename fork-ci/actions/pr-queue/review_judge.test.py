@@ -881,6 +881,12 @@ class Rounds(unittest.TestCase):
         self.assertEqual(rj.round_marker('r2d2 lens'), 0)
         self.assertEqual(rj.round_marker('r9'), 0)   # a name's first word is its name, never a marker
         self.assertEqual(rj.round_marker('code r\uff13'), 3)   # folded
+        self.assertEqual(rj.round_marker('code-r3'), 3)
+        self.assertEqual(rj.round_marker('code_r4'), 4)
+        self.assertEqual(rj.round_marker('code-r3 re-check'), 3)
+        self.assertEqual(rj.round_marker('code-r\uff13'), 3)
+        self.assertEqual(rj.round_marker('-r3'), 0)
+        self.assertEqual(rj.round_marker('foo-r2 bar'), 0)
 
     def test_no_lens_comment_yet_is_round_zero_and_passes(self):   # empty state
         r = rounds([], {})

@@ -48,6 +48,7 @@ const FIELD_RE = new RegExp(
 );
 const READ_AT_RE = new RegExp(`${B}read[${WS}-]*at${B}${S}*(?::${S}*)?([0-9a-f]{7,40})${B}`, "iu");
 const MARKER = /^(?:r\p{Nd}+|lens|re-?check)$/u;
+const DECIMAL = /^\p{Nd}$/u;
 // lens_problem's patterns (lens.py): Python's re.I `[a-z]` also holds `İ` and `ı`.
 const DASHES = `${/\u2014/u.source}${/\u2013/u.source}`;
 const FIELD_START_RE = new RegExp(`^lens(?:${S}*[:${DASHES}]|=)${S}*([^\n]*)`, "iu");
@@ -154,7 +155,33 @@ function looksHeading(line: string): boolean {
 
 const opensPlain = (line: string) => !/^(?: {4}|\t| {0,3}(?:>|`{3}|~{3}))/u.test(line);
 
-/** One key per lens across rounds: the name lower-case, without a trailing round marker or emphasis. */
+function stripWordTail(word: string, canEmpty: boolean): string {
+  const chars = Array.from(word);
+  let end = chars.length;
+  while (end > 0) {
+    const ch = chars[end - 1]!;
+    if (ch === "*" || ch === "_" || ch === "`") {
+      end--;
+      continue;
+    }
+    let j = end;
+    while (j > 0 && DECIMAL.test(chars[j - 1]!)) j--;
+    if (
+      j < end &&
+      j >= 2 &&
+      chars[j - 1] === "r" &&
+      (chars[j - 2] === "-" || chars[j - 2] === "_") &&
+      (canEmpty || j > 2)
+    ) {
+      end = j - 2;
+      continue;
+    }
+    break;
+  }
+  return end === chars.length ? word : chars.slice(0, end).join("");
+}
+
+/** One key per lens across rounds: the name lower-case, without a trailing round marker (`r2`, `-r2`, `_r2`) or emphasis. */
 export function lensKey(name: string): string {
   pyUnicodeCheck(name);
   const words = split(name.toLowerCase());
@@ -166,7 +193,7 @@ export function lensKey(name: string): string {
     if (lo === hi) return "unnamed";
     const before = [words[lo], words[hi - 1], hi];
     words[lo] = stripChars(words[lo]!, "*_`", true, false);
-    words[hi - 1] = stripChars(words[hi - 1]!, "*_`", false, true);
+    words[hi - 1] = stripWordTail(words[hi - 1]!, hi - lo >= 2);
     if (hi - lo >= 2 && words[hi - 1] && MARKER.test(words[hi - 1]!)) hi--;
     if (words[lo] === before[0] && words[hi - 1] === before[1] && hi === before[2]) {
       return words.slice(lo, hi).filter(Boolean).join(" ") || "unnamed";
