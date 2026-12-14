@@ -214,6 +214,7 @@ class Base(unittest.TestCase):
         self.drafts = set()
         self.extra = []
         self.live = {}   # parentThreadId -> live taskIds (None: T3 cannot be asked)
+        self.children = {}  # parentThreadId -> [child dicts] (optional: overrides live_children when set)
         self.notes = []  # (text, requestId) of each note to the writers' parent thread
 
     def list_prs(self, heads=None):
@@ -235,7 +236,20 @@ class Base(unittest.TestCase):
 
         class Live(tool_cls or cu.Tool):
             def live_children(self, parent):
+                if parent in test.children:
+                    rows = test.children[parent]
+                    if rows is None:
+                        return None
+                    return {c.get('taskId') for c in rows
+                            if c.get('live', c.get('status') not in ('completed', 'failed', 'cancelled', 'interrupted'))}
                 return test.live.get(parent)
+
+            def children_by_task(self, parent):
+                if parent in test.children:
+                    rows = test.children[parent]
+                    return None if rows is None else {c['taskId']: c for c in rows if c.get('taskId')}
+                live = test.live.get(parent)
+                return None if live is None else {t: {'taskId': t, 'status': 'running', 'live': True} for t in live}
 
             def notify(self, text, request_id):
                 test.notes.append((text, request_id))
@@ -489,15 +503,113 @@ class CatchUp(Base):
                          (item_id, 'writer', 7, ['main'], 'thread-reviews'))
         with open(item['brief']) as f:
             brief = f.read()
-        self.assertIn('- u.txt\n', brief)
-        self.assertIn(f'--merge-base={self.repo.old_main}', brief)
-        self.assertNotIn('fork-ci-tests', brief)
-        # main was rewritten: ONE commit on main with a count check and a lease, never a merge of main.
-        self.assertIn('Do NOT merge main into the branch', brief)
-        self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief)
-        self.assertIn(f'--force-with-lease=refs/heads/pr2:{self.repo.pr_heads[2]}', brief)
-        self.assertNotIn('merge --no-ff', brief)
-        self.assertIn('- B\n', brief)   # its own commit, for the message
+        with self.subTest('linear-old-series-pr2'):
+            self.assertIn('- u.txt\n', brief)
+            self.assertIn(f'--merge-base={self.repo.old_main}', brief)
+            self.assertNotIn('fork-ci-tests', brief)
+            # Always replay onto origin/main with a count check, lease, and range-diff; never a merge of main.
+            self.assertIn('Do NOT merge main into the branch', brief)
+            self.assertIn(f'cherry-pick {self.repo.old_main}..{self.repo.pr_heads[2]}', brief)
+            self.assertIn('CHERRY_PICK_HEAD', brief)
+            self.assertIn('git diff --cached --check', brief)
+            self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief)
+            self.assertIn(f'--force-with-lease=refs/heads/pr2:{self.repo.pr_heads[2]}', brief)
+            self.assertIn('If the push is refused because pr2 moved, stop and report', brief)
+            self.assertIn(f'git range-diff {self.repo.old_main}..{self.repo.pr_heads[2]} origin/main..HEAD', brief)
+            self.assertNotIn('merge --no-ff', brief)
+            self.assertNotIn('Merge main into', brief)
+            self.assertNotIn('plain fast-forward', brief)
+            self.assertIn('- B\n', brief)   # its own commit, for the message
+
+        # Ordinary multi-commit linear conflict on current main (no old series carried): exact count + both subjects.
+        p6a = self.repo.commit({'app.txt': lines('a1', 'a2 pr6', *APP[2:])}, 'P6 part 1', parent=self.repo.new_main)
+        mine = self.repo.commit({'u.txt': lines('u1', 'u2', 'u3', 'u4 up', 'u5 pr6', 'u6 up', 'u7 up', *U0[7:])},
+                                'P conflict', parent=p6a)
+        main2 = self.repo.commit({'u.txt': lines('u1', 'u2', 'u3', 'u4 up', 'u5 main2', 'u6 up', 'u7 up', *U0[7:])},
+                                 'M conflict', parent=self.repo.new_main)
+        self.repo.g('push', '-q', 'origin', f'{main2}:refs/heads/main')
+        self.repo.push_pr(6, mine, 'pr6')
+        self.mergeable[6] = 'CONFLICTING'
+        self.run_tool(only_pr=6)
+        self.assertEqual(self.code, 0)
+        item6_id = self.item_id(6, mine)
+        with open(os.path.join(self.queue, f'{item6_id}.json')) as f:
+            item6 = json.load(f)
+        with open(item6['brief']) as f:
+            brief6 = f.read()
+        with self.subTest('linear-multi-commit-pr6'):
+            self.assertIn('- u.txt\n', brief6)
+            self.assertIn(f'--merge-base={self.repo.new_main}', brief6)
+            self.assertIn('Do NOT merge main into the branch', brief6)
+            self.assertIn(f'cherry-pick {self.repo.new_main}..{mine}', brief6)
+            self.assertIn('must equal 2 for cherry-pick', brief6)
+            self.assertIn('CHERRY_PICK_HEAD', brief6)
+            self.assertIn('git diff --cached --check', brief6)
+            self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief6)
+            self.assertIn(f'--force-with-lease=refs/heads/pr6:{mine}', brief6)
+            self.assertIn('If the push is refused because pr6 moved, stop and report', brief6)
+            self.assertIn(f'git range-diff {self.repo.new_main}..{mine} origin/main..HEAD', brief6)
+            self.assertNotIn('merge --no-ff', brief6)
+            self.assertNotIn('Merge main into', brief6)
+            self.assertNotIn('never rebase', brief6)
+            self.assertNotIn('plain fast-forward', brief6)
+            self.assertIn('- P6 part 1\n- P conflict\n', brief6)
+
+        # Ordinary PR with a merge commit in base..head: one-commit merge-tree only (no cherry-pick, no raw range-diff).
+        p7 = self.repo.commit({'app.txt': lines('a1', 'a2 pr7', *APP[2:])}, 'P7 own', parent=self.repo.new_main)
+        resolved7 = self.repo.commit({'app.txt': lines('a1', 'a2 pr7', *APP[2:])}, 'tree7', parent=main2)
+        m7 = self.repo.g('commit-tree', f'{resolved7}^{{tree}}', '-p', p7, '-p', main2, '-m', 'Merge main2 into pr7')
+        main3 = self.repo.commit({'app.txt': lines('a1', 'a2 main3', *APP[2:])}, 'M3 conflict', parent=main2)
+        self.repo.g('push', '-q', 'origin', f'{main3}:refs/heads/main')
+        self.repo.push_pr(7, m7, 'pr7')
+        self.mergeable[7] = 'CONFLICTING'
+        self.run_tool(only_pr=7)
+        self.assertEqual(self.code, 0)
+        item7_id = self.item_id(7, m7)
+        with open(os.path.join(self.queue, f'{item7_id}.json')) as f:
+            item7 = json.load(f)
+        with open(item7['brief']) as f:
+            brief7 = f.read()
+        with self.subTest('merge-history-pr7'):
+            self.assertIn('- app.txt\n', brief7)
+            self.assertIn(f'--merge-base={main2}', brief7)
+            self.assertNotIn('cherry-pick', brief7)
+            self.assertNotIn('git range-diff', brief7)
+            self.assertNotIn(f'{main2}..{m7}', brief7)
+            self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief7)
+            self.assertIn(f'--force-with-lease=refs/heads/pr7:{m7}', brief7)
+            self.assertIn(f'git diff --stat {main2} {m7}', brief7)
+            self.assertIn('git diff --stat origin/main HEAD', brief7)
+            self.assertIn('git diff --cached --check', brief7)
+            self.assertIn('- P7 own\n', brief7)
+
+        # Carried old-series PR that merged an older rewritten main: base..head spans old series + merge commit.
+        p8 = self.repo.commit({'app.txt': lines('a1', 'a2 pr8', *APP[2:])}, 'P8 old-series own',
+                              parent=self.repo.old_main)
+        resolved8 = self.repo.commit({'app.txt': lines('a1', 'a2 pr8', *APP[2:])}, 'tree8', parent=self.repo.new_main)
+        m8 = self.repo.g('commit-tree', f'{resolved8}^{{tree}}', '-p', p8, '-p', self.repo.new_main, '-m',
+                         'Merge new_main into pr8')
+        self.repo.push_pr(8, m8, 'pr8')
+        self.mergeable[8] = 'CONFLICTING'
+        self.run_tool(only_pr=8)
+        self.assertEqual(self.code, 0)
+        item8_id = self.item_id(8, m8)
+        with open(os.path.join(self.queue, f'{item8_id}.json')) as f:
+            item8 = json.load(f)
+        with open(item8['brief']) as f:
+            brief8 = f.read()
+        with self.subTest('carried-merge-history-pr8'):
+            self.assertIn('- app.txt\n', brief8)
+            self.assertIn(f'--merge-base={self.repo.new_main}', brief8)
+            self.assertNotIn('cherry-pick', brief8)
+            self.assertNotIn('git range-diff', brief8)
+            self.assertNotIn(f'{self.repo.new_main}..{m8}', brief8)
+            self.assertIn('test "$(git rev-list --count origin/main..HEAD)" = 1', brief8)
+            self.assertIn(f'--force-with-lease=refs/heads/pr8:{m8}', brief8)
+            self.assertIn(f'git diff --stat {self.repo.new_main} {m8}', brief8)
+            self.assertIn('git diff --stat origin/main HEAD', brief8)
+            self.assertIn('- P8 old-series own\n', brief8)
+            self.assertNotIn('fork series F1', brief8)
 
     def test_runs_again_does_nothing_and_asks_github_nothing(self):
         self.repo.catch_up()
@@ -1051,6 +1163,151 @@ class CatchUp(Base):
         self.run_tool()
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
 
+    def test_a_blocked_queued_item_does_not_count_as_a_working_writer(self):
+        # 1. Queued item next to a started record whose task completed (filler refuses it): not a working writer.
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'completed', 'live': False}]}
+        out = self.run_tool()
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+        blocked_lines = [line for line in out if '#1: queued w-rebase-1 is blocked' in line]
+        self.assertEqual(len(blocked_lines), 1, out)
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 2. Queued item refused in filler's notes.json (no started record): not a working writer.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        with open(os.path.join(self.state, 'notes.json'), 'w') as f:
+            json.dump({'item/w-rebase-1.json': 'refused w-rebase-1.json: brief missing; kept'}, f)
+        out = self.run_tool()
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+        blocked_lines = [line for line in out if '#1: queued w-rebase-1 is blocked' in line]
+        self.assertEqual(len(blocked_lines), 1, out)
+        self.assertIn('brief missing', blocked_lines[0])
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 3. Queued item next to a failed started record (filler will retry it): still counts as a queued writer.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'failed', 'live': False}]}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_retryable_after_live_retry_refusal_and_blocked_state_edge_cases(self):
+        # 1. Prior block named started/w-rebase-1.r2.json (was live); once .r2 fails, queued item is ready to retry
+        # and MUST count as a working writer (not stay stuck as blocked).
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.put('w-rebase-1.r2', {'id': 'w-rebase-1.r2', 'retryOf': 'w-rebase-1', 'kind': 'writer', 'pr': 1,
+                                   'taskId': 't2', 'parentThreadId': 'p'}, started=True)
+        mtime_ns = os.stat(qpath).st_mtime_ns
+        with open(os.path.join(self.state, 'blocked.json'), 'w') as f:
+            json.dump({'w-rebase-1.json': {
+                'mtimeNs': mtime_ns,
+                'why': 'started/w-rebase-1.r2.json exists (already started; task t2 is still live); use a new id',
+            }}, f)
+        with open(os.path.join(self.state, 'notes.json'), 'w') as f:
+            json.dump({'item/w-rebase-1.json': (
+                'refused w-rebase-1.json: started/w-rebase-1.r2.json exists (already started; task t2 is still live); '
+                'use a new id; kept'
+            )}, f)
+        self.children = {'p': [
+            {'taskId': 't1', 'status': 'failed', 'live': False},
+            {'taskId': 't2', 'status': 'failed', 'live': False},
+        ]}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertFalse(any('is blocked' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 2. T3 status-read error/timeout (children=None) on a started/ collision fails closed (counted as running).
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': None}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (started w-rebase-1' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 3. Running started task on a started/ collision counts as running (not blocked).
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'running', 'live': True}]}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (started w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 4. state/blocked.json with matching mtimeNs blocks; editing the queue file (new mtimeNs) unblocks it.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        mtime_ns = os.stat(qpath).st_mtime_ns
+        with open(os.path.join(self.state, 'blocked.json'), 'w') as f:
+            json.dump({'w-rebase-1.json': {'mtimeNs': mtime_ns, 'why': 'brief missing'}}, f)
+        out = self.run_tool()
+        self.assertTrue(any('#1: queued w-rebase-1 is blocked' in line for line in out), out)
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+        # Fresh catch-up with edited queue file (different mtimeNs) ignores stale blocked.json entry.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        mtime_ns = os.stat(qpath).st_mtime_ns
+        with open(os.path.join(self.state, 'blocked.json'), 'w') as f:
+            json.dump({'w-rebase-1.json': {'mtimeNs': mtime_ns - 10_000_000, 'why': 'brief missing'}}, f)
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 5. notes.json fallback (no blocked.json) unblocks when queue file mtime is newer than notes.json.
+        self.setUp()
+        self.repo.catch_up()
+        notes_path = os.path.join(self.state, 'notes.json')
+        with open(notes_path, 'w') as f:
+            json.dump({'item/w-rebase-1.json': 'refused w-rebase-1.json: brief missing; kept'}, f)
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        qpath = os.path.join(self.queue, 'w-rebase-1.json')
+        os.utime(notes_path, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(qpath, ns=(2_000_000_000, 2_000_000_000))
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_inflight_retry_marker_prevents_cancel(self):
+        self.repo.catch_up()
+        self.mergeable = {1: 'UNKNOWN', 2: 'CONFLICTING'}
+        self.run_tool()
+        first = self.ours(2)[0]
+        iid = first[:-5]
+        qpath = os.path.join(self.queue, first)
+        os.makedirs(os.path.join(self.state, 'inflight'), exist_ok=True)
+        with open(os.path.join(self.state, 'inflight', f'{iid}.r2.json'), 'w') as f:
+            json.dump({'item': {'id': f'{iid}.r2', 'retryOf': iid, 'kind': 'writer'}, 'from': qpath}, f)
+        moved = self.repo.commit({'app.txt': lines('a1 by B later', *APP[1:])}, 'B later',
+                                 parent=self.repo.pr_heads[2])
+        self.repo.push_pr(2, moved, branch='pr2')
+        out = self.run_tool()
+        self.assertEqual(self.ours(2), [first])
+        cdir = os.path.join(self.tmp, 'cancelled')
+        self.assertEqual(os.listdir(cdir) if os.path.isdir(cdir) else [], [])
+        self.assertTrue(any(f'{iid} is being started; left alone' in line for line in out), out)
+
     def test_new_head_while_writer_queued(self):
         self.repo.catch_up()
         self.mergeable = {1: 'UNKNOWN', 2: 'CONFLICTING'}
@@ -1376,6 +1633,8 @@ class CatchUp(Base):
         self.assertNotIn('read-tree', brief)
         self.assertIn('Do NOT merge main into the branch', brief)
         self.assertIn('git rev-list --count origin/main..HEAD', brief)
+        self.assertIn(f'git range-diff <old-base>..{pr} origin/main..HEAD', brief)
+        self.assertIn('If the push is refused because pr3 moved, stop and report', brief)
 
     def test_queued_item_dropped_once_the_pr_stops_conflicting_or_closes(self):
         for gone in ('MERGEABLE', 'closed'):
@@ -1537,8 +1796,8 @@ class CatchUp(Base):
 
     def test_commits_under_its_fork_point_are_refused_not_merged(self):
         """No tag involved, yet the head's commits over main are not its commits since the fork point (main merged
-        part of the branch, a criss-cross): refused with a note, never replayed as a merge nor queued with the
-        "merge main" brief, also when GitHub calls it MERGEABLE."""
+        part of the branch, a criss-cross): refused with a note, never replayed as a merge nor queued for replay,
+        also when GitHub calls it MERGEABLE."""
         r = self.repo
         r.catch_up()
         self.run_tool()
