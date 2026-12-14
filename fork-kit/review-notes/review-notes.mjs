@@ -508,7 +508,9 @@ function renderPage(result, report, evidence) {
   const cropFig = (crop, label) =>
     crop
       ? `<figcaption>${label} · ${crop.page.native} px` +
-        `${crop.page.percent === 100 ? "" : `<span class="scale"> · shown at ${crop.page.percent}%</span>`}` +
+        (crop.page.percent === 100
+          ? ""
+          : `<span class="scale"> · shown at ${crop.page.percent}%</span>`) +
         `<span class="fit"> · fit to width</span></figcaption>` +
         `<img class="crop${crop.page.percent > 100 ? " px" : ""}" src="${crop.page.src}" width="${crop.page.width}" height="${crop.page.height}" alt="">`
       : `<figcaption>${label}</figcaption><div class="slot">not shown</div>`;
