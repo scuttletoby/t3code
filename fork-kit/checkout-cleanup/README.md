@@ -41,7 +41,7 @@ The `checkout-cleanup` section of the [machine file](../common/README.md), or th
 | ------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `roots`       | required                                   | `[{ "path", "depth" }]`: the only folders anything is deleted in; `depth` 1 to 5 (2). One that is, or holds, the home folder is refused |
 | `days`        | `2`                                        | 2 or more                                                                                                                               |
-| `t3Databases` | `["~/.t3/userdata/state*.sqlite"]`         | where T3 keeps its threads (read only). Each pattern must find a file, or everything is kept; a machine without T3 says `[]`            |
+| `t3Databases` | `["~/.t3/userdata/statev2.sqlite"]`        | where T3 keeps its threads (read only). Each pattern must find a file, or everything is kept; a machine without T3 says `[]`            |
 | `regenerable` | `node_modules`, `dist`, `.venv`, ...       | names of ignored files and folders that may go; setting it replaces the list (`REGENERABLE` in the tool)                                |
 | `minFreeGB`   | `50`                                       | warn under this much free space                                                                                                         |
 | `diskPaths`   | the home folder's disk; in WSL also `C:`   | the disks to look at. A WSL distro's disk is a file on `C:`, so that is the one that fills up                                           |
