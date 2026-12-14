@@ -84,7 +84,7 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       an untagged old series);
     - no tagged commit, yet its commits over main are not its commits since its fork point: main already has
       some of them through another merge (a criss-cross; an untagged old series is the old-series check above):
-      refused and reported as above, never replayed as a merge nor queued with the "merge main" brief;
+      refused and reported as above, never replayed as a merge nor queued for replay;
     - no network (git or gh could not reach GitHub: a name not resolved, a connection refused, reset or timed
       out, an HTTP 5xx; `network_error`): one log line, "next run tries again", so a short DNS or GitHub outage is no
       failed unit. In one PR's handling: that PR is skipped this run (it keeps the catch-up pending, its error entry
@@ -558,6 +558,17 @@ class Tool:
     def own_range(self, head, tags):
         """The PR's own commits: on its head, not on main or any old series tip."""
         return [head, '--not', f'refs/heads/{self.branch}'] + [f'refs/tags/{t}' for t in sorted(tags)]
+
+    def range_info(self, base, head, tags):
+        """(linear_own, count): linear_own is True only when `base..head` is a non-empty, linear chain of this PR's
+        own commits (no merge commits and no commits on main or an old-series tag), so `cherry-pick base..head` and
+        `range-diff base..head` touch only the PR's own commits. `count` is the number of commits in `base..head`."""
+        total = self.count(f'{base}..{head}')
+        if total == 0 or self.count('--merges', f'{base}..{head}') > 0:
+            return False, total
+        tips = [f'refs/tags/{t}' for t in sorted(tags)]
+        own = self.count(f'{base}..{head}', '--not', f'refs/heads/{self.branch}', *tips)
+        return own == total, total
 
     def own_commits(self, head, tags):
         """(subjects, authors) of the PR's own non-merge commits, oldest first; authors as (name, email), each once.
@@ -1414,9 +1425,11 @@ class Tool:
             brief_dir = os.path.join(self.queue_dir, 'briefs')
             os.makedirs(brief_dir, exist_ok=True)
             brief = os.path.join(brief_dir, f'{item_id}.md')
+            subjects = () if refused else self.own_commits(pr['headRefOid'], tags)[0]
+            linear_own, range_count = (False, 0) if refused else self.range_info(base, pr['headRefOid'], tags)
             with open(brief + '.tmp', 'w') as f:
-                f.write(self.brief_text(pr, main, base, files, why, refused,
-                                        subjects=() if refused else self.own_commits(pr['headRefOid'], tags)[0]))
+                f.write(self.brief_text(pr, main, base, files, why, refused, subjects=subjects,
+                                        linear_own=linear_own, range_count=range_count))
             os.replace(brief + '.tmp', brief)
             w = self.cu.get('writer') or {}
             item = {'id': item_id, 'title': f'Rebase #{n} onto {self.branch}', 'kind': 'writer', 'pr': n,
@@ -1440,7 +1453,7 @@ class Tool:
                                                                      f'{len(files)} file(s) conflict: '
                                                                      f'{", ".join(files[:8])}') + ')')
 
-    def brief_text(self, pr, main, base, files, why, refused=None, subjects=()):
+    def brief_text(self, pr, main, base, files, why, refused=None, subjects=(), linear_own=False, range_count=0):
         header = ''
         if self.cu.get('briefHeader'):
             try:
@@ -1458,6 +1471,8 @@ class Tool:
                     f'merge" or "never force-push" rule above): a merge can carry an old series into this PR\'s '
                     f'commit list and a squash merge\'s message.')
         push = (f'    git push --force-with-lease=refs/heads/{branch}:{head} origin HEAD:refs/heads/{branch}\n')
+        lease_note = (f'If the push is refused because {branch} moved, stop and report: do not drop or update the '
+                      f'lease.')
         if refused:
             return (f'{task}catch-up-rebase did not push its replay: {refused}. Replaying from {base} would bring '
                     f'old-series commits (content a catch-up rebased, resolved or dropped) back onto {b}.\n\n'
@@ -1467,33 +1482,60 @@ class Tool:
                     f'then `git cherry-pick <own commits, oldest first>`; or `git merge-tree --write-tree '
                     f'--merge-base=<the commit before the first own one> origin/{b} <last own commit>` and '
                     f'`git commit-tree <tree> -p origin/{b}`). Before pushing, `git rev-list --count '
-                    f'origin/{b}..HEAD` must equal the number of own commits you replayed (or 1 for one commit): '
-                    f'anything else carries other commits; then stop and report. Fix anything red at the root, run '
-                    f'the fork-checks scripts and the affected tests, push with a lease on the head named above:\n\n'
-                    f'{push}\nand post "## Rebase" on the PR saying what you kept, what you left out, and the '
-                    f'`git range-diff <old-base>..{head} origin/{b}..HEAD` output. If its own commits cannot be '
-                    f'told apart, say so on the PR and stop.\n')
-        conflicts = (f'catch-up-rebase replayed the branch\'s own changes ({base}..{head}) onto {b} ({main}); these '
-                     f'files still conflict:\n' + ''.join(f'- {p}\n' for p in files))
+                    f'origin/{b}..HEAD` must equal the number of own commits you replayed (or 1 for one commit) '
+                    f'with no `CHERRY_PICK_HEAD` left in progress: anything else carries other commits; then stop '
+                    f'and report. Fix anything red at the root, run the fork-checks scripts and the affected tests, '
+                    f'push with a lease on the head named above:\n\n'
+                    f'{push}\n{lease_note} Post "## Rebase" on the PR saying what you kept, what you left out, and '
+                    f'the `git range-diff <old-base>..{head} origin/{b}..HEAD` output (or `git diff --stat '
+                    f'<old-base> {head}` vs `git diff --stat origin/{b} HEAD` if the own history has merges). If '
+                    f'its own commits cannot be told apart, say so on the PR and stop.\n')
+        one_commit_recipe = (
+            f'    git fetch origin {b} {branch} && git switch -C {branch} origin/{b}\n'
+            f'    M=$(git -c attr.tree=origin/{b} merge-tree --write-tree --name-only --no-messages '
+            f'--merge-base={base} origin/{b} {head} || true)\n'
+            f'    T=$(printf \'%s\\n\' "$M" | head -1); printf \'%s\\n\' "$M" | tail -n +2\n'
+            f'    git read-tree -u --reset "$T"\n'
+            f'    # resolve every conflicted file above, git add them, run `git diff --cached --check` '
+            f'(no leftover conflict markers), then git commit (message: the own commits below)\n'
+            f'    test "$(git rev-list --count origin/{b}..HEAD)" = 1   # else stop and report\n'
+            f'{push}'
+        )
         msg = ''.join(f'- {x}\n' for x in subjects[:50]) or '- (none found)\n'
-        return (f'{task}{conflicts}\n{no_merge} Put only the branch\'s own commits onto origin/{b} '
-                f'(cherry-pick {base}..{head} onto origin/{b}, or make ONE commit on origin/{b} via '
-                f'`merge-tree --write-tree` + `read-tree` / `commit-tree -p origin/{b}`; before pushing, '
-                f'`git rev-list --count origin/{b}..HEAD` must equal the branch\'s own commit count, or 1 for one '
-                f'commit). For one commit, this gives {b} plus only the branch\'s changes, with markers in the '
-                f'files above:\n\n'
-                f'    git fetch origin {b} {branch} && git switch -C {branch} origin/{b}\n'
-                f'    T=$(git -c attr.tree=origin/{b} merge-tree --write-tree --merge-base={base} origin/{b} '
-                f'{head} | head -1)\n'
-                f'    git read-tree -u --reset "$T"\n'
-                f'    # resolve the files above, git add them, then git commit (message: the own commits below)\n'
-                f'    test "$(git rev-list --count origin/{b}..HEAD)" = 1   # else stop and report\n'
-                f'{push}\n'
+        if linear_own and range_count > 0:
+            conflicts = (f'catch-up-rebase replayed the branch\'s own changes ({base}..{head}) onto {b} ({main}); '
+                         f'these files still conflict:\n' + ''.join(f'- {p}\n' for p in files))
+            count_rule = (f'`git rev-list --count origin/{b}..HEAD` must equal 1 (with '
+                          f'`! git rev-parse -q --verify CHERRY_PICK_HEAD`)'
+                          if range_count == 1 else
+                          f'`git rev-list --count origin/{b}..HEAD` must equal {range_count} for cherry-pick '
+                          f'(with `! git rev-parse -q --verify CHERRY_PICK_HEAD` so no cherry-pick is '
+                          f'half-finished), or 1 for the one-commit replay')
+            return (f'{task}{conflicts}\n{no_merge} Put only the branch\'s own commits onto origin/{b} '
+                    f'(cherry-pick {base}..{head} onto origin/{b}, or make ONE commit on origin/{b} via '
+                    f'`merge-tree --write-tree` + `read-tree` / `commit-tree -p origin/{b}`; before pushing, '
+                    f'{count_rule}). For one commit, this gives {b} plus only the branch\'s changes, with markers '
+                    f'in the files above:\n\n'
+                    f'{one_commit_recipe}\n'
+                    f'The branch\'s own commits (for the commit message):\n{msg}\n'
+                    f'(If origin/{b} moved since, the same commands still apply.) {lease_note} Keep both sides\' '
+                    f'intent, fix anything red at the root, run the fork-checks scripts and the affected tests, '
+                    f'push as above, and post "## Rebase" on the PR saying what conflicted, how you resolved it, '
+                    f'and the `git range-diff {base}..{head} origin/{b}..HEAD` output. Then stop.\n')
+        conflicts = (f'catch-up-rebase replayed the branch\'s net changes from {base} to {head} onto {b} ({main}); '
+                     f'these files still conflict:\n' + ''.join(f'- {p}\n' for p in files))
+        return (f'{task}{conflicts}\n{no_merge} The branch\'s history since {base} has merge commits or carried '
+                f'old-series commits, so do not replay commits one by one: put only the branch\'s net changes onto '
+                f'origin/{b} as ONE commit via `merge-tree --write-tree` + `read-tree` / `commit-tree -p '
+                f'origin/{b}`. This gives {b} plus only the branch\'s changes, with markers in the files above:\n\n'
+                f'{one_commit_recipe}\n'
                 f'The branch\'s own commits (for the commit message):\n{msg}\n'
-                f'(If origin/{b} moved since, the same commands still apply.) Keep both sides\' intent, fix '
-                f'anything red at the root, run the fork-checks scripts and the affected tests, push as above, '
-                f'and post "## Rebase" on the PR saying what conflicted, how you resolved it, and the '
-                f'`git range-diff {base}..{head} origin/{b}..HEAD` output. Then stop.\n')
+                f'(If origin/{b} moved since, the same commands still apply.) {lease_note} Keep both sides\' '
+                f'intent, fix anything red at the root, run the fork-checks scripts and the affected tests, push '
+                f'as above, and post "## Rebase" on the PR saying what conflicted, how you resolved it, and the '
+                f'before/after diff check (`git diff --stat {base} {head}` vs `git diff --stat origin/{b} HEAD`, '
+                f'confirming only the PR\'s own files changed and conflict resolutions match `git diff {base} '
+                f'{head}` vs `git diff origin/{b} HEAD`). Then stop.\n')
 
     # --- runs ----------------------------------------------------------------------------------------
     def own_queued(self):
