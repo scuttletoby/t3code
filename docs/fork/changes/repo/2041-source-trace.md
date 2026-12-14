@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/source-trace`: records a provenance map of built outputs (zip entries too, nested) to the sources that produced them, from a project adapter's mapping plus hash checks: the winner and shadowed sources of each output, conflicts, outputs changed without a source change (hand edit or nondeterministic build), and a query for what else an edit to a source changes. No clear match is "unknown", never a guess.
+- Why: Before an agent edits a built result, it sees which source won, what it overrode and what else the edit reaches, so it does not edit the wrong file or let a rebuild wipe a hand edit. CPU only, no model or GPU calls.
+- Setting: none
+- Default: only when run
+- PR: [#2047](https://github.com/scuttletoby/t3code/pull/2047)
