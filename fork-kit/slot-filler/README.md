@@ -159,7 +159,11 @@ without printing it).
   and SHA, state, anything the parent must do), with the details in the pull request or a comment.
 
 A started item moves to `<queueDir>/started/<id>.json` with `taskId`, `childThreadId`, `machine`, `requestId`,
-`parentThreadId` and `startedAt`. An id that is already in `started/` is refused: use a new id.
+`parentThreadId` and `startedAt`. When a queue file shares an id already in `started/`, the filler checks every
+started record for that id against T3: if T3 reports every prior task as `failed` or `cancelled` with no live child,
+the queued item starts again under a new run id (`<id>.r<n>`, with `retryOf: <id>`), keeping the old record(s) and
+removing the queue file once started; otherwise (live, completed, unknown, or unreadable) it is refused, logged once,
+and told to its parent.
 
 Lenses: `<queueDir>/lens-watch/<name>.json` `{"pr": n, "lenses": [{"lens": "code", "focus": "..."}], "priority",
 "maxRounds": 2, "machines"?}`. When the PR's CI check is green on its head, it writes one brief per lens
@@ -645,7 +649,10 @@ and the message says "the run cap holds writer starts: ..." with the error. An i
 its PR closed without a merge, or merged while it waits for CI, or its pinned head moved. Its parent is told ([Told
 once](#told-once)). After `idleAlarm.passes` (3) idle runs in a row, the filler sends the parent one message through
 `POST /api/fork/delegate/notify`: "[slot filler] slots idle: `<machine>` `<free>/<max>` agents (`<free>/<max>` writers)
-free since T; ...; queue+backlog empty for those machines." When a repeating backlog item only waits for its gap or its
+free since T; ...; queue+backlog empty for those machines." When queued items sit in `queue/` that the filler will not
+start (refused, dead, missing lens format, or settled/gone parent), the message never says "queue+backlog empty" — it
+names the blocked items and why (and `state/blocked.json` keeps them for `catch-up-rebase`). When a repeating backlog
+item only waits for its gap or its
 last run, the message says so instead ("nothing else ready for those machines (repeats waiting below)") and lists them
 last ("Repeats waiting: backlog/<id>.json repeats every N min, next after T."). The message is at most 1500 chars, in
 the order a person acts on it: the idle machines and what to do first, then the stopped markers on other machines ("N
@@ -1385,7 +1392,9 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
 - **Other writers first:** a PR with other writer work is left alone and tried again next run: a queue item that
   is not a lens and names the PR (a `pr` field, an id like `w-fix-<n>`, `#<n>` in its title, or `#<n>`, `PR <n>`
   or `pull/<n>` in its brief), or such a `started/` record whose task T3 still lists as live (asked with the
-  filler's `server` settings; when T3 cannot be asked, every such record counts as live). Its own items carry
+  filler's `server` settings; when T3 cannot be asked, every such record counts as live). A queued item the filler will
+  not start (recorded in `state/blocked.json` or `state/notes.json`, or next to a non-retryable `started/` record) is
+  logged once with why it is blocked and is not counted as a working writer. Its own items carry
   `"pr": <n>`. When the head or main moved, its own older `rebase-<n>-*` still in the queue is moved to
   `cancelledDir` (default `<queueDir>/../cancelled`), so one PR never has two. The last check, that move and the
   push or queue item all run under the filler's `filler.lock`, so the filler starts nothing for the PR in
