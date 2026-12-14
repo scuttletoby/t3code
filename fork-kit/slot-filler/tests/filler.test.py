@@ -2560,6 +2560,63 @@ class BrokenQueueFiles(Base):
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertTrue(any('refused w1.json: started/w1.json exists' in l for l in self.log_lines()))
 
+    def test_a_queued_id_whose_started_task_failed_or_cancelled_starts_again_under_a_new_run_id(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['idleAlarm'] = {'enabled': False}
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        orig_rec = sf.read_json(os.path.join(self.q, 'started', 'w1.json'))
+
+        # Task failed with no live child: re-queued id starts under a new run id, old record kept, queue file gone.
+        self.w.api.live[0]['status'], self.w.api.live[0]['live'] = 'failed', False
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2'])
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.json')), orig_rec)
+        r2_rec = sf.read_json(os.path.join(self.q, 'started', 'w1.r2.json'))
+        self.assertEqual(r2_rec.get('retryOf'), 'w1')
+        self.assertNotEqual(r2_rec['requestId'], orig_rec['requestId'])
+
+        # Cancelled task + crash half-way during retry: recovers w1.r3, never starts w1.r4, removes queue/w1.json.
+        self.w.api.live[1]['status'], self.w.api.live[1]['live'] = 'cancelled', False
+        self.item('w1')
+        self.w.api.crash_after_start = True
+        with self.assertRaises(Crash):
+            self.run_filler()
+        self.assertTrue(os.path.exists(os.path.join(self.state, 'inflight', 'w1.r3.json')))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2', 'w1.r3'])
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.assertEqual(len(self.w.api.by_request), 3)
+
+        # Completed task: refused (never started again).
+        self.w.api.live[2]['status'], self.w.api.live[2]['live'] = 'completed', False
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2', 'w1.r3'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        os.remove(os.path.join(self.q, 'w1.json'))
+
+        # Failed status but child still live: refused (never runs twice while live).
+        self.item('w2')
+        self.run_filler()
+        self.w.api.live[-1]['status'], self.w.api.live[-1]['live'] = 'failed', True
+        self.item('w2')
+        self.run_filler()
+        self.assertNotIn('w2.r2', self.started_ids())
+        os.remove(os.path.join(self.q, 'w2.json'))
+
+        # Started task unknown to T3 (not listed): fail closed, refused.
+        self.w.api.live.clear()
+        self.item('w3')
+        self.run_filler()
+        self.w.api.live.clear()
+        self.item('w3')
+        self.run_filler()
+        self.assertNotIn('w3.r2', self.started_ids())
+
 
 class RefusedFiles(Base):
     def test_a_refused_hand_written_file_is_told_once_per_content_to_its_parent(self):
@@ -2587,6 +2644,20 @@ class RefusedFiles(Base):
         self.item('ahead', kind='writr', mtime=NOW.timestamp() + 365 * 86400)
         self.run_filler()
         self.assertEqual(['ahead.json' in text for _, _, text in self.w.api.notified], [True])
+
+    def test_a_refused_already_started_queue_file_is_told_to_its_parent(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['idleAlarm'] = {'enabled': False}
+        self.item('w1')
+        self.run_filler()
+        self.w.api.live[0]['status'], self.w.api.live[0]['live'] = 'completed', False
+        old = NOW.timestamp() - sf.REFUSED_TELL_S
+        self.item('w1', mtime=old)
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertIn('w1.json is refused', self.w.api.notified[0][2])
+        self.assertIn('started/w1.json exists', self.w.api.notified[0][2])
 
 
 class AddItem(Base):
@@ -3880,6 +3951,31 @@ class IdleAlarm(Base):
         text = self.w.api.notified[0][2]
         self.assertNotIn('queue+backlog empty', text)
         self.assertIn('backlog/r.json repeats every 60 min, next after 2026-11-21T13:00:00Z', text)
+
+    def test_a_blocked_queue_item_never_counts_as_queue_empty_in_the_idle_alarm(self):
+        self.item('w1')
+        self.runs(1)                                        # w1 starts at 12:00
+        self.w.api.live[0]['status'], self.w.api.live[0]['live'] = 'completed', False
+        self.item('w1', mtime=NOW.timestamp())              # refused: started/w1.json exists (completed)
+        self.item('bad', kind='writr', mtime=NOW.timestamp())
+        self.runs(3, start=1)
+        alarms = [t for _, rid, t in self.w.api.notified if rid.startswith('idle-alarm:')]
+        self.assertEqual(len(alarms), 1)
+        self.assertNotIn('queue+backlog empty', alarms[0])
+        self.assertIn('blocked', alarms[0])
+        self.assertIn('w1', alarms[0])
+        self.assertIn('bad', alarms[0])
+        # Each blocked item is logged once with why it is blocked, and stays quiet on another run.
+        before_snap, before_log = self.snapshot(), self.log_lines()
+        self.assertEqual(len([l for l in before_log if 'refused w1.json:' in l]), 1)
+        self.assertEqual(len([l for l in before_log if 'refused bad.json:' in l]), 1)
+        self.runs(1, start=4)
+        self.assertEqual((self.snapshot(), self.log_lines()), (before_snap, before_log))
+        # Clearing the blocked queue files clears blocked.json too.
+        os.remove(os.path.join(self.q, 'w1.json'))
+        os.remove(os.path.join(self.q, 'bad.json'))
+        self.runs(1, start=5)
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'blocked.json')))
 
     def test_status_from_the_command_line(self):
         self.cfg['server'] = {'url': 'http://127.0.0.1:9', 'tokenFile': self.write('tok', 'x'), 'timeoutSeconds': 2}

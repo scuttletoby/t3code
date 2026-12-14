@@ -214,6 +214,7 @@ class Base(unittest.TestCase):
         self.drafts = set()
         self.extra = []
         self.live = {}   # parentThreadId -> live taskIds (None: T3 cannot be asked)
+        self.children = {}  # parentThreadId -> [child dicts] (optional: overrides live_children when set)
         self.notes = []  # (text, requestId) of each note to the writers' parent thread
 
     def list_prs(self, heads=None):
@@ -235,7 +236,20 @@ class Base(unittest.TestCase):
 
         class Live(tool_cls or cu.Tool):
             def live_children(self, parent):
+                if parent in test.children:
+                    rows = test.children[parent]
+                    if rows is None:
+                        return None
+                    return {c.get('taskId') for c in rows
+                            if c.get('live', c.get('status') not in ('completed', 'failed', 'cancelled', 'interrupted'))}
                 return test.live.get(parent)
+
+            def children_by_task(self, parent):
+                if parent in test.children:
+                    rows = test.children[parent]
+                    return None if rows is None else {c['taskId']: c for c in rows if c.get('taskId')}
+                live = test.live.get(parent)
+                return None if live is None else {t: {'taskId': t, 'status': 'running', 'live': True} for t in live}
 
             def notify(self, text, request_id):
                 test.notes.append((text, request_id))
@@ -1050,6 +1064,43 @@ class CatchUp(Base):
         self.live = {'p': set()}   # finished
         self.run_tool()
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_a_blocked_queued_item_does_not_count_as_a_working_writer(self):
+        # 1. Queued item next to a started record whose task completed (filler refuses it): not a working writer.
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'completed', 'live': False}]}
+        out = self.run_tool()
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+        blocked_lines = [line for line in out if '#1: queued w-rebase-1 is blocked' in line]
+        self.assertEqual(len(blocked_lines), 1, out)
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 2. Queued item refused in filler's notes.json (no started record): not a working writer.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        with open(os.path.join(self.state, 'notes.json'), 'w') as f:
+            json.dump({'item/w-rebase-1.json': 'refused w-rebase-1.json: brief missing; kept'}, f)
+        out = self.run_tool()
+        self.assertFalse(any('#1: a writer works on it' in line for line in out), out)
+        blocked_lines = [line for line in out if '#1: queued w-rebase-1 is blocked' in line]
+        self.assertEqual(len(blocked_lines), 1, out)
+        self.assertIn('brief missing', blocked_lines[0])
+        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+        # 3. Queued item next to a failed started record (filler will retry it): still counts as a queued writer.
+        self.setUp()
+        self.repo.catch_up()
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1})
+        self.put('w-rebase-1', {'id': 'w-rebase-1', 'kind': 'writer', 'pr': 1, 'taskId': 't1', 'parentThreadId': 'p'},
+                 started=True)
+        self.children = {'p': [{'taskId': 't1', 'status': 'failed', 'live': False}]}
+        out = self.run_tool()
+        self.assertTrue(any('#1: a writer works on it (queued w-rebase-1)' in line for line in out), out)
+        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
 
     def test_new_head_while_writer_queued(self):
         self.repo.catch_up()
