@@ -29,8 +29,9 @@ DAY, GB = 86400, 1 << 30
 GIT_SECONDS = 180
 LOG_BYTES = 1 << 20
 OID = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
-# Ignored files that a build or a tool makes again, by the name of one path part (or of several, with a slash). Any
-# other ignored file (.env, a local database) keeps its checkout.
+# Ignored files and folders that a build or a tool makes again, matched against the ignored entry's own name (or
+# trailing path parts, with a slash), never against a parent folder name. Any other ignored file (.env, a local
+# database) keeps its checkout.
 REGENERABLE = ['node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', 'out', 'target', 'coverage', '.turbo',
                '.next', '.vite', '.cache', '.gradle', '.pytest_cache', '.mypy_cache', '.ruff_cache', '*.pyc',
                '*.tsbuildinfo', '.husky/_', '.vite-hooks/_', '.DS_Store', 'Thumbs.db']
@@ -40,6 +41,8 @@ UNFINISHED = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 're
 # stash (asked on its own).
 NOT_WORK = ('refs/heads/', 'refs/tags/', 'refs/remotes/', 'refs/pull/', 'refs/prefetch/', 'refs/t3/', 'refs/t3code/')
 ENDED_RUNS = ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+ENDED_V1_SESSIONS = ('idle', 'ready', 'stopped', 'error')
+ENDED_V1_TURNS = ('completed', 'interrupted', 'error', 'failed', 'cancelled')
 
 
 class Keep(Exception):
@@ -64,7 +67,7 @@ ROOT_SPEC = {'path': (str, REQUIRED, None),
 SPEC = {
     'roots': (list, REQUIRED, lambda v: None if v else 'must name at least one folder'),
     'days': ((int, float), 2, lambda v: None if v >= 2 else 'must be 2 or more'),
-    't3Databases': (list, ['~/.t3/userdata/state*.sqlite'], _strings),
+    't3Databases': (list, ['~/.t3/userdata/statev2.sqlite'], _strings),
     'regenerable': (list, REGENERABLE, _strings),
     'minFreeGB': ((int, float), 50, lambda v: None if v >= 0 else 'must be 0 or more'),
     'diskPaths': (list, None, _strings),
@@ -81,7 +84,8 @@ def expand(path, where):
 
 def same(path):
     """A path in the one form paths are compared in: links resolved, case folded where the OS does."""
-    return os.path.normcase(os.path.realpath(path))
+    real = os.path.realpath(path)
+    return real.lower() if sys.platform == 'darwin' else os.path.normcase(real)
 
 
 def within(path, folder):
@@ -116,13 +120,21 @@ class Settings:
             if path is None:
                 machine = machine_file.read_file()
             elif WINDOWS:   # machine_file refuses a file there: it has no owner check for Windows
-                with open(path, encoding='utf-8-sig') as f:
-                    data = json.load(f, object_pairs_hook=machine_file._no_duplicates)
-                if not isinstance(data, dict) or data.get('version') != machine_file.SUPPORTED_VERSION:
+                path = os.path.abspath(os.path.expanduser(path))
+                with open(path, 'rb') as f:
+                    raw = f.read(machine_file.MAX_BYTES + 1)
+                if len(raw) > machine_file.MAX_BYTES:
+                    raise Refused(f'{path}: larger than {machine_file.MAX_BYTES} bytes')
+                try:
+                    data = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=machine_file._no_duplicates)
+                except RecursionError:
+                    raise Refused(f'{path}: nested too deeply') from None
+                version = data.get('version') if isinstance(data, dict) else None
+                if not isinstance(data, dict) or type(version) is not int or version != machine_file.SUPPORTED_VERSION:
                     raise Refused(f'{path}: must be a JSON object with "version": {machine_file.SUPPORTED_VERSION}')
                 machine = machine_file.MachineFile(path, data)
             else:
-                machine = machine_file.read_file(os.path.abspath(path), owner_uid=os.getuid())
+                machine = machine_file.read_file(os.path.abspath(os.path.expanduser(path)), owner_uid=os.getuid())
             where = f'{machine.path}: {NAME}'
             values = machine_file.fields(machine.section(NAME), SPEC, where)
             roots = [machine_file.fields(r, ROOT_SPEC, f'{where}.roots[{i}]') for i, r in enumerate(values['roots'])]
@@ -153,7 +165,9 @@ class Settings:
             self.disks = [expand(p, f'{where}.diskPaths') for p in values['diskPaths']]
         # A checkout that holds one of these is never deleted.
         self.protected = [home, same(self.state), same(KIT),
-                          *(same(p) for pattern in self.databases for p in glob.glob(pattern))]
+                          *(same(p) for pattern in self.databases
+                            for p in (glob.glob(pattern) if glob.has_magic(pattern)
+                                      else ([pattern] if os.path.lexists(pattern) else [])))]
 
 
 # --- git ------------------------------------------------------------------------------------------------------------
@@ -318,9 +332,12 @@ def git_state(path, kind, git_dir):
 
 
 def made_again(name, regenerable):
-    name = name.strip('/')
-    return any(f'/{pattern}/' in f'/{name}/' if '/' in pattern else
-               any(fnmatch.fnmatchcase(part, pattern) for part in name.split('/')) for pattern in regenerable)
+    parts = [p for p in name.strip('/').split('/') if p]
+    for pattern in regenerable:
+        pat = [p for p in pattern.strip('/').split('/') if p]
+        if pat and len(parts) >= len(pat) and all(fnmatch.fnmatchcase(part, p) for part, p in zip(parts[-len(pat):], pat)):
+            return True
+    return False
 
 
 def no_changes(path, regenerable):
@@ -348,15 +365,17 @@ def no_changes(path, regenerable):
 def all_pushed(path, kind, remotes):
     """Keep for a stash entry or a commit that no remote has. A worktree's removal leaves every branch, tag and stash
     in its repository, so only its own HEAD and the stash entries made on its branch count."""
-    stash = git(path, 'for-each-ref', 'refs/stash') and \
-        git(path, 'log', '-g', '--format=%gs', 'refs/stash', '--').splitlines()
+    stash_refs = git(path, 'for-each-ref', '--format=%(refname)', 'refs/stash').splitlines()
+    stash = git(path, 'log', '-g', '--format=%gs', 'refs/stash', '--').splitlines() if 'refs/stash' in stash_refs else []
+    if 'refs/stash' in stash_refs and not stash:
+        stash = git(path, 'log', '-1', '--format=%s', 'refs/stash', '--').splitlines()
     revisions = ['HEAD']
     if kind == 'clone':
-        if stash:
-            raise Keep(f'stash entries ({len(stash)})')
+        if stash_refs:
+            raise Keep(f'stash entries ({len(stash) or len(stash_refs)})')
         revisions += ['--branches', '--tags']
         for ref in git(path, 'for-each-ref', '--format=%(refname)').splitlines():
-            if not ref.startswith(NOT_WORK) and ref != 'refs/stash':
+            if not ref.startswith(NOT_WORK):
                 raise Keep(f'a ref of its own ({ref})')
     else:
         branch = git(path, 'rev-parse', '--abbrev-ref', 'HEAD').strip()
@@ -385,6 +404,16 @@ def seconds(text):
     return datetime.datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp() if text else 0.0
 
 
+def _database_paths(pattern):
+    """Files matched by one t3Databases entry; a wildcard ignores frozen V1 state.sqlite beside statev2.sqlite."""
+    if not glob.has_magic(pattern):
+        return [pattern] if os.path.lexists(pattern) else []
+    paths = sorted(glob.glob(pattern))
+    v2_dirs = {same(os.path.dirname(p)) for p in paths if os.path.basename(p).lower() == 'statev2.sqlite'}
+    return [p for p in paths if not (os.path.basename(p).lower() == 'state.sqlite'
+                                     and same(os.path.dirname(p)) in v2_dirs)]
+
+
 class Threads:
     """Which folders T3's threads and projects work in, read only from its databases. `folders`: [(folder, when its
     thread ended or None while it has not, name)]; `projects`: [folder]."""
@@ -392,7 +421,7 @@ class Threads:
     def __init__(self, patterns):
         self.folders, self.projects = [], []
         for pattern in patterns:
-            paths = sorted(glob.glob(pattern))
+            paths = _database_paths(pattern)
             if not paths:
                 raise Unreadable(f'no T3 database at {pattern} (a machine without T3: "t3Databases": [])')
             for path in paths:
@@ -413,10 +442,13 @@ class Threads:
                     'SELECT thread_id, payload_json, archived_at, deleted_at FROM orchestration_v2_projection_threads'):
                 row = json.loads(payload)
                 lineage = row.get('lineage') or {}
+                settled, unsettled = row.get('settledAt'), row.get('unsettledAt')
+                settled_at = (settled if row.get('settledOverride') == 'settled' and settled
+                              and (not unsettled or seconds(settled) > seconds(unsettled)) else None)
+                hold = row.get('settledOverride') == 'active' or bool(row.get('pinnedAt'))
                 rows[key] = dict(folder=row.get('worktreePath'), marks=[archived, deleted], live=False, last=0.0,
-                                 settled=row.get('settledAt') if row.get('settledOverride') == 'settled' else None,
-                                 parent=lineage.get('parentThreadId')
-                                 if lineage.get('relationshipToParent') == 'subagent' else None)
+                                 settled=settled_at, parent=lineage.get('parentThreadId')
+                                 if lineage.get('relationshipToParent') == 'subagent' and not hold else None)
             for key, status, asked, done in db.execute(
                     'SELECT thread_id, status, requested_at, completed_at FROM orchestration_v2_projection_runs'):
                 if key in rows:
@@ -424,11 +456,30 @@ class Threads:
                     rows[key]['last'] = max(rows[key]['last'], seconds(asked), seconds(done))
         elif 'projection_threads' in tables:    # an older T3
             columns = {row[1] for row in db.execute('PRAGMA table_info(projection_threads)')}
-            wanted = [c if c in columns else 'NULL' for c in ('archived_at', 'deleted_at', 'settled_at', 'updated_at')]
-            for key, folder, archived, deleted, settled, updated in db.execute(
+            wanted = [c if c in columns else 'NULL'
+                      for c in ('archived_at', 'deleted_at', 'settled_override', 'settled_at', 'unsettled_at', 'updated_at')]
+            for key, folder, archived, deleted, override, settled, unsettled, updated in db.execute(
                     f'SELECT thread_id, worktree_path, {", ".join(wanted)} FROM projection_threads'):
+                settled_at = (settled if override == 'settled' and settled
+                              and (not unsettled or seconds(settled) > seconds(unsettled)) else None)
                 rows[key] = dict(folder=folder, marks=[archived, deleted], live=False, last=seconds(updated),
-                                 settled=settled, parent=None)
+                                 settled=settled_at, parent=None)
+            if 'projection_thread_sessions' in tables:
+                scols = {row[1] for row in db.execute('PRAGMA table_info(projection_thread_sessions)')}
+                swanted = [c if c in scols else 'NULL' for c in ('status', 'active_turn_id', 'updated_at')]
+                for key, status, active_turn, updated in db.execute(
+                        f'SELECT thread_id, {", ".join(swanted)} FROM projection_thread_sessions'):
+                    if key in rows:
+                        rows[key]['live'] |= status not in ENDED_V1_SESSIONS or bool(active_turn)
+                        rows[key]['last'] = max(rows[key]['last'], seconds(updated))
+            if 'projection_turns' in tables:
+                tcols = {row[1] for row in db.execute('PRAGMA table_info(projection_turns)')}
+                twanted = [c if c in tcols else 'NULL' for c in ('state', 'requested_at', 'completed_at')]
+                for key, state, asked, done in db.execute(
+                        f'SELECT thread_id, {", ".join(twanted)} FROM projection_turns'):
+                    if key in rows:
+                        rows[key]['live'] |= state not in ENDED_V1_TURNS
+                        rows[key]['last'] = max(rows[key]['last'], seconds(asked), seconds(done))
         else:
             raise ValueError('no thread table this tool knows')
         if 'scheduled_tasks' in tables:
@@ -463,7 +514,7 @@ class Threads:
         when it is the checkout, in it, or around it (a scratch folder with a clone in it, below the root). Keep
         while one has not ended, or a project lives there."""
         for folder in self.projects:
-            if within(folder, path):
+            if within(folder, path) or (within(path, folder) and within(folder, root) and folder != root):
                 raise Keep('a T3 project lives in it')
         times = []
         for folder, when, name in self.folders:
@@ -530,7 +581,13 @@ class Run:
                     self.trouble.append(f'could not read {folder}: {ex.strerror}')
                     continue
                 for entry in entries:
-                    st = os.lstat(entry.path)
+                    try:
+                        st = os.lstat(entry.path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as ex:
+                        self.trouble.append(f'could not read {entry.path}: {ex.strerror}')
+                        continue
                     if not stat.S_ISDIR(st.st_mode) or is_link(st):
                         continue
                     if entry.name.startswith(DELETING):
@@ -558,7 +615,7 @@ class Run:
             if within(point, real):
                 raise Keep(f'a mount point is in it ({point})')
         for folder in working_folders():
-            if within(os.path.normcase(folder), same(real)):
+            if within(same(folder), same(real)):
                 raise Keep('a process works in it')
 
     def borrowers(self, checkouts):
@@ -634,8 +691,16 @@ class Run:
             os.rename(gone, path)
             raise
         remove_tree(gone)
-        if common and not os.path.lexists(path):    # only git's own note of the worktree is left
-            run_git(common, 'worktree', 'remove', path)
+        if common and not os.path.lexists(path):    # remove only this worktree's admin entry, never touching path
+            worktrees = same(os.path.join(common, 'worktrees'))
+            admin = checkout.git_dir
+            if within(same(admin), worktrees) and same(admin) != worktrees \
+                    and os.path.isdir(admin) and not os.path.islink(admin) \
+                    and not os.path.exists(os.path.join(admin, 'locked')):
+                try:
+                    remove_tree(admin)
+                except OSError:
+                    pass
 
     def low_disks(self):
         out = []
@@ -701,20 +766,43 @@ class Run:
             self.say(f'alert {event} not sent: {ex}')
 
 
+def _windows_long_path(path):
+    """Extended-length Windows path, handling drive letters, UNC shares and already-prefixed paths."""
+    if path.startswith(('\\\\?\\', '\\\\.\\')):
+        return path
+    if path.startswith('\\\\'):
+        return '\\\\?\\UNC\\' + path[2:]
+    return '\\\\?\\' + path
+
+
 def remove_tree(path):
     """shutil.rmtree, which enters no link or junction; what a read-only folder or file (git's objects on Windows, a
     module cache) stops is made writable and tried once more."""
-    top = '\\\\?\\' + os.path.abspath(path) if WINDOWS else path
+    top = _windows_long_path(os.path.abspath(path)) if WINDOWS else os.path.normpath(path)
+    top_key = os.path.normcase(top)
+    retried = set()
 
-    def again(function, name, _):
+    def again(function, name, exc):
         if not os.path.lexists(name):
             return
+        is_leaf = function in (os.unlink, os.remove, os.rmdir)
+        key = (function if is_leaf else 'rmtree', os.path.normcase(name))
+        if key in retried:
+            raise (exc[1] if isinstance(exc, tuple) else exc)
+        retried.add(key)
         for target in (os.path.dirname(name), name):
+            if not os.path.lexists(target):
+                continue
             st = os.lstat(target)       # a file's own mode stops a delete on Windows only, and may be shared (pnpm)
-            if within(target, top) and not is_link(st) and (WINDOWS or stat.S_ISDIR(st.st_mode)):
+            if within(os.path.normcase(target), top_key) and not is_link(st) and (WINDOWS or stat.S_ISDIR(st.st_mode)):
                 os.chmod(target, stat.S_IRWXU)
-        (function if function in (os.unlink, os.remove, os.rmdir) else shutil.rmtree)(name)
-    shutil.rmtree(top, **({'onexc': again} if sys.version_info >= (3, 12) else {'onerror': again}))
+        if is_leaf:
+            function(name)
+        else:
+            shutil.rmtree(name, **handler)
+
+    handler = {'onexc': again} if sys.version_info >= (3, 12) else {'onerror': again}
+    shutil.rmtree(top, **handler)
 
 
 def lock(path):
