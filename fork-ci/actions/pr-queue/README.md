@@ -93,7 +93,7 @@ The config is refused when:
 
 - a rule lists fewer different lenses than `min_lenses` of its weight. "Different"
   is as the gate reads lens names (section "Lens comments"): case, blanks and a
-  trailing round marker do not count, so `data r1` and `data r2` are one lens;
+  trailing round marker do not count, so `data r1` and `data r2` (or `data-r1` and `data-r2`) are one lens;
 - two names in `lenses` are one lens to the gate in that way;
 - a lens name names no lens (a `<placeholder>`, a bare round marker such as `r2`,
   nothing), or the gate would read it as another name in a lens header (Markdown
@@ -403,7 +403,7 @@ Owner decisions: issue #99 (findings), issue #100 (rounds).
   request's own diff is a new one. A short sha counts as well, and a sha the
   gate cannot fetch, or one with several merge bases, counts as a read of its
   own (unknown counts more, never fewer). A round marker in a lens name
-  (`code r3`, also `**r3**`) counts as that round when it is higher. The count
+  (`code r3`, `code-r3`, `code_r3`, also `**r3**`) counts as that round when it is higher. The count
   comes from the lens comments the gate reads now: hidden and edited ones count
   too, so hiding or editing old rounds does not lower it. A deleted comment is
   gone from GitHub, and only lens authors can delete one, so the round marker of

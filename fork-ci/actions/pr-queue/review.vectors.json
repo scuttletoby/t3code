@@ -3585,6 +3585,78 @@
           null
         ]
       }
+    },
+    {
+      "name": "trailing -rN, _rN, and repeated markers share one key while numeric suffixes, merge_path, and non-trailing markers stay distinct",
+      "posts": [
+        {
+          "body": "lens: merge-path-r2 · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "body": "lens: merge_path · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "body": "lens: code_r3 · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "body": "lens: code-r2-r3 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "body": "lens: di-1 · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "body": "lens: data-2 · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "body": "lens: foo-r2 bar · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "history": [
+        ["merge-path-r2", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["merge_path", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        ["code_r3", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["code-r2-r3", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        ["di-1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["data-2", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["foo-r2 bar", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+      ],
+      "entries": {
+        "merge-path": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null],
+        "merge_path": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", null],
+        "code": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", null],
+        "di-1": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null],
+        "data-2": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null],
+        "foo-r2 bar": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null]
+      }
+    },
+    {
+      "name": "a first-line header that names only a hyphenated round (-r3, -r2-r3, * -r3 *) reads nothing",
+      "posts": [
+        {
+          "body": "lens: -r3 · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "body": "lens: -r2-r3 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        {
+          "body": "lens: * -r3 * · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc"
+        }
+      ],
+      "history": [],
+      "entries": {
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:00Z, its first-line header names no lens (a placeholder, a round or nothing), starts with 'lens: -r3 · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaa')": [
+          null,
+          null
+        ],
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:01Z, its first-line header names no lens (a placeholder, a round or nothing), starts with 'lens: -r2-r3 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbb')": [
+          null,
+          null
+        ],
+        "comment without a first-line lens header (by someone at 2026-01-01T00:00:02Z, its first-line header names no lens (a placeholder, a round or nothing), starts with 'lens: * -r3 * · reviewer: x · read at: ccccccccccccccccccccc')": [
+          null,
+          null
+        ]
+      }
     }
   ],
   "rounds": [
@@ -3862,6 +3934,25 @@
         "code": [
           "report",
           "lens: code r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": true,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 3 of 4, approach lens approach required from round 3; no blocker or major open"
+      }
+    },
+    {
+      "name": "a deleted older round still counts by a hyphenated round marker",
+      "config": "basic",
+      "history": [["code-r3", "cccccccccccccccccccccccccccccccccccccccc"]],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code-r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
         ]
       },
       "expect": {
@@ -4740,6 +4831,66 @@
           "lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
         ],
         "text": "round 2 of 2; lens code reported a major that no later round cleared (issue #99): 'major: two writers race'; fix it, and lens code posts a new report on the fixed head with no blocker or major (`major: none`); or the owner decides it, not an override (review.override_authors lists no one: issue #78, agents post as the owner's login, so an override from it proves no person; the list stays empty until agents post under their own GitHub App identity, issue #916)"
+      }
+    },
+    {
+      "name": "a deleted older round still counts by an underscored round marker (_r3)",
+      "config": "basic",
+      "history": [["code_r3", "cccccccccccccccccccccccccccccccccccccccc"]],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code_r3 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 3,
+        "approach": true,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 3 of 4, approach lens approach required from round 3; no blocker or major open"
+      }
+    },
+    {
+      "name": "a deleted older round counts the highest of repeated round markers (-r4-r2)",
+      "config": "basic",
+      "history": [["code-r4-r2", "cccccccccccccccccccccccccccccccccccccccc"]],
+      "reports": {
+        "code": [
+          "report",
+          "lens: code-r4-r2 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 4,
+        "approach": true,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 4 of 4, approach lens approach required from round 3; no blocker or major open"
+      }
+    },
+    {
+      "name": "non-trailing (foo-r2 bar) and emphasis-wrapped bare (* -r2 *) markers do not raise the round count",
+      "config": "basic",
+      "history": [
+        ["foo-r2 bar", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ["* -r2 *", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+      ],
+      "reports": {
+        "foo-r2 bar": [
+          "report",
+          "lens: foo-r2 bar · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: none"
+        ]
+      },
+      "expect": {
+        "round": 1,
+        "approach": false,
+        "over_cap": false,
+        "findings": [],
+        "problems": [],
+        "text": "round 1 of 4; no blocker or major open"
       }
     }
   ],
@@ -5666,6 +5817,31 @@
         "again": [],
         "passes": true
       }
+    },
+    {
+      "name": "hyphenated round markers (code-r3, code-r4) count as rounds of code and clear earlier findings",
+      "posts": [
+        {
+          "body": "lens: code · reviewer: x · read at: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nblocker: none\nmajor: two writers race"
+        },
+        {
+          "body": "lens: code-r3 · reviewer: x · read at: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nblocker: none\nmajor: still races on retry"
+        },
+        {
+          "body": "lens: code-r4 · reviewer: x · read at: cccccccccccccccccccccccccccccccccccccccc\nblocker: none\nmajor: none"
+        }
+      ],
+      "head": "cccccccccccccccccccccccccccccccccccccccc",
+      "same": [],
+      "override_authors": [],
+      "required": ["code"],
+      "expect": {
+        "reads": {
+          "code": "cccccccccccccccccccccccccccccccccccccccc"
+        },
+        "again": [],
+        "passes": true
+      }
     }
   ],
   "linear": [
@@ -6032,6 +6208,27 @@
       ],
       "expect": null,
       "ms": 2000
+    },
+    {
+      "name": "lens_key, leading emphasis tokens before trailing digits",
+      "fn": "names_a_lens",
+      "parts": [
+        ["* ", 8000],
+        ["a", 1],
+        ["1", 8000]
+      ],
+      "expect": true,
+      "ms": 500
+    },
+    {
+      "name": "lens_key, many trailing -r1 markers",
+      "fn": "lens_key",
+      "parts": [
+        ["a", 1],
+        ["-r1", 21000]
+      ],
+      "expect": "a",
+      "ms": 500
     }
   ],
   "py_unicode": {
@@ -11566,6 +11763,63 @@
         "state_line": true
       },
       "refused": false
+    },
+    {
+      "name": "a lens named like a hyphenated round marker (-r3)",
+      "review": {
+        "version": 1,
+        "mode": "enforce",
+        "rules": [
+          {
+            "name": "data",
+            "weight": "critical",
+            "paths": ["src/storage/**", "migrations/**"],
+            "lenses": ["data-1", "data-2"]
+          },
+          {
+            "name": "docs",
+            "weight": "light",
+            "paths": ["docs/**", "**/*.md"],
+            "lenses": []
+          },
+          {
+            "name": "code",
+            "weight": "normal",
+            "paths": ["**"],
+            "lenses": ["code"]
+          }
+        ],
+        "lenses": {
+          "data-1": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "data-2": {
+            "prompt": ".github/lenses/data.md"
+          },
+          "code": {
+            "prompt": ".github/lenses/code.md"
+          },
+          "approach": {
+            "prompt": ".github/lenses/approach.md"
+          },
+          "-r3": {
+            "prompt": ".github/lenses/code.md"
+          }
+        },
+        "min_lenses": {
+          "critical": 2,
+          "normal": 1,
+          "light": 0
+        },
+        "rounds": {
+          "approach_at": 3,
+          "max": 4,
+          "approach_lens": "approach"
+        },
+        "findings": true,
+        "state_line": true
+      },
+      "refused": true
     }
   ],
   "round_configs": [

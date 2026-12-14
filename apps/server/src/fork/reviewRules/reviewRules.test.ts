@@ -19,6 +19,7 @@ import {
   lensProblem,
   lensScan,
   looksProblem,
+  namesALens,
   notLensReport,
   reportProblem,
 } from "./lensComment.ts";
@@ -199,6 +200,8 @@ describe("the shared vectors", () => {
       read_findings: (body) => readFindings(body),
       read_findings_unmarked: (body) => readFindings(body, true),
       lens_problem: (body) => lensProblem(body, V.override_prefix),
+      lens_key: (body) => lensKey(body),
+      names_a_lens: (body) => namesALens(body),
     };
     for (const v of V.linear) {
       const body = (v.parts as Array<[string, number]>).map(([text, n]) => text.repeat(n)).join("");
