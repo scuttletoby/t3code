@@ -184,6 +184,7 @@ CONFIG_FILES = ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM')
 CATCH_UP_MARK = 'catch-up-rebase (fork-kit/slot-filler)'
 SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
 RETRYABLE_STATUSES = ('failed', 'cancelled')
+_SLOT_FILLER = None
 SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, lock held, already handled)
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
 LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
@@ -754,25 +755,20 @@ class Tool:
         own = item.get('repo')
         if isinstance(own, str) and own and own.lower() != self.repo.lower():
             return False
-        if item.get('pr') == n:
-            return True
-        if re.search(rf'(^|-){n}(-|\.r\d+$|$)', iid):
-            return True
-        if isinstance(item.get('retryOf'), str) and re.search(rf'(^|-){n}(-|$)', item['retryOf']):
-            return True
-        if re.search(rf'#{n}(?![0-9])', str(item.get('title') or '')):
-            return True
         text = str(item.get('text') or '') + '\n' + self.brief_text_of(item.get('brief'))
-        return re.search(rf'(#|/pull/|\bPR\s+#?){n}(?![0-9])', text) is not None
+        return self.slot_filler().names_pr(item, iid, n, text)
 
     def slot_filler(self):
-        """bin/slot-filler as a module (its T3 route client)."""
+        """bin/slot-filler as a module (its T3 route client and shared item-id/retry helpers)."""
+        global _SLOT_FILLER
         if not hasattr(self, '_sf'):
-            path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'slot-filler')
-            loader = importlib.machinery.SourceFileLoader('slot_filler_api', path)
-            sf = importlib.util.module_from_spec(importlib.util.spec_from_loader('slot_filler_api', loader))
-            loader.exec_module(sf)
-            self._sf = sf
+            if _SLOT_FILLER is None:
+                path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'slot-filler')
+                loader = importlib.machinery.SourceFileLoader('slot_filler_api', path)
+                sf = importlib.util.module_from_spec(importlib.util.spec_from_loader('slot_filler_api', loader))
+                loader.exec_module(sf)
+                _SLOT_FILLER = sf
+            self._sf = _SLOT_FILLER
         return self._sf
 
     def children_by_task(self, parent):
@@ -832,27 +828,29 @@ class Tool:
         return self._filler_blocked
 
     def started_retry_status(self, iid, name):
-        """('none'|'retryable'|'live_or_unknown'|'blocked', reason_or_none) for a queue file whose started/ exists."""
+        """('none'|'retryable'|'live_or_unknown'|'blocked', reason_or_none, [started filenames]) for a queue file
+        whose started/ exists."""
         started_dir = os.path.join(self.queue_dir, 'started')
-        base_path = os.path.join(started_dir, name)
-        if not os.path.exists(base_path):
-            return 'none', None
-        recs = [(name, read_item(base_path))]
-        retry_re = re.compile(rf'{re.escape(iid)}\.r\d+\.json$')
-        for other in sorted(os.listdir(started_dir)) if os.path.isdir(started_dir) else []:
-            if not other.endswith('.json') or other == name:
-                continue
-            r = read_item(os.path.join(started_dir, other))
-            if r.get('retryOf') == iid or (not r and retry_re.fullmatch(other)):
-                recs.append((other, r))
+        if not os.path.exists(os.path.join(started_dir, name)):
+            return 'none', None, []
+        sf = self.slot_filler()
+        recs = sf.started_records_for_dir(started_dir, iid)
+        fnames = [fn for fn, _ in recs]
+        if not recs:
+            return 'blocked', f'started/{name} exists (already started)', [name]
         for fname, rec in recs:
+            if not isinstance(rec, dict):
+                return 'blocked', f'started/{fname} exists (already started; unreadable record)', fnames
             tid = rec.get('taskId')
             if not isinstance(tid, str) or not tid:
-                return 'blocked', f'started/{fname} exists (already started; no taskId)'
-            parent = rec.get('parentThreadId') or self.cfg.get('parentThreadId')
+                return 'blocked', f'started/{fname} exists (already started; no taskId)', fnames
+            raw_parent = rec.get('parentThreadId')
+            if raw_parent is not None and not sf.thread_id_ok(raw_parent):
+                return 'blocked', f'started/{fname} exists (already started; invalid parentThreadId)', fnames
+            parent = raw_parent or self.cfg.get('parentThreadId')
             by_task = self.children_by_task(parent) if parent else None
             if by_task is None:
-                return 'live_or_unknown', None
+                return 'live_or_unknown', None, fnames
             child = by_task.get(tid)
             ctid = rec.get('childThreadId')
             live_thread = (isinstance(ctid, str) and bool(ctid)
@@ -860,42 +858,55 @@ class Tool:
                                    and c.get('live', c.get('status') not in SETTLED)
                                    for c in by_task.values()))
             if live_thread or (child is not None and child.get('live', child.get('status') not in SETTLED)):
-                return 'live_or_unknown', f'started/{fname} exists (task {tid} is still live)'
+                return 'live_or_unknown', f'started/{fname} exists (task {tid} is still live)', fnames
             if child is None:
-                return 'blocked', f'started/{fname} exists (already started)'
+                return 'blocked', f'started/{fname} exists (already started)', fnames
             st = child.get('status')
             if st not in RETRYABLE_STATUSES:
-                return 'blocked', f'started/{fname} exists (already started; task {st})'
-        return 'retryable', None
+                return 'blocked', f'started/{fname} exists (already started; task {st})', fnames
+        return 'retryable', None, fnames
 
     def queued_blocked_why(self, path, iid, n, own):
         """('ok'|'blocked'|'covered_by_started', reason_or_none) for a queued writer item naming PR n."""
         name = os.path.basename(path)
-        st_state, st_why = self.started_retry_status(iid, name)
+        sf = self.slot_filler()
+        st_state, st_why, fnames = self.started_retry_status(iid, name)
         if st_state == 'blocked':
             return 'blocked', st_why
         if st_state == 'live_or_unknown':
-            rec = read_item(os.path.join(self.queue_dir, 'started', name))
-            riid = str(rec.get('id') or name[:-5])
-            if rec.get('kind') != 'lens' and (own.match(riid) or self.names_pr(rec, riid, n)):
-                return 'covered_by_started', None
+            started_dir = os.path.join(self.queue_dir, 'started')
+            for fn in fnames or [name]:
+                rec = read_item(os.path.join(started_dir, fn))
+                riid = str(rec.get('id') or fn[:-5])
+                if rec.get('kind') != 'lens' and (own.match(sf.base_item_id(riid, rec)) or self.names_pr(rec, riid, n)):
+                    return 'covered_by_started', None
             return 'blocked', st_why or f'started/{name} exists (already started)'
         retryable = st_state == 'retryable'
+
+        def stale_started_refusal(text):
+            return retryable and any(f'started/{fn} exists' in text for fn in (fnames or [name]))
+
+        try:
+            cur_mtime = os.stat(path).st_mtime_ns
+        except OSError:
+            cur_mtime = None
         entry = self.filler_blocked().get(name)
         stale_blocked = False
         if isinstance(entry, dict) and isinstance(entry.get('why'), str) and entry['why']:
-            try:
-                cur_mtime = os.stat(path).st_mtime_ns
-            except OSError:
-                cur_mtime = None
             if entry.get('mtimeNs') is None or cur_mtime == entry.get('mtimeNs'):
-                if not (retryable and f'started/{name}' in entry['why']):
+                if not stale_started_refusal(entry['why']):
                     return 'blocked', entry['why']
             else:
                 stale_blocked = True
         note = None if stale_blocked else self.filler_notes().get(f'item/{name}')
         if isinstance(note, str) and (note.startswith('refused ') or note.startswith('not starting ')):
-            if not (retryable and f'started/{name} exists' in note):
+            notes_newer = True
+            if entry is None and cur_mtime is not None:
+                try:
+                    notes_newer = cur_mtime <= os.stat(os.path.join(self.state_dir, 'notes.json')).st_mtime_ns
+                except OSError:
+                    notes_newer = True
+            if notes_newer and not stale_started_refusal(note):
                 return 'blocked', note
         return 'ok', None
 
@@ -930,6 +941,7 @@ class Tool:
                 elif qstate == 'blocked' and (n, iid) not in self._blocked_logged:
                     self._blocked_logged.add((n, iid))
                     self.log(f'#{n}: queued {iid} is blocked (will not start: {qwhy}); not counted as a working writer')
+        sf = self.slot_filler()
         started = os.path.join(self.queue_dir, 'started')
         for name in sorted(os.listdir(started)) if os.path.isdir(started) else []:
             if not name.endswith('.json'):
@@ -938,7 +950,7 @@ class Tool:
             iid = str(rec.get('id') or name[:-5])
             if iid == own_id or rec.get('kind') == 'lens':
                 continue
-            if not (own.match(iid) or self.names_pr(rec, iid, n)):
+            if not (own.match(sf.base_item_id(iid, rec)) or self.names_pr(rec, iid, n)):
                 continue
             parent = rec.get('parentThreadId') or self.cfg.get('parentThreadId')
             live = self.live_children(parent) if parent and rec.get('taskId') else None
@@ -975,7 +987,7 @@ class Tool:
         """Moves one of our queued items to cancelledDir. Call it under filler_lock. False: it is being started
         (an inflight marker), so it is left alone."""
         iid = os.path.basename(path)[:-5]
-        if os.path.exists(os.path.join(self.state_dir, 'inflight', f'{iid}.json')):
+        if self.slot_filler().inflight_match(os.path.join(self.state_dir, 'inflight'), iid, path):
             self.log(f'{iid} is being started; left alone, next run')
             return False
         if self.dry:

@@ -2617,6 +2617,59 @@ class BrokenQueueFiles(Base):
         self.run_filler()
         self.assertNotIn('w3.r2', self.started_ids())
 
+    def test_retry_fails_closed_on_t3_error_live_retry_corrupt_parent_and_normalizes_retry_id(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['idleAlarm'] = {'enabled': False}
+
+        # Live retry (w1.r2 running while w1 failed) blocks w1.r3.
+        self.item('w1')
+        self.run_filler()
+        self.w.api.live[0]['status'], self.w.api.live[0]['live'] = 'failed', False
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2'])
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+
+        # T3 status-read error on a started/ collision aborts pass and never retries.
+        self.w.api.live[1]['status'], self.w.api.live[1]['live'] = 'failed', False
+        self.w.api.down = True
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
+        self.w.api.down = False
+        os.remove(os.path.join(self.q, 'w1.json'))
+
+        # Queueing a retry run id directly (w1.r2) normalizes to root id (w1.r3 with retryOf='w1', never w1.r2.r2).
+        self.item('w1.r2')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2', 'w1.r3'])
+        self.assertNotIn('w1.r2.r2', self.started_ids())
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'started', 'w1.r3.json')).get('retryOf'), 'w1')
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'w1.r2.json')))
+
+        # Queueing w1.r2 when root w1 completed must refuse (checks full family).
+        self.w.api.live[0]['status'], self.w.api.live[0]['live'] = 'completed', False
+        self.w.api.live[2]['status'], self.w.api.live[2]['live'] = 'failed', False
+        self.item('w1.r2')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w1.r2', 'w1.r3'])
+        os.remove(os.path.join(self.q, 'w1.r2.json'))
+
+        # Corrupt/malformed parentThreadId in started/ fails closed on that item without crashing the pass.
+        self.write('queue/started/badp.json', json.dumps({'id': 'badp', 'taskId': 't-bad', 'parentThreadId': 123}))
+        self.write('queue/started/badp2.json', json.dumps({'id': 'badp2', 'taskId': 't-bad2',
+                                                           'parentThreadId': ' bad '}))
+        self.item('badp')
+        self.item('badp2')
+        self.item('good')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertIn('good', self.started_ids())
+        self.assertNotIn('badp.r2', self.started_ids())
+        self.assertNotIn('badp2.r2', self.started_ids())
+
 
 class RefusedFiles(Base):
     def test_a_refused_hand_written_file_is_told_once_per_content_to_its_parent(self):
@@ -3339,6 +3392,31 @@ class Lenses(Base):
             with self.subTest(bad=bad), self.assertRaises(sf.ConfigError):
                 sf.load_config(path)
 
+    def test_retried_lens_watch_item_does_not_double_count_against_max_rounds(self):
+        # Round 1 on HEAD failed and retried as .r2: both started/ files belong to round 1, so round 2 on HEAD2
+        # still renders with round == 2 instead of exhausting default maxRounds (2) or inflating round to 3.
+        self.w.prs[7] = green(HEAD)
+        self.run_filler()
+        iid1 = f'lens-7-code-{HEAD[:7]}'
+        self.assertIn(iid1, self.started_ids())
+        t1 = sf.read_json(os.path.join(self.q, 'started', iid1 + '.json'))['taskId']
+        for c in self.w.api.live:
+            if c['taskId'] == t1:
+                c['status'], c['live'] = 'failed', False
+        # Re-queue round 1 so filler retries it as .r2.
+        self.item(iid1, kind='lens', lens='code', pr=7, readyWhen={'type': 'pr-green', 'pr': 7, 'head': HEAD})
+        self.run_filler()
+        self.assertIn(iid1 + '.r2', self.started_ids())
+        for c in self.w.api.live:
+            c['status'], c['live'] = 'completed', False
+        # Head moves to HEAD2: round 2 must still be rendered with round == 2.
+        self.w.prs[7] = green(HEAD2)
+        self.run_filler()
+        iid2 = f'lens-7-code-{HEAD2[:7]}'
+        self.assertIn(iid2, self.started_ids())
+        rec2 = sf.read_json(os.path.join(self.q, 'started', iid2 + '.json'))
+        self.assertEqual(rec2.get('round'), 2)
+
 
 class Backlog(Base):
     """Standing work in backlog/ next to the queue folder: started only into slots no ready queue item fits."""
@@ -3976,6 +4054,31 @@ class IdleAlarm(Base):
         os.remove(os.path.join(self.q, 'bad.json'))
         self.runs(1, start=5)
         self.assertFalse(os.path.exists(os.path.join(self.state, 'blocked.json')))
+
+    def test_blocked_text_when_no_item_fits_and_blocked_preserved_when_machines_full(self):
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['idleAlarm'] = {'enabled': False}
+        f = sf.Filler(self.cfg, self.w)
+        f.blocked_queue = {'very-long-item-name.json': {'mtimeNs': 1, 'why': 'a very long blocking reason'}}
+        tiny = f.blocked_text(room=40)
+        self.assertNotIn(':  and', tiny)
+        self.assertNotIn(': and', tiny)
+        self.assertIn('blocked', tiny)
+        # A dead queue item (pinned head moved) recorded in blocked.json stays there when all machines are full.
+        self.w.prs[9] = green('2' * 40)
+        self.item('dead9', readyWhen={'type': 'pr-green', 'pr': 9, 'head': '1' * 40})
+        self.run_filler()
+        blocked_path = os.path.join(self.state, 'blocked.json')
+        self.assertIn('dead9.json', sf.read_json(blocked_path))
+        # Fill all slots on local and add a higher-priority ready item so fill() hits full and breaks before dead9.
+        self.cfg['machines']['local']['maxAgents'] = 1
+        self.item('live1', priority=9)
+        self.run_filler()
+        self.assertIn('live1', self.started_ids())
+        self.item('waiter2', priority=9)
+        self.run_filler()
+        self.assertTrue(os.path.exists(blocked_path))
+        self.assertIn('dead9.json', sf.read_json(blocked_path))
 
     def test_status_from_the_command_line(self):
         self.cfg['server'] = {'url': 'http://127.0.0.1:9', 'tokenFile': self.write('tok', 'x'), 'timeoutSeconds': 2}
@@ -4629,6 +4732,59 @@ class Autostep(Base):
         self.assertIn('finding 39', b)
         self.assertNotIn('finding 40\n', b)
         self.assertIn('and 60 more', b)
+
+    def test_a_live_retried_writer_counts_as_busy_in_autostep(self):
+        # Live retried writer identified only by id (w-fix-7.r2, no pr field or #7 in title/brief) blocks autostep.
+        brief = self.write('briefs/w-fix-7.md', 'Fix the bug.\n')
+        self.write('queue/started/w-fix-7.r2.json', json.dumps({
+            'id': 'w-fix-7.r2', 'retryOf': 'w-fix-7', 'title': 'Writer retry', 'kind': 'writer',
+            'brief': brief, 'taskId': 't-retry', 'parentThreadId': 'thread-orch', 'machine': 'local',
+        }))
+        self.w.api.live.append({'taskId': 't-retry', 'status': 'running', 'live': True, 'title': 'Writer retry'})
+        self.w.api.steps = [row(7, {'type': 'fix', 'failing': []})]
+        self.run_filler()
+        self.assertNotIn(f'auto-7-{H7}-fix', self.ids())
+
+    def test_inflight_retry_marker_blocks_cancel_stale(self):
+        # In-flight retry marker (auto-7-<H7>-fix.r2.json) prevents cancel_stale from cancelling queue/auto-7-<H7>-fix.json.
+        iid = f'auto-7-{H7}-fix'
+        qpath = self.item(iid, autostep={'pr': 7, 'head': HEAD, 'key': f'7:{HEAD}:fix'})
+        self.write(f'queue/started/{iid}.json', json.dumps({
+            'id': iid, 'kind': 'writer', 'taskId': 't-old', 'parentThreadId': 'thread-orch',
+        }))
+        self.w.api.live.append({'taskId': 't-old', 'status': 'failed', 'live': False})
+        self.write(f'state/inflight/{iid}.r2.json', json.dumps({
+            'item': {'id': iid + '.r2', 'retryOf': iid, 'kind': 'writer', 'title': 'Retry'},
+            'machine': 'north', 'requestId': 'req-r2', 'parentThreadId': 'thread-orch', 'from': qpath,
+        }))
+        self.cfg['machines']['north']['environmentId'] = 'env-north'
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.w.api.steps = [row(7, {'type': 'wait', 'why': 'ci pending'}, head=HEAD2)]
+        self.at(10)
+        self.run_filler()
+        self.assertTrue(os.path.exists(qpath))
+        self.assertFalse(os.path.exists(os.path.join(self.cancelled, iid + '.json')))
+
+    def test_lens_attempt_waits_every_minutes_after_a_retried_lens_settles(self):
+        iid = f'auto-7-{H7}-lens-r1-code-opus'
+        self.write(f'queue/started/{iid}.json', json.dumps({
+            'id': iid, 'kind': 'lens', 'taskId': 't1', 'parentThreadId': 'thread-orch',
+        }))
+        self.write(f'queue/started/{iid}.r2.json', json.dumps({
+            'id': iid + '.r2', 'retryOf': iid, 'kind': 'lens', 'taskId': 't2', 'parentThreadId': 'thread-orch',
+        }))
+        self.w.api.live = [
+            {'taskId': 't1', 'status': 'failed', 'live': False},
+            {'taskId': 't2', 'status': 'completed', 'live': False},
+        ]
+        # Base attempt already settled long ago, but retry .r2 just settled now: must NOT queue -again immediately.
+        self.write('state/autostep.json', json.dumps({
+            'done': {}, 'settled': {iid: sf.iso(NOW - datetime.timedelta(hours=1))},
+        }))
+        self.w.api.steps = [row(7, critical(['code'], tags=('opus',)))]
+        self.run_filler()
+        self.assertNotIn(iid + '-again', self.ids())
+        self.assertNotIn(iid + '-again', self.started_ids())
 
 
 def read(path):
@@ -5458,6 +5614,39 @@ class FixRed(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix-red-7-a1b2c3d', 'w-fix-7'])
 
+    def test_a_live_retried_writer_holds_fix_red_back(self):
+        # Live retried writer identified only by id (w-fix-7.r2, no pr field or #7 in title/brief) holds fix-red back.
+        self.w.prs[7] = red()
+        brief = self.write('briefs/w-fix-7.md', 'Fix the bug.\n')
+        self.write('queue/started/w-fix-7.r2.json', json.dumps({
+            'id': 'w-fix-7.r2', 'retryOf': 'w-fix-7', 'title': 'Writer retry', 'kind': 'writer',
+            'brief': brief, 'taskId': 't-retry', 'parentThreadId': 'thread-orch', 'machine': 'local',
+        }))
+        self.w.api.live.append({'taskId': 't-retry', 'status': 'running', 'live': True, 'title': 'Writer retry'})
+        self.run_filler()
+        self.assertNotIn(f'fix-red-7-{HEAD[:7]}', self.started_ids())
+        self.assertNotIn(f'fix-red-7-{HEAD[:7]}', self.queued_ids())
+
+    def test_inflight_retry_marker_blocks_fix_red_cancel(self):
+        # In-flight retry marker (fix-red-7-<H7>.r2.json) prevents queue_fix_red from cancelling the queue file.
+        iid = f'fix-red-7-{HEAD[:7]}'
+        qpath = self.item(iid, pr=7, fixRed={'pr': 7, 'head': HEAD, 'for': ['l7']},
+                          readyWhen={'type': 'pr-red', 'pr': 7, 'head': HEAD})
+        self.write(f'queue/started/{iid}.json', json.dumps({
+            'id': iid, 'kind': 'writer', 'taskId': 't-old', 'parentThreadId': 'thread-orch',
+        }))
+        self.w.api.live.append({'taskId': 't-old', 'status': 'failed', 'live': False})
+        self.write(f'state/inflight/{iid}.r2.json', json.dumps({
+            'item': {'id': iid + '.r2', 'retryOf': iid, 'kind': 'writer', 'title': 'Retry'},
+            'machine': 'north', 'requestId': 'req-r2', 'parentThreadId': 'thread-orch', 'from': qpath,
+        }))
+        self.cfg['machines']['north']['environmentId'] = 'env-north'
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.w.prs[7] = green()
+        self.run_filler()
+        self.assertTrue(os.path.exists(qpath))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'cancelled', iid + '.json')))
+
     def test_a_red_pr_of_another_repo_gets_its_own_fix_red_writer_never_confused_with_ours(self):
         self.cfg['machines']['north'].update(maxAgents=2, projects={'example/lib': 'project-lib'})
         self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib', 'ciCheck': 'build'}]
@@ -6057,7 +6246,7 @@ MUTATIONS = {
         "is None) and same_started(done, it):", "is None) and False:",
         'AddItem.test_an_id_that_is_taken_is_refused_and_the_same_item_again_is_fine'),
     'add of the same item while its start is in flight is fine': (
-        "if not why and os.path.exists(marker) and same_item(path, raw):", "if False:",
+        "if not why and marker and same_item(path, raw):", "if False:",
         'AddItem.test_a_retry_while_its_start_is_in_flight_is_the_same_item'),
     'add after a start compares what the item asked for': (
         "    if isinstance(asked, dict) and any(", "    if False and any(",
@@ -6171,7 +6360,7 @@ MUTATIONS = {
         "            why = self.still_wanted(mark, it)\n", "            why = None\n",
         'Autostep.test_an_item_does_not_start_when_its_pull_request_moved_since_the_sweep'),
     'autostep: hand work holds by every number it names': (
-        "            got.update(int(m) for m in ID_NUM_RE.findall(str(iid or it.get('id') or '')))",
+        "            for x in item_id_variants(iid or it.get('id'), it):\n                got.update(int(m) for m in ID_NUM_RE.findall(x))",
         "            pass", 'Autostep.test_hand_work_holds_by_every_pull_request_number_it_names'),
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
@@ -6494,7 +6683,8 @@ MUTATIONS = {
         "            if why:\n                self.cancel_fix_red(path, it, iid, why)\n", "",
         'FixRed.test_a_rerun_keeps_it_waiting_and_green_or_a_new_head_or_a_closed_pr_cancels_it'),
     'fix-red: a start in flight is never cancelled': (
-        "if not ref or not isinstance(fx, dict) or iid in pinned:", "if not ref or not isinstance(fx, dict):",
+        "if not ref or not isinstance(fx, dict) or iid in pinned or inflight_match(self.inflight_dir, iid, path):",
+        "if not ref or not isinstance(fx, dict):",
         'FixRed.test_a_start_in_flight_or_unreadable_github_is_never_cancelled'),
     'fix-red: above every lens': (
         "priority = max(num(fr.get('priority')) or 0, max(prios) + 1 if prios else 0)",
@@ -8526,6 +8716,48 @@ class FocusAndAreas(Base):
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertEqual(self.record('l2')['taskId'], self.record('l1')['taskId'])
         self.assertEqual([n for n in os.listdir(self.q) if n.endswith('.json')], [])
+
+    def test_focus_holds_retryable_off_focus_item_unless_retry_inflight_and_folds_retried_lens(self):
+        # 1. Off-focus retryable failed item is held outside focus (not started), unless its .r2 marker is in flight.
+        self.cfg['focus'] = ['ci']
+        self.item('a1', area='app')
+        self.write('queue/started/a1.json', json.dumps({
+            'id': 'a1', 'kind': 'writer', 'taskId': 't1', 'parentThreadId': 'thread-orch',
+        }))
+        self.w.api.live = [{'taskId': 't1', 'status': 'failed', 'live': False}]
+        self.run_filler()
+        self.assertEqual(self.held_ids(), ['a1'])
+        self.assertNotIn('a1.r2', self.started_ids())
+
+        # With an active .r2 inflight marker, hold_unfocused leaves it in queue/.
+        os.replace(os.path.join(self.q, 'held', 'a1.json'), os.path.join(self.q, 'a1.json'))
+        self.cfg['machines']['north']['environmentId'] = 'env-north'
+        self.w.api.link_status = {'env-north': 'unreachable'}
+        self.write('state/inflight/a1.r2.json', json.dumps({
+            'item': {'id': 'a1.r2', 'retryOf': 'a1', 'kind': 'writer', 'title': 'Retry'},
+            'machine': 'north', 'requestId': 'req-r2', 'parentThreadId': 'thread-orch',
+            'from': os.path.join(self.q, 'a1.json'),
+        }))
+        self.run_filler()
+        self.assertEqual(self.held_ids(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'a1.json')))
+
+        # 2. A retried lens (with retryOf) still folds into a lens batch and finish_batch removes its queue file.
+        os.remove(os.path.join(self.state, 'inflight', 'a1.r2.json'))
+        os.remove(os.path.join(self.q, 'a1.json'))
+        self.cfg['focus'] = []
+        self.w.prs = {n: dict(green(str(n) * 40), files=['.github/a']) for n in (1, 2)}
+        self.lens('l1', 1, priority=9)
+        self.lens('l2', 2)
+        self.write('queue/started/l2.json', json.dumps({
+            'id': 'l2', 'kind': 'lens', 'taskId': 't-l2', 'parentThreadId': 'thread-orch',
+        }))
+        self.w.api.live.append({'taskId': 't-l2', 'status': 'failed', 'live': False})
+        self.run_filler()
+        self.assertEqual(len(self.w.api.starts), 1)
+        self.assertIn('l2.r2', self.started_ids())
+        self.assertEqual(self.record('l2.r2')['batchOf'], 'l1')
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'l2.json')))
 
 
 if __name__ == '__main__':
