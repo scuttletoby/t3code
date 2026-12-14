@@ -353,17 +353,16 @@ def started_records_for_dir(started_dir, iid):
 
 def inflight_match(inflight_dir, iid, path=None):
     """Path of an active inflight marker in `inflight_dir` for queue item `iid` (and optional queue file `path`):
-    exact `<iid>.json`, `from == path` (same realpath), `item.retryOf` matching `iid`, or an unreadable marker named
-    like a retry of `iid`. Returns None if none matches."""
+    exact `<iid>.json`, `from` matching `path` or `<iid>.json`, `item.id == iid`, `item.retryOf == iid`, or an
+    unreadable marker named like a retry of `iid`. Returns None if none matches."""
     exact = os.path.join(inflight_dir, iid + '.json')
     if os.path.exists(exact):
         return exact
     if not os.path.isdir(inflight_dir):
         return None
     real = os.path.realpath(path) if path else None
-    root = base_item_id(iid)
+    want_name = iid + '.json'
     retry_re = retry_filename_re(iid)
-    root_re = retry_filename_re(root) if root != iid else retry_re
     for n in sorted(os.listdir(inflight_dir)):
         if not n.endswith('.json'):
             continue
@@ -373,22 +372,23 @@ def inflight_match(inflight_dir, iid, path=None):
         try:
             intent = read_json(mk)
         except (OSError, ValueError):
-            if retry_re.fullmatch(n) or root_re.fullmatch(n):
+            if retry_re.fullmatch(n):
                 return mk
             continue
         if not isinstance(intent, dict):
-            if retry_re.fullmatch(n) or root_re.fullmatch(n):
+            if retry_re.fullmatch(n):
                 return mk
             continue
         frm = intent.get('from')
-        if path and isinstance(frm, str) and (frm == path or os.path.realpath(frm) == real):
-            return mk
         mi = intent.get('item')
-        if isinstance(mi, dict):
-            ro = mi.get('retryOf')
-            if isinstance(ro, str) and ro and (ro == iid or base_item_id(ro) == root):
+        is_backlog = isinstance(mi, dict) and bool(mi.get('backlog'))
+        if isinstance(frm, str) and frm:
+            if path and (frm == path or os.path.realpath(frm) == real):
                 return mk
-            if not mi.get('backlog') and base_item_id(mi.get('id')) == root:
+            if not is_backlog and os.path.basename(frm) == want_name:
+                return mk
+        if isinstance(mi, dict):
+            if mi.get('id') == iid or mi.get('retryOf') == iid:
                 return mk
     return None
 
@@ -1801,14 +1801,15 @@ class Filler:
 
     def tell(self, rid, parent, text):
         """One message to `parent` per request id: told.json keeps the ids T3 took, so it is never sent again. One T3
-        did not take is tried again on the next run. For a settled or gone parent the config's gets it."""
+        did not take is tried again on the next run. For a settled or gone parent the config's gets it. True when
+        delivered (or already in told.json), False when not delivered."""
         try:
             told = read_json(self.told_path)
         except (OSError, ValueError):
             told = {}
         told = told if isinstance(told, dict) else {}
         if rid in told:
-            return
+            return True
         if self.parent_hold(parent):
             parent = self.cfg['parentThreadId']
         why = self.parent_hold(parent)
@@ -1818,11 +1819,12 @@ class Filler:
                 if isinstance(ans, dict) and ans.get('state') == 'sent':
                     write_json(self.told_path, dict(told, **{rid: iso(self.w.now())}))
                     self.log(f'told {parent}: {text}')
-                    return
+                    return True
                 why = str(ans)[:160]
             except ApiError as e:
                 why = str(e)
         self.note(f'tell/{rid}', f'NOT delivered to {parent} ({why}), tried again each run: {text}')
+        return False
 
     def save_notes(self):
         for k in [k for k in self.notes if k not in self.notes_seen]:
@@ -2324,17 +2326,16 @@ class Filler:
         d = expand(rt.get('dir')) or os.path.join(os.path.dirname(self.q.rstrip('/')) or '.', 'retired')
         return d, rt.get('afterDays', RETIRE_AFTER_DAYS) or None, [expand(x) for x in rt.get('dirs') or []]
 
-    def retire(self, path, why, folder):
-        """Moves the item file at `path` to the retired folder with retiredReason, retiredAt and retiredFrom (copy
-        first, then the source goes); its new path, or None when the file is gone or no JSON object. Safe to run
-        again: a copy of this same item there (a run that stopped before the source went) is written over, never a
-        second one; another item's file with that name is never: this one is `<id>.2.json` (.3 ...)."""
+    def retire_dest(self, path):
+        """(dest path, raw dict) for moving `path` into retired/, or (None, None) when gone, unreadable, no JSON object,
+        or already in retired/. Safe to run again: a copy of this same item there (a run that stopped before the source
+        went) is written over, never a second one; another item's file with that name is never: `<id>.2.json` (.3 ...)."""
         try:
             raw = read_json(path)
         except (OSError, ValueError):
-            return None
+            return None, None
         if not isinstance(raw, dict):
-            return None
+            return None, None
         bare = lambda x: {k: v for k, v in x.items() if k not in RETIRE_MARKS}  # noqa: E731
         d, stem, n = self.retire_cfg()[0], os.path.basename(path)[:-5], 1
         dest = os.path.join(d, stem + '.json')
@@ -2348,11 +2349,19 @@ class Filler:
             n += 1
             dest = os.path.join(d, f'{stem}.{n}.json')
         if os.path.realpath(dest) == os.path.realpath(path):
-            return None       # already in the retired folder: never written over itself, never removed
+            return None, None       # already in the retired folder: never written over itself, never removed
+        return dest, raw
+
+    def retire(self, path, why, folder):
+        """Moves the item file at `path` to the retired folder with retiredReason, retiredAt and retiredFrom (copy
+        first, then the source goes); its new path, or None when the file is gone or no JSON object."""
+        dest, raw = self.retire_dest(path)
+        if not dest:
+            return None
         write_json(dest, dict(raw, retiredReason=why, retiredAt=iso(self.w.now()), retiredFrom=folder))
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
-        self.log(f'retired {stem}: {why}; moved to {dest}')
+        self.log(f'retired {os.path.basename(path)[:-5]}: {why}; moved to {dest}')
         return dest
 
     def waited_s(self, it, mtime):
@@ -2363,68 +2372,147 @@ class Filler:
         return self.w.now().timestamp() - start
 
     def pr_gone(self, it):
-        """True when the item waits on a PR (readyWhen) that is closed, or merged while it waits for CI: it can never
-        fire. From the PR read ready() just made (no other gh call). Unreadable is not gone."""
+        """Why the item can never fire when its readyWhen PR is closed (or merged while it waits for CI), else None.
+        From the PR read ready() just made (no other gh call). Unreadable is not gone."""
         rw = it.get('readyWhen')
         if not isinstance(rw, dict) or rw.get('type') not in ('pr-green', 'pr-merged', 'pr-red'):
-            return False
+            return None
+        repo = self.item_repo(it)
         try:
-            p = self.pr(rw['pr'], self.item_repo(it))
+            p = self.pr(rw['pr'], repo)
         except Exception:  # noqa: BLE001 - GitHub down: nothing is known
-            return False
-        return p['state'] == 'CLOSED' or p['state'] == 'MERGED' and rw['type'] != 'pr-merged'
+            return None
+        if p['state'] == 'CLOSED':
+            pr = f'PR {self.pr_label(rw["pr"], repo)}'
+            return f'{pr} is closed without a merge' if rw['type'] == 'pr-merged' else f'{pr} is closed'
+        if p['state'] == 'MERGED' and rw['type'] != 'pr-merged':
+            return f'PR {self.pr_label(rw["pr"], repo)} is merged'
+        return None
 
     def retire_waiting(self, it, why, src, mtime):
         """A queue item that waits (`why`) moves to retired/ when its PR closed (or merged while it waits for CI), or
-        when it waited longer than retire.afterDays; its parent is told once. Never a backlog item, nor an
-        autostep one while autostep is on (its sweep cancels it). True when it moved."""
+        when it waited longer than retire.afterDays; its parent is told once before the queue file is removed so a
+        refused notify or crash in between tries again next run without losing the note. Never a backlog item, nor an
+        autostep one while autostep is on (its sweep cancels it). True when it moved or waits on its notify."""
         if it.get('backlog') or it.get('autostep') and self.autostep_cfg()[0]:
             return False
         days = self.retire_cfg()[1]
-        reason = why if self.pr_gone(it) else (f'waited over {days:g} days ({why})'
-                                               if days and self.waited_s(it, mtime) > days * 86400 else None)
-        dest = reason and self.retire(src or os.path.join(self.q, it['id'] + '.json'), reason, self.q)
-        if dest:
-            self.tell(f'retired:{it["id"]}:{iso(self.w.now())}', self.parent_of(it),
-                      f'[slot filler] {it["id"]} retired: {reason}. Moved to {dest}; to queue it again, move it back '
-                      'with another readyWhen.')
-        return bool(dest)
+        gone = self.pr_gone(it)
+        reason = gone or (f'waited over {days:g} days ({why})'
+                          if days and self.waited_s(it, mtime) > days * 86400 else None)
+        if not reason:
+            return False
+        path = src or os.path.join(self.q, it['id'] + '.json')
+        dest, _ = self.retire_dest(path)
+        if not dest:
+            return False
+        back = parse_time(it.get('retiredAt'))
+        since = int(max(mtime, back.timestamp()) if back else mtime)
+        rid = f'retired:{it["id"]}:{since}'
+        if not self.tell(rid, self.parent_of(it),
+                         f'[slot filler] {it["id"]} retired: {reason}. Moved to {dest}; to queue it again, move it '
+                         'back with another readyWhen.'):
+            return True
+        return bool(self.retire(path, reason, self.q))
 
-    def closed_prs(self, repo):
-        """{number: CLOSED or MERGED} of the repository's newest closed pull requests: one gh call per repository,
-        kept RETIRE_PRS_TTL_S in state/closed-prs.json for the parked folders."""
+    def closed_prs_row(self, repo):
+        """(state_path, full_state, repo_row) for state/closed-prs.json, fetching the newest 1000 closed PRs when
+        missing or older than RETIRE_PRS_TTL_S."""
         path = os.path.join(self.state, 'closed-prs.json')
         try:
             st = read_json(path)
         except (OSError, ValueError):
             st = {}
         st = st if isinstance(st, dict) else {}
-        row = st.get(repo.lower())
+        key = repo.lower()
+        row = st.get(key)
         if not (isinstance(row, dict) and isinstance(row.get('prs'), dict) and self.young(row.get('at'),
                                                                                            RETIRE_PRS_TTL_S)):
             rows = self.w.gh(['pr', 'list', '-R', repo, '--state', 'closed', '--limit', '1000',
-                              '--json', 'number,state'])
-            row = st[repo.lower()] = {'at': iso(self.w.now()), 'prs': {
-                str(r['number']): r['state'] for r in rows or []
-                if isinstance(r, dict) and r.get('state') in ('CLOSED', 'MERGED') and pr_number_ok(r.get('number'))}}
+                              '--json', 'number,state']) or []
+            prs = {str(r['number']): r['state'] for r in rows
+                   if isinstance(r, dict) and r.get('state') in ('CLOSED', 'MERGED') and pr_number_ok(r.get('number'))}
+            nums = [int(k) for k in prs]
+            row = st[key] = {'at': iso(self.w.now()), 'prs': prs, 'cut': len(rows) >= 1000,
+                             'oldest': min(nums) if nums else None, 'checked': {}}
             write_json(path, st)
-        return row['prs']
+        return path, st, row
+
+    def closed_prs(self, repo):
+        """{number: CLOSED or MERGED} of the repository's newest closed pull requests: one gh call per repository,
+        kept RETIRE_PRS_TTL_S in state/closed-prs.json for the parked folders."""
+        return self.closed_prs_row(repo)[2]['prs']
+
+    def parked_pr_state(self, repo, n, budget, failed=None):
+        """State of PR `n` in `repo` for retire_parked(): 'CLOSED', 'MERGED', 'OPEN', or None when not closed/skipped.
+        Uses closed_prs()'s cached 1000-PR list first; if that list hit the 1000-PR cap and `n` is older than its
+        oldest entry, falls back to self.pr(n, repo) (cached in closed-prs.json for the same TTL, capped by budget).
+        Repo-wide closed_prs_row() errors propagate; per-PR lookup errors are noted and return None."""
+        path, st, row = self.closed_prs_row(repo)
+        sn = str(n)
+        if sn in row['prs']:
+            return row['prs'][sn]
+        cut = row.get('cut') if isinstance(row.get('cut'), bool) else len(row['prs']) >= 1000
+        if not cut:
+            return None
+        oldest = row.get('oldest')
+        if isinstance(oldest, bool) or not isinstance(oldest, int):
+            oldest = min((int(k) for k in row['prs'] if isinstance(k, str) and k.isdigit()), default=None)
+        if oldest is not None and n >= oldest:
+            return None
+        checked = row.get('checked') if isinstance(row.get('checked'), dict) else {}
+        if sn in checked:
+            return checked[sn]
+        fk = (repo.lower(), n)
+        if failed is not None and fk in failed:
+            return None
+        if budget[0] <= 0:
+            return None
+        budget[0] -= 1
+        try:
+            state = self.pr(n, repo)['state']
+        except Exception as e:  # noqa: BLE001 - deleted PR, issue number, or per-PR error: keep retiring the repo
+            if failed is not None:
+                failed.add(fk)
+            self.note(f'retire/{repo.lower()}/{n}',
+                      f'retire: PR {self.pr_label(n, repo)} unreadable ({str(e)[:120]}); asked again next run')
+            return None
+        if state in ('OPEN', 'CLOSED', 'MERGED'):
+            checked[sn] = state
+            row['checked'] = checked
+            try:
+                write_json(path, st)
+            except OSError:
+                pass
+        return state
 
     def retire_parked(self):
         """Nothing starts from held/ (outside the focus) or the parked folders (retire.dirs: items people hold by
         hand), so nothing else ever looks at them again. Here an item there that waits on a PR (readyWhen, or a
         lens-watch file's `pr`) that is closed, or merged while it waits for CI, moves to retired/; in a parked
         folder also one older than retire.afterDays (never a standing `repeat` item, never held/: the focus decides
-        there). A repository gh cannot read now is asked again next run; the log says so."""
+        there). Autostep items in held/ are left to cancel_stale while autostep is on. A repository gh cannot read now
+        is asked again next run; the log says so."""
         retired, days, dirs = self.retire_cfg()
-        unread, own = {}, {os.path.realpath(x) for x in (retired, self.q, self.started_dir, self.backlog_dir)}
-        for folder, aged in [(self.held_dir, False)] + [(x, True) for x in dirs if os.path.realpath(x) not in own]:
+        unread, seen = {}, {os.path.realpath(x) for x in (retired, self.q, self.started_dir, self.backlog_dir,
+                                                          self.held_dir)}
+        folders = [(self.held_dir, False)]
+        for x in dirs:
+            rx = os.path.realpath(x)
+            if rx not in seen:
+                seen.add(rx)
+                folders.append((x, True))
+        autostep_on = bool(self.autostep_cfg()[0])
+        budget, failed_prs = [20], set()
+        for folder, aged in folders:
             for path in self.queue_files(folder):
                 try:
                     it, mtime = read_json(path), os.path.getmtime(path)
                 except (OSError, ValueError):
                     continue
                 if not isinstance(it, dict):
+                    continue
+                if folder == self.held_dir and it.get('autostep') and autostep_on:
                     continue
                 rw = it.get('readyWhen')
                 if not isinstance(rw, dict) and isinstance(it.get('lenses'), list):
@@ -2433,10 +2521,13 @@ class Filler:
                 if isinstance(rw, dict) and rw.get('type') in ('pr-green', 'pr-merged', 'pr-red') \
                         and pr_number_ok(rw.get('pr')):
                     repo = self.item_repo(it)
-                    try:
-                        state = self.closed_prs(repo).get(str(rw['pr'])) if repo not in unread else None
-                    except Exception as e:  # noqa: BLE001 - GitHub down: nothing is known, ask next run
-                        unread[repo], state = str(e)[:120], None
+                    if repo in unread:
+                        state = None
+                    else:
+                        try:
+                            state = self.parked_pr_state(repo, rw['pr'], budget, failed_prs)
+                        except Exception as e:  # noqa: BLE001 - GitHub down: nothing is known, ask next run
+                            unread[repo], state = str(e)[:120], None
                     if state == 'CLOSED' or state == 'MERGED' and rw['type'] != 'pr-merged':
                         reason = f'PR {self.pr_label(rw["pr"], repo)} is {state.lower()}'
                 if not reason and aged and days and not it.get('repeat') and self.waited_s(it, mtime) > days * 86400:
@@ -2991,8 +3082,11 @@ class Filler:
                     self.batched[m['id']] = it['id']
                     if m.get('retryOf'):
                         self.batched[m['retryOf']] = it['id']
+                    frm = m.get('from')
+                    if isinstance(frm, str) and frm.endswith('.json'):
+                        self.batched[os.path.basename(frm)[:-5]] = it['id']
 
-    def fold_lenses(self, lead, rest, pinned, asked):
+    def fold_lenses(self, lead, rest, pinned, asked, sources=None):
         """Folds into a lens item that has a machine to go to the other ready ones (`rest`, in their order) of the same
         lens and area, whatever round each is in, up to lensBatch.maxPrs pull requests (its `batch`). Only items that
         would start the same way (parent, repository, account, model, the machines they can go to, ...) share a run; an
@@ -3002,9 +3096,14 @@ class Filler:
         own = ('id', 'retryOf', 'title', 'brief', 'priority', 'readyWhen', 'autostep', 'pr', 'prs', 'issue', 'area')
         alike = lambda it: [self.item_repo(it), {k: v for k, v in it.items() if k not in own}]  # noqa: E731
         goes = lambda it: [n for n in self.cfg['machines'] if self.fits(it, n)]  # noqa: E731
+        src_id = lambda it: (os.path.basename(sources[it['id']])[:-5]  # noqa: E731
+                             if sources and isinstance(sources.get(it['id']), str)
+                             and sources[it['id']].endswith('.json') else None)
         rest = [it for it in rest if it['kind'] == 'lens' and it['id'] not in pinned and it['id'] not in self.stopped
                 and it['id'] not in self.batched and it.get('retryOf') not in pinned
-                and it.get('retryOf') not in self.batched and alike(it) == alike(asked) and lens_pr(it)[0]]
+                and it.get('retryOf') not in self.batched and src_id(it) not in pinned
+                and src_id(it) not in self.stopped and src_id(it) not in self.batched
+                and alike(it) == alike(asked) and lens_pr(it)[0]]
         if cap < 2 or not rest or not self.cfg.get('areas') or not lead.get('lens') or not lens_pr(lead)[0]:
             return
         area = self.item_area(lead)[0]
@@ -3028,13 +3127,21 @@ class Filler:
             run.pop()
         if len(run) == 1:
             return
+        batch = []
         for m in run[1:]:
             self.batched[m['id']] = lead['id']
             if m.get('retryOf'):
                 self.batched[m['retryOf']] = lead['id']
+            sid = src_id(m)
+            if sid:
+                self.batched[sid] = lead['id']
+            entry = dict(m)
+            if sources and isinstance(sources.get(m['id']), str) and sources[m['id']]:
+                entry['from'] = sources[m['id']]
+            batch.append(entry)
         prs = [lens_pr(m)[0] for m in run]
         # `own`: what the first item itself says, for its started record (`add` compares a retry with it)
-        lead.update(own={'title': lead['title'], 'brief': lead['brief']}, batch=[dict(m) for m in run[1:]], batchPrs=prs,
+        lead.update(own={'title': lead['title'], 'brief': lead['brief']}, batch=batch, batchPrs=prs,
                     brief=brief, title=number_title(f'lens {lead["lens"]}, area {area}', prs))
 
     def batch_brief(self, area, run):
@@ -3067,9 +3174,12 @@ class Filler:
         for m in it.get('batch') or []:
             with_task = {k: rec[k] for k in ('taskId', 'childThreadId', 'machine', 'requestId', 'parentThreadId',
                                              'startedAt', 'chosenModel') if k in rec}
-            write_json(os.path.join(self.started_dir, m['id'] + '.json'), dict(m, **with_task, batchOf=it['id']))
+            m_rec = {k: v for k, v in m.items() if k != 'from'}
+            write_json(os.path.join(self.started_dir, m['id'] + '.json'), dict(m_rec, **with_task, batchOf=it['id']))
+            src_path = m.get('from') if isinstance(m.get('from'), str) and m.get('from') else os.path.join(
+                self.q, (m.get('retryOf') or m['id']) + '.json')
             with contextlib.suppress(FileNotFoundError):
-                os.remove(os.path.join(self.q, (m.get('retryOf') or m['id']) + '.json'))
+                os.remove(src_path)
 
     def note_batched(self):
         """Why a lens item still queued is not asked for by itself: the item its run goes with is named."""
@@ -3689,6 +3799,15 @@ class Filler:
                     got.discard(c['pr'])
             return got
 
+        def busy_name(it, fallback=None):
+            if isinstance(it, dict):
+                ro = it.get('retryOf')
+                if isinstance(ro, str) and ro:
+                    return started_root_id(self.started_dir, ro)
+                if isinstance(it.get('id'), str) and it['id']:
+                    return it['id']
+            return fallback
+
         for d in (self.q, self.backlog_dir, self.held_dir):
             for path in self.queue_files(d):
                 iid = os.path.basename(path)[:-5]
@@ -3699,11 +3818,11 @@ class Filler:
                 if d == self.held_dir and not isinstance(it, dict):
                     it = {}
                 with contextlib.suppress(AttributeError):
-                    add(prs_of(it, iid), iid)
+                    add(prs_of(it, iid), busy_name(it, iid))
         for path in self.queue_files(self.inflight_dir):
             try:
                 it = read_json(path)['item']
-                add(prs_of(it), it.get('id'))
+                add(prs_of(it), busy_name(it))
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 pass
         for path in self.queue_files(os.path.join(self.q, 'lens-watch')):
@@ -3717,7 +3836,7 @@ class Filler:
                 continue
             rec = recs.get(c.get('taskId'))
             if rec:
-                add(prs_of(rec), rec.get('id'))
+                add(prs_of(rec), busy_name(rec))
             else:
                 add(prs_of({'title': c.get('title')}), f'"{str(c.get("title"))[:60]}"')
         return out
@@ -5872,7 +5991,7 @@ class Filler:
         """Whether a queue or backlog file was written after this pass read them (a new or changed item)."""
         return bool(self.queue_marks() - getattr(self, 'seen', set()))
 
-    def record_blocked(self, path, why):
+    def record_blocked(self, path, why, stage='fill'):
         """Notes a file sitting in queue/ that the filler will not start this run, for the idle alarm and catch-up."""
         try:
             if os.path.realpath(os.path.dirname(path)) != os.path.realpath(self.q):
@@ -5880,12 +5999,13 @@ class Filler:
             st = os.stat(path)
         except OSError:
             return
-        self.blocked_queue[os.path.basename(path)] = {'mtimeNs': st.st_mtime_ns, 'why': str(why)}
+        self.blocked_queue[os.path.basename(path)] = {'mtimeNs': st.st_mtime_ns, 'why': str(why), 'stage': stage}
 
     def save_blocked(self):
         """Persists state/blocked.json only when changed; removes it when empty so quiet runs write nothing.
-        Preserves prior blocked entries for queue files that fill() did not visit because all machines were full or
-        offline, as long as the queue file still exists unchanged (same mtimeNs)."""
+        Preserves prior fill()-stage blocked entries for queue files that fill() did not visit because all machines
+        were full or offline, as long as the queue file still exists unchanged (same mtimeNs). collect_queue() runs on
+        every pass, so cleared collect-stage refusals are never carried over."""
         try:
             old = read_json(self.blocked_path)
         except (OSError, ValueError):
@@ -5896,6 +6016,8 @@ class Filler:
                     continue
                 entry = old.get(fname)
                 if not isinstance(entry, dict) or not isinstance(entry.get('why'), str):
+                    continue
+                if entry.get('stage') != 'fill':
                     continue
                 try:
                     st = os.stat(os.path.join(self.q, fname))
@@ -5979,7 +6101,7 @@ class Filler:
             if why:
                 self.note(f'item/{name}', f'refused {name}: {why}; kept')
                 self.tell_refused(path, why)
-                self.record_blocked(path, why)
+                self.record_blocked(path, why, stage='collect')
                 continue
             iid, run_it, src = name[:-5], it, None
             if os.path.exists(os.path.join(self.started_dir, name)):
@@ -5988,7 +6110,7 @@ class Filler:
                 if not retryable:
                     self.note(f'item/{name}', f'refused {name}: {reason}; kept')
                     self.tell_refused(path, reason)
-                    self.record_blocked(path, reason)
+                    self.record_blocked(path, reason, stage='collect')
                     continue
                 run_id = self.retry_run_id_for(root_id, path)
                 run_it = dict(it, id=run_id, retryOf=root_id)
@@ -6137,7 +6259,7 @@ class Filler:
                         if os.path.realpath(os.path.dirname(qpath)) == q_real:
                             self.unvisited_queue.add(os.path.basename(qpath))
                 break
-            if it['id'] in self.batched:
+            if it['id'] in self.batched or (src and os.path.basename(src)[:-5] in self.batched):
                 continue      # it goes with another item's run
             if it['id'] in self.stopped:
                 m, _, p = self.stopped[it['id']]
@@ -6225,7 +6347,8 @@ class Filler:
             if all(left is not None for left, _, _ in ranked):
                 ranked.sort(key=lambda x: (-x[0], x[1]))
             if ranked and it['kind'] == 'lens':
-                self.fold_lenses(it, [x[0] for x in items[at + 1:]], pinned, asked)
+                self.fold_lenses(it, [x[0] for x in items[at + 1:]], pinned, asked,
+                                 {x[0]['id']: x[3] for x in items[at + 1:] if x[3]})
             # Ready, and a machine has room, but its pushes would start CI runs: GitHub is asked only now. A writer
             # held by a failed count is no work for the machines it would get: the idle alarm then says why it waits.
             why = self.run_cap_hold(it) if ranked else None
