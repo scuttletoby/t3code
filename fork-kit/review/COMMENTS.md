@@ -62,7 +62,7 @@ minor: <a small thing>; <another>
   half-way, or meets existing, old or empty state?"). What counts as one is the gate's rule
   (`review_judge.has_state_line`); the gate parses the config's `state_line` setting but does not enforce it yet; the
   kit's `check` does, and so does every lens prompt the kit writes.
-- **Round markers:** a re-read after a fix may add `r2`, `r3` to the lens name (`lens: data-1 r2`), or `re-check`,
+- **Round markers:** a re-read after a fix may add `r2`, `r3` to the lens name (`lens: data-1 r2`, also `data-1-r2` or `data-1_r2`), or `re-check`,
   which names no round number. The gate counts fix rounds from the different changes lenses read (SKILL.md, "How
   the gate counts rounds"); a numbered marker higher than the reads says a read was deleted, and then every read
   counts and the marker if higher. A marker is not part of the lens's name (`data-1 r2` and `data-1 re-check` are lens
