@@ -103,12 +103,18 @@ def block(kind, k, facts, kept, now, lines=True):
 
 
 def _names(events):
-    """'failed: a.service, system:b.service; recovered: c.service': every unit, by kind (user units bare)."""
+    """'failed: a.service, system:b.service; stuck: t.timer; recovered: c.service': every unit, by kind (user units
+    bare)."""
+    buckets = (('failed', 'failed', False), ('failed', 'stuck', True),
+               ('reminder', 'still failed', False), ('reminder', 'still stuck', True),
+               ('recovered', 'recovered', None))
     groups = []
-    for kind in KINDS:
-        names = [k.split(':', 1)[1] if k.startswith('user:') else k for e_kind, k, *_ in events if e_kind == kind]
+    for kind, label, is_stuck in buckets:
+        names = [k.split(':', 1)[1] if k.startswith('user:') else k
+                 for e_kind, k, facts, *_ in events
+                 if e_kind == kind and (is_stuck is None or bool(facts.get('stuck')) is is_stuck)]
         if names:
-            groups.append(f'{"still failed" if kind == "reminder" else kind}: {", ".join(names)}')
+            groups.append(f'{label}: {", ".join(names)}')
     return '; '.join(groups)
 
 
