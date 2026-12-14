@@ -694,8 +694,12 @@ class Run:
         if common and not os.path.lexists(path):    # remove only this worktree's admin entry, never touching path
             worktrees = same(os.path.join(common, 'worktrees'))
             admin = checkout.git_dir
-            if within(same(admin), worktrees) and same(admin) != worktrees \
-                    and os.path.isdir(admin) and not os.path.islink(admin) \
+            try:
+                st = os.lstat(admin)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISDIR(st.st_mode) and not is_link(st) \
+                    and within(same(admin), worktrees) and same(admin) != worktrees \
                     and not os.path.exists(os.path.join(admin, 'locked')):
                 try:
                     remove_tree(admin)
@@ -783,23 +787,37 @@ def remove_tree(path):
     retried = set()
 
     def again(function, name, exc):
-        if not os.path.lexists(name):
+        err = exc[1] if isinstance(exc, tuple) else exc
+        if isinstance(err, FileNotFoundError):
             return
+        if not isinstance(err, PermissionError) or function in (os.path.islink, os.close):
+            raise err
         is_leaf = function in (os.unlink, os.remove, os.rmdir)
         key = (function if is_leaf else 'rmtree', os.path.normcase(name))
         if key in retried:
-            raise (exc[1] if isinstance(exc, tuple) else exc)
+            raise err
         retried.add(key)
+        target_st = None
         for target in (os.path.dirname(name), name):
-            if not os.path.lexists(target):
+            try:
+                st = os.lstat(target)   # a file's own mode stops a delete on Windows only, and may be shared (pnpm)
+            except FileNotFoundError:
+                if target == name:
+                    return
                 continue
-            st = os.lstat(target)       # a file's own mode stops a delete on Windows only, and may be shared (pnpm)
+            if target == name:
+                target_st = st
             if within(os.path.normcase(target), top_key) and not is_link(st) and (WINDOWS or stat.S_ISDIR(st.st_mode)):
                 os.chmod(target, stat.S_IRWXU)
-        if is_leaf:
+        if target_st is not None and stat.S_ISDIR(target_st.st_mode) and not is_link(target_st):
+            if function is os.rmdir:
+                os.rmdir(name)
+            else:
+                shutil.rmtree(name, **handler)
+        elif is_leaf:
             function(name)
         else:
-            shutil.rmtree(name, **handler)
+            (os.rmdir if WINDOWS and target_st is not None and stat.S_ISDIR(target_st.st_mode) else os.unlink)(name)
 
     handler = {'onexc': again} if sys.version_info >= (3, 12) else {'onerror': again}
     shutil.rmtree(top, **handler)
