@@ -6,7 +6,7 @@
       { "path": "~/.t3/scratch", "depth": 2 }
     ],
     "days": 2,
-    "t3Databases": ["~/.t3/userdata/state*.sqlite"],
+    "t3Databases": ["~/.t3/userdata/statev2.sqlite"],
     "minFreeGB": 50
   }
 }
