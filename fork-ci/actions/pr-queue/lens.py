@@ -359,34 +359,36 @@ def lens_key(name):
     identity: 'data-integrity (DI-1)' and 'data-integrity (DI-2)' are different lenses; 'data-integrity DI-1 r2' =
     'Data-integrity DI-1'."""
     # The old loop (join the words, strip `*_\`` from both ends, drop one trailing ` <marker>`, until nothing changes)
-    # copied the whole name per pass: minutes for a 64 KB name of 13 K markers. The same steps on a word list, where a
-    # word stripped empty at an end stays as the blank in front of a marker until the next pass, as in the text.
+    # copied the whole name per pass: minutes for a 64 KB name of 13 K markers. Strip leading emphasis on the left end
+    # first, then strip the right end word by word, so each word is scanned at most once (O(N) even when leading
+    # emphasis words precede a long digit run).
     unicode_check(name)
     words = name.lower().split()
     lo, hi = 0, len(words)
-    while True:
-        while lo < hi and not words[lo]:
-            lo += 1
-        while lo < hi and not words[hi - 1]:
-            hi -= 1
-        if lo == hi:
-            return 'unnamed'
-        before = (words[lo], words[hi - 1], hi)
+    while lo < hi:
         words[lo] = words[lo].lstrip('*_`')
+        if words[lo]:
+            break
+        lo += 1
+    while lo < hi:
         words[hi - 1] = _strip_word_tail(words[hi - 1], hi - lo >= 2)
-        if hi - lo >= 2 and words[hi - 1] and re.fullmatch(r'r\d+|lens|re-?check', words[hi - 1]):
+        if not words[hi - 1]:
             hi -= 1
-        if (words[lo], words[hi - 1], hi) == before:
-            return ' '.join(w for w in words[lo:hi] if w) or 'unnamed'
+            continue
+        if hi - lo >= 2 and re.fullmatch(r'r\d+|lens|re-?check', words[hi - 1]):
+            hi -= 1
+            continue
+        return ' '.join(words[lo:hi])
+    return 'unnamed'
 
 
 def names_a_lens(name):
     """A header's name names a lens: it has a letter or digit, is no `<...>` template placeholder and is more than a
-    round marker (`r4`, `re-check`). Otherwise two such headers would share one key and the newer read would stand for
-    both."""
+    round marker (`r4`, `-r4`, `re-check`). Otherwise two such headers would share one key and the newer read would
+    stand for both."""
     key = lens_key(name)
     return bool(re.search(r'[^\W_]', key)) and not re.search(r'<[^<>]*>', name) \
-        and not re.fullmatch(r'unnamed|r\d+|lens|re-?check', key)
+        and not re.fullmatch(r'unnamed|-?r\d+|lens|re-?check', key)
 
 
 def lens_header(body, narrow=False):

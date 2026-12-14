@@ -29,7 +29,10 @@ export type EntryHow =
 
 /** The highest round marker (`r3`, `-r3`, `_r3`, also `**r3**` or `r３`) in a lens name, or 0. */
 export function roundMarker(name: string): number {
-  const words = split(fold(name).toLowerCase()).map((w) => stripChars(w, "*_`"));
+  const raw = split(fold(name).toLowerCase()).map((w) => stripChars(w, "*_`"));
+  let lo = 0;
+  while (lo < raw.length && !raw[lo]) lo++;
+  const words = raw.slice(lo);
   let most = 0;
   for (const word of words.slice(1)) {
     const m = ROUND_RE.exec(word);

@@ -670,12 +670,18 @@ class ProjectRules(unittest.TestCase):
 
     def test_hyphen_and_underscore_round_markers_share_one_lens_key(self):
         for name, want in (('code-r3', 'code'), ('code-r4', 'code'), ('code_r3', 'code'),
-                           ('merge-path-r2', 'merge-path'), ('data-integrity DI-1-r2', 'data-integrity di-1'),
+                           ('merge-path-r2', 'merge-path'), ('merge_path', 'merge_path'),
+                           ('data-integrity DI-1-r2', 'data-integrity di-1'),
                            ('code-r3-r4', 'code'), ('code-r3 re-check', 'code'), ('code -r3', 'code'),
                            ('**code-r3**', 'code'), ('di-1', 'di-1'), ('data-2', 'data-2'),
-                           ('merge-path', 'merge-path'), ('r4', 'r4'), ('-r3', '-r3'),
+                           ('merge-path', 'merge-path'), ('foo-r2 bar', 'foo-r2 bar'),
+                           ('r4', 'r4'), ('-r3', '-r3'), ('* -r3 *', '-r3'), ('* -r3', '-r3'),
                            ('code-r', 'code-r'), ('code-r3a', 'code-r3a'), ('code-r3-extra', 'code-r3-extra')):
             self.assertEqual(lens.lens_key(name), want, name)
+        for bad in ('r3', '_r3', 'r2-r3', '-r3', '-r2-r3', '_-r3', '* -r3 *', '* -r3'):
+            self.assertFalse(lens.names_a_lens(bad), bad)
+        for good in ('code-r3', 'code_r3', 'di-1', 'data-2', 'merge-path-r2', 'merge_path', 'foo-r2 bar'):
+            self.assertTrue(lens.names_a_lens(good), good)
         p = pr(post(f'lens: code · reviewer: x · read at: {SHA_A}', when='2026-01-01T00:00:00Z'),
                post(f'lens: code-r3 · reviewer: x · read at: {SHA_B}', when='2026-01-02T00:00:00Z'),
                post(f'lens: code-r4 · reviewer: x · read at: {SHA_C}', when='2026-01-03T00:00:00Z'),
@@ -754,6 +760,10 @@ class WhoCounts(unittest.TestCase):
             start = time.monotonic()
             self.head(post(body))
             self.assertLess(time.monotonic() - start, 5, body[:20])
+        hostile = '* ' * 8000 + 'a' + '1' * 8000   # PR #2074: leading emphasis + trailing digits before clean_inline
+        start = time.monotonic()
+        self.assertEqual(lens.lens_key(hostile), 'a' + '1' * 8000)
+        self.assertLess(time.monotonic() - start, 0.5)
 
     def test_a_trusted_authors_runs_of_leading_markers_cost_no_time(self):   # issue #72: 0.3-0.7 s each before
         import time

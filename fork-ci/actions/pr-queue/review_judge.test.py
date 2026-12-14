@@ -883,9 +883,13 @@ class Rounds(unittest.TestCase):
         self.assertEqual(rj.round_marker('code r\uff13'), 3)   # folded
         self.assertEqual(rj.round_marker('code-r3'), 3)
         self.assertEqual(rj.round_marker('code_r4'), 4)
+        self.assertEqual(rj.round_marker('code-r2-r4'), 4)
+        self.assertEqual(rj.round_marker('code-r4-r2'), 4)
         self.assertEqual(rj.round_marker('code-r3 re-check'), 3)
         self.assertEqual(rj.round_marker('code-r\uff13'), 3)
         self.assertEqual(rj.round_marker('-r3'), 0)
+        self.assertEqual(rj.round_marker('_-r3'), 0)
+        self.assertEqual(rj.round_marker('* -r2 *'), 0)
         self.assertEqual(rj.round_marker('foo-r2 bar'), 0)
 
     def test_no_lens_comment_yet_is_round_zero_and_passes(self):   # empty state
@@ -1075,6 +1079,10 @@ class SharedVectors(unittest.TestCase):
                 if v['fn'] in ('read_findings', 'read_findings_unmarked'):
                     said, section = rj.read_findings(body, v['fn'] == 'read_findings_unmarked')
                     got = [[list(f) for f in said], section]
+                elif v['fn'] == 'lens_key':
+                    got = lens.lens_key(body)
+                elif v['fn'] == 'names_a_lens':
+                    got = lens.names_a_lens(body)
                 else:
                     self.assertEqual(v['fn'], 'lens_problem')
                     got = SCAN.lens_problem({'body': body})

@@ -1153,6 +1153,10 @@ def round_marker(name):
     any trailing `-rN`/`_rN` suffix lens_key strips (before trailing `rN`/`lens`/`re-check` words). Markdown emphasis
     or backticks around the marker are stripped first (`data **r3**`, `**code-r3**`), and the name is folded (`r３`)."""
     words = [w.strip('*_`') for w in fold(name).lower().split()]
+    lo = 0
+    while lo < len(words) and not words[lo]:
+        lo += 1
+    words = words[lo:]
     most = max((int(m.group(1)) for w in words[1:] for m in [ROUND_RE.fullmatch(w)] if m), default=0)
     hi = len(words)
     while hi > 0:
