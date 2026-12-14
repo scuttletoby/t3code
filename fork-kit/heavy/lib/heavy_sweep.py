@@ -637,24 +637,38 @@ class Sweep:
     # ---------- stray pnpm stores ----------
 
     def memory_mounts(self):
-        """The mount points of tmpfs and ramfs filesystems, or None when the mount list cannot be read."""
+        """The mount points whose top (visible) filesystem is tmpfs or ramfs, or None when the mount list cannot be
+        read. Stacked mounts resolve the same way as bin/heavy's fs_type(): the last mount at a mount point wins."""
         try:
             with open(self.mountinfo, encoding='utf-8', errors='surrogateescape') as f:
                 lines = f.read().splitlines()
         except OSError as e:
             self.note(f'cannot read {self.mountinfo} ({e.strerror}): stray pnpm stores not looked for')
             return None
-        points = set()
+        top = {}
         for line in lines:
             left, sep, right = line.partition(' - ')
-            parts = left.split()
-            if sep and len(parts) >= 5 and right.split()[:1] in (['tmpfs'], ['ramfs']):
-                points.add(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), parts[4]))
-        return sorted(points)
+            parts, rest = left.split(), right.split()
+            if sep and len(parts) >= 5 and rest:
+                point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), parts[4])
+                top[point] = rest[0]
+        return sorted(p for p, kind in top.items() if kind in ('tmpfs', 'ramfs'))
+
+    def _non_dumpable(self, entry):
+        """True when Linux made a same-UID process's /proc/<pid> entry root-owned because the process is non-dumpable
+        (PR_SET_DUMPABLE=0, e.g. ssh-agent, gpg-agent, sshd, (sd-pam)), False otherwise, or None if the path vanished."""
+        try:
+            st = os.lstat(entry)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return False
+        return self.uid != 0 and st.st_uid == 0
 
     def uses(self, pid, folder):
-        """Whether process pid has its folder, its root, an open file or a mapped file in `folder`: True, False, or
-        None when that cannot be read (then it counts as using it). A process that is gone uses nothing."""
+        """Whether process pid has its folder, its root, an open file or a mapped file in `folder`: True, False,
+        'non_dumpable' (same-UID non-dumpable process whose /proc entries are root-owned), or None when it cannot be
+        read (then it counts as using it). A process that is gone uses nothing."""
         base = f'{self.proc}/{pid}'
 
         def inside(path):
@@ -664,6 +678,12 @@ class Sweep:
             links = ['cwd', 'root'] + [f'fd/{n}' for n in os.listdir(f'{base}/fd')]
         except FileNotFoundError:
             links = ['cwd', 'root']
+        except PermissionError:
+            nd = self._non_dumpable(f'{base}/fd')
+            if nd is None:
+                links = ['cwd', 'root']
+            else:
+                return 'non_dumpable' if nd else None
         except OSError:
             return None
         for link in links:
@@ -672,6 +692,11 @@ class Sweep:
                     return True
             except FileNotFoundError:
                 continue
+            except PermissionError:
+                nd = self._non_dumpable(f'{base}/{link}')
+                if nd is None:
+                    continue
+                return 'non_dumpable' if nd else None
             except OSError:
                 return None
         try:
@@ -680,6 +705,10 @@ class Sweep:
                     return True
         except FileNotFoundError:
             pass
+        except PermissionError:
+            nd = self._non_dumpable(f'{base}/maps')
+            if nd is not None:
+                return 'non_dumpable' if nd else None
         except OSError:
             return None
         return False
@@ -689,12 +718,26 @@ class Sweep:
         of this user's processes has a file or folder in it (as lsof would show), or runs pnpm in a folder on that
         filesystem or names it on its command line (pnpm opens its store files one at a time, so between two it
         holds none). Another user cannot write in this user's store, so only this user's processes count."""
+        prefix = mount.rstrip('/') + '/'
+
+        def on_mount(value):
+            return value == mount or value.startswith(prefix)
+
+        def arg_on_mount(a):
+            if on_mount(a):
+                return True
+            if '=' in a and on_mount(a.partition('=')[2]):
+                return True
+            return a.startswith('-C') and on_mount(a[2:])
+
         for p in procs.values():
-            used = self.uses(p.pid, store)
-            if used is not False:
-                return f'pid {p.pid} {p.comm} ' + ('has a file in it' if used else 'could not be read')
             pnpm = p.comm in ('pnpm', 'vp') or any(program(a).startswith('pnpm') for a in p.argv or [])
-            if not pnpm:
+            used = self.uses(p.pid, store)
+            if used is True:
+                return f'pid {p.pid} {p.comm} has a file in it'
+            if used is None or (used == 'non_dumpable' and pnpm):
+                return f'pid {p.pid} {p.comm} could not be read'
+            if used == 'non_dumpable' or not pnpm:
                 continue
             try:
                 cwd = os.readlink(f'{self.proc}/{p.pid}/cwd')
@@ -702,8 +745,7 @@ class Sweep:
                 cwd = ''
             except OSError:
                 return f'pid {p.pid} {p.comm} runs pnpm in a folder that could not be read'
-            if (cwd == mount or cwd.startswith(mount.rstrip('/') + '/')
-                    or any(a == mount or a.startswith(mount.rstrip('/') + '/') for a in p.argv or [])):
+            if on_mount(cwd) or any(arg_on_mount(a) for a in p.argv or []):
                 return f'pid {p.pid} {p.comm} runs pnpm on {mount}'
         return ''
 

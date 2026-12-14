@@ -1477,11 +1477,80 @@ class SweepTests(unittest.TestCase):
         self.assertIn('has a file in it', out)
         self.assertTrue(os.path.isdir(store))
         self.host.kill(2002)
+        # Flag-attached mount path (--dir=/dev/shm/wt or -C/dev/shm/wt) when pnpm runs from a disk cwd still counts.
+        self.orphan(2003, ['node', '/usr/lib/pnpm.cjs', 'install', f'--dir={self.shm}/wt'])
+        os.symlink(self.root, os.path.join(self.host.proc, '2003', 'cwd'))
+        code, out, _ = self.run_sweep()
+        self.assertIn(f'report only: {store}', out)
+        self.assertIn('runs pnpm on', out)
+        self.assertTrue(os.path.isdir(store))
+        self.host.kill(2003)
+        # Dumpable same-UID process whose /proc/<pid>/fd is unreadable (EACCES, owned by self.uid) still fails closed.
+        self.orphan(2004, 'node build.js')
+        fd_2004 = os.path.join(self.host.proc, '2004', 'fd')
+        os.makedirs(fd_2004)
+        os.chmod(fd_2004, 0o000)
+        self.addCleanup(lambda: os.path.isdir(fd_2004) and os.chmod(fd_2004, 0o700))
+        code, out, _ = self.run_sweep()
+        self.assertIn('could not be read', out)
+        self.assertTrue(os.path.isdir(store))
+        os.chmod(fd_2004, 0o700)
+        self.host.kill(2004)
+        # Stacked mount: ext4 mounted on top of tmpfs at self.shm hides tmpfs, so memory_mounts() skips it.
+        esc = self.shm.replace(' ', r'\040')
+        with open(self.mountinfo, 'a') as f:
+            f.write(f'99 1 8:1 / {esc} rw,relatime - ext4 /dev/sda1 rw\n')
+        code, out, _ = self.run_sweep()
+        self.assertNotIn(store, out)
+        self.assertTrue(os.path.isdir(store))
+        with open(self.mountinfo, 'w') as f:
+            f.write(f'21 1 0:20 / / rw - ext4 /dev/sda1 rw\n'
+                    f'30 21 0:30 / {esc} rw,nosuid - tmpfs tmpfs rw\n')
         sweep = self.sweep()
         sweep.uid = UID + 1                                     # another user's store: not even reported
         code, out, _ = self.run_sweep(sweep=sweep)
         self.assertNotIn(store, out)
         self.assertTrue(os.path.isdir(store))
+
+    def test_non_dumpable_same_uid_process_does_not_block_stray_pnpm_store_removal(self):
+        # ssh-agent / gpg-agent / sshd have PR_SET_DUMPABLE=0: Linux makes /proc/<pid>/{fd,cwd,root,maps} root-owned
+        # (st_uid=0) and returns EACCES to the same UID. Non-pnpm non-dumpable daemons must not keep stray stores stuck
+        # report-only, while a non-dumpable pnpm process still fails closed.
+        store = self.stray_store()
+        self.orphan(2010, 'gpg-agent --daemon')
+        fd_2010 = os.path.join(self.host.proc, '2010', 'fd')
+        os.makedirs(fd_2010)
+        os.chmod(fd_2010, 0o000)
+        self.addCleanup(lambda: os.path.isdir(fd_2010) and os.chmod(fd_2010, 0o700))
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *a, **kw):
+            st = real_lstat(path, *a, **kw)
+            if path.startswith(os.path.join(self.host.proc, '2010') + '/') or path.startswith(
+                    os.path.join(self.host.proc, '2011') + '/'):
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0,
+                                       st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        # A non-dumpable pnpm process still fails closed (keeps store).
+        self.orphan(2011, 'node /usr/lib/pnpm.cjs install')
+        fd_2011 = os.path.join(self.host.proc, '2011', 'fd')
+        os.makedirs(fd_2011)
+        os.chmod(fd_2011, 0o000)
+        self.addCleanup(lambda: os.path.isdir(fd_2011) and os.chmod(fd_2011, 0o700))
+        with mock.patch.object(os, 'lstat', side_effect=fake_lstat):
+            code, out, _ = self.run_sweep()
+            self.assertEqual(code, 0)
+            self.assertIn(f'report only: {store}', out)
+            self.assertTrue(os.path.isdir(store))
+            os.chmod(fd_2011, 0o700)
+            self.host.kill(2011)
+            # Only gpg-agent remains: stray store is removed cleanly.
+            code, out, _ = self.run_sweep()
+            self.assertEqual(code, 0)
+            self.assertIn(f'removed: {store}', out)
+            self.assertFalse(os.path.lexists(store))
+        os.chmod(fd_2010, 0o700)
 
 
 class Label(unittest.TestCase):
@@ -1712,7 +1781,7 @@ class RealSignal(unittest.TestCase):
 
 # Each rule broken on purpose in a copy of lib/heavy_sweep.py: (text, broken text, the test that must then fail)
 MUTATIONS = {
-    'a store in use stays': ('            if used is not False:\n', '            if False:\n',
+    'a store in use stays': ('            if used is True:\n', '            if False:\n',
                              'test_a_pnpm_store_in_use_or_not_this_users_is_kept'),
     'pnpm between two store files keeps it': ("return f'pid {p.pid} {p.comm} runs pnpm on {mount}'", 'pass',
                                               'test_a_pnpm_store_in_use_or_not_this_users_is_kept'),
