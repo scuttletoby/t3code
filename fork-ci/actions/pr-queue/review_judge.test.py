@@ -1385,23 +1385,29 @@ class ForkConfig(unittest.TestCase):
         # They change what agents, review lenses and tools do as soon as they are on main, so they are never light.
         for path in ('AGENTS.md', 'CLAUDE.md', 'apps/mobile-nitro/AGENTS.md', '.agents/skills/x/SKILL.md',
                      'skills/t3-workflows/SKILL.md', 'fork-kit/toolfit/SKILL.md', '.macroscope/approvability.md',
-                     'docs/fork/host-tools.md',
+                     'fork-kit/agent-guards/COMMANDS.md', 'docs/fork/host-tools.md',
                      'docs/fork/seams/apps/web/src/main.tsx.json', 'docs/fork/ci-tests/x.json'):
             with self.subTest(path):
                 j = self.judge(path)
                 self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('normal', ('code',), 'agent-instructions'))
-        self.assertEqual(self.change(('M', 'fork-kit/heavy/README.md')), ('light', ()))
-        # agent-guards is critical as a whole (#1966's security rule), its command list and README too.
-        for path in ('fork-kit/agent-guards/COMMANDS.md', 'fork-kit/agent-guards/README.md'):
+        for path in ('fork-kit/agent-guards/README.md', 'fork-kit/golive/README.md', 'fork-kit/heavy/README.md'):
             with self.subTest(path):
-                j = self.judge(path)
-                self.assertEqual((j.weight, j.hits[0].rule), ('critical', 'security'))
+                self.assertEqual(self.change(('M', path)), ('light', ()))
+        # Code under agent-guards still belongs to the critical security rule (#1966).
+        j = self.judge('fork-kit/agent-guards/bin/x')
+        self.assertEqual((j.weight, j.lenses, j.hits[0].rule), ('critical', ('merge-path', 'state'), 'security'))
 
     def test_a_test_only_change_needs_no_lens(self):
         self.assertEqual(self.change(
             ('M', 'apps/server/src/x.test.ts'), ('D', 'apps/web/src/x.spec.tsx'), ('A', 'apps/web/test/render.tsx'),
             ('M', 'fork-kit/heavy/tests/fake_tools.py'), ('M', 'packages/a/src/__tests__/b.ts'),
-            ('A', 'fork-kit/heavy/test_x.py'), ('R100', 'a/old.test.ts', 'a/new.test.ts')), ('light', ()))
+            ('A', 'fork-kit/heavy/test_x.py'), ('R100', 'a/old.test.ts', 'a/new.test.ts'),
+            # Tests under #1966's five critical rules fall through via except_rules (gate tests stay critical).
+            ('M', 'apps/server/src/auth/EnvironmentAuth.test.ts'),
+            ('M', 'apps/server/src/persistence/Sqlite.test.ts'),
+            ('M', 'apps/server/src/fork/reviewRules/plan.test.ts'),
+            ('M', 'fork-kit/golive/tests/switch.test.py'),
+            ('M', 'fork-kit/agent-guards/tests/leak-guard.test.py')), ('light', ()))
 
     def test_a_test_with_one_source_file_needs_the_code_lens(self):
         test = ('M', 'apps/server/src/x.test.ts')

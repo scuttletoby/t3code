@@ -534,6 +534,14 @@ class RuleOrder(unittest.TestCase):
                      recommended(), None, [], {}, {**bad, 'rules': 'x'}, {**bad, 'version': 2}):
             with self.subTest(good=json.dumps(good)[:60]):
                 self.assertEqual(rc.enforce_order_problems(good), [])   # no order to judge: not this check's
+        # config.parse attaches .order when enforce rule order is the sole problem, and () when anything else fails.
+        with self.assertRaises(config.ConfigError) as err:
+            config.parse(json.dumps(dict(BASE, review=bad)))
+        self.assertEqual(len(err.exception.order), 1)
+        self.assertIn("rule 'docs' (light) comes before the heavier rule 'src' (critical)", err.exception.order[0])
+        with self.assertRaises(config.ConfigError) as err:
+            config.parse(json.dumps(dict(BASE, merge_method='fast', review=bad)))
+        self.assertEqual(err.exception.order, ())
 
     def test_every_problem_is_named_at_once(self):
         why = refusal(self.block('enforce', ('docs', 'light', ['**/*.md']), ('api', 'normal', ['src/**']),

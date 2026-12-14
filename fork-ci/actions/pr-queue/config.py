@@ -17,7 +17,11 @@ ASSOCIATIONS = ('OWNER', 'MEMBER', 'COLLABORATOR')
 
 
 class ConfigError(Exception):
-    pass
+    def __init__(self, msg, *, order=()):
+        super().__init__(msg)
+        # Rule-order problems when enforce rule order is the sole reason a config did not parse; head_check reads this
+        # instead of running the order check a second time.
+        self.order = tuple(order)
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,7 @@ def _priority_labels(v):
 def _review(v):
     """The `review` block's own parser names its problems (a ConfigError); imported here, as it imports this module."""
     import review_config
-    return review_config.parse_review(v, 'review') is not None
+    return review_config.parse_review(v, 'review')
 
 
 # key: (required, check, what a valid value is)
@@ -149,6 +153,7 @@ def parse(text, where='config'):
     if not isinstance(raw, dict):
         raise ConfigError(f'{where}: must be a JSON object')
     problems = [f'unknown key {k!r} (known: {", ".join(KEYS)})' for k in raw if k not in KEYS]
+    review, order = None, ()
     for key, (required, ok, what) in KEYS.items():
         if key not in raw:
             if required:
@@ -158,9 +163,13 @@ def parse(text, where='config'):
                 good = ok(raw[key])
             except ConfigError as e:   # a block with its own parser (review) names its own problems
                 problems.append(str(e))
+                if key == 'review':
+                    order = e.order
                 continue
             if not good:
                 problems.append(f'{key} is {json.dumps(raw[key])[:80]}: must be {what}')
+            elif key == 'review':
+                review = good
     if not problems and raw['head_check'] not in raw['required_checks']:
         problems.append(f'head_check {raw["head_check"]!r} is not one of required_checks')
     if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw['head_check']}):
@@ -170,11 +179,10 @@ def parse(text, where='config'):
     if not problems and 'notify_timeout_seconds' in raw and 'notify_command' not in raw:
         problems.append('notify_timeout_seconds without notify_command: there is no command to time')
     if problems:
-        raise ConfigError(f'{where}: ' + '; '.join(problems))
+        raise ConfigError(f'{where}: ' + '; '.join(problems), order=order if len(problems) == 1 else ())
     override = raw.pop('override')
     if 'review' in raw:
-        import review_config
-        raw['review'] = review_config.parse_review(raw['review'], 'review')
+        raw['review'] = review
     if 'notify_command' in raw:
         raw['notify_command'] = tuple(raw['notify_command'])
     if 'priority_labels' in raw:

@@ -220,6 +220,7 @@
           "infra/relay/src/environments/ManagedEndpointProvider.ts",
           "infra/relay/src/environments/ManagedTunnelBinding.ts"
         ],
+        "except_rules": ["agent-instructions", "tests-and-docs"],
         "lenses": ["code", "merge-path"]
       },
       {
@@ -242,12 +243,14 @@
           "infra/relay/src/hooks/HookInboxObject.ts",
           "apps/desktop/src/legacyLocalStorageMerge.ts"
         ],
+        "except_rules": ["agent-instructions", "tests-and-docs"],
         "lenses": ["code", "state"]
       },
       {
         "name": "merge-path",
         "weight": "critical",
         "paths": ["fork-kit/slot-filler/bin/**", "apps/server/src/fork/reviewRules/**"],
+        "except_rules": ["agent-instructions", "tests-and-docs"],
         "lenses": ["merge-path", "state"]
       },
       {
@@ -347,6 +350,7 @@
           "apps/mobile-nitro/android/app/build.gradle.kts",
           "apps/mobile-nitro/android/gradle/wrapper/gradle-wrapper.properties"
         ],
+        "except_rules": ["agent-instructions", "tests-and-docs"],
         "lenses": ["merge-path", "state"]
       },
       {
@@ -377,6 +381,7 @@
           "fork-kit/schedule-kick/lib/schedulekick/github.py",
           "fork-kit/common/t3_api.py"
         ],
+        "except_rules": ["agent-instructions", "tests-and-docs"],
         "lenses": ["merge-path", "state"]
       },
       {

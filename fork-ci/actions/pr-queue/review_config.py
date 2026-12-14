@@ -202,8 +202,7 @@ class OrderTooLong(Exception):
 
 
 class OrderStepsError(ConfigError):
-    """parse_review's refusal when the rule order check ran out of steps: the order is then unknown, so a caller does
-    not pay the budget again to ask for it (head_check)."""
+    """parse_review's refusal when the rule order check ran out of steps."""
 
 
 class _Steps:
@@ -649,10 +648,11 @@ def parse_review(obj, where='review'):
         raise OrderStepsError(f'{where}: the rule order check stopped after {e.args[0]} search steps, the most it takes '
                           f'in a config a pull request writes: write fewer or plainer globs') from None
     warnings = tuple(f'{w}; {SWITCH}' for w in order) if obj.get('mode') == 'shadow' else ()
+    order_only = tuple(order) if obj.get('mode') == 'enforce' and not problems else ()
     if obj.get('mode') != 'shadow':
         problems.extend(order)
     if problems:
-        raise ConfigError(f'{where}: ' + '; '.join(problems))
+        raise ConfigError(f'{where}: ' + '; '.join(problems), order=order_only)
     return ReviewRules(obj['version'], obj['mode'], rules, tuple(Lens(n, p) for n, p in lenses.items()), mins,
                        rounds, obj['findings'], obj['state_line'], warnings, tuple(order), authors, pin_only,
                        pin_links, pin_replaces, small)

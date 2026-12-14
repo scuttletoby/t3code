@@ -890,14 +890,9 @@ def config_text_problem(text, path):
             with review_config.order_step_limit(MAX_ORDER_STEPS):
                 config.parse(text, f'{path} after the merge')
         except config.ConfigError as e:
-            block = raw.get('review') if isinstance(raw, dict) else None
-            with review_config.order_step_limit(MAX_ORDER_STEPS):   # not again after the budget ran out once
-                order = (review_config.enforce_order_problems(block)
-                         if isinstance(block, dict) and block.get('mode') == 'enforce'
-                         and not isinstance(e, review_config.OrderStepsError) else [])
-            if order:
+            if e.order:
                 return (f'merged, this pull request leaves {path} in mode enforce with a rule order enforce refuses: '
-                        f'{"; ".join(order)}. {LOCKS[0].upper()}{LOCKS[1:]}: fix the rule order first (or keep mode '
+                        f'{"; ".join(e.order)}. {LOCKS[0].upper()}{LOCKS[1:]}: fix the rule order first (or keep mode '
                         'shadow until it is fixed)')
             return (f'merged, this pull request leaves {path} a config that does not parse: {e}. Then {LOCKS}: fix '
                     'it first')

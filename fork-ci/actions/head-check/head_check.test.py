@@ -2442,6 +2442,31 @@ class MergedConfig(unittest.TestCase):
         why = H.merged_config_problem(reading({'ls-tree': (128, '')}), CONFIG_PATH)
         self.assertIn('could not be checked, so it is not passed', why or '')
 
+    def test_config_text_problem_checks_rule_order_once(self):   # #2031 leftover: no second order check in head_check
+        over = _hostile_rules([_star('e0', 20), _star('e1', 20)])
+        bad_and_field = {**review_cfg('enforce', rules=BAD_ORDER), 'merge_method': 'fast'}
+        cases = (
+            ('valid enforce', review_cfg('enforce'), H.MAX_ORDER_STEPS, None),
+            ('bad enforce order', review_cfg('enforce', rules=BAD_ORDER), H.MAX_ORDER_STEPS,
+             'in mode enforce with a rule order enforce refuses'),
+            ('order step budget', over, 1, 'stopped after 1 search steps'),
+            ('bad order and bad field', bad_and_field, H.MAX_ORDER_STEPS, 'does not parse'),
+        )
+        for name, cfg, limit, expected in cases:
+            with self.subTest(name):
+                with unittest.mock.patch.object(H, 'MAX_ORDER_STEPS', limit), \
+                        unittest.mock.patch.object(H.review_config, '_shadowed',
+                                                   wraps=H.review_config._shadowed) as shadowed, \
+                        unittest.mock.patch.object(H.review_config, 'enforce_order_problems',
+                                                   wraps=H.review_config.enforce_order_problems) as enforce:
+                    why = H.config_text_problem(json.dumps(cfg), CONFIG_PATH)
+                if expected is None:
+                    self.assertIsNone(why)
+                else:
+                    self.assertIn(expected, why or '')
+                self.assertEqual(shadowed.call_count, 1)
+                self.assertEqual(enforce.call_count, 0)
+
 
 def reading(answers, bare=None):
     """A checkout of the base C and the head A whose git answers each call by its words (`merge-tree`, `ls-tree`, or
