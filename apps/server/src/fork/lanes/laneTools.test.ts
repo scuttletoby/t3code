@@ -29,7 +29,7 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { Waits } from "../../waits/WaitWorker.ts";
 import * as LaneStore from "./LaneStore.ts";
 import { BOARD_NOTES_PER_LANE } from "./laneTools.ts";
-import { denyAccess } from "../../testUtils/forkFileAccess.ts";
+import { withAccessDenied } from "../../testUtils/forkFileAccess.ts";
 
 const PROJECT = ProjectId.make("project:mcp-test");
 const OTHER_PROJECT = ProjectId.make("project:elsewhere");
@@ -552,13 +552,15 @@ it.layer(NodeServices.layer)("lane tools", (it) => {
     Effect.gen(function* () {
       const { fs, directory, file } = yield* workspace;
       yield* fs.makeDirectory(directory, { recursive: true });
-      const restore = denyAccess(directory, "write");
-      yield* Effect.gen(function* () {
-        expect(
-          failed(yield* call(MAIN, "lane_start", { lane: "pr-queue", threadId: PR_LANE })),
-        ).toMatchObject({ code: "store-unwritable" });
-      }).pipe(Effect.provide(toolsLayer(directory, ON)));
-      restore();
+      yield* withAccessDenied(
+        directory,
+        "write",
+        Effect.gen(function* () {
+          expect(
+            failed(yield* call(MAIN, "lane_start", { lane: "pr-queue", threadId: PR_LANE })),
+          ).toMatchObject({ code: "store-unwritable" });
+        }).pipe(Effect.provide(toolsLayer(directory, ON))),
+      );
       assert.isFalse(yield* fs.exists(file));
     }),
   );
