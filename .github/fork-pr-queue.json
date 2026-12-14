@@ -1,11 +1,13 @@
 {
   "required_checks": [
     "fork-ci-result",
+    "fork-full-result",
     "No database schema changes",
     "Outside pull request",
     "Issues named",
     "head_check"
   ],
+  "label_run_checks": ["fork-full-result"],
   "merge_method": "squash",
   "bot_logins": [],
   "lens_author_associations": ["OWNER"],
