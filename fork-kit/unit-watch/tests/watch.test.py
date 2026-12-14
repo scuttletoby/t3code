@@ -3,7 +3,7 @@ the clock are the test's own. No root, no systemd, no network.
 
   python3 -I -B fork-kit/unit-watch/tests/watch.test.py
 """
-import fcntl, json, os, re, shutil, sys, tempfile, unittest
+import fcntl, fnmatch, json, os, re, shutil, sys, tempfile, unittest
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(KIT, 'lib'), os.path.join(os.path.dirname(KIT), 'common')]
@@ -41,6 +41,8 @@ class FakeWorld:
         self.untagged = {}                          # {syslog identifier: [message journald read without the unit]}
         self.tag_reads = []                         # [(scope, identifier, since), ...]
         self.broken, self.resets = set(), []
+        self.show_calls = []                        # [(scope, tuple(names)), ...]
+        self.on_show = None                         # optional (scope, raw_names) hook before building `show` output
         self.ok_runs = {}                           # {name: [epoch of a run that ended successfully, ...]}
         self.during_scan = None                     # called once inside the next systemctl call (a wake mid-scan)
 
@@ -55,9 +57,21 @@ class FakeWorld:
     def heal(self, name, scope='user'):
         self.units[scope].pop(name, None)
 
-    def start(self, name, scope='user'):
-        """The unit runs again: activating, not failed, and no run has ended well yet (a run that may hang)."""
-        self.units[scope][name] = {'Id': name, 'ActiveState': 'activating', 'Result': 'success'}
+    def start(self, name, scope='user', active='activating'):
+        """The unit runs again: activating (or active), not failed, and no run has ended well yet."""
+        self.units[scope][name] = {'Id': name, 'ActiveState': active, 'Result': 'success'}
+
+    def timer(self, name, scope='user', unit=None, sub='elapsed', enabled='enabled', rt='', mono='infinity',
+              at='Mon 2027-01-11 04:00:00 UTC', last='', mono_specs=(), cal_specs=()):
+        props = {'Id': name, 'UnitFileState': enabled, 'ActiveState': 'active', 'SubState': sub, 'Result': 'success',
+                 'NextElapseUSecRealtime': rt, 'NextElapseUSecMonotonic': mono,
+                 'Unit': unit or (name[:-len('.timer')] + '.service'), 'StateChangeTimestamp': at,
+                 'LastTriggerUSec': last}
+        if mono_specs:
+            props['TimersMonotonic'] = list(mono_specs)
+        if cal_specs:
+            props['TimersCalendar'] = list(cal_specs)
+        self.units[scope][name] = props
 
     def ran_ok_since(self, scope, unit, since):
         return any(t >= since for t in self.ok_runs.get(unit, []))
@@ -72,9 +86,27 @@ class FakeWorld:
         if args[0] == 'list-units':
             return ''.join(f'{n} loaded failed failed {n}\n' for n, p in units.items() if p['ActiveState'] == 'failed')
         if args[0] == 'show':           # a unit not listed is one that ended well (systemd: inactive, success)
-            names = args[args.index('--') + 1:]
-            return '\n\n'.join('\n'.join(f'{k}={v}' for k, v in units.get(
-                n, {'Id': n, 'ActiveState': 'inactive', 'Result': 'success'}).items()) for n in names) + '\n'
+            raw_names = args[args.index('--') + 1:]
+            self.show_calls.append((scope, tuple(raw_names)))
+            if self.on_show:
+                self.on_show(scope, raw_names)
+            names = []
+            for pat in raw_names:
+                if any(c in pat for c in '*?['):
+                    names.extend(n for n in sorted(units) if fnmatch.fnmatchcase(n, pat))
+                else:
+                    names.append(pat)
+            if not names:
+                return ''
+            chunks = []
+            for n in names:
+                p = units.get(n, {'Id': n, 'ActiveState': 'inactive', 'Result': 'success'})
+                lines = []
+                for k, v in p.items():
+                    for item in (v if isinstance(v, list) else [v]):
+                        lines.append(f'{k}={item}')
+                chunks.append('\n'.join(lines))
+            return '\n\n'.join(chunks) + '\n'
         if args[0] == 'reset-failed':
             names = args[args.index('--') + 1:]
             self.resets.append(list(names))
@@ -660,6 +692,63 @@ class Scan(unittest.TestCase):
         self.assertIn('a.service FAILED', every)
         self.assertIn('b.service FAILED', every)
         self.assertFalse(os.path.exists(os.path.join(self.cfg['stateDir'], 'rescan')))
+
+    def test_a_stuck_timer_alerts_while_running_service_and_normal_timers_do_not(self):
+        # stuck periodic timers (user + system): already triggered once with OnUnitInactiveUSec, static with mono=0
+        self.w.timer('sync.timer', last='Mon 2027-01-11 03:55:00 UTC',
+                     mono_specs=['{ OnBootUSec=2min ; next_elapse=0 }',
+                                 '{ OnUnitInactiveUSec=5min ; next_elapse=0 }'])
+        self.w.timer('static-job.timer', enabled='static', mono='0')
+        self.w.timer('sys-job.timer', scope='system')
+        self.w.timer('ignored.timer')                                      # allowlisted: never alerted
+        # not stuck: triggered service is running (activating/active/deactivating), finishes mid-scan, waiting,
+        # disabled, or boot one-shot (even with an empty TimersCalendar= line)
+        self.w.timer('conveyor.timer')
+        self.w.start('conveyor.service', active='activating')
+        self.w.timer('longrun.timer')
+        self.w.start('longrun.service', active='active')
+        self.w.timer('stopping.timer')
+        self.w.start('stopping.service', active='deactivating')
+        self.w.timer('race.timer')
+        self.w.on_show = lambda sc, raw: (
+            self.w.timer('race.timer', sub='waiting', mono='5min') if sc == 'user' and 'race.service' in raw else None
+        )
+        self.w.timer('ok-mono.timer', sub='waiting', mono='1d 2h 3min')
+        self.w.timer('ok-cal.timer', sub='waiting', rt='Tue 2027-01-12 00:00:00 UTC', mono='0')
+        self.w.timer('off.timer', enabled='disabled')
+        self.w.timer('boot-once.timer', scope='system', last='Mon 2027-01-11 00:00:05 UTC',
+                     mono_specs=['{ OnBootUSec=1s ; next_elapse=0 }'], cal_specs=[''])
+        # even with holdMinutes=15, stuck timers alert immediately, using one `systemctl show` per scope for all timers
+        self.assertEqual(self.scan(scopes=['user', 'system'], allow=['ignored.timer'], holdMinutes=15), 0)
+        self.w.on_show = None
+        self.assertEqual(len(self.texts()), 1)
+        text = self.texts()[0]
+        self.assertIn('3 systemd timers stuck (no next run).', text)
+        self.assertIn('user unit sync.timer STUCK (active/elapsed, no next run; triggers sync.service (inactive))',
+                      text)
+        self.assertIn('user unit static-job.timer STUCK', text)
+        self.assertIn('system unit sys-job.timer STUCK', text)
+        for quiet in ('ignored.timer', 'conveyor.timer', 'longrun.timer', 'stopping.timer', 'race.timer',
+                      'ok-mono.timer', 'ok-cal.timer', 'off.timer', 'boot-once.timer'):
+            self.assertNotIn(quiet, text)
+        timer_shows = [c for c in self.w.show_calls if c[1] == ('*.timer',)]
+        self.assertEqual(timer_shows, [('user', ('*.timer',)), ('system', ('*.timer',))])
+        # running again within remindHours does not repeat; +24 h sends one reminder; fixing it recovers quietly
+        self.w.t += 120
+        self.assertEqual(self.scan(scopes=['user', 'system'], allow=['ignored.timer'], holdMinutes=15), 0)
+        self.assertEqual(len(self.texts()), 1)
+        self.w.t += 24 * HOUR
+        self.assertEqual(self.scan(scopes=['user', 'system'], allow=['ignored.timer'], holdMinutes=15), 0)
+        self.assertEqual(len(self.texts()), 2)
+        self.assertIn('user unit sync.timer STILL STUCK', self.texts()[1])
+        self.w.timer('sync.timer', sub='waiting', mono='2d 1h')
+        self.w.timer('static-job.timer', enabled='static', sub='waiting', mono='1h')
+        self.w.timer('sys-job.timer', scope='system', sub='waiting', rt='Tue 2027-01-12 06:00:00 UTC', mono='0')
+        self.w.t += 120
+        self.assertEqual(self.scan(scopes=['user', 'system'], allow=['ignored.timer'], holdMinutes=15), 0)
+        self.assertEqual(len(self.texts()), 2)
+        self.assertIn('user unit sync.timer recovered: no longer stuck', '\n'.join(self.out))
+        self.assertEqual(self.state()['units'], {})
 
     def test_the_example_machine_file_section_parses(self):
         with open(os.path.join(os.path.dirname(KIT), 'common', 'machine.example.json'), encoding='utf-8') as f:

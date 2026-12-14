@@ -1,11 +1,19 @@
 # unit-watch: a failed systemd unit wakes an agent within minutes
 
-`unit-watch scan` finds the failed systemd units of a machine and sends **one message** about them into a T3
+`unit-watch scan` finds the failed systemd units — and stuck timers — of a machine and sends **one message** about them into a T3
 thread (the orchestrator's), the same way the [slot filler](../slot-filler/README.md) sends its "slots idle" alarm:
 T3's `POST /api/fork/delegate/notify` route, through the shared client
 [common/t3_api.py](../common/t3_api.py). The message wakes that thread's agent. One alert per failure streak and a
-reminder every `remindHours` (24) while the unit stays failed. A recovery alone sends nothing: it is in the journal,
+reminder every `remindHours` (24) while the unit stays failed or stuck. A recovery alone sends nothing: it is in the journal,
 and goes along as one line when another unit's alert is sent by the same scan.
+
+**Stuck timers:** an active timer (not disabled/masked; transient only when `transient` is true) in `SubState=elapsed`
+with no next run (`NextElapseUSecRealtime` empty and `NextElapseUSecMonotonic` empty/`0`/`infinity`, excluding one-shot
+boot/startup timers that already fired) whose triggered unit is not `active`/`activating`/`reloading`/`deactivating` is
+alerted right away (no `holdMinutes` hold) over the same `scopes`, `allow` list, dedup
+and `remindHours`. For periodic timers, prefer `OnCalendar=` with `Persistent=true`, or pair `OnActiveSec=` with
+`OnUnitActiveSec=`/`OnUnitInactiveSec=` (a timer with only `OnBootSec=` + `OnUnitActiveSec=` stays `elapsed` forever
+when enabled after boot on a machine where its service has never run).
 
 **A one-off failure is not alerted.** A unit's first failure is held for up to `holdMinutes` (15): a unit whose
 next run ends well (a name that did not resolve for a minute while the machine's updates restarted
