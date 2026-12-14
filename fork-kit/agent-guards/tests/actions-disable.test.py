@@ -3136,7 +3136,9 @@ class Issue930Test(Case):
             self.write(f'b_{n}/{n}', 'echo hi\n')
             env = self.path_env(f'b_{n}')
             for spell in (n, n[0] + '?' * (len(n) - 1), f'[{n[0]}]{n[1:]}', '*', n[0] + '*'):
-                t = f'{D}/b_{n}/{spell}'
+                # relative to cwd (D): embedding D puts random TMPDIR/mkdtemp chars in the command (e.g.
+                # .../fork-ci-counts-XXXwGe/tmp -> "wget" in quick_pass's stripped letters), bypassing quick_glob_names
+                t = f'b_{n}/{spell}'
                 # with the harmless cat on PATH, `cat p.txt` writes "hi", which is harmless: no cat writer there
                 writers = [f'tee {t} < p.txt', f'cp p.txt {t}', f'echo bash run.sh > {t}'] + \
                     ([f'cat p.txt > {t}'] if n != 'cat' else [])
