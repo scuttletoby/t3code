@@ -268,7 +268,7 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
    */
   let loaded = false;
   let loadLogged = false;
-  /** The file is behind what is held (a write failed): written again at the next pass. */
+  /** The file is behind what is held (a write failed or a retry was interrupted): written again at the next pass. */
   let behind = false;
   let saveLogged = false;
   const saving = yield* Semaphore.make(1);
@@ -578,20 +578,38 @@ export const makeWorkerWakeSlots = Effect.fn("WorkerWakeSlots.make")(function* <
     let changed = false;
     // Oldest first, and one that waits keeps the newer ones to its thread behind it.
     const waiting = new Set<ThreadId>();
-    for (const command of held.values()) {
-      if (waiting.has(command.threadId)) continue;
-      // A crash over one message ends neither the pass nor the message: it waits, the others go.
-      const outcome = yield* retryOne(command).pipe(
-        Effect.catchCause((cause) => tryLater(command, cause)),
-      );
-      if (outcome === "waits") waiting.add(command.threadId);
-      if (outcome !== "done") continue;
-      held.delete(command.commandId);
-      unreadLogged.delete(command.commandId);
-      failed.delete(command.commandId);
-      changed = true;
-    }
-    if (changed || behind) yield* save;
+    yield* Effect.gen(function* () {
+      for (const command of held.values()) {
+        if (waiting.has(command.threadId)) continue;
+        // A crash over one message ends neither the pass nor the message: it waits, the others go.
+        // Interrupts are not caught here so a direct `slots.retry` caller can interrupt cleanly
+        // (`keepRetrying` wraps the whole pass in `Effect.uninterruptible`).
+        const outcome = yield* retryOne(command).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterrupts(cause),
+            (cause) => tryLater(command, cause),
+          ),
+        );
+        if (outcome === "waits") waiting.add(command.threadId);
+        if (outcome !== "done") continue;
+        held.delete(command.commandId);
+        unreadLogged.delete(command.commandId);
+        failed.delete(command.commandId);
+        changed = true;
+      }
+      if (changed || behind) {
+        yield* save;
+        changed = false;
+      }
+    }).pipe(
+      Effect.onExit((exit) =>
+        Exit.isFailure(exit) && changed
+          ? Effect.sync(() => {
+              behind = true;
+            })
+          : Effect.void,
+      ),
+    );
   }).pipe(Effect.withSpan("WorkerWakeSlots.retry"));
 
   let crashLogged = false;
