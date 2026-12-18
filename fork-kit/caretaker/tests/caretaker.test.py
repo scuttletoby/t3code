@@ -608,6 +608,27 @@ class Cycle(unittest.TestCase):
         self.cycle(NOW + 3600, work=Nobody(unknown=True))  # T3 unreadable: nobody is known to be free
         self.assertEqual(self.added, [])
 
+    def test_prune_writes_only_when_both_modes_say_write_and_its_details_stay_local(self):
+        from caretaker import prune
+        calls, real = [], prune.run_pass
+
+        def fake(cfg, gh, work, now, write, save=True, **k):
+            calls.append((write, save))
+            return {'r': {'errors': ['worktrees /home/someone/x: gone'], 'planned': [], 'deleted': [], 'skipped': []}}
+        prune.run_pass = fake
+        try:
+            for i, (mode, pmode, dry) in enumerate((('shadow', 'write', False), ('write', 'shadow', False),
+                                                    ('write', 'write', True), ('write', 'write', False))):
+                self.cfg.update(mode=mode, prune={'mode': pmode})
+                cli.cycle(self.cfg, self.w, Nobody(), NOW + i * 3600, dry_run=dry, run=self.run_filler)
+        finally:
+            prune.run_pass = real
+        self.assertEqual(calls, [(False, True), (False, True), (False, False), (True, True)])
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            text = f.read()
+        self.assertIn('prune: 1 problem', text)
+        self.assertNotIn('/home/someone', text, 'the report may be public: a count, no local paths')
+
     def test_old_state_file_and_corrupt_journal_are_read(self):
         with open(os.path.join(self.tmp, 'state.json'), 'w') as f:
             json.dump({'repos': {'r': {'seen': {'old': 1}}}}, f)         # an older state: keys added since missing
