@@ -15,6 +15,9 @@ const FAMILIES = [
   { prefix: "electron-", kind: "download" },
   { prefix: "playwright-chromium-shell-", kind: "download" },
   { prefix: "windows-tests-packages-v1-", kind: "download" },
+  // record (measured, not built: timing tables): one entry per run, its key ending with the run and its attempt,
+  // restored by its prefix (the newest); it never decides a result, only how tests split.
+  { prefix: "fork-test-timings-v1-", kind: "record" },
   { prefix: "vp-tasks-v1-", kind: "output", lockfiles: ["pnpm-lock.yaml"] },
   {
     prefix: "vitest-modules-",
@@ -336,6 +339,16 @@ function check(text, file = "workflow") {
     if (family.kind === "download") {
       if (!/\$\{\{[^}]*\}\}/.test(key.slice(family.prefix.length)))
         say("a download cache's key must name the version it holds");
+      continue;
+    }
+    if (family.kind === "record") {
+      if (!/\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}$/.test(key))
+        say(
+          "a record cache's key must end with ${{ github.run_id }}-${{ github.run_attempt }}: one entry per run",
+        );
+      for (const restoreKey of step.kind === "save" ? [] : step.restoreKeys)
+        if (!key.startsWith(restoreKey))
+          say(`the restore key ${JSON.stringify(restoreKey)} is not a prefix of the key`);
       continue;
     }
 
