@@ -1,0 +1,60 @@
+#!/usr/bin/python3 -IB
+"""budgeted-files: keep the files agents load under their byte caps, by tooling (README.md, Budgeted files).
+
+  budgeted-files generate [NAME...] [--if-older SECONDS]
+                         write the generated parts of each generated file (or of those named) from their sources;
+                         --if-older: nothing when the last run is newer (the session-start hook uses it). Safe to
+                         run twice and at once (a lock per file); a source that cannot be read keeps the part's last
+                         good text with a stale line. Run by the budgeted-files timer and at session start
+  budgeted-files generate --print [NAME...]
+                         every line of each part, uncut (what "+N more" stands for); writes nothing
+  budgeted-files roll NAME
+                         move the oldest notes of a capped-notes file to its dated archive (never loaded, never
+                         deleted), keeping the newest under keepBytes (default 3/4 of the cap)
+  budgeted-files check   each listed file's size against its cap, broken marker lines, stale parts, archives gone
+                         (exit 1 when any)
+
+The files are the machine file's "agent-guards" section, part "budgetedFiles". Tests:
+fork-kit/agent-guards/tests/budgeted-files.test.py
+"""
+import os, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from agent_guards import budgeted  # noqa: E402
+
+USAGE = ('usage: budgeted-files generate [NAME...] [--if-older SECONDS] [--print] | roll NAME | check\n'
+         '  (budgeted-files --help for more)\n')
+
+
+def main(argv):
+    if argv[:1] in (['-h'], ['--help']):
+        sys.stdout.write(USAGE + '\n' + __doc__)
+        return 0
+    if not argv:
+        sys.stderr.write(USAGE)
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    if cmd == 'generate':
+        names, if_older, show = [], None, False
+        while rest:
+            a = rest.pop(0)
+            if a == '--print':
+                show = True
+            elif a == '--if-older' and rest and rest[0].isdigit():
+                if_older = int(rest.pop(0))
+            elif a.startswith('-'):
+                sys.stderr.write(USAGE)
+                return 2
+            else:
+                names.append(a)
+        return budgeted.print_parts(names) if show else budgeted.generate(names, if_older)
+    if cmd == 'roll' and len(rest) == 1 and not rest[0].startswith('-'):
+        return budgeted.roll(rest[0])
+    if cmd == 'check' and not rest:
+        return budgeted.check()
+    sys.stderr.write(USAGE)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

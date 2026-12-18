@@ -19,7 +19,8 @@ first checks that the hook file is there, so a missing hook fails the way its ki
   bg-guard, agent-slots, work on the machine.
   facts-hook, poll-loop-guard,
   read-size-guard,
-  batch-nudge, rule-guard
+  batch-nudge, rule-guard,
+  budgeted-files-guard
 
 actions-disable-guard, capacity-pipe-guard, leak-guard, memory-index-guard and rule-guard run on every Bash call, so their entries start
 the hook through agent-guards-fast (FAST) when that file is there: it passes what the hook surely passes and runs the
@@ -47,7 +48,7 @@ DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
-         'leak-guard', 'rule-guard', 'overseer-guard')
+         'leak-guard', 'rule-guard', 'overseer-guard', 'budgeted-files-guard')
 CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
 # a gated hook runs only in a session whose environment carries its marker (overseer-guard: T3's server sets it)
 GATES = {'overseer-guard': ('T3CODE_THREAD_ROLE', 'overseer')}
@@ -67,6 +68,7 @@ WHAT_IS_LOST = {
     'leak-guard': 'every Bash and Monitor command and GitHub post tool call is refused until it is back',
     'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
     'overseer-guard': 'hook skipped, an overseer\'s turn is NOT limited',
+    'budgeted-files-guard': 'hook skipped, the budgeted files are NOT checked',
 }
 # No hook's work is cut off because a machine is slow (#1891). Claude Code needs a number, so it is one that no working
 # hook reaches: CLOSED_SECONDS for the hooks that refuse when they are cut off, OPEN_SECONDS for the ones that are
@@ -78,6 +80,7 @@ SECONDS_ENV = 'AGENT_GUARDS_HOOK_SECONDS'
 # (event, matcher or None, [hook]): one settings entry each, in this order
 ENTRIES = (
     ('PreToolUse', 'Write|Edit|MultiEdit', ['memory-index-guard']),
+    ('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
     ('PreToolUse', 'Bash|Monitor', ['actions-disable-guard']),
     ('PreToolUse', 'Bash|Monitor', ['capacity-pipe-guard']),
     ('PreToolUse', 'Bash', ['poll-loop-guard']),
@@ -89,11 +92,12 @@ ENTRIES = (
     ('PreToolUse', None, ['overseer-guard']),
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['memory-index-guard']),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', ['batch-nudge']),
+    ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
     ('PostToolUse', None, ['overseer-guard']),
     ('PostToolUseFailure', None, ['overseer-guard']),
     ('UserPromptSubmit', None, ['agent-slots', 'overseer-guard']),
     ('Stop', None, ['agent-slots', 'bg-guard', 'overseer-guard']),
-    ('SessionStart', None, ['facts-hook']),
+    ('SessionStart', None, ['facts-hook', 'budgeted-files-guard']),
     ('PreCompact', None, ['facts-hook']),
 )
 
