@@ -435,10 +435,10 @@ check("workflow: the macOS lint rule passes the script's gates through, with no 
 
 # Jobs that run on a fork-only pull request: they test the fork's own files (Lint too: `vp check` formats and lints
 # every file, the fork's included, and knip reads .github/**/*.cjs; fork_ci_result also checks that fork-checks.yml ran;
-# check_record records every run; fork_full_result follows fork_ci_result in a full run, #1858). Every other job is an app job.
+# check_record records every run). Result jobs report outcomes and have no app coverage.
 RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "tooling_tests", "secrets", "lint",
         "check_record", "fork_ci_result", "fork_full_result"}
-app_jobs = sorted(set(jobs) - RUNS)
+app_jobs = sorted(set(jobs) - RUNS - {"fork_scope_result"})
 check("workflow: the app jobs are the ones this switch is for",
       {"build", "test", "test_web", "test_server", "mobile_native_static_analysis"} <= set(app_jobs),
       ", ".join(app_jobs))
@@ -538,9 +538,34 @@ check("workflow: Lint saves the Cargo cache only after the Rust tests passed, on
 
 # Files an app job names (or the routing every app job uses) must never be fork-owned: a fork-only pull request
 # changing one would skip the only jobs that use it.
+def candidate_changes(job):
+    # This one input is read from the PR base's object database. Every reference to the candidate copy still counts.
+    steps = []
+    for step in job["steps"]:
+        if step.get("id") == "daytime" and step.get("env", {}).get("BASE") == "${{ github.event.pull_request.base.sha }}":
+            base_read = 'if ! git show "$BASE:.github/scripts/fork-daytime-ci.sh" > "$selector" 2>/dev/null; then'
+            lines = step["run"].splitlines()
+            step = {**step, "run": "\n".join(line for line in lines if line != base_read)}
+        steps.append(step)
+    return {**job, "steps": steps}
+
+
+candidate = candidate_changes(jobs["changes"])
+source = next(st for st in jobs["changes"]["steps"] if st.get("id") == "daytime")
+candidate_step = next(st for st in candidate["steps"] if st.get("id") == "daytime")
+check("workflow: Changes reads the pilot entry point from the trusted base",
+      ".github/scripts/fork-daytime-ci.sh" in source["run"]
+      and ".github/scripts/fork-daytime-ci.sh" not in candidate_step["run"]
+      and 'bash "$selector" classify' in candidate_step["run"])
+
 named = set()
 for name in app_jobs + ["changes", "merged steps"]:
-    part = [st for st in lint_steps if st.get("name") in every] if name == "merged steps" else jobs[name]
+    if name == "changes":
+        part = candidate
+    elif name == "merged steps":
+        part = [st for st in lint_steps if st.get("name") in every]
+    else:
+        part = jobs[name]
     text = yaml.safe_dump(part, width=10_000)
     named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./-]*)", text)}
 # A folder named without its `/` (a GIT_TEMPLATE_DIR) stands for the files in it: a pull request changes files.

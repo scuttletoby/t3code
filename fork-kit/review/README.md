@@ -112,6 +112,9 @@ The candidate must be a single commit directly on that base, edit only existing 
 100 lines counting additions and deletions. The existing affected-job detector selects the checks. The pilot also checks
 the changed guides and their local links. Broad verification runs in Fork tests daily.
 
+The Changes summary also reports whether an isolated edit to `assistantLook.browser.test.tsx` fit the base policy.
+It follows ordinary affected CI. Test Web permits empty selections, so eligibility alone provides no merge proof.
+
 Keep `FORK_CI_DAYTIME` unset for the first active development day. Compare the classification in the Changes job's
 summary and the advisory `fork-scope-result` on full PR runs with the existing checks. After that comparison, set
 `FORK_CI_DAYTIME` to `on` to run the affected full tier on initial submission for eligible heads. Leave the existing

@@ -1525,8 +1525,14 @@ class DaytimePilot(unittest.TestCase):
             source = Path(HERE).parents[2] / config_path
             (root / config_path).write_bytes(source.read_bytes())
             policy = root / daytime.POLICY
-            policy.write_text(json.dumps({'max_lines': 100, 'paths': ['docs/user/example.md']}),
-                              encoding='utf-8')
+            settings = json.loads((Path(HERE).parents[2] / daytime.POLICY).read_text(encoding='utf-8'))
+            settings['paths'] = ['docs/user/example.md']
+            browser = root / settings['shadow_path']
+            browser.parent.mkdir(parents=True)
+            browser.write_text('old assertion\n', encoding='utf-8')
+            other = browser.with_name('other.browser.test.tsx')
+            other.write_text('old assertion\n', encoding='utf-8')
+            policy.write_text(json.dumps(settings), encoding='utf-8')
             workflow = root / '.github/workflows/test.yml'
             workflow.write_text('original\n', encoding='utf-8')
 
@@ -1575,12 +1581,60 @@ class DaytimePilot(unittest.TestCase):
                     self.assertFalse(daytime.eligible(git, base, commit(), config_path)[0])
 
             run('reset', '--hard', base)
+            browser.write_text('corrected assertion\n', encoding='utf-8')
+            head = commit()
+            tree = run('rev-parse', 'HEAD^{tree}')
+            candidate = run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                            'commit-tree', tree, '-p', base, '-p', head, '-m', 'merge candidate')
+
+            def classify_candidate(candidate):
+                return subprocess.run([sys.executable, '-I', daytime.__file__, base, head, candidate, config_path],
+                                      cwd=root, capture_output=True, text=True, check=True).stdout.splitlines()
+
+            shadow = [line for line in classify_candidate(candidate) if line.startswith('Daytime CI shadow eligible:')]
+            self.assertEqual(shadow, [f'Daytime CI shadow eligible: {settings["shadow_path"]} '
+                                      '(Test Web execution unverified)'])
+            self.assertEqual(classify_candidate(candidate)[-1], 'paths=')
+            self.assertEqual(classify_candidate(head)[-1], 'paths=')
+            self.assertFalse(any('shadow eligible' in line for line in classify_candidate(head)))
+            self.assertEqual(daytime.eligible(git, base, head, config_path)[0], ())
+
+            for mixed in (page, workflow, root / config_path, other, policy):
+                with self.subTest(mixed=mixed.name):
+                    run('reset', '--hard', base)
+                    browser.write_text('corrected assertion\n', encoding='utf-8')
+                    mixed.write_text('changed\n', encoding='utf-8')
+                    result = daytime.classify(git, base, commit(), config_path)
+                    self.assertEqual((result.paths, result.shadow_path), ((), ''))
+
+            run('reset', '--hard', base)
+            other.write_text('corrected assertion\n', encoding='utf-8')
+            self.assertEqual(daytime.classify(git, base, commit(), config_path).shadow_path, '')
+
+            for old_policy in (None, {k: v for k, v in settings.items() if k != 'shadow_path'},
+                               {**settings, 'paths': [settings['shadow_path']]},
+                               {**settings, 'shadow_path': 'apps/web/**/*.browser.test.tsx'}):
+                with self.subTest(old_policy=old_policy):
+                    run('reset', '--hard', base)
+                    if old_policy is None:
+                        policy.unlink()
+                    else:
+                        policy.write_text(json.dumps(old_policy), encoding='utf-8')
+                    policy_base = commit()
+                    browser.write_text('corrected assertion\n', encoding='utf-8')
+                    result = daytime.classify(git, policy_base, commit(), config_path)
+                    self.assertEqual((result.paths, result.shadow_path), ((), ''))
+
+            run('reset', '--hard', base)
             config = json.loads((root / config_path).read_text(encoding='utf-8'))
-            config['review']['rules'][0]['paths'].append('docs/user/example.md')
+            config['review']['rules'][0]['paths'].extend(['docs/user/example.md', settings['shadow_path']])
             (root / config_path).write_text(json.dumps(config), encoding='utf-8')
             base = commit()
             page.write_text('new\n', encoding='utf-8')
             self.assertFalse(daytime.eligible(git, base, commit(), config_path)[0])
+            run('reset', '--hard', base)
+            browser.write_text('corrected assertion\n', encoding='utf-8')
+            self.assertEqual(daytime.classify(git, base, commit(), config_path).shadow_path, '')
 
 
 class PublicText(unittest.TestCase):

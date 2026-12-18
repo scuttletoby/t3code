@@ -4270,7 +4270,10 @@ def quiet_problems(wf, tests=RUN_BY_HERE, own_runs=None):
                 problems.append(f"{where}: continue-on-error (its failure would pass)")
         if not any(is_test_step(st) for st in job_steps):
             continue
-        for key in sorted(set(job) - JOB_KEYS):
+        allowed_job_keys = JOB_KEYS
+        if j == "lint" and job.get("outputs") == {"pilot_guides_checked": "${{ steps.pilot_guides.outputs.checked }}"}:
+            allowed_job_keys = JOB_KEYS | {"outputs"}
+        for key in sorted(set(job) - allowed_job_keys):
             problems.append(f"fork-tests.yml/{j}: {key}: is not allowed on a job with test steps (only "
                             f"{', '.join(sorted(JOB_KEYS))})")
         if job.get("if") not in JOB_IFS and job.get("if") != GATED_JOB_IFS.get(j):
@@ -6054,6 +6057,7 @@ for tier, upstream, base, mode, paths, good, proof in (
     ("full", "success", "", "on", '["docs/user/example.md"]', False, False),
     ("full", "success", "a" * 40, "", '["docs/user/example.md"]', True, False),
     ("full", "success", "a" * 40, "on", "", True, False),
+    ("full", "success", "a" * 40, "on", "[]", True, False),
     ("full", "success", "a" * 40, "on", '["docs/user/example.md"]', True, True),
 ):
     ctx = full_result_ctx("pull_request", "opened", tier)

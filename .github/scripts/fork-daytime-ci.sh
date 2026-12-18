@@ -18,9 +18,11 @@ case "$1" in
       .github/fork-pr-queue.json | tee -a "$GITHUB_STEP_SUMMARY" | sed -n '/^paths=/p' >> "$GITHUB_OUTPUT"
     ;;
   docs)
-    mapfile -t paths < <(jq -r '.[]' <<< "$DAYTIME_PATHS")
+    guides=$(jq -er 'select(type == "array" and length > 0) | .[]' <<< "$DAYTIME_PATHS")
+    mapfile -t paths <<< "$guides"
     python3 -I fork-ci/actions/doc-check/doc_check.py --files "${paths[@]}" | tee "$RUNNER_TEMP/daytime-docs"
     grep -Eq "^doc_check: ${#paths[@]} file\\(s\\), 0 problem\\(s\\)," "$RUNNER_TEMP/daytime-docs"
+    echo 'checked=true' >> "$GITHUB_OUTPUT"
     ;;
   *)
     echo 'usage: fork-daytime-ci.sh classify|docs' >&2

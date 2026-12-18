@@ -25,7 +25,8 @@ REPO = 'scuttletoby/t3code'
 # The parts no app job reads the fork-owned paths of (.github/fork-owned-paths.txt); every other part reads every path.
 APP_PARTS = {'build', 'test', 'test_web', 'test_server', 'mobile_native'}
 # Jobs that are no part: the outside refusal, the gates, the fleet's watcher, the result jobs and this job itself.
-NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'fork_full_result', 'check_record'}
+NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'fork_full_result', 'fork_scope_result',
+             'check_record'}
 GIT_ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
            'GIT_COMMITTER_EMAIL': 't@t', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
 CREATED = '2026-12-13T10:00:00Z'
@@ -310,7 +311,8 @@ class Coverage(unittest.TestCase):
         parts = parts_map()
         for gate, full in self.FULL.items():
             with self.subTest(gate=gate):
-                other = '--changed=HEAD^1' if full == '' else 'false' if full != 'false' else 'true'
+                other = {'daytime_paths': '["docs/user/appearance.md"]', 'vitest_changed': '--changed=HEAD^1',
+                         'test_packages': '@t3tools/web'}.get(gate, 'false' if full != 'false' else 'true')
                 _, selected, _ = self.run_step({gate: other})
                 self.assertEqual(selected, {p for p, (_, f) in parts.items() if gate in f})
                 self.assertTrue(selected)
@@ -336,6 +338,14 @@ class Coverage(unittest.TestCase):
                  'tooling': '["a.test.py"]'}
         _, selected, _ = self.run_step(cheap)
         self.assertEqual(selected, set(CFG['parts']) - {'secrets', 'tooling_map'})
+
+    def test_pilot_guides_are_never_full_lint_coverage(self):
+        for paths in ('["docs/user/appearance.md"]', None):
+            with self.subTest(paths=paths):
+                results, selected, _ = self.run_step({'daytime_paths': paths})
+                self.assertEqual(results['lint'], 'success')
+                self.assertEqual(selected, {'lint'})
+        self.assertNotIn('fork_scope_result', JOB['needs'])
 
     def test_an_unknown_changes_output_or_a_failed_changes_job_makes_every_part_selected(self):
         _, selected, out = self.run_step({'new_gate': 'true'})

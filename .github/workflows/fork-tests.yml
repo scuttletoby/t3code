@@ -188,7 +188,7 @@ jobs:
       # `cheap` or `full` (the `tooling` step; a release run, and any run whose step gave none: full). A cheap run's
       # `cheap` step turns the app gates off above.
       tier: ${{ steps.tooling.outputs.tier || 'full' }}
-      daytime_paths: ${{ steps.daytime.outputs.paths }}
+      daytime_paths: ${{ steps.daytime.outputs.paths || '[]' }}
       # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
       # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does the tooling job have a test to run, and are the
       # secret scan's own among them (a pull request: only when the scanner's files change)?
@@ -230,7 +230,6 @@ jobs:
             /.github/fork-ci-tests.txt
             /.github/fork-test-select.json
             /.github/scripts/fork-tooling-select.py
-            /.github/scripts/fork-daytime-ci.sh
             /.github/workflows/fork-tests.yml
             /fork-ci/actions/test-select/test_select.py
             /fork-ci/actions/docs-scope/docs_scope.py
@@ -296,7 +295,16 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: bash .github/scripts/fork-daytime-ci.sh classify
+        run: |
+          set -euo pipefail
+          echo 'paths=' >> "$GITHUB_OUTPUT"
+          selector=$(mktemp)
+          trap 'rm -f -- "$selector"' EXIT
+          if ! git show "$BASE:.github/scripts/fork-daytime-ci.sh" > "$selector" 2>/dev/null; then
+            echo 'Daytime CI: no pilot script on the base.'
+            exit 0
+          fi
+          bash "$selector" classify
 
       # Which fork tooling tests this run runs (#1390 tier 1; .github/scripts/fork-tooling-select.py). A pull request
       # into the default branch runs only the ones its change can affect, by the declared map
@@ -917,6 +925,8 @@ jobs:
   lint:
     name: Lint
     needs: changes
+    outputs:
+      pilot_guides_checked: ${{ steps.pilot_guides.outputs.checked }}
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.tested_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['lint'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['lint'][0], fromJSON(needs.changes.outputs.runners || '{}')['lint'][1], github.run_attempt)) || 'ubuntu-24.04' }}
@@ -932,12 +942,6 @@ jobs:
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
 
-      - name: Check changed pilot guides and their local links
-        if: needs.changes.outputs.daytime_paths != ''
-        env:
-          DAYTIME_PATHS: ${{ needs.changes.outputs.daytime_paths }}
-        run: bash .github/scripts/fork-daytime-ci.sh docs
-
       # Memory pressure from here on, for the one automatic re-run of an infrastructure failure
       # (fork-ci-rerun.yml reads the note the end step leaves; fork-ci-pressure.py never fails the job,
       # and one that hangs on a stalled machine is stopped after the `changes` job's probe_seconds with a warning:
@@ -945,6 +949,13 @@ jobs:
       - name: Note memory pressure at the start
         timeout-minutes: 1
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
+
+      - name: Check changed pilot guides and their local links
+        id: pilot_guides
+        if: needs.changes.outputs.daytime_paths != '' && needs.changes.outputs.daytime_paths != '[]'
+        env:
+          DAYTIME_PATHS: ${{ needs.changes.outputs.daytime_paths }}
+        run: bash .github/scripts/fork-daytime-ci.sh docs
 
       - name: Reject repository-owned PR assets
         run: |
@@ -2153,7 +2164,9 @@ jobs:
 
           # part: (its job, the `changes` outputs a run of all of the part has)
           PARTS = {
-              'lint': ('lint', {'fork_only': 'false', 'rust': 'true', 'release_smoke': 'true', 'tooling': 'all'}),
+              # A scoped guide check is tied to this candidate; it is never reusable as full lint.
+              'lint': ('lint', {'fork_only': 'false', 'rust': 'true', 'release_smoke': 'true', 'tooling': 'all',
+                                'daytime_paths': '[]'}),
               'tooling_map': ('lint', {}),
               'build': ('build', {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test_web': 'true'}),
               'test': ('test', {'test': 'true', 'test_packages': '', 'vitest_changed': ''}),
@@ -2353,7 +2366,8 @@ jobs:
           # whose tree a green full-suite run tested (`tested_by`, #1390) skips
           # every test job; the secret scan (and this job's fork-checks steps) still run there.
           echo "$RESULTS" | jq -e --arg release "$RELEASE_RUN" '.changes.outputs as $gates
-            | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
+            | ((($gates.daytime_paths // "[]") == "[]") or .lint.outputs.pilot_guides_checked == "true")
+            and ({build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
             | all(to_entries[];
                 if .key == "outside_pr" then .value.result == "skipped"
                 else .value.result == "success"
@@ -2361,7 +2375,7 @@ jobs:
                     and (if .key == "secrets" then $release == "true"
                          elif .key == "changes" then false
                          elif ($gates.tested_by // "") != "" then true
-                         else (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false")) end)) end)' > /dev/null
+                         else (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false")) end)) end))' > /dev/null
 
       # What every listed fork test ran (#664): each job that runs them uploads its runner's records
       # (fork-ci-tests.cjs, RECORDS there), named by job, leg and attempt. A job of this run that passed
@@ -2747,7 +2761,7 @@ jobs:
           # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
           FULL = {'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true', 'test_web': 'true',
                   'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '', 'vitest_changed': '',
-                  'tooling': 'all', 'tooling_tests': 'true', 'tier': 'full'}
+                  'tooling': 'all', 'tooling_tests': 'true', 'tier': 'full', 'daytime_paths': '[]'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result; the secret
           # scan's own tests run for a scanner change and in the daily run only).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
@@ -2757,6 +2771,7 @@ jobs:
           # secret scan, which a release run skips and a skipping push still runs, the check record), or
           # judged apart (the macOS lint, which runs only for some changes).
           NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis', 'check_record'}
+          SUITE = {'workflows', 'tooling_tests', 'lint', 'build', 'test', 'test_web', 'test_server'}
 
           def judge(results):
               if not isinstance(results, dict) or not isinstance(results.get('changes'), dict):
@@ -2776,8 +2791,8 @@ jobs:
               if narrowed:
                   return '', f'not every job or package ran ({", ".join(narrowed)})'
               suite = sorted(set(results) - NOT_SUITE - {'changes'})
-              if not suite:
-                  return '', 'no test job'
+              if set(suite) != SUITE:
+                  return '', 'incomplete or unknown test job list'
               red = [k for k in suite if not (isinstance(results[k], dict) and results[k].get('result') == 'success')]
               if red:
                   return '', f'not passed: {", ".join(red)}'
@@ -2853,7 +2868,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RESULT" == success && "$BASE" =~ ^[0-9a-f]{40}$ ]]
-          if [[ -n "$DAYTIME_PATHS" ]]; then
+          if [[ -n "$DAYTIME_PATHS" && "$DAYTIME_PATHS" != "[]" ]]; then
             if [[ "$DAYTIME_MODE" == on ]]; then
               echo "::notice title=daytime pilot base::$BASE"
             fi

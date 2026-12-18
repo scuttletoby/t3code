@@ -464,7 +464,7 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'test_packages': '', 'test_web': 'true', 'test_server': 'true', 'rust': 'true', 'release_smoke': 'true',
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'tested_by': '',
-         'tested_by_url': '', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true', 'tier': 'full'}
+         'tested_by_url': '', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true', 'tier': 'full', 'daytime_paths': '[]'}
 SUITE = ['workflows', 'tooling_tests', 'lint', 'build', 'test', 'test_web', 'test_server']
 
 
@@ -520,18 +520,16 @@ class Mark(unittest.TestCase):
             'a skipping push': needs({'tested_by': '10'}, **{j: 'skipped' for j in SUITE}),
             'a skipping push, jobs green': needs({'tested_by': '10'}),
             'tree unknown': needs({'tested_tree': ''}),
+            'a guide pilot run': needs({'daytime_paths': '["docs/user/appearance.md"]'}),
             'a new changes output': needs({'test_tooling': 'some'}),
             'a test job skipped': needs(tooling_tests='skipped'),
             'a test job failed': needs(test_web='failure'),
-            'a test job missing': {k: v for k, v in needs().items() if k != 'lint'} | {},
+            'a test job missing': {k: v for k, v in needs().items() if k != 'lint'},
             'changes failed': needs() | {'changes': {'result': 'failure', 'outputs': {}}},
             'no results': None,
         }
         for what, results in cases.items():
             with self.subTest(what):
-                if what == 'a test job missing':
-                    # A job the step does not know as a test job is still required: lint gone means it was not run.
-                    results = needs(lint='skipped')
                 self.assertEqual(self.run_step(results)[0], '')
 
 
@@ -569,6 +567,14 @@ class PassRule(unittest.TestCase):
 
     def test_a_skipping_push_fails_on_a_job_that_ran_and_failed(self):
         self.assertNotEqual(self.run_step(self.skipping_push(test='failure'))[0], 0)
+
+    def test_a_guide_requires_a_completed_lint_step(self):
+        results = needs({'daytime_paths': '["docs/user/appearance.md"]'}, secrets='success')
+        self.assertNotEqual(self.run_step(results)[0], 0)
+        results['lint']['outputs']['pilot_guides_checked'] = 'true'
+        self.assertEqual(self.run_step(results)[0], 0)
+        results['lint']['result'] = 'cancelled'
+        self.assertNotEqual(self.run_step(results)[0], 0)
 
     def test_without_tested_by_a_skipped_test_job_still_fails(self):
         self.assertNotEqual(self.run_step(needs(secrets='success', tooling_tests='skipped'))[0], 0)
@@ -633,7 +639,7 @@ class Wiring(unittest.TestCase):
                           else self.jobs[k]['needs'])
         # The jobs a full suite need not pass are exactly the ones that never skip for a tested tree, plus the macOS
         # lint (judged by its result) and fleet_watch (off when `route` did not run). check_record tests nothing.
-        never = set(self.jobs) - skipping - {'changes', 'fork_ci_result', 'fork_full_result'}
+        never = set(self.jobs) - skipping - {'changes', 'fork_ci_result', 'fork_full_result', 'fork_scope_result'}
         self.assertEqual(never, {'outside_pr', 'fleet_watch', 'secrets', 'check_record'})
         self.assertEqual(step('changes', 'Route')['if'], "inputs.ref == '' && !steps.already.outputs.tested_by")
 
@@ -647,8 +653,10 @@ class Wiring(unittest.TestCase):
         m = re.search(r'^NOT_SUITE = (\{.*?\})$', src, re.M | re.S)
         self.assertEqual(eval(m[1]), {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis',
                                       'check_record'})
-        # fork_full_result follows fork_ci_result (#1858): no test of the tree, so not in its `needs`.
-        self.assertEqual(set(self.jobs) - eval(m[1]) - {'changes', 'fork_ci_result', 'fork_full_result'}, set(SUITE))
+        suite = set(self.jobs['fork_ci_result']['needs']) - eval(m[1]) - {'changes'}
+        self.assertEqual(suite, set(SUITE))
+        self.assertEqual(eval(re.search(r'^SUITE = (\{.*?\})$', src, re.M | re.S)[1]), suite)
+        self.assertNotIn('fork_scope_result', self.jobs['fork_ci_result']['needs'])
 
     def test_the_mark_steps_end_the_result_job_and_run_only_after_every_check(self):
         steps = self.jobs['fork_ci_result']['steps']

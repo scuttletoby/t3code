@@ -1,4 +1,5 @@
 {
   "max_lines": 100,
-  "paths": ["docs/user/appearance.md", "docs/user/keyboard-focus.md"]
+  "paths": ["docs/user/appearance.md", "docs/user/keyboard-focus.md"],
+  "shadow_path": "apps/web/src/components/fork/assistantLook/assistantLook.browser.test.tsx"
 }
