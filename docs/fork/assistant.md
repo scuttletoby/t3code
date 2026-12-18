@@ -51,6 +51,28 @@ comes back (unarchived and unsettled if needed), or a new one if it was deleted.
 Only you can do this: `assistant`, `threadRoles` and `mcpThreadProfiles` are person-only, so no
 agent's tool can switch it, name a thread the assistant or give it a profile.
 
+## One assistant for all devices
+
+There is one assistant, whatever device you use
+([#1598](https://github.com/scuttletoby/t3code/issues/1598)). It lives on its **home**
+(`assistant.home`, an environment id; **Settings → Fork → Assistant home**, saved on every server
+this device may change): its turns, scheduled tasks and sub-agents run there. The sidebar shows one
+Assistant row and names no machine. Other devices open the same thread over the link and keep it
+open, so their local copy (upstream's per-device thread cache) stays fresh and they can still read
+it while the home is off; what came in while a device was offline is missing until it reconnects.
+
+- **Automatic** (no home named, the default): once T3 knows which server is always on (upstream's
+  `alwaysOn`, after two days of uptime history) and exactly one of two or more servers is, the sidebar
+  names it the home on every server that names none. Until then nothing is named and each server
+  keeps its own assistant as before; the sidebar shows one of them (the always-on one first, then the
+  smallest id, the same on every device). A single machine is unchanged.
+- **A server whose home is elsewhere** makes and adopts nothing and retires the assistant it kept:
+  the keeper archives that thread (the only archive of it the server lets through), then clears its
+  pointer. Nothing is deleted. Named the home again, it adopts and unarchives the same thread.
+- **Servers name different homes** (each picked by hand, say): nothing is named automatically, the
+  sidebar shows the one most servers name (a tie: the always-on one, then the smallest id), and
+  Settings says to pick one.
+
 ## The profile `assistant`
 
 A built-in MCP profile, like `all` and `t3-only`:
