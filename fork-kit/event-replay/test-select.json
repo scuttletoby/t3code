@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/event-replay/tests/event-replay.test.mjs"],
+  "inputs": [
+    {
+      "test": "fork-kit/event-replay/**",
+      "reads": ["fork-kit/event-replay/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and matched-views, whose PNG reader and downscale it imports (Node's standard library only)"
+    }
+  ]
+}
