@@ -14,6 +14,14 @@ assistant stays as it is, as an ordinary thread. Only the person can change it. 
 managed policy that owns `mcpThreadProfiles` can drop the pick). More in
 [assistant.md](../assistant.md).
 
+`home` (fork [#1598](https://github.com/scuttletoby/t3code/issues/1598)): the environment id of the
+one assistant's home; left out or `null`, none is named and the server keeps its own as before. A
+server whose `home` names another environment keeps no assistant: its keeper archives the thread it
+kept (never deletes it) and clears the pointer. The sidebar names the always-on server here once it
+is clear, on every server that names none; **Settings → Fork → Assistant home** sets it on all
+servers by hand. A blank or bad value in the file reads as none named; a save with a blank one is
+refused. See [assistant.md](../assistant.md#one-assistant-for-all-devices).
+
 On the phone ([#879](https://github.com/scuttletoby/t3code/issues/879) item 18,
 `apps/mobile/src/fork/assistantLook`), the thread holding `threadRoles.assistant` now is drawn as
 texting, as the web's `client.assistantChatView` does (item 17): the assistant's replies and the text
