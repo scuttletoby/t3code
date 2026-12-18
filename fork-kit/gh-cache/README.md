@@ -5,12 +5,13 @@ pull request's checks, a workflow run's jobs), and together they run out the acc
 a `gh` wrapper that answers repeated reads without spending quota. No daemon and no service: it is a Python 3
 script that runs instead of `gh` and calls GitHub's own `gh` for everything it does not answer. Linux and macOS.
 
-| Call                                                                                                                                                                                                       | What the wrapper does                                                                                                                                                                                |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| REST GET: `gh api PATH` (`-H`, `--jq`, `-p`, `--hostname`, `-X GET` allowed)                                                                                                                               | asks with `If-None-Match: <stored ETag>`. A **304** prints the stored output: always fresh, and GitHub does not count an authorised 304 against the rate limit. A 200 stores the output and the ETag |
-| GraphQL reads: `gh pr view N`, `gh pr checks N`, `gh issue view N`, `gh pr list`, `gh issue list`, `gh api graphql` with no `mutation`                                                                     | answered from the cache for `ttl_seconds` (20). Concurrent identical calls wait for one request (a lock per call)                                                                                    |
-| every write (`pr merge/edit/create/comment`, `issue ...`, `api -X POST/PATCH/PUT/DELETE`, `-f`/`-F`/`--input` without `-X GET`, a GraphQL `mutation`, `run rerun`, ...) and anything it does not recognise | runs the real `gh`, and drops the cached GraphQL reads of that repository before and after it (all of them when the repository is not named), so the caller's next read is fresh                     |
-| other reads (`--paginate`, `--template`, `--include`, `--silent`, `run view`, job logs, `auth`, a terminal on stdout, ...)                                                                                 | runs the real `gh` (`exec`, nothing added)                                                                                                                                                           |
+| Call                                                                                                                                                                                                       | What the wrapper does                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| REST GET: `gh api PATH` (`-H`, `--jq`, `-p`, `--hostname`, `-X GET` allowed)                                                                                                                               | asks with `If-None-Match: <stored ETag>`. A **304** prints the stored output: always fresh, and GitHub does not count an authorised 304 against the rate limit. A 200 stores the output and the ETag                                                                                                                                         |
+| GraphQL reads: `gh pr view N`, `gh pr checks N`, `gh issue view N`, `gh pr list`, `gh issue list`, `gh api graphql` with no `mutation`                                                                     | answered from the cache for `ttl_seconds` (20). Concurrent identical calls wait for one request (a lock per call)                                                                                                                                                                                                                            |
+| Board reads: `gh project item-list N --owner X`, `gh project field-list N --owner X` (`--limit`, `--format`, `--jq`, `--query`, `--field`)                                                                 | a probe reads the board's update times first (1 GraphQL point per 100 items; the real call costs 101 per 100, as gh reads every item's field values). The same board as when the stored output was fetched, and that output younger than `project_max_age_seconds` (600): the stored output. Concurrent identical calls wait for one request |
+| every write (`pr merge/edit/create/comment`, `issue ...`, `api -X POST/PATCH/PUT/DELETE`, `-f`/`-F`/`--input` without `-X GET`, a GraphQL `mutation`, `run rerun`, ...) and anything it does not recognise | runs the real `gh`, and drops the cached GraphQL reads of that repository before and after it (all of them when the repository is not named), so the caller's next read is fresh                                                                                                                                                             |
+| other reads (`--paginate`, `--template`, `--include`, `--silent`, `run view`, job logs, `auth`, a terminal on stdout, ...)                                                                                 | runs the real `gh` (`exec`, nothing added)                                                                                                                                                                                                                                                                                                   |
 
 **Exact or not at all.** What is stored is what the real `gh` printed (stdout and stderr, byte for byte) with exit
 0 (and `pr checks`' own exit 1, a check failed, or 8, one pending: a list on stdout and nothing on stderr; the exit code is stored too), so `--jq` output is the real `gh`'s own. The key is a hash of the whole command line, the GH\_/GITHUB\_ variables
@@ -18,6 +19,13 @@ script that runs instead of `gh` and calls GitHub's own `gh` for everything it d
 `pr`/`issue` without `-R`), the folder. Not cached: `--template`, a `--jq` that reads more than the response
 (`now`, `env`, `input`), `pr view`/`pr checks` without a number (the folder's branch decides), output to a terminal,
 and `GH_FORCE_TTY`. A failed call is never stored. Tokens and headers are never stored (bodies, one ETag, times).
+
+**Board reads.** The probe hashes the board, its fields (with options and iterations) and, for each listed item,
+its id, `updatedAt` (it moves when one of the item's field values changes), archived flag and its issue's, pull
+request's or draft's `updatedAt` (title, body, labels, assignees). Items added, removed or reordered change the
+list. What it cannot see (a label, milestone or repository renamed elsewhere) lasts at most
+`project_max_age_seconds`. A failed probe, more than 100 fields, more than 20 pages or no `--owner` or number: the
+real `gh`. Writes do not drop board entries: the probe asks GitHub itself.
 
 **Failures.** Any cache error (disk, lock, a broken config) runs the real `gh`. A 5xx or rate-limit failure with an
 answer younger than `stale_on_error_seconds` (120) prints that answer, exit 0, and a `gh-cache:` line on stderr; an
@@ -38,14 +46,15 @@ Cache: `$XDG_CACHE_HOME/gh-cache` (`~/.cache/gh-cache`), mode 0700.
 
 `~/.config/gh-cache/config.json` (`GH_CACHE_CONFIG` names another file). A missing file is the defaults.
 
-| Key                      | Default | Meaning                                                                                      |
-| ------------------------ | ------- | -------------------------------------------------------------------------------------------- |
-| `enabled`                | `true`  | `false`: every call is the real `gh`                                                         |
-| `real_gh`                | `""`    | absolute path of GitHub's `gh`; empty or wrong: the first `gh` on PATH that is not a wrapper |
-| `ttl_seconds`            | `20`    | how long a GraphQL read is served from the cache                                             |
-| `stale_on_error_seconds` | `120`   | how old an answer may be to cover a 5xx or rate-limit failure (`0`: never)                   |
-| `lock_wait_seconds`      | `30`    | how long an identical call waits for the one in flight before it asks on its own             |
-| `stats`                  | `true`  | one line per call in `stats.jsonl` in the cache folder                                       |
+| Key                       | Default | Meaning                                                                                      |
+| ------------------------- | ------- | -------------------------------------------------------------------------------------------- |
+| `enabled`                 | `true`  | `false`: every call is the real `gh`                                                         |
+| `real_gh`                 | `""`    | absolute path of GitHub's `gh`; empty or wrong: the first `gh` on PATH that is not a wrapper |
+| `ttl_seconds`             | `20`    | how long a GraphQL read is served from the cache                                             |
+| `stale_on_error_seconds`  | `120`   | how old an answer may be to cover a 5xx or rate-limit failure (`0`: never)                   |
+| `lock_wait_seconds`       | `30`    | how long an identical call waits for the one in flight before it asks on its own             |
+| `project_max_age_seconds` | `600`   | the oldest stored board read the probe may confirm                                           |
+| `stats`                   | `true`  | one line per call in `stats.jsonl` in the cache folder                                       |
 
 ## Install (one user, no root)
 
@@ -67,12 +76,12 @@ real one; no restart needed).
 ## Numbers
 
 ```sh
-gh-cache stats [--minutes 60] [--json]   # per hour: rest/304, rest/miss, ttl/hit, ttl/miss, writes, passes, errors
+gh-cache stats [--minutes 60] [--json]   # per hour: rest/304, rest/miss, ttl/hit, ttl/miss, project/hit, writes, passes, errors
 gh-cache where                           # the real gh, the config, the cache folder
 gh-cache prune                           # entries and locks older than a day
 ```
 
-`rest/304` and `ttl/hit` are requests that cost no quota; `rest/miss`, `ttl/miss`, `*/fail`, `read/pass` and
+`rest/304` and `ttl/hit` are requests that cost no quota; a `project/hit` costs only its probe; `rest/miss`, `ttl/miss`, `*/fail`, `read/pass` and
 `write/pass` went to GitHub.
 
 ## Tests
