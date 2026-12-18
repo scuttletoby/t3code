@@ -15,7 +15,10 @@ for dotted, value in spec['extra'].items():
     mod, _, attr = dotted.rpartition('.')
     setattr(importlib.import_module('ghapps.' + mod), attr, value)
 
-from ghapps import run  # noqa: E402
+from ghapps import gitcred, run  # noqa: E402
 
 run.mint_command = lambda name: [sys.executable, '-I', '-c', f'print({spec["token"]!r})']
+# the helper's sudo call: this driver again, as the privileged gh-as
+gitcred.priv_command = lambda repo: [sys.executable, '-I', '-B', os.path.abspath(__file__), json.dumps(
+    dict(spec, module='run', args=['--git-credential', '--repo', repo], extra={}))]
 sys.exit(module.main(spec['args']))
