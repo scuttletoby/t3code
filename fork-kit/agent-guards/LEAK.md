@@ -35,7 +35,7 @@ self-check says so.
 A post is a `gh` command that can write (not `view`, `list`, `status`, `checks`, `diff`, `download`, `search`, ...;
 `gh api` only with `-f`/`-F`/`--input` or a `-X` other than GET; not `gh event listen` or `gh event subscription
 create|list|view|delete` with only their own flags: they send a PR URL, event names and an id, kept for the account
-alone, so `gh event listen` waits on any repo's PR), `git commit`, `push`, `tag`, `notes`, `merge`,
+alone, so they pass even when the PR URL names a private repo), `git commit`, `push`, `tag`, `notes`, `merge`,
 `commit-tree`, or curl, wget or http sending data to github. It is found also behind a wrapper and its options
 (`env -u GH_TOKEN gh`, `sudo -u USER`, `timeout -k 5 30`, `nice -n 5`, `xargs -I X`, `stdbuf`, `flock`, ...), after a
 shell keyword (`if`, `!`, `then`, `do`, `while`, `until`, `{`), on a line continued with a backslash, inside

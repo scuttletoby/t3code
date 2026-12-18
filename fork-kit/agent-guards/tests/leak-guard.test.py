@@ -219,8 +219,10 @@ class PostTest(Case):
                     f'gh event listen --resource={url} --event a,b --count 2 -q .type --follow',
                     f'timeout 3600 gh event listen --resource {url} --event x | head -1',
                     f'gh event subscription create --resource {url} --event x --json id',
-                    'gh event subscription list -L 5', 'gh event subscription view sub_1',
-                    'gh event subscription delete sub_1', 'gh event --help')
+                    f'gh event listen --resource {url} --event x 2>&1 >/dev/null',
+                    f'gh event subscription list -L 5 -q .{FAKE_PLACE}', f'gh event subscription ls -q .{FAKE_PLACE}',
+                    f'gh event subscription view {FAKE_PLACE}', f'gh event subscription delete {FAKE_PLACE}',
+                    f'gh event --help > {FAKE_PLACE}.txt')
         self.refused(f'gh event listen --resource {url} --note x', f'gh event subscription rename sub_1 {FAKE_PLACE}',
                      f'gh event listen --resource {url} extra')
 
