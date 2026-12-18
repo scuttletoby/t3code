@@ -6,10 +6,7 @@
   },
   "suites": [
     {
-      "workflow": "fork-tests.yml",
-      "inputs": {
-        "ref": "{sha}"
-      }
+      "workflow": "fork-tests-daily.yml"
     }
   ],
   "deployed": {
