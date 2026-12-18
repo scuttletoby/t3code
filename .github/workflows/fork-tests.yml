@@ -83,6 +83,11 @@ on:
         description: Commit to test
         required: true
         type: string
+      app_only:
+        description: App-only release run (fork-release.yml) - skip the tooling job (kit, action, fleet walls, root and secret scan tests)
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       ref:
@@ -91,6 +96,11 @@ on:
         type: string
       head:
         description: Head run (the head-runs reconciler) - test this run's own commit on its branch; ref only names the commit it saw
+        required: false
+        type: boolean
+        default: false
+      app_only:
+        description: App-only release run, as fork-release.yml starts one (ignored by a head run)
         required: false
         type: boolean
         default: false
@@ -187,14 +197,14 @@ jobs:
       fleet_watch: ${{ steps.route.outputs.watch || 'false' }}
       # `cheap` or `full` (the `tooling` step; a release run, and any run whose step gave none: full). A cheap run's
       # `cheap` step turns the app gates off above.
-      tier: ${{ steps.tooling.outputs.tier || 'full' }}
+      tier: ${{ steps.tooling.outputs.tier || steps.app_only.outputs.tier || 'full' }}
       # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
       # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does the tooling job have a test to run, and are the
       # secret scan's own among them (a pull request: only when the scanner's files change)?
-      tooling: ${{ steps.tooling.outputs.tooling || 'all' }}
-      tooling_tests: ${{ steps.tooling.outputs.tooling_tests || 'true' }}
+      tooling: ${{ steps.tooling.outputs.tooling || steps.app_only.outputs.tooling || 'all' }}
+      tooling_tests: ${{ steps.tooling.outputs.tooling_tests || steps.app_only.outputs.tooling_tests || 'true' }}
       # (a run without the `tooling` step, a head run among them, runs them: a pull request's own run may not have)
-      secret_tests: ${{ steps.tooling.outputs.secret_tests || 'true' }}
+      secret_tests: ${{ steps.tooling.outputs.secret_tests || steps.app_only.outputs.secret_tests || 'true' }}
       # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
       tested_main: ${{ steps.tested.outputs.tested_main }}
       # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
@@ -331,6 +341,10 @@ jobs:
           sparse-checkout: |
             /package.json
             /.github/scripts/fork-git-retry.sh
+            /.github/fork-ci-tests.txt
+            /.github/scripts/fork-tooling-select.py
+            /fork-ci/actions/test-select/test_select.py
+            /fork-ci/actions/docs-scope/docs_scope.py
           sparse-checkout-cone-mode: false
 
       - name: Resolve the commit to test
@@ -392,6 +406,19 @@ jobs:
           done
           echo "test_packages=" >> "$GITHUB_OUTPUT"
           echo "mobile_native=$HEAD_RUN" >> "$GITHUB_OUTPUT"
+
+      # An app-only release (fork-release.yml passes app_only): the T3 app ships, the host tools do not. The tooling
+      # job (every kit, action, fleet walls and root test, and the secret scan's) tests host tools, which ship in Fork
+      # CI release, gated by Fork tests daily's full suite; so it skips here. The short jobs (workflows, lint) keep
+      # their tooling tests, as a pull request's selection does (`tooling` lists them, so the records check holds
+      # every one). From the tested commit's own list. Fail closed: a list it cannot read runs every test. Not a full
+      # suite (`tooling` is not `all`), so no tested-tree mark. A head run ignores it. Test: fork-tooling-select.test.py.
+      - name: App-only release skips the tooling job
+        id: app_only
+        if: inputs.ref != '' && inputs.app_only == true && inputs.head != true
+        env:
+          APP_ONLY: "true"
+        run: python3 -I .github/scripts/fork-tooling-select.py
 
       # The main commit this run tested (#862): fork_ci_result posts it as a notice titled `tested main`, so the merge
       # conveyor can tell how many merges old a green run is. A pull request run into main (or a head run of a pull

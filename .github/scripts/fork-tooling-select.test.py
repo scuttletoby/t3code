@@ -137,7 +137,7 @@ class Fixture(unittest.TestCase):
 
     # cheap='off' (FORK_CI_CHEAP_TIER): the full tier, whose tests the rules below choose; Tier sets it ''.
     def run_select(self, changed, event='pull_request', base='main', default='main', switch='', changed_file=True,
-                   cheap='off'):
+                   cheap='off', extra=None):
         out = os.path.join(self.tmp, 'out')
         open(out, 'w').close()
         cp = os.path.join(self.tmp, 'changed')
@@ -148,7 +148,7 @@ class Fixture(unittest.TestCase):
                 f.write(''.join(c + '\n' for c in changed))
         env = {**BASE_ENV, 'FORK_TOOLING_ROOT': self.root, 'EVENT_NAME': event, 'BASE_REF': base,
                'DEFAULT_BRANCH': default, 'FORK_CI_TOOLING_SELECT': switch, 'GITHUB_EVENT_PATH': self.event,
-               'CHANGED_PATHS': cp, 'GITHUB_OUTPUT': out, 'FORK_CI_CHEAP_TIER': cheap}
+               'CHANGED_PATHS': cp, 'GITHUB_OUTPUT': out, 'FORK_CI_CHEAP_TIER': cheap, **(extra or {})}
         p = subprocess.run([sys.executable, '-I', str(SCRIPT)], capture_output=True, text=True, env=env,
                            cwd=self.root)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -427,6 +427,21 @@ class Selection(Fixture):
         # A rerun of the run reuses the Changes job's outputs; a new run of the same commit computes the same.
         first = self.picks(['fork-kit/beta/lib/b.py'], ['fork-kit/beta/tests/b.test.py'])
         self.assertEqual(first, self.run_select(['fork-kit/beta/lib/b.py'])[0])
+
+
+class AppOnly(Fixture):
+    """An app-only release run (APP_ONLY=true, fork-release.yml): the short jobs' tooling tests, no tooling job."""
+
+    def test_it_keeps_the_short_jobs_tests_and_shuts_the_tooling_job(self):
+        got, text = self.run_select([], event='workflow_dispatch', changed_file=False, extra={'APP_ONLY': 'true'})
+        self.assertEqual(got['tier'], 'full', text)
+        self.assertEqual(sorted(json.loads(got['tooling'])), sorted([GREP, '.github/scripts/fork-other.test.py']), text)
+        self.assertEqual({g: got[g] for g in GATES}, {g: 'false' for g in GATES}, text)
+
+    def test_a_list_it_cannot_read_runs_every_test(self):
+        self.write('.github/fork-ci-tests.txt', '# nothing\n')
+        got, text = self.run_select([], event='workflow_dispatch', changed_file=False, extra={'APP_ONLY': 'true'})
+        self.assertEqual(got, {'tier': 'full', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}, text)
 
 
 class SecretGate(Fixture):

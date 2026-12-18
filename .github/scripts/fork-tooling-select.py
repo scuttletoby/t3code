@@ -28,6 +28,9 @@ above say so) without the kit tests and the secret scan's tests (secret_tests `f
 nothing else is left). Every other run, and a run with the repository variable FORK_CI_CHEAP_TIER `off`, is `full`.
 Fail closed: a payload that cannot be read, or a list of tests that cannot be, is `full`.
 
+An app-only release run (APP_ONLY=true: fork-release.yml's call of fork-tests.yml) runs the short jobs' tooling tests
+and shuts the tooling job (app_only()): the app ships there, the host tools that job tests do not.
+
 A tooling test the full run runs but the map does not name runs on every pull request, next to the chosen ones, until
 the map names it (tooling_tests(); a list that cannot be read: every test). So a test that lands on the default branch
 without a map entry costs its own run time, and never a red check or a missed test.
@@ -472,6 +475,20 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
         return None, f'the tooling selection failed ({type(e).__name__}: {e})'
 
 
+def app_only(root):
+    """(outputs, reason) of an app-only release run (APP_ONLY=true; fork-release.yml): the tooling tests of the short
+    jobs (workflows, lint) and none of the tooling job's (the kit, action, fleet walls and root tests and the secret
+    scan's: they test host tools, which ship in Fork CI release, gated by Fork tests daily's full suite). The tier
+    stays full: every app job runs. Fail closed: anything it cannot read runs every test."""
+    try:
+        runs = run_by(root)
+        chosen = [t for t in tooling_tests(root) if not in_tooling_job(t, runs)]
+    except (Exception, SystemExit) as err:
+        return {'tier': FULL, 'tooling': 'all', **gates(None, {}, 'true')}, f'every tooling test: cannot list them ({err})'
+    return ({'tier': FULL, 'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, runs, 'false')},
+            'app-only release: the short jobs\' tooling tests, no tooling job')
+
+
 def tier(event, switch, event_path):
     """(CHEAP or FULL, why): what this run is (see the docstring)."""
     if event != 'pull_request':
@@ -676,6 +693,15 @@ def main(argv=None):
     if argv:
         raise SystemExit('usage: fork-tooling-select.py [--check]')
     e = os.environ.get
+    if e('APP_ONLY') == 'true':
+        out, reason = app_only(root)
+        print(reason)
+        print(' '.join(f'{k}={out[k]}' for k in ('tier', *GATES)))
+        gh = e('GITHUB_OUTPUT')
+        if gh:
+            with open(gh, 'a', encoding='utf-8') as f:
+                f.write(''.join(f'{k}={v}\n' for k, v in out.items()))
+        return 0
     changed_path = e('CHANGED_PATHS') or os.path.join(e('RUNNER_TEMP') or '.', 'changed-paths')
     chosen, reason = choose(root, e('EVENT_NAME', ''), e('BASE_REF', ''), e('DEFAULT_BRANCH', ''),
                             e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''), changed_path)
