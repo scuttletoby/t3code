@@ -52,9 +52,9 @@ class Empty(Refused):
 
 
 def expand(path, base=None):
-    """~ and $VARS expanded; a relative path is relative to `base` (the config file's folder), never to the folder
-    the tool happens to run in (a timer runs it from elsewhere)."""
-    path = os.path.expanduser(os.path.expandvars(path))
+    """~ expanded (no $VARS: the timer's environment differs from a shell's); a relative path is relative to `base`
+    (the config file's folder), never to the folder the tool happens to run in (a timer runs it from elsewhere)."""
+    path = os.path.expanduser(path)
     return os.path.abspath(os.path.join(base, path) if base and not os.path.isabs(path) else path)
 
 
@@ -190,10 +190,12 @@ def load_source(cfg, fetch):
     return text, notes
 
 
-def render(text, machine, provider, providers=None):
+def render(text, machine, provider, providers=None, unknown=None):
     """The source with `<!-- only machines=a,b providers=x -->` ... `<!-- /only -->` parts kept or dropped, and
-    other HTML comments on lines of their own (notes for whoever edits the source) left out. `providers`: the names
-    a `providers=` list may use (a typo would silently drop the part)."""
+    other HTML comments on lines of their own (notes for whoever edits the source) left out; inside a code block
+    every line is text. `providers`: the names this machine knows (its targets). A `providers=` name outside them
+    goes into the set `unknown` for the caller to report (the source is shared: another machine may know it), or,
+    without that set, refuses (a typo would silently drop the part)."""
     out, stack, note, fence = [], [], None, False
     for lineno, line in enumerate(text.lstrip('\ufeff').splitlines(), 1):
         s = line.strip()
@@ -205,32 +207,35 @@ def render(text, machine, provider, providers=None):
             continue
         if BEGIN in line or END in line:
             raise Refused(f'source line {lineno}: holds an agent-rules-sync marker; the source must not')
-        if s.startswith('<!--') and '-->' not in s and not fence:
-            note = lineno
-            continue
-        m = ONLY_RE.match(s)
-        if m:
-            cond = {}
-            for word in m.group(1).split():
-                key, _, value = word.partition('=')
-                if key not in ('machines', 'providers') or not value:
-                    raise Refused(f'source line {lineno}: "{word}" (use machines=a,b and/or providers=x,y)')
-                cond[key] = set(value.split(','))
-                unknown = cond[key] - set(providers or cond[key]) if key == 'providers' else set()
-                if unknown:
-                    raise Refused(f'source line {lineno}: unknown provider {", ".join(sorted(unknown))} '
-                                  f'(known: {", ".join(sorted(providers))})')
-            if not cond:
-                raise Refused(f'source line {lineno}: <!-- only --> needs machines=... and/or providers=...')
-            stack.append(cond)
-            continue
-        if ONLY_END_RE.match(s):
-            if not stack:
-                raise Refused(f'source line {lineno}: <!-- /only --> without an opening <!-- only ... -->')
-            stack.pop()
-            continue
-        if COMMENT_RE.match(s) and not fence:
-            continue
+        if not fence:
+            if s.startswith('<!--') and '-->' not in s:
+                note = lineno
+                continue
+            m = ONLY_RE.match(s)
+            if m:
+                cond = {}
+                for word in m.group(1).split():
+                    key, _, value = word.partition('=')
+                    if key not in ('machines', 'providers') or not value:
+                        raise Refused(f'source line {lineno}: "{word}" (use machines=a,b and/or providers=x,y)')
+                    cond[key] = set(value.split(','))
+                    strange = cond[key] - set(providers or cond[key]) if key == 'providers' else set()
+                    if strange and unknown is None:
+                        raise Refused(f'source line {lineno}: unknown provider {", ".join(sorted(strange))} '
+                                      f'(known: {", ".join(sorted(providers))})')
+                    if strange:
+                        unknown.update(strange)
+                if not cond:
+                    raise Refused(f'source line {lineno}: <!-- only --> needs machines=... and/or providers=...')
+                stack.append(cond)
+                continue
+            if ONLY_END_RE.match(s):
+                if not stack:
+                    raise Refused(f'source line {lineno}: <!-- /only --> without an opening <!-- only ... -->')
+                stack.pop()
+                continue
+            if COMMENT_RE.match(s):
+                continue
         if all(machine in c.get('machines', {machine}) and provider in c.get('providers', {provider}) for c in stack):
             if s.startswith(('```', '~~~')):
                 fence = not fence
@@ -415,11 +420,11 @@ def _run(cfg, dry_run, force, quiet, fetch):
         if not dry_run:
             log(cfg, f'note: {note}')
     # Every provider's rules first, so a source that cannot be used is refused before any file is written.
-    bodies, empty = {}, []
+    bodies, empty, unknown = {}, [], set()
     for provider, files in sorted(cfg['targets'].items()):
         if files:
             try:
-                bodies[provider] = render(text, cfg['machine'], provider, set(cfg['targets']))
+                bodies[provider] = render(text, cfg['machine'], provider, set(cfg['targets']), unknown)
             except Empty as exc:
                 empty.append((provider, exc))
     if not bodies:
@@ -431,6 +436,11 @@ def _run(cfg, dry_run, force, quiet, fetch):
         for provider, exc in empty:
             problems += 1
             print(f'{provider}: {exc}', file=sys.stderr)
+        for name in sorted(unknown):
+            problems += 1  # reported, not refused: the source is shared and another machine may have this provider
+            print(f'source: providers={name} is no provider of this machine (targets: '
+                  f'{", ".join(sorted(cfg["targets"]))}); its parts are left out here. A typo? Else add the target',
+                  file=sys.stderr)
         owner = {}  # real file -> provider: two providers' files linked to one file would overwrite each other
         for provider, body in bodies.items():
             size = len(body.encode('utf-8'))
@@ -476,7 +486,12 @@ def _run(cfg, dry_run, force, quiet, fetch):
     finally:
         # also after a failure half-way: what was written is recorded, so a later hand edit of it is still seen
         if not dry_run and new_state != state:
-            atomic_write(state_path, json.dumps(new_state, indent=1, sort_keys=True) + '\n', read_text(state_path))
+            try:
+                atomic_write(state_path, json.dumps(new_state, indent=1, sort_keys=True) + '\n',
+                             read_text(state_path))
+            except (OSError, Refused) as exc:  # reported, never raised: it would hide an error already on its way
+                problems += 1
+                print(f'state.json not saved: {exc}', file=sys.stderr)
     return changes, problems, len(notes)
 
 
@@ -641,7 +656,10 @@ def main(argv=None):
                 print(f'note: {hint}', file=sys.stderr)
         if args.cmd == 'show':
             text, _ = load_source(cfg, fetch=False)
-            print(block(cfg, render(text, cfg['machine'], args.provider, set(cfg['targets']))))
+            unknown = set()
+            print(block(cfg, render(text, cfg['machine'], args.provider, set(cfg['targets']), unknown)))
+            for name in sorted(unknown):
+                print(f'note: providers={name} is no provider of this machine; its parts are left out', file=sys.stderr)
             return 0
         if args.cmd == 'install':
             changes, problems, _ = run(cfg, quiet=True)

@@ -25,6 +25,9 @@ format). Every line goes to every machine and provider, except:
   (nestable; either key may be left out). Machine-specific rules (one host's capacity limits) live here, not in a
   per-machine copy.
 - Other HTML comments on lines of their own (one line or several) are notes for whoever edits the source: left out.
+- Inside a code block (```` ``` ```` or `~~~`) every line is text, comments and markers too.
+- A `providers=` name that is not one of this machine's targets is reported (exit 1) and its part left out; the run
+  goes on, since another machine may have that provider.
 
 An unclosed part, an unknown key, an agent-rules-sync marker in the source or a result that is empty refuses the run
 (exit 2) and writes nothing. Keep it short: every agent reads it on every call; over `maxBytes` (default 8000) for
@@ -44,7 +47,8 @@ One small file per machine and user, also outside the fork ([`config.example.jso
   `"opencode": ["~/.config/opencode/AGENTS.md"]` (the key is what `providers=` matches).
 - `stateDir` (optional, default `~/.local/state/agent-rules-sync`): state, cache, backups and log.
 
-Relative paths in the config are read from the config file's folder. No environment variable picks a file or folder,
+Relative paths in the config are read from the config file's folder, and `~` is the home; `$VARS` are not expanded.
+No environment variable picks a file or folder,
 so the timer and a run by hand always use the same files, state and lock. When `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is
 set and its file is not in `targets`, `install` and `check` print a note: add it to `targets`.
 

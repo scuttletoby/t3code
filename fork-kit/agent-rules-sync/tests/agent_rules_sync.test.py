@@ -236,12 +236,17 @@ class AgentRulesSync(unittest.TestCase):
         self.assertIn('Fix the root cause.', self.read(os.path.join(self.home, 'rel', 'CLAUDE.md')))
 
         names = {'claude', 'codex', 'gemini'}
-        for bad in ('<!-- only -->\nx\n<!-- /only -->\n', '<!-- only providers=cladue -->\nx\n<!-- /only -->\n'):
-            with self.assertRaises(ars.Refused):
-                ars.render(bad, 'server', 'claude', names)
-        fenced = ('\ufeffTop  \nnext\n\n\n```\na\n\n\nb\n<!-- kept in code -->\n```\n')
+        with self.assertRaises(ars.Refused):
+            ars.render('<!-- only -->\nx\n<!-- /only -->\n', 'server', 'claude', names)
+        # a provider name this machine does not know: reported (exit 1), the rest still written
+        self.write(self.source, SOURCE + '<!-- only providers=cladue -->\nTypo part.\n<!-- /only -->\n')
+        rc, out = self.main('apply')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('providers=cladue is no provider of this machine', out)
+        self.write(self.source, SOURCE)
+        fenced = ('\ufeffTop  \nnext\n\n\n```\na\n\n\nb\n<!-- kept in code -->\n<!-- /only -->\n```\n')
         self.assertEqual(ars.render(fenced, 'server', 'claude', names),
-                         'Top  \nnext\n\n```\na\n\n\nb\n<!-- kept in code -->\n```')
+                         'Top  \nnext\n\n```\na\n\n\nb\n<!-- kept in code -->\n<!-- /only -->\n```')
 
     def test_install_writes_units_once(self):
         calls = os.path.join(self.home, 'calls')

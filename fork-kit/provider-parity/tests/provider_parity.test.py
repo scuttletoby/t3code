@@ -53,7 +53,7 @@ class ProviderParity(unittest.TestCase):
         def commit(kits):
             with open(path, 'w', encoding='utf-8') as fh:
                 json.dump({'kits': kits}, fh)
-            for args in (('add', '-A'), ('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x')):
+            for args in (('add', '-A'), ('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'x')):
                 pp.git(root, *args)
         self.assertIsNotNone(pp.git(root, 'init', '-q'))
         commit({'old': 'reason'})
