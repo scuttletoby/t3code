@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""provider-parity: flag fork-kit tools that guide or guard only Claude agents.
+
+Owner rule (12-18): everything that guides or guards agents applies to every provider T3 runs (Claude, Codex,
+Antigravity/Gemini, ...). A kit counts as Claude-only when its files (tests aside) name a Claude-only place or
+mechanism (~/.claude, CLAUDE.md, Claude Code hook events, managed settings) and never name another provider's.
+Kits that were Claude-only when the check came in are listed in claude-only.json with a reason; the list only
+shrinks: a new Claude-only kit fails, and so does a listed kit that is no longer Claude-only (drop its line).
+
+  provider-parity [--root <fork checkout>]   exit 0: in step, 1: findings (printed)
+"""
+import argparse, json, os, re, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CLAUDE_ONLY = re.compile(r'\.claude/|~/\.claude\b|CLAUDE\.md|CLAUDE_CONFIG_DIR|managed-settings|'
+                         r'\b(PreToolUse|PostToolUse|UserPromptSubmit|SessionStart|SubagentStop)\b|'
+                         r'Claude Code (hook|Stop hook|settings)')
+OTHER = re.compile(r'codex|gemini|antigravity|AGENTS\.md|opencode|cursor', re.I)
+SKIP_DIRS = {'tests', '__pycache__', 'node_modules'}
+MAX_FILE = 2_000_000
+
+
+def kit_files(kit):
+    for top, dirs, files in os.walk(kit):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith('.'))
+        for name in sorted(files):
+            yield os.path.join(top, name)
+
+
+def scan(kit):
+    """(first Claude-only hit as 'file:line', names another provider)"""
+    hit, other = None, False
+    for path in kit_files(kit):
+        try:
+            if os.path.getsize(path) > MAX_FILE:
+                continue
+            with open(path, encoding='utf-8') as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if OTHER.search(text):
+            other = True
+        if hit is None:
+            m = CLAUDE_ONLY.search(text)
+            if m:
+                hit = f'{os.path.relpath(path, os.path.dirname(kit))}:{text.count(chr(10), 0, m.start()) + 1}'
+    return hit, other
+
+
+def check(root, listed):
+    base = os.path.join(root, 'fork-kit')
+    problems = []
+    kits = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)) and not d.startswith('.'))
+    for kit in kits:
+        hit, other = scan(os.path.join(base, kit))
+        claude_only = hit is not None and not other
+        if claude_only and kit not in listed:
+            problems.append(f'fork-kit/{kit}: Claude-only ({hit}), no other provider named. Deliver it to every '
+                            f'provider (Codex ~/.codex, Antigravity/Gemini ~/.gemini, ...), or, if it truly is '
+                            f'Claude-only, list it in fork-kit/provider-parity/claude-only.json with the reason')
+        elif kit in listed and not claude_only:
+            problems.append(f'fork-kit/{kit}: listed in claude-only.json but no longer Claude-only: drop its line')
+    for kit in sorted(set(listed) - set(kits)):
+        problems.append(f'fork-kit/{kit}: listed in claude-only.json but gone: drop its line')
+    return problems
+
+
+def load_list(path):
+    with open(path, encoding='utf-8') as fh:
+        data = json.load(fh)
+    kits = data.get('kits')
+    if not isinstance(kits, dict) or not all(isinstance(v, str) and v.strip() for v in kits.values()):
+        raise SystemExit(f'{path}: "kits" must map each kit folder to a non-empty reason')
+    return kits
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--root', default=os.path.dirname(os.path.dirname(HERE)))
+    ap.add_argument('--list', default=os.path.join(HERE, 'claude-only.json'))
+    args = ap.parse_args(argv)
+    problems = check(args.root, load_list(args.list))
+    for line in problems:
+        print(line)
+    return 1 if problems else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

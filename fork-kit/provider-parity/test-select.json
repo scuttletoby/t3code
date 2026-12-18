@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/provider-parity/tests/provider_parity.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/provider-parity/**",
+      "reads": ["fork-kit/**"],
+      "why": "it scans every fork-kit folder for tools that guide or guard only Claude agents"
+    }
+  ]
+}
