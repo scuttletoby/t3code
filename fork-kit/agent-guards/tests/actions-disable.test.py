@@ -92,6 +92,19 @@ REFUSED = [
     "git commit -m \"$(cat <<'EOF'\nFixes:\n1) first\nEOF\n)\"; gh workflow disable 1",
     'n=$((git ls-files) | wc -l)\ngh workflow disable 1',
     'echo "$(echo "a)b"; gh workflow disable 1)"',
+    # a "$(" whose end the guard cannot find: the rest is read as commands, never skipped
+    'echo "$(cat <<EOF\nhi\nEOF)" "$(gh workflow disable 1)"',
+    'x="$(echo ${l%% #*})"; echo "$(gh workflow disable 1)"',
+    'x="$(\n(( y = 1 << 3 ))\necho $y\n)"; echo "$(gh workflow disable 1)"',
+    "echo \"$(echo $'\\'' ; gh workflow disable 1)\"",
+    'echo "$(gh workflow disable 1)" "' + '$(' * 12 + 'x' + ')' * 12 + '"',
+    'echo "$(' * 12 + 'gh workflow disable 1' + ')"' * 12,
+    f'curl -oG -d enabled=false {API}{PERM}',
+    'echo $(( $(gh workflow disable 1) ))',
+    'echo "$(( `gh workflow disable 1` ))"',
+    '(( $(gh workflow disable 1) ))',
+    '(( y = 1 << 3 ))\ngh workflow disable 1',
+    f'curl -HGitHub:1 -d enabled=false {API}{PERM}',
     # 5. agent sessions without hooks
     'claude --bare -p hi',
     'claude -p --safe-mode hi',
@@ -172,6 +185,14 @@ PASSED = [
     "git commit -m \"$(cat <<'EOF'\nTwo fixes:\n1) don't refuse `gh workflow disable 1` mentions\n"
     "a) # also this\nEOF\n)\" && echo \"see `codex --version`\"",
     "x=\"$(printf '%s' \"a)b\")\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: it's (1) ok\nEOF)\"",
+    'v="$(node -e "console.log(require(\'./p.json\').version)")"',
+    'echo "$(awk \'{print $1}\' f) $(grep -c \'#\' f) $(echo $# ${#a[@]})"',
+    'echo "$(docker ps --format \'{{.Names}}\')"',
+    'for f in $(ls); do echo "$(wc -l < "$f") $f"; done',
+    f'curl -oFoo.json {API}{PERM}',
+    'while (( i < 3 )); do i=$((i + 1)); done',
+    '(( n <<= 2 ))\necho ok',
     'echo "it costs $(echo 5)"; echo "\\`gh workflow disable 1\\`"',
 ]
 
@@ -434,6 +455,17 @@ class ApprovalTest(HookCase):
         self.assertEqual(len(self.requests()), 2)   # a new request for the next run
         self.assertEqual(fx.answer(self.bash('gh workflow disable other.yml', tool_use_id='toolu_x')), 'refused')
 
+    def test_an_approval_without_a_use_mark_never_passes(self):
+        self.bash(self.CMD)
+        [req] = self.requests()
+        self.decide_as_t3(req, 'approved')
+        with open(os.path.join(self.dir, 'used'), 'w'):   # a file where the folder should be
+            pass
+        r = self.bash(self.CMD, tool_use_id='toolu_ok')
+        self.assertEqual(fx.answer(r), 'refused')
+        self.assertIn('cannot write its use mark', r.stdout)
+        self.assertIn(req['id'], r.stdout)
+
     def test_a_declined_or_old_decision(self):
         self.bash(self.CMD)
         [req] = self.requests()
@@ -460,6 +492,9 @@ class ApprovalTest(HookCase):
             f.write('#!/bin/sh\ngh workflow disable 1\n')
         self.bash('bash off.sh', tool_use_id='toolu_4')
         req = [r for r in self.requests() if r['command'] == 'bash off.sh'][0]
+        [[path, digest]] = req['scripts']   # T3 checks the sha with these: the request carries what it covers
+        self.assertEqual((path, req['commandSha256']), (os.path.realpath(script), G.approval_sha('bash off.sh',
+                                                                                                  [(path, digest)])))
         self.decide_as_t3(req, 'approved')
         with open(script, 'a') as f:
             f.write('gh workflow disable 2\n')   # changed after the owner's tap
