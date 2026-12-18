@@ -542,7 +542,7 @@ named = set()
 for name in app_jobs + ["changes", "merged steps"]:
     part = [st for st in lint_steps if st.get("name") in every] if name == "merged steps" else jobs[name]
     text = yaml.safe_dump(part, width=10_000)
-    named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./-]*)", text)}
+    named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./*-]*)", text)}
 # A folder named without its `/` (a GIT_TEMPLATE_DIR) stands for the files in it: a pull request changes files.
 named = {f for n in named for f in ([t for t in tracked if t.startswith(n.lstrip("/") + "/")] or [n.lstrip("/")])}
 check("workflow: a folder an app job names counts as the files in it",
@@ -552,9 +552,15 @@ named = {n.lstrip("/") for n in named if not n.endswith(".md")}
 # The files the `tooling` step of `changes` reads (#1390, .github/scripts/fork-tooling-select.py) are fork-owned: no
 # app job reads them, and a change to one runs every tooling test (each is in the map's always_all).
 TOOLING_STEP_FILES = {".github/fork-ci-tests.txt", ".github/fork-test-select.json",
+                      "fork-kit/*/test-select.json",
                       ".github/scripts/fork-tooling-select.py", "fork-ci/actions/test-select/test_select.py",
                       "fork-ci/actions/docs-scope/docs_scope.py"}
-always_all = [a["glob"] for a in json.loads((root / ".github/fork-test-select.json").read_text())["always_all"]]
+select_config = json.loads((root / ".github/fork-test-select.json").read_text())
+always_all = [a["glob"] for a in select_config["always_all"]]
+# Every fragment glob the map includes is read by the step too: a new `include` glob must be checked out and run every
+# test, or the selector reads a map without it (#2068).
+check("workflow: every `include` glob of the test map is a tooling step file",
+      set(select_config.get("include", [])) <= TOOLING_STEP_FILES, select_config.get("include"))
 sparse = (next(st for st in jobs["changes"]["steps"] if st.get("name") == "Checkout")["with"]["sparse-checkout"])
 check("workflow: the fork-owned files `changes` reads are the tooling step's, each running every tooling test",
       all(f in always_all and f"/{f}" in sparse.split() for f in TOOLING_STEP_FILES)

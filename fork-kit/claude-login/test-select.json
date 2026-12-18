@@ -1,0 +1,13 @@
+{
+  "tests": [
+    "fork-kit/claude-login/tests/claude-login.test.py",
+    "fork-kit/claude-login/tests/install.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/claude-login/**",
+      "reads": ["fork-kit/claude-login/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

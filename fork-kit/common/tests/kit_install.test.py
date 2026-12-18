@@ -37,6 +37,10 @@ class Contract:
     def module_file(self, sha=SHA1):
         return self.version(sha, f'lib/{self.m.PACKAGE}/{self.m.MODULES[-1]}.py')
 
+    # Repo/CI-only files at the kit root that never belong in /usr/local/libexec/<kit>:
+    # bootstrap.sh runs from the release URL; test-select.json is CI test-selection metadata.
+    NOT_INSTALLED = frozenset({'bootstrap.sh', 'test-select.json'})
+
     def test_every_module_of_the_kit_is_installed(self):
         lib = os.path.join(self.KIT_DIR, 'lib', self.m.PACKAGE)
         self.assertEqual(sorted(n[:-3] for n in os.listdir(lib) if n.endswith('.py')), sorted(self.m.MODULES))
@@ -44,9 +48,11 @@ class Contract:
         for dirpath, dirnames, filenames in os.walk(self.KIT_DIR):
             dirnames[:] = [d for d in dirnames if d not in ('tests', '__pycache__')]
             found += [os.path.relpath(os.path.join(dirpath, n), self.KIT_DIR) for n in filenames]
-        missing = sorted(set(found) - set(self.m.source_files()) - {'bootstrap.sh'})
+        installed = set(self.m.source_files())
+        missing = sorted(set(found) - installed - self.NOT_INSTALLED)
         self.assertEqual(missing, [], 'a file of the kit the installer does not copy')
-        self.assertIn('common/kit_install.py', self.m.source_files())
+        self.assertEqual(sorted(installed & self.NOT_INSTALLED), [], 'repo/CI-only file must not be installed')
+        self.assertIn('common/kit_install.py', installed)
 
     def test_fresh_install_links_record_and_self_check(self):
         code, out, err = self.install()

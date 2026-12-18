@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/source-trace/tests/source-trace.test.mjs"],
+  "inputs": [
+    {
+      "test": "fork-kit/source-trace/**",
+      "reads": ["fork-kit/source-trace/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and the matched-views kit whose helpers it imports (Node's standard library only)"
+    }
+  ]
+}

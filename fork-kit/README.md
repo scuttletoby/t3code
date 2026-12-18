@@ -1,68 +1,39 @@
-# fork-kit: things this fork installs on a host
+# fork-kit: things this fork runs on a host or from a checkout
 
-Each folder here is one kit: code that runs on a machine (not in CI and not inside T3), with its own installer,
-self-check and tests. Kits are general: nothing in them names a project, person or machine; those facts are
-options the owner passes at install time, or files the installer writes on that host.
+Each sub-folder here is one kit or standalone tool, with its own `README.md` and `tests/`. Kits are general: nothing
+in them names a project, person or machine; those facts are options the owner passes at install time, or files on that
+host.
 
-Every kit follows the same pattern:
+## Finding kits
 
-- installed only from a commit on the fork's protected release branch (`ci-release`), by a small bootstrap that
-  checks this first and prints the sha and hashes;
-- code in a root-owned folder, one sub-folder per version with a hash manifest, switched by one link;
-- an install record (`installed.tsv`) and a `--self-check` that reports drift;
-- safe to run again, and safe to stop at any step;
-- an uninstall that leaves nothing.
+Each folder's `README.md` starts with a one-line summary and explains what the kit does, whether it installs on a host
+or runs from a checkout, and how to run its tests. There is intentionally no hand-kept table here (so adding a new tool
+never conflicts with other pull requests); browse the folders above or run:
 
-| Kit                                            | What                                                                                                                                                                                                                                                                                                                              |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [adopt](adopt/README.md)                       | `fork-adopt`: project index and starter CI, GitHub setup plans and apply, verified fork CI pin updates, and kickoff audit, no installer                                                                                                                                                                                           |
-| [agent-guards](agent-guards/README.md)         | Claude Code hooks that guard every agent on a machine: no disabling Actions, no piped capacity check, a memory index in budget, no stop with a background command, agent slots (Linux)                                                                                                                                            |
-| [blind-review](blind-review/README.md)         | `blind-review`: blind case packs from view folders (opaque ids, names, metadata and order stripped, clean controls, held-back cases apart), one HTML answer form per pack, scoring against a sealed key per reviewer kind; never calls a model; no installer, used from a checkout                                                |
-| [blindspot](blindspot/README.md)               | The blind-spot explorer's findings (repeated manual work, copies, waste, feedback loops) with evidence: `blindspot check` for their format, `blindspot file` files each new one once, within a budget, or notes a quiet run; no installer                                                                                         |
-| [checkout-cleanup](checkout-cleanup/README.md) | `checkout-cleanup`: delete agent worktrees and clones that are over, clean and pushed, once a day, and warn on low disk; no root (Linux, WSL, macOS, Windows)                                                                                                                                                                     |
-| [ci-lane](ci-lane/README.md)                   | `ci-lane`: the own CI lane in shadow: runs the fork's own tests of trusted heads on fleet machines from the shared plan file, posts one non-required check per head, compares with Actions (parity report); timer every 2 minutes, off until a user enables it (Linux, systemd)                                                   |
-| [claude-login](claude-login/README.md)         | `claude-login`: sign Claude Code accounts in on a machine with no browser (the owner opens a link, an agent types the code), and an hourly check that opens an issue before a login ends (Linux, tmux, gh)                                                                                                                        |
-| [claude-settings](claude-settings/README.md)   | `claude-settings`: merge one config's keys (skill list, connectors, cache TTL, ...) into each user's Claude Code `settings.json` and check they stay; `cache-report`: prompt-cache writes and reads per agent kind; no installer (Linux, macOS, Windows)                                                                          |
-| [cleaner](cleaner/README.md)                   | `fork-cleaner`: free disk space by rules (`worktrees` with merged branches, `clones`, `tmp`, `agent-scratch`, `docker`, `idle`; `compress-cold`, `dedupe` and `pack-backups` delete no content) and never what could be needed; daily timer (Linux, systemd)                                                                      |
-| [desk](desk/README.md)                         | A desktop's side of a fork fleet desk pool: runner users, walls, desk agent; one folder (Linux, WSL2)                                                                                                                                                                                                                             |
-| [direction-board](direction-board/README.md)   | `direction-board`: one board per visual decision: liked and rejected references with reasons, rough options, neighbours, the final (images by hash); an HTML board with options at their final size beside their neighbours, too-alike options flagged, paid generation receipts, a copy without uncleared entries; no installer  |
-| [event-replay](event-replay/README.md)         | `event-replay`: line up event tracks (JSON lines, any clock) with a video or frame strip from sync marks: offsets with their uncertainty, dropped frames, events not on video, quiet stretches, one HTML replay page, clips around a moment, work reused by hash; no installer, used from a checkout                              |
-| [gardener](gardener/README.md)                 | `gardener`: each project's checks once a day (small scripts, JSON-line findings; general ones shipped, project ones by path), one report issue per project updated in place; report only (Linux, systemd)                                                                                                                         |
-| [gh-apps](gh-apps/README.md)                   | GitHub App tokens for agents through `gh-as`, without giving agents the keys (Linux)                                                                                                                                                                                                                                              |
-| [golive](golive/README.md)                     | Move a T3 boot service to a new build with a cold copy first, and back; installs from `ci-release` (Linux)                                                                                                                                                                                                                        |
-| [heartbeat](heartbeat/README.md)               | `t3-heartbeat`: tell the owner once per episode when the T3 server stops answering or its supervisor stops beating; restarts nothing; timer every minute (Linux, systemd)                                                                                                                                                         |
-| [heavy](heavy/README.md)                       | `heavy <command>`: run builds and tests in a capped slice, stop what they leave behind (Linux, systemd)                                                                                                                                                                                                                           |
-| [homelab](homelab/README.md)                   | `homelab check` of the private machine file's machines, and test-machine leases any project can take; from a checkout for now (Linux, macOS)                                                                                                                                                                                      |
-| [labels](labels/README.md)                     | One general issue label set and a project's labels on top, from its `.t3code/issues.json`: `sync` (create and fix, never delete) and `relabel` (a reviewed list); no installer, used from a checkout                                                                                                                              |
-| [matched-views](matched-views/README.md)       | `matched-views`: compare two folders of captured views (before/after PNGs) by name against expected views: missing views as empty slots, crop/scale mismatches not pixel-compared, unseen rows of a short capture, one HTML contact sheet, native crops on demand, work reused by hash; no installer, used from a checkout        |
-| [model-guard](model-guard/README.md)           | A Claude Code hook that keeps agents' model picks (T3 tools and `Agent`) inside a policy file (Linux)                                                                                                                                                                                                                             |
-| [pc-agents](pc-agents/README.md)               | Run T3's agents on a Windows PC in a walled WSL2 distro, checked before every start (WSL2)                                                                                                                                                                                                                                        |
-| [playtest-web](playtest-web/README.md)         | `playtest-web`: a general playtest adapter for web projects: claim starts the project's hot-reload dev server on the session's worktree on a free port (its own session), push checks it, release stops it; project facts in a root-owned file on the host (Linux)                                                                |
-| [placement-facts](placement-facts/README.md)   | Example `factsCommand` programs for placement (Linux, macOS, Windows): busy file, busy programs, battery, `gpu`, `ci-runner`; no installer, copied by hand                                                                                                                                                                        |
-| [purpose-map](purpose-map/README.md)           | The purpose and outcome map: checks a project adapter's purpose entries per moment (drift, coverage, later checks, empty vs `unknown`) and writes one static HTML or Markdown table; no installer, used from a checkout                                                                                                           |
-| [review](review/README.md)                     | A review skill for the merge gate: lenses picked by changed paths, the state question, a comment format checked against the gate's parser, a model eval; no installer, used from a checkout                                                                                                                                       |
-| [review-notes](review-notes/README.md)         | `review-notes`: keep and change notes bound to the exact bytes of a captured view (content hash, region or time, private or shareable), carried to its next version as "on the previous version: check" with old and new crops at the same spot; on a matched-views compare; no installer                                         |
-| [schedule-kick](schedule-kick/README.md)       | `schedule-kick`: start scheduled GitHub workflows on time by `workflow_dispatch` when no run exists for the slot; timer every 5 minutes (Linux, systemd)                                                                                                                                                                          |
-| [slot-filler](slot-filler/README.md)           | `slot-filler`: start queued agent tasks (writers, lenses rendered when CI goes green) into free slots per machine, within caps, capacity (per kind or per item) and usage meters; timer every minute (Linux, systemd)                                                                                                             |
-| [source-trace](source-trace/README.md)         | `source-trace`: a provenance map of built outputs (zip entries too) to the sources that produced them, from a project's mapping: which source won, what it shadowed, conflicts, hand edits, what else an edit changes; no installer, used from a checkout                                                                         |
-| [toolfit](toolfit/README.md)                   | The tool-fit report: a skill that rates each feedback loop agents have (build, test, run, see, measure, reach) with evidence and proposes tools for the gaps; `toolfit check` for its format; no installer                                                                                                                        |
-| [turn-end-guard](turn-end-guard/README.md)     | A Claude Code Stop hook that keeps a registered orchestrator thread from ending its turn while something open (a ledger item, an open pull request, a wait that ended silently, owed work named in the reply) has nothing to wake it; fails open, loudly; a watchdog timer wakes a thread whose wait ended after its turn (Linux) |
-| [unit-watch](unit-watch/README.md)             | `unit-watch`: a failed systemd unit (user, and system read-only) sends one message into a T3 thread within minutes (an `OnFailure=` drop-in on every user service, and a timer every 2 minutes), a reminder every 6 hours while it stays failed and a line when it recovers; allowlist in the machine file (Linux, systemd)       |
-| [update-policy](update-policy/README.md)       | Restart only when idle at the quiet hour (dev, personal), alert only (live); daily baseline and exposure (KEV, EPSS) checks that report only drift and what needs action (Linux, Debian/Ubuntu, systemd)                                                                                                                          |
+```sh
+head -n 1 fork-kit/*/README.md
+```
 
-[common](common/README.md) is code the kits share, copied into each kit's version folder: the loader of the one
-private machine file (`/etc/fork-kit/machine.json`) where the facts of one machine live, and the installer and
-bootstrap of the agent-guards, ci-lane, claude-login, cleaner, gardener, golive, heartbeat, playtest-web, schedule-kick, turn-end-guard, unit-watch and
-update-policy kits.
+## Host kits vs checkout tools
 
-[review](review/README.md), [adopt](adopt/README.md), [toolfit](toolfit/README.md), [labels](labels/README.md),
-[placement-facts](placement-facts/README.md), [purpose-map](purpose-map/README.md), [claude-settings](claude-settings/README.md),
-[matched-views](matched-views/README.md), [blind-review](blind-review/README.md),
-[direction-board](direction-board/README.md), [event-replay](event-replay/README.md),
-[review-notes](review-notes/README.md) and [source-trace](source-trace/README.md) have no installer: review is a skill,
-docs and tools an agent uses from a checkout of the fork, beside the merge gate whose parser it imports; adopt is one
-command run from a checkout; toolfit is a skill and the checker of the report it writes, also used from a checkout;
-purpose-map is one checker run from a checkout on a project adapter's output; placement-facts holds example scripts a
-person copies and edits; claude-settings, matched-views, blind-review, direction-board, event-replay, review-notes and
-source-trace are commands run from a checkout. [checkout-cleanup](checkout-cleanup/README.md) has its own installer for
-one user, without root.
+- **Host kits** (folders with `sbin/` and either a `bootstrap.sh` of their own or an arm in
+  [`common/bootstrap.sh`](common/bootstrap.sh)):
+  - installed only from a commit on the fork's protected release branch (`ci-release`), by a small bootstrap that
+    checks this first and prints the sha and hashes;
+  - code in a root-owned folder, one sub-folder per version with a hash manifest, switched by one link;
+  - an install record (`installed.tsv`) and a `--self-check` that reports drift;
+  - safe to run again, and safe to stop at any step;
+  - an uninstall that leaves nothing.
+- **[`common`](common/README.md)** is code the kits share, copied into each kit's version folder: the loader of the
+  private machine file (`/etc/fork-kit/machine.json`), `kit_install.py` and the shared `bootstrap.sh`.
+- **Checkout tools** (folders without `sbin/` or `bootstrap.sh`) have no root installer and run straight from a
+  checkout of the fork (or have their own per-user setup documented in their `README.md`).
+
+## Adding a new kit or tool
+
+Keep everything inside the new folder and per-test entry files — no shared list needs editing:
+
+- `fork-kit/<tool>/README.md`: one-line `# <tool>: ...` heading, usage and install/run notes;
+- `fork-kit/<tool>/test-select.json`: its `tests` and declared `inputs` (merged automatically by
+  `.github/fork-test-select.json`'s `include` glob);
+- `docs/fork/ci-tests/fork-kit/<tool>/tests/<test>.txt`: one entry file per test file (`docs/fork/ci-tests/README.md`).

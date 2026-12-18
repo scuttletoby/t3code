@@ -472,8 +472,9 @@ check("real tree: fork-ci-release.yml itself is not released (it starts on workf
 # folder exactly as release_entries picks them, and each kit's installer, loaded from that folder, runs its own
 # file check (missing_sources, or kit_install's) on the --source its bootstrap passes; heavy also copies itself and
 # runs its self-test, and desk stages the release and runs its self-test (both under a throwaway PREFIX), so a
-# copied script that loads a file the release lacks fails here too. Every fork-kit folder needs a row in KITS or
-# NO_INSTALLER, and each row must match what the kit's bootstrap runs.
+# copied script that loads a file the release lacks fails here too. Installable kits are discovered from
+# fork-kit/common/bootstrap.sh (kit_install kits) plus CUSTOM_KITS (kits with their own bootstrap.sh); any
+# fork-kit folder with sbin/ or bootstrap.sh that is not covered fails closed. Folders with neither need no row.
 KIT_CHECK = r"""
 import importlib.machinery, importlib.util, json, os, sys, tempfile
 top, kit, how, installer, source = sys.argv[1:6]
@@ -541,49 +542,38 @@ if how in ('heavy', 'desk') and not missing:
             failed.append(f'the staged gate did not start through the no-parent stand-in (its log: {notes})')
 print(json.dumps({'missing': missing, 'failed': failed}))
 """
-# kit -> (how its installer checks its files, the installer as the bootstrap runs it, the --source the bootstrap
-# passes: the kit's folder or the release's top folder)
-KITS = {"agent-guards": ("kit_install", "sbin/agent-guards-install", "kit"),
-        "claude-login": ("kit_install", "sbin/claude-login-install", "kit"),
-        "cleaner": ("kit_install", "sbin/fork-cleaner-install", "kit"),
-        "gardener": ("kit_install", "sbin/gardener-install", "kit"),
-        "golive": ("kit_install", "sbin/t3-golive-install", "kit"),
-        "heartbeat": ("kit_install", "sbin/t3-heartbeat-install", "kit"),
-        "playtest-web": ("kit_install", "sbin/playtest-web-install", "kit"),
-        "schedule-kick": ("kit_install", "sbin/schedule-kick-install", "kit"),
-        "turn-end-guard": ("kit_install", "sbin/turn-end-guard-install", "kit"),
-        "unit-watch": ("kit_install", "sbin/unit-watch-install", "kit"),
-        "ci-lane": ("kit_install", "sbin/ci-lane-install", "kit"),
-        "update-policy": ("kit_install", "sbin/update-policy-install", "kit"),
-        "heavy": ("heavy", "sbin/heavy-install", "kit"),
-        "model-guard": ("own", "sbin/model-guard-install", "kit"),
-        "gh-apps": ("gh-apps", "sbin/gh-apps-install", "kit"),
-        "desk": ("desk", "sbin/desk-install", "top"),
-        "pc-agents": ("own", "sbin/pc-agents", "top")}
-# fork-kit folders that install nothing on a host
-NO_INSTALLER = {"adopt": "a tool run from a checkout of the fork (#850)",
-                "common": "the code and the bootstrap the kits share", "review": "a skill an agent reads",
-                "claude-settings": "one command a person runs from a checkout",
-                "checkout-cleanup": "a user's own daily job: its user installer needs no root, no bootstrap and no release",
-                "homelab": "used from a checkout until its installer is added (#857)",
-                "blind-review": "a blind review tool run from a checkout (#2043)",
-                "blindspot": "a findings checker and issue filer an agent run uses from a checkout",
-                "placement-facts": "example scripts a person copies",
-                "labels": "a label tool run from a checkout or by a fork-ci action",
-                "matched-views": "a view comparison tool an agent runs from a checkout (#2033)",
-                "direction-board": "a board for choosing a visual direction, run from a checkout (#2042)",
-                "event-replay": "a replay page and clip tool an agent runs from a checkout (#2039)",
-                "review-notes": "keep and change notes on captured views an agent runs from a checkout (#2040)",
-                "slot-filler": "one script and a timer a person sets up from its README",
-                "source-trace": "a provenance map and lookup tool an agent runs from a checkout (#2041)",
-                "toolfit": "a skill and a report checker an agent runs from a checkout",
-                "purpose-map": "a checker of a project adapter's output an agent runs from a checkout"}
+# Kits with their own bootstrap.sh and custom check harness: kit -> (how, installer, --source).
+# Shared kit_install kits are discovered from fork-kit/common/bootstrap.sh so adding a tool needs no edit here.
+CUSTOM_KITS = {"heavy": ("heavy", "sbin/heavy-install", "kit"),
+               "model-guard": ("own", "sbin/model-guard-install", "kit"),
+               "gh-apps": ("gh-apps", "sbin/gh-apps-install", "kit"),
+               "desk": ("desk", "sbin/desk-install", "top"),
+               "pc-agents": ("own", "sbin/pc-agents", "top")}
 # What each kind of failure asks for
 CAUSES = {"path": "add the path(s) to .github/fork-ci-release.json paths",
           "self-test": "the installer's own self-test failed on the release: a file a copied script loads is not in "
                        "the release (add it to .github/fork-ci-release.json paths) or the kit is broken",
-          "row": "add or fix the kit's row in KITS or NO_INSTALLER of .github/scripts/fork-ci-release.test.py",
-          "ran": "the check did not run: fix the installer, or the kit's row in KITS"}
+          "row": "add the kit to fork-kit/common/bootstrap.sh or CUSTOM_KITS of .github/scripts/fork-ci-release.test.py",
+          "ran": "the check did not run: fix the installer, or the kit's row in CUSTOM_KITS"}
+
+
+def discovered_kits(top):
+    """({kit: (how, installer, source)}, {kit: [(cause, text)]}) from CUSTOM_KITS and fork-kit/common/bootstrap.sh."""
+    kits = dict(CUSTOM_KITS)
+    problems = {}
+    shared = top / "fork-kit/common/bootstrap.sh"
+    if shared.is_file():
+        seen = set()
+        for m in re.finditer(r"^\s*([a-z0-9-]+)\)\s+installer='([^']+)'", shared.read_text(), re.M):
+            kit, installer = m.group(1), m.group(2)
+            if kit in seen:
+                problems.setdefault(kit, []).append(("row", "listed twice in fork-kit/common/bootstrap.sh"))
+            elif kit in CUSTOM_KITS:
+                problems.setdefault(kit, []).append(("row", "listed in both CUSTOM_KITS and fork-kit/common/bootstrap.sh"))
+            else:
+                kits[kit] = ("kit_install", installer, "kit")
+            seen.add(kit)
+    return kits, problems
 
 
 def write_release(repo, entries, dest):
@@ -631,20 +621,24 @@ def bootstrap_runs(top, kit):
 
 def kit_release_problems(top):
     """{kit: [(cause, text)]} for the release at TOP: what each kit's installer misses or fails on, and kit folders
-    with no row or a row that does not match the bootstrap. cause is a key of CAUSES."""
-    problems = {}
+    with an installer (sbin/ or bootstrap.sh) not covered by common/bootstrap.sh or CUSTOM_KITS."""
+    kits, problems = discovered_kits(top)
     for kit_dir in sorted((top / "fork-kit").iterdir()) if (top / "fork-kit").is_dir() else []:
         if not kit_dir.is_dir():
             continue
-        if kit_dir.name not in KITS and kit_dir.name not in NO_INSTALLER:
-            problems[kit_dir.name] = [("row", "a fork-kit folder with no row in KITS or NO_INSTALLER")]
-        elif kit_dir.name in NO_INSTALLER and ((kit_dir / "sbin").is_dir() or (
-                kit_dir.name != "common" and (kit_dir / "bootstrap.sh").is_file())):
-            problems[kit_dir.name] = [("row", "listed in NO_INSTALLER but has an installer (sbin/ or bootstrap.sh)")]
-    for kit, (how, installer, source) in KITS.items():
-        found = []
+        has_own_bootstrap = kit_dir.name != "common" and (kit_dir / "bootstrap.sh").is_file()
+        has_installer = (kit_dir / "sbin").is_dir() or has_own_bootstrap
+        if has_installer and kit_dir.name not in kits:
+            problems.setdefault(kit_dir.name, []).append(
+                ("row", "a fork-kit folder with an installer (sbin/ or bootstrap.sh) not in common/bootstrap.sh or CUSTOM_KITS"))
+        elif kit_dir.name in kits and kit_dir.name not in CUSTOM_KITS and has_own_bootstrap:
+            problems.setdefault(kit_dir.name, []).append(
+                ("row", "has both its own bootstrap.sh and an arm in fork-kit/common/bootstrap.sh"))
+    for kit, (how, installer, source) in kits.items():
+        found = list(problems.get(kit, []))
         if not (top / "fork-kit" / kit / installer).is_file():
-            problems[kit] = [("path", f"fork-kit/{kit}/{installer} is not in the release")]
+            found.append(("path", f"fork-kit/{kit}/{installer} is not in the release"))
+            problems[kit] = found
             continue
         runs = bootstrap_runs(top, kit)
         if runs != (f"fork-kit/{kit}/{installer}", source):
@@ -690,8 +684,11 @@ def edit(path, old, new):
 if real_ok:
     rel_top = work / "release-of-head"
     write_release(root, entries, rel_top)
+    kits, _ = discovered_kits(rel_top)
     kit_problems = kit_release_problems(rel_top)
-    for kit in sorted(set(KITS) | set(kit_problems)):
+    check("release check: discovers every shared kit_install kit plus CUSTOM_KITS",
+          len(kits) >= len(CUSTOM_KITS) + 12, str(sorted(kits)))
+    for kit in sorted(set(kits) | set(kit_problems)):
         check(f"release holds what the {kit} kit's installer reads", kit not in kit_problems,
               kit_failure_text(kit_problems.get(kit, [])))
 else:
@@ -715,6 +712,8 @@ if real_ok:
                 f.write(DRIFT)
         (top / "fork-kit/newkit").mkdir()
         (top / "fork-kit/newkit/bootstrap.sh").write_text("#!/bin/sh\n")
+        (top / "fork-kit/checkout-tool").mkdir()
+        (top / "fork-kit/checkout-tool/README.md").write_text("# checkout-tool\n")
         edit(top / "fork-kit/model-guard/bootstrap.sh", '--source "$kit"', '--source "$top"')
 
     caught = kit_release_problems(mutated_release("release-drift", drift))
@@ -724,6 +723,13 @@ if real_ok:
     check("release check: a kit folder with only a bootstrap.sh and no row fails, asking for a row (not a path)",
           [c for c, _ in caught.get("newkit", [])] == ["row"] and CAUSES["row"] in kit_failure_text(caught["newkit"])
           and CAUSES["path"] not in kit_failure_text(caught["newkit"]), str(caught.get("newkit")))
+    check("release check: a checkout-only kit folder (no sbin/, no bootstrap.sh) needs no row",
+          "checkout-tool" not in caught, str(caught.get("checkout-tool")))
+    no_shared = kit_release_problems(mutated_release("release-no-shared-bootstrap",
+                                                     lambda t: (t / "fork-kit/common/bootstrap.sh").unlink()))
+    check("release check: without common/bootstrap.sh, every kit_install folder with sbin/ fails closed",
+          all([c for c, _ in no_shared.get(k, [])] == ["row"] for k in ("agent-guards", "cleaner", "golive")),
+          str({k: no_shared.get(k) for k in ("agent-guards", "cleaner", "golive")}))
     check("release check: a bootstrap that passes another --source than its row fails, asking for the row",
           any(c == "row" and "--source top" in t for c, t in caught.get("model-guard", [])),
           str(caught.get("model-guard")))

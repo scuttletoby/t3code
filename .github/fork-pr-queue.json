@@ -59,6 +59,7 @@
           "**/.gitattributes",
           "docs/fork/gate-trust.md",
           "fork-ci/**",
+          "fork-kit/*/test-select.json",
           "fork-kit/gh-apps/**",
           "fork-kit/review/**"
         ],

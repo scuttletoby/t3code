@@ -228,6 +228,7 @@ jobs:
             /.github/scripts/fork-tested-tree.py
             /.github/fork-ci-tests.txt
             /.github/fork-test-select.json
+            /fork-kit/*/test-select.json
             /.github/scripts/fork-tooling-select.py
             /.github/workflows/fork-tests.yml
             /fork-ci/actions/test-select/test_select.py
