@@ -10,7 +10,7 @@ import {
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { create } from "zustand";
 
-import type { ThreadSyncPhase } from "../../../threadSync";
+import type { ThreadSyncPhase } from "@t3tools/client-runtime/state/threads";
 import type { ChatComposerProps } from "../../chat/ChatComposer";
 
 /** What a send may wait on: each passes without the person doing anything. */

@@ -15,7 +15,6 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { Command } from "effect/cli";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { ServiceLauncherHostProcess } from "../cloud/serviceLauncherClient.ts";
@@ -23,7 +22,7 @@ import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
 } from "../cloud/serviceProtocol.ts";
-import { cli } from "../binCli.ts";
+import { runCliWith } from "../binCli.ts";
 import {
   AccountHomeDirectory,
   refuseHoldWorkForBootService,
@@ -86,12 +85,12 @@ it.effect("parses serve --hold-work and refuses it under the launcher before cre
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hold-work-cli-" });
     const baseDir = NodePath.join(root, "state");
     const { host, env } = launcher({ connected: true, context: validContext });
-    const exit = yield* Command.runWith(cli, { version: "0.0.0" })([
+    const exit = yield* runCliWith([
       "serve",
       "--hold-work",
       "--base-dir",
       baseDir,
-    ]).pipe(
+    ], { version: "0.0.0" }).pipe(
       Effect.provideService(ServiceLauncherHostProcess, host),
       Effect.provideService(HostProcess.Environment, env),
       Effect.provide(Layer.mergeAll(NodeServices.layer, NetService.layer, FetchHttpClient.layer)),
@@ -238,10 +237,10 @@ describe("serve --hold-work needs a home named with --base-dir, never the defaul
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const { host, env } = launcher({ connected: false });
-        const exit = yield* Command.runWith(cli, { version: "0.0.0" })([
+        const exit = yield* runCliWith([
           "serve",
           "--hold-work",
-        ]).pipe(
+        ], { version: "0.0.0" }).pipe(
           Effect.provideService(ServiceLauncherHostProcess, host),
           Effect.provideService(HostProcess.Environment, env),
           Effect.provide(

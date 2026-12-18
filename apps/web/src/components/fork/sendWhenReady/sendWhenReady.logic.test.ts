@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { resolveThreadSyncPhase } from "../../../threadSync";
+import { resolveThreadSyncPhase } from "@t3tools/client-runtime/state/threads";
 import {
   forkSendWhenReadyProps,
   releaseForkHeldSend,
