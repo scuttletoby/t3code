@@ -182,6 +182,18 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
                 used.add(k)
                 causes[run_['id']] = cache[k]
             v = rules.plan_ci(runs, causes)
+            if v and v[1] and not v[0]:
+                # failed again: a paused runner service or billing stop needs the owner, not a writer (one log read
+                # per run attempt)
+                sk = f'{v[1][0]["id"]}:{v[1][0]["attempt"]}:stop'
+                if sk not in cache:
+                    j = next((j for j in snapshot.run_jobs(gh, repo, v[1][0]['id'])
+                              if j['conclusion'] in rules.FAILED), None)
+                    m = re.search(rules.NEEDS_OWNER, snapshot.job_log(gh, repo, j['id']) if j else '')
+                    cache[sk] = re.sub(r'^\S+Z |##\[error\]|https?://\S+', '', m.group(0)).strip()[:160] if m else ''
+                used.add(sk)
+                if cache[sk]:
+                    v = {'stop': cache[sk]}
             if v:
                 out[pr['number']] = v
         except GhError as e:

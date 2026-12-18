@@ -48,6 +48,8 @@ touched. A local copy is in `<stateDir>/report-NAME.md`. Listed:
 - a merged PR's branch that got commits after the merge;
 - board cards open but "Done", "In Progress" claims with no PR or agent, cards without a status;
 - stale lines in files with `fix: "report"` (base name and count only);
+- a red PR whose CI cannot run at all (the runner service is paused, a spend limit or billing stop): its rerun
+  failed so again and the log says so; only the owner can lift it, so no writer is queued;
 - a runner with `runnerAlert.jobs` (3) or more jobs failed before their tests ran in `runnerAlert.hours` (6), by
   name;
 - what could not be read this run, and runs held by the bulk guard.

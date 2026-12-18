@@ -46,7 +46,7 @@ class World:
 
     def text(self, path):
         self.calls['rest'] += 1
-        return self.logs[int(re.match(r'repos/o/r/actions/jobs/(\d+)/logs$', path).group(1))]
+        return self.logs.get(int(re.match(r'repos/o/r/actions/jobs/(\d+)/logs$', path).group(1)), '')
 
     def _run(self, r):
         return {'id': r['id'], 'name': r['name'], 'workflow_id': r['workflow_id'], 'status': r['status'],
@@ -282,6 +282,8 @@ class Rules(unittest.TestCase):
         self.assertEqual([(x['type'], x['run']) for x in a], [('ci.rerun', 5)])
         a, f, _ = rules.plan_prs(rcfg(), [p], Nobody(), {}, {}, NOW, {5: ([], [dict(run1, attempt=2)])})
         self.assertEqual([(x['type'], x['kind']) for x in a], [('queue.writer', 'infra')], 'no grace: CI ran twice')
+        a, f, _ = rules.plan_prs(rcfg(), [p], Nobody(), {}, {}, NOW, {5: {'stop': 'runner services are paused'}})
+        self.assertEqual((a, [(x['kind'], x['handled']) for x in f]), ([], [('ci.owner', False)]), 'owner, no writer')
 
     def test_delivered_issue_closes_only_when_clear(self):
         m = view(pr(9, state='MERGED', merged=True, mergedAt=iso(NOW - 600), closes=[3]))
@@ -524,6 +526,14 @@ class Cycle(unittest.TestCase):
         self.assertEqual([i for i in self.added if '-infra-' in i], [f'care-r-infra-20-{w.prs[20]["headRefOid"][:7]}'])
         with open(os.path.join(self.tmp, 'report-r.md')) as f:
             self.assertIn('runner fleet-3', f.read())     # 5010, 5011 and 5040 failed before their tests ran
+        # a runner service paused for its spend limit: the owner is told, no writer (one log read per attempt)
+        w.runs[504].update(status='completed', conclusion='failure', jobs=[dict(w.runs[504]['jobs'][0], id=5041)])
+        w.prs[22]['checks'] = 'FAILURE'
+        w.logs[5041] = '2027-01-15T08:00:00Z ##[error]The runner service did not run this job: services are paused.'
+        self.cycle(NOW + 270)
+        self.assertNotIn(f'care-r-infra-22-{w.prs[22]["headRefOid"][:7]}', self.added)
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('CI cannot run: The runner service did not run this job: services are paused.', f.read())
         # a run that stopped before saving its state: no rerun of the second attempt, the same writer id
         os.remove(os.path.join(self.tmp, 'state.json'))
         self.cycle(NOW + 300)

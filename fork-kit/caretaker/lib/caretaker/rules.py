@@ -82,6 +82,8 @@ def job_cause(job, infra_steps=INFRA_STEPS, flaky=(), log=None):
     return 'real'
 
 
+NEEDS_OWNER = (r'(?i)[^\n]*(services are paused|spend(ing)?[- ]limit|billing|payment (method|required)|'
+               r'account (is|has been) (locked|suspended))[^\n]*')
 SUMMARY_JOBS = r'(?i)(^|[-_ ])(result|results|summary|required|all[-_ ]jobs)$'
 
 
@@ -138,6 +140,10 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None):
             continue
         kind, words = pr_problem(pr, now, st)
         if not kind:
+            continue
+        if kind == 'red' and n in ci and not pr['fork'] and isinstance(ci[n], dict):
+            findings.append(finding('ci.owner', ref, f'CI cannot run: {ci[n]["stop"]}', 'the owner lifts it (spend '
+                                    'limit or billing of the runners); no writer can'))
             continue
         if kind == 'red' and n in ci and not pr['fork']:
             rerun, again = ci[n]
