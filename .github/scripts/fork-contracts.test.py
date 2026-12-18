@@ -113,7 +113,7 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                (a skipped job would read as passed, #1134); outside_pr runs on every event (#1090).
   windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
                reads only, cancels an older run, hides no red result, keeps the recorded steps of
-               upstream's windows-tests.yml and its 45-minute limit on hosted Windows, has a leg for every part
+               upstream's windows-tests.yml and a 120-minute limit on hosted Windows, has a leg for every part
                of fork, web and server and one for packages, and runs the Windows drift check itself;
                fork-tests.yml and its record never read or name windows-tests.yml.
 
@@ -5715,7 +5715,7 @@ windows_inputs = (
 )
 problems = windows_problems(*windows_inputs)
 check("windows: fork-windows-tests.yml runs by hand only, cancels an older run, keeps the recorded "
-      "upstream steps and 45-minute limit on hosted Windows, runs its own drift check; Fork tests never read "
+      "upstream steps and 120-minute limit on hosted Windows, runs its own drift check; Fork tests never read "
       "windows-tests.yml", not problems, "; ".join(problems))
 for label, mutate in {
     "a pull_request trigger": lambda w, r, t, x, tr: w[True].__setitem__("pull_request", None),
