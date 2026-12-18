@@ -500,7 +500,15 @@ machine's capacity check (t3-capacity [--kind KIND], where it is installed) says
 --kind test) where the machine file's ruleGuard.testJobs is on. *.test.py: python3 -B;
 *.test.sh: bash;
 *.test.{js,cjs,mjs} under .github/, fork-ci/ or fork-kit/: node --test; other *.test.*: vp test run.
---no-fork-checks skips the fork checks (a repository without them; a missing check otherwise fails).
+--no-fork-checks skips the fork checks. A base with neither fork-checks.yml nor a .github/scripts/fork-*.cjs script
+is a project without them: a note, not a failure; any other missing check fails.
+A project that is not a vp project (its package.json does not name vite-plus and it has no node_modules/.bin/vp)
+names its own commands in its project index (.t3code/project.json in the checkout): "precheck": {"lint": [ARGV...],
+"test": [ARGV...]}, each a list of argument lists run in order from the checkout's top, with no file names added. A
+key, when set, replaces vp's step in any project: lint replaces vp fmt and vp lint (--push runs it too: give commands
+that only check), test replaces vp test run (it runs whenever tests run, touched or not; *.test.py, *.test.sh and
+node --test files still run by themselves). Not a vp project and no key, or an empty list: a note that no command
+is configured, never a failure. An index that cannot be read, or a malformed precheck key, fails.
 Exit 0: all passed; 1: a step failed (each step still runs; also when the capacity check then said NOT OK); 2: a
 wrong call, not a checkout, or the capacity check could not answer (any exit but 0 or 1, as a t3-capacity that takes
 no --kind gives) when nothing had failed; 3: the capacity check said NOT OK and nothing had failed (fmt, lint and
@@ -587,22 +595,35 @@ def fork_check_commands(top, ref, values, tmp):
     return cmds, None
 
 
+def has_fork_checks(top, ref):
+    """Whether REF is a project with fork checks: it has fork-checks.yml, or any .github/scripts/fork-*.cjs (a
+    workflow lost there is a failure, never a skip). None when REF's files cannot be listed."""
+    if _show(top, ref, FORK_CHECKS_WORKFLOW) is not None:
+        return True
+    code, out, _ = _run([GIT, '-C', top, 'ls-tree', '-r', '--name-only', ref, '--', FORK_SCRIPTS], timeout=60)
+    return None if code else any(FORK_CHECK_SCRIPT.fullmatch(f) for f in out.splitlines())
+
+
 def fork_checks(prog, top, base):
-    """Runs the fork checks; returns the failed steps' names (printing only their lines)."""
+    """Runs the fork checks; returns (the failed steps' names, whether they ran), printing only failing lines. A base
+    without them (no fork-checks.yml and no fork check script: a project that uses the fork's CI) is a note."""
     code, default, err = _run([GIT, '-C', top, 'rev-parse', '--verify', '--quiet', f'{base}^{{commit}}'], timeout=30)
     code2, mb, err2 = _run([GIT, '-C', top, 'merge-base', base, 'HEAD'], timeout=30)
     code3, head, err3 = _run([GIT, '-C', top, 'rev-parse', 'HEAD'], timeout=30)
     if code or code2 or code3:
         _say(prog, f'fork checks: cannot resolve {base}, its merge-base or HEAD: '
                    f'{(err or err2 or err3).strip()[:200]}', err=True)
-        return ['fork checks (no base)']
+        return ['fork checks (no base)'], True
+    if has_fork_checks(top, base) is False:
+        _say(prog, f'no fork checks in this project ({FORK_CHECKS_WORKFLOW} is not in {base}): skipped')
+        return [], False
     values = {'DEFAULT_SHA': default.strip(), 'BASE_SHA': mb.strip(), 'HEAD_SHA': head.strip()}
     tmp = tempfile.mkdtemp(prefix='fork-precheck-')
     try:
         cmds, problem = fork_check_commands(top, base, values, tmp)
         if cmds is None:
             _say(prog, f'fork checks FAILED: {problem}', err=True)
-            return ['fork checks (not runnable)']
+            return ['fork checks (not runnable)'], True
         failed = []
         for name, cmd in cmds:
             code, out, err = _run_check(prog, name, cmd, top)
@@ -615,7 +636,7 @@ def fork_checks(prog, top, base):
             if len(lines) > FORK_CHECK_LINES:
                 print(f'  ... +{len(lines) - FORK_CHECK_LINES} more', file=sys.stderr)
             failed.append(f'{name} check (exit {code})')
-        return failed
+        return failed, True
     finally:
         shutil.rmtree(tmp, True)
 
@@ -731,19 +752,65 @@ def touched_tests(top, files):
     return tests
 
 
-def test_commands(tests, vp=('vp',)):
-    vitest, cmds = [], []
-    for t in tests:
-        ext = TEST_FILE.search(t)[1]
-        if ext == 'py':
-            cmds.append(['python3', '-B', t])
-        elif ext == 'sh':
-            cmds.append(['bash', t])
-        elif ext in ('js', 'cjs', 'mjs') and t.startswith(NODE_TEST_DIRS):
-            cmds.append(['node', '--test', t])
-        else:
-            vitest.append(t)
-    return ([[*vp, 'test', 'run', *vitest]] if vitest else []) + cmds
+def _own_runner(t):
+    """The command that runs test file t by itself (python3, bash, node --test), or None: a file vitest runs."""
+    ext = TEST_FILE.search(t)[1]
+    if ext == 'py':
+        return ['python3', '-B', t]
+    if ext == 'sh':
+        return ['bash', t]
+    if ext in ('js', 'cjs', 'mjs') and t.startswith(NODE_TEST_DIRS):
+        return ['node', '--test', t]
+    return None
+
+
+def test_commands(tests, vp=('vp',), own=None):
+    """The commands that run the touched test files: one `vp test run` for the files vitest runs, or, where the
+    project names its own test commands (own: precheck.test, a list of argument lists), those in its place."""
+    vitest = [t for t in tests if _own_runner(t) is None]
+    first = [list(c) for c in own] if own is not None else [[*vp, 'test', 'run', *vitest]] if vitest else []
+    return first + [_own_runner(t) for t in tests if _own_runner(t)]
+
+
+# A project's own precheck commands (a project that uses the fork's CI but not vp: npm, make, ...): the optional
+# `precheck` key of its project index (fork-kit/adopt/README.md), read from the checkout. Each key, when set, replaces
+# vp's step: lint (vp fmt and vp lint on the changed files) and test (vp test run on the touched test files). Its
+# commands run from the checkout's top, in order, with no file names added. An empty list: nothing to run (a note).
+PROJECT_INDEX = '.t3code/project.json'
+PRECHECK_KEYS = ('lint', 'test')
+
+
+def project_precheck(top):
+    """({'lint': [argv, ...], 'test': [argv, ...]}, None) with the keys the project index sets ({} for an index
+    without them, or none), or (None, problem) when the index or its precheck key cannot be read."""
+    try:
+        with open(os.path.join(top, PROJECT_INDEX), encoding='utf-8-sig') as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as e:
+        return None, f'{PROJECT_INDEX} cannot be read: {str(e)[:200]}'
+    cfg = raw.get('precheck', {}) if isinstance(raw, dict) else None
+    if not isinstance(cfg, dict) or any(k not in PRECHECK_KEYS for k in cfg):
+        return None, f'{PROJECT_INDEX}: precheck must be an object with only the keys {", ".join(PRECHECK_KEYS)}'
+    for key, cmds in cfg.items():
+        if not isinstance(cmds, list) or not all(isinstance(c, list) and c and c[0] and all(
+                isinstance(w, str) and '\0' not in w for w in c) for c in cmds):
+            return None, f'{PROJECT_INDEX}: precheck.{key} must be a list of nonempty argument lists'
+    return cfg, None
+
+
+def vp_project(top):
+    """Whether the checkout is a vp (vite-plus) project: its package.json names vite-plus as a dependency, or it has
+    its own node_modules/.bin/vp. A vp on PATH alone does not make one (it would format another project's files)."""
+    try:
+        with open(os.path.join(top, 'package.json'), encoding='utf-8-sig') as f:
+            pkg = json.load(f)
+    except (OSError, ValueError):
+        pkg = None
+    deps = [pkg.get(k) for k in ('dependencies', 'devDependencies')] if isinstance(pkg, dict) else []
+    return any(isinstance(d, dict) and 'vite-plus' in d for d in deps) or os.path.isfile(
+        os.path.join(top, 'node_modules', '.bin', 'vp'))
 
 
 def test_job():
@@ -833,11 +900,31 @@ def precheck(argv):
                        f'{", ..." if len(differ) > 5 else ""}): fmt and lint read the working tree, the push sends '
                        'the commit; commit or undo them, then run again', err=True)
             failed.append(f'uncommitted changes to {len(differ)} checked file(s)')
-    vp, why = vp_cmd(top)
-    if vp is None:
+    own, problem = project_precheck(top)
+    if own is None:
+        _say(prog, problem, err=True)
+        failed.append(f'project config ({PROJECT_INDEX})')
+        own = {}
+    vp_proj = vp_project(top)
+    vp, why = vp_cmd(top) if vp_proj else (None, None)
+    if 'lint' in own:
+        done = [f'lint ({len(own["lint"])} project command(s))']
+        if not own['lint']:
+            _say(prog, f'note: no lint command configured (precheck.lint in {PROJECT_INDEX} is empty)')
+        for step in own['lint']:
+            _say(prog, shlex.join(step))
+            code, _, _ = _run(step, cwd=top, capture=False)
+            if code != 0:
+                failed.append(f'lint: {shlex.join(step)} (exit {code})')
+    elif not vp_proj:
+        done = ['no lint']
+        _say(prog, f'note: no lint command configured (not a vp project; set precheck.lint in {PROJECT_INDEX})')
+    elif vp is None:
+        done = ['fmt check, lint' if push else 'fmt, lint']
         _say(prog, why, err=True)
         failed.append('fmt and lint (no vp)')
     else:
+        done = ['fmt check, lint' if push else 'fmt, lint']
         fmt = vp + (['fmt', '--check'] if push else ['fmt'])
         for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', vp + ['lint'])):
             _say(prog, ' '.join(step))
@@ -851,19 +938,33 @@ def precheck(argv):
         _say(prog, 'fork checks (fork-checks.yml\'s node steps; commits to HEAD)')
         if not push and code == 0 and dirty.strip():
             _say(prog, 'note: uncommitted changes are not in the fork checks (they read commits, as CI does)')
-        failed += fork_checks(prog, top, base)
+        fork_failed, ran = fork_checks(prog, top, base)
+        failed += fork_failed
+        done += ['fork checks'] if ran else []
     record = push and _show(top, base, CHECK_RECORD_CONFIG) is not None
     if record:
         _say(prog, f'check record: the fast parts the commits reach ({CHECK_RECORD_CONFIG} at {base})')
         failed += record_fast_parts(prog, top, base)
+        done.append('check record fast parts')
     tests = touched_tests(top, files) if tests_on else []
-    if tests:
+    own_tests, skipped = own.get('test') if tests_on else None, []
+    if own_tests is None and not vp_proj and any(_own_runner(t) is None for t in tests):
+        skipped = [t for t in tests if _own_runner(t) is None]
+        tests = [t for t in tests if t not in skipped]
+        _say(prog, f'note: no test command configured (not a vp project; set precheck.test in {PROJECT_INDEX}): '
+                   f'{len(skipped)} touched test file(s) not run ({", ".join(skipped[:5])}'
+                   f'{", ..." if len(skipped) > 5 else ""})')
+    elif own_tests == []:
+        _say(prog, f'note: no test command configured (precheck.test in {PROJECT_INDEX} is empty)')
+    cmds = test_commands(tests, vp or ['vp'], own_tests)
+    what = f'{len(tests)} test file(s)' if own_tests is None else f'{len(cmds)} test command(s)'
+    if cmds:
         gate = shutil.which('t3-capacity')
         if gate:
             code, out, err = _run([gate] + (['--kind', kind] if kind else []), timeout=30)
             last = (out.strip().splitlines() or err.strip().splitlines() or [f'exit {code}'])[-1]
             if code not in (0, 1):     # not an answer: a wrong call (exit 2), or no answer in time (124)
-                _say(prog, f'capacity check failed (exit {code}): {last[:200]}: the {len(tests)} test file(s) did '
+                _say(prog, f'capacity check failed (exit {code}): {last[:200]}: the {what} did '
                            'not run' + (f' (exit 2 is a wrong call: this {gate} likely does not take --kind; run '
                                         'fork-precheck without --kind)' if kind and code == 2 else '')
                      + (f'; already failed: {", ".join(failed)}' if failed else ''), err=True)
@@ -872,11 +973,11 @@ def precheck(argv):
                     return 1
                 return 2
             if code == 1 and failed:
-                _say(prog, f'capacity check: {last}: the {len(tests)} test file(s) did not run')
+                _say(prog, f'capacity check: {last}: the {what} did not run')
                 _say(prog, 'FAILED: ' + '; '.join(failed))
                 return 1
             if code == 1:
-                _say(prog, f'capacity check: {last}: the {len(tests)} test file(s) did not run; run fork-precheck '
+                _say(prog, f'capacity check: {last}: the {what} did not run; run fork-precheck '
                            'again later')
                 return 3
             _say(prog, f'capacity check: {last}')
@@ -884,9 +985,9 @@ def precheck(argv):
             _say(prog, 'note: no t3-capacity on this machine: the tests run without a capacity check')
         job = test_job()
         if job is None:
-            failed.append(f'the {len(tests)} test file(s) did not run: this machine runs agents\' tests as heavy jobs '
+            failed.append(f'the {what} did not run: this machine runs agents\' tests as heavy jobs '
                           '(ruleGuard.testJobs) and no `heavy` is on PATH; they never run bare')
-        for cmd in test_commands(tests, vp or ['vp']) if job is not None else []:
+        for cmd in cmds if job is not None else []:
             cmd = job + cmd
             _say(prog, ' '.join(cmd))
             code, _, _ = _run(cmd, cwd=top, capture=False)
@@ -894,14 +995,12 @@ def precheck(argv):
                 failed.append(f'{" ".join(cmd)} (exit {code}' + (': heavy gave up waiting for memory, heavy.slice is '
                                                                  'full; run it again later' if job and code == 76
                                                                  else '') + ')')
-    elif tests_on:
+    elif tests_on and own_tests is None and not skipped:
         _say(prog, 'no test file is touched by the change')
     if failed:
         _say(prog, 'FAILED: ' + '; '.join(failed))
         return 1
-    done = ('fmt check' if push else 'fmt') + ', lint' + (', fork checks' if fork_on else '') + (
-        ', check record fast parts' if record else '')
-    _say(prog, f'OK: {done}' + (f' and {len(tests)} test file(s)' if tests else ''))
+    _say(prog, f'OK: {", ".join(done)}' + (f' and {what}' if cmds else ''))
     return 0
 
 
