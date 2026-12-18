@@ -1,0 +1,10 @@
+# budgeted-files: write the generated parts of the budgeted files from their sources (README.md, Budgeted files).
+# A user unit of the user who owns those files: systemctl --user link this file and budgeted-files.timer, then
+# systemctl --user enable --now budgeted-files.timer. Safe to run twice; a lock per file.
+[Unit]
+Description=budgeted-files: write the generated parts of the budgeted files
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/budgeted-files generate
+TimeoutStartSec=300
