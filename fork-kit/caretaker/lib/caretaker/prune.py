@@ -1,0 +1,821 @@
+"""prune: on every pass, deletes the branches and tags that nothing live uses (README, "Branch and tag pruning").
+
+No ages: a ref goes as soon as nothing keeps it. Kept is the default branch, a protected branch, a name the config
+keeps, an open PR's head or base, a branch checked out in a live worktree, the branch of an active Actions run, a
+branch a live agent's task or a queued item names, a tag a GitHub Release uses, a tag in the newest N of its
+family, and a tag that a pinned file names. A tag outside every configured family is never touched.
+
+Every ref is deleted only on the pass AFTER the one that planned it, at the same sha (so a dry run, or the first
+pass after an install, deletes nothing), only after its commits were fetched into a local archive repository, and
+only when a read right before the delete still sees the planned sha and no open PR. Each delete is one line in
+`<stateDir>/prune.jsonl` (sha and archive ref, so it can be pushed back).
+
+Reads go through `CachedGet`: REST with ETags (a 304 costs no rate limit) and no GraphQL."""
+import base64, calendar, concurrent.futures, fnmatch, glob, json, os, re, subprocess, time, urllib.parse
+
+from .gh import GhError
+
+ACTIVE_RUNS = ('in_progress', 'queued', 'waiting', 'requested', 'pending')
+CACHE_V = 'v2 '          # bump when a projection below changes: a 304 must never return an old shape
+MAX_PAGES = 30
+MAX_PIN_FILES = 500
+MAX_BLOB = 1_000_000
+FAIL_LIMIT = 3            # GitHub refused a delete this often at one commit: stop trying until it moves
+GONE_CAP = 2000           # deleted refs remembered per repository (a ref put back at the same commit stays)
+
+
+class PruneConfigError(Exception):
+    pass
+
+
+def iso(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+
+def check_config(cfg, repos):
+    """Fills defaults in cfg['prune'] and each repo's 'prune'; raises PruneConfigError."""
+    p = cfg.get('prune')
+    if p is None:
+        return
+    if not isinstance(p, dict) or p.get('mode', 'shadow') not in ('shadow', 'write'):
+        raise PruneConfigError('"prune.mode" must be "shadow" or "write"')
+    p.setdefault('mode', 'shadow')
+    p.setdefault('maxPerPass', 25)
+    p.setdefault('worktrees', [])
+    p.setdefault('pins', [])
+    p['archiveDir'] = os.path.expanduser(p.get('archiveDir') or os.path.join(cfg['stateDir'], 'archive'))
+    if type(p['maxPerPass']) is not int or p['maxPerPass'] < 0:
+        raise PruneConfigError('"prune.maxPerPass" must be a whole number')
+    for s in p['worktrees']:
+        if not isinstance(s, dict) or not isinstance(s.get('name'), str) or (
+                not isinstance(s.get('globs'), list) and not isinstance(s.get('command'), list)):
+            raise PruneConfigError('each prune.worktrees entry needs "name" and "globs" (a list) or "command" (a list)')
+        s.setdefault('required', True)
+    for s in p['pins']:
+        if not isinstance(s, dict) or not re.fullmatch(r'[\w.-]+/[\w.-]+', s.get('repo') or '') or not isinstance(
+                s.get('paths'), list) or not s['paths']:
+            raise PruneConfigError('each prune.pins entry needs "repo" (OWNER/NAME) and "paths" (a list)')
+    for r in repos:
+        rp = r.get('prune')
+        if rp is None:
+            continue
+        if not isinstance(rp, dict):
+            raise PruneConfigError(f'{r["name"]}: "prune" must be an object')
+        rp.setdefault('branches', True)
+        rp.setdefault('keep', [])
+        rp.setdefault('keepTags', [])
+        rp.setdefault('tags', [])
+        rp.setdefault('prRepos', [])
+        if not isinstance(rp['prRepos'], list) or not all(
+                isinstance(x, str) and re.fullmatch(r'[\w.-]+/[\w.-]+', x) for x in rp['prRepos']):
+            raise PruneConfigError(f'{r["name"]}: "prRepos" must be a list of OWNER/NAME')
+        for k in ('keep', 'keepTags'):
+            if not isinstance(rp[k], list) or not all(isinstance(x, str) for x in rp[k]):
+                raise PruneConfigError(f'{r["name"]}: "{k}" must be a list of names or globs')
+        for f in rp['tags']:
+            if not isinstance(f, dict) or not isinstance(f.get('match'), str) or type(
+                    f.get('keep')) is not int or f['keep'] < 1 or f.get('order', 'date') not in ('date', 'name') or \
+                    f.get('group', 'match') not in ('match', 'dir'):
+                raise PruneConfigError(f'{r["name"]}: each prune.tags entry needs "match", "keep" (>= 1), '
+                                       '"order" date|name and "group" match|dir')
+            f.setdefault('order', 'date')
+            f.setdefault('group', 'match')
+        if rp.get('archiveSeed'):
+            rp['archiveSeed'] = os.path.expanduser(rp['archiveSeed'])
+
+
+def _load(path, default):
+    try:
+        with open(path) as f:
+            v = json.load(f)
+        return v if isinstance(v, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _save(path, data):
+    tmp = path + '.part'
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.write('\n')
+    os.replace(tmp, path)
+
+
+def q(name):
+    return urllib.parse.quote(name, safe='/')
+
+
+# --------------------------------------------------------------------------------------------- GitHub reads
+
+class CachedGet:
+    """GET with If-None-Match. The cache keeps only the projection a caller needs, keyed by path; a 304 returns it
+    and costs no rate limit. Only the paths used this pass are kept (`kept()`)."""
+
+    def __init__(self, gh, cache, fetch=None):
+        self.gh = gh
+        self.cache = cache if isinstance(cache, dict) else {}
+        self.fetch = fetch or self._gh_fetch
+        self.used = {}
+        self.hits = 0
+
+    def _gh_fetch(self, path, etag):
+        """(HTTP status, etag, JSON body) through `gh api --include`."""
+        args = [path, '--include'] + (['-H', f'If-None-Match: {etag}'] if etag else [])
+        try:
+            p = self.gh.run([self.gh.gh, 'api', *args], capture_output=True, text=True, timeout=self.gh.timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise GhError(f'gh api {path}: {e}')
+        head, _, body = (p.stdout or '').replace('\r\n', '\n').partition('\n\n')
+        m = re.match(r'HTTP/\S+ (\d{3})', head)
+        code = int(m.group(1)) if m else 0
+        if code == 304:
+            return 304, etag, None
+        if p.returncode != 0 or code != 200:
+            err = (p.stderr or '').strip().splitlines()
+            raise GhError(f'gh api {path}: {(err[-1] if err else f"HTTP {code}")[:300]}',
+                          missing=code == 404 or 'HTTP 404' in (p.stderr or ''))
+        try:
+            data = json.loads(body) if body.strip() else None
+        except ValueError:
+            raise GhError(f'gh api {path}: an answer that is not JSON')
+        tag = None
+        for line in head.splitlines():
+            if line.lower().startswith('etag:'):
+                tag = line.split(':', 1)[1].strip()
+        return 200, tag, data
+
+    def get(self, path, project=lambda x: x):
+        key = CACHE_V + path
+        old = self.cache.get(key) if isinstance(self.cache.get(key), dict) else None
+        code, etag, data = self.fetch(path, (old or {}).get('etag'))
+        if code == 304:
+            if old is None:
+                raise GhError(f'gh api {path}: 304 without a cached answer')
+            self.hits += 1
+            self.used[key] = old
+            return old['value']
+        self.gh.calls['rest'] += 1
+        value = project(data)
+        self.used[key] = {'etag': etag, 'value': value}
+        return value
+
+    def pages(self, path, project, key=None):
+        """Every page of a list endpoint (per_page=100); a page that does not come is an error (never half)."""
+        out = []
+        sep = '&' if '?' in path else '?'
+        for page in range(1, MAX_PAGES + 1):
+            data = self.get(f'{path}{sep}per_page=100&page={page}',
+                            lambda d: (len((d or {}).get(key) or []) if key else len(d or []),
+                                       project((d or {}).get(key) or [] if key else d or [])))
+            n, items = data
+            out += items
+            if n < 100:
+                return out
+        raise GhError(f'{path}: more than {MAX_PAGES} pages')
+
+    def kept(self):
+        return self.used
+
+
+def _refs(data, prefix):
+    if not isinstance(data, list):
+        raise ValueError('not a list')
+    return {x['ref'][len(prefix):]: [x['object']['sha'], x['object']['type']] for x in data
+            if isinstance(x, dict) and str(x.get('ref', '')).startswith(prefix)}
+
+
+def read_repo(cg, repo, rp):
+    """What GitHub says now about one repository. Raises GhError on any part not read (nothing is planned)."""
+    info = cg.get(f'repos/{repo}', lambda d: {
+        'default': d.get('default_branch'), 'name': d.get('full_name'), 'pages': bool(d.get('has_pages')),
+        'parent': ((d.get('parent') or {}).get('full_name'))})
+    if not info.get('default'):
+        raise GhError('no default branch in the answer')
+    if (info.get('name') or '').lower() != repo.lower():   # renamed or moved: every "same repository" test is off
+        raise GhError(f'GitHub calls it {info.get("name")}: fix "repo" in the config')
+    heads = cg.get(f'repos/{repo}/git/matching-refs/heads/', lambda d: _refs(d, 'refs/heads/'))
+    protected = set(cg.pages(f'repos/{repo}/branches?protected=true', lambda d: [x['name'] for x in d]))
+    prs = cg.pages(f'repos/{repo}/pulls?state=open', lambda d: [
+        {'n': x['number'], 'head': x['head']['ref'], 'base': x['base']['ref'],
+         'same': ((x['head'].get('repo') or {}).get('full_name') or '').lower() == repo.lower()} for x in d])
+    runs = set()
+    for got in par(lambda st: cg.pages(f'repos/{repo}/actions/runs?status={st}', lambda d: [
+            x.get('head_branch') for x in d if x.get('head_branch')], key='workflow_runs'), ACTIVE_RUNS):
+        runs |= set(got)
+    if info['pages']:       # the branch GitHub Pages publishes from has no PR and must stay
+        pg = cg.get(f'repos/{repo}/pages', lambda d: ((d or {}).get('source') or {}).get('branch'))
+        if pg:
+            protected.add(pg)
+    pr_repos = [x for x in [info.get('parent')] + list(rp.get('prRepos') or []) if x and x.lower() != repo.lower()]
+    out = {'default': info['default'], 'heads': heads, 'protected': protected, 'prs': prs, 'runs': runs,
+           'prRepos': pr_repos}
+    if rp['tags']:
+        out['tags'] = cg.get(f'repos/{repo}/git/matching-refs/tags/', lambda d: _refs(d, 'refs/tags/'))
+        out['released'] = set(cg.pages(f'repos/{repo}/releases', lambda d: [x['tag_name'] for x in d]))
+    return out
+
+
+def open_elsewhere(cg, owner, pr_repos, branch, get=None):
+    """The first other repository (the fork's parent, prRepos) with an open PR from owner:branch, or None. A read
+    that fails raises (nothing is deleted)."""
+    for other in pr_repos:
+        path = f'repos/{other}/pulls?state=open&head={q(owner + ":" + branch)}&per_page=5'
+        got = get(path) if get else cg.get(path, lambda d: len(d or []))
+        if (len(got) if isinstance(got, list) else got) or not isinstance(got, (list, int)):
+            return other
+    return None
+
+
+def head_prs(cg, repo, branch):
+    owner = repo.split('/')[0]
+    return cg.pages(f'repos/{repo}/pulls?state=all&head={q(owner + ":" + branch)}', lambda d: [
+        {'n': x['number'], 'sha': x['head']['sha'], 'state': x['state'], 'merged': bool(x.get('merged_at'))}
+        for x in d])
+
+
+def tag_date(gh, repo, sha, typ, dates):
+    """When a tag was made: the tagger's date (annotated) or its commit's date. Kept by sha (they never change)."""
+    if sha in dates:
+        return dates[sha]
+    if typ == 'tag':
+        d = gh.rest('GET', f'repos/{repo}/git/tags/{sha}')
+        when = ((d or {}).get('tagger') or {}).get('date')
+    else:
+        d = gh.rest('GET', f'repos/{repo}/git/commits/{sha}')
+        when = ((d or {}).get('committer') or {}).get('date')
+    if not when:
+        raise GhError(f'no date for {sha[:12]}')
+    dates[sha] = calendar.timegm(time.strptime(when[:19], '%Y-%m-%dT%H:%M:%S'))
+    return dates[sha]
+
+
+def pin_texts(gh, cg, pins, blob_dir):
+    """The text of every file under each pin source's paths (blobs kept by sha on disk: a blob never changes)."""
+    texts = []
+    os.makedirs(blob_dir, mode=0o700, exist_ok=True)
+    for s in pins:
+        ref = s.get('ref') or 'HEAD'
+        tree = cg.get(f'repos/{s["repo"]}/git/trees/{q(ref)}?recursive=1', lambda d: {
+            'truncated': bool(d.get('truncated')),
+            'blobs': [[x['path'], x['sha'], x.get('size') or 0] for x in d.get('tree') or [] if x.get('type') == 'blob']})
+        if tree['truncated']:
+            raise GhError(f'{s["repo"]}: the file tree came truncated')
+        files = [b for b in tree['blobs'] if any(b[0] == p or b[0].startswith(p.rstrip('/') + '/') for p in s['paths'])]
+        if len(files) > MAX_PIN_FILES:
+            raise GhError(f'{s["repo"]}: more than {MAX_PIN_FILES} pinned files')
+        for path, sha, size in files:
+            if size > MAX_BLOB:        # unread text could name a tag or branch: nothing is deleted
+                raise GhError(f'{s["repo"]}: {path} is over {MAX_BLOB} bytes; leave it out of "paths"')
+            f = os.path.join(blob_dir, sha)
+            try:
+                with open(f, encoding='utf-8', errors='replace') as fh:
+                    texts.append(fh.read())
+                continue
+            except OSError:
+                pass
+            d = gh.rest('GET', f'repos/{s["repo"]}/git/blobs/{sha}')
+            text = base64.b64decode((d or {}).get('content') or '').decode('utf-8', 'replace')
+            with open(f + '.part', 'w', encoding='utf-8') as fh:
+                fh.write(text)
+            os.replace(f + '.part', f)
+            texts.append(text)
+    return '\n'.join(texts)
+
+
+# --------------------------------------------------------------------------------------------- live use
+
+def _porcelain(text, busy=None):
+    """Branches checked out in `git worktree list --porcelain`. A detached worktree in the middle of a rebase or
+    bisect still has its branch: busy(path) returns it (git does not print it)."""
+    out, cur = set(), {}
+    for line in (text or '').splitlines() + ['']:
+        if not line.strip():
+            if cur.get('branch') and not cur.get('prunable'):
+                out.add(cur['branch'])
+            elif cur.get('detached') and not cur.get('prunable') and busy and cur.get('path'):
+                out |= busy(cur['path'])
+            cur = {}
+        elif line.startswith('worktree '):
+            cur['path'] = line[9:].strip()
+        elif line.startswith('branch '):
+            cur['branch'] = line[7:].strip().removeprefix('refs/heads/')
+        elif line.strip() == 'detached':
+            cur['detached'] = True
+        elif line.startswith('prunable'):
+            cur['prunable'] = True
+    return out
+
+
+def _busy(path):
+    """The branch a detached worktree is rebasing or bisecting (read from its git folder)."""
+    try:
+        g = os.path.join(path, '.git')
+        if os.path.isfile(g):
+            with open(g) as fh:
+                t = fh.readline().strip()[7:].strip()
+            g = t if os.path.isabs(t) else os.path.join(path, t)
+        out = set()
+        for f in ('rebase-merge/head-name', 'rebase-apply/head-name', 'BISECT_START'):
+            try:
+                with open(os.path.join(g, f)) as fh:
+                    v = fh.read().strip()
+            except OSError:
+                continue
+            if v and v != 'detached HEAD' and not re.fullmatch(r'[0-9a-f]{40,64}', v):
+                out.add(v.removeprefix('refs/heads/'))
+        return out
+    except OSError:
+        return set()
+
+
+def _common_dir(d):
+    """The shared git folder of a checkout, read from its files (no git call per folder), or None for a folder
+    whose .git file points at a worktree entry git has pruned: git has no branch for it, so it holds none."""
+    f = os.path.join(d, '.git')
+    if os.path.isdir(f):
+        return os.path.realpath(f)
+    with open(f) as fh:
+        line = fh.readline().strip()
+    if not line.startswith('gitdir:'):
+        raise OSError(f'{os.path.basename(d)}: .git is not a gitdir file')
+    target = line[7:].strip()
+    target = os.path.realpath(target if os.path.isabs(target) else os.path.join(d, target))
+    if not os.path.isdir(target):
+        return None
+    cf = os.path.join(target, 'commondir')
+    if os.path.isfile(cf):
+        with open(cf) as fh:
+            c = fh.read().strip()
+        return os.path.realpath(c if os.path.isabs(c) else os.path.join(target, c))
+    return target
+
+
+def _git(args, timeout=60):
+    return subprocess.run(['git', *args], capture_output=True, text=True, timeout=timeout)
+
+
+def worktree_branches(sources, cached, run_cmd=subprocess.run):
+    """(branch names, errors, new cache). A required source that fails, or that finds no worktree at all (a moved
+    folder, a typo, a command that printed nothing), leaves the set unknown (None): no branch is deleted. No source
+    at all is unknown too. The cache only shows the last good list."""
+    names, errs, cache, unknown = set(), [], dict(cached or {}), not sources
+    if not sources:
+        errs.append('no worktree source configured')
+    for s in sources:
+        try:
+            got = set()
+            if s.get('command'):
+                p = run_cmd(s['command'], capture_output=True, text=True, timeout=s.get('timeoutSeconds', 60))
+                if p.returncode != 0:
+                    raise OSError(f'exit {p.returncode}: {(p.stderr or "").strip()[-200:]}')
+                if 'worktree ' not in (p.stdout or ''):
+                    raise OSError('the command listed no worktree')
+                got = _porcelain(p.stdout)
+            seen = set()
+            for g in s.get('globs') or []:
+                for d in sorted(glob.glob(os.path.expanduser(g))):
+                    if not os.path.isdir(d) or not os.path.exists(os.path.join(d, '.git')):
+                        continue
+                    common = _common_dir(d)
+                    if common is None or common in seen:
+                        continue
+                    seen.add(common)
+                    w = _git(['--git-dir', common, 'worktree', 'list', '--porcelain'])
+                    u = _git(['--git-dir', common, 'for-each-ref', '--format=%(refname:short)%00%(upstream:short)',
+                              'refs/heads'])
+                    if w.returncode != 0 or u.returncode != 0:
+                        raise OSError(f'{os.path.basename(d)}: git worktree list failed')
+                    local = _porcelain(w.stdout, _busy)
+                    got |= local
+                    for line in u.stdout.splitlines():   # a worktree's local name can track another remote name
+                        ln, _, up = line.partition('\0')
+                        if ln in local and '/' in up:
+                            got.add(up.split('/', 1)[1])
+            if s.get('globs') and not seen:
+                raise OSError('no checkout matched its globs')
+            cache[s['name']] = sorted(got)
+            names |= got
+        except (OSError, subprocess.TimeoutExpired) as e:
+            names |= set(cache.get(s['name']) or [])
+            if s.get('required', True):
+                errs.append(f'worktrees {s["name"]}: {e}; no branch is deleted this pass')
+                unknown = True
+            else:
+                errs.append(f'worktrees {s["name"]}: {e} (not required: its last list used)')
+    return (None if unknown else names), errs, cache
+
+
+def agent_text(work):
+    """The text of what agents work on now: live children's titles, queued items, live started items. None when T3
+    could not be asked (nothing is known: no branch is deleted)."""
+    if work is None or work.live is None or not getattr(work, 'parents', None):
+        return None
+    parts = list(work.live_titles)
+    for _where, _p, it in work.items:
+        parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
+    for it in work.started:
+        if it.get('taskId') in work.live:
+            parts += [str(it.get('title') or ''), str(it.get('prompt') or ''), work._brief(it.get('brief'))]
+    return '\n'.join(parts)
+
+
+def _word(c):
+    return c.isalnum() or c == '_'
+
+
+def names_in(text, name):
+    """Is name in text as a whole ref name: not inside a longer name (a '/' before it is fine: origin/name). Plain
+    find, not a regex: the pinned text can be megabytes and this runs once per branch."""
+    if not text or not name:
+        return False
+    i, n = text.find(name), len(name)
+    while i >= 0:
+        b = text[i - 1] if i else ' '
+        e = text[i + n] if i + n < len(text) else ' '
+        if not (_word(b) or b in '.-') and not (_word(e) or e in '/-'):
+            return True
+        i = text.find(name, i + 1)
+    return False
+
+
+def par(fn, items, n=8):
+    """fn over items, n at a time (each is one `gh api` process), results in order; the first error is raised."""
+    items = list(items)
+    if len(items) < 2:
+        return [fn(x) for x in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
+        return list(ex.map(fn, items))
+
+
+def tag_named(text, tag):
+    return re.search(re.escape(tag) + r'(?![A-Za-z0-9])', text or '') is not None
+
+
+def _natural(s):
+    return [(0, int(x), '') if x.isdigit() else (1, 0, x) for x in re.split(r'(\d+)', s)]
+
+
+# --------------------------------------------------------------------------------------------- the plan
+
+def _held(name, sha, kind, held):
+    """Why a ref is held back by the pass history (held: {'gone': {ref: sha}, 'failed': {ref: [sha, n]}})."""
+    ref = f'{kind}/{name}'
+    if (held.get('gone') or {}).get(ref) == sha:
+        return 'put back after a delete (same commit)'
+    f = (held.get('failed') or {}).get(ref)
+    if isinstance(f, list) and len(f) == 2 and f[0] == sha and isinstance(f[1], int) and f[1] >= FAIL_LIMIT:
+        return f'GitHub refused the delete {f[1]} times at this commit'
+    return None
+
+
+def plan_branches(r, seen, cg, live, why_cache=None, held=None):
+    """[(name, sha, why)] to delete and {name: why kept}. The open-PR list decides; the PR history of a branch
+    only names the reason, so it is read once per branch tip (why_cache: {name: [sha, why]})."""
+    why_cache = {} if why_cache is None else why_cache
+    held = held or {}
+    owner = r['repo'].split('/')[0]
+    rp, repo = r['prune'], r['repo']
+    keep_pat = list(rp['keep']) + list(r.get('protectedBranches') or [])
+    heads_open = {p['head'] for p in seen['prs'] if p['same']}
+    bases_open = {p['base'] for p in seen['prs']}
+    out, kept, left = [], {}, []
+    for name, (sha, _t) in sorted(seen['heads'].items()):
+        why = None
+        if name == seen['default']:
+            why = 'default branch'
+        elif name in seen['protected']:
+            why = 'protected'
+        elif any(fnmatch.fnmatchcase(name, p) for p in keep_pat):
+            why = 'kept by config'
+        elif name in heads_open:
+            why = 'open PR'
+        elif name in bases_open:
+            why = 'base of an open PR'
+        elif name in live['worktrees']:
+            why = 'live worktree'
+        elif name in seen['runs']:
+            why = 'active Actions run'
+        elif names_in(live['agents'], name):
+            why = 'named by live agent work'
+        elif names_in(live.get('pins') or '', name):
+            why = 'named in a pinned file'
+        else:
+            why = _held(name, sha, 'heads', held)
+        if why:
+            kept[name] = why
+            continue
+        left.append((name, sha))
+    if seen.get('prRepos'):        # a fork's PR to its parent: one read per branch (304 when unchanged), 8 at a time
+        others = par(lambda x: open_elsewhere(cg, owner, seen['prRepos'], x[0]), left)
+        for (name, _sha), other in zip(list(left), others):
+            if other:
+                kept[name] = f'open PR in {other}'
+                left.remove((name, _sha))
+    for name, sha in left:
+        hit = why_cache.get(name)
+        if isinstance(hit, list) and len(hit) == 2 and hit[0] == sha:
+            out.append((name, sha, hit[1]))
+            continue
+        prs = head_prs(cg, repo, name)
+        at = [p for p in prs if p['sha'] == sha]
+        if any(p['state'] == 'open' for p in at):
+            kept[name] = 'open PR'
+            continue
+        m = [p for p in at if p['merged']]
+        c = [p for p in at if not p['merged']]
+        why = (f'PR #{m[0]["n"]} merged' if m else f'PR #{c[0]["n"]} closed' if c else
+               f'no PR at this commit (PR #{prs[0]["n"]} is older)' if prs else 'no PR, nothing live uses it')
+        why_cache[name] = [sha, why]
+        out.append((name, sha, why))
+    for name in [n for n in why_cache if n not in seen['heads']]:
+        why_cache.pop(name)
+    return out, kept
+
+
+def plan_tags(gh, r, seen, pins, dates, held=None):
+    rp, repo = r['prune'], r['repo']
+    held = held or {}
+    fam = {}
+    for name, (sha, typ) in seen['tags'].items():
+        for i, f in enumerate(rp['tags']):
+            if fnmatch.fnmatchcase(name, f['match']):
+                key = name.rsplit('/', 1)[0] if f['group'] == 'dir' and '/' in name else ''
+                fam.setdefault((i, key), []).append((name, sha, typ))
+                break
+    out, kept = [], {}
+    for (i, key), tags in fam.items():
+        f = rp['tags'][i]
+        label = f'{key}/ in {f["match"]}' if key else f['match']
+        if f['order'] == 'name':
+            tags.sort(key=lambda t: _natural(t[0]), reverse=True)
+        else:
+            when = {}
+            for t in tags:
+                try:
+                    when[t[0]] = tag_date(gh, repo, t[1], t[2], dates)
+                except (GhError, ValueError, TypeError) as e:     # unknown age: kept, and it does not count
+                    kept[t[0]] = f'date not read ({e})'           # towards the newest N (more is kept, never less)
+            tags = sorted([t for t in tags if t[0] in when], key=lambda t: (when[t[0]], _natural(t[0])), reverse=True)
+        for k, (name, sha, typ) in enumerate(tags):
+            hold = _held(name, sha, 'tags', held)
+            if name in seen['released']:
+                kept[name] = 'GitHub Release'
+            elif any(fnmatch.fnmatchcase(name, p) for p in rp['keepTags']):
+                kept[name] = 'kept by config'
+            elif k < f['keep']:
+                kept[name] = f'newest {f["keep"]} of {label}'
+            elif pins is None:
+                kept[name] = 'pinned files not read'
+            elif tag_named(pins, name):
+                kept[name] = 'named in a pinned file'
+            elif hold:
+                kept[name] = hold
+            else:
+                out.append((name, sha, f'older than the newest {f["keep"]} of {label}, no release, not pinned'))
+    return out, kept
+
+
+# --------------------------------------------------------------------------------------------- archive
+
+def archive(arch_dir, repo, seed, refs, url=None, timeout=300):
+    """Fetch each ('heads'|'tags', name, sha) into a local bare repository as refs/caretaker/<kind>/<sha>, so a
+    deleted ref can be pushed back after GitHub drops its commits. Returns {(kind, sha): archive ref} of what is
+    there (an annotated tag is kept as the tag object, a branch as its commit)."""
+    d = os.path.join(arch_dir, repo.replace('/', '__') + '.git')
+    if not os.path.isdir(d):
+        os.makedirs(arch_dir, mode=0o700, exist_ok=True)
+        tmp = d + '.part'
+        if os.path.isdir(tmp):
+            subprocess.run(['rm', '-rf', '--', tmp], check=False)
+        if seed and os.path.isdir(seed):    # a local clone: hard links, so the first archive costs no download
+            p = _git(['clone', '--bare', '--no-tags', '-q', seed, tmp], timeout)
+        else:
+            p = _git(['init', '--bare', '-q', tmp], timeout)
+        if p.returncode != 0:
+            raise OSError(f'archive {repo}: {(p.stderr or "").strip()[-200:]}')
+        alt = os.path.join(tmp, 'objects', 'info', 'alternates')
+        if os.path.exists(alt):      # the archive must not lean on a clone that may be deleted later
+            p = _git(['--git-dir', tmp, 'repack', '-a', '-d', '-q'], timeout)
+            if p.returncode != 0:
+                raise OSError(f'archive {repo}: repack: {(p.stderr or "").strip()[-200:]}')
+            os.remove(alt)
+        os.rename(tmp, d)
+    want, uniq = {}, {}
+    for kind, name, sha in refs:          # one fetch line per destination: git refuses two updates of one ref
+        want[(kind, sha)] = f'refs/caretaker/{kind}/{sha}'
+        uniq.setdefault((kind, sha), (kind, name, sha))
+    have = {}
+    missing = []
+    for key, item in uniq.items():
+        p = _git(['--git-dir', d, 'rev-parse', '-q', '--verify', want[key]])
+        if p.returncode == 0 and p.stdout.strip() == key[1]:
+            have[key] = want[key]
+        else:
+            missing.append(item)
+    src = url or f'https://github.com/{repo}.git'
+
+    def fetch(items):
+        _git(['--git-dir', d, 'fetch', '--no-tags', '--no-write-fetch-head', '-q', src,
+              *[f'+refs/{kind}/{name}:{want[(kind, sha)]}' for kind, name, sha in items]], timeout)
+        left = []
+        for kind, name, sha in items:
+            p = _git(['--git-dir', d, 'rev-parse', '-q', '--verify', want[(kind, sha)]])
+            if p.returncode == 0 and p.stdout.strip() == sha:
+                have[(kind, sha)] = want[(kind, sha)]
+            else:
+                left.append((kind, name, sha))
+        return left
+
+    if missing and fetch(missing) and len(missing) > 1:
+        for one in [m for m in missing if (m[0], m[2]) not in have]:     # a gone ref fails the whole fetch
+            fetch([one])
+    return have
+
+
+# --------------------------------------------------------------------------------------------- one pass
+
+def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subprocess.run, archive_fn=archive,
+             fetch=None, save=True, fresh_s=None):
+    """One pass over every repository with a "prune" entry. Returns {repo name: summary}. save=False (caretaker
+    run --dry-run) leaves the state and the plan files as they were. A ref is deleted only when the previous saved
+    plan, made for the same repository at most fresh_s seconds ago, named it at the same sha."""
+    p = cfg.get('prune')
+    if not p:
+        return {}
+    fresh_s = 3 * 60 * int((cfg.get('every') or {}).get('prune') or 5) if fresh_s is None else fresh_s
+    sd = cfg['stateDir']
+    st = _load(os.path.join(sd, 'prune-state.json'), {})
+    for k in ('plans', 'dates', 'worktrees', 'etags', 'why', 'gone', 'failed'):
+        if not isinstance(st.get(k), dict):
+            st[k] = {}
+    cg = CachedGet(gh, st['etags'], fetch)
+    log_path = os.path.join(sd, 'prune.jsonl')
+    limit = p['maxPerPass'] if max_n is None else max_n
+    trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd)
+    pins, perr = None, None
+    try:
+        pins = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'))
+    except (GhError, OSError, ValueError, KeyError, TypeError) as e:
+        perr = f'pinned files: {e}; nothing is deleted'
+    live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
+    out = {}
+    for r in cfg['repos']:
+        if not r.get('prune') or (only and r['name'] != only):
+            if r['name'] in st['plans'] and not r.get('prune'):
+                st['plans'].pop(r['name'])
+            continue
+        rp, repo, name = r['prune'], r['repo'], r['name']
+        s = out[name] = {'mode': 'write' if write else 'dry-run', 'errors': list(terrs), 'planned': [],
+                         'deleted': [], 'skipped': [], 'kept': {}}
+        if perr:
+            s['errors'].append(perr)
+        for k in ('gone', 'failed'):
+            if not isinstance(st[k].get(repo), dict):
+                st[k][repo] = {}
+        held = {'gone': st['gone'][repo], 'failed': st['failed'][repo]}
+        try:
+            seen = read_repo(cg, repo, rp)
+        except (GhError, ValueError, KeyError, TypeError) as e:
+            s['errors'].append(f'read: {e}; nothing planned')
+            continue
+        cands = []
+        if rp['branches'] and None not in (live['worktrees'], live['agents'], live['pins']):
+            try:
+                wc = st['why'].get(name)
+                if not isinstance(wc, dict):
+                    wc = st['why'][name] = {}
+                b, kept = plan_branches(r, seen, cg, live, wc, held)
+                cands += [('heads', n, sha, why) for n, sha, why in b]
+                s['kept'].update(kept)
+            except (GhError, ValueError, KeyError, TypeError) as e:
+                s['errors'].append(f'branches: {e}; no branch planned')
+        elif rp['branches']:
+            s['errors'].append('live worktrees, agents or pinned files unknown: no branch is deleted this pass')
+        if rp['tags'] and pins is not None:
+            try:
+                t, kept = plan_tags(gh, r, seen, pins, st['dates'], held)
+                cands += [('tags', n, sha, why) for n, sha, why in t]
+                s['kept'].update({f'tag {k}': v for k, v in kept.items()})
+            except (GhError, ValueError, KeyError, TypeError) as e:
+                s['errors'].append(f'tags: {e}; no tag planned')
+        prev = st['plans'].get(name)
+        before = {}
+        if isinstance(prev, dict) and prev.get('repo') == repo and isinstance(prev.get('at'), (int, float)) and \
+                0 <= now - prev['at'] <= fresh_s and isinstance(prev.get('refs'), dict):
+            before = prev['refs']
+        st['plans'][name] = {'repo': repo, 'at': now, 'refs': {f'{k}/{n}': sha for k, n, sha, _w in cands}}
+        ready = [c for c in cands if before.get(f'{c[0]}/{c[1]}') == c[2]]
+        s['planned'] = [{'ref': f'{k}/{n}', 'sha': sha, 'why': why,
+                         'confirmed': before.get(f'{k}/{n}') == sha} for k, n, sha, why in cands]
+        if not write or not ready:
+            continue
+        if len(ready) > limit:
+            s['errors'].append(f'bulk guard: {len(ready)} deletes ready, more than {limit}; none done')
+            continue
+        try:
+            arch = archive_fn(p['archiveDir'], repo, rp.get('archiveSeed'), [(k, n, sha) for k, n, sha, _w in ready],
+                              p.get('gitUrl', 'https://github.com/{repo}.git').format(repo=repo))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            s['errors'].append(f'archive: {e}; nothing deleted')
+            continue
+        if any(c[0] == 'heads' for c in ready):     # the archive can take minutes: look at the worktrees again
+            again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd)
+            for c in [c for c in ready if c[0] == 'heads' and (again is None or c[1] in again)]:
+                ready.remove(c)
+                s['skipped'].append({'ref': f'heads/{c[1]}', 'why': 'checked out (or worktrees unknown) after the plan'})
+        for kind, n, sha, why in ready:
+            ref = f'{kind}/{n}'
+            if (kind, sha) not in arch:
+                s['skipped'].append({'ref': ref, 'why': 'not in the archive'})
+                continue
+            rec = {'t': now, 'at': iso(now), 'repo': repo, 'ref': ref, 'sha': sha, 'why': why,
+                   'archive': arch[(kind, sha)]}
+            try:
+                res = _delete(gh, repo, kind, n, sha, lambda: _log(log_path, dict(rec, result='deleting')),
+                              seen.get('prRepos') or [])
+            except GhError as e:
+                res = f'GitHub: {e}'
+            if res != 'done':
+                if res.startswith('GitHub'):    # the delete itself may have failed after its log line
+                    _log(log_path, dict(rec, result='failed', error=res))
+                    f = held['failed'].get(ref)
+                    n_fail = f[1] + 1 if isinstance(f, list) and len(f) == 2 and f[0] == sha and \
+                        isinstance(f[1], int) else 1
+                    held['failed'][ref] = [sha, n_fail]
+                s['skipped'].append({'ref': ref, 'why': res})
+                continue
+            st['plans'][name]['refs'].pop(ref, None)
+            held['failed'].pop(ref, None)
+            held['gone'].pop(ref, None)
+            held['gone'][ref] = sha
+            while len(held['gone']) > GONE_CAP:
+                held['gone'].pop(next(iter(held['gone'])))
+            _log(log_path, dict(rec, result='deleted'))
+            s['deleted'].append(rec)
+        for ref in [x for x in held['failed'] if x not in {f'{k}/{n}' for k, n, _s, _w in cands}]:
+            held['failed'].pop(ref)          # gone, kept or moved: its count starts again
+    if save:
+        st['etags'] = dict(cg.cache, **cg.kept()) if only else cg.kept()
+        _save(os.path.join(sd, 'prune-state.json'), st)
+        _save(os.path.join(sd, 'prune-plan.json'), {'at': iso(now), 'repos': out})
+    return out
+
+
+def _delete(gh, repo, kind, name, sha, before_write, pr_repos=()):
+    """Read again, then log, then delete: 'done' or why not."""
+    try:
+        now = gh.rest('GET', f'repos/{repo}/git/ref/{kind}/{q(name)}')
+    except GhError as e:
+        if e.missing:
+            return 'gone already'
+        raise
+    if not isinstance(now, dict) or now.get('ref') != f'refs/{kind}/{name}':
+        return 'gone already'
+    if (now.get('object') or {}).get('sha') != sha:
+        return 'it moved since the plan'
+    if kind == 'tags':
+        try:
+            gh.rest('GET', f'repos/{repo}/releases/tags/{q(name)}')
+            return 'a GitHub Release uses it now'
+        except GhError as e:
+            if not e.missing:
+                raise
+    else:
+        owner = repo.split('/')[0]
+        for qs in (f'head={q(owner + ":" + name)}', f'base={q(name)}'):
+            got = gh.rest('GET', f'repos/{repo}/pulls?state=open&{qs}&per_page=5')
+            if not isinstance(got, list) or got:
+                return 'an open PR uses it now (or GitHub did not say)'
+        if open_elsewhere(None, owner, pr_repos, name, get=lambda path: gh.rest('GET', path)):
+            return 'an open PR in another repository uses it now (or GitHub did not say)'
+        runs = gh.rest('GET', f'repos/{repo}/actions/runs?branch={q(name)}&per_page=20')
+        if not isinstance(runs, dict) or any(x.get('status') != 'completed' for x in runs.get('workflow_runs') or []):
+            return 'an Actions run uses it now (or GitHub did not say)'
+    before_write()        # the log line comes first: no delete is ever missing from prune.jsonl
+    gh.rest('DELETE', f'repos/{repo}/git/refs/{kind}/{q(name)}')
+    return 'done'
+
+
+def _log(path, rec):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'a') as f:
+        f.write(json.dumps(rec, sort_keys=True) + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def table(out):
+    """The plan as plain lines for a person (caretaker prune)."""
+    lines = []
+    for name, s in out.items():
+        lines.append(f'== {name} ({s["mode"]}): {len(s["planned"])} planned, {len(s["deleted"])} deleted, '
+                     f'{len(s["skipped"])} skipped, {len(s["kept"])} kept')
+        done = {d['ref'] for d in s['deleted']}
+        for x in s['planned']:
+            state = 'deleted' if x['ref'] in done else ('ready' if x['confirmed'] else 'planned')
+            lines.append(f'  {state:8} {x["ref"]}  {x["sha"][:10]}  {x["why"]}')
+        for x in s['skipped']:
+            lines.append(f'  skipped  {x["ref"]}  {x["why"]}')
+        for e in s['errors']:
+            lines.append(f'  error    {e}')
+    return '\n'.join(lines)

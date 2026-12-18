@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""caretaker prune: what is kept, the pass-after-plan delete, the read again before each delete, the archive, and the
+state question (it runs again, it stops half-way, it meets old, empty or unknown state). A fake GitHub answers the
+REST paths the pass reads; the archive and worktree tests use real git.
+
+  python3 -I -B fork-kit/caretaker/tests/prune.test.py"""
+import hashlib, json, os, subprocess, sys, tempfile, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
+sys.dont_write_bytecode = True
+from caretaker import cli, prune  # noqa: E402
+from caretaker.gh import GhError  # noqa: E402
+
+NOW = 1_800_000_000.0
+REPO = 'o/r'
+
+
+def sha(n):
+    return hashlib.sha1(str(n).encode()).hexdigest()
+
+
+class Hub:
+    """One repository: branches, tags, PRs, releases, active runs, pinned files; REST GETs (with ETags) and writes."""
+
+    def __init__(self):
+        self.heads = {'main': sha('main'), 'merged': sha('m'), 'closed': sha('c'), 'lonely': sha('l'),
+                     'protected-x': sha('p'), 'release': sha('rel'), 'open-head': sha('oh'), 'stack-base': sha('sb'),
+                     'in-tree': sha('wt'), 'running': sha('run'), 'agent-branch': sha('ab'),
+                     'to-upstream': sha('up'), 'pinned-br': sha('pb')}
+        self.tags = {'v1': (sha('t1'), 'tag'), 'v2': (sha('t2'), 'commit'), 'v3': (sha('t3'), 'tag'),
+                     'v4': (sha('t4'), 'commit'), 'v5': (sha('t5'), 'commit'), 'odd-tag': (sha('odd'), 'commit')}
+        self.dates = {sha('t1'): 1, sha('t2'): 2, sha('t3'): 3, sha('t4'): 4, sha('t5'): 5}
+        self.released = ['v1']
+        self.prs = [  # n, head, sha, state, merged, base
+            (1, 'merged', sha('m'), 'closed', True, 'main'), (2, 'closed', sha('c'), 'closed', False, 'main'),
+            (3, 'open-head', sha('oh'), 'open', False, 'stack-base'), (4, 'stack-base', sha('sb'), 'open', False, 'main')]
+        self.runs = ['running']
+        self.up_prs = ['to-upstream']       # open PRs from o:<branch> into the parent repository
+        self.pinned = {'.github/workflows/a.yml': 'uses: o/r/x.yml@v3\nref: refs/heads/pinned-br\n'}
+        self.calls = {'rest': 0, 'graphql': 0, 'writes': 0}
+        self.deletes, self.fail = [], set()
+
+    # CachedGet's fetch: (status, etag, body)
+    def fetch(self, path, etag):
+        if path in self.fail:
+            raise GhError(f'gh api {path}: HTTP 502')
+        data = self.answer(path)
+        tag = hashlib.sha1(json.dumps(data, sort_keys=True).encode()).hexdigest()
+        return (304, etag, None) if etag == tag else (200, tag, data)
+
+    def answer(self, path):
+        base, _, qs = path.partition('?')
+        args = dict(x.split('=', 1) for x in qs.split('&') if x)
+        page = int(args.get('page', 1))
+        if base == f'repos/{REPO}':
+            return {'default_branch': 'main', 'full_name': REPO, 'parent': {'full_name': 'up/r'}}
+        if base == 'repos/up/r/pulls':
+            return [{'number': 70} for b in self.up_prs if 'o:' + b == args['head'].replace('%3A', ':')]
+        if base == f'repos/{REPO}/git/matching-refs/heads/':
+            return [{'ref': f'refs/heads/{n}', 'object': {'sha': s, 'type': 'commit'}} for n, s in self.heads.items()]
+        if base == f'repos/{REPO}/git/matching-refs/tags/':
+            return [{'ref': f'refs/tags/{n}', 'object': {'sha': s, 'type': t}} for n, (s, t) in self.tags.items()]
+        if base == f'repos/{REPO}/branches':
+            return [{'name': 'protected-x'}] if page == 1 else []
+        if base == f'repos/{REPO}/releases':
+            return [{'tag_name': t} for t in self.released] if page == 1 else []
+        if base == f'repos/{REPO}/actions/runs':
+            return {'workflow_runs': [{'head_branch': b} for b in self.runs] if args['status'] == 'in_progress'
+                    and page == 1 else []}
+        if base == f'repos/{REPO}/pulls':
+            sel = [p for p in self.prs if args['state'] == 'all' or p[3] == 'open']
+            if 'head' in args:
+                sel = [p for p in sel if 'o:' + p[1] == args['head'].replace('%3A', ':')]
+            if 'base' in args:
+                sel = [p for p in sel if p[5] == args['base']]
+            return [{'number': n, 'head': {'ref': h, 'sha': s, 'repo': {'full_name': REPO}}, 'base': {'ref': b},
+                     'state': st, 'merged_at': 'x' if m else None} for n, h, s, st, m, b in sel] if page == 1 else []
+        if base == f'repos/{REPO}/git/trees/HEAD':
+            return {'truncated': False, 'tree': [{'path': p, 'type': 'blob', 'sha': sha(t), 'size': len(t)}
+                                                 for p, t in self.pinned.items()]}
+        raise AssertionError(f'unexpected read {path}')
+
+    # Gh.rest: the uncached reads and the writes
+    def rest(self, method, path, body=None):
+        self.calls['rest'] += 1
+        base, _, qs = path.partition('?')
+        args = dict(x.split('=', 1) for x in qs.split('&') if x)
+        if method == 'DELETE':
+            self.calls['writes'] += 1
+            kind, name = base.split('/git/refs/', 1)[1].split('/', 1)
+            (self.heads if kind == 'heads' else self.tags).pop(name)
+            self.deletes.append(f'{kind}/{name}')
+            return None
+        if '/git/ref/' in base:
+            kind, name = base.split('/git/ref/', 1)[1].split('/', 1)
+            got = (self.heads if kind == 'heads' else {k: v[0] for k, v in self.tags.items()}).get(name)
+            if got is None:
+                raise GhError('HTTP 404', missing=True)
+            return {'ref': f'refs/{kind}/{name}', 'object': {'sha': got}}
+        if base.endswith('/pulls'):
+            return self.answer(path)
+        if base.endswith('/actions/runs'):
+            return {'workflow_runs': [{'status': 'in_progress'} for b in self.runs if b == args['branch']]}
+        if '/releases/tags/' in base:
+            if base.rsplit('/', 1)[1] in self.released:
+                return {'id': 1}
+            raise GhError('HTTP 404', missing=True)
+        if '/git/tags/' in base or '/git/commits/' in base:
+            s = base.rsplit('/', 1)[1]
+            when = '2026-01-01T00:00:0%dZ' % self.dates[s]
+            return {'tagger': {'date': when}} if '/git/tags/' in base else {'committer': {'date': when}}
+        if '/git/blobs/' in base:
+            s = base.rsplit('/', 1)[1]
+            import base64
+            text = next(t for t in self.pinned.values() if sha(t) == s)
+            return {'content': base64.b64encode(text.encode()).decode()}
+        raise AssertionError(f'unexpected {method} {path}')
+
+
+class Work:
+    def __init__(self, live=True, text=''):
+        self.live = set() if live else None
+        self.parents = ['p']
+        self.live_titles = [text]
+        self.items, self.started = [], []
+
+    def _brief(self, p):
+        return ''
+
+
+def config(sd, worktrees=None, tags=True):
+    return {
+        'stateDir': sd,
+        'prune': {'mode': 'write', 'maxPerPass': 25, 'worktrees': worktrees if worktrees is not None else [
+            {'name': 'here', 'command': ['tree-list']}], 'pins': [{'repo': REPO, 'paths': ['.github']}]},
+        'repos': [{'name': 'r', 'repo': REPO, 'protectedBranches': [],
+                   'prune': {'keep': ['release'], 'tags': [{'match': 'v*', 'keep': 2}] if tags else []}}]}
+
+
+def tree_cmd(names=('in-tree',), code=0):
+    def run(cmd, **k):
+        out = 'worktree /x/main\nHEAD 1\nbranch refs/heads/main\n\n' + ''.join(
+            f'worktree /x/{n}\nHEAD {sha(n)}\nbranch refs/heads/{n}\n\n' for n in names)
+        return subprocess.CompletedProcess(cmd, code, out, 'down' if code else '')
+    return run
+
+
+def fake_archive(arch_dir, repo, seed, refs, url=None):
+    return {(k, s): f'refs/caretaker/{k}/{s}' for k, _n, s in refs}
+
+
+class Prune(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sd = self.tmp.name
+        self.hub = Hub()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cfg(self, **k):
+        c = config(self.sd, **k)
+        prune.check_config(c, c['repos'])
+        return c
+
+    def run_pass(self, cfg=None, write=True, work=None, run_cmd=None, archive_fn=fake_archive, **k):
+        return prune.run_pass(cfg or self.cfg(), self.hub, work or Work(text='working on agent-branch now'), NOW,
+                              write, run_cmd=run_cmd or tree_cmd(), archive_fn=archive_fn, fetch=self.hub.fetch,
+                              **k)['r']
+
+    def log(self):
+        with open(os.path.join(self.sd, 'prune.jsonl')) as f:
+            return [json.loads(x) for x in f]
+
+    def test_first_pass_plans_second_deletes_only_what_nothing_uses(self):
+        s = self.run_pass()
+        self.assertEqual(self.hub.deletes, [], 'the pass that plans deletes nothing')
+        planned = {x['ref'] for x in s['planned']}
+        self.assertEqual(planned, {'heads/merged', 'heads/closed', 'heads/lonely', 'tags/v2'})
+        kept = s['kept']
+        for b, why in (('main', 'default branch'), ('protected-x', 'protected'), ('release', 'kept by config'),
+                       ('open-head', 'open PR'), ('stack-base', 'open PR'), ('in-tree', 'live worktree'),
+                       ('running', 'active Actions run'), ('agent-branch', 'named by live agent work'),
+                       ('to-upstream', 'open PR in up/r'), ('pinned-br', 'named in a pinned file'),
+                       ('tag v1', 'GitHub Release'), ('tag v5', 'newest 2 of v*'), ('tag v3', 'named in a pinned file')):
+            self.assertEqual(kept.get(b), why, b)
+        self.assertNotIn('tag odd-tag', kept, 'a tag outside every family is not even looked at')
+        self.assertNotIn('heads/odd-tag', planned)
+        s = self.run_pass()
+        self.assertEqual(sorted(self.hub.deletes), ['heads/closed', 'heads/lonely', 'heads/merged', 'tags/v2'])
+        rows = self.log()
+        self.assertEqual([r['result'] for r in rows if r['ref'] == 'heads/merged'], ['deleting', 'deleted'])
+        self.assertTrue(all(r['sha'] and r['archive'].startswith('refs/caretaker/') for r in rows))
+        self.assertIn('PR #1 merged', {r['why'] for r in rows})
+        # it runs again: nothing left to do, nothing logged twice
+        s = self.run_pass()
+        self.assertEqual((s['planned'], s['deleted'], s['errors']), ([], [], []))
+        self.assertEqual(len(self.log()), len(rows))
+        # a person pushes a deleted branch back at the same commit: it stays; a new commit is planned again
+        self.hub.heads['lonely'] = sha('l')
+        s = self.run_pass()
+        self.assertEqual((s['planned'], s['kept']['lonely']), ([], 'put back after a delete (same commit)'))
+        # a plan older than three passes does not arm a delete
+        self.hub.heads['lonely'] = sha('l2')
+        self.run_pass()
+        prune.run_pass(self.cfg(), self.hub, Work(text='agent-branch'), NOW + 3600, True, run_cmd=tree_cmd(),
+                       archive_fn=fake_archive, fetch=self.hub.fetch)
+        self.assertNotIn('heads/lonely', self.hub.deletes[4:])
+
+    def test_read_again_before_delete(self):
+        self.run_pass()
+        moved = sha('new')
+        real = self.hub.rest
+
+        def rest(method, path, body=None):     # between this pass's read and its delete: a push and a new PR
+            if method == 'GET' and path.endswith('/git/ref/heads/lonely'):
+                return {'ref': 'refs/heads/lonely', 'object': {'sha': moved}}
+            if method == 'GET' and 'base=closed' in path:
+                return [{'number': 9}]
+            if method == 'GET' and path.endswith('/releases/tags/v2'):          # ... a release made from a tag
+                return {'id': 2}
+            if method == 'GET' and '/actions/runs?branch=merged' in path:     # ... a run started on a branch
+                return {'workflow_runs': [{'status': 'queued'}]}
+            return real(method, path, body)
+        self.hub.rest = rest
+        s = self.run_pass()
+        why = {x['ref']: x['why'] for x in s['skipped']}
+        self.assertEqual(why['heads/lonely'], 'it moved since the plan')
+        self.assertIn('open PR', why['heads/closed'])
+        self.assertIn('Release', why['tags/v2'])
+        self.assertIn('Actions run', why['heads/merged'])
+        self.assertEqual(self.hub.deletes, [])
+
+    def test_unknown_live_use_or_partial_read_deletes_nothing(self):
+        self.run_pass()
+        s = self.run_pass(work=Work(live=False))
+        self.assertEqual(self.hub.deletes, ['tags/v2'], 'agents unknown: no branch goes, tags still do')
+        self.assertTrue(any('unknown' in e for e in s['errors']))
+        no_parents = Work()
+        no_parents.parents = []
+        self.assertIsNone(prune.agent_text(no_parents), 'no agents asked about: unknown, not "none"')
+        # a required worktree source that fails (now or ever), lists nothing, or no source at all: no branch goes
+        for run_cmd, trees in ((tree_cmd(code=1), None), (lambda c, **k: subprocess.CompletedProcess(c, 0, '', ''), None),
+                               (None, [])):
+            self.tearDown(); self.setUp()
+            self.run_pass()
+            self.run_pass(cfg=self.cfg(worktrees=trees), run_cmd=run_cmd)
+            self.assertEqual(self.hub.deletes, ['tags/v2'])
+        # a list GitHub did not give: nothing planned for that repository
+        self.tearDown(); self.setUp()
+        self.run_pass()
+        self.hub.fail.add(f'repos/{REPO}/pulls?state=open&per_page=100&page=1')
+        s = self.run_pass()
+        self.assertEqual((self.hub.deletes, s['planned']), ([], []))
+        # the pinned files not read (or one too big to read): nothing goes
+        for big in (False, True):
+            self.tearDown(); self.setUp()
+            self.run_pass()
+            if big:
+                self.hub.pinned['.github/big.json'] = 'x' * (prune.MAX_BLOB + 1)
+            else:
+                self.hub.fail.add(f'repos/{REPO}/git/trees/HEAD?recursive=1')
+            self.run_pass()
+            self.assertEqual(self.hub.deletes, [])
+        # the parent repository's PR list not read: no branch goes
+        self.tearDown(); self.setUp()
+        self.run_pass()
+        self.hub.fail.add(f'repos/up/r/pulls?state=open&head=o%3Alonely&per_page=5')
+        self.run_pass()
+        self.assertNotIn('heads/lonely', self.hub.deletes)
+
+    def test_dry_run_archive_and_bulk_guard(self):
+        self.run_pass(write=False)                                   # a dry run plans (arms) and writes nothing
+        self.assertEqual(self.hub.deletes, [])
+        s = self.run_pass(max_n=3)
+        self.assertEqual(self.hub.deletes, [], 'four ready, more than the bulk guard allows: none')
+        self.assertTrue(any('bulk guard' in e for e in s['errors']))
+        s = self.run_pass(archive_fn=lambda *a: {})
+        self.assertEqual(self.hub.deletes, [])
+        self.assertEqual({x['why'] for x in s['skipped']}, {'not in the archive'})
+        calls = []
+
+        def checkout_during_archive(cmd, **k):      # the archive took long and someone checked out lonely
+            calls.append(cmd)
+            return tree_cmd(('in-tree',) if len(calls) == 1 else ('in-tree', 'lonely'))(cmd)
+        s = self.run_pass(run_cmd=checkout_during_archive)
+        self.assertEqual(sorted(self.hub.deletes), ['heads/closed', 'heads/merged', 'tags/v2'])
+        self.assertIn('heads/lonely', {x['ref'] for x in s['skipped']})
+        # a delete GitHub refuses is tried FAIL_LIMIT times at one commit, then held until the ref moves
+        self.tearDown(); self.setUp()
+        real = self.hub.rest
+
+        def refuse(method, path, body=None):
+            if method == 'DELETE' and path.endswith('/lonely'):
+                raise GhError('HTTP 422')
+            return real(method, path, body)
+        self.hub.rest = refuse
+        for _ in range(prune.FAIL_LIMIT + 2):
+            s = self.run_pass()
+        failed = [r for r in self.log() if r['ref'] == 'heads/lonely' and r['result'] == 'failed']
+        self.assertEqual(len(failed), prune.FAIL_LIMIT)
+        self.assertIn('refused', s['kept']['lonely'])
+        # a dry run of the whole caretaker (save=False) leaves the state as it was
+        self.tearDown(); self.setUp()
+        self.run_pass(write=False, save=False)
+        self.assertFalse(os.path.exists(os.path.join(self.sd, 'prune-state.json')))
+
+    def test_old_or_broken_state_starts_from_scratch(self):
+        with open(os.path.join(self.sd, 'prune-state.json'), 'w') as f:
+            f.write('{"plans": [1, 2], "etags": "x"')                  # cut half-way and of the wrong shape
+        s = self.run_pass()
+        self.assertEqual((self.hub.deletes, len(s['planned'])), ([], 4))
+        with open(os.path.join(self.sd, 'prune-state.json')) as f:
+            st = json.load(f)
+        st['plans']['r'] = {'heads/lonely': sha('l')}                  # the first format (no repo, no time): unused
+        with open(os.path.join(self.sd, 'prune-state.json'), 'w') as f:
+            json.dump(st, f)
+        self.run_pass()
+        self.assertEqual(self.hub.deletes, [])
+        self.run_pass()
+        self.assertEqual(len(self.hub.deletes), 4)
+        self.run_pass()                                                  # reads the shorter ref lists once
+        before = self.hub.calls['rest']
+        self.run_pass()
+        # a pass with nothing new reads its lists again with ETags and its tag dates from state: nothing is paid
+        self.assertEqual(self.hub.calls['rest'] - before, 0)
+
+    def test_bad_prune_config_is_refused(self):
+        cfg = self.cfg()
+        cfg.update(mode='write', every=dict(cli.EVERY), repos=cfg['repos'])
+        with open(os.path.join(self.sd, 'c.json'), 'w') as f:
+            json.dump(dict(cfg, prune=dict(cfg['prune'], mode='bad')), f)
+        with self.assertRaises(cli.ConfigError):
+            cli.load_config(os.path.join(self.sd, 'c.json'))
+
+
+class RealGit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *a, cwd=None):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *a], cwd=cwd, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_archive_and_worktrees(self):
+        src = os.path.join(self.d, 'src')
+        self.git('init', '-q', '-b', 'main', src)
+        self.git('commit', '-q', '--allow-empty', '-m', 'one', cwd=src)
+        self.git('checkout', '-q', '-b', 'gone-soon', cwd=src)
+        self.git('commit', '-q', '--allow-empty', '-m', 'two', cwd=src)
+        self.git('tag', '-a', '-m', 't', 'old-tag', cwd=src)
+        tip = self.git('rev-parse', 'gone-soon', cwd=src)
+        tag = self.git('rev-parse', 'old-tag', cwd=src)
+        self.git('checkout', '-q', 'main', cwd=src)
+        refs = [('heads', 'gone-soon', tip), ('tags', 'old-tag', tag), ('heads', 'moved', '0' * 40)]
+        refs.append(('heads', 'same-tip', tip))      # two names at one commit: one archive ref, both find it
+        got = prune.archive(os.path.join(self.d, 'arch'), 'o/r', None, refs, url=src)
+        self.assertEqual(got, {('heads', tip): f'refs/caretaker/heads/{tip}', ('tags', tag): f'refs/caretaker/tags/{tag}'},
+                         'a ref that is not there fails only itself')
+        again = prune.archive(os.path.join(self.d, 'arch'), 'o/r', None, refs[:2], url='/nowhere')
+        self.assertEqual(set(again), {('heads', tip), ('tags', tag)}, 'it runs again: found without a fetch')
+        # worktrees: a live one (and the remote name it tracks), a prunable one and an orphaned folder left out
+        wt = os.path.join(self.d, 'wt')
+        self.git('worktree', 'add', '-q', '-b', 'local-name', wt, cwd=src)
+        self.git('config', 'branch.local-name.remote', 'origin', cwd=src)
+        self.git('config', 'branch.local-name.merge', 'refs/heads/remote-name', cwd=src)
+        self.git('remote', 'add', 'origin', src, cwd=src)
+        self.git('fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/remote-name', cwd=src)
+        gone = os.path.join(self.d, 'gone')
+        self.git('worktree', 'add', '-q', '-b', 'dead-tree', gone, cwd=src)
+        subprocess.run(['rm', '-rf', '--', gone], check=True)
+        orphan = os.path.join(self.d, 'orphan')     # a folder whose worktree entry git has pruned: skipped
+        self.git('worktree', 'add', '-q', '-b', 'orphan-tree', orphan, cwd=src)
+        subprocess.run(['rm', '-rf', '--', os.path.join(src, '.git', 'worktrees', 'orphan')], check=True)
+        rb = os.path.join(self.d, 'rb')          # detached in the middle of a rebase: its branch is still live
+        self.git('worktree', 'add', '-q', '-b', 'rebasing', rb, cwd=src)
+        self.git('checkout', '-q', '--detach', cwd=rb)
+        gd = self.git('rev-parse', '--git-dir', cwd=rb)
+        os.makedirs(os.path.join(rb, gd, 'rebase-merge'))
+        with open(os.path.join(rb, gd, 'rebase-merge', 'head-name'), 'w') as f:
+            f.write('refs/heads/rebasing\n')
+        names, errs, cache = prune.worktree_branches(
+            [{'name': 'here', 'globs': [os.path.join(self.d, '*')], 'required': True}], {})
+        self.assertEqual((errs, names), ([], {'main', 'local-name', 'remote-name', 'rebasing'}))
+        self.assertEqual(cache['here'], sorted(names))
+        self.assertTrue(prune.names_in('see origin/feature-x', 'feature-x'))
+        self.assertFalse(prune.names_in('feature-x-2', 'feature-x'))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=1)
