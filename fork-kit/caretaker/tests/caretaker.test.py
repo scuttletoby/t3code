@@ -263,6 +263,8 @@ class Rules(unittest.TestCase):
         self.assertEqual(rules.job_cause(job(('Set up job', 'success'), ('Run actions/checkout@v4', 'failure'),
                                              ('Run tests', 'skipped'))), 'infra')
         self.assertEqual(rules.job_cause(job()), 'infra', 'lost runner: no step ran')
+        self.assertEqual(rules.job_cause(job(('Check out the default branch and fetch the commits', 'failure'))),
+                         'infra')
         tests_red = job(('Checkout', 'success'), ('Run tests', 'failure'))
         self.assertEqual(rules.job_cause(tests_red), 'real')
         self.assertEqual(rules.job_cause(tests_red, flaky=[r'bg-guard\.test'], log='FAIL bg-guard.test.ts'), 'flaky')

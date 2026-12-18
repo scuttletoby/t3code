@@ -65,7 +65,7 @@ def pr_problem(pr, now, st):
 # ---------------------------------------------------------------------------------- red before the tests ran
 
 FAILED = ('failure', 'timed_out')
-INFRA_STEPS = (r'(?i)^(set up job|set up runner|initialize containers|complete runner|.*\bcheckout\b.*|'
+INFRA_STEPS = (r'(?i)^(set up job|set up runner|initialize containers|complete runner|.*\bcheck ?out\b.*|'
                r'.*\bgit (clone|fetch)\b.*)$')
 
 
