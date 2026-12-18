@@ -1146,6 +1146,11 @@ class PinRelease(unittest.TestCase):
                 project.parse_index({**self.index, 'pinConfigs': configs})
         with self.assertRaisesRegex(adopt.TemplateError, 'pinFiles'):   # one file, one rule
             project.parse_index({**self.index, 'pinConfigs': [self.CONVEYOR], 'pinFiles': [self.CONVEYOR]})
+        own = {'lint': [['npm', 'run', 'lint'], ['npx', 'tsc', '--noEmit']], 'test': []}   # fork-precheck's commands
+        self.assertEqual(project.parse_index({**self.index, 'precheck': own})['precheck'], own)
+        for bad in ([], {'fmt': []}, {'lint': ['npm']}, {'lint': [[]]}, {'test': [['']]}, {'test': [[1]]}):
+            with self.subTest(bad), self.assertRaisesRegex(adopt.TemplateError, 'precheck'):
+                project.parse_index({**self.index, 'precheck': bad})
 
     def test_a_hold_keeps_the_pin_through_its_end_date_then_the_update_keeps_the_hold(self):
         project.git(self.root, 'init')
