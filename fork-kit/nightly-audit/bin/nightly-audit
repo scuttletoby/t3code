@@ -1,0 +1,984 @@
+#!/usr/bin/env python3
+"""nightly-audit: the night half of a fast-lane project (fork-kit/nightly-audit/README.md).
+
+  nightly-audit run [--config FILE] [--project NAME] [--now ISO]
+  nightly-audit plan [--config FILE] [--project NAME] [--now ISO]     (reads only: what a run would do now)
+  nightly-audit status [--config FILE]
+
+Per project, once a night inside the project's window: the full suites on one main commit (only when main moved since
+the last pass), review lenses over everything merged since the last audited commit (queued through the slot filler),
+and the findings and red suites turned into work (fix writers through the slot filler, issues for decisions). Three
+markers per project: last audited, last passed and last deployed commit. A stopped or failed run never advances them.
+Exit 0 done (also: nothing due, another run holds the lock), 1 a project failed this tick (the others ran), 2 a bad
+config or command line.
+"""
+import argparse, base64, datetime, fcntl, hashlib, json, os, re, subprocess, sys, tempfile
+
+sys.dont_write_bytecode = True
+VERSION = 1
+SHA = re.compile(r'^[0-9a-f]{40}$')
+NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,23}$')
+PR_SUBJECT = (re.compile(r'\(#(\d+)\)\s*$'), re.compile(r'^Merge pull request #(\d+) '))
+REPORT_KEYS = ('blocker', 'major', 'minor', 'decision')
+STATE_QUESTION = ('What happens when this runs again, stops half-way, or meets existing, old or empty state '
+                  '(rerun, half-applied, legacy data, empty history)?')
+SKILL_URL = 'https://github.com/scuttletoby/t3code/blob/main/fork-kit/review/SKILL.md'
+LABEL = 'nightly-audit'
+DECISION_LABEL = 'status:needs-owner-decision'
+
+
+class Problem(Exception):
+    """A bad config or state: the project (or the run) stops here."""
+
+
+def now_utc(text=None):
+    if text:
+        t = datetime.datetime.fromisoformat(text.replace('Z', '+00:00'))
+        return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def stamp(t):
+    return t.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def expand(path):
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def write_json(path, data):
+    """Atomic: a stop half-way leaves the old file or the new one, never a torn one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, part = tempfile.mkstemp(prefix='.part-', dir=os.path.dirname(path))
+    with os.fdopen(fd, 'w') as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, path)
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    part = f'{path}.part-{os.getpid()}'
+    with open(part, 'w') as f:
+        f.write(text)
+    os.replace(part, path)
+
+
+# --- config ------------------------------------------------------------------------------------------------------
+
+def load_host(path):
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except OSError as e:
+        raise Problem(f'the config {path} cannot be read: {e.strerror}') from None
+    except ValueError as e:
+        raise Problem(f'the config {path} is not JSON: {e}') from None
+    if not isinstance(cfg, dict) or cfg.get('version') != VERSION:
+        raise Problem(f'{path}: "version" must be {VERSION}')
+    projects = cfg.get('projects')
+    if not isinstance(projects, list) or not projects:
+        raise Problem(f'{path}: "projects" must list at least one project')
+    seen = set()
+    for p in projects:
+        if not isinstance(p, dict) or not NAME.match(str(p.get('name', ''))):
+            raise Problem(f'{path}: each project needs a "name" (lower case letters, digits, -; at most 24)')
+        if p['name'] in seen:
+            raise Problem(f'{path}: project name {p["name"]} is listed twice')
+        seen.add(p['name'])
+        if not re.match(r'^[\w.-]+/[\w.-]+$', str(p.get('repo', ''))):
+            raise Problem(f'{path}: project {p["name"]} needs "repo": "owner/name"')
+        if not isinstance(p.get('item', {}), dict):
+            raise Problem(f'{path}: project {p["name"]}: "item" must be an object (fields added to every queued item)')
+    if not isinstance(cfg.get('slotFiller'), list) or not cfg['slotFiller']:
+        raise Problem(f'{path}: "slotFiller" must be the command that runs the filler (argv list, without "add")')
+    cfg.setdefault('stateDir', '~/.local/state/nightly-audit')
+    cfg.setdefault('cacheDir', '~/.cache/nightly-audit')
+    cfg.setdefault('gh', 'gh')
+    return cfg
+
+
+def check_project(raw, where):
+    """The project's own facts (its `.github/nightly-audit.json` at the audited commit), checked and with defaults."""
+    if not isinstance(raw, dict) or raw.get('version') != VERSION:
+        raise Problem(f'{where}: "version" must be {VERSION}')
+    w = raw.get('window')
+    if not isinstance(w, dict) or not re.match(r'^([01]\d|2[0-3]):[0-5]\d$', str(w.get('start', ''))):
+        raise Problem(f'{where}: "window" needs "start": "HH:MM" (UTC)')
+    hours = w.get('hours', 4)
+    if not isinstance(hours, (int, float)) or not 0 < hours <= 12:
+        raise Problem(f'{where}: window "hours" must be above 0 and at most 12')
+    suites = raw.get('suites', [])
+    if not isinstance(suites, list) or any(not isinstance(s, dict) or not s.get('workflow') for s in suites):
+        raise Problem(f'{where}: "suites" must be a list of {{"workflow": "file.yml", "inputs"?: {{}}}}')
+    for key in ('criticalPaths', 'ignorePaths'):
+        if not isinstance(raw.get(key, []), list):
+            raise Problem(f'{where}: "{key}" must be a list of globs')
+    if not isinstance(raw.get('areas', {}), dict):
+        raise Problem(f'{where}: "areas" must map a name to a list of globs')
+    out = dict(raw)
+    out['window'] = {'start': w['start'], 'hours': hours}
+    out.setdefault('branch', 'main')
+    out.setdefault('suites', [])
+    out.setdefault('criticalPaths', [])
+    out.setdefault('ignorePaths', [])
+    out.setdefault('areas', {})
+    out.setdefault('maxGroups', 10)
+    out.setdefault('areaDepth', 1)
+    out.setdefault('maxAttempts', 2)
+    out.setdefault('baselineDays', 2)
+    out.setdefault('secondSeatJobKind', 'audit-second')
+    out.setdefault('lens', {})
+    out.setdefault('writer', {})
+    return out
+
+
+def segment_matches(g, s):
+    """One glob segment (no `**`) against one whole path segment; `*` and `?` stay inside the segment."""
+    i = j = 0
+    star, mark = -1, 0
+    while j < len(s):
+        if i < len(g) and g[i] == '*':
+            star, mark = i, j
+            i += 1
+        elif i < len(g) and (g[i] == '?' or g[i] == s[j]):
+            i += 1
+            j += 1
+        elif star >= 0:
+            mark += 1
+            i, j = star + 1, mark
+        else:
+            return False
+    while i < len(g) and g[i] == '*':
+        i += 1
+    return i == len(g)
+
+
+def glob_matches(glob, path):
+    """The merge gate's glob dialect (fork-ci/actions/pr-queue/review_glob.py): `**` is zero or more whole segments,
+    `*` and `?` never cross `/`, a leading `.` is not special. A copy, so the installed tool needs no checkout."""
+    reach = [True] + [False] * len(path.split('/'))
+    p = path.split('/')
+    for seg in glob.split('/'):
+        if seg == '**':
+            nxt, seen = [], False
+            for j in range(len(p) + 1):
+                seen = seen or reach[j]
+                nxt.append(seen)
+        else:
+            nxt = [False] + [reach[j] and segment_matches(seg, p[j]) for j in range(len(p))]
+        reach = nxt
+    return reach[len(p)]
+
+
+def matches(path, globs):
+    return any(glob_matches(g, path) for g in globs)
+
+
+def critical(path, cfg):
+    """A path is critical when it matches `criticalPaths`, or when the first rule of the gate's review rules
+    (`criticalFrom`) that takes it weighs critical: the same paths that need two reviewers before a merge."""
+    if matches(path, cfg['criticalPaths']):
+        return True
+    rules = cfg.get('rules') or []
+    by_name, hit = {r.get('name'): r for r in rules}, {}
+
+    def takes(r):
+        if r.get('name') not in hit:
+            hit[r.get('name')] = matches(path, r.get('paths') or [])
+        return hit[r.get('name')]
+    first = next((r for r in rules if takes(r) and not any(takes(by_name[n]) for n in r.get('except_rules') or []
+                                                         if n in by_name)), None)
+    return bool(first and first.get('weight') == 'critical')
+
+
+def window_night(window, t):
+    """The night id (the window's start date, UTC) when `t` is inside the window, else None."""
+    hh, mm = map(int, window['start'].split(':'))
+    for back in (0, 1):
+        day = (t - datetime.timedelta(days=back)).date()
+        start = datetime.datetime(day.year, day.month, day.day, hh, mm, tzinfo=datetime.timezone.utc)
+        if start <= t < start + datetime.timedelta(hours=window['hours']):
+            return day.isoformat()
+    return None
+
+
+# --- GitHub and git ----------------------------------------------------------------------------------------------
+
+class GitHub:
+    """`gh api` calls. Every call has a time limit, so a hung call never holds the lock for good."""
+
+    def __init__(self, gh='gh'):
+        self.gh = gh
+
+    def api(self, path, method='GET', body=None, ok404=False):
+        argv = [self.gh, 'api', '-X', method, path, '-H', 'Accept: application/vnd.github+json']
+        if body is not None:
+            argv += ['--input', '-']
+        try:
+            done = subprocess.run(argv, input=json.dumps(body) if body is not None else None, capture_output=True,
+                                  text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            raise Problem(f'gh api {method} {path}: no answer in 120 s') from None
+        if done.returncode:
+            text = (done.stdout + done.stderr).strip()
+            if ok404 and ('HTTP 404' in text or '"Not Found"' in text):
+                return None
+            raise Problem(f'gh api {method} {path} failed: {text[:300]}')
+        return json.loads(done.stdout) if done.stdout.strip() else {}
+
+
+class Repo:
+    """A bare, blob-less clone in the cache: commits and changed paths with no API calls."""
+
+    def __init__(self, path, url):
+        self.path, self.url = path, url
+
+    def git(self, *args, check=True):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        done = subprocess.run(['git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential',
+                               '--git-dir', self.path, *args], capture_output=True, text=True, env=env, timeout=600)
+        if check and done.returncode:
+            raise Problem(f'git {" ".join(args[:3])} failed: {done.stderr.strip()[:300]}')
+        return done
+
+    def fetch(self, branch):
+        if not os.path.isdir(self.path):
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            subprocess.run(['git', 'init', '-q', '--bare', self.path], check=True, capture_output=True)
+            self.git('remote', 'add', 'origin', self.url)
+        self.git('fetch', '-q', '--filter=blob:none', 'origin', f'+refs/heads/{branch}:refs/heads/{branch}')
+
+    def has(self, sha):
+        return bool(sha) and self.git('cat-file', '-e', f'{sha}^{{commit}}', check=False).returncode == 0
+
+    def is_ancestor(self, a, b):
+        return self.has(a) and self.git('merge-base', '--is-ancestor', a, b, check=False).returncode == 0
+
+    def first_parent(self, base, target, since=None):
+        args = ['rev-list', '--first-parent', '--reverse']
+        if since:
+            args.append(f'--since={since}')
+        args.append(target if base is None else f'{base}..{target}')
+        return [x for x in self.git(*args).stdout.split() if x]
+
+    def commit(self, sha):
+        subject, author, when = self.git('log', '-1', '--format=%s%x00%an%x00%cI', sha).stdout.rstrip('\n').split('\0')
+        files = self.git('diff-tree', '--no-commit-id', '-r', '--name-only', '--no-renames', '-m', '--first-parent',
+                         '--root', sha).stdout.split('\n')
+        return {'sha': sha, 'subject': subject, 'author': author, 'when': when, 'files': [f for f in files if f]}
+
+
+# --- the audit ---------------------------------------------------------------------------------------------------
+
+def unit_of(c):
+    for pat in PR_SUBJECT:
+        m = pat.search(c['subject'])
+        if m:
+            return f'pr{m.group(1)}', int(m.group(1))
+    return f'c{c["sha"][:12]}', None
+
+
+def area_of(files, areas, depth=1):
+    """The first named area a file is in, else the folder (`depth` levels) most of the files are in."""
+    for name, globs in areas.items():
+        if any(matches(f, globs) for f in files):
+            return name
+    tops = ['/'.join(f.split('/')[:-1][:depth]) or '(root)' for f in files]
+    return max(sorted(set(tops)), key=tops.count) if tops else '(none)'
+
+
+def slug(text):
+    return re.sub(r'[^A-Za-z0-9]+', '-', text).strip('-').lower()[:24] or 'x'
+
+
+def make_groups(units, cfg):
+    """Groups of units, one lens run each: one per merged PR while that stays within `maxGroups`, else one per area
+    (critical and normal apart, so only critical groups get the second reviewer)."""
+    if len(units) <= cfg['maxGroups']:
+        return [{'key': u['key'], 'units': [u['key']], 'critical': u['critical'], 'area': u['area']} for u in units]
+    by = {}
+    for u in units:
+        by.setdefault((u['area'], u['critical']), []).append(u['key'])
+    while len(by) > cfg['maxGroups']:
+        # fold the two smallest groups of one weight into its "other" group; never a critical into a normal one
+        pair = None
+        for weight in (False, True):
+            same = sorted((k for k in by if k[1] == weight), key=lambda k: (len(by[k]), k))
+            if len(same) > 1 and (pair is None or len(by[same[0]]) + len(by[same[1]]) < pair[0]):
+                pair = (len(by[same[0]]) + len(by[same[1]]), same[0], same[1])
+        if pair is None:
+            break
+        merged = by.pop(pair[1]) + by.pop(pair[2])
+        by.setdefault(('other', pair[1][1]), []).extend(merged)
+    out = []
+    for (area, critical), members in by.items():
+        h = hashlib.sha256('\n'.join(sorted(members)).encode()).hexdigest()[:8]
+        out.append({'key': f'{slug(area)}{"-crit" if critical else ""}-{h}', 'units': sorted(members),
+                    'critical': critical, 'area': area})
+    return sorted(out, key=lambda g: g['key'])
+
+
+def parse_report(body, item_id):
+    """The lens report in `body` for `item_id`, or None: {'blocker': [...], 'major': [...], 'minor': [...],
+    'decision': [...], 'raw': {key: line}}. A report missing a blocker or major line is no report."""
+    lines = [re.sub(r'[`*]', '', x).strip().lstrip('-').strip() for x in body.replace('\r', '').split('\n')]
+    if f'item: {item_id}' not in lines:
+        return None
+    out, raw = {k: [] for k in REPORT_KEYS}, {}
+    for x in lines:
+        key, sep, value = x.partition(':')
+        key = key.strip().lower()
+        if sep and key in REPORT_KEYS and key not in raw:
+            value = value.strip()
+            raw[key] = value
+            if value.rstrip('.').lower() not in ('none', 'no', '-', ''):
+                out[key] = [v.strip() for v in value.split('; ') if v.strip()]
+    if 'blocker' not in raw or 'major' not in raw:
+        return None
+    out['raw'] = raw
+    return out
+
+
+class Audit:
+    def __init__(self, host, gh=None, now=None, out=sys.stdout, dry=False):
+        self.host, self.now, self.out, self.dry = host, now or now_utc(), out, dry
+        self.gh = gh or GitHub(host['gh'])
+        self.state_dir = expand(host['stateDir'])
+
+    def log(self, project, text):
+        line = f'{stamp(self.now)} {project}: {text}'
+        print(line, file=self.out)
+        if not self.dry:
+            os.makedirs(self.state_dir, exist_ok=True)
+            with open(os.path.join(self.state_dir, 'nightly-audit.log'), 'a') as f:
+                f.write(line + '\n')
+
+    # state: one file per project, written whole after every step
+    def state_path(self, p):
+        return os.path.join(self.state_dir, p['name'], 'state.json')
+
+    def load_state(self, p):
+        path = self.state_path(p)
+        empty = {'markers': {'lastAudited': None, 'lastPassed': None, 'lastDeployed': None}, 'units': {},
+                 'current': None, 'lastNight': None, 'repo': p['repo']}
+        try:
+            with open(path) as f:
+                st = json.load(f)
+            if not isinstance(st, dict) or not isinstance(st.get('markers'), dict) or st.get('repo') != p['repo']:
+                raise ValueError('not this tool\'s state for this repository')
+        except FileNotFoundError:
+            return empty
+        except (OSError, ValueError) as e:
+            # an old or torn state: set it aside and start from a full baseline (more review, never less)
+            aside = f'{path}.unreadable-{self.now.strftime("%Y%m%dT%H%M%SZ")}'
+            if not self.dry:
+                os.replace(path, aside)
+            self.log(p['name'], f'state unreadable ({e}); kept as {aside}; starting from a full baseline')
+            return empty
+        for k, v in empty.items():
+            st.setdefault(k, v)
+        return st
+
+    def save(self, p, st):
+        if not self.dry:
+            write_json(self.state_path(p), st)
+
+    def repo(self, p):
+        url = p.get('remote') or f'https://github.com/{p["repo"]}.git'
+        return Repo(os.path.join(expand(self.host['cacheDir']), p['repo'].replace('/', '--') + '.git'), url)
+
+    def project_config(self, p, sha):
+        path = p.get('config', '.github/nightly-audit.json')
+        got = self.gh.api(f'repos/{p["repo"]}/contents/{path}?ref={sha}', ok404=True)
+        if got is None:
+            return None
+        try:
+            raw = json.loads(base64.b64decode(got.get('content', '')).decode())
+        except ValueError as e:
+            raise Problem(f'{p["repo"]}:{path} at {sha[:7]} is not JSON: {e}') from None
+        cfg = check_project(raw, f'{p["repo"]}:{path}')
+        if cfg.get('criticalFrom'):
+            got = self.gh.api(f'repos/{p["repo"]}/contents/{cfg["criticalFrom"]}?ref={sha}', ok404=True)
+            try:
+                gate = json.loads(base64.b64decode((got or {}).get('content', '')).decode() or '{}')
+                cfg['rules'] = [r for r in (gate.get('review') or {}).get('rules') or [] if isinstance(r, dict)]
+            except ValueError as e:
+                raise Problem(f'{p["repo"]}:{cfg["criticalFrom"]} at {sha[:7]} is not JSON: {e}') from None
+            if not cfg['rules']:
+                raise Problem(f'{p["repo"]}:{cfg["criticalFrom"]} at {sha[:7]} has no review rules')
+        return cfg
+
+    def head(self, p, branch):
+        sha = (self.gh.api(f'repos/{p["repo"]}/branches/{branch}').get('commit') or {}).get('sha', '')
+        if not SHA.match(sha):
+            raise Problem(f'{p["repo"]} {branch}: no head commit')
+        return sha
+
+    # --- one tick of one project ---
+    def tick(self, p):
+        st = self.load_state(p)
+        cur = st['current']
+        window_cfg = cur['config'] if cur else None
+        if window_cfg is None:
+            # the window comes from the head's config, read again at most every 6 hours (no API calls in between)
+            seen = st.get('configSeen') or {}
+            if not seen.get('at') or now_utc(seen['at']) < self.now - datetime.timedelta(hours=6):
+                seen = {'at': stamp(self.now), 'config': self.project_config(p, self.head(p, p.get('branch', 'main')))}
+                st['configSeen'] = seen
+                self.save(p, st)
+                if seen['config'] is None:
+                    self.log(p['name'], f'off: {p["repo"]} has no {p.get("config", ".github/nightly-audit.json")}')
+            window_cfg = seen['config']
+            if window_cfg is None:
+                return
+        night = window_night(window_cfg['window'], self.now)
+        if night and night != st['lastNight'] and (cur is None or cur['night'] != night):
+            if cur is not None:
+                self.supersede(p, st, cur, night)
+            cur = self.start(p, st, night)
+            if cur is None:
+                return
+        if cur is not None and cur['state'] == 'open':
+            self.advance(p, st, cur)
+
+    def start(self, p, st, night):
+        head = self.head(p, p.get('branch', 'main'))
+        cfg = self.project_config(p, head)
+        st['lastNight'] = night
+        if cfg is None:
+            self.save(p, st)
+            self.log(p['name'], f'night {night}: off ({p["repo"]} has no nightly-audit config at {head[:7]})')
+            return None
+        m = st['markers']
+        repo = self.repo(p)
+        repo.fetch(cfg['branch'])                   # a cache, not state: `plan` fetches too
+        need_suites = bool(cfg['suites']) and m['lastPassed'] != head
+        need_lenses = m['lastAudited'] != head
+        cur = {'night': night, 'state': 'open', 'startedAt': stamp(self.now), 'target': head, 'config': cfg,
+               'base': None, 'baseline': False, 'issue': None, 'groups': [], 'suites': {}, 'suiteResult': None,
+               'work': [], 'decisions': [], 'minors': []}
+        if need_lenses:
+            base = m['lastAudited']
+            if not base or not repo.is_ancestor(base, head):
+                # empty or old history (no marker, or a marker main no longer contains): a full baseline
+                cur['baseline'] = True
+                why = 'no last audited commit' if not base else f'last audited {base[:7]} is not on {cfg["branch"]}'
+                self.log(p['name'], f'night {night}: full baseline ({why})')
+                base = None
+            cur['base'] = base
+            since = None
+            if base is None:
+                since = cfg.get('baselineSince') or stamp(self.now - datetime.timedelta(days=cfg['baselineDays']))
+            units = []
+            for sha in repo.first_parent(base, head, since):
+                c = repo.commit(sha)
+                key, pr = unit_of(c)
+                if st['units'].get(key, {}).get('reported'):
+                    continue            # a missed night's catch-up: reported already, never twice
+                if c['files'] and all(matches(f, cfg['ignorePaths']) for f in c['files']):
+                    continue
+                units.append({'key': key, 'pr': pr, 'sha': sha, 'subject': c['subject'][:200], 'files': c['files'],
+                              'critical': any(critical(f, cfg) for f in c['files']),
+                              'area': area_of(c['files'], cfg['areas'], cfg['areaDepth'])})
+            cur['units'] = {u['key']: u for u in units}
+            cur['groups'] = make_groups(units, cfg)
+        else:
+            cur['units'] = {}
+        cur['suitesNeeded'], cur['lensesNeeded'] = need_suites, need_lenses
+        if not need_suites and not cur['groups']:
+            cur['state'] = 'done'
+            if need_lenses:
+                m['lastAudited'] = head
+                st['units'] = {}
+            self.log(p['name'], f'night {night}: nothing to do at {head[:7]}')
+            self.archive(p, st, cur)
+            st['current'] = None
+            self.save(p, st)
+            return None
+        st['current'] = cur
+        self.save(p, st)
+        self.log(p['name'], f'night {night}: target {head[:7]}, {len(cur["units"])} change(s) in '
+                            f'{len(cur["groups"])} lens group(s), suites {"yes" if need_suites else "no (passed)"}')
+        return cur
+
+    def supersede(self, p, st, cur, night):
+        """A night that did not finish before the next one starts: its markers never moved; the next night covers
+        what it did not finish (reported units stay reported)."""
+        cur['state'] = 'superseded'
+        if cur.get('issue') and not self.dry:
+            self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}/comments', 'POST',
+                        {'body': f'Not finished before night {night}: that night covers what is left here.'})
+        self.archive(p, st, cur)
+        st['current'] = None
+        self.save(p, st)
+        self.log(p['name'], f'night {cur["night"]}: superseded by {night}')
+
+    def archive(self, p, st, cur):
+        if not self.dry:
+            write_json(os.path.join(self.state_dir, p['name'], 'nights', f'{cur["night"]}.json'), cur)
+
+    def advance(self, p, st, cur):
+        if cur['issue'] is None:
+            cur['issue'] = self.ensure_issue(p, cur)
+            self.save(p, st)
+        if cur['suitesNeeded'] and cur['suiteResult'] is None:
+            self.suites(p, st, cur)
+        self.queue_lenses(p, st, cur)
+        self.collect(p, st, cur)
+        groups_done = all(g.get('done') for g in cur['groups'])
+        if (not cur['suitesNeeded'] or cur['suiteResult'] is not None) and groups_done:
+            self.finish(p, st, cur)
+
+    # --- the night's report issue ---
+    def token(self, p, cur):
+        return f'<!-- nightly-audit: {p["name"]} {cur["night"]} -->'
+
+    def ensure_issue(self, p, cur):
+        token = self.token(p, cur)
+        for i in self.gh.api(f'repos/{p["repo"]}/issues?labels={LABEL}&state=all&per_page=50') or []:
+            if token in (i.get('body') or ''):
+                return i['number']           # made by a run that stopped before it wrote the number down
+        if self.dry:
+            return 0
+        self.ensure_label(p, LABEL, 'Nightly audit of what the fast lane merged')
+        rng = f'{cur["base"][:7] if cur["base"] else "baseline"}..{cur["target"][:7]}'
+        lines = [token, f'Nightly audit of `{p["repo"]}` {cur["config"]["branch"]}, night {cur["night"]}: {rng}.',
+                 '', f'Target: {cur["target"]}' + (' (full baseline: no usable last audited commit)' if cur['baseline'] else ''),
+                 '', 'Changes reviewed (one lens group each; critical ones get two independent reviewers):']
+        for g in cur['groups']:
+            names = ', '.join(f'#{cur["units"][k]["pr"]}' if cur['units'][k]['pr'] else cur['units'][k]['sha'][:7]
+                              for k in g['units'])
+            lines.append(f'- `{g["key"]}` {"critical" if g["critical"] else "normal"}: {names}')
+        if cur['suitesNeeded']:
+            lines.append('')
+            lines.append('Full suites: ' + ', '.join(s['workflow'] for s in cur['config']['suites']))
+        lines += ['', 'Lens reports are posted below as comments; the tool turns findings into fix writers or '
+                      'decision issues and closes this issue when the night is clean.']
+        title = f'Nightly audit {cur["night"]}: {rng}'
+        got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST', {'title': title, 'body': '\n'.join(lines),
+                                                                 'labels': [LABEL]})
+        self.log(p['name'], f'night {cur["night"]}: report issue #{got["number"]}')
+        return got['number']
+
+    def ensure_label(self, p, name, description):
+        if self.gh.api(f'repos/{p["repo"]}/labels/{name.replace(":", "%3A")}', ok404=True) is None:
+            self.gh.api(f'repos/{p["repo"]}/labels', 'POST', {'name': name, 'color': '5319e7',
+                                                              'description': description})
+
+    # --- full suites ---
+    def suites(self, p, st, cur):
+        results = [self.suite(p, st, cur, s) for s in cur['config']['suites']]
+        self.save(p, st)
+        if any(r[0] == 'running' for r in results):
+            return
+        if any(r[0] == 'failure' for r in results):
+            cur['suiteResult'] = 'failed'
+            self.queue_red(p, st, cur, [r[1] for r in results if r[0] == 'failure'])
+        elif any(r[0] == 'stopped' for r in results):
+            cur['suiteResult'] = 'stopped'
+        else:
+            tested = {r[2] for r in results}
+            cur['suiteResult'] = 'passed' if len(tested) == 1 else 'stopped'
+            cur['passedSha'] = tested.pop() if len(tested) == 1 else None
+        self.save(p, st)
+        self.log(p['name'], f'night {cur["night"]}: suites {cur["suiteResult"]}')
+
+    def suite(self, p, st, cur, s):
+        """('running' | 'success' | 'failure' | 'stopped', workflow, tested sha) of one suite, starting it when needed."""
+        target, wf = cur['target'], s['workflow']
+        rec = cur['suites'].setdefault(wf, {'attempts': 0, 'runId': None, 'dispatchedAt': None})
+        for _ in range(2):                  # a stopped run is started again in the same step
+            if rec['runId'] is None:
+                run = self.find_run(p, cur, s, rec)
+                if run is None:
+                    if rec['attempts'] >= cur['config']['maxAttempts']:
+                        return 'stopped', wf, None
+                    if self.dry:
+                        self.log(p['name'], f'would start {wf} on {target[:7]}')
+                        return 'running', wf, None
+                    rec['dispatchedAt'] = stamp(self.now)
+                    rec['attempts'] += 1
+                    self.save(p, st)                    # written before the call: a stop here finds the run later
+                    got = self.dispatch(p, cur, s)
+                    if got:
+                        rec['runId'] = got
+                    self.save(p, st)
+                    self.log(p['name'], f'night {cur["night"]}: started {wf} on {target[:7]} (try {rec["attempts"]})')
+                    return 'running', wf, None
+                rec['runId'] = run['id']
+                self.save(p, st)
+            run = self.gh.api(f'repos/{p["repo"]}/actions/runs/{rec["runId"]}')
+            rec['url'] = run.get('html_url')
+            tested = target if self.pins_sha(s) else run.get('head_sha')
+            rec['tested'] = tested
+            if run.get('status') != 'completed':
+                return 'running', wf, None
+            if run.get('conclusion') == 'success':
+                return 'success', wf, tested
+            if run.get('conclusion') in ('cancelled', 'skipped', 'stale', None):
+                # stopped, not failed: start it again (up to maxAttempts), never count it as a pass
+                rec['runId'] = None
+                rec.setdefault('stopped', []).append(run.get('html_url'))
+                self.save(p, st)
+                continue
+            rec['conclusion'] = run.get('conclusion')
+            return 'failure', wf, tested
+        return 'running', wf, None
+
+    @staticmethod
+    def pins_sha(suite):
+        return any('{sha}' in str(v) for v in (suite.get('inputs') or {}).values())
+
+    def find_run(self, p, cur, suite, rec):
+        """A run that already tests the target: the project's own nightly, a push run, or the one a stopped tick
+        started (dispatched but not written down). Cancelled runs do not count."""
+        wf, target = suite['workflow'], cur['target']
+        q = f'repos/{p["repo"]}/actions/workflows/{wf}/runs?branch={cur["config"]["branch"]}&per_page=30'
+        runs = (self.gh.api(q, ok404=True) or {}).get('workflow_runs', [])
+        for r in runs:
+            if r.get('conclusion') in ('cancelled', 'skipped', 'stale'):
+                continue
+            if r.get('event') not in ('push', 'schedule', 'workflow_dispatch'):
+                continue
+            mine = rec['dispatchedAt'] and r.get('event') == 'workflow_dispatch' and \
+                r.get('created_at', '') >= stamp(now_utc(rec['dispatchedAt']) - datetime.timedelta(minutes=2))
+            same = r.get('head_sha') == target and not self.pins_sha(suite)
+            if mine or same:
+                return r
+        return None
+
+    def dispatch(self, p, cur, suite):
+        inputs = {k: str(v).replace('{sha}', cur['target']) for k, v in (suite.get('inputs') or {}).items()}
+        path = f'repos/{p["repo"]}/actions/workflows/{suite["workflow"]}/dispatches'
+        body = {'ref': cur['config']['branch'], 'inputs': inputs, 'return_run_details': True}
+        try:
+            got = self.gh.api(path, 'POST', body)
+        except Problem as e:
+            if 'return_run_details' not in str(e):
+                raise
+            body.pop('return_run_details')          # an API without run details: the next tick finds the run
+            got = self.gh.api(path, 'POST', body)
+        return (got or {}).get('workflow_run_id')
+
+    # --- lenses ---
+    def item_ids(self, p, cur, g):
+        base = f'na-{p["name"]}-{cur["night"].replace("-", "")}-{g["key"]}'
+        return [base + '-a'] + ([base + '-b'] if g['critical'] else [])
+
+    def queue_lenses(self, p, st, cur):
+        for g in cur['groups']:
+            if g.get('queued'):
+                continue
+            ids = self.item_ids(p, cur, g)
+            for seat, iid in enumerate(ids):
+                brief = self.lens_brief(p, cur, g, iid, seat)
+                path = os.path.join(self.state_dir, p['name'], 'briefs', f'{iid}.md')
+                if not self.dry:
+                    write_text(path, brief)
+                lens = cur['config']['lens']
+                item = {'id': iid, 'title': f'Nightly audit lens {p["name"]} {g["key"]}'[:120], 'kind': 'lens',
+                        'brief': path, 'priority': lens.get('priority', 3), 'role': 'review'}
+                if seat == 0:
+                    item.update(model='claude-opus-5-5', effort='high')
+                else:
+                    item['jobKind'] = cur['config']['secondSeatJobKind']
+                item.update(p.get('item', {}))
+                self.add_item(p, item)
+            g['queued'] = True
+            g['items'] = ids
+            self.save(p, st)
+
+    def add_item(self, p, item):
+        if self.dry:
+            self.log(p['name'], f'would queue {item["id"]}')
+            return
+        fd, path = tempfile.mkstemp(prefix='item-', suffix='.json')
+        with os.fdopen(fd, 'w') as f:
+            json.dump(item, f)
+        try:
+            done = subprocess.run([expand(x) if x.startswith('~') else x for x in self.host['slotFiller']]
+                                  + ['--json', 'add', path], capture_output=True, text=True, timeout=600)
+        finally:
+            os.unlink(path)
+        try:
+            ans = json.loads(done.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            ans = {'state': 'refused', 'why': (done.stderr or done.stdout).strip()[:300]}
+        if done.returncode != 0 or ans.get('state') == 'refused':
+            raise Problem(f'slot-filler refused {item["id"]}: {ans.get("why") or done.stderr.strip()[:300]}')
+        self.log(p['name'], f'queued {item["id"]} ({ans.get("state")})')
+
+    def lens_brief(self, p, cur, g, iid, seat):
+        repo, cfg = p['repo'], cur['config']
+        out = [f'# Nightly audit lens: {repo}, night {cur["night"]}, group {g["key"]}', '',
+               'You are one independent, read-only reviewer (a lens) of the nightly audit. The changes below landed on '
+               f'`{cfg["branch"]}` through the fast lane without a review before the merge; you review them now. Do '
+               'not change code, push, open pull requests or start agents. Another reviewer may read the same '
+               'changes: do not look for or read other reports.', '',
+               f'- Repository: https://github.com/{repo}' + (f' (a checkout on this machine: {p["checkout"]}; fetch '
+                                                             'it, do not edit it)' if p.get('checkout') else ''),
+               f'- Read at: {cur["target"]} (the main head of this audit)',
+               f'- Weight: {"critical (data, security, merge path, deploy or updater paths): a second reviewer reads it too" if g["critical"] else "normal"}',
+               f'- Report issue: https://github.com/{repo}/issues/{cur["issue"]}', '', '## Changes', '']
+        for k in g['units']:
+            u = cur['units'][k]
+            how = f'`gh pr diff {u["pr"]} -R {repo}` or `git show {u["sha"]}`' if u['pr'] else f'`git show {u["sha"]}`'
+            name = f'PR #{u["pr"]}' if u['pr'] else f'commit {u["sha"][:12]}'
+            out.append(f'- {name} "{u["subject"]}", merged as {u["sha"]}, {len(u["files"])} file(s): {how}')
+            for f in u['files'][:15]:
+                out.append(f'  - {f}')
+            if len(u['files']) > 15:
+                out.append(f'  - ... and {len(u["files"]) - 15} more')
+        out += ['', '## How', '',
+                '- Read the surrounding code, not only the diff, at the commit above.',
+                f'- Follow the fork review skill ({SKILL_URL}): the state question, the lens prompt, root causes.']
+        if cfg.get('lensPrompt'):
+            out.append(f'- Also apply this project\'s lens prompt: `{cfg["lensPrompt"]}` in the repository.')
+        out += [f'- The state question, answered on the `state:` line: {STATE_QUESTION}',
+                '- Report only what you can point at (`file:line`) and explain: data loss, security, wrong behaviour, '
+                'broken merge, deploy or update paths, missing or weakened tests.', '',
+                '## Report (required)', '',
+                f'Post exactly one NEW comment on issue #{cur["issue"]} (`gh issue comment {cur["issue"]} -R {repo} '
+                '--body-file FILE`) and never edit it. Its lines, in this order:', '', '```',
+                f'lens: nightly-{"ab"[seat]} · reviewer: <model and effort> · read at: {cur["target"]}',
+                f'item: {iid}', 'covered: <what you read>', 'checks: <what you ran or tried>',
+                'state: <the answer to the state question>', 'blocker: none', 'major: none', 'minor: none',
+                'decision: none', '```', '',
+                'Each finding replaces `none`: `<file:line> <what is wrong> -> <the fix>`, findings on one line split '
+                'by "; ". `decision:` is only for what needs the owner\'s choice (direction, cost, accepting a risk); '
+                'everything else goes on blocker/major/minor and is fixed automatically.',
+                'Your final message: the comment URL and how many findings of each kind.']
+        return '\n'.join(out) + '\n'
+
+    def collect(self, p, st, cur):
+        waiting = {iid: g for g in cur['groups'] if g.get('queued') and not g.get('done') for iid in g['items']}
+        if not waiting or not cur['issue']:     # issue 0: a plan, which makes no issue
+            return
+        comments, page = [], 1
+        while True:
+            got = self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}/comments?per_page=100&page={page}') or []
+            comments += got
+            if len(got) < 100 or page >= 10:
+                break
+            page += 1
+        for g in {id(g): g for g in waiting.values()}.values():
+            reports = g.setdefault('reports', {})
+            for iid in g['items']:
+                if iid in reports:
+                    continue
+                for c in comments:
+                    r = parse_report(c.get('body') or '', iid)
+                    if r:
+                        r['url'] = c.get('html_url')
+                        reports[iid] = r
+                        self.log(p['name'], f'report {iid}: ' + ', '.join(f'{len(r[k])} {k}' for k in REPORT_KEYS))
+                        break
+            if all(i in reports for i in g['items']):
+                self.work_from(p, st, cur, g)
+                g['done'] = True
+                for k in g['units']:
+                    st['units'][k] = {'reported': True, 'night': cur['night']}
+                self.save(p, st)
+
+    def work_from(self, p, st, cur, g):
+        """Findings become work: one fix writer per report with a blocker or major (its minors too), one decision
+        issue per report with a decision line, minors of clean reports into the night's minors writer."""
+        for iid, r in sorted(g['reports'].items()):
+            if r['blocker'] or r['major']:
+                wid = f'{iid}-fix'
+                self.queue_writer(p, st, cur, wid, f'Nightly audit fix {p["name"]} {g["key"]}',
+                                  self.fix_brief(p, cur, g, iid, r))
+            elif r['minor'] and not any(x['item'] == iid for x in cur['minors']):
+                cur['minors'].append({'item': iid, 'url': r.get('url'), 'minor': r['minor']})
+            if r['decision'] and iid not in cur['decisions']:
+                self.decision_issue(p, cur, g, iid, r)
+                cur['decisions'].append(iid)
+            self.save(p, st)
+
+    def queue_writer(self, p, st, cur, wid, title, brief):
+        if wid in cur['work']:
+            return
+        path = os.path.join(self.state_dir, p['name'], 'briefs', f'{wid}.md')
+        if not self.dry:
+            write_text(path, brief)
+        w = cur['config']['writer']
+        item = {'id': wid, 'title': title[:120], 'kind': 'writer', 'brief': path, 'priority': w.get('priority', 5),
+                'model': 'claude-opus-5-5', 'effort': 'high'}
+        if w.get('capacityMb'):
+            item['capacityMb'] = w['capacityMb']
+        item.update(p.get('item', {}))
+        self.add_item(p, item)
+        cur['work'].append(wid)
+        self.save(p, st)
+
+    def writer_rules(self, p, cur):
+        return ['## How', '',
+                f'- Work in {p["repo"]} by its own AGENTS.md (its start, commit and pull request flow, its fast lane).'
+                + (f' Its checkout on this machine: {p["checkout"]}.' if p.get('checkout') else ''),
+                '- Check each finding first. Fix the root cause; a failing test first where one can show it; run only '
+                'the touched tests.',
+                '- One pull request for this brief. Its body links the report and says `Nightly audit fix`. It lands '
+                'through the fast lane once its checks pass.',
+                '- A finding that is wrong: say why in one comment on the report issue, change nothing for it.',
+                f'- Something only the owner can decide: an issue labelled `{DECISION_LABEL}`, recommendation first.',
+                '- Final result: PR URL, head SHA, checks state.']
+
+    def fix_brief(self, p, cur, g, iid, r):
+        out = [f'# Nightly audit fix: {p["repo"]}, {g["key"]}', '',
+               f'A nightly audit lens found problems in changes merged to `{cur["config"]["branch"]}`. Report: '
+               f'{r.get("url")} (issue #{cur["issue"]}, lens item `{iid}`).', '', '## Findings (as reported)', '']
+        for k in ('blocker', 'major', 'minor'):
+            out.append(f'- {k}: {r["raw"].get(k, "none")}')
+        out += ['', '## The changes', '']
+        for k in g['units']:
+            u = cur['units'][k]
+            out.append(f'- {"PR #" + str(u["pr"]) if u["pr"] else "commit " + u["sha"][:12]} "{u["subject"]}" ({u["sha"]})')
+        return '\n'.join(out + [''] + self.writer_rules(p, cur)) + '\n'
+
+    def decision_issue(self, p, cur, g, iid, r):
+        token = f'<!-- nightly-audit-decision: {iid} -->'
+        for i in self.gh.api(f'repos/{p["repo"]}/issues?labels={LABEL}&state=all&per_page=100') or []:
+            if token in (i.get('body') or ''):
+                return
+        if self.dry:
+            return
+        self.ensure_label(p, DECISION_LABEL, 'Needs a decision from the owner')
+        body = '\n'.join([token, f'The nightly audit (issue #{cur["issue"]}, {r.get("url")}) found something that '
+                                 'needs a decision:', '', *[f'- {d}' for d in r['decision']], '',
+                          'Recommendation and detail: the lens report linked above.'])
+        got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST',
+                          {'title': f'Nightly audit: {r["decision"][0][:80]}', 'body': body,
+                           'labels': [LABEL, DECISION_LABEL]})
+        self.log(p['name'], f'decision issue #{got["number"]} from {iid}')
+
+    def queue_red(self, p, st, cur, failing):
+        wid = f'na-red-{p["name"]}-{cur["target"][:12]}'
+        last = st['markers']['lastPassed']
+        out = [f'# Nightly audit: full suites red on {p["repo"]} {cur["target"][:12]}', '',
+               f'The nightly full suites failed on {cur["target"]} (report: issue #{cur["issue"]}).', '']
+        for wf in failing:
+            rec = cur['suites'][wf]
+            out.append(f'- {wf}: {rec.get("conclusion")} {rec.get("url")}')
+        out += ['', f'Last passed commit: {last or "none known (no earlier pass recorded)"}. The first bad change is '
+                    f'in {(last[:12] + "..") if last else ""}{cur["target"][:12]} on `{cur["config"]["branch"]}`.', '',
+                '- Read the failing jobs, reproduce once, find the first bad change (bisect over first-parent commits '
+                'only when the log does not say).',
+                '- Fix forward; never revert a migration or touch stored data without a backup.', '']
+        self.queue_writer(p, st, cur, wid, f'Nightly suites red {p["name"]} {cur["target"][:7]}',
+                          '\n'.join(out + self.writer_rules(p, cur)) + '\n')
+
+    # --- the end of a night ---
+    def finish(self, p, st, cur):
+        m = st['markers']
+        if cur['minors'] and f'na-{p["name"]}-{cur["night"].replace("-", "")}-minors' not in cur['work']:
+            wid = f'na-{p["name"]}-{cur["night"].replace("-", "")}-minors'
+            out = [f'# Nightly audit minors: {p["repo"]}, night {cur["night"]}', '',
+                   f'Small findings of clean lens reports (issue #{cur["issue"]}). Fix them in one pull request.', '']
+            for x in cur['minors']:
+                out.append(f'- {x["url"]}: ' + '; '.join(x['minor']))
+            self.queue_writer(p, st, cur, wid, f'Nightly audit minors {p["name"]} {cur["night"]}',
+                              '\n'.join(out + [''] + self.writer_rules(p, cur)) + '\n')
+        if cur['lensesNeeded']:
+            m['lastAudited'] = cur['target']
+            st['units'] = {}
+        if cur['suiteResult'] == 'passed':
+            m['lastPassed'] = cur['passedSha']
+        dep = cur['config'].get('deployed')
+        if dep and dep.get('workflow'):
+            q = (f'repos/{p["repo"]}/actions/workflows/{dep["workflow"]}/runs?branch={cur["config"]["branch"]}'
+                 '&status=success&per_page=1')
+            runs = (self.gh.api(q, ok404=True) or {}).get('workflow_runs', [])
+            if runs and SHA.match(runs[0].get('head_sha', '')):
+                m['lastDeployed'] = runs[0]['head_sha']
+        cur['state'] = 'done'
+        cur['finishedAt'] = stamp(self.now)
+        clean = cur['suiteResult'] in (None, 'passed') and not cur['work'] and not cur['decisions']
+        summary = [f'Night {cur["night"]} done at {cur["finishedAt"]}.',
+                   f'- suites: {cur["suiteResult"] or "not needed (passed before)"}',
+                   f'- lens groups: {len(cur["groups"])}, work queued: {", ".join(cur["work"]) or "none"}',
+                   f'- markers: last audited {(m["lastAudited"] or "-")[:12]}, last passed {(m["lastPassed"] or "-")[:12]},'
+                   f' last deployed {(m["lastDeployed"] or "-")[:12]}']
+        if not self.dry:
+            self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}/comments', 'POST', {'body': '\n'.join(summary)})
+            if clean:
+                self.close_earlier(p, cur)
+        self.archive(p, st, cur)
+        st['current'] = None
+        self.save(p, st)
+        self.log(p['name'], f'night {cur["night"]} done: ' + '; '.join(summary[1:]))
+
+    def close_earlier(self, p, cur):
+        """A clean night closes its own report and the earlier ones that were left open (red or with findings): the
+        main head of this night passed and every change before it was reviewed."""
+        for i in self.gh.api(f'repos/{p["repo"]}/issues?labels={LABEL}&state=open&per_page=100') or []:
+            body = i.get('body') or ''
+            if '<!-- nightly-audit: ' + p['name'] + ' ' not in body:
+                continue
+            if i['number'] != cur['issue']:
+                self.gh.api(f'repos/{p["repo"]}/issues/{i["number"]}/comments', 'POST',
+                            {'body': f'Clean at {cur["target"][:12]} (night {cur["night"]}, #{cur["issue"]}).'})
+            self.gh.api(f'repos/{p["repo"]}/issues/{i["number"]}', 'PATCH', {'state': 'closed'})
+
+    def status(self, p):
+        st = self.load_state(p)
+        m, cur = st['markers'], st['current']
+        line = (f'{p["name"]} ({p["repo"]}): last audited {(m["lastAudited"] or "-")[:12]}, last passed '
+                f'{(m["lastPassed"] or "-")[:12]}, last deployed {(m["lastDeployed"] or "-")[:12]}; last night '
+                f'{st["lastNight"] or "-"}')
+        if cur:
+            done = sum(1 for g in cur['groups'] if g.get('done'))
+            line += (f'; night {cur["night"]} open: {done}/{len(cur["groups"])} lens groups reported, suites '
+                     f'{cur["suiteResult"] or ("running" if cur["suitesNeeded"] else "not needed")}, issue #{cur["issue"]}')
+        print(line, file=self.out)
+
+
+def main(argv, out=sys.stdout, err=sys.stderr, gh=None):
+    ap = argparse.ArgumentParser(prog='nightly-audit')
+    ap.add_argument('command', choices=('run', 'plan', 'status'))
+    ap.add_argument('--config', default=os.environ.get('NIGHTLY_AUDIT_CONFIG', '~/.config/nightly-audit/config.json'))
+    ap.add_argument('--project')
+    ap.add_argument('--now')
+    a = ap.parse_args(argv)
+    try:
+        host = load_host(expand(a.config))
+        audit = Audit(host, gh=gh, now=now_utc(a.now), out=out, dry=a.command == 'plan')
+    except (Problem, ValueError) as e:
+        print(f'nightly-audit: {e}', file=err)
+        return 2
+    projects = [p for p in host['projects'] if not a.project or p['name'] == a.project]
+    if a.project and not projects:
+        print(f'nightly-audit: no project {a.project} in the config', file=err)
+        return 2
+    if a.command == 'status':
+        for p in projects:
+            audit.status(p)
+        return 0
+    lock = None
+    if a.command == 'run':
+        os.makedirs(audit.state_dir, exist_ok=True)
+        lock = open(os.path.join(audit.state_dir, 'run.lock'), 'w')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            print('nightly-audit: another run holds the lock', file=out)
+            return 0
+    bad = 0
+    try:
+        for p in projects:
+            try:
+                audit.tick(p)
+            except (Problem, subprocess.SubprocessError, OSError) as e:
+                bad = 1
+                audit.log(p['name'], f'stopped: {e} (nothing advanced; the next tick goes on from here)')
+    finally:
+        if lock:
+            lock.close()
+    return bad
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

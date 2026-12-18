@@ -1,0 +1,321 @@
+"""nightly-audit: whole nights against a stand-in GitHub, a real git repository and a stand-in slot filler. Each test is
+one behaviour the state question asks about: run again, stop half-way, old or empty state.
+
+  python3 -I -B fork-kit/nightly-audit/tests/audit.test.py
+"""
+import base64, contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load(name, file):
+    loader = SourceFileLoader(name, os.path.join(KIT, 'bin', file))
+    mod = module_from_spec(spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+na = load('nightly_audit', 'nightly-audit')
+installer = load('nightly_audit_install', 'nightly-audit-user-install')
+REPO = 'o/demo'
+FILLER = r'''
+import json, os, sys
+if sys.argv[1:3] != ['--json', 'add']:     # the real slot filler takes its options before the command
+    sys.exit(2)
+item = json.load(open(sys.argv[-1]))
+queue = os.environ['NA_TEST_QUEUE']
+refuse = os.path.join(queue, '..', 'refuse')
+if os.path.exists(refuse) and open(refuse).read().strip() == item['id']:
+    print(json.dumps({'id': item['id'], 'state': 'refused', 'why': 'test refusal'}))
+    sys.exit(3)
+path = os.path.join(queue, item['id'] + '.json')
+state = 'queued' if not os.path.exists(path) else 'already'
+if state == 'queued':
+    json.dump(item, open(path, 'w'))
+print(json.dumps({'id': item['id'], 'state': state}))
+'''
+
+
+class FakeGitHub:
+    """The GitHub API calls the tool makes, kept in memory."""
+
+    def __init__(self, config):
+        self.config, self.head, self.now = config, None, None
+        self.issues, self.comments, self.labels, self.runs = [], {}, set(), []
+        self.run_details, self.calls = True, []
+        self.files = {'.github/gate.json': {'review': {'rules': [  # the merge gate's rules: db/** needs two reviewers
+            {'name': 'db', 'weight': 'critical', 'paths': ['db/**'], 'except_rules': ['db-notes']},
+            {'name': 'db-notes', 'weight': 'light', 'paths': ['db/**/*.md']},
+            {'name': 'code', 'weight': 'normal', 'paths': ['**']}]}}}
+
+    def run_for(self, wf, sha, conclusion=None, event='workflow_dispatch'):
+        run = {'id': 100 + len(self.runs), 'wf': wf, 'head_sha': sha, 'event': event, 'created_at': self.now,
+               'status': 'completed' if conclusion else 'queued', 'conclusion': conclusion,
+               'html_url': f'https://example.invalid/run/{100 + len(self.runs)}'}
+        self.runs.append(run)
+        return run
+
+    def finish_runs(self, conclusion):
+        for r in self.runs:
+            if r['status'] != 'completed':
+                r.update(status='completed', conclusion=conclusion)
+
+    def api(self, path, method='GET', body=None, ok404=False):
+        self.calls.append((method, path))
+        route, _, query = path.partition('?')
+        q = dict(x.split('=', 1) for x in query.split('&') if x)
+        parts = route.split('/')[3:]
+        if parts == ['branches', 'main']:
+            return {'commit': {'sha': self.head}}
+        if parts[0] == 'contents':
+            got = self.config if '/'.join(parts[1:]) == '.github/nightly-audit.json' else self.files.get('/'.join(parts[1:]))
+            return None if got is None else {'content': base64.b64encode(json.dumps(got).encode()).decode()}
+        if parts == ['issues'] and method == 'GET':
+            want = q.get('state', 'open')
+            return [dict(i) for i in reversed(self.issues) if q.get('labels', '') in i['labels'] or not q.get('labels')
+                    if want == 'all' or i['state'] == want]
+        if parts == ['issues']:
+            i = dict(body, number=len(self.issues) + 1, state='open')
+            self.issues.append(i)
+            return i
+        if parts[0] == 'issues' and parts[-1] == 'comments':
+            got = self.comments.setdefault(int(parts[1]), [])
+            if method == 'POST':
+                got.append({'body': body['body'], 'html_url': f'https://example.invalid/c/{len(got)}'})
+                return got[-1]
+            return got
+        if parts[0] == 'issues' and method == 'PATCH':
+            self.issues[int(parts[1]) - 1].update(body)
+            return {}
+        if parts[0] == 'labels':
+            if method == 'POST':
+                self.labels.add(body['name'])
+                return {}
+            return {} if parts[1].replace('%3A', ':') in self.labels else None
+        if parts[:2] == ['actions', 'workflows'] and parts[-1] == 'runs':
+            runs = [r for r in reversed(self.runs) if r['wf'] == parts[2]]
+            if q.get('status') == 'success':
+                runs = [r for r in runs if r['conclusion'] == 'success']
+            return {'workflow_runs': runs}
+        if parts[:2] == ['actions', 'workflows'] and parts[-1] == 'dispatches':
+            run = self.run_for(parts[2], self.head)
+            run['inputs'] = body['inputs']
+            return {'workflow_run_id': run['id']} if self.run_details else {}
+        if parts[:2] == ['actions', 'runs']:
+            return next(r for r in self.runs if r['id'] == int(parts[2]))
+        raise AssertionError(f'unexpected call {method} {path}')
+
+
+class Night(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='nightly-audit-test-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.git_dir = os.path.join(self.tmp, 'remote')
+        self.git('init', '-q', '-b', 'main', self.git_dir, cwd=self.tmp)
+        self.queue = os.path.join(self.tmp, 'filler', 'queue')
+        os.makedirs(self.queue)
+        os.environ['NA_TEST_QUEUE'] = self.queue
+        filler = os.path.join(self.tmp, 'filler.py')
+        with open(filler, 'w') as f:
+            f.write(FILLER)
+        self.host = os.path.join(self.tmp, 'host.json')
+        with open(self.host, 'w') as f:
+            json.dump({'version': 1, 'stateDir': os.path.join(self.tmp, 'state'), 'cacheDir': os.path.join(self.tmp, 'cache'),
+                       'slotFiller': [sys.executable, '-I', filler],
+                       'projects': [{'name': 'demo', 'repo': REPO, 'remote': self.git_dir, 'item': {'repo': REPO}}]}, f)
+        self.gh = FakeGitHub({'version': 1, 'window': {'start': '01:00', 'hours': 4}, 'baselineSince': '2000-01-01',
+                              'suites': [{'workflow': 'ci.yml', 'inputs': {'ref': '{sha}'}}],
+                              'deployed': {'workflow': 'deploy.yml'}, 'criticalFrom': '.github/gate.json',
+                              'ignorePaths': ['docs/**']})
+        self.state_file = os.path.join(self.tmp, 'state', 'demo', 'state.json')
+
+    def git(self, *args, cwd=None):
+        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@example.invalid')
+        return subprocess.run(['git', *args], cwd=cwd or self.git_dir, check=True, capture_output=True, text=True,
+                              env=env).stdout.strip()
+
+    def commit(self, path, subject):
+        full = os.path.join(self.git_dir, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, 'a') as f:
+            f.write(subject + '\n')
+        self.git('add', path)
+        self.git('commit', '-q', '-m', subject)
+        self.gh.head = self.git('rev-parse', 'HEAD')
+        return self.gh.head
+
+    def tick(self, when='2026-12-19T01:05:00Z', want=0):
+        self.gh.now = when
+        out = io.StringIO()
+        code = na.main(['run', '--config', self.host, '--now', when], out=out, err=out, gh=self.gh)
+        self.assertEqual(code, want, out.getvalue())
+        return out.getvalue()
+
+    def state(self):
+        with open(self.state_file) as f:
+            return json.load(f)
+
+    def queued(self):
+        return sorted(x[:-5] for x in os.listdir(self.queue))
+
+    def report(self, item, blocker='none', major='none', minor='none', decision='none'):
+        issue = self.state()['current']['issue']
+        self.gh.comments.setdefault(issue, []).append({'html_url': f'https://example.invalid/r/{item}', 'body': (
+            f'lens: nightly-a · reviewer: opus high\n**item:** `{item}`\ncovered: all\nchecks: read\nstate: ok\n'
+            f'blocker: {blocker}\nmajor: {major}\nminor: {minor}\ndecision: {decision}\n')})
+
+    def test_a_night_reviews_tests_and_turns_findings_into_work_once(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.commit('db/s.sql', 'Change the schema (#2)')
+        self.commit('db/notes/n.md', 'Schema notes (#5)')
+        head = self.commit('docs/x.md', 'Docs (#3)')
+        self.gh.run_for('deploy.yml', head, 'success', event='push')
+        for _ in range(2):          # run again: the same night, the same issue, items and dispatch
+            self.tick()
+        lens = ['na-demo-20261219-pr1-a', 'na-demo-20261219-pr2-a', 'na-demo-20261219-pr2-b', 'na-demo-20261219-pr5-a']
+        self.assertEqual(self.queued(), lens)
+        with open(os.path.join(self.queue, lens[2] + '.json')) as f:
+            second = json.load(f)
+        self.assertEqual((second['jobKind'], second.get('model'), second['repo']), ('audit-second', None, REPO))
+        self.assertEqual(len(self.gh.issues), 1)
+        dispatched = [r for r in self.gh.runs if r['wf'] == 'ci.yml']
+        self.assertEqual([r['inputs'] for r in dispatched], [{'ref': head}])
+        self.gh.finish_runs('success')
+        self.report(lens[0], major='app/a.py:1 wrong -> right')
+        self.report(lens[1], minor='db/s.sql:1 name', decision='keep the old column?')
+        self.tick('2026-12-19T02:00:00Z')
+        self.assertIsNotNone(self.state()['current'], 'one report is missing: the night stays open')
+        self.report(lens[2])
+        self.report(lens[3])
+        for _ in range(2):
+            self.tick('2026-12-19T06:30:00Z')       # after the window: still collects and finishes
+        st = self.state()
+        self.assertEqual(st['markers'], {'lastAudited': head, 'lastPassed': head, 'lastDeployed': head})
+        self.assertIsNone(st['current'])
+        self.assertEqual(self.queued(), sorted(lens + [lens[0] + '-fix', 'na-demo-20261219-minors']))
+        decisions = [i for i in self.gh.issues if 'status:needs-owner-decision' in i['labels']]
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(self.gh.issues[0]['state'], 'open', 'work was queued: the report stays open')
+        # the next night with nothing new: nothing starts, nothing is dispatched
+        self.tick('2026-12-20T01:05:00Z')
+        self.assertEqual((len(self.gh.issues), len(self.gh.runs)), (2, 2))
+        # a new merge: only it is reviewed, and the suites run on the new head; a clean night closes the reports
+        new = self.commit('app/b.py', 'More (#4)')
+        self.tick('2026-12-21T01:05:00Z')
+        self.assertIn('na-demo-20261221-pr4-a', self.queued())
+        self.assertNotIn('na-demo-20261221-pr1-a', self.queued())
+        self.gh.finish_runs('success')
+        self.report('na-demo-20261221-pr4-a')
+        self.tick('2026-12-21T01:15:00Z')
+        self.assertEqual(self.state()['markers']['lastPassed'], new)
+        self.assertEqual([i['state'] for i in self.gh.issues if 'nightly-audit: demo' in i['body']], ['closed'] * 2)
+
+    def test_red_or_stopped_suites_never_advance_the_passed_marker(self):
+        head = self.commit('app/a.py', 'Add app (#1)')
+        self.tick()
+        self.report('na-demo-20261219-pr1-a')
+        for _ in range(2):          # stopped (cancelled) twice: started again, then given up, never a pass
+            self.gh.finish_runs('cancelled')
+            self.tick('2026-12-19T01:15:00Z')
+        st = self.state()
+        self.assertEqual((st['markers']['lastPassed'], st['markers']['lastAudited']), (None, head))
+        self.assertEqual(len([r for r in self.gh.runs if r['wf'] == 'ci.yml']), 2)
+        self.tick('2026-12-20T01:05:00Z')           # the next night tries again; this time it is red
+        self.gh.finish_runs('failure')
+        self.tick('2026-12-20T01:15:00Z')
+        self.assertIsNone(self.state()['markers']['lastPassed'])
+        self.assertIn(f'na-red-demo-{head[:12]}', self.queued())
+
+    def test_a_stop_half_way_goes_on_without_doubles(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.commit('db/s.sql', 'Change the schema (#2)')
+        self.gh.run_details = False                 # the dispatch answer is lost
+        with open(os.path.join(self.queue, '..', 'refuse'), 'w') as f:
+            f.write('na-demo-20261219-pr2-a')
+        self.tick(want=1)
+        st = self.state()
+        self.assertEqual(st['markers'], {'lastAudited': None, 'lastPassed': None, 'lastDeployed': None})
+        st['current']['issue'] = None               # stopped before the issue number was written down
+        na.write_json(self.state_file, st)
+        os.unlink(os.path.join(self.queue, '..', 'refuse'))
+        self.tick('2026-12-19T01:15:00Z')
+        self.assertEqual(len(self.gh.issues), 1)
+        self.assertEqual(len(self.gh.runs), 1, 'the run started before the stop is found, not started again')
+        self.assertEqual(len(self.queued()), 3)
+
+    def test_a_missed_night_catches_up_without_reviewing_twice(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.commit('db/s.sql', 'Change the schema (#2)')
+        self.tick()
+        self.report('na-demo-20261219-pr1-a')
+        self.tick('2026-12-19T01:15:00Z')           # pr1 reported; pr2 and the suites never finish that night
+        self.commit('app/b.py', 'More (#4)')
+        self.tick('2026-12-21T01:05:00Z')           # 12-20 missed (machine off): 12-21 supersedes 12-19
+        st = self.state()
+        self.assertEqual(st['markers']['lastAudited'], None)
+        self.assertEqual(sorted(st['current']['units']), ['pr2', 'pr4'])
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, 'state', 'demo', 'nights', '2026-12-19.json')))
+        self.assertIn('Not finished', self.gh.comments[1][-1]['body'])
+
+    def test_old_or_empty_state_means_a_full_baseline(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        os.makedirs(os.path.dirname(self.state_file))
+        with open(self.state_file, 'w') as f:
+            f.write('{torn')
+        out = self.tick()
+        self.assertIn('full baseline', out)
+        self.assertTrue([x for x in os.listdir(os.path.dirname(self.state_file)) if '.unreadable-' in x])
+        self.assertTrue(self.state()['current']['baseline'])
+        # a marker main no longer contains (history rewritten): a baseline again, not an error
+        st = self.state()
+        st.update(current=None, lastNight=None)
+        st['markers']['lastAudited'] = 'f' * 40
+        na.write_json(self.state_file, st)
+        self.assertIn('is not on main', self.tick())
+
+    def test_outside_the_window_nothing_starts_and_the_api_rests(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        for when in ('2026-12-19T12:00:00Z', '2026-12-19T12:10:00Z', '2026-12-19T15:00:00Z'):
+            self.tick(when)
+        self.assertEqual((self.gh.issues, self.gh.runs, self.queued()), ([], [], []))
+        self.assertEqual(len(self.gh.calls), 3, 'the config is read once per 6 hours outside the window')
+        self.gh.config = None                       # a project without the config file: off
+        self.tick('2026-12-20T01:05:00Z')
+        self.assertEqual(self.gh.issues, [])
+
+    def test_many_changes_fold_into_area_groups_and_critical_stays_apart(self):
+        units = [{'key': f'pr{i}', 'area': f'a{i % 7}', 'critical': i % 5 == 0} for i in range(30)]
+        groups = na.make_groups(units, {'maxGroups': 4})
+        self.assertLessEqual(len(groups), 4)
+        self.assertEqual(sorted(k for g in groups for k in g['units']), sorted(u['key'] for u in units))
+        crit = {u['key'] for u in units if u['critical']}
+        for g in groups:
+            self.assertIn({k in crit for k in g['units']}, ({True}, {False}))
+            self.assertEqual(g['critical'], g['units'][0] in crit)
+
+    def test_the_installer_starts_the_timer_and_takes_it_away(self):
+        home, calls = os.path.join(self.tmp, 'home'), []
+
+        def run(argv, **_):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        with contextlib.redirect_stdout(io.StringIO()):
+            installer.install(self.host, home, run, '/usr/bin')
+            installer.install(self.host, home, run, '/usr/bin')
+        timer = os.path.join(home, '.config', 'systemd', 'user', 'fork-nightly-audit.timer')
+        with open(timer) as f:
+            self.assertIn('Persistent=true', f.read())
+        self.assertEqual(calls[-1][-1], 'fork-nightly-audit.timer')
+        copy = os.path.join(home, *installer.HOME_DIR, 'bin', 'nightly-audit')
+        done = subprocess.run([sys.executable, '-I', '-B', copy, '--help'], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with contextlib.redirect_stdout(io.StringIO()):
+            installer.uninstall(home, run)
+        self.assertFalse(os.path.exists(timer) or os.path.exists(copy))
+
+
+if __name__ == '__main__':
+    unittest.main()

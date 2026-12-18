@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/nightly-audit/tests/audit.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/nightly-audit/**",
+      "reads": ["fork-kit/nightly-audit/**", ".github/nightly-audit.json"],
+      "why": "its own folder: the tool and its installer load nothing else"
+    }
+  ]
+}

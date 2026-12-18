@@ -51,6 +51,7 @@
           ".github/fork-upstream.json",
           ".github/fork-upstream-files-approvals.json",
           ".github/fork-windows-tests-upstream.json",
+          ".github/nightly-audit.json",
           ".github/scripts/fork-schema-check.cjs",
           ".github/scripts/fork-schema-check.test.cjs",
           ".github/workflows/fork-checks.yml",
