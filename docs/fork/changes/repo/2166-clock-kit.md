@@ -2,4 +2,4 @@
 - Why: a stopped w32time put a host 11 s ahead; the WSL kernel and a timesyncd in every distro then stepped one shared clock back and forth (±11/22 s) and time-based CI tests failed.
 - Setting: none (the machine file's `clock` section)
 - Default: not installed; with no `clock` section the role is `system`, which changes nothing
-- PR: this PR
+- PR: [#2166](https://github.com/scuttletoby/t3code/pull/2166)
