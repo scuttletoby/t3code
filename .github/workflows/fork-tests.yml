@@ -416,7 +416,7 @@ jobs:
         id: app_only
         if: inputs.ref != '' && inputs.app_only == true && inputs.head != true
         env:
-          APP_ONLY: 'true'
+          APP_ONLY: "true"
         run: python3 -I .github/scripts/fork-tooling-select.py
 
       # The main commit this run tested (#862): fork_ci_result posts it as a notice titled `tested main`, so the merge
