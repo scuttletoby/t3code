@@ -2943,11 +2943,12 @@ jobs:
           # scan's own tests run for a scanner change and in the daily run only).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
-                       'secret_tests'}
+                       'secret_tests', 'shards', 'timings'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
-          # secret scan, which a release run skips and a skipping push still runs, the check record), or
-          # judged apart (the macOS lint, which runs only for some changes).
-          NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis', 'check_record'}
+          # secret scan, which a release run skips and a skipping push still runs, the check record, the timing
+          # refresh), or judged apart (the macOS lint, which runs only for some changes).
+          NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis', 'check_record',
+                       'timings'}
 
           def judge(results):
               if not isinstance(results, dict) or not isinstance(results.get('changes'), dict):
