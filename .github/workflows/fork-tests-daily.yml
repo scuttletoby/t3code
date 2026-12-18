@@ -15,9 +15,10 @@ name: Fork tests daily
 #   needs this run's "Tests / fork-ci-result" green (main may have moved on meanwhile; the tested commit is released).
 # - alert: a red run (or a release that could not be started) opens one issue; the next green run closes it.
 # By hand: Run workflow on main (trusted like the schedule: no inputs, tests the commit it runs on).
-# A schedule run of a commit that a schedule run already tested green in the last 7 days (main did not move) skips
-# tests, release and alert (`seen`): the same full suite again would only spend runner time. A week on, it tests the
-# commit again, so drift outside the tree still shows. A run by hand (the release kick) always tests.
+# A schedule run of a commit that a run of this workflow on main (schedule or by hand, e.g. the nightly audit or the
+# release kick) already tested green in the last 7 days skips tests, release and alert (`seen`): the same full suite
+# again would only spend runner time. A week on, it tests the commit again, so drift outside the tree still shows. A
+# run by hand always tests.
 on:
   schedule:
     - cron: "11 7 * * *"
@@ -27,7 +28,7 @@ permissions:
   contents: read
 
 jobs:
-  # A schedule run whose commit a schedule run of this workflow tested green in the last 7 days (its "Tests /
+  # A schedule run whose commit a run of this workflow on main (schedule or by hand) tested green in the last 7 days (its "Tests /
   # fork-ci-result" job passed; a run that skipped has none, so a skip never counts) names that run in `tested_by`.
   # Fail closed: an API error, or anything else, leaves it empty and every job runs. The job always runs (its step
   # only on a schedule): a skipped job would skip `release` too (GitHub's success() covers every job before it).
@@ -41,7 +42,7 @@ jobs:
     outputs:
       tested_by: ${{ steps.find.outputs.tested_by }}
     steps:
-      - name: A green schedule run of this commit in the last 7 days
+      - name: A green run of this commit on main in the last 7 days
         id: find
         if: github.event_name == 'schedule'
         env:
@@ -50,7 +51,7 @@ jobs:
         run: |
           since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
           if ! ids=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/fork-tests-daily.yml/runs" \
-              -f event=schedule -f branch=main -f head_sha="$GITHUB_SHA" -f status=success -f per_page=5 \
+              -f branch=main -f head_sha="$GITHUB_SHA" -f status=success -f per_page=5 \
               --jq ".workflow_runs[] | select(.id != $RUN_ID and .head_sha == \"$GITHUB_SHA\") | .id"); then
             echo "::warning::could not list the earlier runs: every job runs"
             exit 0
@@ -65,7 +66,7 @@ jobs:
               exit 0
             fi
           done
-          echo "No green schedule run of \`$GITHUB_SHA\` in the last 7 days: every job runs." >> "$GITHUB_STEP_SUMMARY"
+          echo "No green run of \`$GITHUB_SHA\` on main in the last 7 days: every job runs." >> "$GITHUB_STEP_SUMMARY"
 
   tests:
     name: Tests
