@@ -51,6 +51,13 @@ vi.mock(import("./threadRolesAtom"), () => {
       ]),
     ) as never,
     forkAssistantOnAtom: on as never,
+    forkAssistantHomeAtom: Atom.make({
+      shown: null,
+      home: null,
+      toName: [],
+      conflict: false,
+    }) as never,
+    forkAssistantKeepSyncedAtom: Atom.make(null) as never,
   };
 });
 vi.mock(import("../../../state/entities"), async (original) => ({

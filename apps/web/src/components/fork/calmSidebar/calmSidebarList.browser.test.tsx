@@ -55,6 +55,13 @@ vi.mock(import("./threadRolesAtom"), () => ({
     new Map([["local", { assistant: "assistant", orchestrators: new Map([["web", "lead"]]) }]]),
   ) as never,
   forkAssistantOnAtom: Atom.make(new Set(["local"])) as never,
+  forkAssistantHomeAtom: Atom.make({
+    shown: null,
+    home: null,
+    toName: [],
+    conflict: false,
+  }) as never,
+  forkAssistantKeepSyncedAtom: Atom.make(null) as never,
 }));
 vi.mock("../../../state/entities", { spy: true });
 vi.mock("../../chat/threadContextDrag", { spy: true });

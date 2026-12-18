@@ -1,8 +1,7 @@
 /**
- * Fork (assistant): runs the keeper's steps (assistantKeep.ts) on the server's own services:
- * at start, after each settings change, and every few minutes, so a thread lost another way (its
- * project deleted, a restored database without it) is made again. One run at a time. A failed run
- * is logged and the next trigger tries again. Wired in forkLayers.ts (`layerRuntimeServices`).
+ * Fork (assistant): runs the keeper's steps (assistantKeep.ts) on the server's own services at
+ * start, after each settings change and every few minutes, one run at a time; a failed run is
+ * logged and the next trigger tries again. Wired in forkLayers.ts (`layerRuntimeServices`).
  */
 import {
   CommandId,
@@ -20,10 +19,12 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   ASSISTANT_THREAD_TITLE,
   AssistantKeeperError,
+  AssistantKeeperRetire,
   AssistantKeeperSave,
   assistantCommandProblem,
   assistantModelSelection,
@@ -60,12 +61,14 @@ export const layer = Layer.effectDiscard(
     const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
     const registry = yield* ProviderRegistry.ProviderRegistry;
     const roleTargets = yield* ThreadRoleTargets;
+    const environmentId = yield* (yield* ServerEnvironment.ServerEnvironment).getEnvironmentId;
     // Taken before the first run, so no change between the two goes unseen.
     const changes = yield* settings.subscribeChanges;
     const lock = yield* Semaphore.make(1);
 
     const run = ensureAssistant({
       settings: settings.getSettings.pipe(failed("read settings")),
+      environmentId,
       save: (patch, keeper) =>
         settings
           .updateSettings(patch)
@@ -120,6 +123,14 @@ export const layer = Layer.effectDiscard(
         Effect.flatMap(commandId("unarchive", threadId), (id) =>
           threads.dispatch({ type: "thread.unarchive", commandId: id, threadId }),
         ).pipe(Effect.asVoid, failed("unarchive thread")),
+      archive: (threadId) =>
+        Effect.flatMap(commandId("archive", threadId), (id) =>
+          threads.dispatch({ type: "thread.archive", commandId: id, threadId }),
+        ).pipe(
+          Effect.provideService(AssistantKeeperRetire, true),
+          Effect.asVoid,
+          failed("archive retired thread"),
+        ),
       unsettle: (threadId) =>
         Effect.flatMap(commandId("unsettle", threadId), (id) =>
           threads.dispatch({
@@ -131,7 +142,7 @@ export const layer = Layer.effectDiscard(
         ).pipe(Effect.asVoid, failed("unsettle thread")),
     }).pipe(
       Effect.tap((outcome) =>
-        outcome._tag === "Off" || outcome._tag === "Kept"
+        outcome._tag === "Off" || outcome._tag === "Kept" || outcome._tag === "Elsewhere"
           ? Effect.void
           : Effect.logInfo("Assistant keeper", outcome),
       ),
