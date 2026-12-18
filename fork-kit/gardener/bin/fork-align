@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -IB
+"""fork-align: keep project repositories and this machine in line with the fork's latest release (lib/gardener/align.py,
+fork-kit/gardener/README.md). -I: the code is loaded only from this file's real folder."""
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener import align  # noqa: E402
+sys.exit(align.main(sys.argv[1:]))

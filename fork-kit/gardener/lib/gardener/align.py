@@ -1,0 +1,706 @@
+"""gardener.align: keep every project repository and this machine in line with the fork's latest release
+(fork-kit/gardener/README.md, fork-align). No model calls; a few git and GitHub API reads per run.
+
+What it looks at, each run:
+- the fork's latest CI release: the highest ci/vN tag (`git ls-remote`, no API budget) and the ci-release tip;
+- each configured repository: its head (`git ls-remote`); only when the head or the latest release changed, its
+  project index (.t3code/project.json: forkCi.tag, forkCi.hold) and its skill folders (one tree read per folder);
+- the kits installed on this machine (<libexec>/<kit>/current -> versions/<sha>) and the last kit upgrade record
+  that `fork-align kits --apply` (root) wrote;
+- the T3 build this user runs (<t3Home>/runtime/service-state.json) against the fork's latest app release.
+
+What it does about it:
+- `tick` (the user timer): for a repository behind the latest release, with "bump" on and no hold, runs that
+  release's own fork-kit/adopt/project.py `pin --open-pr` in a fresh shallow clone (the same pin pull request a
+  project's scheduled workflow would open), once per release; a bump pull request closed without merging is
+  reported, never reopened;
+- `kits --apply` (root, the system timer): installs the latest release of each configured kit with that kit's own
+  bootstrap (which checks the release against the protected release branch), runs its self-check and, when either
+  fails, installs the release it had before again. A failed (kit, release) is not tried again until a newer
+  release.
+
+A hold says "stay on this pin until a date": forkCi.hold {"until": "YYYY-MM-DD", "why": ...} in a project index,
+or the machine file's "holds". A hold without an end date is drift (reported as an error), an expired one is
+reported
+too. Results: <stateDir>/latest.json (read by the gardener check `align` and the caretaker) and report.md.
+
+State: every file is written whole (temporary file, then rename), so a stop half-way leaves the last whole
+version; a missing or unreadable state file is an empty one (everything is read again); one run at a time (a
+lock), and a run again with nothing changed reads only the heads.
+"""
+import base64, datetime, fcntl, json, os, re, shutil, subprocess, sys, tempfile, urllib.request
+
+_kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+_common = os.path.join(_kit, 'common')
+sys.path.insert(0, _common if os.path.isfile(os.path.join(_common, 'machine_file.py'))
+                else os.path.join(os.path.dirname(_kit), 'common'))
+import machine_file  # noqa: E402
+
+SECTION = 'fork-align'
+MACHINE_PATH = None   # tests only
+OWNER_UID = 0         # tests only
+REQ = machine_file.REQUIRED
+MachineFileError = machine_file.MachineFileError
+STATE_VERSION = 1
+TAG_RE = re.compile(r'^ci/v([0-9]+)$')
+SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
+DATE_RE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+DIR_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
+REL_RE = re.compile(r'^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$')
+PR_RE = re.compile(r'https://github\.com/([^/\s]+/[^/\s]+)/pull/([0-9]+)')
+SKILL_DIRS = ('.claude/skills', '.agents/skills', 'Skills', 'skills')
+
+
+class Unreadable(Exception):
+    pass
+
+
+# ---- config ---------------------------------------------------------------------------------------------------
+
+def _repo(v):
+    return None if REPO_RE.match(v) and v.split('/')[1] not in ('.', '..') else 'must be OWNER/NAME'
+
+
+def _path(v):
+    return None if (os.path.isabs(v) or v.startswith('~/')) and '\0' not in v else \
+        'must be an absolute path or start with "~/"'
+
+
+def _date(v):
+    if not DATE_RE.match(v):
+        return 'must be YYYY-MM-DD'
+    try:
+        datetime.date.fromisoformat(v)
+    except ValueError:
+        return 'is not a date'
+    return None
+
+
+def _rel(v):
+    return None if REL_RE.match(v) and '..' not in v.split('/') else 'must be a relative path in the release'
+
+
+def _strings(check=None):
+    def f(v):
+        for x in v:
+            if not isinstance(x, str):
+                return 'must be a list of strings'
+            if check and check(x):
+                return f'{x!r} {check(x)}'
+        return None
+    return f
+
+
+def parse(section, where):
+    s = machine_file.fields(section, {
+        'source': (str, REQ, _repo),
+        'stateDir': (str, '~/.local/state/fork-align', _path),
+        'gh': (str, 'gh', None),
+        'git': (str, 'git', None),
+        'repos': (list, [], None),
+        'skillDirs': (list, list(SKILL_DIRS), _strings(_rel)),
+        'holds': (list, [], None),
+        'libexec': (str, '/usr/local/libexec', _path),
+        'kits': (list, [], None),
+        'kitsState': (str, '/var/lib/fork-align/kits.json', _path),
+        't3Home': (str, '~/.t3', _path),
+        'retryMinutes': (int, 60, lambda v: None if 1 <= v <= 10080 else 'must be 1 to 10080'),
+    }, where)
+    s['repos'] = [machine_file.fields(r, {'repo': (str, REQ, _repo), 'bump': (bool, True, None)},
+                                      f'{where}.repos[{i}]') for i, r in enumerate(s['repos'])]
+    s['holds'] = [machine_file.fields(h, {
+        'what': (str, REQ, lambda v: None if REPO_RE.match(v) or re.match(r'^kit:[a-z0-9][a-z0-9._-]*$', v)
+                 else 'must be OWNER/NAME or kit:NAME'),
+        'until': (str, REQ, _date), 'why': (str, REQ, None)}, f'{where}.holds[{i}]')
+        for i, h in enumerate(s['holds'])]
+    s['kits'] = [machine_file.fields(k, {
+        'dir': (str, REQ, lambda v: None if DIR_RE.match(v) else 'must be a kit folder name'),
+        'bootstrap': (str, 'fork-kit/common/bootstrap.sh', _rel),
+        'args': (list, [], _strings(lambda v: None if re.match(r'^--[a-z][a-z-]*$|^[a-z][a-z0-9-]*$', v)
+                                    else 'must be an option or a kit name')),
+        'selfCheck': (list, [], _strings(lambda v: None if re.match(r'^[A-Za-z0-9._/-]+$', v) else
+                                         'must be a plain word')),
+    }, f'{where}.kits[{i}]') for i, k in enumerate(s['kits'])]
+    for k in s['kits']:
+        if any(a in ('--repo', '--sha', '--source') for a in k['args']):
+            raise MachineFileError(f'{where}.kits: {k["dir"]}: --repo, --sha and --source are set by fork-align')
+    names = [r['repo'] for r in s['repos']]
+    if len(set(names)) != len(names):
+        raise MachineFileError(f'{where}.repos: a repository is given twice')
+    return s
+
+
+def load():
+    path = MACHINE_PATH or machine_file.default_path()
+    return parse(machine_file.read_section(SECTION, path=path, owner_uid=OWNER_UID), f'{path}: {SECTION}')
+
+
+def expand(path):
+    return os.path.join(os.path.expanduser('~'), path[2:]) if path.startswith('~/') else path
+
+
+# ---- small helpers --------------------------------------------------------------------------------------------
+
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def write_json(path, data, mode=0o600):
+    """Whole or not at all: a stop half-way keeps the last whole file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.' + os.path.basename(path) + '.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.write('\n')
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_text(path, text, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.' + os.path.basename(path) + '.')
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_state(path):
+    """The last state, or an empty one when it is missing, unreadable or of another version."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {'version': STATE_VERSION}
+    if not isinstance(data, dict) or data.get('version') != STATE_VERSION:
+        return {'version': STATE_VERSION}
+    return data
+
+
+class Lock:
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self.fd)
+            raise Unreadable(f'another fork-align run holds {self.path}') from None
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+# ---- the outside world: every network and process call goes through Env (tests replace it) ---------------------
+
+class Env:
+    def __init__(self, cfg):
+        self.gh, self.git = cfg['gh'], cfg['git']
+
+    def run(self, args, cwd=None, timeout=600, env=None):
+        e = dict(os.environ, GIT_TERMINAL_PROMPT='0', GH_PROMPT_DISABLED='1', **(env or {}))
+        try:
+            return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                                  stdin=subprocess.DEVNULL, env=e)
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            return subprocess.CompletedProcess(args, 127, '', str(ex))
+
+    def ls_remote(self, repo, *refs):
+        r = self.run([self.git, 'ls-remote', f'https://github.com/{repo}', *refs], timeout=120)
+        if r.returncode:
+            raise Unreadable(f'git ls-remote {repo}: {(r.stderr or "failed").strip()[-200:]}')
+        out = {}
+        for line in r.stdout.splitlines():
+            sha, _, ref = line.partition('\t')
+            out[ref] = sha
+        return out
+
+    def api(self, path):
+        """Parsed JSON, or None for 404."""
+        r = self.run([self.gh, 'api', path], timeout=120)
+        if r.returncode:
+            if 'HTTP 404' in r.stderr or 'Not Found' in r.stderr:
+                return None
+            raise Unreadable(f'gh api {path}: {(r.stderr or "failed").strip()[-200:]}')
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            raise Unreadable(f'gh api {path}: not JSON') from None
+
+    def raw(self, repo, sha, rel):
+        url = f'https://raw.githubusercontent.com/{repo}/{sha}/{rel}'
+        try:
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                return resp.read()
+        except OSError as e:
+            raise Unreadable(f'{url}: {e}') from None
+
+
+# ---- reading ---------------------------------------------------------------------------------------------------
+
+def latest_release(env, source):
+    """{'tag', 'sha', 'n', 'releaseTip'}: the highest ci/vN (its commit) and the ci-release branch tip."""
+    refs = env.ls_remote(source, 'refs/tags/ci/v*', 'refs/heads/ci-release')
+    best = None
+    for ref, sha in refs.items():
+        name = ref[len('refs/tags/'):] if ref.startswith('refs/tags/') else ''
+        peeled = name.endswith('^{}')
+        m = TAG_RE.match(name[:-3] if peeled else name)
+        if not m:
+            continue
+        n = int(m.group(1))
+        if best is None or n > best[0] or (n == best[0] and peeled):
+            best = (n, name[:-3] if peeled else name, sha)
+    if best is None:
+        raise Unreadable(f'{source} has no ci/vN tag')
+    return {'n': best[0], 'tag': best[1], 'sha': best[2], 'releaseTip': refs.get('refs/heads/ci-release', '')}
+
+
+def _tree(env, repo, sha):
+    t = env.api(f'repos/{repo}/git/trees/{sha}')
+    return {e['path']: e for e in (t or {}).get('tree', [])}
+
+
+def read_skills(env, repo, head, dirs):
+    """{'<dir>/<name>': tree sha} for each <dir>/<name>/SKILL.md: one tree read per folder on the way (cached) and
+    one per skill folder that is there. A link (a folder that points elsewhere) is not a skill folder of its own."""
+    trees, found = {}, {}
+
+    def entries(path):
+        if path not in trees:
+            if not path:
+                trees[path] = _tree(env, repo, head)
+            else:
+                parent, _, name = path.rpartition('/')
+                e = (entries(parent) or {}).get(name)
+                trees[path] = _tree(env, repo, e['sha']) if e and e.get('type') == 'tree' else None
+        return trees[path]
+
+    for d in dirs:
+        parent, _, name = d.rpartition('/')
+        e = (entries(parent) or {}).get(name)
+        if not e or e.get('type') != 'tree':
+            continue
+        t = env.api(f'repos/{repo}/git/trees/{e["sha"]}?recursive=1') or {}
+        tops = {x['path']: x for x in t.get('tree', []) if '/' not in x['path'] and x.get('type') == 'tree'}
+        for x in t.get('tree', []):
+            top, _, rest = x['path'].partition('/')
+            if rest == 'SKILL.md' and top in tops:
+                found[f'{d}/{top}'] = tops[top]['sha']
+    return found
+
+
+def read_index(env, repo, head):
+    c = env.api(f'repos/{repo}/contents/.t3code/project.json?ref={head}')
+    if c is None:
+        return None
+    try:
+        return json.loads(base64.b64decode(c.get('content', '')).decode('utf-8'))
+    except ValueError:
+        raise Unreadable(f'{repo}: .t3code/project.json is not JSON') from None
+
+
+def hold_state(hold, today):
+    """None, or {'until', 'why', 'state': active|expired|no-end}."""
+    if not hold:
+        return None
+    if not isinstance(hold, dict):
+        return {'until': '', 'why': str(hold), 'state': 'no-end'}
+    until, why = hold.get('until') or '', str(hold.get('why') or '')
+    if not isinstance(until, str) or _date(until):
+        return {'until': str(until), 'why': why, 'state': 'no-end'}
+    return {'until': until, 'why': why, 'state': 'active' if until >= today else 'expired'}
+
+
+def machine_hold(cfg, what, today):
+    for h in cfg['holds']:
+        if h['what'] == what:
+            return hold_state(h, today)
+    return None
+
+
+def check_repo(env, cfg, repo, latest, cache, today):
+    """One repository's record; reads the index and skills again only when its head or the release changed."""
+    rec = {'repo': repo}
+    try:
+        heads = env.ls_remote(repo, 'HEAD')
+        head = heads.get('HEAD')
+        if not head:
+            raise Unreadable(f'{repo}: no HEAD')
+        old = cache.get(repo) or {}
+        if old.get('head') == head and old.get('latest') == latest['tag'] and 'index' in old:
+            index, skills = old['index'], old.get('skills', {})
+        else:
+            index = read_index(env, repo, head)
+            skills = read_skills(env, repo, head, cfg['skillDirs'])
+        cache[repo] = {'head': head, 'latest': latest['tag'], 'index': index, 'skills': skills}
+    except Unreadable as e:
+        rec.update(status='unreadable', error=str(e))
+        return rec
+    rec.update(head=head, skills=skills)
+    fork_ci = (index or {}).get('forkCi') if isinstance(index, dict) else None
+    if repo == cfg['source']:
+        rec.update(status='source', tag=latest['tag'])
+        return rec
+    if not isinstance(fork_ci, dict) or not TAG_RE.match(str(fork_ci.get('tag', ''))):
+        rec['status'] = 'not-adopted'
+        return rec
+    m = TAG_RE.match(fork_ci['tag'])
+    rec.update(tag=fork_ci['tag'], sha=fork_ci.get('sha', ''), behind=max(0, latest['n'] - int(m.group(1))))
+    hold = hold_state(fork_ci.get('hold'), today) or machine_hold(cfg, repo, today)
+    if hold:
+        rec['hold'] = hold
+    if rec['behind'] == 0:
+        rec['status'] = 'current'
+    elif hold and hold['state'] == 'active':
+        rec['status'] = 'held'
+    else:
+        rec['status'] = 'behind'
+    return rec
+
+
+def check_kits(cfg, latest, today, prefix=''):
+    """Each installed kit (a <libexec>/<dir>/current link to versions/<sha>) against the latest release."""
+    out, base = [], prefix + cfg['libexec']
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return out
+    for name in names:
+        link = os.path.join(base, name, 'current')
+        if not os.path.islink(link):
+            continue
+        sha = os.path.basename(os.readlink(link).rstrip('/'))
+        rec = {'kit': name, 'sha': sha if SHA_RE.match(sha) else '', 'managed': any(k['dir'] == name
+                                                                                    for k in cfg['kits'])}
+        hold = machine_hold(cfg, f'kit:{name}', today)
+        if hold:
+            rec['hold'] = hold
+        rec['status'] = ('current' if sha == latest['sha'] else
+                         'held' if hold and hold['state'] == 'active' else 'behind')
+        out.append(rec)
+    return out
+
+
+def check_t3(env, cfg, source, cache, now):
+    """The T3 build this user runs against the fork's latest app release (read at most once an hour)."""
+    try:
+        with open(os.path.join(expand(cfg['t3Home']), 'runtime', 'service-state.json'), encoding='utf-8') as f:
+            active = json.load(f).get('activeVersion') or ''
+    except (OSError, ValueError):
+        return {'status': 'unknown', 'error': 'no T3 service state'}
+    rel = cache.get('t3Release') or {}
+    if not rel.get('at') or now - datetime.datetime.fromisoformat(rel['at']) > datetime.timedelta(hours=1):
+        try:
+            r = env.api(f'repos/{source}/releases/latest') or {}
+            rel = {'at': now.isoformat(), 'tag': str(r.get('tag_name') or '')}
+            cache['t3Release'] = rel
+        except Unreadable as e:
+            return {'status': 'unknown', 'active': active, 'error': str(e)}
+    latest = rel.get('tag', '').removeprefix('v')
+    return {'active': active, 'latest': latest,
+            'status': 'unknown' if not latest else 'current' if active == latest else 'behind'}
+
+
+def skill_copies(repos):
+    """Skills of the same name in more than one repository with different content."""
+    by = {}
+    for r in repos:
+        for path, sha in (r.get('skills') or {}).items():
+            by.setdefault(path.rsplit('/', 1)[1], []).append((r['repo'], path, sha))
+    return [{'name': n, 'copies': [{'repo': a, 'path': p, 'tree': s} for a, p, s in rows]}
+            for n, rows in sorted(by.items()) if len({s for _, _, s in rows}) > 1]
+
+
+# ---- bump pull requests ---------------------------------------------------------------------------------------
+
+ADOPT_DIR = 'fork-kit/adopt'
+
+
+def bump(env, cfg, rec, latest, bumps, now, workdir):
+    """Open (or find) the pin pull request for one repository behind the latest release, once per release."""
+    repo = rec['repo']
+    old = bumps.get(repo) or {}
+    if old.get('to') == latest['tag']:
+        if old.get('state') in ('CURRENT', 'HELD'):
+            return
+        if old.get('url'):
+            r = env.run([env.gh, 'pr', 'view', old['url'], '--json', 'state', '--jq', '.state'], timeout=120)
+            if r.returncode == 0 and r.stdout.strip():
+                old['state'] = r.stdout.strip()
+            rec['pr'] = {'url': old['url'], 'state': old.get('state', '')}
+            return
+        if old.get('error') and now - datetime.datetime.fromisoformat(old['at']) < \
+                datetime.timedelta(minutes=cfg['retryMinutes']):
+            rec['pr'] = {'error': old['error']}
+            return
+    entry = {'to': latest['tag'], 'at': now.isoformat()}
+    bumps[repo] = entry
+    tmp = tempfile.mkdtemp(prefix='bump-', dir=workdir)
+    try:
+        # the release's whole adopt folder, as its own scheduled workflow checks it out: project.py imports adopt.py
+        kit = os.path.join(tmp, 'fork-kit', 'adopt')
+        os.makedirs(kit)
+        listing = env.api(f'repos/{cfg["source"]}/contents/{ADOPT_DIR}?ref={latest["sha"]}')
+        names = [e['name'] for e in listing or [] if isinstance(e, dict) and e.get('type') == 'file']
+        if 'project.py' not in names:
+            raise Unreadable(f'{latest["tag"]}: no {ADOPT_DIR}/project.py')
+        for name in names:
+            with open(os.path.join(kit, name), 'wb') as f:
+                f.write(env.raw(cfg['source'], latest['sha'], f'{ADOPT_DIR}/{name}'))
+        tool = os.path.join(kit, 'project.py')
+        clone = os.path.join(tmp, 'repo')
+        r = env.run([env.git, 'clone', '--quiet', '--depth', '1', '--no-tags', f'https://github.com/{repo}', clone],
+                    timeout=1800)
+        if r.returncode:
+            raise Unreadable(f'clone: {(r.stderr or "failed").strip()[-200:]}')
+        base = [sys.executable, '-I', '-B', tool, 'pin', '--open-pr', '--root', clone]
+        # --service: open it even where the project turned its own scheduled workflow off; --json: the result as
+        # the last line. A release older than both knows neither: it is run the old way.
+        r = env.run(base + ['--service', '--json'], cwd=clone, timeout=1800)
+        if r.returncode == 2 and 'unrecognized arguments' in (r.stderr or ''):
+            r = env.run(base, cwd=clone, timeout=1800)
+        out = (r.stdout or '').strip()
+        last = {}
+        if out.splitlines() and out.splitlines()[-1].startswith('{'):
+            try:
+                last = json.loads(out.splitlines()[-1])
+            except ValueError:
+                last = {}
+        status = last.get('status') if isinstance(last, dict) else None
+        m = PR_RE.search(str(last.get('pr') or '') if status else out)
+        if r.returncode == 0 and status in ('current', 'held') or (not status and out.startswith('Current')):
+            entry['state'] = 'CURRENT' if status != 'held' else 'HELD'
+            return
+        if r.returncode or not m:
+            text = (r.stderr or out or 'no pull request printed').strip()
+            raise Unreadable(f'project.py pin --open-pr: {text[-300:]}')
+        entry.update(url=m.group(0), state='OPEN')
+        rec['pr'] = {'url': entry['url'], 'state': 'OPEN'}
+    except Unreadable as e:
+        entry['error'] = str(e)
+        rec['pr'] = {'error': entry['error']}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---- the user run ---------------------------------------------------------------------------------------------
+
+def run(cfg, env=None, open_prs=False, now=None, prefix=''):
+    """One check (and, with open_prs, the bump pull requests). Returns the result written to latest.json."""
+    env = env or Env(cfg)
+    now = now or now_utc()
+    today = now.date().isoformat()
+    state_dir = expand(cfg['stateDir'])
+    with Lock(os.path.join(state_dir, 'lock')):
+        cache = read_state(os.path.join(state_dir, 'cache.json'))
+        repos_cache = cache.setdefault('repos', {})
+        bumps = cache.setdefault('bumps', {})
+        result = {'version': STATE_VERSION, 'at': now.isoformat(), 'source': cfg['source'], 'errors': []}
+        try:
+            latest = latest_release(env, cfg['source'])
+        except Unreadable as e:
+            result['errors'].append(str(e))
+            latest = None
+        result['latest'] = latest
+        repos = []
+        if latest:
+            for r in cfg['repos']:
+                rec = check_repo(env, cfg, r['repo'], latest, repos_cache, today)
+                if rec['status'] == 'behind':
+                    if open_prs and r['bump']:
+                        bump(env, cfg, rec, latest, bumps, now, state_dir)
+                    elif (bumps.get(r['repo']) or {}).get('to') == latest['tag'] and bumps[r['repo']].get('url'):
+                        rec['pr'] = {'url': bumps[r['repo']]['url'], 'state': bumps[r['repo']].get('state', '')}
+                repos.append(rec)
+            for gone in set(repos_cache) - {r['repo'] for r in cfg['repos']}:
+                repos_cache.pop(gone, None)
+            result['kits'] = check_kits(cfg, latest, today, prefix)
+        result['repos'] = repos
+        result['skillCopies'] = skill_copies(repos)
+        result['kitApply'] = read_state(prefix + cfg['kitsState']) if cfg['kits'] else None
+        result['t3'] = check_t3(env, cfg, cfg['source'], cache, now)
+        write_json(os.path.join(state_dir, 'cache.json'), cache)
+        write_json(os.path.join(state_dir, 'latest.json'), result)
+        write_text(os.path.join(state_dir, 'report.md'), report(result))
+        return result
+
+
+def report(r):
+    """The alignment section of a live report (markdown)."""
+    lines = ['## Alignment (fork-align)', '']
+    latest = r.get('latest')
+    lines.append(f'Checked {r["at"][:16]}Z. Latest fork CI release: '
+                 + (f'{latest["tag"]} ({latest["sha"][:12]})' if latest else 'unreadable'))
+    for e in r.get('errors', []):
+        lines.append(f'- error: {e}')
+    lines += ['', '| Repository | Pin | State | Pull request |', '| --- | --- | --- | --- |']
+    for x in r.get('repos', []):
+        state = x['status'] + (f' ({x["behind"]} behind)' if x.get('behind') else '')
+        if x.get('hold'):
+            h = x['hold']
+            state += f'; hold {h["state"]}' + (f' until {h["until"]}' if h['until'] else '') + f': {h["why"]}'
+        if x.get('error'):
+            state += f': {x["error"]}'
+        pr = x.get('pr') or {}
+        lines.append(f'| {x["repo"]} | {x.get("tag", "")} | {state} | '
+                     f'{pr.get("url", "")} {pr.get("state", "")}{pr.get("error", "")} |')
+    kits = r.get('kits') or []
+    if kits:
+        lines += ['', '| Kit on this machine | Release | State |', '| --- | --- | --- |']
+        for k in kits:
+            lines.append(f'| {k["kit"]} | {k["sha"][:12]} | {k["status"]}'
+                         + ('' if k['managed'] else ' (no upgrade configured)') + ' |')
+    apply = r.get('kitApply') or {}
+    for name, a in sorted((apply.get('kits') or {}).items()):
+        if a.get('result') not in (None, 'installed', 'current'):
+            lines.append(f'- kit {name}: {a["result"]} at {a.get("sha", "")[:12]}: {a.get("error", "")}')
+    t3 = r.get('t3') or {}
+    lines += ['', f'T3 build: {t3.get("active", "?")} (latest {t3.get("latest", "?")}): {t3.get("status")}']
+    if r.get('skillCopies'):
+        lines += ['', 'Skills with the same name and different content:']
+        for s in r['skillCopies']:
+            lines.append(f'- {s["name"]}: ' + ', '.join(f'{c["repo"]}:{c["path"]}' for c in s['copies']))
+    return '\n'.join(lines) + '\n'
+
+
+# ---- the root run: kit upgrades --------------------------------------------------------------------------------
+
+def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
+    """Install the latest release of each configured kit that is behind (root). The gardener kit (this code) goes
+    last. Returns the record written to kitsState."""
+    env = env or Env(cfg)
+    now = now or now_utc()
+    today = now.date().isoformat()
+    path = prefix + cfg['kitsState']
+    if dry_run:
+        latest = latest_release(env, cfg['source'])
+        have = {k['kit']: k for k in check_kits(cfg, latest, today, prefix)}
+        return {'latest': latest['tag'], 'dryRun': True,
+                'kits': {k['dir']: {'result': (have.get(k['dir']) or {}).get('status', 'missing'),
+                                    'sha': (have.get(k['dir']) or {}).get('sha', '')} for k in cfg['kits']}}
+    with Lock(os.path.join(os.path.dirname(path), 'kits.lock')):
+        state = read_state(path)
+        kits = state.setdefault('kits', {})
+        latest = latest_release(env, cfg['source'])
+        state.update(at=now.isoformat(), latest=latest['tag'])
+        if latest['sha'] != latest['releaseTip']:
+            state['note'] = f'{latest["tag"]} is not the ci-release tip: no kit installed'
+            write_json(path, state, 0o644)
+            return state
+        state.pop('note', None)
+        installed = {k['kit']: k for k in check_kits(cfg, latest, today, prefix)}
+        order = sorted(cfg['kits'], key=lambda k: k['dir'] == 'gardener')
+        for k in order:
+            name, have = k['dir'], installed.get(k['dir'])
+            rec = kits.get(name) or {}
+            if have and have['status'] == 'current':
+                kits[name] = {'result': 'current', 'sha': latest['sha']}
+                continue
+            if have and have['status'] == 'held':
+                kits[name] = {'result': 'held', 'sha': have['sha']}
+                continue
+            if rec.get('result') in ('failed', 'rolled-back') and rec.get('sha') == latest['sha']:
+                continue                          # not again until a newer release
+            prev = have['sha'] if have else ''
+            ok, err = install_kit(env, cfg, k, latest['sha'])
+            if ok:
+                kits[name] = {'result': 'installed', 'sha': latest['sha'], 'from': prev, 'at': now.isoformat()}
+            else:
+                back = ''
+                if prev:
+                    back_ok, back_err = install_kit(env, cfg, k, prev)
+                    back = 'rolled back to the previous release' if back_ok else f'roll back failed too: {back_err}'
+                kits[name] = {'result': 'rolled-back' if back.startswith('rolled') else 'failed',
+                              'sha': latest['sha'], 'from': prev, 'at': now.isoformat(),
+                              'error': f'{err}; {back}' if back else err}
+            write_json(path, state, 0o644)       # each kit's result kept even if a later one stops the run
+        write_json(path, state, 0o644)
+        return state
+
+
+def install_kit(env, cfg, kit, sha):
+    """The kit's own bootstrap at release `sha`, then its self-check. (ok, error)."""
+    tmp = tempfile.mkdtemp(prefix='fork-align-kit-')
+    try:
+        script = os.path.join(tmp, 'bootstrap.sh')
+        try:
+            data = env.raw(cfg['source'], sha, kit['bootstrap'])
+        except Unreadable as e:
+            return False, str(e)
+        with open(script, 'wb') as f:
+            f.write(data)
+        args = ['sh', script, *kit['args'], '--repo', cfg['source'], '--sha', sha]
+        r = env.run(args, cwd=tmp, timeout=1800)
+        if r.returncode:
+            return False, f'bootstrap: {(r.stderr or r.stdout or "failed").strip()[-300:]}'
+        if kit['selfCheck']:
+            r = env.run(kit['selfCheck'], cwd=tmp, timeout=600,
+                        env={'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'})
+            if r.returncode:
+                return False, f'self-check: {(r.stderr or r.stdout or "failed").strip()[-300:]}'
+        return True, ''
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---- command line ---------------------------------------------------------------------------------------------
+
+USAGE = """fork-align: keep project repositories and this machine in line with the fork's latest release.
+
+  fork-align check          read everything, write <stateDir>/latest.json and report.md, print the report
+  fork-align tick           check, then open the pin pull request of each repository behind (the user timer)
+  fork-align kits [--apply] (root) list kit upgrades; --apply installs them (the system timer)
+  fork-align report         print the last report
+
+Settings: the machine file's "fork-align" section (fork-kit/gardener/README.md, fork-align)."""
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(USAGE)
+        return 0
+    try:
+        cfg = load()
+    except MachineFileError as e:
+        print(f'fork-align: {e}', file=sys.stderr)
+        return 1
+    cmd = argv[0]
+    try:
+        if cmd in ('check', 'tick') and len(argv) == 1:
+            r = run(cfg, open_prs=cmd == 'tick')
+            print(report(r), end='')
+            return 0
+        if cmd == 'report' and len(argv) == 1:
+            try:
+                with open(os.path.join(expand(cfg['stateDir']), 'report.md'), encoding='utf-8') as f:
+                    print(f.read(), end='')
+            except OSError:
+                print('fork-align: no report yet (run fork-align check)', file=sys.stderr)
+                return 1
+            return 0
+        if cmd == 'kits' and argv[1:] in ([], ['--apply']):
+            if argv[1:] and os.geteuid() != 0:
+                print('fork-align: kits --apply runs as root', file=sys.stderr)
+                return 1
+            s = apply_kits(cfg, dry_run=not argv[1:])
+            print(json.dumps(s, indent=1, sort_keys=True))
+            return 2 if any(k.get('result') in ('failed', 'rolled-back') and k.get('at') == s.get('at')
+                            for k in s.get('kits', {}).values()) else 0
+    except Unreadable as e:
+        print(f'fork-align: {e}', file=sys.stderr)
+        return 1
+    print(USAGE, file=sys.stderr)
+    return 1
