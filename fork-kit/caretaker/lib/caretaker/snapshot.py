@@ -273,3 +273,57 @@ def branch_sha(gh, repo, branch):
         return None          # GitHub answers a prefix with a list: not this branch
     obj = data.get('object') if isinstance(data.get('object'), dict) else {}
     return obj.get('sha')
+
+
+# ------------------------------------------------------------------------------------------------ Actions runs
+
+SHA = re.compile(r'^[0-9a-f]{40}$')
+
+
+def _run_view(r):
+    return {'id': r['id'], 'name': r.get('name') or '', 'workflow': r.get('workflow_id'), 'status': r.get('status'),
+            'conclusion': r.get('conclusion'), 'attempt': int(r.get('run_attempt') or 1), 'head': r.get('head_sha')}
+
+
+def head_runs(gh, repo, sha):
+    """The newest Actions run of each workflow for one head commit, or a GhError (a list cut short is not used)."""
+    split(repo)
+    if not SHA.match(sha or ''):
+        raise GhError(f'{repo}: not a head commit: {sha!r}')
+    data = gh.rest('GET', f'repos/{repo}/actions/runs?head_sha={sha}&per_page=100')
+    runs = (data or {}).get('workflow_runs') if isinstance(data, dict) else None
+    total = (data or {}).get('total_count') if isinstance(data, dict) else None
+    if not isinstance(runs, list) or not isinstance(total, int) or total != len(runs):
+        raise GhError(f'{repo}: runs of {sha[:7]} read {len(runs or [])} of {total}: a partial answer, not used')
+    newest = {}
+    for r in runs:
+        if isinstance(r, dict) and r.get('head_sha') == sha:
+            w = r.get('workflow_id')
+            if w not in newest or r['id'] > newest[w]['id']:
+                newest[w] = r
+    return [_run_view(r) for r in newest.values()]
+
+
+def run(gh, repo, run_id):
+    split(repo)
+    return _run_view(gh.rest('GET', f'repos/{repo}/actions/runs/{int(run_id)}'))
+
+
+def run_jobs(gh, repo, run_id):
+    """The jobs of a run's newest attempt: [{id, name, conclusion, runner, steps: [[name, conclusion]]}]."""
+    split(repo)
+    data = gh.rest('GET', f'repos/{repo}/actions/runs/{int(run_id)}/jobs?filter=latest&per_page=100')
+    jobs = (data or {}).get('jobs') if isinstance(data, dict) else None
+    total = (data or {}).get('total_count') if isinstance(data, dict) else None
+    if not isinstance(jobs, list) or not isinstance(total, int) or total != len(jobs):
+        raise GhError(f'{repo}: jobs of run {run_id} read {len(jobs or [])} of {total}: a partial answer, not used')
+    return [{'id': j['id'], 'name': j.get('name') or '', 'conclusion': j.get('conclusion'),
+             'runner': j.get('runner_name') or '',
+             'steps': [[s.get('name') or '', s.get('conclusion')] for s in j.get('steps') or [] if s]}
+            for j in jobs if isinstance(j, dict)]
+
+
+def job_log(gh, repo, job_id, tail=400_000):
+    """The end of one job's log (plain text)."""
+    split(repo)
+    return (gh.text(f'repos/{repo}/actions/jobs/{int(job_id)}/logs') or '')[-tail:]

@@ -182,6 +182,8 @@ class Applier:
         if pr['state'] != 'OPEN' or pr['head'] != a['head']:
             return 'skip', 'closed or pushed since the read', None
         kind, words = rules.pr_problem(pr, self.now(), cfg['stuck'])
+        if a['kind'] == 'infra' and kind == 'red':
+            kind, words = 'infra', a['words']              # still red at the head the runs failed on
         if kind != a['kind']:
             return 'skip', f'no longer {a["kind"]}', None
         iid = f'care-{cfg["name"]}-{a["kind"]}-{a["pr"]}-{a["head"][:7]}'
@@ -200,6 +202,23 @@ class Applier:
             return 'skip', f'slot filler: {why}', None
         ctx['queued'][a['key']] = {'id': iid, 'at': self.now()}
         return 'done', f'queued writer {iid}', rec
+
+    def _ci_rerun(self, a, ctx):
+        """Rerun a finished run's failed jobs once: only while the PR is open at the same head and the run is still
+        the finished, failed attempt the plan saw (a rerun already made, by anyone, makes a new attempt)."""
+        repo = ctx['repo']
+        pr = snapshot.one_pr(self.gh, repo, a['pr'])
+        if pr['state'] != 'OPEN' or pr['head'] != a['head']:
+            return 'skip', 'closed or pushed since the read', None
+        run = snapshot.run(self.gh, repo, a['run'])
+        if (run['status'] != 'completed' or run['conclusion'] not in rules.FAILED or run['attempt'] != a['attempt']
+                or run['head'] != a['head']):
+            return 'skip', f'run {a["run"]} changed since the read (rerun already, or running)', None
+        rec = {'pr': a['pr'], 'head': a['head'], 'run': a['run'], 'attempt': a['attempt']}
+        if not self.write:
+            return 'would', f'rerun the failed jobs of {a["name"]} (#{a["pr"]})', rec
+        self.gh.rest('POST', f'repos/{repo}/actions/runs/{int(a["run"])}/rerun-failed-jobs')
+        return 'done', f'reran the failed jobs of {a["name"]} (#{a["pr"]}): they failed before their tests ran', rec
 
     def _queue_doc(self, a, ctx):
         """A tidy writer for one handoff, state or doc file with stale lines (docs[].fix == 'queue')."""
@@ -285,6 +304,16 @@ class Applier:
                 'finish what is left, make it ready for review if it is a draft and done, and put it on the merge '
                 'lane as this repository\'s AGENTS.md says. Superseded or no longer wanted: say so with the PR '
                 'that replaces it in a comment and add the owner label instead of closing it. Push, then stop.\n')
+        if a['kind'] == 'infra':
+            return head + (
+                'Its checks failed twice before their tests ran: at checkout, on the network or the runner, or in '
+                'a known flaky test; one rerun did not help. Read the failed jobs\' logs (`gh run view <run> '
+                f'--log-failed -R {repo}`). If they show a real failure of this change, fix it at the root and push. '
+                'If they show the network, the runner or the known flaky test: run the tests of the changed code '
+                'yourself; when they pass, land it through this repository\'s owner-bypass path as its AGENTS.md '
+                'says and log the bypass in the PR body (which check, the error line, why). Then open ONE follow-up '
+                'issue for the infra failure or flaky test, naming the runner and the step (search open issues '
+                'first; add a comment to one that exists). Never leave it parked. Then stop.\n')
         if a['kind'] == 'conflict':
             return head + (f'Bring it onto origin/{a["base"]} by replaying ONLY its own changes (cherry-pick, or one '
                            'new commit); never merge the base into the branch. Keep both sides\' intent, run the tests '

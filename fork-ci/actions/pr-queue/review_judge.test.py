@@ -1282,10 +1282,11 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # claude-settings: merges one config's keys into each user's Claude Code settings.json; blindspot: checks the
 # blind-spot explorer's findings and files them as labelled issues; turn-end-guard: a Stop hook that keeps an
 # orchestrator from ending a turn with open work and nothing to wake it; unit-watch: tells a T3 thread of failed
-# systemd units; checkout-cleanup: deletes agent checkouts that are over, once a day), and the merge gate reads none of
-# them.
+# systemd units; checkout-cleanup: deletes agent checkouts that are over, once a day; caretaker: keeps issues, boards,
+# branches and handoff files in step and queues writers for stuck PRs), and the merge gate reads none of them.
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'checkout-cleanup',
+OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'caretaker',
+              'checkout-cleanup',
               'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'direction-board',
               'event-replay', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views',
               'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'purpose-map', 'review-notes',

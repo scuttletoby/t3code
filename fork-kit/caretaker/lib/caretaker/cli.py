@@ -5,7 +5,7 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
   caretaker status [--config FILE]              the last cycle's numbers
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
-import argparse, fcntl, json, os, sys, time, urllib.parse
+import argparse, fcntl, json, os, re, sys, time, urllib.parse
 
 from . import apply as applymod, docs, report, rules, snapshot
 from .gh import Gh, GhError
@@ -13,7 +13,8 @@ from .work import Work
 
 DEFAULT_CONFIG = '~/.config/caretaker/config.json'
 STUCK = {'conflict': 'report', 'red': 'report', 'green': 'report', 'idle': 'report', 'graceMinutes': 30,
-         'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2}
+         'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2,
+         'infra': 'report', 'infraSteps': rules.INFRA_STEPS, 'flakyTests': [], 'maxReruns': 5}
 EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60}
 MERGED_DAYS, FULL_DAYS = 3, 21
 
@@ -41,6 +42,7 @@ def load_config(path):
     cfg.setdefault('maxClosingScale', 1)
     cfg.setdefault('minRemaining', {'core': 1000, 'graphql': 1000})
     cfg.setdefault('aliases', {})
+    cfg['runnerAlert'] = dict({'hours': 6, 'jobs': 3}, **(cfg.get('runnerAlert') or {}))
     names, repos = set(), []
     for r in cfg.get('repos') or []:
         if not isinstance(r, dict) or not snapshot.NAME.match(r.get('repo') or ''):
@@ -52,6 +54,13 @@ def load_config(path):
         for k in ('conflict', 'red', 'green', 'idle'):
             if r['stuck'][k] not in ('report', 'queue'):
                 raise ConfigError(f'{r["name"]}: stuck.{k} must be "report" or "queue"')
+        if r['stuck']['infra'] not in ('report', 'rerun'):
+            raise ConfigError(f'{r["name"]}: stuck.infra must be "report" or "rerun"')
+        try:
+            for p_ in [r['stuck']['infraSteps']] + list(r['stuck']['flakyTests']):
+                re.compile(p_)
+        except (re.error, TypeError) as e:
+            raise ConfigError(f'{r["name"]}: stuck.infraSteps / flakyTests: {e}')
         if any(r['stuck'][k] == 'queue' for k in ('conflict', 'red', 'green', 'idle')) and not (
                 isinstance(r.get('writer'), dict) and r['writer'].get('parentThreadId')):
             raise ConfigError(f'{r["name"]}: a stuck kind set to "queue" needs writer.parentThreadId')
@@ -138,12 +147,55 @@ def _due(st, key, minutes, now):
     return now - (st.get(key) or 0) >= minutes * 60 - 30
 
 
+def _ci_read(gh, r, prs, rs, state, now, errs):
+    """Red heads whose finished runs failed before their tests ran: {PR number: (rerun, again)} (rules.plan_ci).
+    A run attempt's jobs are read once (cached in the state by run and attempt); a job log only when the repository
+    names known flaky tests. Infra failures are kept per runner for the runner alert."""
+    st, repo, skip = r['stuck'], r['repo'], set(r['skipLabels'])
+    cache, used, out = rs.get('ci') or {}, set(), {}
+    seen_jobs = {e.get('job') for e in state['runnerEvents']}
+    for pr in prs:
+        if (pr['checks'] not in ('FAILURE', 'ERROR') or pr['fork'] or r['ownerLabel'] in pr['labels']
+                or any(l in skip for l in pr['labels'])):
+            continue
+        try:
+            runs = snapshot.head_runs(gh, repo, pr['head'])
+            causes = {}
+            for run_ in runs:
+                if run_['status'] != 'completed' or run_['conclusion'] not in rules.FAILED:
+                    continue
+                k = f'{run_["id"]}:{run_["attempt"]}'
+                if k not in cache:
+                    cs = []
+                    for j in snapshot.run_jobs(gh, repo, run_['id']):
+                        c = rules.job_cause(j, st['infraSteps'])
+                        if c == 'real' and st['flakyTests']:
+                            c = rules.job_cause(j, st['infraSteps'], st['flakyTests'],
+                                                snapshot.job_log(gh, repo, j['id']))
+                        cs.append(c)
+                        if c == 'infra' and j['id'] not in seen_jobs:
+                            seen_jobs.add(j['id'])
+                            state['runnerEvents'].append({'t': now, 'runner': j['runner'], 'repo': r['name'],
+                                                          'pr': pr['number'], 'job': j['id']})
+                    cache[k] = cs
+                used.add(k)
+                causes[run_['id']] = cache[k]
+            v = rules.plan_ci(runs, causes)
+            if v:
+                out[pr['number']] = v
+        except GhError as e:
+            errs.append(f'CI runs of #{pr["number"]} ({e})')
+    rs['ci'] = {k: v for k, v in cache.items() if k in used}
+    return out
+
+
 def cycle(cfg, gh, work, now, dry_run=False, run=None):
     """One cycle over every repository, board and file. Returns the run summary (also written to status.json)."""
     sd = cfg['stateDir']
     state = _load(os.path.join(sd, 'state.json'), {})
     state.setdefault('repos', {})
     state.setdefault('boards', {})
+    state.setdefault('runnerEvents', [])
     write = cfg['mode'] == 'write' and not dry_run
     if not dry_run and state.get('mode') != cfg['mode']:
         # a new mode (shadow -> write) reads everything again at once: a shadow run's full scan, board and file
@@ -194,11 +246,14 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         except GhError as e:
             errors[name].append(f'open PRs ({e})')
             continue
-        a, f, keys = rules.plan_prs(r, prs, work, rs['seen'], rs['queued'], now)
+        ci = _ci_read(gh, r, prs, rs, state, now, errors[name]) if r['stuck']['infra'] == 'rerun' else {}
+        a, f, keys = rules.plan_prs(r, prs, work, rs['seen'], rs['queued'], now, ci)
         rs['seen'] = {k: v for k, v in rs['seen'].items() if k in keys}
         rs['queued'] = {k: v for k, v in rs['queued'].items() if now - v['at'] < 14 * 86400}
         ctx['queued'] = rs['queued']
-        writers = a[:r['stuck']['maxPerRun']]
+        reruns = [x for x in a if x['type'] == 'ci.rerun'][:r['stuck']['maxReruns']]
+        a = [x for x in a if x['type'] != 'ci.rerun']
+        writers = reruns + a[:r['stuck']['maxPerRun']]
         for extra in a[r['stuck']['maxPerRun']:]:
             f.append(rules.finding(f'pr.{extra["kind"]}', f'#{extra["pr"]}', f'{extra["words"]}; nobody works on '
                                    'it', 'a writer is queued on a later run', True))
@@ -251,6 +306,17 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
                              'words': json.dumps({k: v for k, v in a.items() if k not in ('type', 'key')})[:300]}
                             for a in held]
         do(actions, ctx, name)
+
+    # a runner that keeps losing its network: named in the report of the repository it failed most in
+    state['runnerEvents'] = [e for e in state['runnerEvents'] if now - e.get('t', 0) < 86400]
+    ra = cfg.get('runnerAlert') or {'hours': 6, 'jobs': 3}
+    for runner, count, refs in rules.plan_runners(state['runnerEvents'], now, ra['hours'], ra['jobs']):
+        homes = [x.split('#')[0] for x in refs]
+        home = max((n for n in findings if n in homes), key=homes.count, default=None)
+        if home:
+            findings[home].append(rules.finding('ci.runner', f'runner {runner}', f'{count} jobs failed before their '
+                                                f'tests ran in {ra["hours"]} h ({", ".join(refs[:8])})',
+                                                'check its network, or take it out of the pool'))
 
     # ------------------------------------------------------------------------------------------------- boards
     for b in cfg['boards']:

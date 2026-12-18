@@ -62,10 +62,57 @@ def pr_problem(pr, now, st):
     return 'idle', f'{"draft, " if pr["draft"] else ""}no push or comment for {ago(quiet)}'
 
 
-def plan_prs(cfg, prs, work, seen, queued, now):
+# ---------------------------------------------------------------------------------- red before the tests ran
+
+FAILED = ('failure', 'timed_out')
+INFRA_STEPS = (r'(?i)^(set up job|set up runner|initialize containers|complete runner|.*\bcheckout\b.*|'
+               r'.*\bgit (clone|fetch)\b.*)$')
+
+
+def job_cause(job, infra_steps=INFRA_STEPS, flaky=(), log=None):
+    """Why one job failed: None (it did not), 'infra' (no step failed, or the first failed step is a checkout or
+    runner step: it failed before its tests ran), 'flaky' (its log names a known flaky test), or 'real'."""
+    if job['conclusion'] not in FAILED:
+        return None
+    failed = [s for s in job['steps'] if s[1] in FAILED]
+    if not failed or re.search(infra_steps, failed[0][0]):
+        return 'infra'
+    if log and any(re.search(p, log) for p in flaky):
+        return 'flaky'
+    return 'real'
+
+
+def plan_ci(runs, causes):
+    """A red head's finished failed runs, read with their jobs' causes ({run id: [cause, ...]}): (rerun, again) or
+    None when any failed job failed for real (then it is an ordinary red PR). `rerun` are first attempts whose every
+    failed job failed before its tests ran or in a known flaky test: their failed jobs are rerun ONCE. `again` are
+    later attempts that failed so again: no second rerun, the owner-bypass writer instead."""
+    failed = [r for r in runs if r['status'] == 'completed' and r['conclusion'] in FAILED]
+    if not failed or any(r['id'] not in causes for r in failed):
+        return None
+    if any(c == 'real' for r in failed for c in causes[r['id']] if c):
+        return None
+    if not all(any(causes[r['id']]) for r in failed):
+        return None                                     # a failed run with no failed job: not this rule
+    return [r for r in failed if r['attempt'] < 2], [r for r in failed if r['attempt'] >= 2]
+
+
+def plan_runners(events, now, hours=6, alert=3):
+    """Runners that failed `alert` or more jobs before their tests ran within `hours`: [(runner, count, refs)]."""
+    by = {}
+    for e in events:
+        if e.get('runner') and now - e['t'] < hours * 3600:
+            by.setdefault(e['runner'], []).append(e)
+    return sorted(((r, len(es), sorted({f'{x["repo"]}#{x["pr"]}' for x in es}))
+                   for r, es in by.items() if len(es) >= alert), key=lambda x: -x[1])
+
+
+def plan_prs(cfg, prs, work, seen, queued, now, ci=None):
     """Open pull requests: stuck ones get a writer through the slot filler (cfg.stuck.<kind> == 'queue') once per
     head, or a finding. `seen` {key: first seen} is updated in place (keys not seen this run are dropped by the
-    caller)."""
+    caller). `ci` {PR number: (rerun runs, again runs)} are red heads that failed before their tests ran (plan_ci):
+    a first failure is rerun at once, a repeat becomes kind 'infra' (a writer for the owner-bypass path)."""
+    ci = ci or {}
     repo, st = cfg['repo'], cfg['stuck']
     skip = set(cfg['skipLabels'])
     actions, findings, keys = [], [], set()
@@ -82,13 +129,25 @@ def plan_prs(cfg, prs, work, seen, queued, now):
         kind, words = pr_problem(pr, now, st)
         if not kind:
             continue
+        if kind == 'red' and n in ci and not pr['fork']:
+            rerun, again = ci[n]
+            if rerun:
+                for r in rerun:
+                    actions.append({'type': 'ci.rerun', 'key': f'rerun:{r["id"]}:{r["attempt"]}', 'pr': n,
+                                    'head': pr['head'], 'run': r['id'], 'attempt': r['attempt'], 'name': r['name']})
+                findings.append(finding('pr.infra', ref, 'failed before its tests ran (checkout, network or a known '
+                                        'flaky test): failed jobs rerun once', '', True))
+                continue
+            kind = 'infra'
+            words = ('failed again after one rerun, before its tests ran (checkout, network or a known flaky '
+                     'test): ' + ', '.join(f'{r["name"]} run {r["id"]}' for r in again))
         key = f'{kind}:{n}:{pr["head"][:12]}'
         keys.add(key)
         first = seen.setdefault(key, now)
         quiet = now - max(ts(pr['committedAt']) or now, ts(pr['updatedAt']) or now)
         grace = st['graceMinutes'] * 60
         who = work.names(repo, n)
-        mode = st.get(kind, 'report')
+        mode = st.get('red' if kind == 'infra' else kind, 'report')
         if key in queued:
             q = queued[key]
             if who and not who[0].startswith('unknown'):
@@ -110,6 +169,8 @@ def plan_prs(cfg, prs, work, seen, queued, now):
         if pr['fork']:
             findings.append(finding(f'pr.{kind}', ref, f'{words} (from another repository)', 'its author'))
             continue
+        if kind == 'infra':
+            grace = 0                                      # CI ran twice and nobody pushed: nothing to wait for
         if mode == 'queue' and now - first >= grace and quiet >= grace:
             actions.append({'type': 'queue.writer', 'key': key, 'kind': kind, 'pr': n, 'head': pr['head'],
                             'branch': pr['branch'], 'base': pr['base'], 'title': pr['title'], 'words': words})
@@ -124,6 +185,7 @@ def plan_prs(cfg, prs, work, seen, queued, now):
 
 def _next(kind):
     return {'conflict': 'queue a resolver (rebase onto the base)', 'red': 'queue a fixer or re-run',
+            'infra': 'owner bypass after the changed code\'s tests pass, plus a follow-up issue',
             'green': 'land it through the merge lane', 'idle': 'finish, hand over or close it'}[kind]
 
 

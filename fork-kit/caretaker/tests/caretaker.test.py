@@ -42,6 +42,15 @@ class World:
         self.prs, self.issues, self.branches, self.items = {}, {}, {}, {}
         self.timeline, self.comments = {}, {}
         self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0}
+        self.runs, self.logs, self.partial_runs = {}, {}, False                      # Actions runs {id: run + 'jobs'}; job logs {job id: text}
+
+    def text(self, path):
+        self.calls['rest'] += 1
+        return self.logs[int(re.match(r'repos/o/r/actions/jobs/(\d+)/logs$', path).group(1))]
+
+    def _run(self, r):
+        return {'id': r['id'], 'name': r['name'], 'workflow_id': r['workflow_id'], 'status': r['status'],
+                'conclusion': r['conclusion'], 'run_attempt': r['attempt'], 'head_sha': r['head']}
 
     def _pr_node(self, p):
         n = {k: p[k] for k in ('number', 'title', 'isDraft', 'state', 'merged', 'mergedAt', 'closedAt', 'updatedAt',
@@ -124,6 +133,27 @@ class World:
 
     def rest(self, method, path, body=None):
         self.calls['rest'] += 1
+        if path.startswith('repos/o/r/actions/runs'):
+            m = re.match(r'repos/o/r/actions/runs(?:/(\d+))?(/jobs|/rerun-failed-jobs)?(?:\?(.*))?$', path)
+            rid, sub, q = m.groups()
+            if method == 'GET' and not rid:
+                sha = dict(x.split('=', 1) for x in q.split('&'))['head_sha']
+                runs = [self._run(r) for r in self.runs.values() if r['head'] == sha]
+                return {'total_count': len(runs) + (1 if self.partial_runs else 0), 'workflow_runs': runs}
+            r = self.runs[int(rid)]
+            if method == 'GET' and sub == '/jobs':
+                return {'total_count': len(r['jobs']), 'jobs': [
+                    {'id': j['id'], 'name': j['name'], 'conclusion': j['conclusion'], 'runner_name': j['runner'],
+                     'steps': [{'name': a, 'conclusion': b} for a, b in j['steps']]} for j in r['jobs']]}
+            if method == 'GET':
+                return self._run(r)
+            if method == 'POST' and sub == '/rerun-failed-jobs':
+                r.update(status='in_progress', conclusion=None, attempt=r['attempt'] + 1)
+                for p in self.prs.values():
+                    if p['headRefOid'] == r['head']:
+                        p['checks'] = 'PENDING'
+                self.writes.append(('rerun', r['id']))
+                return None
         m = re.match(r'repos/o/r/git/ref/heads/(.+)$', path)
         if method == 'GET' and m:
             b = m.group(1)
@@ -226,6 +256,27 @@ class Rules(unittest.TestCase):
         self.assertEqual([(x['kind'], x['pr']) for x in a], [('green', 6), ('idle', 7)])
         self.assertEqual([(x['kind'], x['ref']) for x in f if not x['handled']], [('pr.owner', '#10')])
         self.assertEqual(rules.plan_prs(rcfg(), prs[:2], Nobody(), seen, {}, NOW)[0], [], 'report mode: idleHours')
+
+    def test_ci_cause_rerun_once_then_the_bypass_writer(self):
+        def job(*steps, c='failure'):
+            return {'id': 1, 'name': 'j', 'conclusion': c, 'runner': 'x', 'steps': [list(s) for s in steps]}
+        self.assertEqual(rules.job_cause(job(('Set up job', 'success'), ('Run actions/checkout@v4', 'failure'),
+                                             ('Run tests', 'skipped'))), 'infra')
+        self.assertEqual(rules.job_cause(job()), 'infra', 'lost runner: no step ran')
+        tests_red = job(('Checkout', 'success'), ('Run tests', 'failure'))
+        self.assertEqual(rules.job_cause(tests_red), 'real')
+        self.assertEqual(rules.job_cause(tests_red, flaky=[r'bg-guard\.test'], log='FAIL bg-guard.test.ts'), 'flaky')
+        self.assertIsNone(rules.job_cause(job(c='success')))
+        run1 = {'id': 5, 'name': 'Fast', 'status': 'completed', 'conclusion': 'failure', 'attempt': 1}
+        self.assertEqual(rules.plan_ci([run1], {5: ['infra', None]}), ([run1], []))
+        self.assertIsNone(rules.plan_ci([run1], {5: ['infra', 'real']}), 'a real failure: an ordinary red PR')
+        self.assertIsNone(rules.plan_ci([dict(run1, status='in_progress')], {}), 'not finished')
+        self.assertEqual(rules.plan_ci([dict(run1, attempt=2)], {5: ['flaky']}), ([], [dict(run1, attempt=2)]))
+        p = view(pr(5, checks='FAILURE'))
+        a, f, _ = rules.plan_prs(rcfg(), [p], Nobody(), {}, {}, NOW, {5: ([run1], [])})
+        self.assertEqual([(x['type'], x['run']) for x in a], [('ci.rerun', 5)])
+        a, f, _ = rules.plan_prs(rcfg(), [p], Nobody(), {}, {}, NOW, {5: ([], [dict(run1, attempt=2)])})
+        self.assertEqual([(x['type'], x['kind']) for x in a], [('queue.writer', 'infra')], 'no grace: CI ran twice')
 
     def test_delivered_issue_closes_only_when_clear(self):
         m = view(pr(9, state='MERGED', merged=True, mergedAt=iso(NOW - 600), closes=[3]))
@@ -435,6 +486,42 @@ class Cycle(unittest.TestCase):
         self.assertEqual(len(set(self.added)), 1)
         self.assertNotIn(('close', 3), self.w.writes)
         self.assertEqual(s['repos']['r']['errors'], [])
+
+    def test_red_before_tests_reruns_once_then_bypass_writer_and_names_the_runner(self):
+        w = self.w
+        self.cfg['repos'][0]['stuck']['infra'] = 'rerun'
+        self.cfg['runnerAlert'] = {'hours': 6, 'jobs': 3}
+        infra = [['Set up job', 'success'], ['Run actions/checkout@v4', 'failure'], ['Run tests', 'skipped']]
+        for n, steps, rid in ((20, infra, 501), (21, [['Checkout', 'success'], ['Run tests', 'failure']], 503),
+                              (22, infra, 504)):
+            w.prs[n] = pr(n, checks='FAILURE')
+            w.runs[rid] = {'id': rid, 'name': f'Fast {n}', 'workflow_id': 1, 'status': 'completed',
+                           'conclusion': 'failure', 'attempt': 1, 'head': w.prs[n]['headRefOid'],
+                           'jobs': [{'id': rid * 10, 'name': 'tests', 'conclusion': 'failure', 'runner': 'fleet-3',
+                                     'steps': steps}]}
+        w.runs[502] = dict(w.runs[501], id=502, workflow_id=2, conclusion='success', jobs=[])
+        w.partial_runs = True                              # a runs list cut short: nothing from it
+        self.cycle(NOW)
+        self.assertNotIn('rerun', [x[0] for x in w.writes])
+        w.partial_runs = False
+        self.cycle(NOW + 60)
+        self.assertEqual(sorted(x[1] for x in w.writes if x[0] == 'rerun'), [501, 504])   # not 503: tests failed
+        self.cycle(NOW + 120)                              # runs again: no second rerun (the attempt moved on)
+        self.assertEqual(len([x for x in w.writes if x[0] == 'rerun']), 2)
+        # the rerun of #20 fails at checkout again: no third run, the owner-bypass writer at once
+        w.runs[501].update(status='completed', conclusion='failure',
+                           jobs=[dict(w.runs[501]['jobs'][0], id=5011)])
+        w.prs[20]['checks'] = 'FAILURE'
+        self.cycle(NOW + 240)
+        self.assertEqual(len([x for x in w.writes if x[0] == 'rerun']), 2)
+        self.assertEqual([i for i in self.added if '-infra-' in i], [f'care-r-infra-20-{w.prs[20]["headRefOid"][:7]}'])
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('runner fleet-3', f.read())     # 5010, 5011 and 5040 failed before their tests ran
+        # a run that stopped before saving its state: no rerun of the second attempt, the same writer id
+        os.remove(os.path.join(self.tmp, 'state.json'))
+        self.cycle(NOW + 300)
+        self.assertEqual(len([x for x in w.writes if x[0] == 'rerun']), 2)
+        self.assertEqual(len({i for i in self.added if '-infra-' in i}), 1)
 
     def test_partial_or_unreadable_answers_close_nothing(self):
         self.w.partial = True                              # open PRs and board: a count that does not add up

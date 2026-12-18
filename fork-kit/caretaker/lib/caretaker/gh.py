@@ -68,6 +68,19 @@ class Gh:
             return self._gh(args)
         return self._gh(args + ['--input', '-'], json.dumps(body))
 
+    def text(self, path):
+        """A REST answer that is plain text (a job's log), not JSON."""
+        self.calls['rest'] += 1
+        try:
+            p = self.run([self.gh, 'api', path], capture_output=True, text=True, timeout=self.timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise GhError(f'gh api {path}: {e}')
+        if p.returncode != 0:
+            err = (p.stderr or '').strip().splitlines()
+            raise GhError(f'gh api {path}: {(err[-1] if err else f"exit {p.returncode}")[:300]}',
+                          missing='HTTP 404' in (p.stderr or ''))
+        return p.stdout or ''
+
     def remaining(self):
         """{'core': n, 'graphql': n}: what is left this hour (the rate_limit call itself is free)."""
         data = self._gh(['rate_limit'])
