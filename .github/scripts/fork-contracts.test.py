@@ -3967,6 +3967,8 @@ def required_mutant(mutate):
 for label, mutate in {
     "the Issues named job renamed": lambda wfs: wfs["fork-issue-check.yml"]["jobs"]["issues"].update(name="Issues"),
     "the issue check on push only": lambda wfs: wfs["fork-issue-check.yml"].update({True: {"push": None}}),
+    "fork_full_result never named plainly": lambda wfs: wfs["fork-tests.yml"]["jobs"]["fork_full_result"].update(
+        name="fork-full-result (no full run)"),
 }.items():
     check(f"required: {label} fails", bool(required_mutant(mutate)))
 
