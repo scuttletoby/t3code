@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""caretaker-user-install: run the caretaker every 5 minutes for this user (fork-kit/caretaker/README.md).
+
+  caretaker-user-install [--config FILE]     copy, check the config, start the timer
+  caretaker-user-install --uninstall         stop the timer, remove the copy (config, state and journal stay)
+
+Copies bin/caretaker, lib/caretaker/*.py and common/t3_api.py to ~/.local/share/fork-kit/caretaker (a new copy beside
+the old, swapped in one rename), writes the systemd user units from systemd/, and enables the timer. It first loads
+the config with the new copy and installs nothing when the caretaker refuses it. Safe to run again. No root.
+Exit 0 done, 2 an error."""
+import argparse, glob, os, shutil, subprocess, sys
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+COMMON = os.path.join(os.path.dirname(KIT), 'common')
+HOME = os.path.expanduser('~')
+DEST = os.path.join(HOME, '.local', 'share', 'fork-kit', 'caretaker')
+UNITS = os.path.join(HOME, '.config', 'systemd', 'user')
+NAMES = ('caretaker.service', 'caretaker.timer')
+
+
+def files():
+    out = [('bin/caretaker', os.path.join(KIT, 'bin', 'caretaker')),
+           ('common/t3_api.py', os.path.join(COMMON, 't3_api.py'))]
+    for p in sorted(glob.glob(os.path.join(KIT, 'lib', 'caretaker', '*.py'))):
+        out.append((f'lib/caretaker/{os.path.basename(p)}', p))
+    return out
+
+
+def call(argv, must=True):
+    p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if must and p.returncode != 0:
+        sys.exit(f'caretaker-user-install: {" ".join(argv)}: {(p.stderr or p.stdout).strip()[-400:]}')
+    return p
+
+
+def install(config):
+    new = DEST + '.new'
+    if os.path.isdir(new):
+        shutil.rmtree(new)          # a copy left by a stop half-way: made again
+    for rel, src in files():
+        dst = os.path.join(new, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    os.chmod(os.path.join(new, 'bin', 'caretaker'), 0o755)
+    p = call([sys.executable, '-I', '-B', os.path.join(new, 'bin', 'caretaker'), 'status', '--config', config],
+             must=False)
+    if p.returncode != 0:
+        shutil.rmtree(new)
+        sys.exit(f'caretaker-user-install: the caretaker refuses {config}: {p.stderr.strip()[-400:]}; nothing changed')
+    old = DEST + '.old'
+    if os.path.isdir(old):
+        shutil.rmtree(old)
+    if os.path.isdir(DEST):
+        os.rename(DEST, old)
+    os.rename(new, DEST)
+    if os.path.isdir(old):
+        shutil.rmtree(old)
+    os.makedirs(UNITS, exist_ok=True)
+    for n in NAMES:
+        with open(os.path.join(KIT, 'systemd', n)) as f:
+            text = f.read()
+        if config != os.path.join(HOME, '.config', 'caretaker', 'config.json'):
+            text = text.replace('%h/.config/caretaker/config.json', config)
+        part = os.path.join(UNITS, n + '.part')
+        with open(part, 'w') as f:
+            f.write(text)
+        os.replace(part, os.path.join(UNITS, n))
+    call(['systemctl', '--user', 'daemon-reload'])
+    call(['systemctl', '--user', 'enable', '--now', 'caretaker.timer'])
+    print(f'caretaker installed in {DEST}; timer on (every 5 min). Mode is the config\'s "mode".')
+
+
+def uninstall():
+    call(['systemctl', '--user', 'disable', '--now', 'caretaker.timer'], must=False)
+    for n in NAMES:
+        try:
+            os.remove(os.path.join(UNITS, n))
+        except FileNotFoundError:
+            pass
+    call(['systemctl', '--user', 'daemon-reload'], must=False)
+    if os.path.isdir(DEST):
+        shutil.rmtree(DEST)
+    print('caretaker removed; its config, state and journal stay.')
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='caretaker-user-install')
+    ap.add_argument('--config', default=os.path.join(HOME, '.config', 'caretaker', 'config.json'))
+    ap.add_argument('--uninstall', action='store_true')
+    a = ap.parse_args()
+    if a.uninstall:
+        return uninstall()
+    return install(os.path.abspath(os.path.expanduser(a.config)))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
