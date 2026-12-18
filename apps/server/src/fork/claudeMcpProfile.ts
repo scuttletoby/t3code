@@ -95,7 +95,7 @@ const isRefusal = Schema.is(ClaudeMcpProfileError);
 
 /**
  * The SDK options a profile adds, and the outside servers the session may then show. `hooks` holds
- * the call-time guard; ClaudeAdapterV2 merges it into its own hooks.
+ * the call-time guard; ClaudeAdapter merges it into its own hooks.
  */
 export interface ClaudeMcpProfilePlan {
   readonly name: string;
@@ -1009,7 +1009,7 @@ export const __testing = {
 };
 
 /**
- * The plan with its T3 tool set fixed when its `options` are first read: ClaudeAdapterV2 reads
+ * The plan with its T3 tool set fixed when its `options` are first read: ClaudeAdapter reads
  * them only to open a new process, after the old one closed. A turn that keeps the live process (a
  * continuation, the same plan) or is refused before replacing it (background work still runs)
  * leaves that process's set as its turn fixed it, so a running turn keeps its set.
@@ -1032,7 +1032,7 @@ const fixedWhenOpened = (
   }) as ClaudeMcpProfilePlan;
 };
 
-/** The env marker for the thread's opening Claude process (ClaudeAdapterV2's `openQuery`). */
+/** The env marker for the thread's opening Claude process (ClaudeAdapter's `openQuery`). */
 export { threadRoleEnv } from "./overseerThreads.ts";
 
 /** The thread's Claude plan, or a refusal, from {@link makeThreadMcpProfiles}. */

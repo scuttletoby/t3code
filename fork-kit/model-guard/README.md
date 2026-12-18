@@ -95,7 +95,7 @@ Where the effort is read:
   | Driver kind   | Effort id         | Read in                                                             |
   | ------------- | ----------------- | ------------------------------------------------------------------- |
   | `claudeAgent` | `effort`          | `apps/server/src/claudeModelOptions.ts`                             |
-  | `codex`       | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`       |
+  | `codex`       | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts`       |
   | `fx`          | `effort`          | `packages/provider-fx/src/server/acpSupport.ts`                     |
   | `grok`        | `reasoningEffort` | Retired built-in, kept for older linked servers                     |
   | `kiro`        | `reasoningEffort` | `packages/provider-kiro/src/server/adapter.ts`                      |

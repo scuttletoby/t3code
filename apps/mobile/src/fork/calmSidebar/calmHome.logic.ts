@@ -17,14 +17,14 @@ import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 
 import { registerThreadDismissal } from "../../features/home/thread-dismissal";
-import type { ThreadListV2ShelfSpacerItem } from "../../features/threads/thread-list-shelf-anchor";
+import type { ThreadListShelfSpacerItem } from "../../features/threads/thread-list-shelf-anchor";
 import {
-  isThreadListV2ListItem,
+  isThreadListRowItem,
   threadHasUnseenCompletion,
-  threadListV2ListItemsAreEqual,
-  type ThreadListV2ListItem,
-  type ThreadListV2ThreadListItem,
-} from "../../features/threads/threadListV2";
+  threadListRowsAreEqual,
+  type ThreadListRowItem,
+  type ThreadListThreadRow,
+} from "../../features/threads/threadList";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 
 /**
@@ -75,12 +75,12 @@ export type CalmHomeLayout =
   | { readonly kind: "off" }
   | {
       readonly kind: "calm";
-      readonly data: ThreadListV2ListItem[];
+      readonly data: ThreadListRowItem[];
       /** The last role row, which also draws the group heading; null when nothing folds. */
-      readonly groupItem: ThreadListV2ListItem | null;
+      readonly groupItem: ThreadListRowItem | null;
       readonly group: CalmHomeGroup | null;
       /** Each listed assistant's role row, drawn as a card; empty when the card switch is off. */
-      readonly cards: ReadonlyMap<ThreadListV2ListItem, AssistantCard>;
+      readonly cards: ReadonlyMap<ThreadListRowItem, AssistantCard>;
       /**
        * A calm row's key to upstream's row key at the same index. Upstream wakes the swipe rows
        * by index in its own list (onLoad and on every list change), so a calm row counts as awake
@@ -93,17 +93,17 @@ const OFF: CalmHomeLayout = { kind: "off" };
 
 type Section = "top" | "working" | "snoozed" | "settled";
 
-function sectionAfter(item: ThreadListV2ListItem, section: Section): Section {
-  if (item.type === "v2-working-shelf") return "working";
-  if (item.type === "v2-snoozed-shelf") return "snoozed";
-  if (item.type === "v2-settled-shelf") return "settled";
+function sectionAfter(item: ThreadListRowItem, section: Section): Section {
+  if (item.type === "list-working-shelf") return "working";
+  if (item.type === "list-snoozed-shelf") return "snoozed";
+  if (item.type === "list-settled-shelf") return "settled";
   return section;
 }
 
-function shelfSection(item: ThreadListV2ListItem): Section | null {
-  if (item.type === "v2-working-shelf") return "working";
-  if (item.type === "v2-snoozed-shelf") return "snoozed";
-  if (item.type === "v2-settled-shelf") return "settled";
+function shelfSection(item: ThreadListRowItem): Section | null {
+  if (item.type === "list-working-shelf") return "working";
+  if (item.type === "list-snoozed-shelf") return "snoozed";
+  if (item.type === "list-settled-shelf") return "settled";
   return null;
 }
 
@@ -112,15 +112,15 @@ function shelfSection(item: ThreadListV2ListItem): Section | null {
  * header counts one fewer, and a header left with none is dropped (upstream draws none at zero).
  */
 function withoutMovedFromShelves(
-  rows: ReadonlyArray<ThreadListV2ListItem>,
+  rows: ReadonlyArray<ThreadListRowItem>,
   moved: ReadonlyMap<Section, number>,
-): ThreadListV2ListItem[] {
-  return rows.flatMap((item): ThreadListV2ListItem[] => {
+): ThreadListRowItem[] {
+  return rows.flatMap((item): ThreadListRowItem[] => {
     // Only shelf headers carry a count (threads, pending rows and project folders do not).
     if (
-      item.type !== "v2-working-shelf" &&
-      item.type !== "v2-snoozed-shelf" &&
-      item.type !== "v2-settled-shelf"
+      item.type !== "list-working-shelf" &&
+      item.type !== "list-snoozed-shelf" &&
+      item.type !== "list-settled-shelf"
     ) {
       return [item];
     }
@@ -136,17 +136,17 @@ function inFoldedShelf(thread: EnvironmentThreadShell, now: string): boolean {
   return thread.settledOverride === "settled" || effectiveSnoozed(thread, { now });
 }
 
-/** Upstream's divider rule (buildThreadListV2ListItems), run again on the calm order. */
+/** Upstream's divider rule (buildThreadListRowItems), run again on the calm order. */
 function withTrailingDividers(
-  rows: ReadonlyArray<ThreadListV2ListItem>,
+  rows: ReadonlyArray<ThreadListRowItem>,
   groupKey: string | null,
-): ThreadListV2ListItem[] {
+): ThreadListRowItem[] {
   return rows.map((entry, index) => {
-    if (entry.type !== "v2-thread" && entry.type !== "v2-pending") return entry;
+    if (entry.type !== "list-thread" && entry.type !== "list-pending") return entry;
     const next = rows[index + 1];
     const showTrailingDivider =
       entry.key !== groupKey &&
-      (next?.type === "v2-thread" || (next?.type === "v2-pending" && !next.showPendingDivider));
+      (next?.type === "list-thread" || (next?.type === "list-pending" && !next.showPendingDivider));
     if (entry.key === groupKey) return { ...entry, showTrailingDivider };
     return showTrailingDivider === entry.showTrailingDivider
       ? entry
@@ -155,7 +155,7 @@ function withTrailingDividers(
 }
 
 export function calmHomeLayout(input: {
-  readonly items: ReadonlyArray<ThreadListV2ListItem>;
+  readonly items: ReadonlyArray<ThreadListRowItem>;
   readonly roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>;
   readonly enabled: boolean;
   readonly searching: boolean;
@@ -170,12 +170,12 @@ export function calmHomeLayout(input: {
   readonly assistantCard: boolean;
 }): CalmHomeLayout {
   if (!input.enabled || input.searching) return OFF;
-  const threadRows: ThreadListV2ThreadListItem[] = [];
+  const threadRows: ThreadListThreadRow[] = [];
   const sectionByKey = new Map<string, Section>();
   let section: Section = "top";
   for (const item of input.items) {
     section = sectionAfter(item, section);
-    if (item.type !== "v2-thread") continue;
+    if (item.type !== "list-thread") continue;
     threadRows.push(item);
     sectionByKey.set(item.key, section);
   }
@@ -217,7 +217,7 @@ export function calmHomeLayout(input: {
     moved,
   );
   const data = withTrailingDividers([...roleRows, ...rest], groupKey);
-  const cards = new Map<ThreadListV2ListItem, AssistantCard>();
+  const cards = new Map<ThreadListRowItem, AssistantCard>();
   const assistantRows = input.assistantCard
     ? partition.roleRows.filter((role) => role.role === "assistant")
     : [];
@@ -225,7 +225,7 @@ export function calmHomeLayout(input: {
     const cardKey = rowByThread.get(assistantRow.thread)?.key;
     const cardIndex = cardKey === undefined ? -1 : data.findIndex((item) => item.key === cardKey);
     const cardSource = data[cardIndex];
-    if (cardSource?.type !== "v2-thread") continue;
+    if (cardSource?.type !== "list-thread") continue;
     // A fresh object, as the group row is: the row type and equality key off the object.
     const cardItem = { ...cardSource };
     data[cardIndex] = cardItem;
@@ -309,8 +309,8 @@ export function calmRolesAtom(
   return enabled ? roles : NO_CALM_ROLES;
 }
 
-const GROUP_BY_ITEM = new WeakMap<ThreadListV2ListItem, CalmHomeGroup>();
-const CARD_BY_ITEM = new WeakMap<ThreadListV2ListItem, AssistantCard>();
+const GROUP_BY_ITEM = new WeakMap<ThreadListRowItem, CalmHomeGroup>();
+const CARD_BY_ITEM = new WeakMap<ThreadListRowItem, AssistantCard>();
 
 function sameGroup(a: CalmHomeGroup | undefined, b: CalmHomeGroup | undefined): boolean {
   if (a === b) return true;
@@ -328,19 +328,19 @@ function sameCard(a: AssistantCard | undefined, b: AssistantCard | undefined): b
  * An item of upstream's home list: its rows plus the shelf spacer it inserts. Calm's own `data`
  * holds no spacer, but its props sit on upstream's list, so they take the list's item type.
  */
-export type CalmHomeListItem = ThreadListV2ListItem | ThreadListV2ShelfSpacerItem;
+export type CalmHomeListItem = ThreadListRowItem | ThreadListShelfSpacerItem;
 
 export function calmHomeItemsAreEqual(a: CalmHomeListItem, b: CalmHomeListItem): boolean {
-  if (!isThreadListV2ListItem(a) || !isThreadListV2ListItem(b)) return a.type === b.type;
+  if (!isThreadListRowItem(a) || !isThreadListRowItem(b)) return a.type === b.type;
   return (
-    threadListV2ListItemsAreEqual(a, b) &&
+    threadListRowsAreEqual(a, b) &&
     sameGroup(GROUP_BY_ITEM.get(a), GROUP_BY_ITEM.get(b)) &&
     sameCard(CARD_BY_ITEM.get(a), CARD_BY_ITEM.get(b))
   );
 }
 
 function calmItemType(item: CalmHomeListItem): string {
-  if (!isThreadListV2ListItem(item)) return item.type;
+  if (!isThreadListRowItem(item)) return item.type;
   const grouped = GROUP_BY_ITEM.has(item);
   if (CARD_BY_ITEM.has(item)) {
     return grouped ? "fork-calm-assistant-card-group-row" : "fork-calm-assistant-card";
@@ -349,7 +349,7 @@ function calmItemType(item: CalmHomeListItem): string {
 }
 
 export interface CalmHomeListProps<Info extends { readonly item: CalmHomeListItem }> {
-  readonly data?: ThreadListV2ListItem[];
+  readonly data?: ThreadListRowItem[];
   readonly renderItem?: (info: Info) => ReactNode;
   readonly getItemType?: (item: CalmHomeListItem) => string;
   readonly itemsAreEqual?: (a: CalmHomeListItem, b: CalmHomeListItem) => boolean;
@@ -370,7 +370,7 @@ export function calmHomeListProps<Info extends { readonly item: CalmHomeListItem
   return {
     data: layout.data,
     renderItem: (info) => {
-      const card = isThreadListV2ListItem(info.item) ? cards.get(info.item) : undefined;
+      const card = isThreadListRowItem(info.item) ? cards.get(info.item) : undefined;
       return render(info, info.item === groupItem ? group : null, card ?? null);
     },
     getItemType: calmItemType,

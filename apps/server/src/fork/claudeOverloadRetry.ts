@@ -17,7 +17,7 @@ import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import type * as Semaphore from "effect/Semaphore";
 
-import type { ClaudeAgentSdkQuerySession } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import type { ClaudeAgentSdkQuerySession } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import { addClaudeLedgerUsage, type ClaudeLedgerUsage } from "../provider/ClaudeTurnTokenUsage.ts";
 
 /**

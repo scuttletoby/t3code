@@ -11,7 +11,7 @@ import {
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 
-import { claudeApprovalPresentation } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { claudeApprovalPresentation } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import { type ChildPromptAnswerInput, planChildPromptAnswer } from "./childPromptAnswer.ts";
 import bashTouch from "./fixtures/claudeRecordedAsks/default.json" with { type: "json" };
 import planNoAsk from "./fixtures/claudeRecordedAsks/plan2.json" with { type: "json" };

@@ -24,16 +24,16 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../provider/ClaudeModelCatalog.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as Downgrade from "./claudeModelDowngrade.ts";
 
-const INSTANCE = ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER);
+const INSTANCE = ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER);
 const MODEL = { instanceId: INSTANCE, model: "claude-sonnet-4-6" } satisfies ModelSelection;
 const CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
-const POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const POLICY = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: "/workspace",
@@ -109,7 +109,7 @@ const noFallbackNotice = frame({
   content: "Claude's safeguards declined this request.",
 });
 
-type Terminal = Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }>;
+type Terminal = Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }>;
 
 /**
  * Runs one turn per entry of `turns` on one thread, each sending its frames; returns each turn's
@@ -131,8 +131,8 @@ const runTurns = (
     const processes: Array<Queue.Queue<SDKMessage>> = [];
     let closes = 0;
     const setModels: Array<string | undefined> = [];
-    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-      instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+    const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
+      instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: CLAUDE_SETTINGS,
       environment: {},
       attachmentsDir: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
@@ -234,7 +234,7 @@ const failureOf = (terminal: Terminal | undefined) =>
 describe("Claude model downgrade refusal", () => {
   it("turns Claude Code's refusal fallback off in every query's env", () => {
     for (const environment of [{ KEPT: "1" }, undefined]) {
-      const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      const options = ClaudeAdapter.makeClaudeQueryOptions({
         modelSelection: MODEL,
         nativeThreadId: NATIVE_THREAD,
         resume: false,

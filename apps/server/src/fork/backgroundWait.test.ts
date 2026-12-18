@@ -26,8 +26,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
@@ -106,7 +106,7 @@ const serviceWait = (input: {
       providerSessionId,
       awaitBackgroundTasks: (call: { readonly taskIds: ReadonlyArray<string> }) =>
         Effect.succeed({ matched: call.taskIds.filter((taskId) => input.live.includes(taskId)) }),
-    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
     const layer = ThreadManagementService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -197,10 +197,10 @@ describe("an awaited task that already ended", () => {
 });
 
 const MODEL = {
-  instanceId: ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER),
+  instanceId: ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER),
   model: "claude-sonnet-4-6",
 };
-const POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const POLICY = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: "/workspace",
@@ -211,8 +211,8 @@ describe("a task that ends during the wait", () => {
   it.effect("is recorded by the Claude adapter and reported once", () =>
     Effect.gen(function* () {
       const processes: Array<Queue.Queue<SDKMessage>> = [];
-      const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-        instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+      const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
+        instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: CLAUDE_SETTINGS,
         environment: {},
         attachmentsDir: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
