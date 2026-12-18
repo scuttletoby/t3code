@@ -184,6 +184,8 @@ export const layerRoutes = Layer.mergeAll(
   // when it answers again (placement P10).
   RemoteTaskMachineLost.layer,
   // POST/GET /api/fork/delegate: the slot filler starts and counts a thread's children; a session token only.
+  // Also GET /api/fork/guard-approvals and POST .../decide (issue 1824): a person approves a command
+  // an agent guard refused, and the thread is woken through the filler's notify.
   FillerDelegate.layer,
   // A parent here whose task's thread here waits on an approval, secret or pairing card.
   LocalTaskPromptWakes.layer,

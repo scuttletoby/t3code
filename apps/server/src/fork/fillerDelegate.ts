@@ -41,6 +41,7 @@ import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
+import * as GuardApprovalsRoutes from "./guardApprovals/guardApprovalsRoutes.ts";
 import * as PacingExemption from "./pacingExemption.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
@@ -1251,9 +1252,31 @@ export const layerRoutes = Layer.unwrap(
       ),
     });
     const world = makeWorld(threads, receipts, gate, inUse, notifies);
+    const heldFromBoot = (yield* WorkAdmission).heldFromBoot;
+    // Issue 1824: a person's tap on a refused guard command wakes its thread through this notify.
+    const guardApprovals = yield* GuardApprovalsRoutes.makeLayer({
+      auth,
+      threads,
+      textMax: NOTIFY_TEXT_MAX,
+      sweep: !heldFromBoot,
+      notify: (threadId, requestId, text) =>
+        runFillerNotify(world, {
+          parentThreadId: ThreadId.make(threadId),
+          requestId: OrchestratorMcpClientRequestId.make(requestId),
+          text,
+        }).pipe(
+          Effect.map((answer) =>
+            answer.type === "refused"
+              ? answer.code === "parent_missing"
+                ? ("gone" as const)
+                : ("failed" as const)
+              : answer.type,
+          ),
+        ),
+    });
     // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
     // trial that can still roll back. `serve --hold-work` starts nothing.
-    if (!(yield* WorkAdmission).heldFromBoot) {
+    if (!heldFromBoot) {
       // The held notify messages, every 5 s as the held question wakes.
       yield* forkParked(notifies.keepRetrying);
       yield* forkParked(
@@ -1277,6 +1300,7 @@ export const layerRoutes = Layer.unwrap(
       HttpRouter.add("POST", FILLER_NOTIFY_PATH, handleNotify(auth, world)),
       HttpRouter.add("GET", FILLER_LINKS_PATH, handleLinks(auth, links)),
       HttpRouter.add("GET", FILLER_MEMORY_PATH, handleMemory(auth, world, readMemory)),
+      guardApprovals,
     );
   }),
 );
