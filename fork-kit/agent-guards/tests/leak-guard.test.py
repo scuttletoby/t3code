@@ -210,6 +210,22 @@ class PostTest(Case):
                      f'git commit -m "$(cat {FAKE_PLACE}/bad)"',
                      f"gh pr comment 1 --body 'log: {place}/c.log' | tee {place}/c.log")
 
+    def test_gh_event_listen_posts_nothing_but_an_unknown_event_flag_is_read(self):
+        """`gh event listen` (gh's own advice to wait instead of polling) and `gh event subscription` send GitHub only a
+        PR URL, event names and an id, kept for the caller's account alone: they pass whatever the URL names. A
+        subcommand or flag the guard does not know may send text, so it is still read as a post."""
+        url = f'https://github.com/{FAKE_PLACE}/r/pull/7'
+        self.passes(f'gh event listen --resource {url} --event com.github.pull_request.state.changed.v1 --timeout 1h',
+                    f'gh event listen --resource={url} --event a,b --count 2 -q .type --follow',
+                    f'timeout 3600 gh event listen --resource {url} --event x | head -1',
+                    f'gh event subscription create --resource {url} --event x --json id',
+                    f'gh event listen --resource {url} --event x 2>&1 >/dev/null',
+                    f'gh event subscription list -L 5 -q .{FAKE_PLACE}', f'gh event subscription ls -q .{FAKE_PLACE}',
+                    f'gh event subscription view {FAKE_PLACE}', f'gh event subscription delete {FAKE_PLACE}',
+                    f'gh event --help > {FAKE_PLACE}.txt')
+        self.refused(f'gh event listen --resource {url} --note x', f'gh event subscription rename sub_1 {FAKE_PLACE}',
+                     f'gh event listen --resource {url} extra')
+
     def test_only_private_repos_go_unread(self):
         """With leakGuard.privateRepos, does a post go unread only to a listed repo named for certain (by -R, a
         literal API path, an item URL, the folder's one remote), while every other repo, and a target that is not
