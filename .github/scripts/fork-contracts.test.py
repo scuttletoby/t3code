@@ -114,9 +114,10 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                fork-checks steps skip on a pull request and its head runs and run in every other run
                (Fork tests daily's call too).
   checks-daily fork-checks.yml's check job skips on every pull_request_target event and runs every step
-               when Fork tests daily calls it on main, over the main commits since that workflow's previous
-               finished run (its range step, run here on a scratch repository: an ancestor, a rebased copy,
-               none, no previous run); its finding fails the daily run's alert; outside_pr still fails an
+               when Fork tests daily calls it on main, over the main commits since that workflow's last
+               green run, so a red run's commits are checked again (its range step, run here on a scratch
+               repository: an ancestor, past a red run, a rebased copy, none, no green run); its finding
+               fails the daily run's alert; outside_pr still fails an
                outside pull request on every event (#1090).
   windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
                reads only, cancels an older run, hides no red result, keeps the recorded steps of
@@ -6320,9 +6321,10 @@ for label, edit in {
 # --- checks-daily (owner 12-18; was checks-edited, #1090, #1134) ---------------------------------------------
 # fork-checks.yml checks no pull request: its check job skips on every pull_request_target event (an own branch's too),
 # so a pull request never waits for it, and runs every step when Fork tests daily calls it on main. Its range step
-# starts at the commit the daily workflow's previous finished run checked (or that commit's rebased copy) and the three
-# checks judge that range: a finding fails the check job, and with it the daily run's alert. outside_pr still fails
-# an outside pull request on every pull_request_target event (it needs no check of this file to run).
+# starts at the commit the daily workflow's last green run checked (or that commit's rebased copy; a red run does
+# not move it, so its commits are checked again) and the three checks judge that range: a finding fails the check
+# job, and with it the daily run's alert. outside_pr still fails an outside pull request on every pull_request_target
+# event (it needs no check of this file to run).
 CHECKS_FILE = "fork-checks.yml"
 CHECK_NAME = "No database schema changes"
 RANGE_ENV = {"BASE_SHA": "${{ steps.range.outputs.base }}", "HEAD_SHA": "${{ github.sha }}"}
@@ -6533,15 +6535,15 @@ def range_problems():
     (bin_dir / "gh").write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$GH_ARGS"\n[ "$GH_FAIL" = 1 ] && exit 1\n'
                                 'exec jq -r "$4" "$GH_RUNS"\n')
     (bin_dir / "gh").chmod(0o755)
-    runs_url = "repos/o/r/actions/workflows/fork-tests-daily.yml/runs?branch=main&status=completed&per_page=30"
+    runs_url = "repos/o/r/actions/workflows/fork-tests-daily.yml/runs?branch=main&status=success&per_page=1"
     problems = []
     for i, (label, head, runs, want) in enumerate([
-        ("the newest finished run's commit, an ancestor (a cancelled run skipped)", f3,
+        ("the newest green run's commit, an ancestor (a cancelled run skipped)", f3,
          [("cancelled", f3), ("success", f1)], f1),
-        ("a red previous run counts (each range is checked once)", f3, [("failure", f2), ("success", f1)], f2),
+        ("a red run, then the next run still covers those commits", f3, [("failure", f2), ("success", f1)], f1),
         ("main rebased since: the commit's copy", f4, [("success", f2)], f2n),
         ("main rebased and the commit has no copy: fails", f4, [("success", x)], None),
-        ("no previous run: the last 24 hours", f3, [], f2),
+        ("no green run: the last 24 hours", f3, [], f2),
         ("the run list unreadable: fails", f3, "fail", None),
     ]):
         ws = tmp / f"ws{i}"
@@ -6566,8 +6568,8 @@ def range_problems():
 
 
 problems = range_problems()
-check("checks-daily: the range starts at the previous finished daily run's commit (or its rebased copy; the last 24 "
-      "hours when there is none) and fails when it cannot tell", not problems, "; ".join(problems))
+check("checks-daily: the range starts at the last green daily run's commit, past red runs (or its rebased copy; "
+      "the last 24 hours when there is none) and fails when it cannot tell", not problems, "; ".join(problems))
 
 # --- review-kit (#957) ---------------------------------------------------------------------------
 # The fork keeps its kit settings under its own name, so the general kit's tests do not name them (#957 item 5).

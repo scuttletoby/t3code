@@ -89,7 +89,7 @@ test("the config line lists files that this commit has", () => {
 });
 
 // Why the workflows do not run the check as intended; empty when it does. Since owner 12-18 the check job skips on
-// every pull request and Fork tests daily calls the workflow on main, over the main commits since its previous run
+// every pull request and Fork tests daily calls the workflow on main, over the main commits since its last green run
 // (fork-contracts.test.py, checks-daily, evaluates the if: expressions; this pins the step and the call).
 function workflowProblems(workflow, daily) {
   const problems = [];
@@ -118,7 +118,7 @@ function workflowProblems(workflow, daily) {
   expect(
     /^ {10}BASE_SHA: \$\{\{ steps\.range\.outputs\.base \}\}$/m.test(body) &&
       /^ {10}HEAD_SHA: \$\{\{ github\.sha \}\}$/m.test(body),
-    "the step does not judge the main commits since the previous daily run",
+    "the step does not judge the main commits since the last green daily run",
   );
   expect(
     /run: node --test .*fork-upstream-files-check\.test\.cjs/.test(workflow),
@@ -159,7 +159,7 @@ function workflowProblems(workflow, daily) {
 
 const read = () => [fs.readFileSync(WORKFLOW, "utf8"), fs.readFileSync(DAILY, "utf8")];
 
-test("the check runs in the schema job over the main commits since the previous daily run, only in Fork tests daily", () => {
+test("the check runs in the schema job over the main commits since the last green daily run, only in Fork tests daily", () => {
   assert.deepEqual(workflowProblems(...read()), []);
 });
 

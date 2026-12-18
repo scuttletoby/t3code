@@ -815,7 +815,7 @@ function scratchRepo() {
 }
 
 // The workflow's range step (it checks out the commit the run checks), run as CI runs it, against `origin` (a local
-// repository), with a gh on PATH that answers the previous daily run's commit: PREV.
+// repository), with a gh on PATH that answers the last green daily run's commit: PREV.
 function runCheckoutStep(origin, env) {
   const workflow = fs.readFileSync(WORKFLOW, "utf8");
   const block = workflow.match(
@@ -1500,7 +1500,7 @@ test("e2e: the workflow's checkout works on a tree with gitlinks and no .gitmodu
     const git = (...args) =>
       execFileSync("git", args, { cwd: run.dir, env: origin.env, encoding: "utf8" }).trim();
     assert.equal(git("rev-parse", "HEAD"), tip, "the commit the run checks is checked out");
-    assert.equal(run.base, prev, "the range starts at the previous run's commit");
+    assert.equal(run.base, prev, "the range starts at the last green run's commit");
     assert.ok(fs.existsSync(path.join(run.dir, CHECK_FILES[0])));
 
     // Fail closed: a commit the remote does not have stops the job.

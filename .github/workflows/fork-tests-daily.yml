@@ -14,8 +14,9 @@ name: Fork tests daily
 # - release: when it is green on main, it starts Fork CI release (fork-ci-release.yml) for exactly this commit, which
 #   needs this run's "Tests / fork-ci-result" green (main may have moved on meanwhile; the tested commit is released).
 # - fork_checks: fork-checks.yml (no schema or migration change, the upstream files the fork leaves alone, fork lines
-#   in upstream files) over the main commits since this workflow's previous finished run. Pull requests no longer run
-#   them (owner 12-18: a pull request blocks only on build, tests of the changed code and the secret scan); the lints
+#   in upstream files) over the main commits since this workflow's last green run (a red run's commits are checked
+#   again the next day). Pull requests no longer run them (owner 12-18: a pull request blocks only on build, tests of
+#   the changed code and the secret scan); the lints
 #   and upstream compares of Fork tests' `workflows` job run here too, in `tests` (they skip only on pull requests).
 #   A finding fails this run, so the alert below opens its issue. It does not hold back the release.
 # - alert: a red run (or a release that could not be started) opens one issue; the next green run closes it.
@@ -93,7 +94,7 @@ jobs:
   fork_checks:
     name: Fork checks
     if: ${{ github.repository_id == '1455037189' && github.ref == 'refs/heads/main' }}
-    # The called check job's actions: read is for this workflow's run list (its previous run). Test:
+    # The called check job's actions: read is for this workflow's run list (its last green run). Test:
     # fork-reusable-permissions.test.py.
     permissions:
       actions: read
