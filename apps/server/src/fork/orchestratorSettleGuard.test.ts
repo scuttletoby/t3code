@@ -33,12 +33,14 @@ import { orchestratorSettleProblem, type SettleTarget } from "./orchestratorSett
 
 const ORCH = ThreadId.make("thread:orchestrator");
 const SUB = ThreadId.make("thread:sub-orchestrator");
+const GARDENER = ThreadId.make("thread:gardener");
 const PLAIN = ThreadId.make("thread:plain");
 const PROJECT = ProjectId.make("project:a");
 const ROLES = {
   assistant: null,
   orchestrators: { [PROJECT]: ORCH },
   subOrchestrators: { [SUB]: ORCH },
+  gardeners: { [GARDENER]: ORCH },
 };
 
 const command = (type: "thread.settle" | "thread.archive", threadId: ThreadId) =>
@@ -71,9 +73,9 @@ const target = (
 });
 
 describe("orchestratorSettleProblem (#870)", () => {
-  it("refuses settling or archiving the orchestrator or a sub-orchestrator", () => {
+  it("refuses settling or archiving the orchestrator, a sub-orchestrator or the gardener", () => {
     for (const type of ["thread.settle", "thread.archive"] as const) {
-      for (const threadId of [ORCH, SUB]) {
+      for (const threadId of [ORCH, SUB, GARDENER]) {
         const problem = orchestratorSettleProblem(command(type, threadId), ROLES, target());
         assert.include(problem ?? "", "orchestrator");
         assert.include(problem ?? "", "owner");
