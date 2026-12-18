@@ -2,4 +2,4 @@
 - Why: Three "Assistant" rows (one per machine) were confusing; the owner wants one thread, on the always-on server, still readable when that server is down.
 - Setting: `assistant.home` (server); Settings → Fork → Assistant home
 - Default: none named (Automatic): the always-on server once known; a single machine is unchanged
-- PR: [#1598](https://github.com/scuttletoby/t3code/issues/1598)
+- PR: [#2106](https://github.com/scuttletoby/t3code/pull/2106)
