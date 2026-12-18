@@ -3,11 +3,16 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
 
   caretaker run [--config FILE] [--dry-run]     one cycle (the timer's command); --dry-run writes nothing
   caretaker status [--config FILE]              the last cycle's numbers
+  caretaker prune [--config FILE] [--repo NAME] [--write [--max N]]
+                                                branch and tag pruning now: a dry run that lists (and arms) the plan,
+                                                or with --write the real deletes of what the last pass planned
+  caretaker worktrees GLOB...                   the branches the checkouts here hold, as `git worktree list
+                                                --porcelain` (for a "command" worktree source on another machine)
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
-import argparse, fcntl, json, os, re, sys, time, urllib.parse
+import argparse, fcntl, json, os, re, subprocess, sys, time, urllib.parse
 
-from . import apply as applymod, docs, report, rules, snapshot
+from . import apply as applymod, docs, prune, report, rules, snapshot
 from .gh import Gh, GhError
 from .work import Work
 
@@ -16,7 +21,7 @@ STUCK = {'conflict': 'report', 'red': 'report', 'green': 'report', 'idle': 'repo
          'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2,
          'infra': 'report', 'infraSteps': rules.INFRA_STEPS, 'flakyTests': [], 'maxReruns': 5,
          'summaryJobs': rules.SUMMARY_JOBS}
-EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60, 'merged': 30}
+EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60, 'merged': 30, 'prune': 5}
 MERGED_DAYS, FULL_DAYS = 3, 21
 
 
@@ -111,6 +116,10 @@ def load_config(path):
             raise ConfigError('"filler" needs command (a list), queueDir and stateDir')
         f['queueDir'], f['stateDir'] = expand(f['queueDir']), expand(f['stateDir'])
     cfg['filler'] = f
+    try:
+        prune.check_config(cfg, repos)
+    except prune.PruneConfigError as e:
+        raise ConfigError(str(e))
     return cfg
 
 
@@ -422,8 +431,25 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         if to in findings:
             findings[to] += f
 
+    # ------------------------------------------------------------------------------------------------- prune
+    if cfg.get('prune') and _due(state, 'pruneAt', cfg['every']['prune'], now):
+        try:
+            got = prune.run_pass(cfg, gh, work, now, write and cfg['prune']['mode'] == 'write', save=not dry_run)
+        except Exception as e:      # noqa: pruning is one part; the rest of the pass and the report go on
+            print(f'caretaker: prune stopped: {type(e).__name__}: {e}', file=sys.stderr)
+            got = {r['name']: {'errors': ['stopped'], 'planned': [], 'deleted': [],
+                               'skipped': []} for r in cfg['repos'] if r.get('prune')}
+        for n, v in got.items():     # the report may be public: a count only (the details name local folders)
+            if v['errors']:
+                errors[n].append(f'prune: {len(v["errors"])} problem(s), see prune-plan.json on the caretaker host')
+            summary['repos'][n]['prune'] = {k: len(v[k]) for k in ('planned', 'deleted', 'skipped')}
+        if not dry_run:
+            state['pruneAt'] = now
+
     # ------------------------------------------------------------------------------------------------- reports
-    done_24h = journal.since(now - 86400)
+    done_24h = journal.since(now - 86400) + [
+        dict(x, type='prune.' + ('tag' if x.get('ref', '').startswith('tags/') else 'branch'))
+        for x in applymod.Journal(os.path.join(sd, 'prune.jsonl')).since(now - 86400) if x.get('result') == 'deleted']
     for r in cfg['repos']:
         name = r['name']
         rs = state['repos'][name]
@@ -453,10 +479,26 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='caretaker')
-    ap.add_argument('command', choices=('run', 'status'))
+    ap.add_argument('command', choices=('run', 'status', 'prune', 'worktrees'))
+    ap.add_argument('globs', nargs='*', help='worktrees: checkout folder globs on this machine')
+    ap.add_argument('--repo')
+    ap.add_argument('--write', action='store_true')
+    ap.add_argument('--max', type=int)
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args(argv)
+    if a.command == 'worktrees':     # for a "command" worktree source on another machine: no config, no lock
+        if not a.globs:
+            print('caretaker worktrees: give one or more checkout folder globs', file=sys.stderr)
+            return 2
+        try:
+            sys.stdout.write(prune.worktrees_text(a.globs))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f'caretaker worktrees: {e}', file=sys.stderr)
+            return 1
+        return 0
+    if a.globs:
+        ap.error('folder globs only go with "worktrees"')
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
@@ -502,6 +544,19 @@ def main(argv=None):
         f = cfg['filler']
         parents = cfg.get('parents') or []
         work = Work(f.get('queueDir'), f.get('defaultRepo'), parents, t3).load()
+        if a.command == 'prune':
+            if not cfg.get('prune'):
+                print('caretaker: no "prune" in the config', file=sys.stderr)
+                return 2
+            if a.repo and a.repo not in {r['name'] for r in cfg['repos'] if r.get('prune')}:
+                print(f'caretaker: no repo entry {a.repo} with "prune"', file=sys.stderr)
+                return 2
+            if a.max is not None and a.max < 0:
+                print('caretaker: --max must be 0 or more', file=sys.stderr)
+                return 2
+            got = prune.run_pass(cfg, gh, work, now, a.write, only=a.repo, max_n=a.max)
+            print(prune.table(got))
+            return 1 if any(v['errors'] for v in got.values()) else 0
         s = cycle(cfg, gh, work, now, dry_run=a.dry_run)
         line = ' '.join(f'{n}:{v.get("done", 0)}d/{v.get("would", 0)}w/{v.get("skip", 0)}s/'
                         f'{v.get("findings", 0)}f' for n, v in s['repos'].items())
