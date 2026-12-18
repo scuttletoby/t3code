@@ -33,6 +33,7 @@ be used the run fetches into a new repository and removes it.
 """
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,7 @@ import time
 
 sys.dont_write_bytecode = True
 
+import daytime  # noqa: E402
 import head_check  # noqa: E402  (review_kit put fork-ci/actions/head-check and pr-queue on the path)
 import head_gate  # noqa: E402
 import pr_queue  # noqa: E402
@@ -149,7 +151,7 @@ def tip_settings(checkout, tip, settings):
 
 
 def judge_at(repo, number, branch, tip, settings, required_text, work, remote, gh, out, sleep, decide, want=None,
-             root=ROOT, cache=None):
+             root=ROOT, cache=None, pilot=False):
     sha, why = pull_head(repo, number, branch, gh, want)
     if why:
         return False, why, None, None
@@ -164,6 +166,10 @@ def judge_at(repo, number, branch, tip, settings, required_text, work, remote, g
         if problem:
             return False, problem, sha, None
         config_path, hint = tip_settings(checkout, tip, settings)
+        if pilot:
+            paths, reason = daytime.eligible(checkout.git, tip, sha, config_path)
+            if not paths:
+                return False, f'daytime pilot: {reason}', sha, None
         if not required and (problem := head_gate.empty_lenses_problem(checkout, config_path)):
             return False, problem + hint, sha, None
         _, good, why, rows = decide(repo, str(number), config_path, checkout, required, False, gh, sleep, out, [])
@@ -236,6 +242,44 @@ def ci_problem(repo, sha, cfg, gh):
     return None
 
 
+def daytime_ci_problem(repo, number, sha, tip, gh):
+    """The pilot handoff requires the old full check and the new proof for this exact base."""
+    runs = []
+    for name in (CI_CHECK, 'fork-full-result', daytime.RESULT):
+        run, why = newest_run(repo, sha, name, gh)
+        if why:
+            return why
+        if (not run or run.get('head_sha') != sha or run.get('status') != 'completed'
+                or run.get('conclusion') != 'success' or (run.get('app') or {}).get('slug') != 'github-actions'):
+            return f'daytime pilot: waiting for green {name} on {sha[:12]}'
+        url = re.fullmatch(rf'https://github\.com/{re.escape(repo)}/actions/runs/([0-9]+)/job/[0-9]+',
+                           run.get('details_url') or '', re.IGNORECASE)
+        if not url:
+            return f'daytime pilot: no workflow run for {name}'
+        runs.append((url[1], run['id']))
+    if len({run_id for run_id, _ in runs}) != 1:
+        return 'daytime pilot: the checks come from different workflow runs'
+    run_id, check_id = runs[-1]
+    workflow, why, _ = head_gate.api(gh, f'repos/{repo}/actions/runs/{run_id}')
+    if (not isinstance(workflow, dict) or workflow.get('path') != '.github/workflows/fork-tests.yml'
+            or workflow.get('event') != 'pull_request' or workflow.get('head_sha') != sha
+            or workflow.get('conclusion') != 'success'):
+        return f'daytime pilot: no successful Fork tests pull-request run ({why or "wrong run"})'
+    pulls = workflow.get('pull_requests')
+    if not isinstance(pulls, list) or not any(
+        pull.get('number') == number and (pull.get('head') or {}).get('sha') == sha
+        and (pull.get('base') or {}).get('sha') == tip for pull in pulls
+    ):
+        return 'daytime pilot: the workflow run did not test this pull request at the current base'
+    notes, why, _ = head_gate.api(gh, f'repos/{repo}/check-runs/{check_id}/annotations?per_page=100')
+    if not isinstance(notes, list) or not any(
+        isinstance(note, dict) and note.get('annotation_level') == 'notice'
+        and note.get('title') == daytime.NOTICE and note.get('message') == tip for note in notes
+    ):
+        return f'daytime pilot: missing affected-suite proof for {tip[:12]} ({why or "base or scope changed"})'
+    return None
+
+
 def unchanged(repo, number, branch, tip, sha, gh):
     """None when the pull request is still at the judged head and the base branch still at the judged tip, read again
     right before the merge call; else why not (judge again)."""
@@ -252,10 +296,14 @@ def unchanged(repo, number, branch, tip, sha, gh):
 
 
 def merge(repo, number, settings=None, required_text='', head=None, dry_run=False, work=None, remote=None,
-          gh=gh_run, out=print, sleep=time.sleep, decide=head_check.decide, root=ROOT, cache=None):
+          gh=gh_run, out=print, sleep=time.sleep, decide=head_check.decide, root=ROOT, cache=None, pilot=False):
     """MERGED or HELD, after printing why. `settings`: the kit settings file at the base tip (None: the kit's
     default). `cache`: the git cache kept between runs (cache_path), None for a new repository. See the module's
     doc."""
+    if pilot and (not head or required_text):
+        out('held: --daytime requires --head and uses the base review rules')
+        return HELD
+
     def pull_now():
         pull, why, _ = head_gate.api(gh, f'repos/{repo}/pulls/{number}')
         return (pull, None) if isinstance(pull, dict) else (None, why or 'no pull request')
@@ -281,6 +329,9 @@ def merge(repo, number, settings=None, required_text='', head=None, dry_run=Fals
                 f'--repo {repo} --disable-auto')
 
     def held(why, want=None):
+        if pilot:
+            out(f'held: #{number}: {head_check.escape(why)}')
+            return HELD
         tail = ''
         try:
             pull, read_why = pull_now()
@@ -307,10 +358,16 @@ def merge(repo, number, settings=None, required_text='', head=None, dry_run=Fals
             branch, tip, why = base_tip(repo, gh)
             if why:
                 return held(why)
+            if pilot:
+                pull, why = pull_now()
+                if not pull or (pull.get('head', {}).get('repo') or {}).get('full_name', '').lower() != repo.lower():
+                    return held(why or 'the daytime pilot requires a branch in this repository')
             ok, why, sha, cfg = judge_at(repo, number, branch, tip, settings, required_text, work, remote, gh,
-                                         out, sleep, decide, head, root, cache)
-            # A dry run judges the review only (it reads no CI result).
-            red = ci_problem(repo, sha, cfg, gh) if ok and not dry_run else None
+                                         out, sleep, decide, head, root, cache, pilot=pilot)
+            # Ordinary dry runs judge review only. The pilot also probes CI for the handoff.
+            red = ci_problem(repo, sha, cfg, gh) if ok and (pilot or not dry_run) else None
+            if ok and pilot and not red:
+                red = daytime_ci_problem(repo, number, sha, tip, gh)
             problem = red or (unchanged(repo, number, branch, tip, sha, gh) if ok else None)
             if problem:
                 ok, why = False, problem

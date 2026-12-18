@@ -103,3 +103,24 @@ pull request is held and the held line names the file to pass.
 
 It does not replace the required check: a `gh pr merge` that skips it is not stopped. That wall is the gate App's check
 required by the ruleset ([gate trust](../../docs/fork/gate-trust.md), the owner's steps).
+
+### Daytime CI pilot
+
+The [fork's pilot policy](../../.github/fork-daytime-ci.json) lists two guides that the base review rules already mark
+light. On submission, the workflow classifies the exact candidate using the policy and review rules from the base.
+The candidate must be a single commit directly on that base, edit only existing allowlisted files, and change at most
+100 lines counting additions and deletions. The existing affected-job detector selects the checks. The pilot also checks
+the changed guides and their local links. Broad verification runs in Fork tests daily.
+
+Keep `FORK_CI_DAYTIME` unset for the first active development day. Compare the classification in the Changes job's
+summary and the advisory `fork-scope-result` on full PR runs with the existing checks. After that comparison, set
+`FORK_CI_DAYTIME` to `on` to run the affected full tier on initial submission for eligible heads. Leave the existing
+required checks in place. The advisory result comes from the same GitHub Actions workflow as the required results,
+so it does not add a separate trust boundary.
+
+The existing merge writer can pass `--daytime --head SHA` to the merge command above for an open, ready candidate.
+That entry point checks current eligibility, the review gate, and all three CI results from the same successful run
+for that PR, head and base. Use a writer subject to branch protection. Pass `--dry-run` with `--daytime` to check the
+handoff without merging. A stale base or missing result holds the handoff. The ordinary readiness label remains the
+fallback. Once an eligible head has passed, call the pilot handoff directly to avoid starting a second workflow run by
+adding the label. Unset the variable and stop calling the pilot handoff to return to the ordinary flow.

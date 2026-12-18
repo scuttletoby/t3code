@@ -104,6 +104,38 @@ def pull(head, state='open', merged=False, auto=None):
             'merge_commit_sha': 'e' * 40 if merged else None}
 
 
+class DaytimeEvidence(unittest.TestCase):
+    def test_current_full_run_and_exact_scope_proof_are_required(self):
+        head, base = 'b' * 40, 'a' * 40
+        scope = 'fork-scope-result'
+        details = f'https://github.com/{REPO}/actions/runs/10/job/'
+        routes = {
+            f'repos/{REPO}/actions/runs/10': {'path': '.github/workflows/fork-tests.yml',
+                                             'event': 'pull_request', 'head_sha': head, 'conclusion': 'success',
+                                             'pull_requests': [{'number': 7, 'head': {'sha': head},
+                                                                'base': {'sha': base}}]},
+            f'repos/{REPO}/check-runs/3/annotations?per_page=100':
+                [{'annotation_level': 'notice', 'title': 'daytime pilot base', 'message': base}],
+        }
+        for n, name in enumerate((RESULT, FULL, scope), 1):
+            check = dict(ci_run(n, name=name), head_sha=head, details_url=details + str(n))
+            routes[f'repos/{REPO}/commits/{head}/check-runs?check_name={name}&filter=all&per_page=100'] = {
+                'total_count': 1, 'check_runs': [check]}
+        gh = Gh(base, {'headRefOid': head}, [], routes=routes)
+        self.assertIsNone(review_merge.daytime_ci_problem(REPO, 7, head, base, gh))
+        self.assertIsNotNone(review_merge.daytime_ci_problem(REPO, 7, head, 'c' * 40, gh))
+        notes_key = f'repos/{REPO}/check-runs/3/annotations?per_page=100'
+        notes = gh.routes[notes_key]
+        gh.routes[notes_key] = []
+        self.assertIsNotNone(review_merge.daytime_ci_problem(REPO, 7, head, base, gh))
+        gh.routes[notes_key] = notes
+        full_key = f'repos/{REPO}/commits/{head}/check-runs?check_name={FULL}&filter=all&per_page=100'
+        for state in ('cancelled', 'skipped', None):
+            with self.subTest(state):
+                gh.routes[full_key] = {'total_count': 1, 'check_runs': [ci_run(2, state, name=FULL)]}
+                self.assertIsNotNone(review_merge.daytime_ci_problem(REPO, 7, head, base, gh))
+
+
 class Gh:
     """The GitHub the command reads: the default branch, its tip, the open pull requests into it, pull request #7's
     view (head_check.test.py's fake_gh, with its reviews query) and its REST read (open, auto-merge off), one green

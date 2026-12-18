@@ -1,0 +1,4 @@
+{
+  "max_lines": 100,
+  "paths": ["docs/user/appearance.md", "docs/user/keyboard-focus.md"]
+}

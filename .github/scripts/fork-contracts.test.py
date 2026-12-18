@@ -248,6 +248,11 @@ RESULT_JOBS = {"fork-tests.yml": "fork_ci_result"}
 # The second required check (#1858, the full-result check below): it needs fork_ci_result and is required next to
 # it, so fork_ci_result need not (and cannot: a needs cycle) need it.
 FULL_RESULT_JOB = "fork_full_result"
+SCOPE_RESULT_JOB = "fork_scope_result"
+RESULT_OPTIONAL = {
+    FULL_RESULT_JOB: "it needs fork_ci_result and is a required check of its own (#1858)",
+    SCOPE_RESULT_JOB: "it needs fork_full_result and reports the daytime pilot decision in shadow",
+}
 # Its if: always(), but not on a `labeled` run for another label than fork:merge-ready, which runs nothing (#1858; the
 # label-run check below).
 LABEL_RUN_OK = "(github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready')"
@@ -287,7 +292,7 @@ def result_job_problems(name, job, jobs):
     if OUTSIDE_JOB not in needs:
         problems.append(f"{where}: does not need {OUTSIDE_JOB}")
     # The ruleset requires only this job: a job it does not need can fail, or be split off, and stay unseen.
-    unneeded = sorted(set(jobs) - set(needs) - {RESULT_JOBS[name]} - ({FULL_RESULT_JOB} if name == "fork-tests.yml" else set()))
+    unneeded = sorted(set(jobs) - set(needs) - {RESULT_JOBS[name]} - (RESULT_OPTIONAL.keys() if name == "fork-tests.yml" else set()))
     if unneeded:
         problems.append(f"{where}: does not need {', '.join(unneeded)} (a failure there would not block a merge)")
     job_steps = job.get("steps") or []
@@ -3894,9 +3899,6 @@ for label, (text, extra) in {
 
 # --- result ------------------------------------------------------------------------------------
 # Jobs fork_ci_result may leave out of its needs, each with its reason. Every other job's failure must block a merge.
-RESULT_OPTIONAL = {FULL_RESULT_JOB: "it needs fork_ci_result and is a required check of its own (#1858)"}
-
-
 def result_problems(wf):
     jobs = wf.get("jobs") or {}
     if "fork_ci_result" not in jobs:
@@ -6044,6 +6046,31 @@ def full_result_problems(wf):
 problems = full_result_problems(real.get("fork-tests.yml", {}))
 check("full-result: only a full run reports fork-full-result, green only when fork-ci-result is; every other run "
       "skips under another name", not problems, "; ".join(problems))
+
+scope_job = fork_tests["jobs"][SCOPE_RESULT_JOB]
+for tier, upstream, base, mode, paths, good, proof in (
+    ("cheap", "success", "a" * 40, "on", '["docs/user/example.md"]', False, False),
+    ("full", "cancelled", "a" * 40, "on", '["docs/user/example.md"]', False, False),
+    ("full", "success", "", "on", '["docs/user/example.md"]', False, False),
+    ("full", "success", "a" * 40, "", '["docs/user/example.md"]', True, False),
+    ("full", "success", "a" * 40, "on", "", True, False),
+    ("full", "success", "a" * 40, "on", '["docs/user/example.md"]', True, True),
+):
+    ctx = full_result_ctx("pull_request", "opened", tier)
+    ctx["github"]["base_ref"] = "main"
+    ctx["github"]["event"]["repository"] = {"default_branch": "main"}
+    active = bool(gh_eval(expression(scope_job["if"]), ctx))
+    name = rendered(scope_job["name"], ctx)
+    if active:
+        run = subprocess.run(["bash", "-c", scope_job["steps"][0]["run"]], capture_output=True, text=True,
+                             env={"RESULT": upstream, "BASE": base, "DAYTIME_MODE": mode, "DAYTIME_PATHS": paths})
+        ok = name == "fork-scope-result" and (run.returncode == 0) == good \
+            and ("::notice title=daytime pilot base::" in run.stdout) == proof
+    else:
+        ok = tier == "cheap" and name != "fork-scope-result"
+    check(f"scope result: {tier}, full check {upstream}, base {bool(base)}, activation {bool(mode)}, "
+          f"pilot {bool(paths)}", ok)
+
 
 for label, mutate in {
     "no fork_full_result job": lambda wf: wf["jobs"].pop(FULL_RESULT_JOB),

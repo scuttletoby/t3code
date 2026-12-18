@@ -188,6 +188,7 @@ jobs:
       # `cheap` or `full` (the `tooling` step; a release run, and any run whose step gave none: full). A cheap run's
       # `cheap` step turns the app gates off above.
       tier: ${{ steps.tooling.outputs.tier || 'full' }}
+      daytime_paths: ${{ steps.daytime.outputs.paths }}
       # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
       # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does the tooling job have a test to run, and are the
       # secret scan's own among them (a pull request: only when the scanner's files change)?
@@ -229,6 +230,7 @@ jobs:
             /.github/fork-ci-tests.txt
             /.github/fork-test-select.json
             /.github/scripts/fork-tooling-select.py
+            /.github/scripts/fork-daytime-ci.sh
             /.github/workflows/fork-tests.yml
             /fork-ci/actions/test-select/test_select.py
             /fork-ci/actions/docs-scope/docs_scope.py
@@ -288,6 +290,14 @@ jobs:
           echo "Vitest: ${changed:-every file}."
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
+      - name: Classify the daytime CI pilot from the base
+        id: daytime
+        if: inputs.ref == '' && github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/fork-daytime-ci.sh classify
+
       # Which fork tooling tests this run runs (#1390 tier 1; .github/scripts/fork-tooling-select.py). A pull request
       # into the default branch runs only the ones its change can affect, by the declared map
       # .github/fork-test-select.json; everything else runs every one, and so does a pull request that changes a CI
@@ -305,7 +315,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           FORK_CI_TOOLING_SELECT: ${{ vars.FORK_CI_TOOLING_SELECT }}
-          FORK_CI_CHEAP_TIER: ${{ vars.FORK_CI_CHEAP_TIER }}
+          FORK_CI_CHEAP_TIER: ${{ vars.FORK_CI_DAYTIME == 'on' && steps.daytime.outputs.paths != '' && 'off' || vars.FORK_CI_CHEAP_TIER }}
         run: python3 -I .github/scripts/fork-tooling-select.py
 
       # The cheap tier (see the header): the app jobs and the macOS lint skip; the others keep the detector's answer
@@ -921,6 +931,12 @@ jobs:
             !/.repos/
             !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
           sparse-checkout-cone-mode: false
+
+      - name: Check changed pilot guides and their local links
+        if: needs.changes.outputs.daytime_paths != ''
+        env:
+          DAYTIME_PATHS: ${{ needs.changes.outputs.daytime_paths }}
+        run: bash .github/scripts/fork-daytime-ci.sh docs
 
       # Memory pressure from here on, for the one automatic re-run of an infrastructure failure
       # (fork-ci-rerun.yml reads the note the end step leaves; fork-ci-pressure.py never fails the job,
@@ -2818,3 +2834,30 @@ jobs:
             exit 1
           fi
           echo "fork-full-result: the full run of this head is green" >> "$GITHUB_STEP_SUMMARY"
+
+  # Shadow result. The existing required checks remain the merge authority.
+  fork_scope_result:
+    name: fork-scope-result${{ (github.repository_id != '1455037189' || github.event.pull_request.head.repo.full_name != github.repository || needs.changes.outputs.tier != 'full' || !github.event.pull_request || github.base_ref != github.event.repository.default_branch || inputs.ref) && ' (no scoped result)' || '' }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch && !inputs.ref && needs.changes.outputs.tier == 'full') }}
+    needs: [changes, fork_full_result]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify the affected suite completed
+        env:
+          RESULT: ${{ needs.fork_full_result.result }}
+          BASE: ${{ needs.changes.outputs.tested_main }}
+          DAYTIME_PATHS: ${{ needs.changes.outputs.daytime_paths }}
+          DAYTIME_MODE: ${{ vars.FORK_CI_DAYTIME }}
+        run: |
+          set -euo pipefail
+          [[ "$RESULT" == success && "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n "$DAYTIME_PATHS" ]]; then
+            if [[ "$DAYTIME_MODE" == on ]]; then
+              echo "::notice title=daytime pilot base::$BASE"
+            fi
+            echo "Affected CI and changed-guide checks passed. Broad verification is deferred to daily CI."
+          else
+            echo "The existing full CI tier passed for this change."
+          fi

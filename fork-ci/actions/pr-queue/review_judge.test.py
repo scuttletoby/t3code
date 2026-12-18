@@ -5,13 +5,16 @@ The shared vectors (review.vectors.json: `cases`, `findings`, `scans`, `rounds`)
 rest here: reading git's name-status output, and that a rule set the parser
 would refuse, or a diff line nobody knows, never judges.
 """
-import bisect, dataclasses, html, json, os, re, subprocess, sys, time, types, unittest, unittest.mock
+import bisect, dataclasses, html, json, os, re, subprocess, sys, tempfile, time, types, unittest, unittest.mock
+from pathlib import Path
+
 
 sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import config  # noqa: E402
+import daytime  # noqa: E402
 import lens  # noqa: E402
 import review_config as rc  # noqa: E402
 import review_judge as rj  # noqa: E402
@@ -1508,6 +1511,76 @@ class ForkConfig(unittest.TestCase):
                                            ('M', (gate,))], FORK_CONFIG)
                 self.assertEqual((j.weight, j.lenses), ('critical', ('merge-path', 'state', 'code')))
         self.assertEqual(self.judge('.github/workflows/ci.yml').lenses, ('merge-path', 'state'))   # a gate change alone
+
+
+class DaytimePilot(unittest.TestCase):
+    def test_only_small_regular_edits_allowed_by_the_base_can_take_the_pilot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            page = root / 'docs/user/example.md'
+            page.parent.mkdir(parents=True)
+            page.write_text('old\n', encoding='utf-8')
+            (root / '.github/workflows').mkdir(parents=True)
+            config_path = '.github/fork-pr-queue.json'
+            source = Path(HERE).parents[2] / config_path
+            (root / config_path).write_bytes(source.read_bytes())
+            policy = root / daytime.POLICY
+            policy.write_text(json.dumps({'max_lines': 100, 'paths': ['docs/user/example.md']}),
+                              encoding='utf-8')
+            workflow = root / '.github/workflows/test.yml'
+            workflow.write_text('original\n', encoding='utf-8')
+
+            def git(*args):
+                return subprocess.run(['git', *args], cwd=root, capture_output=True, text=True,
+                                      errors='surrogateescape')
+
+            def run(*args):
+                return daytime.read_git(git, *args).strip()
+
+            def commit():
+                run('add', '-A')
+                run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    'commit', '-qm', 'candidate')
+                return run('rev-parse', 'HEAD')
+
+            run('init', '-q')
+            base = commit()
+            page.write_text('new\n' * 99, encoding='utf-8')
+            head = commit()
+            self.assertEqual(daytime.eligible(git, base, head, config_path)[0], ('docs/user/example.md',))
+            self.assertFalse(daytime.eligible(git, head, base, config_path)[0])
+
+            for case in ('101 lines', 'mixed workflow', 'rename', 'mode change', 'empty', 'binary', 'policy edit'):
+                with self.subTest(case):
+                    run('reset', '--hard', base)
+                    page.write_text('new\n' * (100 if case == '101 lines' else 1), encoding='utf-8')
+                    if case == 'mixed workflow':
+                        workflow.write_text('changed\n', encoding='utf-8')
+                    elif case == 'rename':
+                        page.rename(page.with_name('renamed.md'))
+                    elif case == 'mode change':
+                        run('config', 'core.filemode', 'true')
+                        page.chmod(0o755)
+                    elif case == 'empty':
+                        page.write_text('old\n', encoding='utf-8')
+                        run('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                            'commit', '--allow-empty', '-qm', 'empty')
+                        self.assertFalse(daytime.eligible(git, base, run('rev-parse', 'HEAD'), config_path)[0])
+                        continue
+                    elif case == 'binary':
+                        page.write_bytes(b'new\0binary')
+                    elif case == 'policy edit':
+                        policy.write_text(json.dumps({'max_lines': 100, 'paths': ['.github/workflows/test.yml']}),
+                                          encoding='utf-8')
+                    self.assertFalse(daytime.eligible(git, base, commit(), config_path)[0])
+
+            run('reset', '--hard', base)
+            config = json.loads((root / config_path).read_text(encoding='utf-8'))
+            config['review']['rules'][0]['paths'].append('docs/user/example.md')
+            (root / config_path).write_text(json.dumps(config), encoding='utf-8')
+            base = commit()
+            page.write_text('new\n', encoding='utf-8')
+            self.assertFalse(daytime.eligible(git, base, commit(), config_path)[0])
 
 
 class PublicText(unittest.TestCase):

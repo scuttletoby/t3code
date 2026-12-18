@@ -33,6 +33,7 @@
           ".github/fork-ci-plan.json",
           ".github/fork-ci-release*.json",
           ".github/fork-ci-rerun.json",
+          ".github/fork-daytime-ci.json",
           ".github/fork-fleet.json",
           ".github/fork-follow-approved.txt",
           ".github/fork-follow.json",
