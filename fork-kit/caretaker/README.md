@@ -1,4 +1,4 @@
-# caretaker
+# caretaker: issues, boards, branches, the agent queue and handoff files kept in step with the work, every 5 minutes
 
 Keeps the bookkeeping around the work in step with the work itself, every few minutes, so outdated or stuck things
 are fixed or listed before anybody has to look for them. Routine work makes no model calls: it reads GitHub, T3 and

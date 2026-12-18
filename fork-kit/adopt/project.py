@@ -1,5 +1,6 @@
 """The project index, starter workflows, and fork-ci pin updates for fork-adopt."""
 import argparse
+from datetime import date, datetime, timezone
 from http.client import HTTPSConnection, HTTPException
 import json
 import os
@@ -30,7 +31,7 @@ STEP_KEY = re.compile(r'^[ \t]*(?:-[ \t]+)?(run|uses)[ \t]*:(?:[ \t]+|$)(.*)$')
 YAML_COMMENT = re.compile(r'(^|\s)#.*$', re.M)
 SCAN_CHECK = 'Secret scan'
 INDEX_KEYS = ('version', 'repository', 'commands', 'workflow', 'forkCi', 'policies', 'apps', 'toolFitReport',
-              'requiredChecks', 'secretScan', 'pinFiles', 'pinRunsOn')
+              'requiredChecks', 'secretScan', 'pinFiles', 'pinRunsOn', 'pinConfigs')
 CHECKOUT = 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'  # v6
 SHA = re.compile(r'[0-9a-f]{40}')
 TAG = re.compile(r'ci/v([1-9][0-9]*)')
@@ -38,6 +39,11 @@ WORKFLOW = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
 APP_SLUG = re.compile(r'[a-z0-9][a-z0-9-]*')
 RUNNER_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}')
 POLICY = ('review', 'capacity', 'models')
+# A workflow line that holds the fork CI pin outside a `uses:` step (an env value such as `KIT_TREE: "<sha>:<path>"`):
+# a full sha and a `# ci/vN` comment.
+USES_LINE = re.compile(r'^[ \t]*(?:-[ \t]+)?uses[ \t]*:')
+FULL_SHA = re.compile(r'(?<![0-9A-Za-z])[0-9a-f]{40}(?![0-9A-Za-z])')
+PIN_COMMENT = re.compile(r'(?:^|[ \t])#[ \t]*(ci/v[1-9][0-9]*)(?![0-9A-Za-z])')
 
 
 def repo_name(value):
@@ -79,7 +85,7 @@ def parse_index(raw):
     if workflow == STARTER and 'test' not in commands:
         raise TemplateError('the starter workflow needs commands.test')
     pin = raw['forkCi']
-    _keys('forkCi', pin, ('repo', 'tag', 'sha', 'warnAfter', 'scheduled'), ('repo', 'tag', 'sha'))
+    _keys('forkCi', pin, ('repo', 'tag', 'sha', 'warnAfter', 'scheduled', 'hold', 'bumpLabels'), ('repo', 'tag', 'sha'))
     repo_name(pin['repo'])
     if not isinstance(pin['tag'], str) or not TAG.fullmatch(pin['tag']):
         raise TemplateError('forkCi.tag must be ci/vN')
@@ -89,6 +95,13 @@ def parse_index(raw):
         raise TemplateError('forkCi.warnAfter must be a nonnegative integer')
     if type(pin.get('scheduled', True)) is not bool:
         raise TemplateError('forkCi.scheduled must be a boolean')
+    if 'hold' in pin:
+        parse_hold(pin['hold'])
+    labels = pin.get('bumpLabels', [])
+    if (not isinstance(labels, list) or any(not isinstance(label, str) or not label.strip() or len(label) > 50
+                                            or any(ord(char) < 32 for char in label) for label in labels)
+            or len(set(labels)) != len(labels)):
+        raise TemplateError('forkCi.bumpLabels must list distinct GitHub label names (1 to 50 characters)')
     if type(raw.get('secretScan', True)) is not bool:
         raise TemplateError('secretScan must be a boolean')
     if workflow == SECRET_SCAN:
@@ -108,14 +121,54 @@ def parse_index(raw):
             or len(set(apps)) != len(apps)):
         raise TemplateError('apps must list distinct GitHub App slugs')
     relative_path(raw.get('toolFitReport', '.t3code/tool-fit.json'))
+    configs = raw.get('pinConfigs', [])
+    if not isinstance(configs, list) or len(set(map(str, configs))) != len(configs):
+        raise TemplateError('pinConfigs must list distinct project-relative paths')
+    for name in configs:
+        if own_rule(relative_path(name)):
+            raise TemplateError(f'pinConfigs: {name} is moved by its own rule or is Git\'s; leave it out')
     patterns = raw.get('pinFiles', [])
     if not isinstance(patterns, list) or len(set(map(str, patterns))) != len(patterns):
         raise TemplateError('pinFiles must list distinct project-relative paths or globs')
     for pattern in patterns:
-        if own_rule(relative_path(pattern)):
+        if own_rule(relative_path(pattern), configs):
             raise TemplateError(f'pinFiles: {pattern} is moved by its own rule or is Git\'s; leave it out')
     runs_on(raw)
     return raw
+
+
+def parse_hold(hold):
+    """forkCi.hold: the project stays on its pin until `until` (a UTC date, inclusive), for the reason `why`. A hold
+    without an end date is refused: it would be drift nobody looks at again."""
+    if isinstance(hold, dict) and 'until' not in hold:
+        raise TemplateError('forkCi.hold needs until (YYYY-MM-DD): a hold without an end date is not allowed')
+    _keys('forkCi.hold', hold, ('until', 'why'), ('until', 'why'))
+    until = hold['until']
+    try:
+        if not isinstance(until, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', until):
+            raise ValueError(until)
+        date.fromisoformat(until)
+    except ValueError:
+        raise TemplateError('forkCi.hold.until must be a date, YYYY-MM-DD') from None
+    if not isinstance(hold['why'], str) or not hold['why'].strip():
+        raise TemplateError('forkCi.hold.why must say why the project stays on its pin')
+    return hold
+
+
+def today():
+    return datetime.now(timezone.utc).date()
+
+
+def holding(pin):
+    """True while forkCi.hold keeps the pin (today, UTC, is on or before its end date); each case says so."""
+    hold = pin.get('hold')
+    if hold is None:
+        return False
+    if today() <= date.fromisoformat(hold['until']):
+        print(f'held until {hold["until"]}: {hold["why"]}')
+        return True
+    print(f'the hold until {hold["until"]} ran out ({hold["why"]}); updating as usual')
+    return False
 
 
 def runs_on(index):
@@ -435,12 +488,12 @@ def workflow_pins(root, repo):
         yield name, location(root, name).read_text(encoding='utf-8'), refs
 
 
-def own_rule(name):
-    """True for a path the pin update moves by its own rule (the index, the pin file, a workflow) or never touches
-    (.git). Case is ignored, as on a case-insensitive disk."""
+def own_rule(name, configs=()):
+    """True for a path the pin update moves by its own rule (the index, the pin file and the pinConfigs, a workflow)
+    or never touches (.git). Case is ignored, as on a case-insensitive disk."""
     folded = name.casefold()
-    return (folded in (INDEX.casefold(), PIN_FILE.casefold()) or folded.startswith('.github/workflows/')
-            or '.git' in folded.split('/'))
+    return (folded in (INDEX.casefold(), PIN_FILE.casefold(), *(str(c).casefold() for c in configs))
+            or folded.startswith('.github/workflows/') or '.git' in folded.split('/'))
 
 
 def pin_files(root, index):
@@ -450,7 +503,7 @@ def pin_files(root, index):
     files = {}
     for pattern in index.get('pinFiles', []):
         names = sorted(name for path in root.glob(pattern) if path.is_file()
-                       and not own_rule(name := path.relative_to(root).as_posix()))
+                       and not own_rule(name := path.relative_to(root).as_posix(), index.get('pinConfigs', [])))
         if not names:
             raise TemplateError(f'pinFiles: {pattern} names no file. Fix or remove the entry.')
         for name in names:
@@ -522,9 +575,73 @@ def move_pin_file(name, text, old, new):
     return ''.join(lines)
 
 
+def pin_configs(root, index):
+    """The JSON pin files ({name: path}): .github/fork-ci.json when it exists, and each pinConfigs entry, which must."""
+    found = {PIN_FILE: location(root, PIN_FILE)} if location(root, PIN_FILE).exists() else {}
+    for name in index.get('pinConfigs', []):
+        if not (path := location(root, name)).is_file():
+            raise TemplateError(f'pinConfigs: {name} does not exist. Fix or remove the entry.')
+        found[name] = path
+    return found
+
+
+def config_disagreements(name, cfg, pin):
+    if not isinstance(cfg, dict):
+        return [(name, 'no JSON object', 'a repo, tag and sha')]
+    return [(name, cfg[key] if isinstance(cfg.get(key), str) else f'no {key}' if key not in cfg else
+             f'{key} {json.dumps(cfg[key])}', pin[key]) for key in ('repo', 'tag', 'sha') if cfg.get(key) != pin[key]]
+
+
+def move_pin_config(name, path, old, new, gh):
+    """A JSON pin file (`repo`, `sha`, `tag`, `files`: {path under fork-ci/actions: blob id}) moved to `new`, each blob
+    id read again at the new sha; None when it is there already. It must be at the old or the new pin."""
+    cfg = load_json(path)
+    if not isinstance(cfg, dict) or not any(not config_disagreements(name, cfg, pin) for pin in (old, new)):
+        raise TemplateError(f'{name} disagrees with the project index')
+    blobs = cfg.get('files', {})
+    if not isinstance(blobs, dict):
+        raise TemplateError(f'{name}: files must be a map')
+    for blob in blobs:
+        relative_path(blob)
+    updated = {}
+    for blob in blobs:
+        remote = _api(gh, f'repos/{new["repo"]}/contents/fork-ci/actions/{quote(blob)}?ref={new["sha"]}')
+        oid = remote.get('sha', '')
+        if remote.get('type') != 'file' or not SHA.fullmatch(oid):
+            raise ReadError(f'{blob} did not resolve to a regular Git blob at {new["tag"]}')
+        updated[blob] = oid
+    contents = file_text({**cfg, 'sha': new['sha'], 'tag': new['tag'], 'files': updated})
+    return None if path.read_text(encoding='utf-8') == contents else contents
+
+
+def sha_lines(name, text):
+    """(line, shas, comment tag match) for each workflow line that holds a fork CI pin outside a `uses:` step: a full
+    sha and a `# ci/vN` comment. The scheduled workflow's runtime checkout has its own rule."""
+    if name == PIN_WORKFLOW:
+        return
+    for line in text.splitlines(keepends=True):
+        if not USES_LINE.match(line) and (shas := FULL_SHA.findall(line)) and (tag := PIN_COMMENT.search(line)):
+            yield line, shas, tag
+
+
+def move_sha_lines(name, text, old, new):
+    """`text` with each line that holds the old full sha and a `# <old tag>` comment moved to the new sha and tag. A
+    line with the old sha beside another tag is left alone (check names it)."""
+    moving = {line for line, shas, tag in sha_lines(name, text) if tag[1] == old['tag'] and old['sha'] in shas}
+    lines = []
+    for line in text.splitlines(keepends=True):
+        if line in moving:
+            tag = PIN_COMMENT.search(line)
+            line = line[:tag.start(1)] + new['tag'] + line[tag.end(1):]
+            line = FULL_SHA.sub(lambda m: new['sha'] if m[0] == old['sha'] else m[0], line)
+        lines.append(line)
+    return ''.join(lines)
+
+
 def pin_disagreements(root, index):
-    """Each (file, found, expected) whose fork CI sha or tag is not the index's: workflow `uses:` pins, the scheduled
-    workflow's runtime checkout (while the pin is scheduled), the pin file and the pinFiles references. On a pinFiles
+    """Each (file, found, expected) whose fork CI sha or tag is not the index's: workflow `uses:` pins, workflow lines
+    with a full sha and a `# ci/vN` comment, the scheduled workflow's runtime checkout (while the pin is scheduled), the
+    pin file and the pinConfigs, and the pinFiles references. On a pinFiles
     line each reference must be at the index's pin, and its loose tags must include the index's tag (an older tag in
     the text is history) and its loose shas the index's sha or a prefix of it. Offline."""
     pin = index['forkCi']
@@ -543,16 +660,10 @@ def pin_disagreements(root, index):
         if name == PIN_WORKFLOW and pin.get('scheduled', True):
             for match in re.finditer(r"^[ \t]*ref:[ \t]*'([0-9a-f]{40})'[ \t]*#[ \t]*(ci/v[1-9][0-9]*)", text, re.M):
                 compare(name, match[1], match[2])
-    if location(root, PIN_FILE).exists():
-        cfg = load_json(root / PIN_FILE)
-        if not isinstance(cfg, dict):
-            found.append((PIN_FILE, 'no JSON object', 'a repo, tag and sha'))
-        else:
-            for key in ('repo', 'tag', 'sha'):
-                if cfg.get(key) != pin[key]:
-                    value = cfg[key] if isinstance(cfg.get(key), str) else f'no {key}' if key not in cfg else \
-                        f'{key} {json.dumps(cfg[key])}'
-                    found.append((PIN_FILE, value, pin[key]))
+        for _, shas, tag in sha_lines(name, text):
+            compare(name, None if pin['sha'] in shas else shas[0], tag[1])
+    for name, path in pin_configs(root, index).items():
+        found.extend(config_disagreements(name, load_json(path), pin))
     for name, text in pin_files(root, index).items():
         held = False
         for line in text.splitlines():
@@ -589,30 +700,12 @@ def upgrade_files(root, index, new, gh):
                 raise TemplateError(f'{name} has a different runtime checkout. Reconcile it before updating the pin.')
             updated = original.replace(old_checkout, new_checkout, 1)
         updated = refs.sub(lambda m: m[1] + new['sha'] + move_tag(m[3], old['tag'], new['tag']), updated)
+        updated = move_sha_lines(name, updated, old, new)
         if original != updated:
             files[name] = updated
-    if location(root, PIN_FILE).exists():
-        cfg = load_json(root / PIN_FILE)
-        identity = ('repo', 'tag', 'sha')
-        if not isinstance(cfg, dict) or not any(all(cfg.get(key) == pin[key] for key in identity)
-                                               for pin in (old, new)):
-            raise TemplateError(f'{PIN_FILE} disagrees with the project index')
-        blobs = cfg.get('files', {})
-        if not isinstance(blobs, dict):
-            raise TemplateError(f'{PIN_FILE}: files must be a map')
-        for name in blobs:
-            relative_path(name)
-        updated = {}
-        for name in blobs:
-            endpoint = f'repos/{new["repo"]}/contents/fork-ci/actions/{quote(name)}?ref={new["sha"]}'
-            remote = _api(gh, endpoint)
-            oid = remote.get('sha', '')
-            if remote.get('type') != 'file' or not SHA.fullmatch(oid):
-                raise ReadError(f'{name} did not resolve to a regular Git blob at {new["tag"]}')
-            updated[name] = oid
-        contents = file_text({**cfg, 'sha': new['sha'], 'tag': new['tag'], 'files': updated})
-        if (root / PIN_FILE).read_text(encoding='utf-8') != contents:
-            files[PIN_FILE] = contents
+    for name, path in pin_configs(root, index).items():
+        if (contents := move_pin_config(name, path, old, new, gh)) is not None:
+            files[name] = contents
     for name, original in pin_files(root, index).items():
         if (updated := move_pin_file(name, original, old, new)) != original:
             files[name] = updated
@@ -637,6 +730,8 @@ def local_pin_update(root, gh):
             raise ReadError('another local fork pin update holds the checkout lock') from error
         index = pin_index(load_json(location(root, INDEX)))
         old = index['forkCi']
+        if holding(old):
+            return 0   # a pending update (below) stays for the run after the hold
         pending = load_json(state) if state.exists() else None
         if pending is None:
             new, gap = find_upgrade(gh, old)
@@ -644,9 +739,13 @@ def local_pin_update(root, gh):
                 print(f'Current: {old["tag"]}')
                 return 0
         else:
-            source, new = pending['from'], pending['to']
-            if (old not in (source, new) or new['repo'] != old['repo']
-                    or not TAG.fullmatch(new['tag']) or verified_release(gh, new['repo'], new['tag']) != new['sha']):
+            # The pin is its repo, tag and sha: a key edited meanwhile (a hold added or ended) is kept as it is now.
+            source, target = pending['from'], pending['to']
+            new = {**old, 'tag': target['tag'], 'sha': target['sha']}
+            identity = ('repo', 'tag', 'sha')
+            if (not any(all(old[key] == pin[key] for key in identity) for pin in (source, target))
+                    or target['repo'] != old['repo'] or not TAG.fullmatch(new['tag'])
+                    or verified_release(gh, new['repo'], new['tag']) != new['sha']):
                 raise ReadError('pending fork pin update disagrees with the checkout or verified release')
             if old == new:
                 state.unlink()
@@ -672,18 +771,27 @@ def show_pin_upgrade(root, index, latest, gap, gh):
 
 
 def open_pin_pr(root, index, tag, files, gh):
+    """Opens the pin PR, or finds the one a previous run opened: ('opened' or 'exists', its URL). The index's
+    forkCi.bumpLabels go on it either way."""
     repo = index['repository']
+    labels = index['forkCi'].get('bumpLabels', [])
     remote = git(root, 'remote', 'get-url', 'origin').stdout.strip()
     if remote not in (f'https://github.com/{repo}', f'https://github.com/{repo}.git'):
         raise ReadError('origin does not match the project index GitHub repository')
     branch = f'fork-ci/pin-{tag.removeprefix("ci/")}'
     base = _api(gh, f'repos/{repo}')['default_branch']
-    prs = gh('pr', 'list', '--repo', repo, '--head', branch, '--base', base, '--json', 'url,isCrossRepository')
+    prs = gh('pr', 'list', '--repo', repo, '--head', branch, '--base', base, '--json', 'url,isCrossRepository,labels')
     if prs.returncode:
         raise ReadError(prs.stderr.strip() or 'could not check for an existing pin pull request')
     if existing := next((row for row in json.loads(prs.stdout) if row.get('isCrossRepository') is False), None):
+        has = {label.get('name') for label in existing.get('labels') or [] if isinstance(label, dict)}
+        if missing := [label for label in labels if label not in has]:
+            edit = gh('pr', 'edit', existing['url'], '--repo', repo, *(arg for label in missing
+                                                                        for arg in ('--add-label', label)))
+            if edit.returncode:
+                raise ReadError(edit.stderr.strip() or 'could not label the pin pull request')
         print(existing['url'])
-        return
+        return 'exists', existing['url']
     if git(root, 'status', '--porcelain', '--untracked-files=no').stdout:
         raise ReadError('pin pull requests require a clean checkout')
     git(root, 'ls-files', '--error-unmatch', '--', *files)
@@ -712,10 +820,13 @@ def open_pin_pr(root, index, tag, files, gh):
         git(root, 'push', 'origin', f'HEAD:refs/heads/{branch}')
     result = gh('pr', 'create', '--repo', repo, '--head', branch, '--base', base,
                 '--title', f'Update fork CI pin to {tag}',
-                '--body', f'Pins the verified fork CI release {tag}. Review the release notes before merging.')
+                '--body', f'Pins the verified fork CI release {tag}. Review the release notes before merging.',
+                *(arg for label in labels for arg in ('--label', label)))
     if result.returncode:
         raise ReadError(result.stderr.strip() or 'could not open the pin pull request')
+    url = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else None
     print(result.stdout.strip())
+    return 'opened', url
 
 
 def github_template(index):
@@ -804,6 +915,9 @@ def main(argv=None, gh=gh_run):
     p.add_argument('--template', help='project index template (default: checkout index)')
     p.add_argument('--write', action='store_true', help='update the local pin instead of printing its plan')
     p.add_argument('--open-pr', action='store_true', help='open a pin PR from a clean default-branch checkout')
+    p.add_argument('--service', action='store_true',
+                   help='pin --open-pr run by the service that owns pin updates: also when forkCi.scheduled is false')
+    p.add_argument('--json', action='store_true', help='pin, pin --open-pr: end with one JSON line of the result')
     p.add_argument('--verify-app', help='verify this app with its JWT in GH_TOKEN')
     p.add_argument('--repo', help='init: project repository, owner/name')
     p.add_argument('--fork', help='init: source fork repository, owner/name')
@@ -817,6 +931,8 @@ def main(argv=None, gh=gh_run):
             raise TemplateError('--write and --open-pr are alternatives and apply only to pin on the checkout index')
         if a.verify_app and a.command != 'apps':
             raise TemplateError('--verify-app applies only to apps')
+        if (a.json and (a.command != 'pin' or a.write)) or (a.service and not a.open_pr):
+            raise TemplateError('--json applies only to pin and pin --open-pr, --service only to pin --open-pr')
         if a.command == 'init':
             repo, fork = repo_name(a.repo), repo_name(a.fork)
             if bool(a.workflow) == bool(a.test_json):
@@ -874,17 +990,27 @@ def main(argv=None, gh=gh_run):
         if a.command == 'audit':
             return audit(root, index)
         if a.command == 'pin':
-            if a.open_pr and not index['forkCi'].get('scheduled', True):
+            pin = index['forkCi']
+
+            def result(code, status, to=None, pr=None):
+                if a.json:
+                    print(json.dumps({'status': status, 'from': pin['tag'], 'to': to, 'pr': pr,
+                                      'hold': pin.get('hold')}))
+                return code
+            if a.open_pr and not pin.get('scheduled', True) and not a.service:
                 print('Scheduled fork CI updates are disabled in the project index.')
-                return 0
-            latest, gap = find_upgrade(gh, index['forkCi'])
+                return result(0, 'disabled')
+            if holding(pin):
+                return result(0, 'held')
+            latest, gap = find_upgrade(gh, pin)
             if not gap:
                 print(f'Current: {latest["tag"]}')
-                return 0
+                return result(0, 'current', latest['tag'])
             files = show_pin_upgrade(root, index, latest, gap, gh)
             if a.open_pr:
-                open_pin_pr(root, index, latest['tag'], files, gh)
-            return 0 if a.open_pr else 2
+                status, url = open_pin_pr(root, index, latest['tag'], files, gh)
+                return result(0, status, latest['tag'], url)
+            return result(2, 'planned', latest['tag'])
         if 'secretScan' in index:
             require_scan_action(gh, index['forkCi'])
         files, conflicts = setup_plan(root, index)

@@ -2,7 +2,7 @@
  * Fork (assistant): the assistant's own look for its row on top of the sidebar. Upstream's card
  * starts with the project's icon and name and ends with the provider's logo. The assistant lives in
  * Scratch, so its card read as a "No project" folder holding it, and Claude's still logo as a
- * spinner (fork issue 1597). Its heading's face stands for it instead: name, time or status, machine.
+ * spinner (fork issue 1597); one assistant for all devices (1598) names no machine either.
  */
 import { cloneElement, isValidElement, type ComponentProps, type ReactNode } from "react";
 
@@ -13,6 +13,7 @@ const NOT_SHOWN: ReadonlySet<SidebarRowToken["id"]> = new Set([
   "projectIcon",
   "projectName",
   "agents",
+  "environment",
 ]);
 
 /** The rows are memoized on their props, so one sidebar layout always gives the same row layout. */
