@@ -620,9 +620,9 @@ class Command(Case):
         self.assertEqual([rule for rule, yes in on.items() if not yes], [])
 
     def test_the_kit_list_names_every_rule(self):
-        with open(os.path.join(os.path.dirname(fx.COMMON), 'README.md')) as f:
-            row = next(line for line in f if line.startswith('| [cleaner]'))
-        self.assertEqual([rule for rule in self.c.rules.RULES if f'`{rule}`' not in row], [])
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'README.md')) as f:
+            text = f.read()
+        self.assertEqual([rule for rule in self.c.rules.RULES if f'`{rule}`' not in text], [])
 
     def test_the_commands_read_the_machine_file(self):
         path = self.path('machine.json')

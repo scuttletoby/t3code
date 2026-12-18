@@ -193,6 +193,13 @@ class EndToEnd(Repo):
         self.assertEqual(rc, 0, out)
         self.assertIn('trace-check: 2 tests, 0 misses, 0 not traced', out)
 
+    def test_an_included_fragment_runs_every_test(self):   # as in decide(): a read of a fragment is never a miss
+        self.write({'data/index.json': '{"file": "../kits/a/test-select.json"}',
+                    'kits/a/test-select.json': json.dumps({'tests': ['tests/test_hidden.py']})})
+        rc, out = self.check({'tests': [], 'include': ['kits/*/test-select.json']})
+        self.assertEqual(rc, 0, out)
+        self.assertIn('trace-check: 1 tests, 0 misses, 0 not traced', out)
+
     def test_only(self):
         rc, out = self.check({'tests': ['tests/test_*.py']}, args=['--only', 'tests/test_seen.py'])
         self.assertEqual(rc, 0, out)

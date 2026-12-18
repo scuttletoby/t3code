@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/unit-watch/tests/install.test.py", "fork-kit/unit-watch/tests/watch.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/unit-watch/**",
+      "reads": ["fork-kit/unit-watch/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

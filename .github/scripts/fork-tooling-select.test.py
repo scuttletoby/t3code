@@ -276,6 +276,26 @@ class EveryTestRuns(Fixture):
         self.track()
         self.runs_all('failed', changed=['fork-kit/alpha/lib/a.py'])
 
+    def test_fragment_state_empty_duplicate_and_missing_fail_closed(self):
+        # No fragments yet: main map with include still selects normally; a kit with its own fragment merges in;
+        # a tool without a fragment fails closed; a duplicate entry across main and fragment fails closed.
+        without_alpha = {k: v for k, v in TESTS.items() if not k.startswith('fork-kit/alpha/')}
+        self.write('.github/fork-test-select.json',
+                   json.dumps(config(without_alpha, include=['fork-kit/*/test-select.json'])))
+        self.track()
+        self.runs_all('looks like a fork test the map does not name', changed=['fork-kit/alpha/tests/a.test.py'])
+        self.picks(['fork-kit/beta/lib/b.py'], ['fork-kit/beta/tests/b.test.py', 'fork-kit/alpha/tests/a.test.py'])
+        self.write('fork-kit/alpha/test-select.json', json.dumps({
+            'tests': ['fork-kit/alpha/tests/a.test.py'],
+            'inputs': [{'test': 'fork-kit/alpha/**', 'reads': ['fork-kit/alpha/**'], 'why': 'alpha'}],
+        }))
+        self.track()
+        self.picks(['fork-kit/alpha/lib/a.py'], ['fork-kit/alpha/tests/a.test.py'])
+        self.runs_all('a test-select config fragment', changed=['fork-kit/alpha/test-select.json'])
+        self.write('fork-kit/beta/test-select.json', json.dumps({'tests': ['fork-kit/beta/tests/b.test.py']}))
+        self.track()
+        self.runs_all('duplicate tests entry', changed=['fork-kit/alpha/lib/a.py'])
+
     def test_a_test_list_it_cannot_read(self):
         # Without the list it cannot tell which tests the map does not name (a missing, empty or unknown list).
         change = {'changed': ['fork-kit/alpha/lib/a.py']}
@@ -802,8 +822,17 @@ class RealMap(unittest.TestCase):
         sys.path.insert(0, str(SELECT_DIR))
         import test_select
         cls.ts = test_select
-        cls.cfg = json.loads((ROOT / '.github/fork-test-select.json').read_text())
         cls.tracked = test_select.tracked_files(str(ROOT))
+        tests, always, _, always_run, inputs, _, extra = test_select.load_config(
+            str(ROOT), '.github/fork-test-select.json', cls.tracked)
+        cls.cfg = {
+            'mode': extra['mode'],
+            'tests': tests,
+            'always_all': [{'glob': g, 'why': w} for g, w in always],
+            'always_run': [{'glob': g, 'why': w} for g, w in always_run],
+            'inputs': [{'test': t, 'reads': list(r), 'why': w} for t, r, w in inputs],
+            'no_test_reads': [{'glob': g, 'why': w} for g, w in extra['no_test_reads']],
+        }
 
     def pick(self, cfg, changed):
         """(chosen tests, or None when every test runs)."""
@@ -884,14 +913,16 @@ class RealMap(unittest.TestCase):
         mutated = self.pick(self.drop('fork-kit/agent-guards/**', read=changed[0]), changed)
         self.assertNotIn(test, mutated or [], 'the mutation must lose the catch')
 
-    def test_the_kit_readme_picks_the_cleaner_daily_test(self):
-        # #1401 round 2: daily.test.py reads fork-kit/README.md (the cleaner row names every rule).
-        changed = ['fork-kit/README.md']
-        test = 'fork-kit/cleaner/tests/daily.test.py'
+    def test_a_kit_fragment_change_runs_every_test_and_cross_kit_reads_pick_readers(self):
+        # A change to any kit's test-select fragment runs every tooling test (always_all).
+        self.assertIsNone(self.pick(self.cfg, ['fork-kit/review-notes/test-select.json']))
+        # Cross-kit reads declared in a kit fragment still pick the reader test.
+        changed = ['fork-kit/matched-views/matched-views.mjs']
+        test = 'fork-kit/review-notes/tests/review-notes.test.mjs'
         chosen = self.pick(self.cfg, changed)
         self.assertIsNotNone(chosen)
         self.assertIn(test, chosen)
-        mutated = self.pick(self.drop('fork-kit/cleaner/**', read=changed[0]), changed)
+        mutated = self.pick(self.drop('fork-kit/review-notes/**', read='fork-kit/matched-views/**'), changed)
         self.assertNotIn(test, mutated or [], 'the mutation must lose the catch')
 
     def test_an_action_file_picks_the_git_clean_test(self):

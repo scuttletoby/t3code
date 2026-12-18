@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/toolfit/tests/toolfit.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/toolfit/**",
+      "reads": ["fork-kit/toolfit/**"],
+      "why": "the kit itself: toolfit.py, its README, SKILL.md and report.example.json"
+    }
+  ]
+}

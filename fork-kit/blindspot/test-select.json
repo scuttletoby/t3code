@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/blindspot/tests/blindspot.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/blindspot/**",
+      "reads": ["fork-kit/blindspot/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

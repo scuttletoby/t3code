@@ -1,0 +1,14 @@
+{
+  "tests": [
+    "fork-kit/heartbeat/tests/check.test.py",
+    "fork-kit/heartbeat/tests/install.test.py",
+    "fork-kit/heartbeat/tests/judge.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/heartbeat/**",
+      "reads": ["fork-kit/heartbeat/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

@@ -41,7 +41,7 @@ read from outside `fork-kit/` (the desk kit's fleet scripts and units, the heavy
 Release commits contain no symlinks and no workflow that starts by itself. `fork-ci-release.test.py` writes this
 commit's release files to a folder and runs each kit installer's own file check on it, with the `--source` the kit's
 bootstrap passes (heavy also copies itself and desk stages the release, each with its self-test), so a kit that reads
-a file outside the paths fails CI. Every `fork-kit/` folder needs a row in that test (`KITS`, or `NO_INSTALLER`).
+a file outside the paths fails CI. Installable `fork-kit/` folders are discovered from `fork-kit/common/bootstrap.sh` and `CUSTOM_KITS` in that test; checkout-only folders (no `sbin/`, no `bootstrap.sh`) need no entry.
 
 ## Using the actions
 

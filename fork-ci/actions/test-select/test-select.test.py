@@ -1133,6 +1133,10 @@ class DeclaredMode(Repo):
         super().setUp()
         self.write({CONFIG_PATH: json.dumps(self.config), 'shared/hosts.json': '{}\n'})
 
+    def every(self):
+        tracked = set(self.git('ls-files').splitlines())
+        return TS.universe(TS.load_config(self.d, CONFIG_PATH, tracked)[0], tracked)
+
     def test_a_read_in_another_folder_picks_its_test(self):   # the catch a folder rule misses
         chosen = self.picks({}, {'shared/hosts.json': '{"a": 1}\n'})
         self.assertEqual(chosen, ['tests/test_plain.py'])
@@ -1212,6 +1216,88 @@ class DeclaredMode(Repo):
         self.assertIn('tests/test_sh.sh: no "inputs" entry', r.stdout)
         self.assertIn("the read 'shared/gone.json' (inputs) names no file", r.stdout)
         self.assertIn('0 missed, 0 not run, 2 other problems', r.stdout)
+
+
+class IncludeFragments(Repo):
+    """"include": per-tool JSON fragments merged into the config without editing a shared list."""
+    config = {
+        'mode': 'declared',
+        'tests': ['tests/test_plain.py', 'tests/test_sh.sh'],
+        'include': ['tools/*/test-select.json'],
+        'always_all': CONFIG['always_all'],
+        'inputs': [{'test': 'tests/test_plain.py', 'reads': ['lib/**', 'shared/hosts.json'], 'why': 'loads lib'},
+                   {'test': 'tests/test_sh.sh', 'reads': [], 'why': 'only itself'}],
+        'no_test_reads': [{'glob': 'README.md', 'why': 'docs'}, {'glob': 'tools/alone.py', 'why': 'no test loads it'}],
+    }
+    FRAG = 'tools/sub/test-select.json'
+    FRAG_DATA = {'tests': ['tools/sub/test_sub.py'],
+                 'inputs': [{'test': 'tools/sub/**', 'reads': ['tools/sub/**'], 'why': 'its tool'}]}
+
+    def setUp(self):
+        super().setUp()
+        self.write({CONFIG_PATH: json.dumps(self.config), 'shared/hosts.json': '{}\n'})
+
+    def every(self):
+        tracked = set(self.git('ls-files').splitlines())
+        return TS.universe(TS.load_config(self.d, CONFIG_PATH, tracked)[0], tracked)
+
+    def test_fragments_merge_and_select_identically_and_changes_fail_closed(self):
+        self.assertEqual(
+            self.picks({self.FRAG: json.dumps(self.FRAG_DATA), 'tools/sub/tool.py': ''},
+                       {'tools/sub/tool.py': '# y\n'}),
+            ['tools/sub/test_sub.py'])
+        # Editing a fragment runs every test, just like editing the main config.
+        self.setUp()
+        self.runs_all({self.FRAG: json.dumps(self.FRAG_DATA)},
+                      {self.FRAG: json.dumps(self.FRAG_DATA) + '\n'},
+                      why='a test-select config fragment')
+
+    def test_state_empty_missing_duplicate_and_bad_fragments_fail_closed(self):
+        # Old/empty state: no fragments yet still works when the main config has tests;
+        # a tool without a fragment is unmapped on change (runs every test) and caught by --check-config.
+        self.runs_all({'tools/sub/tool.py': ''}, {'tools/sub/tool.py': '# y\n'}, why='an unmapped path')
+        r = subprocess.run([sys.executable, '-I', SCRIPT, '--check-config', '--runs', 'tests/test_*.py', '--runs',
+                            'tools/sub/test_*.py', '--runs', 'tests/test_*.sh'], cwd=self.d, capture_output=True,
+                           env={**os.environ, **ENV}, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('tools/sub/test_sub.py: the full run runs it', r.stdout)
+
+        # Empty total tests (main tests [] and no fragments) fails closed.
+        self.setUp()
+        self.write({CONFIG_PATH: json.dumps({**self.config, 'tests': [], 'inputs': []})})
+        self.base({})
+        _, _, err = self.select(rc=1)
+        self.assertIn('"tests" is empty', err)
+
+        # Duplicates (exact test, overlapping glob across files, duplicate inputs) and bad fragments all fail closed.
+        cases = (
+            ('duplicate test pattern', {self.FRAG: json.dumps({**self.FRAG_DATA, 'tests': ['tests/test_plain.py']})},
+             'duplicate tests entry'),
+            ('overlapping test file across files',
+             {self.FRAG: json.dumps({'tests': ['tests/test_*.py'], 'inputs': []})},
+             'is already listed by'),
+            ('duplicate inputs entry',
+             {self.FRAG: json.dumps({**self.FRAG_DATA, 'inputs': [
+                 {'test': 'tests/test_plain.py', 'reads': ['lib/**'], 'why': 'dup'}]})},
+             'duplicate inputs entry'),
+            ('forbidden key in fragment',
+             {self.FRAG: json.dumps({**self.FRAG_DATA, 'no_test_reads': [{'glob': 'tools/**', 'why': 'hide'}]})},
+             'fragment must be a non-empty object'),
+            ('empty fragment', {self.FRAG: '{}'}, 'fragment must be a non-empty object'),
+        )
+        for label, files, expect in cases:
+            with self.subTest(label):
+                self.setUp()
+                self.base(files)
+                _, _, err = self.select(rc=1)
+                self.assertIn(expect, err)
+
+        # A tracked fragment missing from disk (sparse checkout omitted it) fails closed.
+        self.setUp()
+        self.base({self.FRAG: json.dumps(self.FRAG_DATA)})
+        os.remove(os.path.join(self.d, self.FRAG))
+        _, _, err = self.select(rc=1)
+        self.assertIn('cannot read the config fragment', err)
 
 
 class Action(CleanEnv):

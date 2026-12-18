@@ -1,0 +1,13 @@
+{
+  "tests": [
+    "fork-kit/playtest-web/tests/install.test.py",
+    "fork-kit/playtest-web/tests/steps.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/playtest-web/tests/*.test.py",
+      "reads": ["fork-kit/playtest-web/**"],
+      "why": "its own folder"
+    }
+  ]
+}

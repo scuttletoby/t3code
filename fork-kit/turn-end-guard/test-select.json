@@ -1,0 +1,14 @@
+{
+  "tests": [
+    "fork-kit/turn-end-guard/tests/guard.test.py",
+    "fork-kit/turn-end-guard/tests/install.test.py",
+    "fork-kit/turn-end-guard/tests/watchdog.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/turn-end-guard/**",
+      "reads": ["fork-kit/turn-end-guard/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

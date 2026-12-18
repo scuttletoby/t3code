@@ -1,0 +1,15 @@
+{
+  "tests": ["fork-kit/adopt/tests/adopt.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/adopt/**",
+      "reads": [
+        ".t3code/issues.json",
+        "fork-kit/adopt/**",
+        "fork-kit/labels/**",
+        "fork-kit/toolfit/toolfit.py"
+      ],
+      "why": "the adopter, its example template and test fixtures, the labels kit (the general label set), and toolfit, which it runs to render a project"
+    }
+  ]
+}

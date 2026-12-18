@@ -13,6 +13,25 @@ nothing.
 
 ## After ci/v14
 
+### test-select and test-select/trace: `include`, a config split into fragment files; duplicate entries refused (#2068)
+
+The config may name JSON fragment files in the optional `include` (a list of repository globs, for example
+`["tools/*/test-select.json"]`). Each tracked fragment adds its `tests`, `inputs` and `always_run` to the config's,
+read in sorted path order, so a new tool adds its own file instead of a line in one shared list. A change to a file an
+`include` glob matches runs every test, and the trace check counts such a read as covered, as it does the config.
+A fragment that is not valid JSON, holds another key, is empty, or is tracked but missing on disk (a sparse checkout
+without it) is a config error. With `include`, the config's own `tests` may be empty, as long as the fragments name
+at least one.
+
+The config is also stricter on its own: the same `tests` glob, `inputs` test glob or `always_run` glob written twice
+is now a config error, where before the later entry quietly joined the earlier one. With `include`, so is one
+test file matched by the `tests` of two files (the config and a fragment, or two fragments).
+
+**Upgrade**: before the move, look for duplicate entries in your config (the new release refuses it, and the
+selector then runs every test). To use `include`, move both the `test-select` and the `test-select/trace` pins first:
+an older release refuses the unknown key. Check the fragments out wherever the selector runs (a sparse checkout must
+name the `include` globs), and have your merge gate review the fragments as it reviews the config.
+
 ### pr-queue and head-check: `except_rules`, a rule leaves paths to rules further down; glob cap 16,384 (#1966)
 
 A rule may name rules further down in the optional `except_rules`: a changed path one of their globs matches does not
