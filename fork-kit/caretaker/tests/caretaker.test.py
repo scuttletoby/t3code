@@ -323,6 +323,17 @@ class Apply(unittest.TestCase):
         self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, self.ctx())[0], 'skip')
         self.assertEqual(self.w.writes, [])
 
+    def test_filler_call_matches_the_slot_filler_cli(self):
+        # the real slot filler of this repository reads the call; a missing config is its answer, not a usage error
+        filler = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'slot-filler', 'bin', 'slot-filler')
+        ap = apply.Applier(self.w, self.j, True, {'command': [sys.executable, '-I', '-B', filler, '--config',
+                                                              os.path.join(self.tmp, 'none.json')]},
+                           self.tmp, now=lambda: NOW)
+        got, why = ap._add('care-x', {'id': 'care-x', 'kind': 'writer'})
+        self.assertEqual(got, 'error')
+        self.assertNotIn('usage', why)
+        self.assertNotIn('unrecognized', why)
+
     def test_queue_cancel_moves_the_file_marked_once(self):
         q = os.path.join(self.tmp, 'queue')
         os.makedirs(q)

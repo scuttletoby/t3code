@@ -163,11 +163,18 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
     ctxs = {}
 
     def do(actions, ctx, name):
-        out = summary['repos'][name]
+        out, results = summary['repos'][name], []
         for a in actions:
             res, words = ap.apply(a, ctx)
             out[res] = out.get(res, 0) + 1
             summary['plan'].append({'repo': name, 'type': a['type'], 'key': a['key'], 'result': res, 'words': words})
+            if a['type'].startswith('queue.') and res == 'skip' and words.startswith('slot filler'):
+                # the filler refused or failed: a person sees it (the caretaker asks again on a later run)
+                ref = a.get('name') or (f'#{a["pr"]}' if a.get('pr') else a['key'])
+                findings[name].append(rules.finding('queue.failed', ref, words.strip().splitlines()[-1][:200],
+                                                    'check the slot filler', False))
+            results.append(res)
+        return results
 
     for r in cfg['repos']:
         name, repo = r['name'], r['repo']
@@ -308,10 +315,10 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
                     f['handled'] = True
                     f['text'] += '; a tidy writer was queued'
                 else:
-                    do([{'type': 'queue.doc', 'key': f'doc:{base}:{dig[:12]}', 'path': d['path'], 'name': base,
-                         'fileKey': applymod.file_key(d['path']), 'digest': dig, 'lines': st}],
-                       ctxs[home['name']], home['name'])
-                    f['handled'] = True
+                    res = do([{'type': 'queue.doc', 'key': f'doc:{base}:{dig[:12]}', 'path': d['path'], 'name': base,
+                               'fileKey': applymod.file_key(d['path']), 'digest': dig, 'lines': st}],
+                             ctxs[home['name']], home['name'])
+                    f['handled'] = res[0] in ('done', 'would')
             ds['findings'].setdefault(d['reportTo'], []).append(f)
         ds['last'] = now
     for to, f in (ds.get('findings') or {}).items():

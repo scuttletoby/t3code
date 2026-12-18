@@ -300,7 +300,7 @@ class Applier:
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, iid + '.json')
         _write_json(path, item)
-        cmd = [os.path.expanduser(c) for c in self.filler['command']] + ['add', '--json', path]
+        cmd = [os.path.expanduser(c) for c in self.filler['command']] + ['--json', 'add', path]   # options first: argparse ends at the file
         try:
             p = self.run(cmd, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as e:
