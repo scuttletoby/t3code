@@ -1,0 +1,10 @@
+{
+  "url": "http://127.0.0.1:4100/",
+  "targets": [
+    { "name": "reply", "selector": "[data-testid=composer]" },
+    { "name": "recommendation", "selector": ".recommendation", "minVisible": 0.9 },
+    { "name": "banner", "selector": ".update-banner", "required": false }
+  ],
+  "focus": [{ "name": "reply", "selector": "[data-testid=composer] textarea" }],
+  "scroll": "end"
+}
