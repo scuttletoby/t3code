@@ -2377,7 +2377,7 @@ jobs:
               'test_web': ('test_web', {'test_web': 'true', 'vitest_changed': ''}),
               'test_server': ('test_server', {'test_server': 'true', 'vitest_changed': ''}),
               'mobile_native': ('mobile_native_static_analysis', {'mobile_native': 'true'}),
-              'workflows': ('workflows', {'tooling': 'all'}),
+              'workflows': ('workflows', {'tooling': 'all', 'light': 'false'}),
               'tooling_tests': ('tooling_tests', {'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}),
               'secrets': ('secrets', {}),
           }
