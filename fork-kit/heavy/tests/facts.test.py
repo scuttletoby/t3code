@@ -2577,6 +2577,9 @@ class FirstJob(Case):
                     code, d = self.facts(*kind, '--mb', str(largest + 1), '--fresh')
                     self.assertEqual(code, hf.EXIT_BUSY, kind)
                     self.assertIn(': budget (', d['reason'])
+                    # the line shows the room the rule used (#1762), not the free figure that counts whole debts
+                    self.assertEqual(d['memory']['roomMb'], largest, kind)
+                    self.assertIn(f'room {largest} MB = available ', d['reason'])
         with open(path, 'w') as f:
             json.dump({'v': 2, 'runs': {WRITER: runs}, 'live': {}}, f)
         # really low: 5000 - 1190 - 1594 (the build) - 422 (usual use) - 512 (two that grow) = 1282
@@ -2748,6 +2751,7 @@ class T3Capacity(Case):
         self.assertEqual(len(out.splitlines()), 1, out)
         self.assertRegex(out.strip(),
                          r'^NOT OK: 99999 MB.* \(free=-?\d+MB need=99999MB available=\d+MB swapfree=\d+MB ')
+        self.assertRegex(out.strip(), r' disk=\S+ room=\d+MB\)$')     # a budget refusal shows the room it used
         self.assertIn('never pipe it', err)
         code, out, _ = self.cli([T3CAP, '--kind', WRITER])
         self.assertEqual((code, len(out.splitlines())), (0, 1))

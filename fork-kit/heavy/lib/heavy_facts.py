@@ -1914,6 +1914,10 @@ def own_job_room(facts, d, held_mb):
     return max(0, min(held_mb, math.floor(facts['availableMb']) - d['marginMb'] - d['reservedMb']))
 
 
+ROOM_TERMS = {'marginMb': 'the margin', 'reservedMb': 'unused reservations',
+              'usualMb': 'the usual use of running agents and jobs', 'growthMb': 'room kept for agents to grow'}
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
@@ -2004,8 +2008,18 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         out['reason'] = f'{kind}: {busy_cpu}' if kind else busy_cpu
     elif not free:
         why = 'basic tier' if basic and d['admit'] else d['reason']
+        room = d.get('room') if not basic else None
+        # a budget refusal names the room the rule used (#1762's growth room, not freeMb, which counts every agent's
+        # whole debt) and the term that took most of it
+        free_text = f'{free_mb} MB free' if room is None else (
+            f'room {math.floor(room["roomMb"])} MB = available {math.floor(room["availableMb"])} - margin '
+            f'{room["marginMb"]} - reserved {math.floor(room["reservedMb"])} - usual use '
+            f'{math.floor(room["usualMb"])} - growth {math.floor(room["growthMb"])}; most taken by '
+            f'{ROOM_TERMS[room["largest"]]}')
+        if room is not None:
+            out['memory']['roomMb'] = math.floor(room['roomMb'])
         out['reason'] = f'{kind or f"{need_mb} MB"}: {why}' + \
-            f' ({free_mb} MB free, {need_mb if need_mb is not None else d["costMb"]} MB needed, level ' \
+            f' ({free_text}, {need_mb if need_mb is not None else d["costMb"]} MB needed, level ' \
             f'{d["level"]}{", machine-wide numbers: no user manager" if readings["tier"] == "machine" else ""})'
     while len(json.dumps(out)) > 4000 and (out['notes'] or out['reservations']):
         (out['notes'] or out['reservations']).pop()
