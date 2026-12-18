@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/event-replay`: one command lines up neutral event tracks (JSON lines on any clock) with recorded footage (a video, such as a T3 preview recording, or a frame strip) from sync marks: each clock's offset and its uncertainty, dropped frames, events not on video, quiet stretches, one self-contained HTML replay page with a real-speed player and event lanes; `clip` cuts a window around an event (ffmpeg, else a frame subset) with a still strip; work reused by content hash.
+- Why: Agents and people checking a recorded session see what happened when, on the footage, and how sure that is, at low cost: CPU only, no model or GPU calls.
+- Setting: none
+- Default: only when run
+- PR: [#2049](https://github.com/scuttletoby/t3code/pull/2049)

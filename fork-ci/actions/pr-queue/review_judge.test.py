@@ -1286,10 +1286,11 @@ NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/for
 # them.
 GATE_KITS = ('gh-apps', 'review')
 OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'checkout-cleanup',
-              'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'direction-board', 'gardener',
-              'golive', 'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views', 'model-guard', 'pc-agents',
-              'placement-facts', 'playtest-web', 'purpose-map', 'review-notes', 'schedule-kick', 'slot-filler',
-              'source-trace', 'toolfit', 'turn-end-guard', 'unit-watch', 'update-policy')
+              'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'direction-board',
+              'event-replay', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views',
+              'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'purpose-map', 'review-notes',
+              'schedule-kick', 'slot-filler', 'source-trace', 'toolfit', 'turn-end-guard', 'unit-watch',
+              'update-policy')
 # toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
 # nor holds its keys, so it stays normal with the code lens. matched-views (#2033): compares two folders of captured
 # views by name for an agent that judges visual work; it neither decides what the gate checks nor holds its keys.
@@ -1299,6 +1300,7 @@ OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review'
 # review-notes (#2040): keep and change notes on those views; it neither decides what the gate checks nor holds its keys.
 # source-trace (#2041): maps built outputs to their sources for an agent; it neither decides what the gate checks nor
 # holds its keys.
+# event-replay (#2039): lines up event tracks with recorded footage for an agent or a person; the same holds.
 
 
 class ForkConfig(unittest.TestCase):
