@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File start-desk.ps1 -Repo OWNER/REPO -Sha RELEASE_SHA -MachineFile machine.json
 #     [-FleetConfig fork-fleet.json] [-Distro fork-desk] [-MemoryGB N] [-SwapGB 4] [-Uninstall]
 # -MemoryGB is the [wsl2] memory cap; without it, half the RAM (the PC stays its person's), and a lower one already in
-# .wslconfig (4 GB or more) is kept.
+# .wslconfig is kept (4 GB at least). A higher cap is kept only while -MemoryGB is given on every run.
 # It prints this PC's facts and asks before it changes anything. Safe to run again: every step checks what is there.
 # Steps: the distro (Ubuntu 24.04); .wslconfig's [wsl2] memory cap and NAT (a dated copy of the old file is kept;
 # other keys stay); the distro's own settings (the WSL walls: no interop, no Windows PATH or drives, its own
@@ -275,11 +275,13 @@ function CapKb([string]$v) {
   [long][math]::Min(1e15, [math]::Floor([double]$Matches[1] * [math]::Pow(1024, ' KMGT'.IndexOf($Matches[2])) / 1024))
 }
 # The memory cap to want: $gb GB, or the one already in .wslconfig, kept as it is written (neither changed nor a FAIL,
-# and the live check holds WSL to it) while WSL reads it and it is $least to $most GB.
+# and the live check holds WSL to it) while WSL reads it and it is $least to $most GB; one WSL reads below $least is
+# raised to $least only (set low on purpose, so the person keeps the most), and 0 (WSL's default) is $gb GB.
 function WantMemory([string]$path, [int]$gb, [int]$least, [int]$most) {
   $have = (Wsl2Keys (Read-WslConfig $path))['memory']
   $kb = if ($have) { CapKb $have } else { -1 }
   if ($kb -ge [long]$least * 1048576 -and $kb -le [long]$most * 1048576) { return $have }
+  if ($kb -gt 0 -and $kb -lt [long]$least * 1048576) { return "${least}GB" }
   "${gb}GB"
 }
 function WslVersion([string[]]$lines, [string]$name) {   # the WSL version of one distro in `wsl -l -v`; 0: not there

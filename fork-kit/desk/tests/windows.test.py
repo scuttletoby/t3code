@@ -812,8 +812,8 @@ class Script(unittest.TestCase):
     def test_the_memory_cap_kept_is_one_wsl_reads_within_its_bounds(self):
         """Without -MemoryGB the cap is at most half the RAM (16 GB here): the PC stays its person's, since WSL's page
         cache fills the VM to its cap and is slow to give it back (12-18: a 23 GB cap, three quarters of a 31 GB PC,
-        left the person's games and apps 8 GB and froze it). A lower cap a person set (4 GB or more) is neither raised
-        nor a FAIL, nor a `wsl --shutdown` on every run (the live check's cap is the one kept); a higher one is lowered.
+        left the person's games and apps 8 GB and froze it). A lower cap a person set is neither raised (one under
+        4 GB only to 4 GB) nor a FAIL, nor a `wsl --shutdown` on every run (the live check's cap is the one kept); a higher one is lowered.
         With -MemoryGB, that is the cap. A value WSL itself cannot read (it then runs on half the RAM) is rewritten:
         its parser takes a number and B, K, KB, M, MB, G, GB, T or TB exactly, no space, upper case (#296)."""
         d = tempfile.mkdtemp(prefix='desk-wslconfig-test-')
@@ -846,8 +846,9 @@ class Script(unittest.TestCase):
                 ('memory=12GB\u00a0', 16, 4, '16GB', 16777216, '[wsl2] memory: 12GB\u00a0 -> 16GB'),
                 ('memory=12GB\f', 16, 4, '16GB', 16777216, '[wsl2] memory: 12GB\f -> 16GB'),
                 ('memory=\u00a012GB', 16, 4, '16GB', 16777216, '[wsl2] memory: \u00a012GB -> 16GB'),
-                ('memory=3GB', 16, 4, '16GB', 16777216, '[wsl2] memory: 3GB -> 16GB'),   # too little for a desk
-                ('memory=4095MB', 16, 4, '16GB', 16777216, '[wsl2] memory: 4095MB -> 16GB'),
+                ('memory=3GB', 16, 4, '4GB', 4194304, '[wsl2] memory: 3GB -> 4GB'),   # too little for a desk: the least
+                ('memory=4095MB', 16, 4, '4GB', 4194304, '[wsl2] memory: 4095MB -> 4GB'),
+                ('memory=0', 16, 4, '16GB', 16777216, '[wsl2] memory: 0 -> 16GB'),   # WSL's own default
                 ('memory=lots', 16, 4, '16GB', 16777216, '[wsl2] memory: lots -> 16GB'),
                 ('', 16, 4, '16GB', 16777216, '[wsl2] memory: (not set) -> 16GB'),
                 ('memory=12GB', 8, 8, '8GB', 8388608, '[wsl2] memory: 12GB -> 8GB'),   # -MemoryGB 8 lowers it

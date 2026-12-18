@@ -127,7 +127,8 @@ leaves a mark in `%LOCALAPPDATA%\fork-desk`, so the next run asks no takeover qu
 `wsl --unregister DISTRO`); `.wslconfig`'s `[wsl2]` memory cap (`-MemoryGB`, default
 half the RAM, WSL's own default, never under 4 GB: the PC stays its person's, since WSL's page cache fills the VM up
 to its cap and is slow to give it back; one that leaves Windows under 2 GB is refused; without `-MemoryGB`, a lower
-one already there, set by hand, is kept down to 4 GB, and a higher one is lowered; one
+one already there, set by hand, is kept (one under 4 GB is raised to 4 GB), and a higher one is lowered, so a
+higher cap stays only while `-MemoryGB` is given on every run; one
 WSL cannot read, such as `26 GB` or `26gb`, is rewritten, since WSL would run on half the RAM), swap (`-SwapGB`, 4), NAT and DNS tunnelling, for every WSL distro (read and written as UTF-8 without a
 BOM; a dated copy of the old file is kept, other keys and sections stay; a section header is read as WSL reads it,
 so a line WSL rejects, such as `[ wsl2 ]`, starts no section and the key under it is not taken as set; values too: the first line of a key is the one WSL uses, a `# comment` after a value and quotes are dropped, and a line ending in `\` goes on to the next, so a key there is part of that value; a merge WSL would not read as the question says (a lone CR between keys, or a `\` at the very end of the file) is refused and nothing changes; an old `networkingMode` or `dnsTunneling`
