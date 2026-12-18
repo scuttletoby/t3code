@@ -3,7 +3,6 @@
   "added": [
     "import * as ForkFleetUsage from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
     "const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)",
-    "presentations = forkFleet.presentations; // Fork (fleet usage)",
-    "<ForkFleetUsage.ReadingNotes pool={pool} notes={forkFleet.notes} />"
+    "presentations = forkFleet.presentations; // Fork (fleet usage)"
   ]
 }
