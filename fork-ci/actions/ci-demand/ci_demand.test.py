@@ -750,6 +750,80 @@ class RateLimit(Case):
         self.assertIn('connection refused', self.err)
         self.assertEqual(len([c for c in self.calls() if c[-1] == DAY1]), 2 + M.RETRIES + 1)
 
+    def test_persistent_5xx_on_one_run_jobs_skips_it_and_finishes_the_rest(self):
+        j104 = f'{R}/104/jobs?filter=all&per_page=100&page=1'
+        self.routes[J102] = [{'status': 502, 'body': {'message': 'Server Error'}}]
+        self.serve(self.routes)
+        code, doc = self.numbers()
+        self.assertEqual(code, 3, self.err)
+        self.assertTrue(doc['run_list_complete'])
+        self.assertIn('1 run failed with a server error', doc['incomplete'])
+        self.assertIn('102', doc['incomplete'])
+        self.assertIn('HTTP 502', doc['incomplete'])
+        self.assertEqual(doc['days']['2026-11-01']['runs_without_jobs'], 1)
+        self.assertEqual(doc['days']['2026-11-02']['runs_without_jobs'], 0)
+        self.assertEqual(doc['days']['2026-11-02']['ci_hours'], 0.5)   # runs after 102 were still fetched
+        self.assertIn(j104, [c[-1] for c in self.calls()])
+        self.assertIn(J201, [c[-1] for c in self.calls()])
+        # Rerunning while 102 is still 502 reuses the cached runs and still exits 3 with the same numbers.
+        before = len(self.calls())
+        code2, doc2 = self.numbers()
+        self.assertEqual(code2, 3, self.err)
+        self.assertEqual([c[-1] for c in self.calls()[before:]], [J102] * (M.RETRIES + 1))
+        self.assertEqual(doc2['days'], doc['days'])
+        # Once 102 recovers, a rerun fetches only 102 and exits 0.
+        self.routes[J102] = [ok(PAGES[J102])]
+        self.serve(self.routes)
+        before = len(self.calls())
+        code3, doc3 = self.numbers()
+        self.assertEqual((code3, doc3['incomplete'], doc3['days']['total']['runs_without_jobs']), (0, None, 0))
+        self.assertEqual([c[-1] for c in self.calls()[before:]], [J102])
+        self.assertEqual(doc3['days']['total']['ci_hours'], 3.25)
+
+    def test_consecutive_5xx_outage_on_jobs_aborts_even_with_cached_runs_between(self):
+        j104 = f'{R}/104/jobs?filter=all&per_page=100&page=1'
+        # Pre-cache J102 (and day lists) so only J101, J104, J201 are fetched live; a cache hit on J102 must not reset
+        # the consecutive-error count during a real outage.
+        self.serve({**{k: [ok(v)] for k, v in PAGES.items()},
+                    J102: [ok(PAGES[J102], **{'X-Ratelimit-Remaining': '900'})]})
+        self.assertEqual(self.numbers()[0], 3)   # caches DAY1, DAY2, J101, J102; let us remove J101 from cache
+        for name in os.listdir(self.cache):
+            p = os.path.join(self.cache, name)
+            with open(p) as f:
+                if json.load(f)['key'].startswith(J101):
+                    os.unlink(p)
+        err502 = [{'status': 502, 'body': {'message': 'Server Error'}}]
+        self.serve({**{k: [ok(v)] for k, v in PAGES.items()}, J101: err502, j104: err502, J201: err502})
+        code, doc = self.numbers()
+        self.assertEqual((code, doc), (2, None))
+        self.assertIn('HTTP 502', self.err)
+
+    def test_all_jobs_5xx_on_single_run_range_fails_with_api_error(self):
+        self.routes[J201] = [{'status': 502, 'body': {'message': 'Server Error'}}]
+        self.serve(self.routes)
+        code, doc = self.numbers(days=('--since', '2026-11-02', '--until', '2026-11-02'))
+        self.assertEqual((code, doc), (2, None))
+        self.assertIn('HTTP 502', self.err)
+
+    def test_5xx_then_budget_stop_reports_both_reasons(self):
+        self.routes[J101] = [{'status': 502, 'body': {'message': 'Server Error'}}]
+        self.routes[J102] = [ok(PAGES[J102], **{'X-Ratelimit-Remaining': '900'})]
+        self.serve(self.routes)
+        code, doc = self.numbers()
+        self.assertEqual(code, 3, self.err)
+        self.assertIn('900 left, reserve 1000', doc['incomplete'])
+        self.assertIn('1 run failed with a server error', doc['incomplete'])
+        self.assertNotIn(J201, [c[-1] for c in self.calls()])
+
+    def test_5xx_below_rate_limit_reserve_stops_without_extra_retries(self):
+        self.routes[J101] = [{'status': 502, 'headers': {'X-Ratelimit-Remaining': '900'},
+                              'body': {'message': 'Server Error'}}]
+        self.serve(self.routes)
+        code, doc = self.numbers()
+        self.assertEqual(code, 3, self.err)
+        self.assertIn('900 left, reserve 1000', doc['incomplete'])
+        self.assertEqual([c[-1] for c in self.calls()], [DAY1, DAY2, J101])   # stopped after 1st 502, no retries
+
     def test_not_found_or_no_access_fails_without_retry(self):
         self.serve({})
         code, doc = self.numbers()
