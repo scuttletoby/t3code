@@ -13,9 +13,7 @@
     "workflow": "fork-release.yml"
   },
   "criticalFrom": ".github/fork-pr-queue.json",
-  "ignorePaths": [
-    "docs/fork/ci-tests/**"
-  ],
+  "ignorePaths": ["docs/fork/ci-tests/**"],
   "writer": {
     "priority": 5,
     "capacityMb": 1536

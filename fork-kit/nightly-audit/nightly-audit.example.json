@@ -5,6 +5,11 @@
   "slotFiller": ["~/.local/bin/slot-filler"],
   "projects": [
     { "name": "app", "repo": "example/app", "item": { "repo": "example/app" } },
-    { "name": "lib", "repo": "example/lib", "checkout": "~/projects/lib", "item": { "parentThreadId": "<thread id>" } }
+    {
+      "name": "lib",
+      "repo": "example/lib",
+      "checkout": "~/projects/lib",
+      "item": { "parentThreadId": "<thread id>" }
+    }
   ]
 }
