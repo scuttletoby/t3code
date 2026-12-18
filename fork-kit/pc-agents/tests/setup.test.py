@@ -9,7 +9,7 @@ import json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time, unit
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_distro import CONFIG, KIT, REPO, SHA1, SHA2, Case, blob, cli, k  # noqa: E402
+from fake_distro import CONFIG, KIT, REPO, SHA1, SHA2, Case, before_netns, blob, cli, k  # noqa: E402
 
 DPKG = '--force-confdef --force-confold --configure -a'   # how setup runs dpkg: no config-file question
 # apt-get's options: no config-file question, and a wait for dpkg's lock (apt-get's own locks are retried by setup)
@@ -81,10 +81,10 @@ class Setup(Case):
             self.assertIn(line, wsl)
         self.assertNotIn('default=agent', wsl)
         unit = self.read('/etc/systemd/system/t3code-agents.service')
-        for line in ('User=agent', 'ExecStartPre=+/opt/pc-agents/current/sbin/pc-agents check', 'ProtectSystem=strict',
+        for line in ('User=agent', 'ExecStartPre=+/usr/bin/nsenter --net=/proc/1/ns/net -- /opt/pc-agents/current/sbin/pc-agents check', 'ProtectSystem=strict',
                      'TemporaryFileSystem=/mnt:ro', 'InaccessiblePaths=-/run/WSL -/tmp/.X11-unix', 'MemoryMax=8G',
                      'CPUQuota=400%',
-                     '-/run/tailscale', 'IPAddressAllow=100.101.102.103/32',
+                     '-/run/tailscale', 'IPAddressAllow=100.101.102.103/32 169.254.211.1/32',
                      'ExecStart=/opt/pc-agents/t3/runtime/versions/1.2.3/t3 serve', 'T3CODE_PORT=3800',
                      'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK', 'SystemCallFilter=~io_uring_setup'):
             self.assertIn(line, unit)
@@ -605,7 +605,7 @@ class Setup(Case):
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
         log = self.log()
-        self.assertLess(log.index('reset-failed t3code-agents.service'), log.index('restart t3code-agents.service'))
+        self.assertLess(log.index('reset-failed t3code-agents.service pc-agents-network.service'), log.index('restart t3code-agents.service'))
 
     def test_agent_of_an_older_kit_gets_no_login_shell(self):
         self.ready()
@@ -812,7 +812,9 @@ UNIT = '/etc/systemd/system/t3code-agents.service'
 # (or "gpu": false) the unit stays byte for byte this one. Change it only when the unit itself is meant to change.
 # #1047 changed it on purpose by EXIT_130 alone (exit 130: success, and restarted unless systemd stopped it): the unit without those lines is still the one before (OLD_UNIT_SHA).
 # #1771 changed it on purpose by NO_DRIVES alone: /mnt is an empty tmpfs, no longer in InaccessiblePaths= (OLD_HIDDEN).
-DEFAULT_UNIT_SHA = '939a76f64472a4d4985c6ada223d047b2afdf1e5aa171fd340eb6b2fd3be1fd1'
+# #2132 changed it on purpose by fake_distro.OWN_NETNS alone: T3 in the agent's own network namespace (BEFORE_NETNS_SHA without it).
+DEFAULT_UNIT_SHA = 'f108d9950c73be914eaedc17bfabc29ba07b7a67c1a24098a878f0ca2340ab7d'
+BEFORE_NETNS_SHA = '939a76f64472a4d4985c6ada223d047b2afdf1e5aa171fd340eb6b2fd3be1fd1'
 OLD_UNIT_SHA = '11263b1dddb775e704fec1371ee56b99965581a35cfee361c3e02f8e8e98142a'
 EXIT_130 = ("# 130: T3's own exit on SIGTERM (a stop), not a failure (#1047); restarted all the same when the SIGTERM "
             "was not\n# systemd's stop (an agent's kill or pkill in the unit): systemd never restarts after `systemctl "
@@ -835,7 +837,9 @@ class Gpu(Case):
         c = k.config()
         self.assertIs(c['gpu'], False)
         self.assertEqual(k.sha(k.render(c)[UNIT][0]), DEFAULT_UNIT_SHA)
-        older = k.render(c)[UNIT][0].replace(f'{NO_DRIVES}\n{HIDDEN_WSL}\n', OLD_HIDDEN + '\n', 1)
+        before = before_netns(k.render(c)[UNIT][0])
+        self.assertEqual(k.sha(before), BEFORE_NETNS_SHA)
+        older = before.replace(f'{NO_DRIVES}\n{HIDDEN_WSL}\n', OLD_HIDDEN + '\n', 1)
         self.assertEqual(k.sha(older.replace(EXIT_130, '', 1)), OLD_UNIT_SHA)
         self.assertIn(HIDDEN_WSL, k.sandbox(c))
         for line in GPU_LINES:

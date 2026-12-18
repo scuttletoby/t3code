@@ -22,10 +22,22 @@ BOOT_ID = '/proc/sys/kernel/random/boot_id'   # the marker holds this boot's id 
 AS_AGENT = 'pc-agents-as-agent'   # name prefix of `pc-agents as-agent`'s transient units (check --enforce stops them)
 SETTLE, SETTLE_STEP = 15, 1   # after a (re)start, setup watches T3 this many seconds, every SETTLE_STEP, before done
 LOCK_WAIT, LOCK_STEP = 300, 5   # setup retries a dpkg or apt-get step that found a lock held this long, every LOCK_STEP
+TABLE, NAT_TABLE = 'pc_agents', 'pc_agents_nat'   # firewall.nft's tables: inet TABLE, ip NAT_TABLE
 LOADED = '/run/pc-agents/firewall.loaded'   # sha256 of the firewall file and `nft list` of it, saved when loaded
+# The agent's own network namespace (#2132): T3's unit and `pc-agents as-agent` run in it, so the agent's localhost is
+# its own (any port: its builds and test servers), and the host's and other distros' localhost servers are out of
+# reach. A veth pair links it to the host: link-local addresses (a blocked range), the host routes the agent's IPv4
+# out (masqueraded; the firewall's forward chain keeps the walls) and forwards T3's port to it. load-firewall makes it.
+NETNS, VETH_HOST, VETH_AGENT = 'pc-agents', 'pca-host', 'pca-agent'
+NETNS_PATH = '/run/netns/' + NETNS
+HOST_IP, AGENT_IP = '169.254.211.1', '169.254.211.2'
+IP = '/usr/bin/ip'   # iproute2's (Debian and Ubuntu: /usr/bin/ip, with /usr/sbin/ip a link to it)
+IP_FORWARD = '/proc/sys/net/ipv4/ip_forward'
 T3 = OPT + '/t3'   # T3's runtime, downloaded, checked and unpacked by root (never run by it): the agent cannot change it
 UNIT, WALLS, UPDATE = 't3code-agents.service', 'pc-agents-walls', 'pc-agents-update'
-UNITS = (UNIT, WALLS + '.service', WALLS + '.timer', UPDATE + '.service', UPDATE + '.timer')
+NETWORK = 'pc-agents-network.service'   # loads the firewall and makes NETNS before T3's unit starts (Requires=)
+UNITS = (UNIT, WALLS + '.service', WALLS + '.timer', UPDATE + '.service', UPDATE + '.timer', NETWORK)
+STATIC = (WALLS + '.service', UPDATE + '.service', NETWORK)   # no [Install]: run by a timer or by T3's unit
 TIMERS = (WALLS + '.timer', UPDATE + '.timer')   # enabled and running with T3 (the update one does nothing when off)
 UPDATE_STATE = STATE + '/auto-update.json'   # the automatic update's journal and last result (root's, never the agent's)
 LOCK = '/run/pc-agents/setup.lock'   # setup and the automatic update take it: never two at once
@@ -49,6 +61,7 @@ RELEASE_CALLERS = ('fork-release.yml', 'fork-follow.yml')   # what may run it: i
 ARCHIVE_MAX, SUMS_MAX, JSON_MAX = 1 << 30, 1 << 16, 16 << 20   # largest download the kit takes of each (bytes)
 UNPACKED_MAX = 4 << 30   # the most an archive may unpack to (bytes)
 CHECK = OPT + '/current/sbin/pc-agents'
+HOST_NS = '/usr/bin/nsenter --net=/proc/1/ns/net -- '   # runs what follows in the host's network namespace
 WALLS_PY = OPT + '/current/walls/fork-fleet-walls.py'
 # Walls of fork-fleet-walls/wsl2 (and /linux) that are about the fleet launcher's job units. Here the job unit is T3's
 # own unit, whose sandbox this kit writes and checks itself (the unit file must be exactly the kit's, with no drop-in).
@@ -217,11 +230,11 @@ def port_range(text):
     return (low, high) if 1024 <= low <= high <= 65535 else None
 
 
-def loopback_ports(c):
-    """The TCP ports the agent may listen on and reach on localhost: T3's port and devPorts (nft and the unit's
-    SocketBindAllow=). Written apart unless the range holds T3's port (nft refuses overlapping set elements)."""
+def dev_ports(c):
+    """devPorts as nft writes a range ('LOW-HIGH'): with keepUserManager, the ports the agent's own processes outside
+    T3's unit (its user manager, rootless Docker's published ports) serve on, reached from T3 at HOST_IP."""
     low, high = port_range(c['devPorts'])
-    return ([] if low <= c['port'] <= high else [str(c['port'])]) + [f'{low}-{high}']
+    return f'{low}-{high}'
 
 
 def locked_problem(path, value):
@@ -249,6 +262,9 @@ def config():
             f'{where}.t3ReleaseBaseUrl: is {c["t3ReleaseBaseUrl"]}, but autoUpdate follows the releases of '
             f'{c["autoUpdate"]["follow"]}: set it to {fork_downloads(c)} (an update installs from there what it finds '
             'there), or turn autoUpdate off')
+    if not any(':' not in n for n in c['nameservers']):
+        raise machine_file.MachineFileError(f'{where}.nameservers: at least one IPv4 address (the agent\'s network '
+                                            'namespace reaches the internet over IPv4 only)')
     if c['keepUserManager'] and c['platform'] != 'linux':
         raise machine_file.MachineFileError(f'{where}.keepUserManager: only with "platform": "linux" (WSL2 masks '
                                             'the agent\'s user manager)')
@@ -414,9 +430,10 @@ def sandbox(c):
         'ProtectProc=invisible',
         *hide,
         f'IPAddressDeny={" ".join(BLOCKED4 + BLOCKED6)}',
-        f'IPAddressAllow={" ".join(c["peers"] + c["allow"])}',
-        'SocketBindDeny=any',
-        *('SocketBindAllow=tcp:' + p for p in loopback_ports(c)),
+        # HOST_IP: what T3 sees as the source when the host masquerades a peer's forwarded connection (Tailscale's
+        # own rules can); the firewall's agent_in chain drops everything the agent starts towards it
+        f'IPAddressAllow={" ".join(c["peers"] + c["allow"] + [HOST_IP + "/32"])}',
+        f'NetworkNamespacePath={NETNS_PATH}',
         'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK',
         'SystemCallFilter=~io_uring_setup:ENOSYS io_uring_enter:ENOSYS io_uring_register:ENOSYS',
         'SystemCallArchitectures=native',
@@ -433,6 +450,55 @@ def sandbox(c):
     ]
 
 
+def nft_set(items):
+    return '{ ' + ', '.join(items) + ' }'
+
+
+def firewall(c):
+    """firewall.nft: one table, replaced whole on every load. agent_out: the agent's own connections outside its
+    namespace (its user manager's, keepUserManager), by uid: no localhost (but devPorts with keepUserManager), no
+    blocked range but `allow`. agent_forward: what the agent's namespace sends out (IPv4: the same walls) and the only
+    connections into it, to T3's port (from `peers` and `allow`, or a public address). agent_in: nothing the
+    namespace starts reaches the host itself (but devPorts at HOST_IP with keepUserManager). agent_dnat: T3's port
+    on the host's own addresses goes to the namespace (in a table ip of its own, NAT_TABLE: `fib` there needs only
+    nft_fib_ipv4, which WSL2's kernel has, not nft_fib_inet); agent_snat: the namespace's traffic leaves as the host's."""
+    allow4 = [a for a in c['allow'] if ':' not in a]
+    allow6 = [a for a in c['allow'] if ':' in a]
+    from4 = [a for a in c['peers'] + c['allow'] if ':' not in a]
+    port, dev, kept = c['port'], dev_ports(c), c['keepUserManager']
+    h, dnat = f'"{VETH_HOST}"', f'fib daddr type local tcp dport {port} dnat to {AGENT_IP}'
+    rules = {
+        'agent_out': ('filter hook output priority filter', [
+            f'meta skuid != {c["agentUid"]} accept', 'ct state established,related accept',
+            *([f'oifname "lo" tcp dport {{ {dev} }} accept'] if kept else []), 'oifname "lo" drop',
+            *([f'ip daddr {nft_set(allow4)} accept'] if allow4 else []),
+            *([f'ip6 daddr {nft_set(allow6)} accept'] if allow6 else []),
+            f'ip daddr {nft_set(BLOCKED4)} drop', f'ip6 daddr {nft_set(BLOCKED6)} drop']),
+        'agent_forward': ('filter hook forward priority filter', [
+            f'iifname {h} ct state established,related accept',
+            *([f'iifname {h} ip daddr {nft_set(allow4)} accept'] if allow4 else []),
+            f'iifname {h} ip daddr {nft_set(BLOCKED4)} drop', f'iifname {h} meta nfproto ipv4 accept', f'iifname {h} drop',
+            f'oifname {h} ct state established,related accept',
+            *([f'oifname {h} ct status dnat ip saddr {nft_set(from4)} tcp dport {port} accept'] if from4 else []),
+            f'oifname {h} ip saddr {nft_set(BLOCKED4)} drop', f'oifname {h} ct status dnat tcp dport {port} accept',
+            f'oifname {h} drop']),
+        'agent_in': ('filter hook input priority filter', [
+            f'iifname {h} ct state established,related accept',
+            *([f'iifname {h} ip daddr {HOST_IP} tcp dport {{ {dev} }} accept'] if kept else []), f'iifname {h} drop']),
+        'agent_snat': ('nat hook postrouting priority srcnat', [f'ip saddr {AGENT_IP} oifname != {h} masquerade']),
+    }
+    nat = {
+        'agent_dnat': ('nat hook prerouting priority dstnat', [f'iifname != {h} {dnat}']),
+        'agent_dnat_local': ('nat hook output priority dstnat', [f'ip daddr != 127.0.0.0/8 {dnat}']),
+    }
+
+    def table(family, name, chains):
+        return f'table {family} {name}\ndelete table {family} {name}\ntable {family} {name} {{\n' + ''.join(
+            f'\tchain {chain} {{\n\t\ttype {hook}; policy accept;\n' + ''.join(f'\t\t{r}\n' for r in body) + '\t}\n'
+            for chain, (hook, body) in chains.items()) + '}\n'
+    return HEAD + table('inet', TABLE, rules) + table('ip', NAT_TABLE, nat)
+
+
 def render(c):
     """{path: (text, mode)} of every file the kit owns, from the config alone (the same every run)."""
     settings = {**KIT_SETTINGS, **c['lockedSettings']}
@@ -440,22 +506,16 @@ def render(c):
               'settings': {k: {'value': v, 'locked': True} for k, v in settings.items()},
               'limits': {'maxRuntimeMode': c['maxRuntimeMode'], 'connect': False, 'webhookTasks': False,
                          'browserCookieImport': False, 'updates': {'mode': 'off'}}}
-    allow4 = [a for a in c['allow'] if ':' not in a]
-    allow6 = [a for a in c['allow'] if ':' in a]
-    nft = HEAD + 'table inet pc_agents\ndelete table inet pc_agents\ntable inet pc_agents {\n\tchain agent_out {\n' + \
-        '\t\ttype filter hook output priority filter; policy accept;\n' + \
-        f'\t\tmeta skuid != {c["agentUid"]} accept\n\t\tct state established,related accept\n' + \
-        f'\t\toifname "lo" tcp dport {{ {", ".join(loopback_ports(c))} }} accept\n\t\toifname "lo" drop\n' + \
-        (f'\t\tip daddr {{ {", ".join(allow4)} }} accept\n' if allow4 else '') + \
-        (f'\t\tip6 daddr {{ {", ".join(allow6)} }} accept\n' if allow6 else '') + \
-        f'\t\tip daddr {{ {", ".join(BLOCKED4)} }} drop\n\t\tip6 daddr {{ {", ".join(BLOCKED6)} }} drop\n\t}}\n}}\n'
+    nft = firewall(c)
     walls = '\n'.join(sandbox(c))
     # keepUserManager: after the agent's user manager, whose runtime folder holds the Docker socket the unit binds
     after = f'After=user@{c["agentUid"]}.service\n' if c['keepUserManager'] else ''
     unit = HEAD + f'''[Unit]
 Description=T3 Code for agents, walled (pc-agents kit)
 Wants=network-online.target
-After=network-online.target
+# the agent's network namespace (NetworkNamespacePath= below) must be there before systemd starts the unit
+Requires={NETWORK}
+After=network-online.target {NETWORK}
 {after}# any failure but a policy T3 cannot apply (77, below): give up after 5 starts in 10 minutes
 StartLimitIntervalSec=600
 StartLimitBurst=5
@@ -465,8 +525,9 @@ User={USER}
 Group={USER}
 Environment=HOME={HOME} T3CODE_HOME={HOME}/.t3 T3CODE_PORT={c["port"]} T3CODE_LAN=true
 Environment=PATH={HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash
-ExecStartPre=+{CHECK} load-firewall
-ExecStartPre=+{CHECK} check
+# in the host's network namespace (where the firewall, the routes and the other units are), not the agent's
+ExecStartPre=+{HOST_NS}{CHECK} load-firewall
+ExecStartPre=+{HOST_NS}{CHECK} check
 ExecStart={runtime(c)}/t3 serve
 Restart=on-failure
 RestartSec=30
@@ -499,6 +560,10 @@ WantedBy=multi-user.target
                                   f'Type=oneshot\nTimeoutStartSec=5min\nExecStart={CHECK} check --enforce\n'
                                   'ExecStopPost=/bin/sh -c \'[ "$$SERVICE_RESULT" = success ] || '
                                   f'exec /usr/bin/systemctl stop {UNIT} "{AS_AGENT}-*.service"\'\n', 0o644),
+        # Before T3's unit (Requires=): the firewall and the agent's network namespace, every boot, before T3 starts
+        sd + NETWORK: (HEAD + '[Unit]\nDescription=pc-agents agent firewall and network namespace\n'
+                       f'Before={UNIT}\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n'
+                       f'ExecStart={CHECK} load-firewall\n', 0o644),
         sd + WALLS + '.timer': (HEAD + '[Unit]\nDescription=pc-agents walls check every 2 minutes\n\n[Timer]\n'
                                 'OnActiveSec=1min\nOnUnitActiveSec=2min\nAccuracySec=10s\n\n[Install]\n'
                                 'WantedBy=timers.target\n', 0o644),
@@ -557,8 +622,14 @@ def save(path, text):
 
 
 def nft_listing():
-    r = run(['/usr/sbin/nft', 'list', 'table', 'inet', 'pc_agents'])
-    return r.stdout if r.returncode == 0 else None
+    """What the kernel lists of the kit's two tables (firewall()), or None when one is not loaded."""
+    out = []
+    for family, name in (('inet', TABLE), ('ip', NAT_TABLE)):
+        r = run(['/usr/sbin/nft', 'list', 'table', family, name])
+        if r.returncode != 0:
+            return None
+        out.append(r.stdout)
+    return ''.join(out)
 
 
 def load_firewall():
@@ -570,6 +641,60 @@ def load_firewall():
     if listing is None:
         return f'cannot load {STATE}/firewall.nft: {(r.stderr or r.stdout).strip()[-300:]}'
     save(LOADED, f'{body}\n{listing}')
+    return ensure_network()
+
+
+def ensure_network():
+    """Make the agent's network namespace and its link to the host as NETNS's comment says, fixing what is missing or
+    left over (a stopped run, a distro restart); what already holds is kept (T3 may run in the namespace). Returns why
+    not, or None."""
+    def ip(*argv):
+        r = run([IP, *argv], timeout=30)
+        return None if r.returncode == 0 else f'ip {" ".join(argv)}: {(r.stderr or r.stdout).strip()[-200:]}'
+    if not os.path.exists(ROOT + IP):
+        return f'{IP} is missing (install iproute2)'
+    if ip('-n', NETNS, 'link', 'show', 'lo'):   # missing, or a left-over file that is no namespace
+        ip('netns', 'delete', NETNS)
+        if why := ip('netns', 'add', NETNS):
+            return why
+    if ip('-n', NETNS, 'link', 'show', VETH_AGENT):   # a new namespace, or its veth gone: a host end left is stale
+        ip('link', 'delete', VETH_HOST)
+        if why := ip('link', 'add', VETH_HOST, 'type', 'veth', 'peer', 'name', VETH_AGENT, 'netns', NETNS):
+            return why
+    for argv in (('addr', 'replace', HOST_IP + '/30', 'dev', VETH_HOST), ('link', 'set', VETH_HOST, 'up'),
+                 ('-n', NETNS, 'link', 'set', 'lo', 'up'),
+                 ('-n', NETNS, 'addr', 'replace', AGENT_IP + '/30', 'dev', VETH_AGENT),
+                 ('-n', NETNS, 'link', 'set', VETH_AGENT, 'up'),
+                 ('-n', NETNS, 'route', 'replace', 'default', 'via', HOST_IP)):
+        if why := ip(*argv):
+            return why
+    try:   # written in place: /proc takes no new file and rename
+        with open(ROOT + IP_FORWARD, 'w', encoding='ascii') as f:
+            f.write('1\n')
+    except OSError as e:
+        return f'cannot turn on IPv4 forwarding ({IP_FORWARD}): {e}'
+    return None
+
+
+def netns_id(path):
+    """(device, inode) of the network namespace at path (a /run/netns name or a /proc/PID/ns/net), or None."""
+    try:
+        st = os.stat(ROOT + path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def network_problem(before_enable=False):
+    """Why NETNS is not the agent's own network namespace with T3 in it, or None. before_enable: T3 has not started."""
+    ns, host = netns_id(NETNS_PATH), netns_id('/proc/1/ns/net')
+    if ns is None or host is None or ns[0] != host[0] or ns == host:
+        return f'{NETNS_PATH} is not a network namespace of its own (pc-agents load-firewall makes it)'
+    if before_enable:
+        return None
+    pid = props(run(['/usr/bin/systemctl', 'show', '-p', 'MainPID', UNIT]).stdout).get('MainPID', '0')
+    if pid not in ('', '0') and netns_id(f'/proc/{pid}/ns/net') != ns:
+        return f'T3 (pid {pid}) does not run in {NETNS_PATH}; restart it: systemctl restart {UNIT}'
     return None
 
 

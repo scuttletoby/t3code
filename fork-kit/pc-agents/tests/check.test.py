@@ -458,7 +458,12 @@ class Unit(Case):
         self.assertIn(' -/run/tailscale', unit)
         deny = next(x for x in unit.splitlines() if x.startswith('IPAddressDeny=')).split('=', 1)[1].split()
         self.assertEqual(set(deny), set(k.BLOCKED4 + k.BLOCKED6))
-        self.assertIn('\nIPAddressAllow=100.101.102.103/32\n', unit)
+        self.assertIn('\nIPAddressAllow=100.101.102.103/32 169.254.211.1/32\nNetworkNamespacePath=/run/netns/pc-agents\n', unit)
+        self.assertIn('\nRequires=pc-agents-network.service\n', unit)   # systemd opens the namespace at the start
+        self.assertIn('\nExecStartPre=+/usr/bin/nsenter --net=/proc/1/ns/net -- /opt/pc-agents/current/sbin/pc-agents '
+                      'load-firewall\n', unit)
+        self.assertIn('\nExecStart=/opt/pc-agents/current/sbin/pc-agents load-firewall\n',
+                      files['/etc/systemd/system/pc-agents-network.service'][0])
         self.assertIn('\nStartLimitBurst=5\n', unit)
         self.assertIn('\nRestartPreventExitStatus=77\n', unit)   # a policy T3 cannot apply is not retried
         self.assertIn('\nSuccessExitStatus=130\n', unit)   # T3's exit on SIGTERM: a stop is not a failure
@@ -472,19 +477,32 @@ class Unit(Case):
             self.assertIn('\n' + line + '\n', walls)
 
     def test_loopback(self):
-        """The agent listens on and reaches over localhost only T3's port and devPorts: other distros' localhost
-        servers are out of reach, and what the agent serves is not forwarded to Windows' localhost on any port."""
+        """The agent's localhost is its own network namespace's (any port: builds, test servers), so other distros'
+        and the host's localhost servers are out of reach. T3's port alone is forwarded in (from peers, allow and
+        public addresses); what the namespace sends out keeps the walls; nothing it starts reaches the host."""
         files = k.render(k.config())
         unit = files['/etc/systemd/system/t3code-agents.service'][0]
         nft = files['/etc/pc-agents/firewall.nft'][0]
-        self.assertIn('\nSocketBindDeny=any\nSocketBindAllow=tcp:3800\nSocketBindAllow=tcp:4100-4199\n', unit)
-        self.assertIn('\t\toifname "lo" tcp dport { 3800, 4100-4199 } accept\n\t\toifname "lo" drop\n', nft)
-        self.assertNotIn('oifname "lo" accept', nft)
-        self.assertLess(nft.index('oifname "lo" drop'), nft.index('ip daddr {'))
-        self.machine({**CONFIG, 'devPorts': '3700-3899'})   # T3's port inside the range: written once (nft)
-        files = k.render(k.config())
-        self.assertIn('\nSocketBindDeny=any\nSocketBindAllow=tcp:3700-3899\nRestrict', files['/etc/systemd/system/t3code-agents.service'][0])
-        self.assertIn('tcp dport { 3700-3899 } accept', files['/etc/pc-agents/firewall.nft'][0])
+        self.assertNotIn('SocketBind', unit)
+        for rule in ('iifname "pca-host" ip daddr { 0.0.0.0/8, ', 'iifname "pca-host" meta nfproto ipv4 accept\n'
+                     '\t\tiifname "pca-host" drop\n',
+                     'oifname "pca-host" ct status dnat ip saddr { 100.101.102.103/32 } tcp dport 3800 accept\n'
+                     '\t\toifname "pca-host" ip saddr { 0.0.0.0/8, ',
+                     '\t\toifname "pca-host" ct status dnat tcp dport 3800 accept\n\t\toifname "pca-host" drop\n',
+                     'chain agent_in {\n\t\ttype filter hook input priority filter; policy accept;\n'
+                     '\t\tiifname "pca-host" ct state established,related accept\n\t\tiifname "pca-host" drop\n',
+                     # DNAT in a table ip of its own: WSL2's kernel has nft_fib_ipv4 but not nft_fib_inet
+                     'table ip pc_agents_nat {\n\tchain agent_dnat {\n\t\ttype nat hook prerouting priority dstnat; '
+                     'policy accept;\n\t\tiifname != "pca-host" fib daddr type local tcp dport 3800 dnat to 169.254.211.2\n',
+                     'ip daddr != 127.0.0.0/8 fib daddr type local tcp dport 3800 dnat to 169.254.211.2',
+                     'ip saddr 169.254.211.2 oifname != "pca-host" masquerade', '\t\toifname "lo" drop\n'):
+            self.assertIn(rule, nft)
+        self.assertNotIn('4100-4199', nft)   # devPorts: only for the agent's user manager (keepUserManager)
+        self.assertLess(nft.index('iifname "pca-host" ip daddr { 0.0.0.0/8'), nft.index('iifname "pca-host" meta nfproto'))
+        self.machine({**CONFIG, 'allow': ['10.1.0.0/16']})   # an allowed network: reached, and may reach T3
+        nft = k.render(k.config())['/etc/pc-agents/firewall.nft'][0]
+        self.assertLess(nft.index('iifname "pca-host" ip daddr { 10.1.0.0/16 } accept'), nft.index('iifname "pca-host" ip daddr { 0.0.0.0/8'))
+        self.assertIn('ip saddr { 100.101.102.103/32, 10.1.0.0/16 } tcp dport 3800 accept', nft)
         for bad in ('80-90', '5000-4000', '4100', '4100-70000', ' 4100-4199', 4100):
             with self.subTest(devPorts=bad):
                 self.machine({**CONFIG, 'devPorts': bad})
@@ -494,18 +512,27 @@ class Unit(Case):
 
     def test_loopback_rules_are_checked(self):
         self.walled()
-        for name, change in (('unit', lambda: self.write('/etc/systemd/system/t3code-agents.service', self.read(
-                                 '/etc/systemd/system/t3code-agents.service').replace('SocketBindDeny=any\n', ''))),
-                             ('loaded table', lambda: self.write('/log/nft-loaded', self.read('/log/nft-loaded').replace(
-                                 '\t\toifname "lo" drop\n', '')))):
+        for name, change, wall in (
+                ('unit', lambda: self.write('/etc/systemd/system/t3code-agents.service', self.read(
+                    '/etc/systemd/system/t3code-agents.service').replace('NetworkNamespacePath=/run/netns/pc-agents\n', '')),
+                 'file:t3code-agents.service'),
+                ('loaded table', lambda: self.write('/log/nft-loaded', self.read('/log/nft-loaded').replace(
+                    '\t\tiifname "pca-host" drop\n', '')), 'firewall'),
+                ('no namespace', lambda: os.unlink(self.path('/run/netns/pc-agents')), 'network'),
+                ('the host\'s namespace', lambda: os.link(self.path('/proc/1/ns/net'),
+                                                          self.path('/run/netns/pc-agents.x')) or os.replace(
+                    self.path('/run/netns/pc-agents.x'), self.path('/run/netns/pc-agents')), 'network'),
+                ('T3 elsewhere', lambda: [self.write('/run/netns/pc-agents.x', ''), os.replace(
+                    self.path('/run/netns/pc-agents.x'), self.path('/run/netns/pc-agents'))], 'network')):
             with self.subTest(name):
                 shutil.rmtree(self.root)
                 self.setUp()
                 self.walled()
+                self.assertIn('PASS  network', self.check()[1])
                 change()
                 code, out = self.check()
                 self.assertEqual(code, 1, out)
-                self.assertIn('FAIL  ' + ('file:t3code-agents.service' if name == 'unit' else 'firewall'), out)
+                self.assertIn('FAIL  ' + wall, out)
 
     def test_config(self):
         # The kit passes these; T3 itself tells a complete object from a partial one and does not start on a partial.

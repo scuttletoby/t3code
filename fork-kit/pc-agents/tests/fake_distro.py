@@ -6,7 +6,7 @@ running unit's processes in its control group, /sys/fs/cgroup/system.slice/UNIT/
 those a test adds); the real openssl. No root, no systemd, no network, no real /etc. Fresh as `wsl --install` leaves one, from the fleet's wsl2 walls fixture;
 or, for a Case with platform = 'linux', a plain Linux box (the fleet's linux walls fixture) where the owner already
 has a login user and the system resolver's stub."""
-import contextlib, importlib.machinery, importlib.util, io, json, os, shutil, stat, sys, tempfile, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,6 +72,10 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          '    if of t3-not-ready; then echo Listening >"$R/log/journal.$i"\n'
                          '    elif ! of t3-silent; then printf "Listening\\nT3 Code server is ready.\\n" '
                          '>"$R/log/journal.$i"; fi; fi; fi\n'
+                         # T3 runs in the agent's network namespace as it is now: its /proc/PID/ns/net is that
+                         # file's inode (a hard link), none when there is no namespace
+                         '[ "$1" = t3code-agents.service ] && { mkdir -p "$R/proc/$$/ns"; '
+                         'ln -f "$R/run/netns/pc-agents" "$R/proc/$$/ns/net" 2>/dev/null; }\n'
                          'echo $$ >"$S/$1.pid"; g="$R/sys/fs/cgroup/system.slice/$1"; rm -rf "$g"; mkdir -p "$g"; '
                          'echo $$ >"$g/cgroup.procs"; python3 -I -S -c "import time; print(time.monotonic_ns() // 1000)" '
                          '>"$S/$1.start"; }\n'
@@ -89,7 +93,7 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          '  [ -e "$R/log/t3-dies" ] && [ -e "$S/$u.active" ] && { [ -e "$S/$u.seen" ] && '
                          'rm -f "$S/$u.active"; : >"$S/$u.seen"; }\n'
                          '  st=disabled; [ -e "$S/$u.enabled" ] && st=enabled\n'
-                         '  case "$u" in pc-agents-walls.service|pc-agents-update.service) st=static;; esac\n'
+                         '  case "$u" in pc-agents-walls.service|pc-agents-update.service|pc-agents-network.service) st=static;; esac\n'
                          '  echo "LoadState=${f:+loaded}"; echo "FragmentPath=$f"\n'
                          '  one "$S/$u.dropins"; echo "DropInPaths=$val"; echo "UnitFileState=$st"\n'
                          '  [ -e "$S/reload" ] && echo NeedDaemonReload=yes || echo NeedDaemonReload=no\n'
@@ -172,7 +176,46 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                     '"${0%/usr/bin/curl}" "$@"\n',
     'usr/sbin/nft': 'R="${0%/usr/sbin/nft}"\ncase "$1" in -f) cp "$R$2" "$R/log/nft-loaded";;\n'
                     'list) cat "$R/log/nft-loaded" 2>/dev/null || exit 1;; esac\n',
+    # ip (iproute2), what the kit runs of it: a namespace is a file /run/netns/NAME (`netns add` refuses one that is
+    # there), the veth pair is /log/ip-veth (gone with its namespace); the rest succeeds. /log/ip-fail: it fails.
+    'usr/bin/ip': 'R="${0%/usr/bin/ip}"; echo "$*" >>"$R/log/ip"\n'
+                  '[ -e "$R/log/ip-fail" ] && { echo "ip: failed (test)" >&2; exit 1; }\n'
+                  'n=; [ "$1" = -n ] && { n=$2; shift 2; }\n'
+                  'case "$n $1 $2" in\n'
+                  '" netns add") [ -e "$R/run/netns/$3" ] && { echo "Cannot create namespace file: File exists" >&2; '
+                  'exit 1; }; mkdir -p "$R/run/netns"; : >"$R/run/netns/$3";;\n'
+                  '" netns delete") rm -f "$R/run/netns/$3" "$R/log/ip-veth";;\n'
+                  '" link add") : >"$R/log/ip-veth";;\n'
+                  '" link delete") [ -e "$R/log/ip-veth" ] || { echo "Cannot find device" >&2; exit 1; }; '
+                  'rm -f "$R/log/ip-veth";;\n'
+                  '*) [ -z "$n" ] || [ -e "$R/run/netns/$n" ] || { echo "Cannot open network namespace" >&2; exit 1; }\n'
+                  '   [ "$1 $2 $3" != "link show pca-agent" ] || [ -e "$R/log/ip-veth" ] || '
+                  '{ echo "Device does not exist" >&2; exit 1; };;\n'
+                  'esac\n',
+    # nsenter --net=PATH -- CMD ARG...: runs CMD (under the fake root) here
+    'usr/bin/nsenter': 'R="${0%/usr/bin/nsenter}"; echo "$*" >>"$R/log/nsenter"\n'
+                       'while [ "$1" != -- ]; do shift; done; shift; c=$1; shift; exec "$R$c" "$@"\n',
 }
+# T3's unit lines #2132 changed (T3 in the agent's own network namespace), as (now, before) for CONFIG and LINUX_CONFIG
+OWN_NETNS = (  # (#2132's line, the line before it)
+    ('# the agent\'s network namespace (NetworkNamespacePath= below) must be there before systemd starts the unit\n'
+     'Requires=pc-agents-network.service\nAfter=network-online.target pc-agents-network.service\n',
+     'After=network-online.target\n'),
+    ('# in the host\'s network namespace (where the firewall, the routes and the other units are), not the agent\'s\n', ''),
+    ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''), ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''),
+    ('IPAddressAllow=100.101.102.103/32 169.254.211.1/32\nNetworkNamespacePath=/run/netns/pc-agents\n',
+     'IPAddressAllow=100.101.102.103/32\nSocketBindDeny=any\nSocketBindAllow=tcp:3800\nSocketBindAllow=tcp:4100-4199\n'))
+
+
+def before_netns(unit):
+    """T3's unit as the kit wrote it before #2132: for the tests that pin the unit's sha."""
+    for now, before in OWN_NETNS:
+        if now not in unit:
+            raise AssertionError(f'not in the unit: {now!r}')
+        unit = unit.replace(now, before, 1)
+    return unit
+
+
 DRVFS = '43 29 0:43 / /mnt/c rw,noatime - 9p drvfs rw\n44 29 0:44 / /c rw,noatime - 9p drvfs rw\n'
 
 
@@ -229,6 +272,8 @@ class Case(unittest.TestCase):
             files['etc/passwd'] = people
             files['etc/group'] = 'root:x:0:\nsudo:x:27:\nnogroup:x:65534:\n'
             files['proc/net/route'] = 'Iface\tDestination\tGateway\tFlags\nboth\t00000000\t011014AC\t0003\n'
+        files['proc/1/ns/net'] = ''   # the host's network namespace (a file here; the kit compares inodes)
+        files['proc/sys/net/ipv4/ip_forward'] = '0\n'
         files['proc/sys/kernel/random/boot_id'] = '0f8e4f9c-1b6a-4d2e-9a57-3c1d2e4f5a6b\n'
         files['log/'] = files['opt/'] = files['etc/systemd/system/'] = ''   # as in a fresh Ubuntu
         files['log/packages/nftables'] = 'install ok installed'   # and no libatomic1 or unzip, as in a fresh Ubuntu
@@ -272,13 +317,13 @@ class Case(unittest.TestCase):
         made it."""
         copy = tempfile.mkdtemp(prefix='pc-agents-kept-')
         self.addCleanup(shutil.rmtree, copy, ignore_errors=True)
-        shutil.copytree(self.root, copy, symlinks=True, dirs_exist_ok=True)
+        subprocess.run(['cp', '-a', self.root + '/.', copy + '/'], check=True)   # -a keeps hard links (T3's netns)
         return copy
 
     def restore(self, copy):
         """The fake root as keep() copied it, at the same path (the fake tools find the root from their own path)."""
         shutil.rmtree(self.root)
-        shutil.copytree(copy, self.root, symlinks=True)
+        subprocess.run(['cp', '-a', copy, self.root], check=True)
 
     def path(self, p):
         return self.root + p
