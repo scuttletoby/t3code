@@ -231,11 +231,11 @@ const ThreadRolesTool = Tool.make("t3_thread_roles", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
-// Fork (calm sidebar CAL6, an owner decision): a project's orchestrator passes its role on without
-// a person's click. Only the thread holding it; the save is compare-and-set (fork/threadRolePass.ts).
+// Fork (calm sidebar CAL6, an owner decision; marks: issue 2098): a project's orchestrator passes its
+// role on, or marks its sub-orchestrators and gardener, without a person's click. Only the thread holding it; the save is compare-and-set (fork/threadRolePass.ts).
 const RolePassTool = Tool.make("role_pass", {
   description:
-    "Pass this thread's role as its project's orchestrator to another top-level thread of the project, such as the one replacing it. Only the thread holding the role can; this thread then holds none.",
+    "Pass this thread's role as its project's orchestrator to another top-level thread of the project, such as the one replacing it (your marked threads move with it), or mark one with role. Only the thread holding the role can.",
   parameters: RolePassToolInput,
   success: RolePassToolResult,
   failure: OrchestratorMcpFailure,
@@ -246,7 +246,7 @@ const RolePassTool = Tool.make("role_pass", {
     ServerSettings.ServerSettingsService,
   ],
 })
-  .annotate(Tool.Title, "Pass the orchestrator role")
+  .annotate(Tool.Title, "Pass or mark orchestrator roles")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   // A repeat after a pass changes nothing.
