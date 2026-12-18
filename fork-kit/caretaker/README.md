@@ -69,8 +69,12 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
 - **Bulk guard.** More than 5 issue closes, 25 branch deletes or 5 queue cancels planned for one repository in
   one run (times `maxClosingScale`) does none of that type and reports it.
 - **Budget.** A run starts only with `minRemaining` GraphQL and REST points left (default 1000 each). A normal
-  run reads open PRs, 3 days of merged PRs and the issues they name; a board every `every.board` minutes; files
-  every `every.docs` minutes; 21 days of merged PRs once a day.
+  run reads open PRs; 3 days of merged PRs and the issues they name only when a PR was merged or a merged PR
+  changed since the last scan, the last scan planned writes, or `every.merged` minutes (30) passed (the newest
+  merged PR comes with the open-PR read); a board every `every.board` minutes; files every `every.docs` minutes;
+  21 days of merged PRs once a day. PR pages hold 49, not 50: GitHub prices that page at 1 point instead of 2. The
+  Actions runs of a red PR's head are read with the ETag of the last answer (kept in the state file): an unchanged
+  list comes back as 304, which costs no rate limit (`notModified` in the run's `gh` counts).
 - **Only what is configured.** It reads and writes only the repositories in `repos` and the boards in `boards`;
   a board card of another repository is ignored, a file line naming another repository is kept.
 - **Public reports.** What is published names `#N` references and file base names only; home paths, addresses,
@@ -84,7 +88,8 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
 - _It stops half-way:_ the state file is written at the end. A run that stopped plans again from GitHub's state;
   a writer it queued is the same id; a queue cancel writes the marked copy before it removes the queue file; the
   journal reader skips a cut line.
-- _It meets old or empty state:_ missing keys in an old state file are filled; an empty state starts every grace
+- _It meets old or empty state:_ missing keys in an old state file are filled (no merged mark or ETag: read
+  everything again; an entry that is not one is ignored); an empty state starts every grace
   from now (no writer at once); `--dry-run` and `mode: "shadow"` write nothing and keep the plan in
   `<stateDir>/plan.json`; the first run in a new mode reads everything again (full scan, boards, files), so the
   switch from shadow to write does at once what the shadow run planned.
