@@ -51,8 +51,8 @@ and no comment says so yet (STATE stays, the next run finishes it).
     PR_QUEUE_READ_TOKEN=... PR_QUEUE_WRITE_TOKEN=... \
     pr_queue.py --repo OWNER/NAME --config FILE --state-file ABS --cache ABS [--lock-file ABS] [--dry-run]
 """
-import argparse, fcntl, hashlib, json, os, re, secrets, shutil, signal, stat, subprocess, sys, tempfile, threading, \
-    time, urllib.parse, zlib
+import argparse, bisect, fcntl, hashlib, json, os, re, secrets, shutil, signal, stat, subprocess, sys, tempfile, \
+    threading, time, urllib.parse, zlib
 
 sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -313,6 +313,150 @@ def _merged(merge, p, side, merge_base=None):
     return first if SHA.fullmatch(first) else None
 
 
+HUNK_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+
+
+def _diff_tree(git, a, b):
+    """{path: (old_mode, new_mode, old_oid, new_oid)} of git diff-tree between commits a and b, or None on error."""
+    r = git('diff-tree', '-r', '--raw', '--no-renames', '--no-abbrev', '-z', a, b)
+    if r.returncode != 0:
+        return None
+    if not r.stdout:
+        return {}
+    parts = r.stdout.split('\0')
+    if parts[-1] != '' or (len(parts) - 1) % 2 != 0:
+        return None
+    out = {}
+    for i in range(0, len(parts) - 1, 2):
+        meta, path = parts[i], parts[i + 1]
+        fields = meta[1:].split() if meta.startswith(':') else []
+        if len(fields) != 5 or not path:
+            return None
+        out[path] = (fields[0], fields[1], fields[2], fields[3])
+    return out
+
+
+def _diff_blobs(git, old_oid, new_oid):
+    """[(old_start, old_count, new_start, new_count)] of git diff -U0 between two blob oids, 'binary' for a binary
+    diff, or None on error (including unexpected empty diff for distinct blobs)."""
+    if not SHA.fullmatch(old_oid) or not SHA.fullmatch(new_oid):
+        return None
+    r = git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', old_oid, new_oid)
+    if r.returncode != 0:
+        return None
+    hunks = []
+    for line in r.stdout.split('\n'):
+        if not hunks and line.startswith('Binary files ') and line.endswith(' differ'):
+            return 'binary'
+        m = HUNK_RE.match(line)
+        if m:
+            old_s = int(m.group(1))
+            old_c = 1 if m.group(2) is None else int(m.group(2))
+            new_s = int(m.group(3))
+            new_c = 1 if m.group(4) is None else int(m.group(4))
+            hunks.append((old_s, old_c, new_s, new_c))
+    return hunks if hunks or old_oid == new_oid else None
+
+
+def _merge_intervals(pairs):
+    """Sorted merged inclusive intervals [(lo, hi), ...] and their start list [lo, ...] for bisect lookup."""
+    merged = []
+    for lo, hi in sorted(pairs):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged, [lo for lo, _ in merged]
+
+
+def _covers(intervals, starts, lo, hi):
+    """Whether every integer in [lo, hi] lies in the merged inclusive `intervals`."""
+    i = bisect.bisect_right(starts, lo) - 1
+    return i >= 0 and intervals[i][1] >= hi
+
+
+def _no_silent_revert(git, b0, start, read, until):
+    """Whether `start..read` changes only paths, modes and hunks that `b0..read` also changed (issue #2088).
+    Rejects any intermediate `start` whose change `read` undid back to `b0` (invisible in `b0..read` when reviewed,
+    so replaying `start..read` onto a `base` that landed `start` would silently revert `base`), and fails closed on
+    any path in `b0..start` that `start..read` deletes, recreates, replaces after creation, touches as a
+    symlink/submodule/binary (unless its blob is unchanged from `b0` or unchanged in `start..read`), or removes from
+    a pure insertion or expanded hunk of `b0..start`. Diffs blob oids directly (no pathspec glob/magic expansion).
+    Fail-closed limit: a stacked deletion of repeated lines where `b0..start` modified one of those lines (e.g.
+    `a\\nb` -> `b\\nb` -> `b`) is held rather than guessed by content. Fails closed to False on any git error or time
+    limit."""
+    sr = _diff_tree(git, start, read)
+    br = _diff_tree(git, b0, read)
+    bs = _diff_tree(git, b0, start)
+    if sr is None or br is None or bs is None:
+        return False
+    for path, (s_old_m, s_new_m, s_old_o, s_new_o) in sr.items():
+        if path not in br:
+            return False
+        b_old_m, b_new_m, b_old_o, b_new_o = br[path]
+        if s_old_m != s_new_m and b_old_m == b_new_m:
+            return False
+        if s_old_o != s_new_o and b_old_o == b_new_o:
+            return False
+        if path not in bs:
+            continue
+        if any(m not in ('100644', '100755') for m in (b_old_m, s_old_m, s_new_m)):
+            return False
+        if s_old_m != s_new_m and b_old_m != s_old_m:
+            return False
+        if s_old_o == s_new_o or b_old_o == s_old_o:
+            continue
+        if until is not None and time.monotonic() >= until:
+            return False
+        sr_hunks = _diff_blobs(git, s_old_o, s_new_o)
+        br_hunks = _diff_blobs(git, b_old_o, b_new_o)
+        bs_hunks = _diff_blobs(git, b_old_o, s_old_o)
+        if not sr_hunks or not br_hunks or not bs_hunks:
+            return False
+        if 'binary' in (sr_hunks, br_hunks, bs_hunks):
+            return False
+        br_added, br_added_s = _merge_intervals((r_s, r_s + r_c - 1) for _, _, r_s, r_c in br_hunks if r_c > 0)
+        br_deleted, br_deleted_s = _merge_intervals((b_s, b_s + b_c - 1) for b_s, b_c, _, _ in br_hunks if b_c > 0)
+        segs = []   # partition of start's line numbers: (lo, hi_or_None, delta_or_None, bs_hunk_or_None)
+        pos, delta = 1, 0
+        for b_s, b_c, bs_s, bs_c in bs_hunks:
+            if bs_c == 0:
+                if bs_s >= pos:
+                    segs.append((pos, bs_s, delta, None))
+                    pos = bs_s + 1
+                delta -= b_c
+            else:
+                if bs_s > pos:
+                    segs.append((pos, bs_s - 1, delta, None))
+                segs.append((bs_s, bs_s + bs_c - 1, None, (b_s, b_c, bs_s, bs_c)))
+                pos = bs_s + bs_c
+                delta += bs_c - b_c
+        segs.append((pos, None, delta, None))
+        seg_i = 0
+        for s_s, s_c, r_s, r_c in sr_hunks:
+            if r_c > 0 and not _covers(br_added, br_added_s, r_s, r_s + r_c - 1):
+                return False
+            if s_c <= 0:
+                continue
+            s_hi = s_s + s_c - 1
+            while segs[seg_i][1] is not None and segs[seg_i][1] < s_s:
+                seg_i += 1
+            j = seg_i
+            while j < len(segs) and segs[j][0] <= s_hi:
+                seg_lo, seg_hi, seg_delta, bs_hunk = segs[j]
+                ov_lo = max(s_s, seg_lo)
+                ov_hi = s_hi if seg_hi is None else min(s_hi, seg_hi)
+                if bs_hunk is None:
+                    if not _covers(br_deleted, br_deleted_s, ov_lo - seg_delta, ov_hi - seg_delta):
+                        return False
+                else:
+                    b_s, b_c, _, bs_c = bs_hunk
+                    if b_c <= 0 or bs_c > b_c or r_c <= 0 or not _covers(br_deleted, br_deleted_s, b_s, b_s + b_c - 1):
+                        return False
+                j += 1
+    return True
+
+
 def _rebased(git, base, head, read, merge, until):
     lands = _merged(merge, base, head)
     r = git('merge-base', '--all', base, read)
@@ -329,7 +473,8 @@ def _rebased(git, base, head, read, merge, until):
             return None
         if _merged(merge, base, read, start) != lands:
             continue
-        if start == bases[0] or (SHA.fullmatch(base_tree) and _merged(merge, base, start) == base_tree):
+        if start == bases[0] or (SHA.fullmatch(base_tree) and _merged(merge, base, start) == base_tree
+                                 and _no_silent_revert(git, bases[0], start, read, until)):
             return start
     return None
 

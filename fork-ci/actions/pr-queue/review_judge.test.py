@@ -875,7 +875,9 @@ class Rounds(unittest.TestCase):
 
     def test_a_round_marker_counts_when_it_is_higher(self):   # deleted old rounds: the marker still says it
         self.assertEqual(rj.review_round([('code r3', H1)]), 3)
-        self.assertEqual(rj.review_round([('code **r4**', H1), ('data r2', H2)]), 4)   # emphasis stripped: counts
+        self.assertEqual(rj.review_round([('data r2', H1), ('code **r4**', H2)]), 4)   # emphasis stripped: counts
+        # A new change after a marked round whose findings are unknown advances past the marker (fail closed).
+        self.assertEqual(rj.review_round([('code **r4**', H1), ('data r2', H2)]), 5)
         self.assertEqual(rj.review_round([('code `r5`', H1)]), 5)
         self.assertEqual(rj.review_round([('code r1', H1), ('code r1', H2), ('code', H3)]), 3)
         self.assertEqual(rj.round_marker('r2d2 lens'), 0)
@@ -958,6 +960,25 @@ class Rounds(unittest.TestCase):
     def test_the_same_comments_give_the_same_verdict(self):   # runs again: pure
         args = ([('code', H1), ('code r2', H2)], {'code': 'major: x'})
         self.assertEqual(rounds(*args), rounds(*args))
+
+    def test_mixed_post_kinds_order_round_history_by_time(self):   # #2084, #2086
+        major_a = f'lens: code · reviewer: x · read at: {H1}\nblocker: none\nmajor: two writers race'
+        clean_a = f'lens: code · reviewer: x · read at: {H1}\nblocker: none\nmajor: none'
+        major_b = f'lens: code · reviewer: x · read at: {H2}\nblocker: none\nmajor: two writers race'
+        clean_b = f'lens: code · reviewer: x · read at: {H2}\nblocker: none\nmajor: none'
+        for kind in ('review', 'inline'):
+            with self.subTest(f'major {kind} then clean comment'):
+                pr = vector_pr([
+                    {'body': clean_b, 'when': '2026-01-01T00:00:09Z'},
+                    {'body': major_a, 'kind': kind, 'when': '2026-01-01T00:00:01Z'},
+                ])
+                self.assertEqual(rj.fix_rounds(SCAN.round_history(pr)), (2, 2))
+            with self.subTest(f'clean {kind} then major comment'):
+                pr = vector_pr([
+                    {'body': major_b, 'when': '2026-01-01T00:00:09Z'},
+                    {'body': clean_a, 'kind': kind, 'when': '2026-01-01T00:00:01Z'},
+                ])
+                self.assertEqual(rj.fix_rounds(SCAN.round_history(pr)), (1, 2))
 
 
 # Every section of review.vectors.json, replayed whole: the TypeScript side (apps/server/src/reviewRules) runs the same
