@@ -11,7 +11,7 @@ that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
 ([assistant.md](../assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
 marked as in Settings ([assistant.md](../assistant.md#finding-the-orchestrators)); it changes nothing.
-An agent cannot settle its own thread while that thread holds a role (assistant, project orchestrator or sub-orchestrator): `t3_thread_organize`'s
+An agent cannot settle its own thread while that thread holds a role (assistant, project orchestrator, sub-orchestrator or gardener): `t3_thread_organize`'s
 `settle` refuses it and says to leave the thread active
 ([#1222](https://github.com/scuttletoby/t3code/issues/1222)). The person settles a role thread as
 any other, and an agent that settles another thread is not checked.
@@ -42,7 +42,19 @@ header shows a Sub-orchestrator badge; the calm sidebar never lists it (also not
 left side shows only the assistant and the project orchestrators, and the orchestrator's side panel
 lists its sub-orchestrators ([`client.workPanelEnabled`](client.workPanelEnabled.md), fleet
 activity). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
-the mobile app keeps them under Other threads, and the role pass does not move them.
+and the mobile app keeps them under Other threads.
+
+**Pinned in the orchestrator's Lineage** ([#2098](https://github.com/scuttletoby/t3code/issues/2098)).
+The orchestrator's side panel pins its gardener, then its sub-orchestrators (by title), on top of
+its Lineage list (or of its fleet activity, which replaces that list): the same rows (provider logo,
+title, run time while running, else Idle), then a small gap, then the usual list. They show while
+idle too, and a pinned thread is not repeated in the list below. Only marks that hold now pin: a
+thread deleted, archived or moved to another project, or whose orchestrator is no longer the
+project's orchestrator, drops out of the pins (and back into the sidebar's list) until it is
+marked again. The pins read only the saved roles, so they show with the calm sidebar off too; the
+calm sidebar decides only the left side. An agent cannot settle or archive a sub-orchestrator or
+the gardener (`orchestratorSettleGuard.ts`), so the gardener thread is reused run after run.
+Code: `apps/web/src/components/fork/lineagePins/`.
 
 **Gardener** ([#1548](https://github.com/scuttletoby/t3code/issues/1548)). `gardeners` (optional)
 maps a project's gardener thread to its orchestrator (thread id to thread id), as
@@ -55,7 +67,9 @@ gardener. The thread header shows a Gardener badge; the calm sidebar never lists
 orchestrator's fleet activity shows it as its own row with the last run
 ([`client.workPanelEnabled`](client.workPanelEnabled.md)). Set up per project: pick the thread with
 Make gardener, set the project's `thread` key in the machine file's `gardener` section to that
-thread's id (fork-kit/gardener README), and bind the project's scheduled relay to that thread.
+thread's id (fork-kit/gardener README), and bind the project's scheduled relay to that thread
+(deleting a thread deletes the scheduled tasks bound to it, so a gardener thread deleted by hand
+needs a new thread, a new mark and a new binding).
 
 **Mixed versions.** A server keeps any `threadRoles` key it does not know as written, so its saves
 never drop a newer server's role. A server from before that (and before sub-orchestrators) cannot:
@@ -95,7 +109,19 @@ caller holds no role. The save changes only that project's entry, and it is comp
 the settings writer's lock it is refused, with nothing written, unless the settings still name the
 caller, neither thread is now the assistant, and both threads, read again, can still hold the role.
 So a person who moved the role, picked the assistant or archived either thread a moment earlier
-keeps their change. A repeat after a pass answers `already`.
+keeps their change. A repeat after a pass answers `already`. The caller's sub-orchestrators and
+gardener move with the role, in the same save: each now works under the new orchestrator, and one
+that can no longer hold a role (deleted, archived, moved) loses its mark; the thread the role goes
+to loses its own mark.
+
+**Marking threads (`role_pass {threadId, role}`)** ([#2098](https://github.com/scuttletoby/t3code/issues/2098)).
+With `role` `subOrchestrator` or `gardener` the same orchestrator marks a top-level thread of its
+project as working under it, as Role → Make sub-orchestrator or Make gardener does: one gardener per
+orchestrator (a new one replaces the old), and a thread holds one mark. `none` clears the thread's
+mark and does not read the thread, so a deleted thread's mark can be cleared. The same caller rules
+and the same compare-and-set save as a pass apply: inside the writer's lock the save is refused,
+with nothing written, unless the caller still holds the orchestrator role and the save changes only
+that thread's mark (and the old gardener's). A repeat answers `already`.
 The assistant role cannot be passed: it also sets the assistant's tool limits, which a pass would
 lift from the old thread. Code: `apps/server/src/fork/threadRolePass.ts`.
 

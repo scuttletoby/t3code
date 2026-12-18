@@ -1,7 +1,8 @@
 /**
  * Fork (calm sidebar CAL6): the `role_pass` tool's schemas and handler (waits toolkit,
  * `orchestration` group). The calling thread passes its orchestrator role to another top-level
- * thread of its project; the rules and the compare-and-set save are in threadRolePass.ts.
+ * thread of its project, or marks one as its sub-orchestrator or gardener; the rules and the
+ * compare-and-set save are in threadRolePass.ts.
  */
 import {
   isListedThreadLineage,
@@ -19,21 +20,29 @@ import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import { unavailable } from "../mcp/threadAccess.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  type RoleChange,
   type RolePassThread,
+  roleChangePatch,
+  roleMarkDecision,
   rolePassDecision,
-  rolePassPatch,
   ThreadRolePassSave,
 } from "./threadRolePass.ts";
 
 export const RolePassToolInput = Schema.Struct({
   threadId: ThreadId.annotate({
-    description: "Top-level thread of this project that becomes its orchestrator.",
+    description: "Top-level thread of this project: the new orchestrator, or the one to mark.",
   }),
+  role: Schema.optional(
+    Schema.Literals(["orchestrator", "subOrchestrator", "gardener", "none"]).annotate({
+      description:
+        "orchestrator (default): pass the role. subOrchestrator or gardener (one; replaces the old): works under you, pinned in your Lineage. none: clear the mark.",
+    }),
+  ),
 });
 export type RolePassToolInput = typeof RolePassToolInput.Type;
 
 export const RolePassToolResult = Schema.Struct({
-  state: Schema.Literals(["passed", "already", "refused"]),
+  state: Schema.Literals(["passed", "marked", "already", "refused"]),
   from: Schema.NullOr(Schema.String),
   to: Schema.String,
   refused: Schema.NullOr(Schema.String),
@@ -68,7 +77,7 @@ const saveRefusal = (error: ServerSettingsError): string | undefined =>
 /** `role_pass` for the calling thread. */
 export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePassToolInput) {
   const calling = yield* callingThread(
-    "role_pass passes the calling thread's orchestrator role. This MCP client is not running inside a T3 thread.",
+    "role_pass passes or marks the calling thread's orchestrator roles. This MCP client is not running inside a T3 thread.",
   );
   // Fenced linked work never changes this environment's settings (mcp/linkOrigin.ts).
   yield* assertNotLinked(calling, "change this environment's thread roles");
@@ -79,13 +88,27 @@ export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePas
     input.threadId === caller.id
       ? caller
       : yield* threads.getThreadShell(input.threadId).pipe(Effect.mapError(unavailable));
-  const decision = rolePassDecision(
-    current.threadRoles,
-    asRolePassThread(caller),
-    input.threadId,
-    target === null || target.deletedAt !== null ? null : asRolePassThread(target),
-    current.assistant.enabled,
-  );
+  const role = input.role ?? "orchestrator";
+  const roles = current.threadRoles;
+  const targetThread =
+    target === null || target.deletedAt !== null ? null : asRolePassThread(target);
+  const decision =
+    role === "orchestrator"
+      ? rolePassDecision(
+          roles,
+          asRolePassThread(caller),
+          input.threadId,
+          targetThread,
+          current.assistant.enabled,
+        )
+      : roleMarkDecision(
+          roles,
+          asRolePassThread(caller),
+          input.threadId,
+          targetThread,
+          role,
+          current.assistant.enabled,
+        );
   if (decision.type === "refused") return refused(input.threadId, decision.reason);
   if (decision.type === "already") {
     return {
@@ -93,11 +116,40 @@ export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePas
       from: null,
       to: decision.to,
       refused: null,
-      next: `Thread ${decision.to} already is this project's orchestrator: nothing changed.`,
+      next:
+        role === "orchestrator"
+          ? `Thread ${decision.to} already is this project's orchestrator: nothing changed.`
+          : `Thread ${decision.to} already has that mark: nothing changed.`,
     } satisfies RolePassToolResult;
   }
-  const saved = yield* settings.updateSettings(rolePassPatch(decision)).pipe(
-    Effect.provideService(ThreadRolePassSave, decision),
+  let change: RoleChange = decision;
+  if (decision.type === "pass") {
+    // The caller's marked threads move with the role; one that can no longer hold a role loses its mark.
+    const marked = [
+      ...Object.entries(roles.subOrchestrators ?? {}),
+      ...Object.entries(roles.gardeners ?? {}),
+    ]
+      .filter(([threadId, leader]) => leader === decision.from && threadId !== decision.to)
+      .map(([threadId]) => ThreadId.make(threadId));
+    const drop: Array<ThreadId> = [];
+    for (const threadId of marked) {
+      const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+      const thread = shell === null || shell.deletedAt !== null ? null : asRolePassThread(shell);
+      if (
+        thread === null ||
+        thread.projectId !== decision.projectId ||
+        !thread.listed ||
+        thread.delegated ||
+        thread.fenced ||
+        thread.archived
+      ) {
+        drop.push(threadId);
+      }
+    }
+    change = { ...decision, role: "orchestrator", drop };
+  }
+  const saved = yield* settings.updateSettings(roleChangePatch(roles, change)).pipe(
+    Effect.provideService(ThreadRolePassSave, change),
     Effect.asVoid,
     Effect.catchTags({
       ServerSettingsError: (error) => {
@@ -107,11 +159,23 @@ export const rolePassCall = Effect.fn("rolePass.call")(function* (input: RolePas
     }),
   );
   if (saved !== undefined) return refused(input.threadId, saved);
+  if (decision.type === "mark") {
+    return {
+      state: "marked",
+      from: decision.from,
+      to: decision.to,
+      refused: null,
+      next:
+        decision.role === "none"
+          ? `Thread ${decision.to} has no mark now: it shows in the sidebar list again.`
+          : `Thread ${decision.to} is now this orchestrator's ${decision.role === "gardener" ? "gardener" : "sub-orchestrator"}: it is pinned in this thread's Lineage and stays out of the sidebar list.`,
+    } satisfies RolePassToolResult;
+  }
   return {
     state: "passed",
     from: decision.from,
     to: decision.to,
     refused: null,
-    next: `Thread ${decision.to} is now this project's orchestrator; this thread holds no role. Hand it what it needs to carry on.`,
+    next: `Thread ${decision.to} is now this project's orchestrator; this thread holds no role, and your sub-orchestrators and gardener now work under it. Hand it what it needs to carry on.`,
   } satisfies RolePassToolResult;
 });
