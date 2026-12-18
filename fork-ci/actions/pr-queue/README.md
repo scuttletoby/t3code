@@ -574,8 +574,11 @@ pull request of its own on the default branch.
    gate lenses and no `code` lens. It also holds `fork-ci/**`,
    `fork-kit/review/**` (the lens format checker and lens skill: what a lens
    report must say) and `fork-kit/gh-apps/**` (the gate App's key and
-   tokens), and `docs/fork/gate-trust.md` (the owner's paste commands that
-   set up that key and those tokens); the rest of `docs/fork` stays normal.
+   tokens), `fork-kit/*/test-select.json` (each kit's part of the test map,
+   which picks the tests every later pull request runs, like
+   `.github/fork-test-select.json`), and `docs/fork/gate-trust.md` (the
+   owner's paste commands that set up that key and those tokens); the rest
+   of `docs/fork` stays normal.
    Tests in `review_judge.test.py` fail when a new file under
    `.github` or a new folder under `fork-kit` is not sorted. The fork runs no
    gate on its own pull requests yet (no caller, App or ruleset,
