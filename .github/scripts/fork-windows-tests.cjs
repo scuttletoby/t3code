@@ -62,20 +62,32 @@ function failedFiles(report) {
     .sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1));
 }
 
+function readReport(file) {
+  if (!fs.existsSync(file)) return undefined;
+  try {
+    const report = JSON.parse(fs.readFileSync(file, "utf8"));
+    return Array.isArray(report?.testResults) ? report : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function runVp(dir, args) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "fork-windows-tests-"));
-  const out = path.join(temp, "report.json");
-  // vp's own file, not the vp command: on Windows that can be a .cmd, whose line holds 8191 characters.
-  const vp = path.join(root, "node_modules/vite-plus/bin/vp");
-  const reporters = ["--reporter=default", "--reporter=json", `--outputFile.json=${out}`];
-  const { status, error } = spawnSync(process.execPath, [vp, ...args, ...reporters], {
-    cwd: path.join(root, dir),
-    stdio: ["ignore", "inherit", "inherit"],
-  });
-  if (error) throw error;
-  const report = fs.existsSync(out) ? JSON.parse(fs.readFileSync(out, "utf8")) : undefined;
-  fs.rmSync(temp, { recursive: true });
-  return { status, report };
+  try {
+    const out = path.join(temp, "report.json");
+    // vp's own file, not the vp command: on Windows that can be a .cmd, whose line holds 8191 characters.
+    const vp = path.join(root, "node_modules/vite-plus/bin/vp");
+    const reporters = ["--reporter=default", "--reporter=json", `--outputFile.json=${out}`];
+    const { status, error } = spawnSync(process.execPath, [vp, ...args, ...reporters], {
+      cwd: path.join(root, dir),
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    if (error) throw error;
+    return { status, report: readReport(out) };
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
 }
 
 function say(line) {
