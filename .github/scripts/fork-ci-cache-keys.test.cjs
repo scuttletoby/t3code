@@ -281,9 +281,26 @@ test("a key of no known family fails closed; a download must name its version", 
   );
 });
 
+test("a record cache: one entry per run and attempt, restored by a prefix of its key", () => {
+  const record = (key, restore = "fork-test-timings-v1-") =>
+    `jobs:\n  changes:\n    steps:\n      - name: Restore\n        uses: actions/cache/restore@abc\n        with:\n          path: fork-test-timings\n          key: ${key}\n          restore-keys: ${restore}\n`;
+  const RUN = "${{ github.run_id }}-${{ github.run_attempt }}";
+  assert.deepEqual(check(record(`fork-test-timings-v1-${RUN}`)), []);
+  const shared = check(record(`fork-test-timings-v1-${SHA}`));
+  assert.ok(
+    shared.some((problem) => /one entry per run/.test(problem)),
+    shared.join("\n"),
+  );
+  const other = check(record(`fork-test-timings-v1-${RUN}`, "fork-test-timings-v2-"));
+  assert.ok(
+    other.some((problem) => /not a prefix/.test(problem)),
+    other.join("\n"),
+  );
+});
+
 test("every family has a known kind, and output families name their lockfiles", () => {
   for (const family of FAMILIES) {
-    assert.ok(["download", "output"].includes(family.kind), family.prefix);
+    assert.ok(["download", "output", "record"].includes(family.kind), family.prefix);
     if (family.kind === "output") assert.ok(family.lockfiles?.length, family.prefix);
   }
 });

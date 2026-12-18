@@ -50,6 +50,7 @@
     ".github/scripts/fork-test-names-check.test.cjs",
     ".github/scripts/fork-test-seconds.test.cjs",
     ".github/scripts/fork-test-shards.test.cjs",
+    ".github/scripts/fork-test-timings.test.cjs",
     ".github/scripts/fork-tested-tree.test.py",
     ".github/scripts/fork-tests-drift.test.cjs",
     ".github/scripts/fork-typecheck-failures.test.py",
@@ -773,6 +774,11 @@
       "test": ".github/scripts/fork-test-shards.test.cjs",
       "reads": ["*/*/package.json", ".github/**", "pnpm-workspace.yaml", "scripts/**"],
       "why": "its script and the recorded times; it cuts packages it makes up"
+    },
+    {
+      "test": ".github/scripts/fork-test-timings.test.cjs",
+      "reads": [".github/**"],
+      "why": "its script; it merges tables it makes up"
     },
     {
       "test": ".github/scripts/fork-tests-drift.test.cjs",
