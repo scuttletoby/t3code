@@ -13,8 +13,7 @@ reliably. Passes: `t3-capacity N && cmd`, `t3-capacity`, `t3-capacity; echo $?`,
 `t3-capacity N > file && cmd`, `out=$(t3-capacity N) && cmd`, `t3-capacity N || ..`, and a group that gates inside
 and is piped as a whole (`{ t3-capacity N && cmd; } | tail`).
 
-How it reads a command (small on purpose; actions-disable-guard is the full shell reader, and what it guards is an
-attack, this is a mistake):
+How it reads a command (small on purpose: what it guards is a mistake):
   - shell text as a shell reads it: quotes, backslashes, comments, redirections, `&& || ; & |` and newlines;
   - the check must be the command word (any path; after NAME=value, `!`, if/while/until/then/do/else, and the
     wrappers sudo, env, command, exec, nohup, nice, ionice, timeout, stdbuf, setsid, time, builtin, chrt, taskset,
