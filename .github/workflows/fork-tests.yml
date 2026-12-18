@@ -573,7 +573,7 @@ jobs:
             /apps/server/src/cli/auth.ts
             /apps/server/src/cli/config.ts
             /apps/server/src/cli/forkReport.ts
-            /apps/server/src/cli/server.ts
+            /apps/server/src/cli/serverCommand.ts
             /apps/server/src/cli/servicePreflight.ts
             /apps/server/src/cli/sshHelper.ts
             /apps/server/src/cli/update.ts
@@ -586,7 +586,7 @@ jobs:
             /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
-            /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+            /apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
             /apps/server/src/persistence/Sqlite.ts
             /apps/server/src/provider/Drivers/AntigravityDriver.ts
             /apps/server/src/provider/Drivers/ClaudeDriver.ts
@@ -767,7 +767,7 @@ jobs:
             /apps/server/src/cli/auth.ts
             /apps/server/src/cli/config.ts
             /apps/server/src/cli/forkReport.ts
-            /apps/server/src/cli/server.ts
+            /apps/server/src/cli/serverCommand.ts
             /apps/server/src/cli/servicePreflight.ts
             /apps/server/src/cli/sshHelper.ts
             /apps/server/src/cli/update.ts
@@ -780,7 +780,7 @@ jobs:
             /apps/server/src/fork/agentSlotsCountFile.ts
             /apps/server/src/fork/modelPolicyRoutesMarker.ts
             /apps/server/src/golive/forkReport.ts
-            /apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+            /apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
             /apps/server/src/persistence/Sqlite.ts
             /apps/server/src/provider/Drivers/AntigravityDriver.ts
             /apps/server/src/provider/Drivers/ClaudeDriver.ts
@@ -1833,8 +1833,8 @@ jobs:
           # With no file arguments test:cached would run every server test.
           if [ "${#files[@]}" -eq 0 ] || [ -z "${files[0]}" ]; then echo "::error::no test files for this shard"; exit 1; fi
           vp run test:cached -- --concurrency 4 \
-            --uncached apps/server/integration/transferBudgetV2.integration.test.ts \
-            --uncached apps/server/integration/wireTransferBenchmark.integration.test.ts \
+            --uncached apps/server/benchmarks/transferBudgetV2.integration.test.ts \
+            --uncached apps/server/benchmarks/wireTransferBenchmark.integration.test.ts \
             --verify-hits 1 "${files[@]}"
 
       # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
@@ -1852,7 +1852,7 @@ jobs:
           path: node_modules/.vite/task-cache
           key: ${{ steps.vp_tasks.outputs.cache-primary-key }}
 
-      # integration/transferBudgetV2.integration.test.ts writes the report; exactly one shard
+      # benchmarks/transferBudgetV2.integration.test.ts writes the report; exactly one shard
       # produces these files.
       - name: Detect transfer budget report
         id: transfer_budget
@@ -1884,7 +1884,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      # integration/wireTransferBenchmark.integration.test.ts writes this one, as upstream.
+      # benchmarks/wireTransferBenchmark.integration.test.ts writes this one, as upstream.
       - name: Detect wire transfer benchmark report
         id: wire_benchmark
         if: always()

@@ -27,7 +27,7 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
-import { claudeApprovalPresentation } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { claudeApprovalPresentation } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import {
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorDispatchError,

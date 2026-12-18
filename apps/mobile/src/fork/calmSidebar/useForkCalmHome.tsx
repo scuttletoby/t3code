@@ -14,7 +14,7 @@ import {
   type SwipeRowActivation,
   SwipeRowActivationContext,
 } from "../../features/home/swipe-row-activation";
-import type { ThreadListV2ListItem } from "../../features/threads/threadListV2";
+import type { ThreadListRowItem } from "../../features/threads/threadList";
 import { useAssistantChatView } from "../assistantLook/assistantLookDeviceStore";
 import { AssistantCard } from "./AssistantCard";
 import {
@@ -35,7 +35,7 @@ type RowInfo = { readonly item: CalmHomeListItem };
 
 export interface ForkCalmHome {
   readonly listProps: <Info extends RowInfo>(
-    items: ReadonlyArray<ThreadListV2ListItem>,
+    items: ReadonlyArray<ThreadListRowItem>,
     renderRow: (info: Info) => ReactNode,
   ) => CalmHomeListProps<Info>;
 }
@@ -53,7 +53,7 @@ export function useForkCalmHome(
   const searching = props.searchQuery.trim().length > 0;
   return {
     listProps: <Info extends RowInfo>(
-      items: ReadonlyArray<ThreadListV2ListItem>,
+      items: ReadonlyArray<ThreadListRowItem>,
       renderRow: (info: Info) => ReactNode,
     ) => {
       const layoutFor = (open: boolean) =>

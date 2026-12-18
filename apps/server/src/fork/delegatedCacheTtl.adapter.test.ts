@@ -23,14 +23,14 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 
-const INSTANCE = ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER);
+const INSTANCE = ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER);
 const MODEL = { instanceId: INSTANCE, model: "claude-sonnet-4-6" } satisfies ModelSelection;
 const CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
-const POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const POLICY = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: "/workspace",
@@ -47,8 +47,8 @@ type Origin = "remote" | "mcp" | "root";
 const openedEnv = (origin: Origin, environment: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {
     let env: NodeJS.ProcessEnv | undefined;
-    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-      instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+    const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
+      instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: CLAUDE_SETTINGS,
       environment,
       attachmentsDir: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),

@@ -11,7 +11,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { CodexAppServerClientFactoryShape } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import type { CodexAppServerClientFactoryShape } from "../orchestration-v2/Adapters/CodexAdapter.ts";
 import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
 import {
   ClaudeMcpProfileError,
@@ -42,7 +42,7 @@ export type ProfileById = (
   threadId: ThreadId,
 ) => Effect.Effect<McpProfileResolved, ClaudeMcpProfileError>;
 
-/** T3's own servers (CodexAdapterV2 sends them per thread); a profile never turns them off. */
+/** T3's own servers (CodexAdapter sends them per thread); a profile never turns them off. */
 const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set(["t3-code", "t3-code-direct"]);
 /**
  * Codex's built-in connectors server. Codex adds it (with ChatGPT sign-in) only while its `apps`
@@ -51,7 +51,7 @@ const CODEX_T3_MCP_SERVERS: ReadonlySet<string> = new Set(["t3-code", "t3-code-d
  */
 const CODEX_APPS_MCP_SERVER = "codex_apps";
 const CODEX_APPS_OFF = "features.apps";
-/** The per-thread config key CodexAdapterV2 puts the T3 thread id in. */
+/** The per-thread config key CodexAdapter puts the T3 thread id in. */
 const THREAD_ID_KEY = `shell_environment_policy.set.${AGENT_THREAD_ENV}`;
 /** Names Codex accepts for an MCP server; any other could not be written as a dotted key. */
 const SERVER_NAME = /^[A-Za-z0-9_-]+$/;
@@ -81,7 +81,7 @@ export function codexConfiguredMcpServers(config: unknown): ReadonlyArray<string
 }
 
 /**
- * T3's own servers a load request carries (CodexAdapterV2 sends each as `mcp_servers.<name>`).
+ * T3's own servers a load request carries (CodexAdapter sends each as `mcp_servers.<name>`).
  * Only those are T3's: a server of the user's that has one of their names is not.
  */
 export function codexCarriedT3McpServers(config: unknown): ReadonlySet<string> {
@@ -714,7 +714,7 @@ export const afterStoreLag =
   };
 
 /**
- * CodexAdapterV2's client factory with each app-server's client wrapped in
+ * CodexAdapter's client factory with each app-server's client wrapped in
  * {@link withCodexMcpProfiles}; spread over the adapter's options, so its key replaces theirs.
  * Typed optional only so the spread may follow upstream's own `clientFactory` key (TS2783); it is
  * always set.
