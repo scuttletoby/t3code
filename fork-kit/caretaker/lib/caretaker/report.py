@@ -12,7 +12,8 @@ from .gh import GhError
 MARK = '<!-- caretaker-report:%s -->'
 WORDS = {'board.status': 'board cards moved', 'issue.close': 'delivered issues closed',
          'branch.delete': 'merged branches deleted', 'queue.writer': 'stuck-PR writers queued',
-         'queue.doc': 'doc tidy writers queued', 'queue.cancel': 'queued writers for finished PRs cancelled'}
+         'queue.doc': 'doc tidy writers queued', 'queue.cancel': 'queued writers for finished PRs cancelled',
+         'prune.branch': 'unused branches deleted', 'prune.tag': 'unused tags deleted'}
 HIDE = [(re.compile(r'(?:/home|/Users|/root)/\S*'), '<path>'),
         (re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b'), '<address>'),
         (re.compile(r'\b(?:thread:|mcp:launch:)\S+'), '<thread>'),

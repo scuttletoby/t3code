@@ -1,5 +1,5 @@
 {
-  "tests": ["fork-kit/caretaker/tests/caretaker.test.py"],
+  "tests": ["fork-kit/caretaker/tests/caretaker.test.py", "fork-kit/caretaker/tests/prune.test.py"],
   "inputs": [
     {
       "test": "fork-kit/caretaker/**",
