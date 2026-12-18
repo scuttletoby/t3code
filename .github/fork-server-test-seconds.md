@@ -1,6 +1,6 @@
 # Test Server shard seconds
 
-Fork tests' `Test Server` jobs (6 shards) run the server's test files with upstream's
+Fork tests' `Test Server` jobs (one shard; six in a split release run, `.github/fork-test-timings.md`) run the server's test files with upstream's
 `vp run test:cached`, one vitest process per file. Upstream cuts the shards with
 `apps/server/src/testUtils/weightedShardSequencer.ts` and its table `shardWeights.json`. That table
 lacks most fork files (about 480 of 690), and each missing file counts 0.6 s while the real median
@@ -44,6 +44,9 @@ To see the split without running anything:
     node .github/scripts/fork-server-shards.cjs --plan 6
 
 ## Refresh
+
+A split release run keeps its own copy of this table current (`.github/fork-test-timings.md`); this is
+the committed starting point.
 
 When the shards' Test step times drift apart, refresh the table from the Test Server logs of the
 last green pushes to main. Save them first (`gh` with read access to the Actions logs):

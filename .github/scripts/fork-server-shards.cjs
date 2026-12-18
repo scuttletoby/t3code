@@ -1,7 +1,7 @@
 // Fork only: cuts Test Server's file list as upstream's sequencer does, but by .github/fork-server-test-seconds.json
 // (upstream's shardWeights.json lacks most fork files), and prints one shard's files for `vp run test:cached`.
 // `--changed=<commit>`: only the files the change reaches, by imports or by a file they open by path (maybe none).
-// Usage and the table: .github/fork-server-test-seconds.md (`--shard i/n`, `--plan n`, `--refresh --logs <dir>`).
+// Usage and the table: .github/fork-server-test-seconds.md (`--shard i/n`, `--plan n`, `--refresh --logs <dir> [--out <file>]`).
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -564,9 +564,10 @@ async function main(argv) {
     const { runs, logs } = savedLogs(arg("--logs"));
     const table = buildTable(logs.map(stripColour), runs);
     if (Object.keys(table.files).length === 0) throw new Error("no file times in the logs");
-    fs.writeFileSync(path.join(root, TABLE), tableText(table));
+    const out = path.resolve(root, arg("--out") ?? TABLE);
+    fs.writeFileSync(out, tableText(table));
     console.log(
-      `${TABLE}: ${Object.keys(table.files).length} files from runs ${table.runs.join(", ")}`,
+      `${path.relative(root, out)}: ${Object.keys(table.files).length} files from runs ${table.runs.join(", ")}`,
     );
     return;
   }
