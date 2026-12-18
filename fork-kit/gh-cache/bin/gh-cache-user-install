@@ -78,7 +78,8 @@ def install(home, given=None, platform=sys.platform, search_path=None, run=subpr
         raise Refused(f'{real} --version exited {done.returncode}')
     with open(SOURCE, 'rb') as f:
         code = f.read()
-    shebang = f'#!{getattr(sys, "_base_executable", None) or sys.executable} -I -B\n'.encode()
+    # -IB as one word: Linux passes the rest of a #! line as one argument
+    shebang = f'#!{getattr(sys, "_base_executable", None) or sys.executable} -IB\n'.encode()
     write(p['copy'], shebang + code.split(b'\n', 1)[1], 0o755)
     for name in ('gh', 'gh-cache'):
         link(p['copy'], os.path.join(p['bin'], name))

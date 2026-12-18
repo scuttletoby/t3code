@@ -87,14 +87,14 @@ class Cache(unittest.TestCase):
         self.assertEqual(self.results(), ['miss', '304'] * 3)
 
     def test_graphql_reads_are_served_for_the_ttl(self):
-        self.config(ttl_seconds=0.6)
+        self.config(ttl_seconds=2)
         query = ['api', 'graphql', '-f', 'query=query { viewer { login } }']
         for argv in (PR_VIEW, query):
             self.assertEqual(self.run_gh(argv).stdout, b'{"data":{"title":"first"}}\n')
         self.put('gql', '{"data":{"title":"second"}}\n')
         self.assertEqual(self.run_gh(PR_VIEW).stdout, b'{"data":{"title":"first"}}\n')
         self.assertEqual(len(self.calls()), 2)
-        time.sleep(0.7)
+        time.sleep(2.1)
         self.assertEqual(self.run_gh(PR_VIEW).stdout, b'{"data":{"title":"second"}}\n')
         self.assertEqual(len(self.calls()), 3)
 
