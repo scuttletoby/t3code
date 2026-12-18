@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/view-coverage`: one command captures a web page across screen states (viewports, text zoom, focus with an emulated on-screen keyboard, a scroll position) and reports, per target selector, the share a person can see, what covers the rest and the worst state; captures form a matched-views folder, an unchanged page reuses them and a stopped run resumes.
+- Why: A cue can be on the page and still out of sight (a sticky footer at a short height, large text, an open keyboard); agents see this before a person meets it, at low cost: CPU only, no model or GPU calls.
+- Setting: none
+- Default: only when run
+- PR: [#2050](https://github.com/scuttletoby/t3code/pull/2050)
