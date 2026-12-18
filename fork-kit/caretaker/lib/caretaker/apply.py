@@ -181,14 +181,14 @@ class Applier:
         pr = snapshot.one_pr(self.gh, repo, a['pr'])
         if pr['state'] != 'OPEN' or pr['head'] != a['head']:
             return 'skip', 'closed or pushed since the read', None
-        kind, words = rules.pr_problem(pr, self.now(), cfg['stuck']['idleHours'])
+        kind, words = rules.pr_problem(pr, self.now(), cfg['stuck'])
         if kind != a['kind']:
             return 'skip', f'no longer {a["kind"]}', None
         iid = f'care-{cfg["name"]}-{a["kind"]}-{a["pr"]}-{a["head"][:7]}'
         rec = {'id': iid, 'pr': a['pr'], 'head': a['head'], 'kind': a['kind']}
         if not self.write:
             return 'would', f'queue writer {iid}', rec
-        brief = self._brief(iid, w, self._task(a, repo, words))
+        brief = self._brief(iid, w, self._task(a, repo, words, cfg['ownerLabel']))
         item = {'id': iid, 'title': f'{a["kind"]} #{a["pr"]}: {a["title"]}'[:120], 'kind': 'writer',
                 'brief': brief, 'repo': repo, 'pr': a['pr'],
                 'priority': w.get('priority', 5), 'parentThreadId': w['parentThreadId']}
@@ -266,11 +266,25 @@ class Applier:
 
     # ---------------------------------------------------------------------------------------------- helpers
 
-    def _task(self, a, repo, words):
+    def _task(self, a, repo, words, owner_label='status:needs-owner-decision'):
         url = f'https://github.com/{repo}/pull/{a["pr"]}'
         head = (f'TASK: PR {url} (branch {a["branch"]}, head {a["head"]}) is stuck: {words}. Nobody has worked on '
                 'it for a while (no push, no comment). First check it is still open at this head (`gh pr view '
-                f'{a["pr"]} -R {repo} --json state,headRefOid,mergeable`); moved, closed or green: stop and say so.\n')
+                f'{a["pr"]} -R {repo} --json state,headRefOid,mergeable`); moved, closed or green: stop and say so. '
+                'If a live agent or a comment of the last hour shows someone works on it, stop and say so.\n')
+        if a['kind'] == 'green':
+            return head.replace('green: stop', 'merged: stop') + (
+                'It is green and mergeable but nobody merged it. Find what holds it (a required check that runs '
+                'only at night, a missing label, the merge queue, a review label) and land it through this '
+                'repository\'s merge lane as its AGENTS.md says; never merge around the lane or its guards. A check '
+                'that runs only at night does not hold a daytime PR. If it really waits on the owner, add the label '
+                f'`{owner_label}` with a one-line reason in a comment, then stop.\n')
+        if a['kind'] == 'idle':
+            return head.replace('green: stop', 'merged: stop') + (
+                'Nobody works on it. Read its body, linked issue and last comments, then bring it to merge-ready: '
+                'finish what is left, make it ready for review if it is a draft and done, and put it on the merge '
+                'lane as this repository\'s AGENTS.md says. Superseded or no longer wanted: say so with the PR '
+                'that replaces it in a comment and add the owner label instead of closing it. Push, then stop.\n')
         if a['kind'] == 'conflict':
             return head + (f'Bring it onto origin/{a["base"]} by replaying ONLY its own changes (cherry-pick, or one '
                            'new commit); never merge the base into the branch. Keep both sides\' intent, run the tests '

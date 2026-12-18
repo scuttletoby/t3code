@@ -217,6 +217,15 @@ class Rules(unittest.TestCase):
         self.assertEqual(rules.plan_prs(rcfg(), [busy], Nobody(), seen, {}, NOW)[0], [], 'touched a minute ago')
         held = view(pr(5, mergeable='CONFLICTING', labels=['hold']))
         self.assertEqual(rules.plan_prs(rcfg(), [held], Nobody(), seen, {}, NOW)[:2], ([], []))
+        # daytime fast lane: every open PR that does not wait on the owner lands or gets a writer once quiet
+        day = rcfg(stuck=dict(rcfg()['stuck'], green='queue', idle='queue'))
+        prs = [view(pr(6)), view(pr(7, isDraft=True)), view(pr(8, checks='PENDING')),
+               view(pr(10, labels=['status:needs-owner-decision'])), view(pr(12, updatedAt=iso(NOW - 600)))]
+        seen = {f'{k}:{n}:{prs[i]["head"][:12]}': NOW - 3600 for i, (k, n) in enumerate([('green', 6), ('idle', 7)])}
+        a, f, _ = rules.plan_prs(day, prs, Nobody(), seen, {}, NOW)
+        self.assertEqual([(x['kind'], x['pr']) for x in a], [('green', 6), ('idle', 7)])
+        self.assertEqual([(x['kind'], x['ref']) for x in f if not x['handled']], [('pr.owner', '#10')])
+        self.assertEqual(rules.plan_prs(rcfg(), prs[:2], Nobody(), seen, {}, NOW)[0], [], 'report mode: idleHours')
 
     def test_delivered_issue_closes_only_when_clear(self):
         m = view(pr(9, state='MERGED', merged=True, mergedAt=iso(NOW - 600), closes=[3]))
@@ -270,6 +279,8 @@ class Rules(unittest.TestCase):
                          [('I1', 'Done'), ('I3', 'In Progress'), ('I4', 'Ready')])
         self.assertEqual(sorted((x['ref'], x['kind']) for x in f),
                          [(f'{REPO}#2', 'board.open-done'), (f'{REPO}#5', 'board.stale-claim')])
+        a, f = rules.plan_board(dict(b, releaseClaims=True), board, [REPO], {REPO: prs}, Nobody(), {}, NOW)
+        self.assertIn(('I5', 'Ready'), [(x['item'], x['to']) for x in a])   # a dead agent's claim is released
         a, f = rules.plan_board(b, board, [REPO], {}, Nobody(), {}, NOW)     # PRs not read: only closed -> Done
         self.assertEqual([(x['item'], x['to']) for x in a], [('I1', 'Done')])
 

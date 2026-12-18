@@ -12,8 +12,8 @@ from .gh import Gh, GhError
 from .work import Work
 
 DEFAULT_CONFIG = '~/.config/caretaker/config.json'
-STUCK = {'conflict': 'report', 'red': 'report', 'idle': 'report', 'graceMinutes': 30, 'idleHours': 72,
-         'writerHours': 6, 'maxPerRun': 2}
+STUCK = {'conflict': 'report', 'red': 'report', 'green': 'report', 'idle': 'report', 'graceMinutes': 30,
+         'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2}
 EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60}
 MERGED_DAYS, FULL_DAYS = 3, 21
 
@@ -49,10 +49,10 @@ def load_config(path):
             raise ConfigError(f'{r["repo"]}: "name" must be a unique short name (letters, digits, -)')
         names.add(r['name'])
         r['stuck'] = dict(STUCK, **(r.get('stuck') or {}))
-        for k in ('conflict', 'red', 'idle'):
+        for k in ('conflict', 'red', 'green', 'idle'):
             if r['stuck'][k] not in ('report', 'queue'):
                 raise ConfigError(f'{r["name"]}: stuck.{k} must be "report" or "queue"')
-        if any(r['stuck'][k] == 'queue' for k in ('conflict', 'red', 'idle')) and not (
+        if any(r['stuck'][k] == 'queue' for k in ('conflict', 'red', 'green', 'idle')) and not (
                 isinstance(r.get('writer'), dict) and r['writer'].get('parentThreadId')):
             raise ConfigError(f'{r["name"]}: a stuck kind set to "queue" needs writer.parentThreadId')
         r.setdefault('skipLabels', [])
@@ -85,6 +85,7 @@ def load_config(path):
         s.setdefault('promoteFrom', ['', 'Ready'])
         s.setdefault('keepWhenClosed', [])
         b.setdefault('claimHours', 24)
+        b.setdefault('releaseClaims', False)
         b['name'] = f'{b["owner"]}-{b["number"]}'
     cfg.setdefault('boards', [])
     for d in cfg.get('docs') or []:

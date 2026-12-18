@@ -38,16 +38,28 @@ def _skip(labels, skip):
 
 # ------------------------------------------------------------------------------------------------- open PRs
 
-def pr_problem(pr, now, idle_hours):
-    """('conflict' | 'red' | 'idle' | None, words)."""
+def pr_problem(pr, now, st):
+    """('conflict' | 'red' | 'green' | 'idle' | None, words). Conflict and red count at once; a green or otherwise
+    open PR counts once nobody has pushed or commented for the grace (stuck kind "queue": in the daytime fast lane
+    every PR that is not waiting on the owner should land or be worked on) or for idleHours (kind "report")."""
     if pr['mergeable'] == 'CONFLICTING':
         return 'conflict', f'conflicts with {pr["base"]}'
     if pr['checks'] in ('FAILURE', 'ERROR'):
         return 'red', 'checks failed on its head'
-    upd = ts(pr['updatedAt'])
-    if upd is not None and not pr['draft'] and now - upd >= idle_hours * 3600:
-        return 'idle', f'no activity for {ago(now - upd)}'
-    return None, ''
+    if pr['checks'] in ('PENDING', 'EXPECTED'):
+        return None, ''                                    # its checks still run: something works on it
+    last = max(ts(pr['committedAt']) or 0, ts(pr['updatedAt']) or 0)
+    if not last:
+        return None, ''
+    quiet = now - last
+    green = not pr['draft'] and pr['checks'] == 'SUCCESS' and pr['mergeable'] == 'MERGEABLE'
+    kind = 'green' if green else 'idle'
+    limit = st['graceMinutes'] * 60 if st.get(kind) == 'queue' else st['idleHours'] * 3600
+    if quiet < limit:
+        return None, ''
+    if green:
+        return 'green', f'green and mergeable, but not merged; quiet for {ago(quiet)}'
+    return 'idle', f'{"draft, " if pr["draft"] else ""}no push or comment for {ago(quiet)}'
 
 
 def plan_prs(cfg, prs, work, seen, queued, now):
@@ -64,7 +76,10 @@ def plan_prs(cfg, prs, work, seen, queued, now):
                                     '`No issue: why`) in its body', 'add one to the body'))
         if _skip(pr['labels'], skip):
             continue
-        kind, words = pr_problem(pr, now, st['idleHours'])
+        if cfg['ownerLabel'] in pr['labels']:
+            findings.append(finding('pr.owner', ref, 'waits on the owner (owner label)', 'the owner decides'))
+            continue
+        kind, words = pr_problem(pr, now, st)
         if not kind:
             continue
         key = f'{kind}:{n}:{pr["head"][:12]}'
@@ -92,10 +107,6 @@ def plan_prs(cfg, prs, work, seen, queued, now):
         if who:
             findings.append(finding(f'pr.{kind}', ref, f'{words}; in hand ({who[0]})', '', True))
             continue
-        if pr['draft']:
-            findings.append(finding(f'pr.{kind}', ref, f'draft, {words}, nobody works on it',
-                                    'finish it or close it'))
-            continue
         if pr['fork']:
             findings.append(finding(f'pr.{kind}', ref, f'{words} (from another repository)', 'its author'))
             continue
@@ -113,7 +124,7 @@ def plan_prs(cfg, prs, work, seen, queued, now):
 
 def _next(kind):
     return {'conflict': 'queue a resolver (rebase onto the base)', 'red': 'queue a fixer or re-run',
-            'idle': 'finish, hand over or close it'}[kind]
+            'green': 'land it through the merge lane', 'idle': 'finish, hand over or close it'}[kind]
 
 
 # -------------------------------------------------------------------------------------------- merged PRs
@@ -206,8 +217,8 @@ def issue_numbers(cfg, merged):
 
 def plan_board(bcfg, board, repos, open_prs_by_repo, work, owned, now):
     """Card status from the work's own state. Moves only: closed -> Done; Ready/empty -> In Progress while a PR or
-    a live agent has it; In Progress -> Ready only when the caretaker itself set it (`owned` {item id: status it
-    set}) and nobody has it for claimHours. Everything else a person set stays; an odd one is a finding."""
+    a live agent has it; In Progress -> Ready when nobody has it for claimHours and the caretaker itself set it
+    (`owned` {item id: status it set}) or the board releases claims (`releaseClaims`: a dead agent's claim). Everything else a person set stays; an odd one is a finding."""
     s = bcfg['status']
     done, prog, ready = s['done'], s['inProgress'], s['ready']
     promote = set(s['promoteFrom'])
@@ -254,7 +265,7 @@ def plan_board(bcfg, board, repos, open_prs_by_repo, work, owned, now):
             quiet = now - max(ts(it['updatedAt']) or 0, ts(c['updatedAt']) or 0)
             if quiet < bcfg['claimHours'] * 3600:
                 continue
-            if owned.get(it['id']) == prog:
+            if owned.get(it['id']) == prog or bcfg.get('releaseClaims'):
                 actions.append(dict(base, key=f'board:{it["id"]}:{ready}', to=ready,
                                     why=f'no open PR or live agent for {ago(quiet)}'))
             else:
