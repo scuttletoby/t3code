@@ -33,7 +33,7 @@ import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -59,7 +59,7 @@ const DRIVERS: Record<string, ProviderDriverKind> = {
   [OPENCODE]: ProviderDriverKind.make("opencode"),
 };
 const PROJECT = ProjectId.make("project");
-const POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const POLICY = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: "/workspace",
@@ -104,7 +104,7 @@ const fakeInstance = (instanceId: ProviderInstanceId, calls: Calls): ProviderIns
           startTurn: record("start"),
           resumeTurn: record("resume"),
           compactThread: record("compact"),
-        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+        } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
     },
   } as unknown as ProviderInstance;
 };
@@ -767,7 +767,7 @@ describe("mcpProfileTurnCheck", () => {
   const SHAPES: ReadonlyArray<
     readonly [
       string,
-      (current: () => unknown, calls: Calls) => ProviderAdapter.ProviderAdapterV2SessionRuntime,
+      (current: () => unknown, calls: Calls) => ProviderAdapter.ProviderAdapterSessionRuntime,
     ]
   > = [
     [

@@ -27,19 +27,19 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import { type LineageThread, makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import { registerCleanPauseCheck } from "./cleanPauseGate.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 
 const MODEL = {
-  instanceId: ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER),
+  instanceId: ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER),
   model: "claude-sonnet-4-6",
 };
 const CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
-const POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+const POLICY = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: "/workspace",
@@ -62,11 +62,11 @@ const runTurns = (
   /** True for a turn whose settings read fails (`"unreadable"`): only that one. */
   let unreadable = false;
   return Effect.gen(function* () {
-    const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
+    const opened: Array<ClaudeAdapter.ClaudeAgentSdkQueryOptions> = [];
     const processes: Array<Queue.Queue<SDKMessage>> = [];
     let closed = 0;
-    const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-      instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+    const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
+      instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
       settings: CLAUDE_SETTINGS,
       environment: {},
       attachmentsDir: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
@@ -122,7 +122,7 @@ const runTurns = (
       modelSelection: MODEL,
       runtimePolicy: POLICY,
     });
-    const terminals = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    const terminals = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
     yield* runtime.events.pipe(
       Stream.filter((event) => event.type === "turn.terminal"),
       Stream.runForEach((event) => Queue.offer(terminals, event)),
@@ -217,7 +217,7 @@ const resultFrame = (ordinal: number) =>
 
 /** What the session's PreToolUse hooks answer for a call to this tool. */
 const preToolUse = (
-  options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined,
+  options: ClaudeAdapter.ClaudeAgentSdkQueryOptions | undefined,
   tool: unknown,
   /** Replaces the hook input, for a malformed one. */
   rawInput?: object,
@@ -279,7 +279,7 @@ const decision = (answer: unknown) =>
  * made twice: the same call made again gets the same answer, as nothing is remembered between calls.
  */
 const expectPerEventName = (
-  options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined,
+  options: ClaudeAdapter.ClaudeAgentSdkQueryOptions | undefined,
   refusedTool: string,
   allowedTool: string,
 ) =>
@@ -308,7 +308,7 @@ const expectPerEventName = (
     }
   });
 
-describe("ClaudeAdapterV2 MCP profile", () => {
+describe("ClaudeAdapter MCP profile", () => {
   it.effect("with no profile set, opens Claude as before and never checks its servers", () =>
     Effect.gen(function* () {
       const { opened, refusal } = yield* runTurns({}, "unexpected");
@@ -649,7 +649,7 @@ describe("ClaudeAdapterV2 MCP profile", () => {
       Effect.gen(function* () {
         const threadId = ThreadId.make("thread-mcp-profile-rotation");
         const overridesFor = (authorizationHeader: string) =>
-          ClaudeAdapterV2.claudeMcpQueryOverrides({
+          ClaudeAdapter.claudeMcpQueryOverrides({
             mcpSession: {
               environmentId: EnvironmentId.make("environment-mcp-profile"),
               threadId,
@@ -666,7 +666,7 @@ describe("ClaudeAdapterV2 MCP profile", () => {
           projectId: ProjectId.make("project-mcp-profile"),
           lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
         };
-        const queryPolicy = ClaudeAdapterV2.claudeRuntimeQueryPolicyForRuntimePolicy(POLICY);
+        const queryPolicy = ClaudeAdapter.claudeRuntimeQueryPolicyForRuntimePolicy(POLICY);
         for (const settings of [{}, { mcpProfile: "t3-only" }] satisfies Array<McpSettings>) {
           const plan = yield* makeClaudeMcpProfiles.pipe(
             Effect.provide(ServerSettingsService.layerTest(settings)),
@@ -675,7 +675,7 @@ describe("ClaudeAdapterV2 MCP profile", () => {
             Effect.gen(function* () {
               const overrides = overridesFor(authorizationHeader);
               yield* plan(thread, overrides);
-              return ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(queryPolicy, overrides);
+              return ClaudeAdapter.claudeEffectiveQueryPolicyKey(queryPolicy, overrides);
             });
           const first = yield* keyFor("Bearer first-token");
           assert.strictEqual(yield* keyFor("Bearer first-token"), first);

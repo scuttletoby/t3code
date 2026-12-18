@@ -67,7 +67,8 @@ import * as PeerClientPairing from "../peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerThreadRelay from "../peer/PeerThreadRelay.ts";
-import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
+import * as HandoffImport from "../peer/handoff/HandoffImport.ts";
+import * as ThreadHandoff from "../peer/handoff/ThreadHandoff.ts";
 import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
@@ -247,7 +248,11 @@ const layerStubbedServices = Layer.mergeAll(
   Workflows.layerDisabled,
   FeatureFlags.layerTest(),
   Layer.mock(BuiltInDrivers.SourceControlDrivers)({ kinds: [], loaded: () => [] }),
-  HandoffTestkit.layerUnused,
+  Layer.merge(
+  // The services the tools declare; these tests never move a thread (was ThreadHandoff.testkit.ts).
+  Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+  Layer.mock(HandoffImport.HandoffImport)({}),
+),
   McpProviderSessions.layer,
 );
 

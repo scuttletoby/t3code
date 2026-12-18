@@ -7,10 +7,10 @@ import { describe, expect, it } from "vite-plus/test";
 import { createSwipeRowActivation } from "../../features/home/swipe-row-activation";
 import { withThreadDismissal } from "../../features/home/thread-dismissal";
 import {
-  buildThreadListV2ListItems,
-  type ThreadListV2Item,
-  type ThreadListV2ListItem,
-} from "../../features/threads/threadListV2";
+  buildThreadListRowItems,
+  type ThreadListItem,
+  type ThreadListRowItem,
+} from "../../features/threads/threadList";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { makeThreadShellFixture } from "../../test-fixtures";
 import {
@@ -40,7 +40,7 @@ function thread(id: string, overrides: Partial<EnvironmentThreadShell> = {}) {
   });
 }
 
-function row(shell: EnvironmentThreadShell): ThreadListV2Item {
+function row(shell: EnvironmentThreadShell): ThreadListItem {
   return {
     thread: shell,
     variant: "card",
@@ -58,8 +58,8 @@ const plainB = thread("plain-b", { hasPendingApprovals: true });
 const settled = thread("settled", { settledOverride: "settled" });
 
 /** Upstream's own list: four threads on top, then the settled shelf. */
-function upstreamItems(): ThreadListV2ListItem[] {
-  return buildThreadListV2ListItems({
+function upstreamItems(): ThreadListRowItem[] {
+  return buildThreadListRowItems({
     items: [plainA, assistant, plainB, orchestrator, settled].map(row),
     pendingTasks: [],
     settledCount: 1,
@@ -90,8 +90,8 @@ function layout(overrides: Partial<Parameters<typeof calmHomeLayout>[0]> = {}) {
   });
 }
 
-const keys = (items: ReadonlyArray<ThreadListV2ListItem>) => items.map((item) => item.key);
-const threadKey = (shell: EnvironmentThreadShell) => `v2-thread:${environmentId}:${shell.id}`;
+const keys = (items: ReadonlyArray<ThreadListRowItem>) => items.map((item) => item.key);
+const threadKey = (shell: EnvironmentThreadShell) => `list-thread:${environmentId}:${shell.id}`;
 const render = () => null;
 
 describe("calm home view: off", () => {
@@ -119,7 +119,7 @@ describe("calm home view: on", () => {
     expect(keys(view.data)).toEqual([
       threadKey(assistant),
       threadKey(orchestrator),
-      "v2-settled-shelf",
+      "list-settled-shelf",
       threadKey(settled),
     ]);
     expect(view.groupItem?.key).toBe(threadKey(orchestrator));
@@ -138,7 +138,7 @@ describe("calm home view: on", () => {
       threadKey(orchestrator),
       threadKey(plainA),
       threadKey(plainB),
-      "v2-settled-shelf",
+      "list-settled-shelf",
       threadKey(settled),
     ]);
   });
@@ -165,13 +165,13 @@ describe("calm home view: on", () => {
     const closedGroup = closed.groupItem;
     const openGroup = open.groupItem;
     if (closedGroup === null || openGroup === null) throw new Error("group expected");
-    if (closedGroup.type !== "v2-thread") throw new Error("thread row expected");
+    if (closedGroup.type !== "list-thread") throw new Error("thread row expected");
     expect(closedGroup.showTrailingDivider).toBe(false);
     expect(closedProps.getItemType?.(closedGroup)).toBe("fork-calm-group-row");
     const [closedFirst] = closed.data;
     const [openFirst] = open.data;
     if (closedFirst === undefined || openFirst === undefined) throw new Error("rows expected");
-    expect(openProps.getItemType?.(openFirst)).toBe("v2-thread");
+    expect(openProps.getItemType?.(openFirst)).toBe("list-thread");
     expect(calmHomeItemsAreEqual(closedGroup, openGroup)).toBe(false);
     expect(calmHomeItemsAreEqual(closedFirst, openFirst)).toBe(true);
   });
@@ -260,7 +260,7 @@ describe("calm home view: shelf counts", () => {
   const working = thread("working");
 
   function shelfItems(threads: ReadonlyArray<EnvironmentThreadShell>, top: number) {
-    return buildThreadListV2ListItems({
+    return buildThreadListRowItems({
       items: threads.map(row),
       pendingTasks: [],
       workingCount: threads.length - top,
@@ -272,11 +272,11 @@ describe("calm home view: shelf counts", () => {
   it("leaves the role rows moved to the top out of their shelf's count", () => {
     const view = layout({ items: shelfItems([plainA, assistant, orchestrator, working], 2) });
     if (view.kind !== "calm") throw new Error("calm expected");
-    expect(view.data.find((item) => item.type === "v2-working-shelf")).toMatchObject({ count: 1 });
+    expect(view.data.find((item) => item.type === "list-working-shelf")).toMatchObject({ count: 1 });
     expect(keys(view.data)).toEqual([
       threadKey(assistant),
       threadKey(orchestrator),
-      "v2-working-shelf",
+      "list-working-shelf",
       threadKey(working),
     ]);
   });
@@ -347,7 +347,7 @@ describe("calm home view: the assistant's card", () => {
       title: "other assistant",
       hasPendingApprovals: true,
     });
-    const items = buildThreadListV2ListItems({
+    const items = buildThreadListRowItems({
       items: [plainA, assistant, otherAssistant, plainB].map(row),
       pendingTasks: [],
       settledCount: 0,
@@ -360,14 +360,14 @@ describe("calm home view: the assistant's card", () => {
     ]);
     const view = layout({ assistantCard: true, items, roles });
     if (view.kind !== "calm") throw new Error("expected the calm view");
-    const otherKey = `v2-thread:${otherEnvironment}:${otherAssistant.id}`;
+    const otherKey = `list-thread:${otherEnvironment}:${otherAssistant.id}`;
     expect(cardKeys(view)).toEqual([threadKey(assistant), otherKey]);
     expect([...view.cards.values()]).toEqual([
       { badge: null, threadKey: dismissalKey(assistant) },
       { badge: "Waiting on you", threadKey: dismissalKey(otherAssistant) },
     ]);
     const seen: Array<{ key: string; card: unknown }> = [];
-    const props = calmHomeListProps(view, (info: { item: ThreadListV2ListItem }, _group, card) => {
+    const props = calmHomeListProps(view, (info: { item: ThreadListRowItem }, _group, card) => {
       seen.push({ key: info.item.key, card });
       return null;
     });
@@ -395,7 +395,7 @@ describe("calm home view: the assistant's card", () => {
   it("hands the card to the assistant's row only, with its own row type", () => {
     const view = layout({ assistantCard: true });
     const seen: Array<{ key: string; card: unknown }> = [];
-    const props = calmHomeListProps(view, (info: { item: ThreadListV2ListItem }, _group, card) => {
+    const props = calmHomeListProps(view, (info: { item: ThreadListRowItem }, _group, card) => {
       seen.push({ key: info.item.key, card });
       return null;
     });
@@ -421,7 +421,7 @@ describe("calm home view: the assistant's card", () => {
   it("redraws the assistant's row when the card comes or goes", () => {
     const on = calmHomeListProps(layout({ assistantCard: true }), render);
     const off = calmHomeListProps(layout({ assistantCard: false }), render);
-    const find = (data: ReadonlyArray<ThreadListV2ListItem> | undefined) => {
+    const find = (data: ReadonlyArray<ThreadListRowItem> | undefined) => {
       const item = data?.find((entry) => entry.key === threadKey(assistant));
       if (item === undefined) throw new Error("expected the assistant's row");
       return item;
