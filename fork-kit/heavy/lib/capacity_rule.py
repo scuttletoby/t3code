@@ -339,7 +339,8 @@ def level(rule, facts, previous=None, now_ms=None):
 
 
 def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
-    """capacityDecision: admit one piece of ask['kind'] or not, and why (the same keys as the TypeScript)."""
+    """capacityDecision: admit one piece of ask['kind'] or not, and why (the same keys as the TypeScript; a budget
+    refusal past the growth room adds 'room', for display only: Python's t3-capacity line, not in the twin)."""
     kind = capacity_kind(rule, ask['kind'])
     spec = rule['kinds'][kind]
     cost = cost_of(rule, kind, learned, ask.get('declaredMb'))
@@ -423,8 +424,15 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
         spikes = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
         kept = sum(usual) + sum(spikes[:growths])
-        if cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - kept:
+        room_mb = r['availableMb'] - margin - r['unusedReservedMb'] - kept
+        if cost['mb'] <= room_mb:
             return result(True, 'floor' if group_live < rule['floors'][spec['group']] else 'fits')
+        # Display only (t3-capacity): the room this refusal used and its terms, so a reader sees which one took it
+        # (freeMb above counts every debt in full, which this room does not). No caller decides on it.
+        terms = {'marginMb': margin, 'reservedMb': r['unusedReservedMb'], 'usualMb': sum(usual),
+                 'growthMb': sum(spikes[:growths])}
+        return dict(result(False, why), room={'roomMb': room_mb, 'availableMb': r['availableMb'], **terms,
+                                              'largest': max(terms, key=terms.get)})
     return result(False, why)
 
 
