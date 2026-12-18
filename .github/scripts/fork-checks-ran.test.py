@@ -2,6 +2,11 @@
 """Tests of fork-checks-ran.py: a fake GitHub (in process, and a local HTTP server for the real client), a fake clock,
 throwaway git repositories for the base commit's config. Nothing reaches GitHub. Run: python3 <this>."""
 import http.server, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, unittest, urllib.parse
+from unittest import mock
+
+# git 2.44 added GIT_NO_LAZY_FETCH; older git ignores it and fetches a missing object lazily.
+GIT_LAZY_FETCH_SWITCH = tuple(map(int, re.findall(r'\d+', subprocess.run(['git', 'version'], capture_output=True,
+                                                                          text=True).stdout)[:2])) >= (2, 44)
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -827,6 +832,7 @@ class BaseConfig(unittest.TestCase):
                 self.load(repo, base)
             self.assertIn('cannot read', str(e.exception))
 
+    @unittest.skipUnless(GIT_LAZY_FETCH_SWITCH, 'git < 2.44 has no GIT_NO_LAZY_FETCH (the hosted runners have it)')
     def test_base_commit_is_fetched_when_the_checkout_lacks_it(self):
         origin = os.path.join(self.tmp, 'origin')
         base, head = make_repo(origin, [{fcr.CONFIG_PATH: policies()}, {fcr.CONFIG_PATH: policies(check='Schema')}])
@@ -836,10 +842,14 @@ class BaseConfig(unittest.TestCase):
         os.makedirs(work)
         git(work, 'init', '-q')
         git(work, 'remote', 'add', 'origin', 'file://' + origin)
-        git(work, 'fetch', '-q', '--depth=1', 'origin', head)
-        self.assertNotEqual(subprocess.run(['git', 'cat-file', '-e', base + '^{commit}'], cwd=work,
-                                           capture_output=True).returncode, 0)
-        self.assertEqual(self.load(work, base)['check'], CFG['check'])
+        git(work, 'fetch', '-q', '--depth=1', '--filter=blob:none', 'origin', head)   # partial, as the job's checkout
+        self.assertNotEqual(subprocess.run(['git', 'cat-file', '-e', base + '^{commit}'], cwd=work, capture_output=True,
+                                           env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}).returncode, 0)
+        calls, real = [], subprocess.run
+        with mock.patch.object(fcr.subprocess, 'run', lambda a, **k: calls.append((a, k.get('env') or {})) or real(a, **k)):
+            self.assertEqual(self.load(work, base)['check'], CFG['check'])
+        # The presence check never fetches by itself (a lazy fetch: unbounded, never tried again; #2050): the fetch does.
+        self.assertEqual([(a[1], e.get('GIT_NO_LAZY_FETCH')) for a, e in calls][:2], [('cat-file', '1'), ('fetch', None)])
 
     def test_git_calls_stay_within_the_budget(self):
         # The contract's timeout budget counts GIT_CALLS calls of GIT_TIMEOUT s each (fork-contracts.test.py).
