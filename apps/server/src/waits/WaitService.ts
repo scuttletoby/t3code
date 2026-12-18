@@ -62,10 +62,12 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Latch from "effect/Latch";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { rowsFor } from "../fork/supervise/dryRun.ts";
+import { resolveTarget } from "../pullRequest/pullRequestTarget.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import type { SlotGate, SlotGrant } from "../slots/SlotGate.ts";
 import type { WaitDelivery, WaitDeliveryResult } from "./WaitDelivery.ts";
@@ -406,6 +408,31 @@ export interface WaitAction {
 }
 
 const isPrSpec = Schema.is(WaitPrSpec);
+
+/**
+ * A `pr.url` read the way T3's pull request tools read one (`resolveTarget`): its host, repository
+ * and number. The host comes from the URL, so the thread's project needs no remote. A number or
+ * repository named next to the URL must be the URL's own.
+ */
+const readPrUrl = Effect.fn("WaitService.readPrUrl")(function* (input: WaitForInput) {
+  const pr = input.pr;
+  if (input.kind !== "pr" || pr?.url === undefined) {
+    return { ok: true as const, input, host: undefined };
+  }
+  const resolved = yield* Effect.result(resolveTarget({ url: pr.url }, undefined));
+  if (Result.isFailure(resolved)) {
+    return { ok: false as const, message: "This is not a recognised pull request URL." };
+  }
+  const { host, repository, number } = resolved.success;
+  if (pr.number !== undefined && pr.number !== number) {
+    return { ok: false as const, message: `The URL names #${number}, not #${pr.number}.` };
+  }
+  if (pr.repository !== undefined && pr.repository.toLowerCase() !== repository.toLowerCase()) {
+    return { ok: false as const, message: `The URL names ${repository}, not ${pr.repository}.` };
+  }
+  const { url: _url, ...rest } = pr;
+  return { ok: true as const, input: { ...input, pr: { ...rest, number, repository } }, host };
+});
 
 /**
  * The longest one wait's action may run in a delivery: the delivery sweep holds the sweep lock, so a slow start
@@ -807,8 +834,10 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     }
     const { threadId, projectId, parentThreadId } = request;
     const checks = resolveProjectSettings(settings, projectId).settings.waitChecks;
+    const fromUrl = yield* readPrUrl(request.input);
+    if (!fromUrl.ok) return yield* failure("invalid", fromUrl.message);
     const valid = validateWaitSpec({
-      input: request.input,
+      input: fromUrl.input,
       checks,
       platform,
       accounts: new Set(Object.keys(settings.providerInstances)),
@@ -820,23 +849,30 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     if (narrow !== undefined && valid.target.kind !== "pr") {
       return yield* failure("invalid", "Only a pull request wait can be narrowed to checks.");
     }
+    // A URL's host is stored as a first read's pin, so no remote is needed now or after a restart.
+    const asked: WaitTarget =
+      fromUrl.host !== undefined && valid.target.kind === "pr"
+        ? { kind: "pr", spec: { ...valid.target.spec, host: fromUrl.host } }
+        : valid.target;
     const target: WaitTarget =
-      narrow !== undefined && valid.target.kind === "pr"
+      narrow !== undefined && asked.kind === "pr"
         ? {
             kind: "pr",
             spec: {
-              ...valid.target.spec,
+              ...asked.spec,
               ...(narrow.host === undefined ? {} : { host: narrow.host }),
               checks: [...narrow.checks],
               head: narrow.head,
             },
           }
-        : valid.target;
+        : asked;
     // A narrowed spec the store could not read back (no check, too many, a bad head) is refused, never stored.
     if (target.kind === "pr" && !isPrSpec(target.spec)) {
       return yield* failure(
         "invalid",
-        "A pull request wait narrowed to checks needs 1 to 20 check names and a full head sha.",
+        narrow === undefined
+          ? "The pull request URL's host or repository is too long to store."
+          : "A pull request wait narrowed to checks needs 1 to 20 check names and a full head sha.",
       );
     }
     const judge = judgeOf(target.kind);

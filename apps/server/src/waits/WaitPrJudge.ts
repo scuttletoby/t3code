@@ -37,9 +37,9 @@ const clip = (text: string) =>
  * Without a remote, only when no pin and no project of T3 with that repository gives the host.
  */
 const NO_REMOTE_PREFIX = "This thread's project has no remote on a pull request host T3 knows";
-const NO_REMOTE = `${NO_REMOTE_PREFIX}, so the pull request's host is unknown. Name its repository (owner/repo) if a project in T3 has it as its remote, or wait from a thread whose project's remote is on the pull request's host.`;
+const NO_REMOTE = `${NO_REMOTE_PREFIX}, so the pull request's host is unknown. Name the pull request by its URL (pr.url).`;
 const noProjectWith = (repository: string) =>
-  `${NO_REMOTE_PREFIX}, and no project in T3 has ${repository} as its remote, so the host to read is unknown. Wait from a thread whose project's remote is on the pull request's host, or add a project with that remote to T3.`;
+  `${NO_REMOTE_PREFIX}, and no project in T3 has ${repository} as its remote, so the host to read is unknown. Name the pull request by its URL (pr.url).`;
 const NO_REPOSITORY =
   "T3 cannot tell this project's repository from its remote. Name the pull request's repository.";
 const NO_URL_SHAPE =

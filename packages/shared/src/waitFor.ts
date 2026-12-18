@@ -178,8 +178,17 @@ function validateTarget({
   }
   switch (input.kind) {
     case "pr": {
-      if (input.pr === undefined) return refuse("invalid", 'Kind "pr" needs "pr": {number}.');
+      if (input.pr === undefined) {
+        return refuse("invalid", 'Kind "pr" needs "pr": {url} or {number, repository}.');
+      }
+      // The server reads a URL into host, repository and number before this check.
+      if (input.pr.url !== undefined) {
+        return refuse("not_supported", "This server cannot read a pull request URL here.");
+      }
       const { number, repository, until } = input.pr;
+      if (number === undefined) {
+        return refuse("invalid", 'Kind "pr" needs "pr": {url} or {number, repository}.');
+      }
       if (repository !== undefined && HAS_LINE_BREAK_OR_CONTROL.test(repository)) {
         return refuse("invalid", "The repository must be one line, without control characters.");
       }
