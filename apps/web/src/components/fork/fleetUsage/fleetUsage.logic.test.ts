@@ -8,12 +8,18 @@ import {
   type ForkFleetUsageAnswer,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { collectLimitAccounts, type LimitPresentations } from "@t3tools/shared/usageLimits";
+import {
+  collectLimitAccounts,
+  collectLimitPools,
+  paceRemainingPercent,
+  type LimitPresentations,
+} from "@t3tools/shared/usageLimits";
 import { collectLimitNotices } from "@t3tools/shared/usageLimitsCopy";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import { describe, expect, it } from "vite-plus/test";
 
+import { combinePoolAccounts, withoutCoveredNotices } from "./combinedUsage.logic";
 import {
   asLimitAccounts,
   mergeFleetPresentations,
@@ -137,11 +143,9 @@ describe("mergeFleetPresentations", () => {
     const base = directPresentations();
     expect(mergeFleetPresentations(base, null, NOW)).toEqual({
       presentations: base,
-      notes: new Map(),
     });
     expect(mergeFleetPresentations(base, received({ linked: false }), NOW)).toEqual({
       presentations: base,
-      notes: new Map(),
     });
   });
 
@@ -164,7 +168,7 @@ describe("mergeFleetPresentations", () => {
     };
     const fleet = received({ accounts: [shared, remoteOnly] });
 
-    const { presentations, notes } = mergeFleetPresentations(directPresentations(), fleet, NOW);
+    const { presentations } = mergeFleetPresentations(directPresentations(), fleet, NOW);
     const accounts = collectLimitAccounts(presentations);
     expect(accounts).toHaveLength(2);
 
@@ -184,7 +188,6 @@ describe("mergeFleetPresentations", () => {
         resetCredits: { availableCount: 1, nextCreditId: "credit-1" },
       },
     });
-    expect(notes.get(mergedClaude!.key)).toBe("on Laptop, 3 min ago");
 
     const mergedCodex = accounts.find((a) => a.driver === "codex");
     expect(mergedCodex).toMatchObject({
@@ -192,7 +195,6 @@ describe("mergeFleetPresentations", () => {
       environments: [{ environmentId: laptopId, label: "Laptop" }],
       limits: { windows: claude.windows },
     });
-    expect(notes.get(mergedCodex!.key)).toBe("on Laptop, 4 min ago");
   });
 
   it("respects environment selection, hidden drivers, and drops stale fleet readings past 30 min", () => {
@@ -218,7 +220,6 @@ describe("mergeFleetPresentations", () => {
     const deskAccounts = collectLimitAccounts(deskOnly.presentations);
     expect(deskAccounts).toHaveLength(1);
     expect(deskAccounts[0]?.limits.windows[0]?.usedPercent).toBe(70);
-    expect(deskOnly.notes.get(deskAccounts[0]!.key)).toBe("on Desk, 10 min ago");
 
     // Hidden codex excludes remote-only Codex.
     const hiddenCodex = mergeFleetPresentations(directPresentations(), fleet, NOW, {
@@ -396,7 +397,6 @@ describe("mergeFleetPresentations", () => {
     const skewedFleetWins = mergeFleetPresentations(skewedDirect, fresherFleet, NOW);
     const skewedFleetAccount = collectLimitAccounts(skewedFleetWins.presentations)[0]!;
     expect(skewedFleetAccount.limits.windows[0]?.usedPercent).toBe(20);
-    expect(skewedFleetWins.notes.get(skewedFleetAccount.key)).toBe("on Laptop, 2 min ago");
 
     const olderFleet = received({
       answeredAt: skewedNow,
@@ -413,7 +413,6 @@ describe("mergeFleetPresentations", () => {
     const skewedDirectWins = mergeFleetPresentations(skewedDirect, olderFleet, NOW);
     const skewedDirectAccount = collectLimitAccounts(skewedDirectWins.presentations)[0]!;
     expect(skewedDirectAccount.limits.windows[0]?.usedPercent).toBe(70);
-    expect(skewedDirectWins.notes.get(skewedDirectAccount.key)).toBe("on Desk, 5 min ago");
 
     // Unparseable direct timestamp loses to a valid fresh fleet age.
     const badDirect = directPresentations([
@@ -520,7 +519,6 @@ describe("mergeFleetPresentations", () => {
     });
     const [skewedDirectWinner] = collectLimitAccounts(skewedDirectMerge.presentations);
     expect(skewedDirectWinner?.limits.windows[0]?.usedPercent).toBe(22);
-    expect(skewedDirectMerge.notes.get(skewedDirectWinner!.key)).toBe("on Second, 1 min ago");
     expect(skewedDirectWinner?.limits.resetCredits).toEqual({
       availableCount: 1,
       nextCreditId: "credit-older",
@@ -589,7 +587,7 @@ describe("mergeFleetPresentations", () => {
     });
   });
 
-  it("attaches fleet-only reading notes to the final pooled key and surfaces account-less unknown machines as notices", () => {
+  it("surfaces account-less unknown machines as notices", () => {
     const oldBoxId = EnvironmentId.make("old-box");
     const laptop = { environmentId: laptopId, label: "Laptop" };
     const desk = { environmentId: deskId, label: "Desk" };
@@ -620,8 +618,6 @@ describe("mergeFleetPresentations", () => {
       ],
     });
 
-    // Desk is already earlier in presentations than Laptop (readFrom), so upstream pools Codex
-    // under Desk's synthetic provider key; the reading note must attach to that final key.
     // Old box is also directly connected with an empty hub source: its version reason must still
     // surface instead of being hidden behind the empty hub notice.
     const directWithEmptyHubOnOldBox: LimitPresentations = new Map([
@@ -645,14 +641,9 @@ describe("mergeFleetPresentations", () => {
         },
       ],
     ]);
-    const { presentations, notes } = mergeFleetPresentations(
-      directWithEmptyHubOnOldBox,
-      fleet,
-      NOW,
-    );
+    const { presentations } = mergeFleetPresentations(directWithEmptyHubOnOldBox, fleet, NOW);
     const codex = collectLimitAccounts(presentations).find((a) => a.driver === "codex");
     expect(codex).toBeDefined();
-    expect(notes.get(codex!.key)).toBe("on Laptop, 4 min ago");
 
     const notices = collectLimitNotices(presentations);
     expect(
@@ -684,5 +675,143 @@ describe("asLimitAccounts", () => {
       windows: [],
       unavailable: { message: "Last read 3 h ago on Desk, too old to show." },
     });
+  });
+});
+
+// Fork issue 2099: one bar per window for a provider's accounts, and quiet covered instances.
+describe("combinePoolAccounts", () => {
+  const weekly = (usedPercent: number, resetsInMs: number) => ({
+    id: "seven_day",
+    kind: "weekly" as const,
+    label: "Weekly",
+    usedPercent,
+    resetsAt: new Date(NOW + resetsInMs).toISOString(),
+    windowDurationMins: 7 * 24 * 60,
+  });
+  const claude = (id: string, email: string, window: ReturnType<typeof weekly>) =>
+    makeProvider({
+      instanceId: ProviderInstanceId.make(id),
+      displayName: id,
+      auth: { status: "authenticated", email },
+      usageLimits: { checkedAt: new Date(NOW - MINUTE).toISOString(), windows: [window] },
+    });
+
+  it("shows the summed share left and the next reset that gives capacity back as one bar", () => {
+    const presentations: LimitPresentations = new Map([
+      [
+        EnvironmentId.make("here"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [
+              claude("spent", "a@example.com", weekly(100, 3 * HOUR)),
+              claude("half", "b@example.com", weekly(40, 5 * HOUR)),
+              // Resets first, but an unused account gives nothing back.
+              claude("unused", "c@example.com", weekly(0, HOUR)),
+              makeProvider({
+                instanceId: ProviderInstanceId.make("codex"),
+                driver: ProviderDriverKind.make("codex"),
+                auth: { status: "authenticated", email: "d@example.com" },
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+    const pools = collectLimitPools(collectLimitAccounts(presentations), NOW);
+    const combined = combinePoolAccounts(pools, NOW);
+    const before = pools.find((pool) => pool.driver === "claudeAgent")!.windows[0]!;
+    const claudePool = combined.find((pool) => pool.driver === "claudeAgent")!;
+    const [window] = claudePool.windows;
+
+    expect(claudePool.accounts).toHaveLength(3);
+    expect(window?.columns).toHaveLength(1);
+    expect(window?.remainingPercent).toBe(53);
+    const [member] = window!.members;
+    expect(member?.account.displayName).toBe("unused + spent + half");
+    expect(member?.window).toMatchObject({
+      usedPercent: 47,
+      resetsAt: new Date(NOW + 3 * HOUR).toISOString(),
+    });
+    expect(window?.resets).toEqual([{ member, at: NOW + 3 * HOUR, restoresPercent: 33 }]);
+    expect(member?.refillPercent).toBe(33);
+    expect(paceRemainingPercent(member!.window, NOW)).toBe(before.paceRemainingPercent);
+    // A provider with one account keeps upstream's own bar.
+    expect(combined.find((pool) => pool.driver === "codex")).toBe(
+      pools.find((pool) => pool.driver === "codex"),
+    );
+  });
+});
+
+describe("withoutCoveredNotices", () => {
+  it("warns about an unread instance only when no machine reads its account", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const noSignIn = "T3 could not find this instance's Antigravity sign-in.";
+    const unread = (over: Partial<ServerProvider>) =>
+      makeProvider({
+        auth: { status: "authenticated" },
+        usageLimits: {
+          checkedAt: new Date(NOW).toISOString(),
+          windows: [],
+          unavailable: { reason: "probeFailed", message: noSignIn },
+        },
+        ...over,
+      });
+    const presentations: LimitPresentations = new Map([
+      [
+        EnvironmentId.make("here"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [
+              makeProvider({
+                instanceId: ProviderInstanceId.make("antigravity"),
+                driver: antigravity,
+                displayName: "Antigravity",
+                auth: { status: "authenticated" },
+                usageLimits: {
+                  checkedAt: new Date(NOW).toISOString(),
+                  credentialFingerprint: "fp-1",
+                  windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 10 }],
+                },
+              }),
+              makeProvider({ displayName: "Claude" }),
+            ],
+          },
+        },
+      ],
+      [
+        EnvironmentId.make("mac"),
+        {
+          entry: { target: { label: "Mac" } },
+          serverConfig: {
+            providers: [
+              // No sign-in here, read on Desk: quiet.
+              unread({
+                instanceId: ProviderInstanceId.make("antigravity"),
+                driver: antigravity,
+                displayName: "Antigravity",
+              }),
+              // No machine reads this one.
+              unread({
+                instanceId: ProviderInstanceId.make("antigravity_am"),
+                driver: antigravity,
+                displayName: "Antigravity_AM",
+              }),
+              // Same name as Desk's Claude, but another login: its own notice.
+              unread({
+                displayName: "Claude",
+                auth: { status: "authenticated", email: "other@example.com" },
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+    expect(collectLimitNotices(presentations)).toHaveLength(3);
+    expect(collectLimitNotices(withoutCoveredNotices(presentations))).toEqual([
+      `Mac · Antigravity_AM: ${noSignIn}`,
+      `Mac · Claude: ${noSignIn}`,
+    ]);
   });
 });
