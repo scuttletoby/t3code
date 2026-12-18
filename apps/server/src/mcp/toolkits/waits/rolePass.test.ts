@@ -189,7 +189,7 @@ const call = (args: Record<string, unknown>, caller: ThreadId | null = ORCH) =>
   });
 
 type Answer = {
-  readonly state: "passed" | "already" | "refused";
+  readonly state: "passed" | "marked" | "already" | "refused";
   readonly from: string | null;
   readonly to: string;
   readonly refused: string | null;
@@ -224,6 +224,21 @@ describe("role_pass (calm sidebar CAL6)", () => {
       assert.strictEqual(back.state, "refused");
       assert.match(back.refused ?? "", /not its project's orchestrator/u);
       assert.strictEqual(yield* orchestratorNow, NEXT);
+    }).pipe(Effect.provide(Layer.merge(toolsLayer(), targetsLayer))),
+  );
+
+  it.effect("marks the orchestrator's gardener, and a later pass carries the mark along", () =>
+    Effect.gen(function* () {
+      const marked = answered(yield* call({ threadId: NEXT, role: "gardener" }));
+      assert.strictEqual(marked.state, "marked");
+      const rolesNow = Effect.gen(function* () {
+        return (yield* (yield* ServerSettingsService).getSettings).threadRoles;
+      });
+      assert.deepStrictEqual((yield* rolesNow).gardeners, { [NEXT]: ORCH });
+
+      const passed = answered(yield* call({ threadId: PERSON_PICK }));
+      assert.strictEqual(passed.state, "passed");
+      assert.deepStrictEqual((yield* rolesNow).gardeners, { [NEXT]: PERSON_PICK });
     }).pipe(Effect.provide(Layer.merge(toolsLayer(), targetsLayer))),
   );
 

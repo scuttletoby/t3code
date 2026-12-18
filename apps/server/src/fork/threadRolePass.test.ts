@@ -23,8 +23,9 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import {
   type RolePassThread,
+  roleChangePatch,
+  roleMarkDecision,
   rolePassDecision,
-  rolePassPatch,
   ThreadRolePassSave,
   threadRolePassSaveProblem,
 } from "./threadRolePass.ts";
@@ -155,8 +156,78 @@ describe("role_pass decision", () => {
   });
 
   it("patches only the project's orchestrator entry", () => {
-    assert.deepStrictEqual(rolePassPatch({ projectId: P1, to: id("next") }), {
-      threadRoles: { orchestrators: { [P1]: id("next") } },
+    assert.deepStrictEqual(
+      roleChangePatch(roles(null, { [P1]: "orch" }), {
+        projectId: P1,
+        from: id("orch"),
+        to: id("next"),
+      }),
+      { threadRoles: { orchestrators: { [P1]: id("next") } } },
+    );
+  });
+
+  it("a pass carries the caller's marks to the new holder and drops the dead ones", () => {
+    const current: ThreadRoles = {
+      ...roles(null, { [P1]: "orch" }),
+      subOrchestrators: { [id("sub")]: id("orch"), [id("next")]: id("orch") },
+      gardeners: { [id("gone")]: id("orch") },
+    };
+    assert.deepStrictEqual(
+      roleChangePatch(current, {
+        projectId: P1,
+        from: id("orch"),
+        to: id("next"),
+        drop: [id("gone")],
+      }),
+      {
+        threadRoles: {
+          orchestrators: { [P1]: id("next") },
+          subOrchestrators: { [id("sub")]: id("next"), [id("next")]: null },
+          gardeners: { [id("gone")]: null },
+        },
+      },
+    );
+  });
+});
+
+describe("role_pass marks", () => {
+  const current: ThreadRoles = {
+    ...roles(null, { [P1]: "orch" }),
+    subOrchestrators: { [id("next")]: id("orch") },
+    gardeners: { [id("old-gardener")]: id("orch") },
+  };
+  const mark = (target: RolePassThread | null, role: "subOrchestrator" | "gardener" | "none") =>
+    roleMarkDecision(current, ORCH, target?.id ?? id("gone"), target, role);
+
+  it("marks a gardener in place of the old one, and the thread loses its other mark", () => {
+    const decision = mark(NEXT, "gardener");
+    assert.strictEqual(decision.type, "mark");
+    if (decision.type !== "mark") return;
+    assert.deepStrictEqual(roleChangePatch(current, decision), {
+      threadRoles: {
+        subOrchestrators: { [id("next")]: null },
+        gardeners: { [id("next")]: id("orch"), [id("old-gardener")]: null },
+      },
+    });
+    assert.strictEqual(mark(NEXT, "subOrchestrator").type, "already");
+  });
+
+  it("refuses a caller that is not the orchestrator, itself, and a thread that cannot hold a role", () => {
+    assert.match(
+      reasonOf(roleMarkDecision(current, NEXT, id("orch"), ORCH, "gardener")),
+      /not its project's orchestrator/u,
+    );
+    assert.match(reasonOf(mark(ORCH, "gardener")), /cannot also work under itself/u);
+    assert.match(reasonOf(mark(thread("x", { archived: true }), "gardener")), /archived/u);
+    assert.match(reasonOf(mark(null, "subOrchestrator")), /does not exist/u);
+  });
+
+  it("clears a mark without reading the thread, so a deleted gardener's mark can go", () => {
+    const decision = roleMarkDecision(current, ORCH, id("old-gardener"), null, "none");
+    assert.strictEqual(decision.type, "mark");
+    if (decision.type !== "mark") return;
+    assert.deepStrictEqual(roleChangePatch(current, decision), {
+      threadRoles: { gardeners: { [id("old-gardener")]: null } },
     });
   });
 });
@@ -312,7 +383,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const service = yield* ServerSettingsModule.ServerSettingsService;
         yield* service.getSettings;
         return yield* service
-          .updateSettings(rolePassPatch(PASS))
+          .updateSettings(roleChangePatch(roles(null, { [P1]: "orch" }), PASS))
           .pipe(Effect.provideService(ThreadRolePassSave, PASS));
       });
 

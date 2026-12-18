@@ -1,7 +1,8 @@
 /**
- * Fork: an agent's tool does not settle or archive a thread that holds the orchestrator role or
- * still has open children (delegated tasks not finished). The owner's client and the server's own
- * work may: the backstop (modelPolicyBackstop.ts) asks only for an agent's call.
+ * Fork: an agent's tool does not settle or archive a thread that holds the orchestrator role, works
+ * under it (a sub-orchestrator or the gardener, fork issue 2098), or still has open children
+ * (delegated tasks not finished). The owner's client and the server's own work may: the backstop
+ * (modelPolicyBackstop.ts) asks only for an agent's call.
  */
 import type {
   OrchestrationV2ServerCommand,
@@ -36,7 +37,8 @@ export interface SettleTarget {
 
 const holdsOrchestratorRole = (roles: ThreadRoles, threadId: string): boolean =>
   Object.values(roles.orchestrators).includes(threadId as never) ||
-  Object.hasOwn(roles.subOrchestrators ?? {}, threadId);
+  Object.hasOwn(roles.subOrchestrators ?? {}, threadId) ||
+  Object.hasOwn(roles.gardeners ?? {}, threadId);
 
 /**
  * Why an agent's `command` must be refused, or `undefined`. A command that changes nothing (settling

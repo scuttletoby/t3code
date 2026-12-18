@@ -9,10 +9,11 @@ import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import { threadRole } from "@t3tools/client-runtime/state/thread-roles";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 
 import { useClientSettings } from "../../../hooks/useSettings";
 import { useNowMinute } from "../../../hooks/useNowMinute";
+import { deriveProviderInstanceEntries } from "../../../providerInstances";
 import { useEnvironmentProviders } from "../../../state/environments";
 import { useQuietThreadProjection, useThreadShell, useThreadShells } from "../../../state/entities";
 import { ThreadDetailsSection } from "../../chat/ThreadDetailsSection";
@@ -20,6 +21,7 @@ import { ThreadRelationshipIcon } from "../../chat/ThreadRelationshipIcon";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
 import { resolveThreadDetailsVisibility } from "../../chat/threadDetailsItems";
 import { forkThreadRolesAtom } from "../calmSidebar/threadRolesAtom";
+import { ForkLineagePinnedRows, useForkLineagePins } from "../lineagePins/ForkLineagePins";
 import { isKnownDriver } from "../remoteChild/ForkRemoteChildLook";
 import { remoteChildDriver } from "../remoteChild/remoteChildLook.logic";
 import { capacityLine, machineCapacity } from "../workPanel/capacity.logic";
@@ -68,6 +70,8 @@ function FleetActivityBody(props: {
   const roles = useAtomValue(forkThreadRolesAtom);
   const fleet = useAtomValue(forkFleetAtom);
   const providers = useEnvironmentProviders();
+  const pins = useForkLineagePins(props.environmentId, props.threadId);
+  const navigate = useNavigate();
   const records =
     useQuietThreadProjection(scopeThreadRef(props.environmentId, props.threadId))?.projection
       ?.subagents ?? [];
@@ -113,7 +117,19 @@ function FleetActivityBody(props: {
       title="Fleet activity"
       data-fork-fleet-activity
     >
-      <FleetActivityList view={view} capacities={capacities} now={now} />
+      {/* The same pinned rows as the Lineage list this view replaces (fork issue 2098). */}
+      <ForkLineagePinnedRows
+        pins={pins}
+        providers={providers.get(props.environmentId)}
+        providerEntries={deriveProviderInstanceEntries(providers.get(props.environmentId) ?? [])}
+        onOpen={(threadId) =>
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: { environmentId: props.environmentId, threadId },
+          })
+        }
+      />
+      <FleetActivityList view={view} capacities={capacities} now={now} pinned={pins.length > 0} />
     </ThreadDetailsSection>
   );
 }
@@ -135,12 +151,14 @@ function FleetActivityList(props: {
   readonly view: FleetActivityView;
   readonly capacities: ReadonlyMap<EnvironmentId, ReturnType<typeof capacityLine>>;
   readonly now: number;
+  /** The sub-orchestrators and gardener already show as pinned rows above: no second link. */
+  readonly pinned: boolean;
 }) {
   const { view, now } = props;
   return (
     <div className="flex flex-col gap-1 px-2.5 text-xs">
       <p data-testid="fork-fleet-activity-counts">{fleetCountsText(view)}</p>
-      {view.subOrchestrators.length > 0 ? (
+      {view.subOrchestrators.length > 0 && !props.pinned ? (
         <ul className="flex flex-col gap-0.5" aria-label="Sub-orchestrators">
           {view.subOrchestrators.map((sub) => (
             <li key={`${sub.environmentId}/${sub.threadId}`} className="flex min-w-0 gap-1.5">
@@ -156,7 +174,7 @@ function FleetActivityList(props: {
         <div className="flex min-w-0 flex-col" data-testid="fork-fleet-activity-gardener">
           <span className="flex min-w-0 gap-1.5">
             <span className="shrink-0 text-muted-foreground">Gardener</span>
-            <ThreadLink thread={view.gardener} />
+            {props.pinned ? null : <ThreadLink thread={view.gardener} />}
             {view.gardener.name !== null ? (
               <span className="shrink-0 text-muted-foreground">{view.gardener.name}</span>
             ) : null}

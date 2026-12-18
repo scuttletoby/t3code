@@ -146,18 +146,22 @@ it.effect("refuses an agent settling its own thread while it is its project's or
   }),
 );
 
-it.effect("refuses an agent settling its own thread while it is a sub-orchestrator", () =>
-  Effect.gen(function* () {
-    const { result, settled } = yield* settle({
-      orchestrators: { [PROJECT]: OTHER },
-      subOrchestrators: { [OWN]: OTHER },
-    });
-    expect(declaredFailure(result)).toMatchObject({
-      code: "invalid_request",
-      message: refusalMessage("subOrchestrator"),
-    });
-    expect(settled).toEqual([]);
-  }),
+it.effect(
+  "refuses an agent settling its own thread while it is a sub-orchestrator or gardener",
+  () =>
+    Effect.gen(function* () {
+      for (const role of ["subOrchestrator", "gardener"] as const) {
+        const { result, settled } = yield* settle({
+          orchestrators: { [PROJECT]: OTHER },
+          [role === "gardener" ? "gardeners" : "subOrchestrators"]: { [OWN]: OTHER },
+        });
+        expect(declaredFailure(result)).toMatchObject({
+          code: "invalid_request",
+          message: refusalMessage(role),
+        });
+        expect(settled).toEqual([]);
+      }
+    }),
 );
 
 it.effect(

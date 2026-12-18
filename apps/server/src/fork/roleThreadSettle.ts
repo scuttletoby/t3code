@@ -20,17 +20,19 @@ import * as ServerSettings from "../serverSettings.ts";
 export type SettledThread = ThreadRoleSubject & { readonly id: ThreadId };
 
 /** A role a thread can hold by `threadRoles`. */
-type HeldRole = "assistant" | "orchestrator" | "subOrchestrator";
+type HeldRole = "assistant" | "orchestrator" | "subOrchestrator" | "gardener";
 
 const ROLE_NAMES: Record<HeldRole, string> = {
   assistant: "assistant",
   orchestrator: "project orchestrator",
   subOrchestrator: "sub-orchestrator",
+  gardener: "gardener",
 };
 
 /**
  * The role `thread` holds now by `roles`, or `null`: a pointer whose thread fails the rule gives
- * none. Reads every role field `ThreadRoles` has (assistant, orchestrators, subOrchestrators), as
+ * none. Reads every role field `ThreadRoles` has (assistant, orchestrators, subOrchestrators,
+ * gardeners), as
  * the client's `threadRole` does; a key this server does not know (a newer server's role) is not read.
  */
 function heldRole(roles: ThreadRoles, thread: SettledThread): HeldRole | null {
@@ -43,15 +45,13 @@ function heldRole(roles: ThreadRoles, thread: SettledThread): HeldRole | null {
       threadId === thread.id && threadRoleProblem(thread, projectId) === null,
   );
   if (holdsOrchestrator) return "orchestrator";
-  // A sub-orchestrator holds its role only while its orchestrator is its own project's orchestrator.
-  const leader = roles.subOrchestrators?.[thread.id];
-  if (
+  // A sub-orchestrator or gardener holds its role only while its orchestrator is its own project's orchestrator.
+  const ledBy = (leader: string | undefined) =>
     leader !== undefined &&
     roles.orchestrators[thread.projectId as keyof ThreadRoles["orchestrators"]] === leader &&
-    threadRoleProblem(thread, thread.projectId) === null
-  ) {
-    return "subOrchestrator";
-  }
+    threadRoleProblem(thread, thread.projectId) === null;
+  if (ledBy(roles.subOrchestrators?.[thread.id])) return "subOrchestrator";
+  if (ledBy(roles.gardeners?.[thread.id])) return "gardener";
   return null;
 }
 

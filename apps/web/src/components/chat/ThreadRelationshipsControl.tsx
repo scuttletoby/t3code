@@ -82,6 +82,7 @@ import {
   useEnvironmentProvidersIgnoringCheckedAt,
 } from "../../state/environments";
 import * as ForkRemoteChild from "../fork/remoteChild/ForkRemoteChildLook"; // Fork (remote child look)
+import * as ForkLineagePins from "../fork/lineagePins/ForkLineagePins"; // Fork (lineage pins)
 import { serverEnvironment } from "../../state/server";
 import {
   applyProviderInstanceSettings,
@@ -569,6 +570,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
   const archived = useArchivedThreadSnapshots([props.environmentId]);
+  const forkPins = ForkLineagePins.useForkLineagePins(props.environmentId, props.threadId); // Fork (lineage pins)
   const archivedShells = archived.snapshots.find(
     (entry) => entry.environmentId === props.environmentId,
   )?.snapshot.threads;
@@ -693,6 +695,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   })
     // The graph rebuilds missing parents from lineage, so filter the rows it returns.
     .filter((row) => !isHiddenRelation(row.threadId) && !isHiddenUnloadedRelation(row))
+    .filter((row) => !forkPins.some((pin) => pin.thread.id === row.threadId)) // Fork (lineage pins)
     .map((row) => {
       const agent =
         row.edge.kind === "subagent" && !isParentThreadRelationship(row.edge, props.threadId)
@@ -832,7 +835,8 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
 
   const lineageVisible =
     props.showLineage &&
-    (related.length > 0 ||
+    (forkPins.length > 0 || // Fork (lineage pins)
+      related.length > 0 ||
       active.length > 0 ||
       previous.length > 0 ||
       runningCount > 0 ||
@@ -1242,6 +1246,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
           }
           // A lone "Previous agents" row names itself; the heading returns for status or actions.
           showHeading={
+            forkPins.length > 0 || // Fork (lineage pins)
             hasSubagents ||
             runningCount > 0 ||
             canDetach ||
@@ -1300,6 +1305,12 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
             ) : null
           }
         >
+          <ForkLineagePins.ForkLineagePinnedRows
+            pins={forkPins}
+            providers={providers}
+            providerEntries={providerEntries}
+            onOpen={openThread}
+          />
           {delegatedFrom === undefined ? null : (
             <ThreadLineageRowList hiddenCount={0} onShowMore={() => {}}>
               <DelegatedFromRow
