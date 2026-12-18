@@ -5,7 +5,9 @@ with each "why" filled in plans to nothing, a refused read stops the run with no
 created when missing, kept when it differs unless --update-labels, never made twice. `project`: the starter files, the
 offered secret scan (every push, a required check), the local copy it replaces (a real gitleaks run, never a mention),
 an old pin refused while the index names secretScan, pin updates that keep keys they do not know and move the
-pinFiles references, and `check` naming each file whose pin disagrees with the index.
+pinFiles references, and `check` naming each file whose pin disagrees with the index. PinRelease: a hold keeps the pin
+through its end date (also over a half-done --write), extra pin configs and workflow sha lines move with the pin, the
+pin PR's labels, and `pin --json`.
 
   python3 -I -B fork-kit/adopt/tests/adopt.test.py
 """
@@ -1053,6 +1055,225 @@ class ProjectTests(unittest.TestCase):
 
         latest, versions = project.find_upgrade(gh, self.index['forkCi'])
         self.assertEqual((latest['tag'], latest['sha'], versions), ('ci/v4', good, 2))
+
+
+
+class PinRelease(unittest.TestCase):
+    """What a machine-side timer needs to move every project's pin on each release: a hold with an end date, extra
+    JSON pin files (pinConfigs), workflow lines that hold the sha outside a `uses:` step, labels on the pin PR and one
+    JSON line to read the result from. The fake fork has ci/v2 (the index's pin) and ci/v4."""
+    OLD = {'repo': 'owner/fork', 'tag': 'ci/v2', 'sha': 'a' * 40}
+    NEW = {'repo': 'owner/fork', 'tag': 'ci/v4', 'sha': 'b' * 40}
+    HOLD = {'until': '2026-12-31', 'why': 'waiting for the merge queue rework'}
+    CONVEYOR = '.github/fork-ci-conveyor.json'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.index = {'version': 1, 'repository': R, 'workflow': '.github/workflows/ci.yml', 'forkCi': dict(self.OLD)}
+        self.calls = []
+        self.prs = []
+
+    def gh(self, *args):
+        self.calls.append(args)
+        out = ''
+        if args[0] == 'api':
+            path = next(x for x in args if x.startswith('repos/'))
+            if '/matching-refs/' in path:
+                out = '"refs/tags/ci/v2"\n"refs/tags/ci/v4"\n'
+            elif '/git/ref/tags/' in path:
+                sha = {'ci/v2': self.OLD['sha'], 'ci/v4': self.NEW['sha']}[path.split('/git/ref/tags/')[1]]
+                out = json.dumps({'object': {'type': 'commit', 'sha': sha}})
+            elif '/compare/' in path:
+                out = json.dumps({'status': 'ahead'})
+            elif '/contents/' in path:
+                out = json.dumps({'type': 'file', 'sha': 'd' * 40})
+            else:
+                self.assertEqual(path, f'repos/{R}')
+                out = json.dumps({'default_branch': 'main'})
+        elif args[:2] == ('pr', 'list'):
+            out = json.dumps(self.prs)
+        elif args[:2] == ('pr', 'create'):
+            out = f'https://github.com/{R}/pull/7\n'
+        else:
+            self.assertEqual(args[:2], ('pr', 'edit'))
+        return subprocess.CompletedProcess(args, 0, out, '')
+
+    def write_index(self, **fork_ci):
+        index = {**self.index, 'forkCi': {**self.index['forkCi'], **fork_ci}}
+        project.write_files(self.root, {project.INDEX: project.file_text(index)})
+        return index
+
+    def main(self, *argv, today='2026-12-18'):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(project, 'today', return_value=project.date.fromisoformat(today)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = project.main([*argv, '--root', str(self.root)], gh=self.gh)
+        return code, out.getvalue() + err.getvalue()
+
+    def pin_json(self, *argv, **kwargs):
+        code, out = self.main('pin', '--json', *argv, **kwargs)
+        return code, json.loads(out.splitlines()[-1]), out
+
+    def fake_git(self):
+        def git(_root, *args):
+            outputs = {('remote', 'get-url', 'origin'): f'https://github.com/{R}\n',
+                       ('rev-parse', 'HEAD'): 'base\n', ('rev-parse', 'FETCH_HEAD'): 'base\n'}
+            return subprocess.CompletedProcess(args, 0, outputs.get(args, ''), '')
+        return patch.object(project, 'git', git)
+
+    def test_the_index_refuses_a_hold_without_an_end_date_and_malformed_new_keys(self):
+        index = project.parse_index({**self.index, 'pinConfigs': [self.CONVEYOR],
+                                     'forkCi': {**self.OLD, 'hold': self.HOLD, 'bumpLabels': ['fast-lane']}})
+        self.assertEqual(index['forkCi']['hold'], self.HOLD)
+        for hold, refusal in (({'why': 'later'}, 'needs until'),
+                              ({'until': '2027-02-30', 'why': 'x'}, 'must be a date'),
+                              ({'until': '27-01-01', 'why': 'x'}, 'must be a date'),
+                              ({'until': 20270101, 'why': 'x'}, 'must be a date'),
+                              ({'until': '2027-01-01', 'why': ' '}, 'why'),
+                              ({'until': '2027-01-01'}, "missing 'why'"),
+                              ({'until': '2027-01-01', 'why': 'x', 'by': 'me'}, "unknown key 'by'"),
+                              ('2027-01-01', 'must be an object')):
+            with self.subTest(hold), self.assertRaisesRegex(adopt.TemplateError, refusal):
+                project.parse_index({**self.index, 'forkCi': {**self.OLD, 'hold': hold}})
+        for labels in ('fast-lane', [''], ['a', 'a'], ['a' * 51], ['a\n']):
+            with self.subTest(labels), self.assertRaisesRegex(adopt.TemplateError, 'bumpLabels'):
+                project.parse_index({**self.index, 'forkCi': {**self.OLD, 'bumpLabels': labels}})
+        for configs in ([project.INDEX], [project.PIN_FILE], ['.github/Workflows/x.json'], ['a.json', 'a.json'],
+                        ['../a.json'], 'a.json'):
+            with self.subTest(configs), self.assertRaisesRegex(adopt.TemplateError, 'pinConfigs|project-relative'):
+                project.parse_index({**self.index, 'pinConfigs': configs})
+        with self.assertRaisesRegex(adopt.TemplateError, 'pinFiles'):   # one file, one rule
+            project.parse_index({**self.index, 'pinConfigs': [self.CONVEYOR], 'pinFiles': [self.CONVEYOR]})
+
+    def test_a_hold_keeps_the_pin_through_its_end_date_then_the_update_keeps_the_hold(self):
+        project.git(self.root, 'init')
+        self.write_index(hold=self.HOLD)
+        before = (self.root / project.INDEX).read_text()
+        code, result, out = self.pin_json(today='2026-12-31')
+        self.assertEqual((code, result), (0, {'status': 'held', 'from': 'ci/v2', 'to': None, 'pr': None,
+                                              'hold': self.HOLD}))
+        self.assertIn('held until 2026-12-31: waiting for the merge queue rework', out)
+        self.assertEqual(self.main('pin', '--write', today='2026-12-31')[0], 0)
+        # Nothing read from GitHub, nothing changed.
+        self.assertEqual(((self.root / project.INDEX).read_text(), self.calls), (before, []))
+        code, result, out = self.pin_json(today='2027-01-01')
+        self.assertEqual((code, result['status'], result['to']), (2, 'planned', 'ci/v4'))
+        self.assertIn('ran out', out)
+        self.assertEqual(self.main('pin', '--write', today='2027-01-01')[0], 0)
+        self.assertEqual(project.load_json(self.root / project.INDEX)['forkCi'], {**self.NEW, 'hold': self.HOLD})
+        code, result, out = self.pin_json(today='2027-01-01')   # a run after the update: current, hold still there
+        self.assertEqual((code, result), (0, {'status': 'current', 'from': 'ci/v4', 'to': 'ci/v4', 'pr': None,
+                                              'hold': self.HOLD}))
+        self.assertIn('Current: ci/v4', out)
+
+    def test_an_interrupted_write_waits_out_a_hold_added_meanwhile_then_finishes_the_same_release(self):
+        project.git(self.root, 'init')
+        self.write_index()
+        project.write_files(self.root, {project.PIN_FILE: project.file_text({**self.OLD, 'files': {}})})
+        write = project.write_files
+
+        def interrupted(root, files, **kwargs):
+            if project.INDEX in files:
+                write(root, {name: value for name, value in files.items() if name != project.INDEX})
+                raise OSError('interrupted before updating the index')
+            write(root, files, **kwargs)
+        with patch.object(project, 'write_files', side_effect=interrupted):
+            self.assertEqual(self.main('pin', '--write')[0], 1)
+        state = self.root / '.git/fork-adopt-pin.json'
+        self.assertTrue(state.exists())
+        self.write_index(hold=self.HOLD)
+        code, out = self.main('pin', '--write', today='2026-12-31')
+        self.assertEqual(code, 0, out)
+        self.assertIn('held until', out)
+        self.assertTrue(state.exists())   # kept for the run after the hold
+        self.assertEqual(project.load_json(self.root / project.INDEX)['forkCi']['tag'], 'ci/v2')
+        self.calls.clear()
+        self.assertEqual(self.main('pin', '--write', today='2027-01-01')[0], 0)
+        self.assertNotIn('matching-refs', ' '.join(map(str, self.calls)))   # the pending release, not a new lookup
+        self.assertEqual(project.load_json(self.root / project.INDEX)['forkCi'], {**self.NEW, 'hold': self.HOLD})
+        self.assertFalse(state.exists())
+
+    def test_pin_configs_move_like_the_pin_file_and_a_missing_one_is_named(self):
+        index = project.parse_index({**self.index, 'pinConfigs': [self.CONVEYOR]})
+        for name in (project.PIN_FILE, self.CONVEYOR):
+            project.write_files(self.root, {name: project.file_text({**self.OLD,
+                                                                      'files': {'pr-queue/config.py': 'c' * 40}})})
+        updates = project.upgrade_files(self.root, index, self.NEW, self.gh)
+        for name in (project.PIN_FILE, self.CONVEYOR):
+            self.assertEqual(json.loads(updates[name]), {**self.NEW, 'files': {'pr-queue/config.py': 'd' * 40}})
+        self.assertIn(f'contents/fork-ci/actions/pr-queue/config.py?ref={"b" * 40}', ' '.join(map(str, self.calls)))
+        project.write_files(self.root, updates)   # a run after a partial write moves nothing twice
+        self.assertEqual(set(project.upgrade_files(self.root, index, self.NEW, self.gh)), {project.INDEX})
+        self.assertEqual(self.main('check')[0], 0)
+        stale = {**self.OLD, 'tag': 'ci/v1', 'sha': 'f' * 40}
+        project.write_files(self.root, {self.CONVEYOR: project.file_text({**stale, 'files': {}})})
+        code, out = self.main('check')
+        self.assertEqual(code, 1)
+        self.assertIn(f'{self.CONVEYOR} has ci/v1, the project index has ci/v4', out)
+        with self.assertRaisesRegex(adopt.TemplateError, f'{self.CONVEYOR} disagrees'):
+            project.upgrade_files(self.root, {**index, 'forkCi': self.NEW}, {**self.NEW, 'tag': 'ci/v5'}, self.gh)
+        (self.root / self.CONVEYOR).unlink()
+        code, out = self.main('check')
+        self.assertEqual(code, 1)
+        self.assertIn(f'pinConfigs: {self.CONVEYOR} does not exist', out)
+        with self.assertRaisesRegex(adopt.TemplateError, f'pinConfigs: {self.CONVEYOR} does not exist'):
+            project.upgrade_files(self.root, index, self.NEW, self.gh)
+
+    def test_a_workflow_line_moves_with_its_tag_comment_and_check_names_a_stale_one(self):
+        old, new = self.OLD['sha'], self.NEW['sha']
+        name = '.github/workflows/mutation.yml'
+        text = (f'      KIT_TREE: "{old}:fork-kit/schedule-kick"   # ci/v2 on the fork\'s ci-release\n'
+                f'      OTHER: "{old}"   # ci/v20 is another release\n'   # the old sha beside another tag: left
+                f'      PLAIN: "{old}"\n'                                 # no tag comment: left
+                f'      - uses: owner/fork/fork-ci/actions/nightly-lock@{old} # ci/v2\n')
+        project.write_files(self.root, {name: text})
+        moved = (f'      KIT_TREE: "{new}:fork-kit/schedule-kick"   # ci/v4 on the fork\'s ci-release\n'
+                 f'      OTHER: "{old}"   # ci/v20 is another release\n      PLAIN: "{old}"\n'
+                 f'      - uses: owner/fork/fork-ci/actions/nightly-lock@{new} # ci/v4\n')
+        self.assertEqual(project.upgrade_files(self.root, self.index, self.NEW, None)[name], moved)
+        project.write_files(self.root, {name: moved})   # a rerun after a partial write leaves the file as it is
+        self.assertNotIn(name, project.upgrade_files(self.root, self.index, self.NEW, None))
+        self.write_index(**self.NEW)
+        code, out = self.main('check')
+        self.assertEqual(code, 1)
+        self.assertEqual(sorted(out.splitlines()), sorted([
+            f'adopt: {name} has {old}, the project index has {new}',
+            f'adopt: {name} has ci/v20, the project index has ci/v4']))
+
+    def test_open_pr_labels_a_new_pr_and_adds_only_missing_labels_to_one_a_run_before_opened(self):
+        index = project.parse_index({**self.index, 'forkCi': {**self.OLD, 'bumpLabels': ['fast-lane', 'fork-ci']}})
+        files = {project.INDEX: 'planned index\n'}
+        with self.fake_git(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(project.open_pin_pr(self.root, index, 'ci/v4', files, self.gh),
+                             ('opened', f'https://github.com/{R}/pull/7'))
+            create = self.calls[-1]
+            self.assertEqual(create[:2], ('pr', 'create'))
+            self.assertEqual(create[-4:], ('--label', 'fast-lane', '--label', 'fork-ci'))
+            url = f'https://github.com/{R}/pull/7'
+            self.prs = [{'url': url, 'isCrossRepository': False, 'labels': [{'name': 'fast-lane'}]}]
+            self.calls.clear()
+            self.assertEqual(project.open_pin_pr(self.root, index, 'ci/v4', files, self.gh), ('exists', url))
+            self.assertEqual(self.calls[-1], ('pr', 'edit', url, '--repo', R, '--add-label', 'fork-ci'))
+            self.prs[0]['labels'].append({'name': 'fork-ci'})
+            self.calls.clear()
+            self.assertEqual(project.open_pin_pr(self.root, index, 'ci/v4', files, self.gh), ('exists', url))
+            self.assertNotIn('edit', [args[1] for args in self.calls if args[0] == 'pr'])
+
+    def test_open_pr_reports_json_and_runs_for_the_owning_service_when_not_scheduled(self):
+        self.write_index(**self.NEW)   # an old index: none of the new keys
+        code, result, out = self.pin_json('--open-pr')
+        self.assertEqual((code, result), (0, {'status': 'current', 'from': 'ci/v4', 'to': 'ci/v4', 'pr': None,
+                                              'hold': None}))
+        self.assertIn('Current: ci/v4', out)
+        self.write_index(scheduled=False)
+        self.assertEqual(self.pin_json('--open-pr')[1]['status'], 'disabled')
+        with self.fake_git():
+            code, result, _ = self.pin_json('--open-pr', '--service')
+        self.assertEqual((code, result), (0, {'status': 'opened', 'from': 'ci/v2', 'to': 'ci/v4',
+                                              'pr': f'https://github.com/{R}/pull/7', 'hold': None}))
+        self.assertEqual(self.main('pin', '--write', '--json')[0], 1)   # --json is for plan and --open-pr
 
 
 if __name__ == '__main__':
