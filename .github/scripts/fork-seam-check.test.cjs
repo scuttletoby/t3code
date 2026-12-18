@@ -4423,10 +4423,11 @@ test("this repository names upstream in one place, its follow config, as a GitHu
   assert.match(named.url, /^https:\/\/github\.com\/[^\s/]+\/[^\s/]+\.git$/);
 });
 
-// fork-checks counts from upstream (main's tip with its full history), and only Fork tests daily runs it (owner
-// 12-18: a pull request blocks only on build, the tests of the changed code and the secret scan). Fork tests' runs
-// check out two commits, so they run no seam check at all: no --no-upstream copy of it on a pull request.
-test("only the daily fork-checks run checks fork lines, counted from upstream on main's full history", () => {
+// fork-checks counts from upstream (main's tip with its full history) when Fork tests daily calls it, and checks
+// another author's pull request (owner 12-18: the owner's own pull request blocks only on build, the tests of the
+// changed code and the secret scan). Fork tests' runs check out two commits, so their one seam step is the
+// --no-upstream form (fork-contracts.test.py pr-checks-nightly: another author's pull request only).
+test("fork-checks checks fork lines counted from upstream on main's full history; Fork tests only the --no-upstream form", () => {
   const read = (file) => fs.readFileSync(path.join(REPO_ROOT, ".github/workflows", file), "utf8");
   const runs = (text) => text.split("\n").filter((line) => line.includes("fork-seam-check.cjs "));
   const checksFile = read("fork-checks.yml");
@@ -4439,7 +4440,9 @@ test("only the daily fork-checks run checks fork lines, counted from upstream on
     .filter((line) => /fetch .*origin "\$HEAD_SHA"$/.test(line));
   assert.equal(tipFetch.length, 1);
   assert.doesNotMatch(tipFetch[0], /--depth/);
-  assert.deepEqual(runs(read("fork-tests.yml")), []);
+  assert.deepEqual(runs(read("fork-tests.yml")), [
+    "        run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD",
+  ]);
   // Fork tests daily calls it.
   assert.match(
     read("fork-tests-daily.yml"),

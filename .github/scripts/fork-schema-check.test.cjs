@@ -594,12 +594,16 @@ function runScripts(workflow) {
   return scripts;
 }
 
-// Since owner 12-18 the check job checks no pull request: on pull_request_target only outside_pr runs, and it checks
-// nothing out, gets no token and fails. Every other job skips on that event (its if: ends with SKIPS_PR) and runs only
-// when Fork tests daily calls the file on main (workflow_call: the caller's schedule or dispatch event and main's sha),
-// so its token and its checkout of github.sha never meet pull request code. fork-contracts.test.py (checks-daily)
-// evaluates the if: expressions; this pins the text.
-const SKIPS_PR = "&& (github.event_name != 'pull_request_target') }}";
+// Since owner 12-18 the check job checks none of the owner's own pull requests: every job but outside_pr skips on
+// their pull_request_target events (its if: ends with SKIPS_PR) and runs on another author's own-branch pull request
+// and when Fork tests daily calls the file on main (workflow_call: the caller's schedule or dispatch event and main's
+// sha). outside_pr checks nothing out, gets no token and fails. The check job checks out only github.sha (the default
+// branch: its scripts) and reads a pull request's commits as git objects, so its token never meets pull request code.
+// fork-contracts.test.py (checks-daily, light-owner) evaluates the if: expressions; this pins the text.
+const SKIPS_PR =
+  "&& (github.event_name != 'pull_request_target' || !(github.event.pull_request.author_association == 'OWNER' || " +
+  "(startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && " +
+  "endsWith(github.event.pull_request.user.login, '-agents[bot]')))) }}";
 const OUTSIDE_RUN = [
   'echo "::error::outside PR: not tested here; a maintainer must review"',
   "exit 1",
@@ -640,23 +644,30 @@ function prCodeProblems(workflow) {
     } else {
       expect(
         (job.match(/^ {4}if: (.*)$/m)?.[1] ?? "").endsWith(SKIPS_PR),
-        `${name} runs on pull_request_target`,
+        `${name} runs on the owner's pull_request_target events`,
       );
     }
   }
   const banned = /actions\/checkout|\bref:|secrets\./.exec(code);
   expect(!banned, `uses ${banned?.[0]}`);
-  // The only checkout is of the commit the run checks: github.sha, main's tip when Fork tests daily calls it.
+  // The only checkout is of github.sha (the range step's HEAD_SHA): main's tip when Fork tests daily calls it, the
+  // default branch on a pull request (its scripts; the pull request's commits are only diffed).
   const checkouts = code.match(/git (checkout|switch|worktree|reset|read-tree)\b.*/g) ?? [];
   expect(
-    checkouts.length === 1 && checkouts[0] === 'git checkout -q --detach "$HEAD_SHA"',
+    checkouts.length > 0 && checkouts.every((c) => c === 'git checkout -q --detach "$HEAD_SHA"'),
     `checks out ${checkouts.join(", ")}`,
   );
-  for (const key of ["DEFAULT_SHA", "HEAD_SHA"]) {
-    const lines = code.match(new RegExp(`${key}:.*`, "g")) ?? [];
+  const range = /^ {6}- name: [^\n]*\n {8}id: range\n(?: {8}(?!run:).*\n)*/m.exec(code)?.[0] ?? "";
+  expect(/^ {10}HEAD_SHA: \$\{\{ github\.sha \}\}$/m.test(range), "the range step's HEAD_SHA is not github.sha");
+  const allowed = {
+    DEFAULT_SHA: ["${{ github.sha }}"],
+    HEAD_SHA: ["${{ github.sha }}", "${{ steps.range.outputs.head }}"],
+  };
+  for (const [key, values] of Object.entries(allowed)) {
+    const lines = code.match(new RegExp(`(?<![\\w])${key}:.*`, "g")) ?? [];
     expect(
-      lines.length > 0 && lines.every((line) => line === `${key}: \${{ github.sha }}`),
-      `${key} is not github.sha`,
+      lines.length > 0 && lines.every((line) => values.some((v) => line === `${key}: ${v}`)),
+      `${key} is not github.sha or the range's head`,
     );
   }
   // Event values reach the shell only through env, never pasted into a script.
@@ -673,7 +684,7 @@ function prCodeProblems(workflow) {
   return problems;
 }
 
-test("no pull request runs the check job, and the workflow never runs pull request code or hands it a token", () => {
+test("the owner's pull requests skip the check job, and the workflow never runs pull request code or hands it a token", () => {
   assert.deepEqual(prCodeProblems(fs.readFileSync(WORKFLOW, "utf8")), []);
 });
 
@@ -738,7 +749,7 @@ test("a workflow that pastes PR values into a script or reaches a token fails th
     ),
     "a pull_request trigger": workflow.replace(/^on:\n/m, "on:\n  pull_request:\n"),
     "the check job on pull requests": workflow.replace(
-      /^( {2}no_schema_changes:\n(?: {4}.*\n)*? {4}if: .*) && \(github\.event_name != 'pull_request_target'\) \}\}$/m,
+      /^( {2}no_schema_changes:\n(?: {4}.*\n)*? {4}if: .*) && \(github\.event_name != 'pull_request_target' \|\| .*\)\) \}\}$/m,
       "$1 }}",
     ),
     "a new job without the skip": workflow.replace(
@@ -819,7 +830,7 @@ function scratchRepo() {
 function runCheckoutStep(origin, env) {
   const workflow = fs.readFileSync(WORKFLOW, "utf8");
   const block = workflow.match(
-    /^ {6}- name: Check out main and find the commits[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n|\n)+)/m,
+    /^ {6}- name: Check out the default branch and find the commits[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n|\n)+)/m,
   );
   assert.ok(block && /git init/.test(block[1]), "the checkout step's run block is found");
   const script = block[1].replace(/^ {10}/gm, "");

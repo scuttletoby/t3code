@@ -3,15 +3,20 @@ name: Fork checks
 # Rules for this fork's own changes: no schema or migration change, no change to the upstream files the fork leaves
 # alone, fork lines in upstream files only where .github/fork-seams.json pins them. Since owner 12-18 (a dev
 # environment: a pull request blocks only on build and typecheck, the tests of the changed code and the secret scan)
-# they check no pull request: Fork tests daily (fork-tests-daily.yml) calls this file on main once a day, and the
-# check job judges the main commits since that workflow's last green run. A finding fails the daily run, which opens
-# its alert issue. Test: fork-contracts.test.py (checks-daily).
+# they check none of the owner's own pull requests: Fork tests daily (fork-tests-daily.yml) calls this file on main
+# once a day, and the check job judges the main commits since that workflow's last green run. A finding fails the
+# daily run, which opens its alert issue. The repository is public, so that light lane is the owner's only (owner
+# 12-18): a pull request whose author is the owner (author_association OWNER) or one of the owner's App bots
+# (<owner>-...-agents[bot]). Any other author's pull request is still checked here on every event, over its own
+# commits, and fork-tests.yml's fork_ci_result requires that check (fork-checks-ran.py). A bot of that name from
+# another account cannot open a pull request from a branch of this repository without the owner's write grant, and
+# one from another fork gets outside_pr. Test: fork-contracts.test.py (checks-daily, light-owner).
 #
 # pull_request_target stays for one job, outside_pr: a pull request from another fork gets it, and it fails. It
 # checks nothing out, runs nothing from the pull request, gets no token. pull_request_target runs this file from the
 # default branch, so a pull request cannot weaken it (its if: has no repository test, unchanged since #1858). Every
 # other job starts with the pull request guard (this repository; on a pull request, only one whose branch is in this
-# repository) and skips on pull_request_target. A
+# repository) and skips on pull_request_target unless the pull request is not the owner's. A
 # job skipped by its if: counts as passed, so a ruleset that requires a check of this file must also require
 # "Outside pull request". Test: fork-contracts.test.py (pr-guard).
 on:
@@ -27,10 +32,10 @@ jobs:
   # It also refuses changes to the upstream files listed in its fifth step.
   no_schema_changes:
     name: No database schema changes
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request_target') }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request_target' || !(github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]')))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # actions: read for the caller's run list (the last green daily run).
+    # actions: read for the caller's run list (the last green daily run). Nothing from a pull request is run.
     permissions:
       actions: read
       contents: read
@@ -46,12 +51,18 @@ jobs:
       # parents). No copy, or the run list unreadable: the step fails (never a silent pass). No green run at all
       # (the first one): the main commits of the last 24 hours (author time). Test: fork-contracts.test.py
       # (checks-daily) runs this script on a scratch repository.
-      - name: Check out main and find the commits since the last green daily run
+      # A pull request (not the owner's, see the top): pull_request_target runs this file from the default branch
+      # (HEAD_SHA, checked out), and the range is the pull request's base to its head, fetched as git objects only;
+      # nothing from them is checked out or run. A title or body edit checks again.
+      - name: Check out the default branch and find the commits to check
         id: range
         timeout-minutes: 10
         env:
           HEAD_SHA: ${{ github.sha }}
           BRANCH: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -91,6 +102,13 @@ jobs:
           }
           git init -q
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          if [[ "${EVENT_NAME:-}" == pull_request_target ]]; then
+            git_retry fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$HEAD_SHA" "$PR_BASE_SHA" "$PR_HEAD_SHA"
+            git checkout -q --detach "$HEAD_SHA"
+            echo "Checking the pull request: $PR_BASE_SHA..$PR_HEAD_SHA"
+            { echo "base=$PR_BASE_SHA"; echo "head=$PR_HEAD_SHA"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git_retry fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$HEAD_SHA"
           git checkout -q --detach "$HEAD_SHA"
           caller=${GITHUB_WORKFLOW_REF%@*}
@@ -123,7 +141,7 @@ jobs:
             echo "::notice::main was rewritten since the last green run: $prev is now $base."
           fi
           echo "Checking $(git rev-list --count "$base..HEAD") main commit(s): $base..$HEAD_SHA"
-          echo "base=$base" >> "$GITHUB_OUTPUT"
+          { echo "base=$base"; echo "head=$HEAD_SHA"; } >> "$GITHUB_OUTPUT"
 
       - name: Test the check
         timeout-minutes: 5
@@ -134,7 +152,7 @@ jobs:
         timeout-minutes: 5
         env:
           BASE_SHA: ${{ steps.range.outputs.base }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
         run: node .github/scripts/fork-schema-check.cjs "$BASE_SHA" "$HEAD_SHA"
 
       # The fork's add-ons live in their own files and layers, so these upstream files stay exactly
@@ -149,7 +167,7 @@ jobs:
         env:
           DEFAULT_SHA: ${{ github.sha }}
           BASE_SHA: ${{ steps.range.outputs.base }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
           # The list, separated by spaces. To guard one more file, add its path here.
           UPSTREAM_FILES: apps/server/src/orchestration-v2/Orchestrator.ts apps/server/src/provider/agentContextBudget.json
         run: node .github/scripts/fork-upstream-files-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"
@@ -160,7 +178,7 @@ jobs:
         env:
           DEFAULT_SHA: ${{ github.sha }}
           BASE_SHA: ${{ steps.range.outputs.base }}
-          HEAD_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
         run: node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
 
   outside_pr:

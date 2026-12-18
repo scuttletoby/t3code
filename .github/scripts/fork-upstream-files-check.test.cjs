@@ -89,8 +89,9 @@ test("the config line lists files that this commit has", () => {
 });
 
 // Why the workflows do not run the check as intended; empty when it does. Since owner 12-18 the check job skips on
-// every pull request and Fork tests daily calls the workflow on main, over the main commits since its last green run
-// (fork-contracts.test.py, checks-daily, evaluates the if: expressions; this pins the step and the call).
+// the owner's own pull requests (another author's runs over its own commits) and Fork tests daily calls the workflow
+// on main, over the main commits since its last green run (fork-contracts.test.py, checks-daily and light-owner,
+// evaluates the if: expressions; this pins the step and the call).
 function workflowProblems(workflow, daily) {
   const problems = [];
   const expect = (ok, why) => ok || problems.push(why);
@@ -117,8 +118,8 @@ function workflowProblems(workflow, daily) {
   );
   expect(
     /^ {10}BASE_SHA: \$\{\{ steps\.range\.outputs\.base \}\}$/m.test(body) &&
-      /^ {10}HEAD_SHA: \$\{\{ github\.sha \}\}$/m.test(body),
-    "the step does not judge the main commits since the last green daily run",
+      /^ {10}HEAD_SHA: \$\{\{ steps\.range\.outputs\.head \}\}$/m.test(body),
+    "the step does not judge the range (the main commits since the last green daily run, or a pull request's)",
   );
   expect(
     /run: node --test .*fork-upstream-files-check\.test\.cjs/.test(workflow),
@@ -129,8 +130,10 @@ function workflowProblems(workflow, daily) {
   const job = jobs.find((part) => part.includes('fork-upstream-files-check.cjs --config-ref "'));
   expect(job?.startsWith("no_schema_changes:"), "the step is not in the no_schema_changes job");
   expect(
-    /^ {4}if: \$\{\{ .*&& \(github\.event_name != 'pull_request_target'\) \}\}$/m.test(job ?? ""),
-    "the check job does not skip on pull requests",
+    /^ {4}if: \$\{\{ .*&& \(github\.event_name != 'pull_request_target' \|\| !\(github\.event\.pull_request\.author_association == 'OWNER' \|\| .*\)\)\) \}\}$/m.test(
+      job ?? "",
+    ),
+    "the check job does not skip on the owner's pull requests",
   );
   expect(/^ {2}workflow_call:$/m.test(workflow), "Fork tests daily cannot call the workflow");
   // Fork tests daily calls it on main, and its alert reports a finding.
@@ -159,7 +162,7 @@ function workflowProblems(workflow, daily) {
 
 const read = () => [fs.readFileSync(WORKFLOW, "utf8"), fs.readFileSync(DAILY, "utf8")];
 
-test("the check runs in the schema job over the main commits since the last green daily run, only in Fork tests daily", () => {
+test("the check runs in the schema job over the main commits since the last green daily run in Fork tests daily, and on other authors' pull requests", () => {
   assert.deepEqual(workflowProblems(...read()), []);
 });
 
@@ -211,8 +214,8 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
       workflow.replace(/^ {6}- name: Refuse changes to upstream files[^\n]*\n(?: {8}.*\n)+/m, ""),
       daily,
     ],
-    "runs on pull requests": [
-      workflow.replace(" && (github.event_name != 'pull_request_target')", ""),
+    "runs on the owner's pull requests": [
+      workflow.replace(/ && \(github\.event_name != 'pull_request_target' \|\| .*\)\)\) \}\}$/m, " }}"),
       daily,
     ],
     "not callable": [workflow.replace(/^ {2}workflow_call:\n/m, ""), daily],
@@ -226,7 +229,7 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
     ],
     "the daily alert ignores it": [
       workflow,
-      daily.replace(/^( {4}needs: \[tests, release), fork_checks\]/m, "$1]"),
+      daily.replace(/^( {4}needs: \[[^\]\n]*?), fork_checks\]/m, "$1]"),
     ],
   };
   for (const [label, [text, dailyText]] of Object.entries(mutants)) {
