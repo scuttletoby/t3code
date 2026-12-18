@@ -2,7 +2,7 @@ name: Fork release
 
 # Builds this fork's release `v<upstream>.fork.<n>` (nightly) or `v<upstream>-fork.<n>` (stable):
 # upstream's tests, the Linux x64 server archive, and the desktop apps (Linux x64, Windows x64,
-# macOS arm64 and x64), with SHA256SUMS over all of them, on GitHub-hosted runners and unsigned
+# macOS arm64), with SHA256SUMS over all of them, on GitHub-hosted runners and unsigned
 # (macOS: ad hoc) unless signing secrets exist. <upstream> is the newest upstream tag of the
 # channel (variable FORK_FOLLOW_CHANNEL, default nightly) the commit contains; <n> counts the
 # fork's earlier builds of it. Both names read as the app's stable track, so the builds use the
@@ -448,44 +448,12 @@ jobs:
       cli_archive: false
       launch_check: true
 
-  desktop_mac_x64:
-    name: Desktop macOS x64
-    needs: [preflight, build_bundle]
-    uses: ./.github/workflows/release-desktop.yml
-    secrets:
-      CSC_LINK: ${{ secrets.CSC_LINK }}
-      CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-      MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
-      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-      AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-      AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
-      AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
-      AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ secrets.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
-      FORK_MAC_SIGNING_P12: ${{ secrets.FORK_MAC_SIGNING_P12 }}
-      FORK_MAC_SIGNING_P12_PASSWORD: ${{ secrets.FORK_MAC_SIGNING_P12_PASSWORD }}
-    with:
-      version: ${{ needs.preflight.outputs.version }}
-      ref: ${{ needs.preflight.outputs.ref }}
-      release_channel: stable
-      relay_client_tracing: false
-      clerk_publishable_key: ""
-      clerk_jwt_template: ""
-      clerk_cli_oauth_client_id: ""
-      relay_url: ""
-      label: macOS x64
-      runner: ${{ vars.FORK_MACOS_RUNNER || 'macos-26' }}
-      platform: mac
-      target: dmg
-      arch: x64
-      rust_target: x86_64-apple-darwin
-      resource_key: darwin-x64
-      cli_archive: false
-      launch_check: false
+  # No macOS x64 (Intel) build: the fork's Macs are Apple silicon, and the Intel build was the
+  # slowest release job (Rosetta compile-cache warm-up, #514). To roll back, restore the
+  # desktop_mac_x64 job (a copy of desktop_mac_arm64 with label macOS x64, arch x64, rust_target
+  # x86_64-apple-darwin, resource_key darwin-x64, launch_check false), its needs in
+  # verify_mac_signature and assemble, the count of 2 below and the "Merge macOS updater
+  # manifests" step in assemble.
 
   # The shipped macOS apps, as a person unpacks them: each zip and dmg holds an app whose signature
   # (scripts/fork-codesign.cjs: the fork's self-signed certificate, else ad hoc) seals the whole
@@ -498,7 +466,7 @@ jobs:
   # hashes this job prints with SHA256SUMS, so the files that ship are the ones checked here.
   verify_mac_signature:
     name: Verify macOS signatures
-    needs: [desktop_mac_arm64, desktop_mac_x64]
+    needs: [desktop_mac_arm64]
     runs-on: ${{ vars.FORK_MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     permissions: {}
@@ -550,8 +518,8 @@ jobs:
           want="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<< "${DESIGNATED_REQUIREMENT:-}")"
           zips=(T3-Code-*.zip)
           dmgs=(*.dmg)
-          if (( ${#zips[@]} != 2 || ${#dmgs[@]} != 2 )); then
-            echo "::error::Expected the arm64 and x64 zip and dmg, found: ${zips[*]} ${dmgs[*]}" >&2
+          if (( ${#zips[@]} != 1 || ${#dmgs[@]} != 1 )); then
+            echo "::error::Expected the arm64 zip and dmg, found: ${zips[*]} ${dmgs[*]}" >&2
             exit 1
           fi
           for zip in "${zips[@]}"; do
@@ -568,7 +536,7 @@ jobs:
             hdiutil detach "$mount" -force > /dev/null
             trap - EXIT
           done
-          # The hashes of the four checked files, by bare name as in SHA256SUMS, for assemble.
+          # The hashes of the two checked files, by bare name as in SHA256SUMS, for assemble.
           {
             echo "sums<<SUMS_EOF"
             shasum -a 256 -- "${zips[@]}" "${dmgs[@]}"
@@ -585,7 +553,6 @@ jobs:
         desktop_linux_x64,
         desktop_win_x64,
         desktop_mac_arm64,
-        desktop_mac_x64,
         verify_mac_signature,
       ]
     runs-on: ubuntu-24.04
@@ -716,19 +683,6 @@ jobs:
       - name: Check the CLI archives name this repository
         shell: bash
         run: bash .github/scripts/fork-release.sh check-archives release-assets
-
-      - name: Merge macOS updater manifests
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          for x64_manifest in release-assets/*-mac-x64.yml; do
-            arm64_manifest="${x64_manifest%-x64.yml}.yml"
-            if [[ -f "$arm64_manifest" ]]; then
-              node scripts/merge-update-manifests.ts --platform mac "$arm64_manifest" "$x64_manifest"
-              rm -f "$x64_manifest"
-            fi
-          done
 
       - name: Name the Windows updater manifest
         shell: bash
