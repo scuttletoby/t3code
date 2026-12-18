@@ -107,6 +107,7 @@ checked out (local name or upstream name, or mid-rebase or bisect while detached
 waiting or in progress; a pinned file names it; a live T3 agent's title, or a queued or started slot-filler item's
 title, prompt or brief, names it. When live use is not known, no branch is deleted that pass: no worktree source
 configured, a required source that fails or lists no worktree (globs that match no checkout count as failing),
+a `filler.queueDir` that is not there,
 no `parents` to ask T3 about, T3 not answering, or pinned files not read. A branch put back by hand at the commit
 it was deleted at is kept.
 
@@ -131,9 +132,11 @@ How a delete happens:
    that did not arrive is not deleted. The worktrees are read again after the archive.
 5. Right before the DELETE it reads the ref again: same sha; for a tag no GitHub Release; for a branch no open PR
    (here or in the parent or `prRepos`) and no Actions run that is not completed. A delete GitHub refuses three
-   times at one commit is held until the ref moves.
+   times at one commit is held until the ref moves. For a tag: no Release in the list read again (a `/` in the
+   name is safe) and no Actions run on it that is not completed.
 6. Every step goes to `<stateDir>/prune.jsonl` (`deleting`, then `deleted` or `failed`, with sha, reason and
-   archive ref).
+   archive ref). What was deleted and what GitHub refused is saved in `<stateDir>/prune-held.json` before each
+   DELETE, so a pass that stops half-way still knows it.
 
 Restore: `gh api repos/OWNER/REPO/git/refs -f ref=refs/heads/BRANCH -f sha=SHA` (or `refs/tags/TAG`, with the tag
 object's sha for an annotated tag); the sha is in `prune.jsonl` and the commit is in the archive (`git -C <archive> push https://github.com/OWNER/REPO.git
@@ -149,7 +152,7 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   "archiveDir": "~/.local/state/caretaker/archive",
   "worktrees": [
     { "name": "this machine", "globs": ["<checkout dirs>/*"] },
-    { "name": "other machine", "command": ["<prints git worktree list --porcelain>"], "required": true }
+    { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"] }
   ],
   "pins": [{ "repo": "OWNER/REPO", "paths": [".github"] }]
 }

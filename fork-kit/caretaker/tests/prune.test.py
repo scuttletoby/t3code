@@ -102,10 +102,6 @@ class Hub:
             return self.answer(path)
         if base.endswith('/actions/runs'):
             return {'workflow_runs': [{'status': 'in_progress'} for b in self.runs if b == args['branch']]}
-        if '/releases/tags/' in base:
-            if base.rsplit('/', 1)[1] in self.released:
-                return {'id': 1}
-            raise GhError('HTTP 404', missing=True)
         if '/git/tags/' in base or '/git/commits/' in base:
             s = base.rsplit('/', 1)[1]
             when = '2026-01-01T00:00:0%dZ' % self.dates[s]
@@ -169,6 +165,10 @@ class Prune(unittest.TestCase):
                               write, run_cmd=run_cmd or tree_cmd(), archive_fn=archive_fn, fetch=self.hub.fetch,
                               **k)['r']
 
+    def held(self):
+        with open(os.path.join(self.sd, 'prune-held.json')) as f:
+            return json.load(f)
+
     def log(self):
         with open(os.path.join(self.sd, 'prune.jsonl')) as f:
             return [json.loads(x) for x in f]
@@ -218,12 +218,20 @@ class Prune(unittest.TestCase):
                 return {'ref': 'refs/heads/lonely', 'object': {'sha': moved}}
             if method == 'GET' and 'base=closed' in path:
                 return [{'number': 9}]
-            if method == 'GET' and path.endswith('/releases/tags/v2'):          # ... a release made from a tag
-                return {'id': 2}
             if method == 'GET' and '/actions/runs?branch=merged' in path:     # ... a run started on a branch
                 return {'workflow_runs': [{'status': 'queued'}]}
             return real(method, path, body)
         self.hub.rest = rest
+        answer, reads = self.hub.answer, []
+
+        def later_release(path):                    # ... and a release made from a tag (the second read sees it)
+            if path.startswith(f'repos/{REPO}/releases'):
+                reads.append(path)
+                if len(reads) > 1:
+                    return [{'tag_name': t} for t in self.hub.released + ['v2']] if 'page=1' in path or \
+                        'page=' not in path else []
+            return answer(path)
+        self.hub.answer = later_release
         s = self.run_pass()
         why = {x['ref']: x['why'] for x in s['skipped']}
         self.assertEqual(why['heads/lonely'], 'it moved since the plan')
@@ -240,6 +248,9 @@ class Prune(unittest.TestCase):
         no_parents = Work()
         no_parents.parents = []
         self.assertIsNone(prune.agent_text(no_parents), 'no agents asked about: unknown, not "none"')
+        moved = Work()
+        moved.queue_dir = os.path.join(self.sd, 'no-such-queue')
+        self.assertIsNone(prune.agent_text(moved), 'a queue folder that is not there: unknown, not empty')
         # a required worktree source that fails (now or ever), lists nothing, or no source at all: no branch goes
         for run_cmd, trees in ((tree_cmd(code=1), None), (lambda c, **k: subprocess.CompletedProcess(c, 0, '', ''), None),
                                (None, [])):
@@ -301,6 +312,25 @@ class Prune(unittest.TestCase):
         failed = [r for r in self.log() if r['ref'] == 'heads/lonely' and r['result'] == 'failed']
         self.assertEqual(len(failed), prune.FAIL_LIMIT)
         self.assertIn('refused', s['kept']['lonely'])
+        held = self.held()
+        self.assertEqual((held['failed'][REPO]['heads/lonely'][1], held['gone'][REPO].get('heads/lonely')),
+                         (prune.FAIL_LIMIT, None), 'a refused delete is not counted as gone')
+        self.hub.heads['lonely'] = sha('l3')          # it moved: the hold ends, on a dry pass too
+        self.run_pass(write=False)
+        self.assertNotIn('heads/lonely', self.held()['failed'][REPO])
+        # it stops half-way: what it was about to delete is already saved (a same-commit ref is then kept)
+        self.tearDown(); self.setUp()
+        real = self.hub.rest
+
+        def crash(method, path, body=None):
+            if method == 'DELETE':
+                raise KeyboardInterrupt
+            return real(method, path, body)
+        self.run_pass()
+        self.hub.rest = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_pass()
+        self.assertEqual(list(self.held()['gone'][REPO].values()), [[self.log()[-1]['sha'], NOW]])
         # a dry run of the whole caretaker (save=False) leaves the state as it was
         self.tearDown(); self.setUp()
         self.run_pass(write=False, save=False)
@@ -388,6 +418,13 @@ class RealGit(unittest.TestCase):
             [{'name': 'here', 'globs': [os.path.join(self.d, '*')], 'required': True}], {})
         self.assertEqual((errs, names), ([], {'main', 'local-name', 'remote-name', 'rebasing'}))
         self.assertEqual(cache['here'], sorted(names))
+        # the same from another machine: `caretaker worktrees GLOB` as a "command" source (no config, no lock)
+        cmd = [sys.executable, '-I', '-B', os.path.join(os.path.dirname(HERE), 'bin', 'caretaker'), 'worktrees',
+               os.path.join(self.d, '*')]
+        names2, errs2, _c = prune.worktree_branches([{'name': 'there', 'command': cmd}], {})
+        self.assertEqual((errs2, names2), ([], names))
+        bad = subprocess.run(cmd[:-1] + [os.path.join(self.d, 'nothing-*')], capture_output=True, text=True)
+        self.assertEqual((bad.returncode, bad.stdout), (1, ''), 'no checkout found: an error, not "none"')
         self.assertTrue(prune.names_in('see origin/feature-x', 'feature-x'))
         self.assertFalse(prune.names_in('feature-x-2', 'feature-x'))
 

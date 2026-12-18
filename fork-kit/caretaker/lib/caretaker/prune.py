@@ -11,7 +11,7 @@ only when a read right before the delete still sees the planned sha and no open 
 `<stateDir>/prune.jsonl` (sha and archive ref, so it can be pushed back).
 
 Reads go through `CachedGet`: REST with ETags (a 304 costs no rate limit) and no GraphQL."""
-import base64, calendar, concurrent.futures, fnmatch, glob, json, os, re, subprocess, time, urllib.parse
+import base64, calendar, concurrent.futures, fnmatch, glob, json, os, re, signal, subprocess, time, urllib.parse
 
 from .gh import GhError
 
@@ -351,7 +351,56 @@ def _common_dir(d):
 
 
 def _git(args, timeout=60):
-    return subprocess.run(['git', *args], capture_output=True, text=True, timeout=timeout)
+    """git in its own process group: on a timeout the whole group goes (a fetch's remote helper and index-pack
+    too), so nothing keeps writing into the archive after the pass moved on."""
+    p = subprocess.Popen(['git', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        raise
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
+def glob_branches(globs):
+    """Branches held by the checkouts these folder globs match (their worktrees, a rebase or bisect in progress, and
+    the remote name a local branch tracks). A git call that fails, or globs that match no checkout, is an error."""
+    got, seen = set(), set()
+    for g in globs:
+        for d in sorted(glob.glob(os.path.expanduser(g))):
+            if not os.path.isdir(d) or not os.path.exists(os.path.join(d, '.git')):
+                continue
+            common = _common_dir(d)
+            if common is None or common in seen:
+                continue
+            seen.add(common)
+            w = _git(['--git-dir', common, 'worktree', 'list', '--porcelain'])
+            u = _git(['--git-dir', common, 'for-each-ref', '--format=%(refname:short)%00%(upstream:short)',
+                      'refs/heads'])
+            if w.returncode != 0 or u.returncode != 0:
+                raise OSError(f'{os.path.basename(d)}: git worktree list failed')
+            local = _porcelain(w.stdout, _busy)
+            got |= local
+            for line in u.stdout.splitlines():   # a worktree's local name can track another remote name
+                ln, _, up = line.partition('\0')
+                if ln in local and '/' in up:
+                    got.add(up.split('/', 1)[1])
+    if not seen:
+        raise OSError('no checkout matched its globs')
+    return got
+
+
+def worktrees_text(globs):
+    """`caretaker worktrees GLOB...` for a "command" source on another machine: what glob_branches finds, printed
+    as `git worktree list --porcelain` (one block per branch), so a rebase there counts too."""
+    got = glob_branches(globs)
+    return ''.join(f'worktree {globs[0]}\nbranch refs/heads/{b}\n\n' for b in sorted(got)) or \
+        f'worktree {globs[0]}\ndetached\n\n'
 
 
 def worktree_branches(sources, cached, run_cmd=subprocess.run):
@@ -371,28 +420,8 @@ def worktree_branches(sources, cached, run_cmd=subprocess.run):
                 if 'worktree ' not in (p.stdout or ''):
                     raise OSError('the command listed no worktree')
                 got = _porcelain(p.stdout)
-            seen = set()
-            for g in s.get('globs') or []:
-                for d in sorted(glob.glob(os.path.expanduser(g))):
-                    if not os.path.isdir(d) or not os.path.exists(os.path.join(d, '.git')):
-                        continue
-                    common = _common_dir(d)
-                    if common is None or common in seen:
-                        continue
-                    seen.add(common)
-                    w = _git(['--git-dir', common, 'worktree', 'list', '--porcelain'])
-                    u = _git(['--git-dir', common, 'for-each-ref', '--format=%(refname:short)%00%(upstream:short)',
-                              'refs/heads'])
-                    if w.returncode != 0 or u.returncode != 0:
-                        raise OSError(f'{os.path.basename(d)}: git worktree list failed')
-                    local = _porcelain(w.stdout, _busy)
-                    got |= local
-                    for line in u.stdout.splitlines():   # a worktree's local name can track another remote name
-                        ln, _, up = line.partition('\0')
-                        if ln in local and '/' in up:
-                            got.add(up.split('/', 1)[1])
-            if s.get('globs') and not seen:
-                raise OSError('no checkout matched its globs')
+            if s.get('globs'):
+                got |= glob_branches(s['globs'])
             cache[s['name']] = sorted(got)
             names |= got
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -409,6 +438,9 @@ def agent_text(work):
     """The text of what agents work on now: live children's titles, queued items, live started items. None when T3
     could not be asked (nothing is known: no branch is deleted)."""
     if work is None or work.live is None or not getattr(work, 'parents', None):
+        return None
+    qd = getattr(work, 'queue_dir', None)
+    if qd and not os.path.isdir(qd):          # a moved queue folder is unknown, not empty
         return None
     parts = list(work.live_titles)
     for _where, _p, it in work.items:
@@ -458,9 +490,10 @@ def _natural(s):
 # --------------------------------------------------------------------------------------------- the plan
 
 def _held(name, sha, kind, held):
-    """Why a ref is held back by the pass history (held: {'gone': {ref: sha}, 'failed': {ref: [sha, n]}})."""
+    """Why a ref is held back by the pass history (held: {'gone': {ref: [sha, time]}, 'failed': {ref: [sha, n]}})."""
     ref = f'{kind}/{name}'
-    if (held.get('gone') or {}).get(ref) == sha:
+    g = (held.get('gone') or {}).get(ref)
+    if isinstance(g, list) and g and g[0] == sha:
         return 'put back after a delete (same commit)'
     f = (held.get('failed') or {}).get(ref)
     if isinstance(f, list) and len(f) == 2 and f[0] == sha and isinstance(f[1], int) and f[1] >= FAIL_LIMIT:
@@ -560,6 +593,8 @@ def plan_tags(gh, r, seen, pins, dates, held=None):
             hold = _held(name, sha, 'tags', held)
             if name in seen['released']:
                 kept[name] = 'GitHub Release'
+            elif name in seen['runs']:
+                kept[name] = 'active Actions run'
             elif any(fnmatch.fnmatchcase(name, p) for p in rp['keepTags']):
                 kept[name] = 'kept by config'
             elif k < f['keep']:
@@ -613,6 +648,11 @@ def archive(arch_dir, repo, seed, refs, url=None, timeout=300):
         else:
             missing.append(item)
     src = url or f'https://github.com/{repo}.git'
+    for t in glob.glob(os.path.join(d, 'objects', 'pack', 'tmp_*')):    # left by a fetch that was killed
+        try:
+            os.remove(t)
+        except OSError:
+            pass
 
     def fetch(items):
         _git(['--git-dir', d, 'fetch', '--no-tags', '--no-write-fetch-head', '-q', src,
@@ -645,9 +685,16 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     fresh_s = 3 * 60 * int((cfg.get('every') or {}).get('prune') or 5) if fresh_s is None else fresh_s
     sd = cfg['stateDir']
     st = _load(os.path.join(sd, 'prune-state.json'), {})
-    for k in ('plans', 'dates', 'worktrees', 'etags', 'why', 'gone', 'failed'):
+    for k in ('plans', 'dates', 'worktrees', 'etags', 'why'):
         if not isinstance(st.get(k), dict):
             st[k] = {}
+    # what was deleted and what GitHub refused: a small file of its own, written before every delete (a pass that
+    # stops half-way still knows which refs it took)
+    held_path = os.path.join(sd, 'prune-held.json')
+    hf = _load(held_path, {})
+    for k in ('gone', 'failed'):
+        if not isinstance(hf.get(k), dict):
+            hf[k] = {}
     cg = CachedGet(gh, st['etags'], fetch)
     log_path = os.path.join(sd, 'prune.jsonl')
     limit = p['maxPerPass'] if max_n is None else max_n
@@ -670,9 +717,9 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         if perr:
             s['errors'].append(perr)
         for k in ('gone', 'failed'):
-            if not isinstance(st[k].get(repo), dict):
-                st[k][repo] = {}
-        held = {'gone': st['gone'][repo], 'failed': st['failed'][repo]}
+            if not isinstance(hf[k].get(repo), dict):
+                hf[k][repo] = {}
+        held = {'gone': hf['gone'][repo], 'failed': hf['failed'][repo]}
         try:
             seen = read_repo(cg, repo, rp)
         except (GhError, ValueError, KeyError, TypeError) as e:
@@ -707,6 +754,11 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         ready = [c for c in cands if before.get(f'{c[0]}/{c[1]}') == c[2]]
         s['planned'] = [{'ref': f'{k}/{n}', 'sha': sha, 'why': why,
                          'confirmed': before.get(f'{k}/{n}') == sha} for k, n, sha, why in cands]
+        now_refs = {f'heads/{n}': v[0] for n, v in seen['heads'].items()}
+        now_refs.update({f'tags/{n}': v[0] for n, v in seen['tags'].items()} if 'tags' in seen else {})
+        for ref, f in list(held['failed'].items()):     # a refusal counts only while the ref stays at that commit
+            if not isinstance(f, list) or not f or now_refs.get(ref) != f[0]:
+                held['failed'].pop(ref)
         if not write or not ready:
             continue
         if len(ready) > limit:
@@ -722,7 +774,14 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd)
             for c in [c for c in ready if c[0] == 'heads' and (again is None or c[1] in again)]:
                 ready.remove(c)
-                s['skipped'].append({'ref': f'heads/{c[1]}', 'why': 'checked out (or worktrees unknown) after the plan'})
+                s['skipped'].append({'ref': f'heads/{c[1]}',
+                                     'why': 'checked out (or worktrees unknown) after the plan'})
+        rel = []
+
+        def released_now():          # the Release list read again (304 when unchanged), once per repository
+            if not rel:
+                rel.append(set(cg.pages(f'repos/{repo}/releases', lambda d: [x['tag_name'] for x in d])))
+            return rel[0]
         for kind, n, sha, why in ready:
             ref = f'{kind}/{n}'
             if (kind, sha) not in arch:
@@ -730,14 +789,22 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 continue
             rec = {'t': now, 'at': iso(now), 'repo': repo, 'ref': ref, 'sha': sha, 'why': why,
                    'archive': arch[(kind, sha)]}
+
+            def before_write(ref=ref, sha=sha, rec=rec):
+                held['gone'][ref] = [sha, now]
+                while len(held['gone']) > GONE_CAP:      # the oldest goes first
+                    held['gone'].pop(min(held['gone'], key=lambda x: _when(held['gone'][x])))
+                _save(held_path, hf)
+                _log(log_path, dict(rec, result='deleting'))
             try:
-                res = _delete(gh, repo, kind, n, sha, lambda: _log(log_path, dict(rec, result='deleting')),
-                              seen.get('prRepos') or [])
+                res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now)
             except GhError as e:
                 res = f'GitHub: {e}'
             if res != 'done':
                 if res.startswith('GitHub'):    # the delete itself may have failed after its log line
                     _log(log_path, dict(rec, result='failed', error=res))
+                    if (held['gone'].get(ref) or [None])[0] == sha:
+                        held['gone'].pop(ref)    # still there: not "put back"
                     f = held['failed'].get(ref)
                     n_fail = f[1] + 1 if isinstance(f, list) and len(f) == 2 and f[0] == sha and \
                         isinstance(f[1], int) else 1
@@ -746,22 +813,21 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 continue
             st['plans'][name]['refs'].pop(ref, None)
             held['failed'].pop(ref, None)
-            held['gone'].pop(ref, None)
-            held['gone'][ref] = sha
-            while len(held['gone']) > GONE_CAP:
-                held['gone'].pop(next(iter(held['gone'])))
             _log(log_path, dict(rec, result='deleted'))
             s['deleted'].append(rec)
-        for ref in [x for x in held['failed'] if x not in {f'{k}/{n}' for k, n, _s, _w in cands}]:
-            held['failed'].pop(ref)          # gone, kept or moved: its count starts again
     if save:
+        _save(held_path, hf)
         st['etags'] = dict(cg.cache, **cg.kept()) if only else cg.kept()
         _save(os.path.join(sd, 'prune-state.json'), st)
         _save(os.path.join(sd, 'prune-plan.json'), {'at': iso(now), 'repos': out})
     return out
 
 
-def _delete(gh, repo, kind, name, sha, before_write, pr_repos=()):
+def _when(v):
+    return v[1] if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) else 0
+
+
+def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None):
     """Read again, then log, then delete: 'done' or why not."""
     try:
         now = gh.rest('GET', f'repos/{repo}/git/ref/{kind}/{q(name)}')
@@ -774,12 +840,8 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=()):
     if (now.get('object') or {}).get('sha') != sha:
         return 'it moved since the plan'
     if kind == 'tags':
-        try:
-            gh.rest('GET', f'repos/{repo}/releases/tags/{q(name)}')
-            return 'a GitHub Release uses it now'
-        except GhError as e:
-            if not e.missing:
-                raise
+        if released_now is None or name in released_now():     # the list, not releases/tags/X: a '/' in a tag
+            return 'a GitHub Release uses it now (or the list was not read)'          # name is safe this way
     else:
         owner = repo.split('/')[0]
         for qs in (f'head={q(owner + ":" + name)}', f'base={q(name)}'):
@@ -788,9 +850,9 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=()):
                 return 'an open PR uses it now (or GitHub did not say)'
         if open_elsewhere(None, owner, pr_repos, name, get=lambda path: gh.rest('GET', path)):
             return 'an open PR in another repository uses it now (or GitHub did not say)'
-        runs = gh.rest('GET', f'repos/{repo}/actions/runs?branch={q(name)}&per_page=20')
-        if not isinstance(runs, dict) or any(x.get('status') != 'completed' for x in runs.get('workflow_runs') or []):
-            return 'an Actions run uses it now (or GitHub did not say)'
+    runs = gh.rest('GET', f'repos/{repo}/actions/runs?branch={q(name)}&per_page=20')     # a tag push's run too
+    if not isinstance(runs, dict) or any(x.get('status') != 'completed' for x in runs.get('workflow_runs') or []):
+        return 'an Actions run uses it now (or GitHub did not say)'
     before_write()        # the log line comes first: no delete is ever missing from prune.jsonl
     gh.rest('DELETE', f'repos/{repo}/git/refs/{kind}/{q(name)}')
     return 'done'
