@@ -175,11 +175,13 @@ const makeLaptopWith = (
       Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
-      Layer.provide(Layer.merge(
-  // The services the tools declare; these tests never move a thread (was ThreadHandoff.testkit.ts).
-  Layer.mock(ThreadHandoff.ThreadHandoff)({}),
-  Layer.mock(HandoffImport.HandoffImport)({}),
-)),
+      Layer.provide(
+        Layer.merge(
+          // The services the tools declare; these tests never move a thread (was ThreadHandoff.testkit.ts).
+          Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+          Layer.mock(HandoffImport.HandoffImport)({}),
+        ),
+      ),
       Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
       Layer.provide(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-link-requests-" }).pipe(
