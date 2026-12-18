@@ -1,0 +1,5 @@
+- Change: agent-guards kit: budgeted files. A config-listed file is `generated` (parts written by `budgeted-files generate` from folders of JSON files and PR or issue labels, on a timer and at session start), `capped-notes` (a hook refuses a write over its cap; `budgeted-files roll` moves the oldest notes to a dated archive), or a memory index (listed only); the hook refuses hand edits of generated parts.
+- Why: files agents load (an orchestrator's state file, its queue, a decisions file) grew far past their caps because agents appended to them by hand.
+- Setting: the machine file's `agent-guards.budgetedFiles` (`stateDir`, `minIntervalSeconds`, `files`)
+- Default: on with the kit; no files listed (nothing is generated or refused until some are)
+- PR: [#1519](https://github.com/scuttletoby/t3code/pull/1519)
