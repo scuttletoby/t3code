@@ -12,7 +12,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
 import { serverEnvironment } from "../../../state/server";
 import { readEnvironmentScope } from "../../../state/session";
-import { useThreadShells } from "../../../state/entities";
+import { useThreadShells } from "../../fork/forkThreadShells";
 import { buildThreadRouteParams } from "../../../threadRoutes";
 import { forkAssistantHomeAtom } from "../../fork/calmSidebar/threadRolesAtom";
 import { Button } from "../../ui/button";

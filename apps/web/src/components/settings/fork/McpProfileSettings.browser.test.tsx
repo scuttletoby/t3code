@@ -95,8 +95,11 @@ vi.mock(import("../../../state/environments"), async (original) => ({
 }));
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
-  useThreadShells: (() => state.shells) as never,
   useProjects: (() => []) as never,
+}));
+
+vi.mock(import("../../fork/forkThreadShells"), () => ({
+  useThreadShells: (() => state.shells) as never,
 }));
 vi.mock(import("../../fork/mcpProfile/mcpProfileFactsAtom"), async (original) => ({
   ...(await original()),

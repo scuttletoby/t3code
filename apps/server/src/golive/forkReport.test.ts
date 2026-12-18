@@ -32,10 +32,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestConsole from "effect/testing/TestConsole";
-import { Command } from "effect/cli";
 import { vi } from "vite-plus/test";
 
-import { cli } from "../binCli.ts";
+import { runCliWith } from "../binCli.ts";
 import { ACTIVITY_PROBE_PATH, ACTIVITY_PROBE_VERSION } from "../fork/activityProbe.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -254,7 +253,7 @@ function managedOf(settings: ManagedPolicyDocument["settings"]) {
 const NO_POLICY = "/nonexistent/t3-fork-report-policy.json";
 
 const runCli = (args: ReadonlyArray<string>, policyPath: string = NO_POLICY) =>
-  Command.runWith(cli, { version: "0.0.0" })(args).pipe(
+  runCliWith(args, { version: "0.0.0" }).pipe(
     Effect.andThen(TestConsole.logLines),
     Effect.provide(
       Layer.mergeAll(

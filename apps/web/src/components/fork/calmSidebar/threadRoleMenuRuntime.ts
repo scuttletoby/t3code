@@ -12,7 +12,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { AuthSettingsWriteScope, type ScopedThreadRef, type ThreadId } from "@t3tools/contracts";
 
-import { m } from "../../../i18n/messages";
+import { mSource } from "gt-react";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
 import { readThreadShell } from "../../../state/entities";
 import { serverEnvironment } from "../../../state/server";
@@ -62,7 +62,7 @@ function runThreadRoleMenuAction(threadRef: ScopedThreadRef, id: ThreadRoleMenuI
         type: "error",
         title: "Role not saved",
         description:
-          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? "The server refused it.",
+          thrownErrorMessage(squashAtomCommandFailure(result), mSource) ?? "The server refused it.",
       }),
     );
   });

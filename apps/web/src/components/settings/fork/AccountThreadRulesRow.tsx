@@ -7,7 +7,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useState } from "react";
 
-import { useThreadShells } from "../../../state/entities";
+import { useThreadShells } from "../../fork/forkThreadShells";
 import { Button } from "../../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";
 import { useSettingsScope } from "../SettingsScopeContext";

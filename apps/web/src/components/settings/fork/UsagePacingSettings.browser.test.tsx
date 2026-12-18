@@ -88,8 +88,7 @@ vi.mock(import("../../../state/session"), async (original) => ({
     new Set(environments.map(({ environmentId }) => environmentId))) as never,
 }));
 
-vi.mock(import("../../../state/entities"), async (original) => ({
-  ...(await original()),
+vi.mock(import("../../fork/forkThreadShells"), () => ({
   useThreadShells: (() => state.shells) as never,
 }));
 
