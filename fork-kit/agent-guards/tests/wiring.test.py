@@ -51,7 +51,9 @@ class Entries(unittest.TestCase):
     def test_the_entries_are_the_ones_settings_had(self):
         self.assertEqual(sorted((e, x.get('matcher') or '', [h['timeout'] for h in x['hooks']])
                                 for e, xs in wiring.hooks().items() for x in xs),
-                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [60]), ('PreToolUse', 'Bash|Monitor', [600]),
+                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [60]),
+                                 ('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # budgeted-files-guard
+                                 ('PreToolUse', 'Bash|Monitor', [600]),
                                  ('PreToolUse', 'Bash|Monitor', [60]),
                                  ('PreToolUse', 'Bash|Monitor', [600]),   # leak-guard: a big push is read whole
                                  ('PreToolUse', 'Bash|Monitor|Read|Grep', [60]),   # rule-guard (#1220, #870)
@@ -62,8 +64,9 @@ class Entries(unittest.TestCase):
                                  ('PostToolUseFailure', '', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [60]),
+                                 ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # budgeted-files-guard
                                  ('UserPromptSubmit', '', [60, 60]), ('Stop', '', [60, 60, 60]),
-                                 ('SessionStart', '', [60]), ('PreCompact', '', [60])]))
+                                 ('SessionStart', '', [60, 60]), ('PreCompact', '', [60])]))
         for _e, _m, cmd in wiring.commands_in({'hooks': wiring.hooks()}):
             self.assertIn('/usr/local/bin/', cmd)
             fast = any(f'g=/usr/local/bin/{h};' in cmd for h in wiring.FAST_HOOKS)
