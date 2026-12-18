@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""nightly-audit-user-install: nightly-audit every 10 minutes for this user (fork-kit/nightly-audit/README.md).
+
+  nightly-audit-user-install [--config FILE]
+  nightly-audit-user-install --uninstall
+
+Copies the tool to ~/.local/share/fork-kit/nightly-audit and starts it with a systemd user timer (Linux, WSL). Each
+start does at most one step per project and exits; the project's night window decides when a night starts. First it
+runs `plan` with the same settings and installs nothing when the tool refuses them. Run again: updates the copy and
+the timer. --uninstall takes the timer and the copy away and leaves the settings, the state and the log. No root.
+Exit 0 done, 2 an error.
+"""
+import argparse, os, shutil, subprocess, sys
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+JOB = 'fork-nightly-audit'
+HOME_DIR = ('.local', 'share', 'fork-kit', 'nightly-audit')
+TOOL = os.path.join(KIT, 'bin', 'nightly-audit')
+
+
+class Refused(Exception):
+    pass
+
+
+def unit_word(text):
+    """One quoted word of a systemd unit line."""
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+
+def units(home, argv, path):
+    where = os.path.join(home, '.config', 'systemd', 'user')
+    service = ('[Unit]\nDescription=Nightly audit of fast-lane merges (one step)\n\n[Service]\nType=oneshot\nNice=10\n'
+               f'Environment={unit_word("PATH=" + path).replace("$$", "$")}\n'
+               f'ExecStart={" ".join(map(unit_word, argv))}\n')
+    timer = ('[Unit]\nDescription=nightly-audit every 10 minutes\n\n[Timer]\nOnCalendar=*:0/10\nPersistent=true\n\n'
+             '[Install]\nWantedBy=timers.target\n')
+    return {os.path.join(where, f'{JOB}.service'): service, os.path.join(where, f'{JOB}.timer'): timer}
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.part', 'w') as f:
+        f.write(data)
+    os.replace(path + '.part', path)
+
+
+def call(argv, must=True, run=subprocess.run):
+    try:
+        done = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except OSError as ex:
+        raise Refused(f'{argv[0]}: {ex.strerror}') from None
+    if done.returncode and must:
+        raise Refused(f'{argv[0]} exited {done.returncode}: {(done.stderr or done.stdout).strip()[:500]}')
+    return done
+
+
+def install(config, home, run=subprocess.run, path=None):
+    dest = os.path.join(home, *HOME_DIR)
+    python = getattr(sys, '_base_executable', None) or sys.executable
+    conf = ['--config', os.path.abspath(os.path.expanduser(config))] if config else []
+    plan = call([python, '-I', '-B', TOOL, 'plan', *conf], must=False, run=run)
+    if plan.returncode not in (0, 1):
+        raise Refused(f'the plan refused the settings, nothing installed: {plan.stderr.strip()[:500]}')
+    with open(TOOL) as f:
+        write(os.path.join(dest, 'bin', 'nightly-audit'), f.read())
+    for name, data in units(home, [python, '-I', '-B', os.path.join(dest, 'bin', 'nightly-audit'), 'run', *conf],
+                            path or os.environ.get('PATH', os.defpath)).items():
+        write(name, data)
+    call(['systemctl', '--user', 'daemon-reload'], run=run)
+    call(['systemctl', '--user', 'enable', '--now', f'{JOB}.timer'], run=run)
+    print(plan.stdout, end='')
+    print(f'installed in {dest}; the timer starts a step every 10 minutes')
+
+
+def uninstall(home, run=subprocess.run):
+    call(['systemctl', '--user', 'disable', '--now', f'{JOB}.timer'], must=False, run=run)
+    for name in units(home, ['python'], ''):
+        if os.path.lexists(name):
+            os.unlink(name)
+    call(['systemctl', '--user', 'daemon-reload'], must=False, run=run)
+    dest = os.path.join(home, *HOME_DIR)
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        shutil.rmtree(dest)
+    print('uninstalled; the settings, the state and the log stay')
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='nightly-audit-user-install')
+    parser.add_argument('--config', metavar='FILE')
+    parser.add_argument('--uninstall', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        if os.geteuid() == 0:
+            raise Refused('run it as the user whose GitHub login and slot filler it uses, not as root')
+        home = os.path.expanduser('~')
+        uninstall(home) if args.uninstall else install(args.config, home)
+        return 0
+    except (Refused, OSError) as ex:
+        print(f'nightly-audit-user-install: {ex}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
