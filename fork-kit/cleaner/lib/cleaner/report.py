@@ -32,6 +32,17 @@ UNITS = {'B': 1, 'KB': 1024, 'MB': 1024 ** 2, 'GB': 1024 ** 3}
 # The other lines a run writes to the log (engine.py): understood, and not a delete.
 OTHER_LINES = ('deleting ', 'compressing ', 'linking ', 'kept first ', 'FAILED ', 'REFUSED ', 'total: ', 'stopped: ')
 MARK_VERSION = 1
+# Path-shape / race errors Sizer can hit on deep or cyclic trees (e.g. a leftover past PATH_MAX): counted as
+# "could not read" on the class (and kept in "everything else") without making the disk report exit 1.
+SOFT_UNREAD = frozenset({errno.ENAMETOOLONG, errno.ELOOP, errno.ENOTDIR, errno.EOVERFLOW})
+
+
+class _SoftProblem(str):
+    """An entry Sizer could not read for a non-fatal path error (SOFT_UNREAD): reported, does not exit 1."""
+
+
+def _short_path(path, limit=240):
+    return path if len(path) <= limit else path[:160] + '...' + path[-80:]
 
 
 def gb(n):
@@ -65,7 +76,9 @@ class Sizer:
         except FileNotFoundError:
             return 0, None, problems
         except OSError as ex:
-            return 0, None, [f'{path}: {ex.strerror}']
+            problem = (_SoftProblem(f'{_short_path(path)}: {ex.strerror}') if ex.errno in SOFT_UNREAD
+                       else f'{path}: {ex.strerror}')
+            return 0, None, [problem]
         if not self._new(st):
             return 0, st.st_dev, problems
         total, dev = st.st_blocks * 512, st.st_dev
@@ -78,7 +91,10 @@ class Sizer:
             except FileNotFoundError:
                 continue                # gone while it was measured: nothing there to count
             except OSError as ex:
-                problems.append(f'{folder}: {ex.strerror}')
+                if ex.errno in SOFT_UNREAD:
+                    problems.append(_SoftProblem(f'{_short_path(folder)}: {ex.strerror}'))
+                else:
+                    problems.append(f'{folder}: {ex.strerror}')
                 continue
             for entry in entries:
                 try:
@@ -86,7 +102,10 @@ class Sizer:
                 except FileNotFoundError:
                     continue
                 except OSError as ex:
-                    problems.append(f'{entry.path}: {ex.strerror}')
+                    if ex.errno in SOFT_UNREAD:
+                        problems.append(_SoftProblem(f'{_short_path(entry.path)}: {ex.strerror}'))
+                    else:
+                        problems.append(f'{entry.path}: {ex.strerror}')
                     continue
                 if est.st_dev != dev or entry.path in self.mount_points or not self._new(est):
                     continue
@@ -103,12 +122,17 @@ class Sized:
         self.name, self.by_dev, self.problems, self.note = name, {}, [], None
         self.unread_noun = unread_noun
         self.unread = []        # entries it could not tell are this class's: named, and the rest still counts
+        self.soft_unread = []   # entries Sizer could not read for a non-fatal error (SOFT_UNREAD): named, exit 0
         self.unsized = 0        # entries of this class it did not size (a cap): its total is a lower bound
 
     def add(self, sized):
         size, dev, problems = sized
         self.by_dev[dev] = self.by_dev.get(dev, 0) + size
-        self.problems += problems
+        for problem in problems:
+            if isinstance(problem, _SoftProblem):
+                self.soft_unread.append(str(problem))
+            else:
+                self.problems.append(problem)
 
     @property
     def total(self):
@@ -526,10 +550,12 @@ def _report(cfg, say, docker, host, disk_of, mounts, locked, out=None, mark=True
                 text += f' ({sized.unsized} more entries not sized: tmp.maxEntries)'
             if sized.unread:
                 text += f' (could not read {count(len(sized.unread), sized.unread_noun)}: {_problems(sized.unread)})'
+            if sized.soft_unread:
+                text += f' (could not read {count(len(sized.soft_unread), "path")}: {_problems(sized.soft_unread)})'
             parts.append(text)
     if disk_problem is None:
         counted = sum(s.by_dev.get(home_dev, 0) for s in classes)
-        unread = any(s.problems or s.unread for s in classes)
+        unread = any(s.problems or s.unread or s.soft_unread for s in classes)
         unsized = any(s.unsized for s in classes)
         parts.append(f'everything else {gb(max(used - counted, 0))}' + (' (with what could not be read)' if unread else '')
                      + (' (with what was not sized)' if unsized else '')

@@ -172,7 +172,10 @@ project's own gardener, say) carries the line as it is.
 - **Could not read:** a class that cannot be read in full (a folder without permission, Docker that gives no
   full answer) says `could not read` and why; the other classes still print, and the command exits 1. A
   worktree that cannot be read (its main repository is gone, say) is named, and the others still count:
-  `worktrees 12.3 GB (could not read 1 worktree: <path> (<why>))`, exit 1. A mount list it cannot read is said
+  `worktrees 12.3 GB (could not read 1 worktree: <path> (<why>))`, exit 1. A path the sizer cannot walk for a
+  path-length or link-depth error (`ENAMETOOLONG`, `ELOOP`, `ENOTDIR`, `EOVERFLOW`) is counted as
+  `(could not read N paths: ...)` on its class and carried in `everything else (with what could not be read)`
+  without making the report exit 1. A mount list it cannot read is said
   at the end of the line (a bind mount may then be counted twice), exit 1.
 - **Freed** adds up the `deleted` lines of the log after the last line the previous report counted. That line is
   kept in the mark `<logFile>.reported`. No log: `freed 0.0 GB`. No mark yet, or a mark it cannot use (it says so

@@ -18,6 +18,44 @@ PLATFORM = {'x86_64': 'linux-x64', 'aarch64': 'linux-arm64', 'arm64': 'linux-arm
             'armv7l': 'linux-arm'}.get(platform.machine())
 
 
+def remove_tree(path):
+    """Remove PATH (and everything in it) without recursion or PATH_MAX limits, never following links.
+    Missing PATH is a no-op; any real delete failure raises (never hidden by ignore_errors)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    below, fd = [], os.open(path, flags)
+    try:
+        while True:
+            sub = None
+            with os.scandir(fd) as entries:
+                for e in entries:
+                    if e.is_dir(follow_symlinks=False):
+                        sub = e.name
+                        break
+                    os.unlink(e.name, dir_fd=fd)
+            if sub is not None:                   # down into it; back up once it is empty
+                child = os.open(sub, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                below.append(sub)
+            elif below:
+                up = os.open('..', flags, dir_fd=fd)
+                os.close(fd)
+                fd = up
+                os.rmdir(below.pop(), dir_fd=fd)
+            else:
+                break
+    finally:
+        os.close(fd)
+    os.rmdir(path)
+
+
 def hostile(members, version=None, fmt=tarfile.DEFAULT_FORMAT, glob=None):
     """A runner-like tarball (gzip) with extra tarfile members: (TarInfo, data or None) pairs; `glob`, the keys of a
     global pax header at its start."""
@@ -169,7 +207,7 @@ class Refresh(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
-        shutil.rmtree(cls.certs, True)
+        remove_tree(cls.certs)
 
     def setUp(self):
         s = self.server
@@ -177,7 +215,7 @@ class Refresh(unittest.TestCase):
         s.downloading.clear()
         s.cut, s.hold, s.redirect = False, None, None
         self.d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_tree, self.d)
         os.makedirs(self.path('bin'))
         os.makedirs(self.path('opt'), 0o755)
         self.template = self.path('opt/runner-template')
@@ -312,7 +350,7 @@ class Refresh(unittest.TestCase):
                     self.assertEqual(self.version(), f'{NEW}\n')
                     self.assertEqual(self.floor(), f'{NEW}\n')   # no second step back below it
                 finally:
-                    shutil.rmtree(self.template, True)
+                    remove_tree(self.template)
 
     def test_a_rollback_never_goes_below_the_floor(self):
         """An old release marked "latest" by mistake (or by someone with write access) is not installed by itself:
@@ -652,9 +690,9 @@ class Refresh(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(self.d)), ['bin', 'launch.conf', 'opt', 'run', 'victim'])
             self.assert_kept(got, word, ino)
         finally:   # the next case starts from an old template again
-            shutil.rmtree(self.template, True)
+            remove_tree(self.template)
             for n in os.listdir(self.path('opt')):
-                shutil.rmtree(self.path(f'opt/{n}'), True)
+                remove_tree(self.path(f'opt/{n}'))
 
     def test_a_tarball_that_reaches_outside_the_template_is_refused(self):
         sym, hard, d = tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE
@@ -1107,7 +1145,7 @@ class Timer(unittest.TestCase):
         if not shutil.which('systemd-analyze'):
             self.skipTest('no systemd-analyze')
         d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(remove_tree, d)
         for ext in ('service', 'timer'):
             with open(os.path.join(HERE, f'fork-fleet-refresh.{ext}')) as f:
                 text = f.read().replace('/opt/fork-fleet/fork-fleet-launch.sh', LAUNCH)
@@ -1160,7 +1198,7 @@ class Timer(unittest.TestCase):
         with open(os.path.join(os.path.dirname(HERE), 'fork-fleet.md')) as f:
             line = next(x.strip()[2:].strip() for x in f if 'mv -T /opt/fork-fleet/runner-template' in x)
         d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(remove_tree, d)
         line = line.replace('/opt/', f'{d}/opt/').replace('/run/', f'{d}/run/').replace('/etc/', f'{d}/etc/')
         os.makedirs(f'{d}/opt/fork-fleet/runner-template')
         os.makedirs(f'{d}/opt/fork-fleet/.runner-template.refresh.AbC123/new')
@@ -1175,6 +1213,7 @@ class Timer(unittest.TestCase):
             return subprocess.run(['bash', '-c', line], capture_output=True, text=True, timeout=60)
 
         write_conf()
+        self.addCleanup(lambda: os.path.isdir(f'{d}/etc/fork-fleet') and os.chmod(f'{d}/etc/fork-fleet', 0o700))
         os.chmod(conf, 0o400)   # sed fails: it stops half-way, after the move
         os.chmod(f'{d}/etc/fork-fleet', 0o500)
         self.assertNotEqual(run().returncode, 0)
@@ -1200,7 +1239,7 @@ class Timer(unittest.TestCase):
         if not shutil.which('systemd-analyze'):
             self.skipTest('no systemd-analyze')
         d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(remove_tree, d)
         with open(os.path.join(HERE, 'fork-fleet-refresh.service')) as f:
             text = f.read().replace('/opt/fork-fleet/fork-fleet-launch.sh', LAUNCH)
         path = os.path.join(d, 't3code-fleet-refresh.service')

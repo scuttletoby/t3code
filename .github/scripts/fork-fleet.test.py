@@ -86,6 +86,44 @@ def launcher_tmp():
     return tempfile.mkdtemp(dir=base)
 
 
+def remove_tree(path):
+    """Remove PATH (and everything in it) without recursion or PATH_MAX limits, never following links.
+    Missing PATH is a no-op; any real delete failure raises (never hidden by ignore_errors)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    below, fd = [], os.open(path, flags)
+    try:
+        while True:
+            sub = None
+            with os.scandir(fd) as entries:
+                for e in entries:
+                    if e.is_dir(follow_symlinks=False):
+                        sub = e.name
+                        break
+                    os.unlink(e.name, dir_fd=fd)
+            if sub is not None:                   # down into it; back up once it is empty
+                child = os.open(sub, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                below.append(sub)
+            elif below:
+                up = os.open('..', flags, dir_fd=fd)
+                os.close(fd)
+                fd = up
+                os.rmdir(below.pop(), dir_fd=fd)
+            else:
+                break
+    finally:
+        os.close(fd)
+    os.rmdir(path)
+
+
 def fake_ls_remote(argv, **kw):
     """`git ls-remote --exit-code <repo> <ref>` of this repository: SYNCED's tag exists, UNKNOWN's read fails."""
     code = 0 if argv[-1].endswith(SYNCED) else 128 if argv[-1].endswith(UNKNOWN) else 2
@@ -1909,7 +1947,7 @@ class Launcher(unittest.TestCase):
         # folder its group may write (closed_folder), and a test's own folders must not trip it.
         self.addCleanup(os.umask, os.umask(0o022))
         self.d = launcher_tmp()
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_tree, self.d)
         self.rec = self.path('rec')
         os.mkdir(self.rec)
         os.mkdir(self.path('bin'))
@@ -3127,7 +3165,7 @@ class Launcher(unittest.TestCase):
         if not os.path.isdir(shm) or os.stat(shm).st_dev == os.stat(self.d).st_dev:
             self.skipTest('no second filesystem to test with')
         other = tempfile.mkdtemp(dir=shm)
-        self.addCleanup(shutil.rmtree, other, True)
+        self.addCleanup(remove_tree, other)
         self.conf(WORK_ROOT=os.path.join(other, 'runners'))
         self.refused('must be on one filesystem')
 
@@ -3549,7 +3587,7 @@ class Launcher(unittest.TestCase):
         secret = self.write('secret.json', '{"secret": 1}', 0o600)
 
         def answer(setup):
-            shutil.rmtree(self.path('var/runners'), ignore_errors=True)
+            remove_tree(self.path('var/runners'))
             for name in ('rec/lane-show', f'run/{self.LANE_NAME}.result'):
                 if os.path.exists(self.path(name)):
                     os.remove(self.path(name))
@@ -3596,7 +3634,7 @@ class Launcher(unittest.TestCase):
                            re.M | re.S).group(1)
 
         def swapped(swap):
-            shutil.rmtree(self.path('var/runners'), ignore_errors=True)
+            remove_tree(self.path('var/runners'))
             out = self.lane_copy()
             # At the race's own point: right after out was listed, before the file is opened.
             hook = ('import os, sys\n_ls = os.listdir\n'
@@ -4083,7 +4121,7 @@ class Launcher(unittest.TestCase):
         # a big /tmp: its budget; the probe itself is run below on a folder of its own).
         if os.path.isdir('/dev/shm') and os.access('/dev/shm', os.W_OK):
             shm = tempfile.mkdtemp(dir='/dev/shm', prefix='!fork-fleet-test-')
-            self.addCleanup(shutil.rmtree, shm, True)
+            self.addCleanup(remove_tree, shm)
             sock = socket.socket(socket.AF_UNIX)
             self.addCleanup(sock.close)
             sock.bind(os.path.join(shm, evil + '.sock'))
@@ -4101,7 +4139,7 @@ class Launcher(unittest.TestCase):
         roots = "('/tmp', '/var/tmp', '/run', '/dev/shm')"
         self.assertIn(roots, walls_probe())
         d = launcher_tmp()
-        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(remove_tree, d)
         sock = socket.socket(socket.AF_UNIX)
         self.addCleanup(sock.close)
         sock.bind(os.path.join(d, evil + '.sock'))
@@ -4255,7 +4293,7 @@ class Launcher(unittest.TestCase):
         with open(LAUNCH) as f:
             code = f.read().split(f"read -r -d '' {name} <<'EOF' || true\n", 1)[1].split('\nEOF\n', 1)[0]
         bin_ = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, bin_, True)
+        self.addCleanup(remove_tree, bin_)
         errors = {'refused': 'No route to host', 'eperm': 'Operation not permitted', 'reset': 'Connection refused'}
         fake = {'open': 'exit 0', 'drop': 'exit 124', 'killed': 'exit 137', 'gone': 'exit 127'}.get(outcome) or (
             f'echo "bash: connect: {errors[outcome]}" >&2; '
@@ -4359,7 +4397,7 @@ class Launcher(unittest.TestCase):
         port = self.server()
         if os.path.isdir('/dev/shm'):   # a socket where a desktop keeps them (WSLg's): the probe must name it
             shm = tempfile.mkdtemp(dir='/dev/shm', prefix='fork-fleet-test-')
-            self.addCleanup(shutil.rmtree, shm, True)
+            self.addCleanup(remove_tree, shm)
             sock = socket.socket(socket.AF_UNIX)
             sock.bind(os.path.join(shm, 's'))
             sock.close()
@@ -5060,7 +5098,7 @@ class WallsProof(unittest.TestCase):
         self.assertIn('ns=fork-fleet-$user ', launch)
         self.assertIn('NetworkNamespacePath=/run/netns/fork-fleet-$user', launch)
         tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(remove_tree, tmp)
         bin_, rec = os.path.join(tmp, 'bin'), os.path.join(tmp, 'rec')
         os.makedirs(bin_)
         os.makedirs(os.path.join(tmp, 'netns'))
@@ -5112,7 +5150,7 @@ class WallsProof(unittest.TestCase):
     def fakes(self, scripts):
         """A folder of fake commands (name: bash body), first on PATH; $T is the test's temp folder."""
         tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(remove_tree, tmp)
         os.makedirs(os.path.join(tmp, 'bin'))
         for name, body in scripts.items():
             with open(os.path.join(tmp, 'bin', name), 'w') as f:
@@ -5235,7 +5273,7 @@ class LaneJob(unittest.TestCase):
 
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix='lane-job-')
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_tree, self.d)
         self.rec, self.copy = os.path.join(self.d, 'rec'), os.path.join(self.d, 'copy')
         for d in (self.rec, self.copy, os.path.join(self.d, 'bin')):
             os.mkdir(d)
@@ -5357,7 +5395,7 @@ class LauncherAsRoot(unittest.TestCase):
 
     def setUp(self):
         self.d = launcher_tmp()
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_tree, self.d)
         os.chmod(self.d, 0o711)   # the runner users pass through to their copies, as through /var/lib
         self.rec = self.path('rec')
         for d in ('rec', 'bin', 'template/bin', 'linger'):
@@ -5483,11 +5521,11 @@ class LauncherAsRoot(unittest.TestCase):
         a, b = self.USERS
         pb = pwd.getpwnam(b)
         victim_dir = tempfile.mkdtemp(prefix='fork-fleet-victim-', dir='/etc')
-        self.addCleanup(shutil.rmtree, victim_dir, True)
+        self.addCleanup(remove_tree, victim_dir)
         os.chmod(victim_dir, 0o755)
         victim = os.path.join(victim_dir, 'planted')
         bdir = tempfile.mkdtemp(prefix='fork-fleet-race-', dir='/dev/shm')
-        self.addCleanup(shutil.rmtree, bdir, True)
+        self.addCleanup(remove_tree, bdir)
         os.chown(bdir, pb.pw_uid, pb.pw_gid)
         os.chmod(bdir, 0o755)
         sub = os.path.join(bdir, 'sub')
@@ -5578,7 +5616,7 @@ class LauncherAsRoot(unittest.TestCase):
             srv = socket.create_server(addr)
             self.addCleanup(srv.close)
         web = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, web, True)
+        self.addCleanup(remove_tree, web)
         for cmd in (['nsenter', '--net=/run/netns/fft-lan', 'python3', '-I', '-c',
                      'import socket, time\nss = [socket.create_server(("0.0.0.0", p)) for p in (22, 53)]\n'
                      'time.sleep(600)'],
@@ -5663,7 +5701,7 @@ class LauncherAsRoot(unittest.TestCase):
         later mount, git, node, java and docker work, and a drive outside /mnt and /media (before or after the job
         started), the host's /run and a share mounted later under an allowed path stay hidden (hidden_from_job)."""
         late = tempfile.mkdtemp(prefix='fork-fleet-allowed-', dir='/var/lib')   # ALLOW_PATHS: no /tmp path is
-        self.addCleanup(shutil.rmtree, late, True)
+        self.addCleanup(remove_tree, late)
         os.chmod(late, 0o755)
         self.conf(ALLOW_PATHS=late)
         import http.server, threading
@@ -5695,7 +5733,7 @@ class LauncherAsRoot(unittest.TestCase):
         # file systems, so it can change no regular file or folder there, whatever its mode or ACL. (A read-only mount
         # does not stop a write to a FIFO or a connect to a socket: neither keeps anything once no process has it open.)
         shared = tempfile.mkdtemp(prefix='fork-fleet-allowed-', dir='/var/lib')
-        self.addCleanup(shutil.rmtree, shared, True)
+        self.addCleanup(remove_tree, shared)
         os.chmod(shared, 0o755)
         open_to = {f'{shared}/anyone': (-1, 0o666), f'{shared}/group': (grp.getgrnam(self.USERS[0]).gr_gid, 0o664)}
         for f, (gid, mode) in open_to.items():
@@ -5763,7 +5801,7 @@ class LauncherAsRoot(unittest.TestCase):
         dropin = f'/run/systemd/system/{unit}.d'
         self.assertFalse(os.path.lexists(dropin))
         self.addCleanup(subprocess.run, ['systemctl', 'daemon-reload'], capture_output=True, timeout=120)
-        self.addCleanup(shutil.rmtree, dropin, True)
+        self.addCleanup(remove_tree, dropin)
         os.makedirs(dropin)
         with open(os.path.join(dropin, '50-endless.conf'), 'w') as f:
             f.write('[Service]\nTimeoutStopSec=infinity\n')
@@ -5781,7 +5819,7 @@ class LauncherAsRoot(unittest.TestCase):
             unit = f'fork-fleet-{name}.service'
             dropin = f'/run/systemd/system/{unit}.d'
             self.assertFalse(os.path.lexists(dropin))
-            self.addCleanup(shutil.rmtree, dropin, True)
+            self.addCleanup(remove_tree, dropin)
             os.makedirs(dropin)
             with open(os.path.join(dropin, '50-endless.conf'), 'w') as f:
                 f.write(f'[Service]\n{drop}\n')
@@ -5805,7 +5843,7 @@ class LauncherAsRoot(unittest.TestCase):
             unit = f'fork-fleet-{name}.service'
             dropin = f'/run/systemd/system/{unit}.d'
             self.assertFalse(os.path.lexists(dropin))
-            self.addCleanup(shutil.rmtree, dropin, True)
+            self.addCleanup(remove_tree, dropin)
             os.makedirs(dropin)
             with open(os.path.join(dropin, '50-type.conf'), 'w') as f:
                 f.write(f'[Service]\n{drop}\n')
@@ -6917,6 +6955,35 @@ class TestFiles(unittest.TestCase):
             with open(path, encoding='utf-8') as f:
                 bad += [f'{os.path.relpath(path, repo)}:{x}' for x in skip_misuse(f.read(), path)]
         self.assertEqual(bad, [])
+
+    def test_remove_tree_deletes_deep_trees_and_never_hides_errors(self):
+        """Cleanup deletes a 1500-deep tree past PATH_MAX and Python's recursion limit (as a failed prune test leaves),
+        never follows links, ignores an already-gone root, and raises on a real delete error."""
+        base = tempfile.mkdtemp(prefix='fork-fleet-cleanup-')
+        self.addCleanup(remove_tree, base)
+        target = os.path.join(base, 'outside')
+        with open(target, 'w') as f:
+            f.write('keep\n')
+        victim = os.path.join(base, 'victim')
+        os.makedirs(os.path.join(victim, 'var/runners/fleet-vm-t3code-11/home'))
+        deep_tree(os.path.join(victim, 'var/runners/fleet-vm-t3code-11/home'))
+        os.symlink(target, os.path.join(victim, 'link'))
+        remove_tree(victim)
+        self.assertFalse(os.path.lexists(victim))
+        self.assertTrue(os.path.isfile(target))
+        remove_tree(victim)   # already gone: clean no-op
+        if os.geteuid() != 0:
+            locked = os.path.join(base, 'locked')
+            os.makedirs(locked)
+            open(os.path.join(locked, 'f'), 'w').close()
+            os.chmod(locked, 0o500)
+            try:
+                with self.assertRaises(PermissionError):
+                    remove_tree(locked)
+            finally:
+                os.chmod(locked, 0o700)
+            remove_tree(locked)
+            self.assertFalse(os.path.lexists(locked))
 
 
 class SkipMisuse(unittest.TestCase):
