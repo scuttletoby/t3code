@@ -1,36 +1,64 @@
+// oxlint-disable effecttsgo/node-builtin-import -- a shared folder is read with open flags
+// (O_NOFOLLOW, O_NONBLOCK), lstat, link and fchmod, which the FileSystem service does not expose.
 /**
- * Fork (issue 1824): the folder an agent guard and this server share (`<stateDir>/guard-approvals`,
- * env `T3CODE_GUARD_APPROVALS_DIR`). The guard writes `requests/<id>.json`; only this server writes
- * `decisions/<id>.json` (linked, never over an earlier one) and `woken/<id>.json` (wake went out).
- * Request fields are untrusted: a bad file is skipped and named; an unreadable folder says so.
+ * Fork (issue 1824): the folder an agent guard and this server share (`T3CODE_GUARD_APPROVALS_DIR`)
+ * and the server's own ledger of the decisions it wrote (outside that folder; only it is relayed).
  */
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import type * as PlatformError from "effect/PlatformError";
 
 import * as ServerConfig from "../../config.ts";
 
-/** The folder in the server's state folder. */
+/** The shared folder in the server's state folder; the guard writes `requests/`, the server `decisions/`. */
 export const GUARD_APPROVALS_FOLDER = "guard-approvals";
+/** The server's own record of each decision it wrote: no agent session is told where it is. */
+export const GUARD_APPROVALS_LEDGER_FOLDER = "guard-approvals-ledger";
 /** The env var provider sessions get it in, next to T3CODE_THREAD_ID, so guard hooks find it. */
 export const GUARD_APPROVALS_ENV = "T3CODE_GUARD_APPROVALS_DIR";
-/** A request with no decision is pending while younger than this; older ones may be pruned. */
-export const PENDING_MS = 7 * 24 * 60 * 60 * 1000;
+/** A request with no decision is pending while younger than this: the guard's life of a request. */
+export const PENDING_MS = 24 * 60 * 60 * 1000;
 /** How long an approval lets the guard run the command (`until` in the decision). */
 export const DECISION_VALID_MS = 24 * 60 * 60 * 1000;
-/** A request file larger than this is skipped (a command is text, not a payload). */
-const FILE_MAX_BYTES = 256 * 1024;
+/** A request dated further ahead than this is skipped (the guard's clock skew). */
+export const FUTURE_MS = 5 * 60 * 1000;
+/** Files older than this (by mtime) are removed at the start. */
+const PRUNE_MS = 7 * 24 * 60 * 60 * 1000;
+/** A temp file older than this is a write a stop cut short. */
+const TEMP_PRUNE_MS = 60 * 60 * 1000;
+/** A file larger than this is skipped (a command is text, not a payload). */
+export const FILE_MAX_BYTES = 256 * 1024;
+/** The guard files no request for a longer command: the owner could not read all of it. */
+const COMMAND_MAX = 20_000;
+/** Folder entries looked at per listing, and the newest files read of them, at most. */
+export const ENTRIES_MAX = 20_000;
+export const SCAN_MAX = 2000;
+const SCRIPTS_MAX = 64;
+/** The longest skip reason or file name shown. */
+const ISSUE_MAX = 200;
 const ID = /^[a-z0-9]{16}$/;
+const NAME = /^([a-z0-9]{16})\.json$/;
+/** `.<id>.tmp` (the guard's) and `.<id>.<uuid>.tmp` (this server's). */
+const TEMP = /^\.[a-z0-9]{16}(?:\.[0-9a-f-]{36})?\.tmp$/;
 const GUARD = /^[A-Za-z0-9._-]{1,64}$/;
 const THREAD_ID = /^[^\s\u0000-\u001f\u007f]{1,256}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const ABSOLUTE = /^(?:\/|[A-Za-z]:[\\/])/;
+/** What Python's `str.split()` splits on: the guard's hash joins the words with one space. */
+const PY_WHITESPACE =
+  /[\t\n\v\f\r\u001c-\u001f \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
 
 export const isGuardApprovalId = (id: string) => ID.test(id);
+
+const capped = (text: string) =>
+  text.length > ISSUE_MAX ? `${text.slice(0, ISSUE_MAX - 1)}…` : text;
 
 /** A time in a file: ms since the epoch, or ISO 8601 text; `null` when it is neither. */
 export function timeOf(value: unknown): number | null {
@@ -38,13 +66,24 @@ export function timeOf(value: unknown): number | null {
   return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : null;
 }
 
-/** The guard's file, as read: every field checked for shape. */
+export type GuardScript = readonly [path: string, sha256: string];
+
+/** The guard's `approval_sha`: the command's words joined by one space, then each script's path and sha. */
+export function approvalSha(command: string, scripts: ReadonlyArray<GuardScript>): string {
+  const words = command.split(PY_WHITESPACE).filter((word) => word !== "");
+  const text = words.join(" ") + scripts.map(([path, sha]) => `\0${path}\0${sha}`).join("");
+  return NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** The guard's file, as read: every field checked for shape, and its sha recomputed. */
 export interface GuardRequest {
   readonly id: string;
   readonly guard: string;
   /** The guard's T3CODE_THREAD_ID; `null` when the session had none (not a T3 thread). */
   readonly threadId: string | null;
   readonly command: string;
+  /** The script files the command runs, as the guard read them; part of the sha. */
+  readonly scripts: ReadonlyArray<GuardScript>;
   readonly commandSha256: string;
   readonly cwd: string;
   readonly reason: string;
@@ -52,8 +91,8 @@ export interface GuardRequest {
 }
 
 /**
- * The server's file: what the guard reads to let the command run once. Times are ms here and
- * ISO 8601 (UTC, `Z`) in the file, as the guard reads them; it trusts at most 24 h after decidedAt.
+ * The server's file in `decisions/`: what the guard reads to let the command run once. Times are ms
+ * here and ISO 8601 (UTC, `Z`) in the file, as the guard reads them.
  */
 export interface GuardDecision {
   readonly version: 1;
@@ -63,6 +102,17 @@ export interface GuardDecision {
   readonly cwd: string;
   readonly decidedAt: number;
   readonly until: number;
+}
+
+/** The server's record of a decision it wrote, with what its wake needs; the only thing relayed. */
+export interface GuardLedgerEntry extends GuardDecision {
+  readonly command: string;
+  readonly scripts: ReadonlyArray<GuardScript>;
+  readonly threadId: string | null;
+  /** The requester's top thread when it was decided: woken when the requester is gone by then. */
+  readonly topThreadId: string | null;
+  readonly wokenAt: number | null;
+  readonly wokenThreadId: string | null;
 }
 
 export interface GuardSkipped {
@@ -75,23 +125,39 @@ type GuardSkippedIssue = { readonly ok: false; readonly issue: string };
 
 const bad = (issue: string): GuardSkippedIssue => ({ ok: false, issue });
 
-/** A request file's text as a request, or what is wrong with it. `file` is its name in `requests/`. */
-export function decodeGuardRequest(file: string, text: string): Decoded {
-  let parsed: unknown;
+const parseObject = (text: string): Record<string, unknown> | null => {
   try {
-    parsed = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
-    return bad("it is not JSON (a write cut short?)");
+    return null;
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return bad("it is not a JSON object");
+};
+
+const decodeScripts = (value: unknown): ReadonlyArray<GuardScript> | null => {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > SCRIPTS_MAX) return null;
+  const scripts: Array<GuardScript> = [];
+  for (const each of value as Array<unknown>) {
+    if (!Array.isArray(each) || each.length !== 2) return null;
+    const [path, sha] = each as Array<unknown>;
+    if (typeof path !== "string" || path.length > 4096 || !ABSOLUTE.test(path)) return null;
+    if (path.includes("\u0000") || typeof sha !== "string" || !SHA256.test(sha)) return null;
+    scripts.push([path, sha]);
   }
-  const r = parsed as Record<string, unknown>;
-  if (r.version !== 1) {
-    return bad(
-      `its version is ${JSON.stringify(r.version) ?? "missing"}, not 1, the one this T3 Code reads`,
-    );
-  }
+  return scripts;
+};
+
+/**
+ * A request file's text as a request, or what is wrong with it. `file` is its name in `requests/`.
+ * Only `typeof` and patterns touch the values: nothing in a file can throw or run long here.
+ */
+export function decodeGuardRequest(file: string, text: string): Decoded {
+  const r = parseObject(text);
+  if (r === null) return bad("it is not a JSON object (a write cut short?)");
+  if (r.version !== 1) return bad("its version is not 1, the one this T3 Code reads");
   if (typeof r.id !== "string" || !ID.test(r.id))
     return bad("its id is not 16 letters a-z or digits");
   if (file !== `${r.id}.json`) return bad("its name is not <its id>.json");
@@ -100,11 +166,22 @@ export function decodeGuardRequest(file: string, text: string): Decoded {
   if (r.threadId !== null && (typeof r.threadId !== "string" || !THREAD_ID.test(r.threadId))) {
     return bad("its threadId is not a thread id or null");
   }
-  if (typeof r.command !== "string" || r.command.trim() === "" || r.command.includes("\u0000")) {
-    return bad("its command is empty or not text");
+  if (
+    typeof r.command !== "string" ||
+    r.command.trim() === "" ||
+    r.command.length > COMMAND_MAX ||
+    r.command.includes("\u0000")
+  ) {
+    return bad(`its command is empty, not text or longer than ${COMMAND_MAX} characters`);
   }
+  const scripts = decodeScripts(r.scripts);
+  if (scripts === null) return bad("its scripts are not a list of [absolute path, sha256]");
   if (typeof r.commandSha256 !== "string" || !SHA256.test(r.commandSha256)) {
     return bad("its commandSha256 is not 64 lowercase hex digits");
+  }
+  // What the owner reads is what the guard lets run: a file whose text differs is never shown.
+  if (approvalSha(r.command, scripts) !== r.commandSha256) {
+    return bad("its commandSha256 does not match its command and scripts");
   }
   if (
     typeof r.cwd !== "string" ||
@@ -114,7 +191,7 @@ export function decodeGuardRequest(file: string, text: string): Decoded {
   ) {
     return bad("its cwd is not an absolute folder path");
   }
-  if (typeof r.reason !== "string") return bad("its reason is not text");
+  if (typeof r.reason !== "string" || r.reason.length > 4096) return bad("its reason is not text");
   const createdAt = timeOf(r.createdAt);
   if (createdAt === null) return bad("its createdAt is not a time (ms or ISO 8601)");
   return {
@@ -124,6 +201,7 @@ export function decodeGuardRequest(file: string, text: string): Decoded {
       guard: r.guard,
       threadId: r.threadId,
       command: r.command,
+      scripts,
       commandSha256: r.commandSha256,
       cwd: r.cwd,
       // One line of at most 300 characters, as the contract has it, whatever the file holds.
@@ -136,74 +214,355 @@ export function decodeGuardRequest(file: string, text: string): Decoded {
 /** The decision as its file holds it: times as ISO 8601 text in UTC. */
 export const encodeDecision = (d: GuardDecision) =>
   `${JSON.stringify({
-    ...d,
+    version: d.version,
+    id: d.id,
+    decision: d.decision,
+    commandSha256: d.commandSha256,
+    cwd: d.cwd,
     decidedAt: DateTime.formatIso(DateTime.makeUnsafe(d.decidedAt)),
     until: DateTime.formatIso(DateTime.makeUnsafe(d.until)),
   })}\n`;
 
+/** The server's own ledger entry: written and read only by this server. */
+const encodeLedger = (entry: GuardLedgerEntry) => `${JSON.stringify(entry)}\n`;
+
+/** The decision file's fields this server compares with its ledger; `null` when it is not one. */
 const decodeDecision = (text: string): GuardDecision | null => {
-  try {
-    const d = JSON.parse(text) as Record<string, unknown> | null;
-    if (d === null || typeof d !== "object") return null;
-    const decidedAt = timeOf(d.decidedAt);
-    const until = timeOf(d.until);
-    return (d.decision === "approved" || d.decision === "declined") &&
-      decidedAt !== null &&
-      until !== null
-      ? ({ ...d, decidedAt, until } as unknown as GuardDecision)
-      : null;
-  } catch {
+  const d = parseObject(text);
+  if (d === null) return null;
+  const decidedAt = timeOf(d.decidedAt);
+  const until = timeOf(d.until);
+  return d.version === 1 &&
+    typeof d.id === "string" &&
+    (d.decision === "approved" || d.decision === "declined") &&
+    typeof d.commandSha256 === "string" &&
+    typeof d.cwd === "string" &&
+    decidedAt !== null &&
+    until !== null
+    ? {
+        version: 1,
+        id: d.id,
+        decision: d.decision,
+        commandSha256: d.commandSha256,
+        cwd: d.cwd,
+        decidedAt,
+        until,
+      }
+    : null;
+};
+
+const decodeLedger = (id: string, text: string): GuardLedgerEntry | null => {
+  const decision = decodeDecision(text);
+  const e = parseObject(text);
+  if (decision === null || e === null || decision.id !== id) return null;
+  const scripts = decodeScripts(e.scripts);
+  const nullableText = (value: unknown) =>
+    value === null ? null : typeof value === "string" ? value : undefined;
+  const threadId = nullableText(e.threadId);
+  const topThreadId = nullableText(e.topThreadId);
+  const wokenThreadId = nullableText(e.wokenThreadId);
+  const wokenAt = e.wokenAt === null ? null : timeOf(e.wokenAt);
+  if (
+    typeof e.command !== "string" ||
+    scripts === null ||
+    threadId === undefined ||
+    topThreadId === undefined ||
+    wokenThreadId === undefined ||
+    (e.wokenAt !== null && wokenAt === null)
+  ) {
     return null;
   }
+  return {
+    ...decision,
+    command: e.command,
+    scripts,
+    threadId,
+    topThreadId,
+    wokenAt,
+    wokenThreadId,
+  };
 };
+
+/** The decision file matches what the ledger recorded: written by this server for this request. */
+export const sameDecision = (a: GuardDecision, b: GuardDecision) =>
+  a.id === b.id &&
+  a.decision === b.decision &&
+  a.commandSha256 === b.commandSha256 &&
+  a.cwd === b.cwd;
 
 export type RequestsRead =
   | {
       readonly ok: true;
-      /** Every request read, whatever its age or decision. */
+      /** The requests read (the newest 2000 files at most), whatever their age or decision. */
       readonly requests: ReadonlyArray<GuardRequest>;
       readonly skipped: ReadonlyArray<GuardSkipped>;
-      /** Ids that have a decision file. */
+      /** Ids with a decision this server wrote (in its ledger). */
       readonly decided: ReadonlySet<string>;
+      /** Ids with a decision file this server did not write: never relayed, named on the page. */
+      readonly foreign: ReadonlySet<string>;
     }
   | { readonly ok: false; readonly issue: string };
 
-/** A decision's file now: none, the decision, or a file that exists but is not one (decided all the same). */
+export type RequestRead =
+  | { readonly type: "none" }
+  /** A folder is not fit to use: nothing is read. */
+  | { readonly type: "unusable"; readonly issue: string }
+  | { readonly type: "skipped"; readonly issue: string }
+  | { readonly type: "read"; readonly request: GuardRequest };
+
+/** A decision file: none, the decision, or a file that is there but is not one (decided all the same). */
 export type DecisionRead =
   | { readonly type: "none" }
   | { readonly type: "read"; readonly decision: GuardDecision }
-  | { readonly type: "unreadable" };
+  | { readonly type: "unreadable"; readonly issue: string };
+
+export type LedgerRead =
+  | { readonly type: "none" }
+  | { readonly type: "read"; readonly entry: GuardLedgerEntry }
+  | { readonly type: "unreadable"; readonly issue: string };
 
 export interface GuardApprovalsStore {
-  /** The folder's absolute path; `null` when this server keeps none (a test of a part alone). */
+  /** The shared folder's absolute path; `null` when this server keeps none (a test of a part alone). */
   readonly dir: string | null;
   readonly read: Effect.Effect<RequestsRead>;
+  readonly request: (id: string) => Effect.Effect<RequestRead>;
   readonly decision: (id: string) => Effect.Effect<DecisionRead>;
-  /** Writes the decision unless one exists ("already"); fails with the reason when it cannot. */
+  /** Writes the decision file unless one exists ("already"); fails with the reason when it cannot. */
   readonly writeDecision: (decision: GuardDecision) => Effect.Effect<"written" | "already", string>;
-  /** Whether the decision's wake went out (or nobody was left to wake). */
-  readonly woken: (id: string) => Effect.Effect<boolean>;
+  readonly ledger: (id: string) => Effect.Effect<LedgerRead>;
+  /** Records a decision before its file is written; "already" when one is recorded. */
+  readonly writeLedger: (entry: GuardLedgerEntry) => Effect.Effect<"written" | "already", string>;
   /** Best effort: a mark that is not written means one more wake at worst, never a lost one. */
   readonly markWoken: (id: string, threadId: string | null, at: number) => Effect.Effect<void>;
-  /** Ids that have a decision file, for the start's sweep. */
-  readonly decisionIds: Effect.Effect<ReadonlyArray<string>>;
-  /** Makes the folders (0700) and removes requests, decisions and marks older than 7 days. */
+  /** Ids in the ledger, for the start's sweep. */
+  readonly ledgerIds: Effect.Effect<ReadonlyArray<string>>;
+  /** Makes the folders (0700) and removes files of this contract older than 7 days. */
   readonly tidy: (now: number) => Effect.Effect<void>;
 }
 
-const isNotFound = (error: PlatformError.PlatformError) =>
-  error._tag === "PlatformError" && error.reason._tag === "NotFound";
-
 const NO_STORE: GuardApprovalsStore = {
   dir: null,
-  read: Effect.succeed({ ok: true, requests: [], skipped: [], decided: new Set() }),
+  read: Effect.succeed({
+    ok: true,
+    requests: [],
+    skipped: [],
+    decided: new Set(),
+    foreign: new Set(),
+  }),
+  request: () => Effect.succeed({ type: "none" }),
   decision: () => Effect.succeed({ type: "none" }),
   writeDecision: () => Effect.fail("This server keeps no guard approvals."),
-  woken: () => Effect.succeed(true),
+  ledger: () => Effect.succeed({ type: "none" }),
+  writeLedger: () => Effect.fail("This server keeps no guard approvals."),
   markWoken: () => Effect.void,
-  decisionIds: Effect.succeed([]),
+  ledgerIds: Effect.succeed([]),
   tidy: () => Effect.void,
 };
+
+const codeOf = (error: unknown) =>
+  typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : "error";
+
+type FileRead =
+  | { readonly type: "missing" }
+  | { readonly type: "skip"; readonly issue: string }
+  | { readonly type: "text"; readonly text: string };
+
+/**
+ * One file, never through a symlink, a FIFO or a device (non-blocking open, then fstat), and never
+ * more than FILE_MAX_BYTES of it. Windows lacks the flags: there lstat looks first.
+ */
+export function readGuarded(file: string): FileRead {
+  let fd: number;
+  try {
+    if (NodeFS.constants.O_NOFOLLOW === undefined && NodeFS.lstatSync(file).isSymbolicLink()) {
+      return { type: "skip", issue: "it is a symlink" };
+    }
+    fd = NodeFS.openSync(
+      file,
+      NodeFS.constants.O_RDONLY |
+        (NodeFS.constants.O_NOFOLLOW ?? 0) |
+        (NodeFS.constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = codeOf(error);
+    if (code === "ENOENT") return { type: "missing" };
+    return {
+      type: "skip",
+      issue: code === "ELOOP" ? "it is a symlink" : `it cannot be read (${code})`,
+    };
+  }
+  try {
+    const info = NodeFS.fstatSync(fd);
+    if (!info.isFile()) return { type: "skip", issue: "it is not a plain file" };
+    if (info.size > FILE_MAX_BYTES) {
+      return { type: "skip", issue: `it is larger than ${FILE_MAX_BYTES} bytes` };
+    }
+    // One byte more than allowed: a file that grew since the fstat is still caught.
+    const bytes = Buffer.alloc(FILE_MAX_BYTES + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const read = NodeFS.readSync(fd, bytes, size, bytes.length - size, size);
+      if (read <= 0) break;
+      size += read;
+    }
+    if (size > FILE_MAX_BYTES) {
+      return { type: "skip", issue: `it is larger than ${FILE_MAX_BYTES} bytes` };
+    }
+    return {
+      type: "text",
+      text: new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)),
+    };
+  } catch (error) {
+    return { type: "skip", issue: `it cannot be read (${codeOf(error)}, or not UTF-8)` };
+  } finally {
+    NodeFS.closeSync(fd);
+  }
+}
+
+type Listed = { readonly name: string; readonly id: string; readonly mtimeMs: number };
+
+type Listing =
+  | {
+      readonly ok: true;
+      /** Plain files with a contract name, newest first. */
+      readonly files: ReadonlyArray<Listed>;
+      /** Other entries, named (never followed). */
+      readonly skipped: ReadonlyArray<GuardSkipped>;
+      /** Temp files (`.<id>...tmp`), for the tidy. */
+      readonly temps: ReadonlyArray<Listed>;
+      /** Entries past ENTRIES_MAX, not looked at. */
+      readonly more: boolean;
+    }
+  | { readonly ok: false; readonly issue: string };
+
+/** A folder's entries, ENTRIES_MAX at most; each one lstat'ed, none followed. */
+function listFolder(folder: string): Listing {
+  let dir: NodeFS.Dir;
+  try {
+    dir = NodeFS.opendirSync(folder);
+  } catch (error) {
+    const code = codeOf(error);
+    if (code === "ENOENT") return { ok: true, files: [], skipped: [], temps: [], more: false };
+    return { ok: false, issue: `the folder ${folder} cannot be read (${code})` };
+  }
+  const files: Array<Listed> = [];
+  const temps: Array<Listed> = [];
+  const skipped: Array<GuardSkipped> = [];
+  let seen = 0;
+  let more = false;
+  try {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+      if (seen++ >= ENTRIES_MAX) {
+        more = true;
+        break;
+      }
+      const name = entry.name;
+      const isTemp = TEMP.test(name);
+      const match = NAME.exec(name);
+      if (!isTemp && match === null) {
+        // A dot file is someone's write in flight; anything else is named.
+        if (!name.startsWith("."))
+          skipped.push({ file: capped(name), issue: "its name is not <id>.json" });
+        continue;
+      }
+      let info: NodeFS.Stats;
+      try {
+        info = NodeFS.lstatSync(NodePath.join(folder, name));
+      } catch {
+        continue; // gone between the listing and the lstat
+      }
+      if (!info.isFile()) {
+        if (!isTemp) skipped.push({ file: name, issue: "it is not a plain file" });
+        continue;
+      }
+      const listed = { name, id: match?.[1] ?? "", mtimeMs: info.mtimeMs };
+      (isTemp ? temps : files).push(listed);
+    }
+  } catch (error) {
+    return { ok: false, issue: `the folder ${folder} cannot be read (${codeOf(error)})` };
+  } finally {
+    try {
+      dir.closeSync();
+    } catch {
+      // closed already
+    }
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+  return { ok: true, files, skipped, temps, more };
+}
+
+/** Writes bytes to a new temp file (exclusive, no-follow, 0600, on disk). */
+function writeTemp(folder: string, id: string, text: string): string {
+  const temp = NodePath.join(folder, `.${id}.${SecureRandom.uuidV4Unsafe()}.tmp`);
+  const fd = NodeFS.openSync(
+    temp,
+    NodeFS.constants.O_WRONLY |
+      NodeFS.constants.O_CREAT |
+      NodeFS.constants.O_EXCL |
+      (NodeFS.constants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  try {
+    NodeFS.fchmodSync(fd, 0o600);
+    NodeFS.writeFileSync(fd, text);
+    NodeFS.fsyncSync(fd);
+  } finally {
+    NodeFS.closeSync(fd);
+  }
+  return temp;
+}
+
+/** Links a new file in whole under its name: never over an earlier one (two taps: the second finds the first). */
+function linkNew(folder: string, id: string, text: string): "written" | "already" {
+  const temp = writeTemp(folder, id, text);
+  try {
+    NodeFS.linkSync(temp, NodePath.join(folder, `${id}.json`));
+    return "written";
+  } catch (error) {
+    if (codeOf(error) === "EEXIST") return "already";
+    throw error;
+  } finally {
+    try {
+      NodeFS.unlinkSync(temp);
+    } catch {
+      // the tidy removes it
+    }
+  }
+}
+
+/**
+ * The folder is there (made 0700 when missing), a real folder of this server's user that no one
+ * else can write; else what is wrong, and it is not used.
+ */
+function folderIssue(
+  folder: string,
+  host: { readonly windows: boolean; readonly uid: number | undefined },
+): string | null {
+  try {
+    NodeFS.mkdirSync(folder, { mode: 0o700 });
+  } catch (error) {
+    if (codeOf(error) !== "EEXIST") {
+      return `the folder ${folder} cannot be made (${codeOf(error)})`;
+    }
+  }
+  let info: NodeFS.Stats;
+  try {
+    info = NodeFS.lstatSync(folder);
+  } catch (error) {
+    return `the folder ${folder} cannot be read (${codeOf(error)})`;
+  }
+  if (info.isSymbolicLink()) return `${folder} is a symlink, not a folder: it is not used`;
+  if (!info.isDirectory()) return `${folder} is not a folder: it is not used`;
+  if (host.uid !== undefined && info.uid !== host.uid) {
+    return `the folder ${folder} belongs to another user: it is not used`;
+  }
+  if (!host.windows && (info.mode & 0o022) !== 0) {
+    return `other users can write in the folder ${folder}: it is not used (chmod 700 it)`;
+  }
+  return null;
+}
 
 /**
  * This server's folder as an absolute path, for `T3CODE_GUARD_APPROVALS_DIR` in each agent's env;
@@ -218,199 +577,190 @@ export const guardApprovalsDir: Effect.Effect<string | null> = Effect.gen(functi
 
 /** The store of this server's state folder; without the server's config, none. */
 export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effect.gen(function* () {
+  const dir = yield* guardApprovalsDir;
   const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
-  const paths = yield* Effect.serviceOption(Path.Path);
-  if (Option.isNone(config) || Option.isNone(fileSystem) || Option.isNone(paths)) return NO_STORE;
-  const fs = fileSystem.value;
-  const path = paths.value;
-  const dir = path.resolve(path.join(config.value.stateDir, GUARD_APPROVALS_FOLDER));
-  const requestsDir = path.join(dir, "requests");
-  const decisionsDir = path.join(dir, "decisions");
-  const wokenDir = path.join(dir, "woken");
+  if (dir === null || Option.isNone(config)) return NO_STORE;
+  const requestsDir = NodePath.join(dir, "requests");
+  const decisionsDir = NodePath.join(dir, "decisions");
+  const ledgerDir = NodePath.resolve(config.value.stateDir, GUARD_APPROVALS_LEDGER_FOLDER);
+  const host = {
+    windows: (yield* HostProcess.Platform) === "win32",
+    uid: yield* HostProcess.UserId,
+  };
 
-  /** `<id>.json` names in a folder; a missing folder has none. */
-  const idsIn = (folder: string) =>
-    fs.readDirectory(folder).pipe(
-      Effect.map((names) =>
-        names.flatMap((name) => {
-          const id = name.endsWith(".json") ? name.slice(0, -5) : "";
-          return ID.test(id) ? [id] : [];
-        }),
-      ),
-      Effect.catchIf(isNotFound, () => Effect.succeed<Array<string>>([])),
+  /** Every folder fit to use, or the first that is not. Checked on each use: a folder can change. */
+  const foldersIssue = () => {
+    try {
+      NodeFS.mkdirSync(NodePath.dirname(dir), { recursive: true, mode: 0o700 });
+    } catch {
+      // folderIssue names it
+    }
+    for (const folder of [dir, requestsDir, decisionsDir, ledgerDir]) {
+      const issue = folderIssue(folder, host);
+      if (issue !== null) return issue;
+    }
+    return null;
+  };
+
+  const readRequest = (id: string): RequestRead => {
+    const file = readGuarded(NodePath.join(requestsDir, `${id}.json`));
+    if (file.type === "missing") return { type: "none" };
+    if (file.type === "skip") return { type: "skipped", issue: file.issue };
+    const decoded = decodeGuardRequest(`${id}.json`, file.text);
+    return decoded.ok
+      ? { type: "read", request: decoded.request }
+      : { type: "skipped", issue: decoded.issue };
+  };
+
+  const read = Effect.sync((): RequestsRead => {
+    const issue = foldersIssue();
+    if (issue !== null) return { ok: false, issue };
+    const listing = listFolder(requestsDir);
+    if (!listing.ok) return listing;
+    const ledgerListing = listFolder(ledgerDir);
+    if (!ledgerListing.ok) return ledgerListing;
+    const decisionListing = listFolder(decisionsDir);
+    if (!decisionListing.ok) return decisionListing;
+    const decided = new Set(ledgerListing.files.map((each) => each.id));
+    const foreign = new Set(
+      decisionListing.files.filter((each) => !decided.has(each.id)).map((each) => each.id),
     );
-
-  const readOne = Effect.fn("guardApprovals.readOne")(
-    function* (name: string, type: FileSystem.File.Type) {
-      if (type !== "File") return bad("it is not a plain file");
-      if (!name.endsWith(".json")) return bad("it is not a request (<id>.json)");
-      const file = path.join(requestsDir, name);
-      const info = yield* fs.stat(file);
-      if (Number(info.size) > FILE_MAX_BYTES)
-        return bad(`it is larger than ${FILE_MAX_BYTES} bytes`);
-      return decodeGuardRequest(name, yield* fs.readFileString(file));
-    },
-    (effect, name) =>
-      effect.pipe(
-        // Gone between the listing and the read (pruned, or renamed over): not a problem to show.
-        Effect.catch((error) =>
-          Effect.succeed<Decoded | null>(
-            isNotFound(error) ? null : bad(`it cannot be read (${error.message})`),
-          ),
-        ),
-        Effect.map((decoded) => ({ name, decoded })),
-      ),
-  );
-
-  const read: Effect.Effect<RequestsRead> = Effect.gen(function* () {
-    const entries = yield* fs
-      .readDirectoryEntries(requestsDir)
-      .pipe(Effect.catchIf(isNotFound, () => Effect.succeed([])));
-    const decided = new Set(yield* idsIn(decisionsDir));
-    // A dot file or `.tmp` is a write still in flight (the guard writes a temp file, then renames it).
-    const shown = entries.filter((e) => !e.name.startsWith(".") && !e.name.endsWith(".tmp"));
-    const results = yield* Effect.forEach(shown, (e) => readOne(e.name, e.type), {
-      concurrency: 8,
-    });
     const requests: Array<GuardRequest> = [];
-    const skipped: Array<GuardSkipped> = [];
-    for (const { name, decoded } of results) {
-      if (decoded === null) continue;
-      if (decoded.ok) requests.push(decoded.request);
-      else skipped.push({ file: name, issue: decoded.issue });
+    const skipped: Array<GuardSkipped> = [...listing.skipped];
+    for (const each of listing.files.slice(0, SCAN_MAX)) {
+      const one = readRequest(each.id);
+      if (one.type === "read") requests.push(one.request);
+      else if (one.type === "skipped") skipped.push({ file: each.name, issue: capped(one.issue) });
     }
-    return { ok: true as const, requests, skipped, decided };
-  }).pipe(
-    Effect.catch((error) =>
-      Effect.succeed<RequestsRead>({
-        ok: false,
-        issue: `the folder ${dir} cannot be read (${error.message})`,
-      }),
-    ),
-  );
-
-  const decision = (id: string): Effect.Effect<DecisionRead> =>
-    fs.readFileString(path.join(decisionsDir, `${id}.json`)).pipe(
-      Effect.map((text): DecisionRead => {
-        const decoded = decodeDecision(text);
-        return decoded === null ? { type: "unreadable" } : { type: "read", decision: decoded };
-      }),
-      Effect.catch((error) =>
-        Effect.succeed<DecisionRead>(isNotFound(error) ? { type: "none" } : { type: "unreadable" }),
-      ),
-    );
-
-  const writeDecision = Effect.fn("guardApprovals.writeDecision")(
-    function* (value: GuardDecision) {
-      yield* fs.makeDirectory(decisionsDir, { recursive: true, mode: 0o700 });
-      const final = path.join(decisionsDir, `${value.id}.json`);
-      const temp = path.join(decisionsDir, `.${value.id}.${SecureRandom.uuidV4Unsafe()}.tmp`);
-      const bytes = new TextEncoder().encode(encodeDecision(value));
-      return yield* Effect.gen(function* () {
-        // Whole and on disk before it has its name: the guard never reads half a decision.
-        yield* Effect.scoped(
-          fs
-            .open(temp, { flag: "wx", mode: 0o600 })
-            .pipe(Effect.flatMap((file) => file.writeAll(bytes).pipe(Effect.andThen(file.sync)))),
-        );
-        yield* fs.chmod(temp, 0o600);
-        // link() never replaces a file: of two taps, the second finds the first's decision.
-        return yield* fs.link(temp, final).pipe(
-          Effect.as("written" as const),
-          Effect.catchIf(
-            (error) => error.reason._tag === "AlreadyExists",
-            () => Effect.succeed("already" as const),
-          ),
-        );
-      }).pipe(Effect.ensuring(fs.remove(temp).pipe(Effect.ignore)));
-    },
-    Effect.mapError(
-      (error) => `the decision could not be written in ${decisionsDir} (${error.message})`,
-    ),
-  );
-
-  const woken = (id: string) =>
-    fs.exists(path.join(wokenDir, `${id}.json`)).pipe(Effect.orElseSucceed(() => false));
-
-  const markWoken = (id: string, threadId: string | null, at: number) =>
-    fs.makeDirectory(wokenDir, { recursive: true, mode: 0o700 }).pipe(
-      Effect.andThen(
-        fs.writeFileString(
-          path.join(wokenDir, `${id}.json`),
-          `${JSON.stringify({ id, threadId, wokenAt: at })}\n`,
-          { mode: 0o600 },
-        ),
-      ),
-      Effect.catch((error) =>
-        Effect.logWarning("guard approvals: the wake mark could not be written", {
-          id,
-          reason: error.message,
-        }),
-      ),
-    );
-
-  /** Removes `<folder>/<name>` when `old(name, text)` says so; errors only logged. */
-  const prune = (folder: string, old: (name: string, text: string) => boolean) =>
-    fs.readDirectory(folder).pipe(
-      Effect.catchIf(isNotFound, () => Effect.succeed<Array<string>>([])),
-      Effect.flatMap((names) =>
-        Effect.forEach(
-          names,
-          (name) =>
-            fs.readFileString(path.join(folder, name)).pipe(
-              Effect.flatMap((text) =>
-                old(name, text) ? fs.remove(path.join(folder, name)) : Effect.void,
-              ),
-              Effect.ignore,
-            ),
-          { concurrency: 4, discard: true },
-        ),
-      ),
-      Effect.catch((error) =>
-        Effect.logWarning("guard approvals: could not tidy a folder", {
-          folder,
-          reason: error.message,
-        }),
-      ),
-    );
-
-  const tidy = Effect.fn("guardApprovals.tidy")(function* (now: number) {
-    for (const folder of [dir, requestsDir, decisionsDir]) {
-      yield* fs.makeDirectory(folder, { recursive: true, mode: 0o700 }).pipe(Effect.ignore);
+    const unread = listing.files.length - Math.min(listing.files.length, SCAN_MAX);
+    if (unread > 0 || listing.more) {
+      skipped.push({
+        file: "requests/",
+        issue: `${unread}${listing.more ? "+" : ""} older files were not read (the newest ${SCAN_MAX} are)`,
+      });
     }
-    const before = now - PENDING_MS;
-    const timeIn = (text: string, key: string) => {
-      try {
-        return timeOf((JSON.parse(text) as Record<string, unknown> | null)?.[key]);
-      } catch {
-        return null;
-      }
-    };
-    // Only files this contract names: a foreign file stays, and stays named on the page.
-    yield* prune(requestsDir, (name, text) => {
-      const decoded = decodeGuardRequest(name, text);
-      return decoded.ok && decoded.request.createdAt < before;
-    });
-    yield* prune(decisionsDir, (name, text) => {
-      if (name.startsWith(".") && name.endsWith(".tmp")) return true; // a write a stop cut short
-      const at = timeIn(text, "decidedAt");
-      return ID.test(name.slice(0, -5)) && at !== null && at < before;
-    });
-    yield* prune(wokenDir, (_name, text) => {
-      const at = timeIn(text, "wokenAt");
-      return at !== null && at < before;
-    });
+    return { ok: true, requests, skipped, decided, foreign };
   });
+
+  const request = (id: string) =>
+    Effect.sync((): RequestRead => {
+      const issue = foldersIssue();
+      return issue !== null ? { type: "unusable", issue } : readRequest(id);
+    });
+
+  const decision = (id: string) =>
+    Effect.sync((): DecisionRead => {
+      const file = readGuarded(NodePath.join(decisionsDir, `${id}.json`));
+      if (file.type === "missing") return { type: "none" };
+      if (file.type === "skip") return { type: "unreadable", issue: file.issue };
+      const decoded = decodeDecision(file.text);
+      return decoded === null
+        ? { type: "unreadable", issue: "it is not a decision" }
+        : { type: "read", decision: decoded };
+    });
+
+  const ledger = (id: string) =>
+    Effect.sync((): LedgerRead => {
+      const file = readGuarded(NodePath.join(ledgerDir, `${id}.json`));
+      if (file.type === "missing") return { type: "none" };
+      if (file.type === "skip") return { type: "unreadable", issue: file.issue };
+      const entry = decodeLedger(id, file.text);
+      return entry === null
+        ? { type: "unreadable", issue: "its ledger entry is not one" }
+        : { type: "read", entry };
+    });
+
+  const writeIn = (folder: string, label: string) => (id: string, text: string) =>
+    Effect.try({
+      try: () => {
+        const issue = foldersIssue();
+        if (issue !== null) throw new Error(issue);
+        return linkNew(folder, id, text);
+      },
+      catch: (error) =>
+        `the ${label} could not be written in ${folder} (${error instanceof Error ? error.message : codeOf(error)})`,
+    });
+
+  const writeDecision = (value: GuardDecision) =>
+    writeIn(decisionsDir, "decision")(value.id, encodeDecision(value));
+
+  const writeLedger = (entry: GuardLedgerEntry) =>
+    writeIn(ledgerDir, "ledger entry")(entry.id, encodeLedger(entry));
+
+  const markWoken = Effect.fn("guardApprovals.markWoken")(
+    function* (id: string, threadId: string | null, at: number) {
+      const current = yield* ledger(id);
+      if (current.type !== "read") return;
+      const next = { ...current.entry, wokenAt: at, wokenThreadId: threadId };
+      yield* Effect.try({
+        try: () => {
+          // Whole under its name or not at all; rename replaces a symlink, never writes through it.
+          const temp = writeTemp(ledgerDir, id, encodeLedger(next));
+          try {
+            NodeFS.renameSync(temp, NodePath.join(ledgerDir, `${id}.json`));
+          } catch (error) {
+            NodeFS.rmSync(temp, { force: true });
+            throw error;
+          }
+        },
+        catch: codeOf,
+      });
+    },
+    (effect, id) =>
+      effect.pipe(
+        Effect.catch((code) =>
+          Effect.logWarning("guard approvals: the wake mark could not be written", { id, code }),
+        ),
+      ),
+  );
+
+  const ledgerIds = Effect.sync(() => {
+    const listing = listFolder(ledgerDir);
+    return listing.ok ? listing.files.slice(0, SCAN_MAX).map((each) => each.id) : [];
+  });
+
+  /** Removes this contract's plain files older than 7 days and temp files older than an hour. */
+  const prune = (folder: string, now: number) => {
+    const listing = listFolder(folder);
+    if (!listing.ok) return listing.issue;
+    const old = [
+      ...listing.files.filter((each) => each.mtimeMs < now - PRUNE_MS),
+      ...listing.temps.filter((each) => each.mtimeMs < now - TEMP_PRUNE_MS),
+    ];
+    for (const each of old) {
+      try {
+        NodeFS.unlinkSync(NodePath.join(folder, each.name));
+      } catch {
+        // gone, or not ours to remove: left
+      }
+    }
+    return null;
+  };
+
+  const tidy = (now: number) =>
+    Effect.sync(() => {
+      const issue = foldersIssue();
+      if (issue !== null) return [issue];
+      // `used/` is the guard's: never touched here.
+      return [requestsDir, decisionsDir, ledgerDir].flatMap((folder) => prune(folder, now) ?? []);
+    }).pipe(
+      Effect.flatMap((issues) =>
+        issues.length === 0
+          ? Effect.void
+          : Effect.logWarning("guard approvals: could not tidy", { issues }),
+      ),
+    );
 
   const store: GuardApprovalsStore = {
     dir,
     read,
+    request,
     decision,
     writeDecision,
-    woken,
+    ledger,
+    writeLedger,
     markWoken,
-    decisionIds: idsIn(decisionsDir).pipe(Effect.orElseSucceed(() => [])),
+    ledgerIds,
     tidy,
   };
   return store;

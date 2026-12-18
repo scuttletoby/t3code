@@ -5,6 +5,7 @@
 import {
   GUARD_APPROVAL_DECIDE_PATH,
   GUARD_APPROVALS_PATH,
+  type GuardApproval,
   GuardApprovalDecideAnswer,
   type GuardApprovalDecision,
   GuardApprovals,
@@ -33,15 +34,23 @@ export async function readGuardApprovals(
   }
 }
 
-/** A person's tap. Throws when the server could not be asked or answered something else. */
+/**
+ * A person's tap, with the command hash and folder the page showed: the server refuses it when the
+ * request changed since. Throws when the server could not be asked or answered something else.
+ */
 export async function decideGuardApproval(
-  id: string,
+  shown: Pick<GuardApproval, "id" | "commandSha256" | "cwd">,
   decision: GuardApprovalDecision,
 ): Promise<GuardApprovalDecideAnswer> {
   const response = await primaryFetch(GUARD_APPROVAL_DECIDE_PATH, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ id, decision }),
+    body: JSON.stringify({
+      id: shown.id,
+      decision,
+      commandSha256: shown.commandSha256,
+      cwd: shown.cwd,
+    }),
   });
   if (!response.ok) throw new Error(`The server answered ${response.status}.`);
   const answer = decodeDecide(await response.json());

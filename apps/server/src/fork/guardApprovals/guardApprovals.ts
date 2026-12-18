@@ -1,12 +1,12 @@
 /**
- * Fork (issue 1824): list and decide guard approvals. Nothing waits: a tap writes the decision once,
- * then wakes the requester (else its top thread) through the slot filler's notify as
- * `guard-approval:<id>`. A wake that failed or a stop cut is sent on a later tap or the next start.
+ * Fork (issue 1824): list and decide guard approvals. A tap records the decision in the server's
+ * ledger, writes its file once, then wakes the requester (else its top thread) as
+ * `guard-approval:<id>`; a wake a failure or a stop cut is sent on a later tap or the next start.
  */
 import type {
   GuardApproval,
   GuardApprovalDecideAnswer,
-  GuardApprovalDecision,
+  GuardApprovalDecideInput,
   GuardApprovals,
   GuardApprovalWake,
 } from "@t3tools/contracts";
@@ -15,10 +15,14 @@ import * as Semaphore from "effect/Semaphore";
 
 import {
   DECISION_VALID_MS,
+  FUTURE_MS,
   type GuardApprovalsStore,
+  type GuardLedgerEntry,
   type GuardRequest,
+  type GuardSkipped,
   isGuardApprovalId,
   PENDING_MS,
+  sameDecision,
 } from "./guardApprovalsStore.ts";
 
 /** The most requests one list answer holds; `more` counts the rest. */
@@ -49,13 +53,15 @@ export interface GuardApprovalsWorld {
   readonly textMax: number;
 }
 
-/** One change at a time in this server: a decision and its wake, or the start's sweep. */
+/** One change of the files at a time in this server; never held across a wake. */
 const deciding = Semaphore.makeUnsafe(1);
+/** Ids whose wake is going out now: two taps at once send one wake. */
+const waking = new Set<string>();
 
 /**
  * The thread's title and its top thread, walked up by parent; stops on a cycle, a gone parent or
- * 32 steps. `top` is `null` when the thread itself is not known here (no thread id, or one of a
- * session T3 did not start, like `mcp:launch:...`): the request then shows on the page alone.
+ * 32 steps. `top` is `null` when this server has no thread with that id (or there is no id): the
+ * request then shows on the page alone. Any id shape is a thread id here (`mcp:launch:<hash>` too).
  */
 export const topThreadOf = Effect.fn("fork.guardApprovals.top")(function* (
   world: Pick<GuardApprovalsWorld, "shell">,
@@ -91,8 +97,9 @@ const cachedShells = (world: Pick<GuardApprovalsWorld, "shell">) => {
   };
 };
 
-export const isPending = (request: GuardRequest, decided: ReadonlySet<string>, now: number) =>
-  !decided.has(request.id) && request.createdAt > now - PENDING_MS;
+/** Young enough for the guard to still honour a decision, and not dated ahead. */
+const inLife = (request: GuardRequest, now: number) =>
+  request.createdAt > now - PENDING_MS && request.createdAt <= now + FUTURE_MS;
 
 export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function* (
   store: Pick<GuardApprovalsStore, "read">,
@@ -101,9 +108,25 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
 ) {
   const read = yield* store.read;
   if (!read.ok) return { state: "unreadable", issue: read.issue } satisfies GuardApprovals;
-  const pending = read.requests
-    .filter((request) => isPending(request, read.decided, now))
-    .toSorted((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  const skipped: Array<GuardSkipped> = [...read.skipped];
+  const pending: Array<GuardRequest> = [];
+  for (const request of read.requests) {
+    if (read.decided.has(request.id)) continue;
+    const file = `${request.id}.json`;
+    if (request.createdAt > now + FUTURE_MS) {
+      skipped.push({ file, issue: "its createdAt is more than 5 minutes ahead of this clock" });
+    } else if (!inLife(request, now)) {
+      continue;
+    } else if (read.foreign.has(request.id)) {
+      skipped.push({
+        file,
+        issue: "a decision file exists that this T3 Code did not write: nothing is relayed for it",
+      });
+    } else {
+      pending.push(request);
+    }
+  }
+  pending.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   const shown = pending.slice(0, LIST_MAX);
   const shells = cachedShells(world);
   const approvals = yield* Effect.forEach(shown, (request) =>
@@ -112,6 +135,8 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
         id: request.id,
         guard: request.guard,
         command: request.command,
+        scripts: request.scripts.map(([path, sha256]) => ({ path, sha256 })),
+        commandSha256: request.commandSha256,
         cwd: request.cwd,
         reason: request.reason,
         createdAt: request.createdAt,
@@ -126,7 +151,7 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
     state: "read",
     approvals,
     more: pending.length - shown.length,
-    skipped: read.skipped.slice(0, SKIPPED_MAX),
+    skipped: skipped.slice(0, SKIPPED_MAX),
   } satisfies GuardApprovals;
 });
 
@@ -134,9 +159,11 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
 const fenceFor = (command: string) =>
   "`".repeat(Math.max(3, ...Array.from(command.matchAll(/`+/g), (m) => m[0].length + 1)));
 
+type Approved = Pick<GuardRequest, "id" | "command" | "cwd">;
+
 /** The approved message, or one that points at the file when the command does not fit whole. */
 export function approvedText(
-  request: GuardRequest,
+  request: Approved,
   dir: string | null,
   textMax: number,
   note = "",
@@ -155,22 +182,24 @@ export function approvedText(
 export const declinedText = (id: string, note = "") =>
   `[guard approval ${id}] ${note}The owner declined: do not run it.`;
 
-/** The decision's wake: the requester, else its top thread; marked once it went out. */
+/**
+ * The decision's wake: the requester, else its top thread now, else the top thread recorded at the
+ * decision (a requester purged since); marked in the ledger once it went out or nobody is left.
+ */
 const wakeFor = Effect.fn("fork.guardApprovals.wake")(function* (
   store: Pick<GuardApprovalsStore, "dir" | "markWoken">,
   world: GuardApprovalsWorld,
-  request: GuardRequest,
-  decision: "approved" | "declined",
+  entry: GuardLedgerEntry,
   now: number,
 ) {
-  const requestId = `guard-approval:${request.id}`;
+  const requestId = `guard-approval:${entry.id}`;
   const textOf = (note: string) =>
-    decision === "approved"
-      ? approvedText(request, store.dir, world.textMax, note)
-      : declinedText(request.id, note);
+    entry.decision === "approved"
+      ? approvedText(entry, store.dir, world.textMax, note)
+      : declinedText(entry.id, note);
   const sent = (threadId: string, top: boolean, outcome: "sent" | "held") =>
     store
-      .markWoken(request.id, threadId, now)
+      .markWoken(entry.id, threadId, now)
       .pipe(
         Effect.as<GuardApprovalWake>({ type: "woken", threadId, top, held: outcome === "held" }),
       );
@@ -183,119 +212,203 @@ const wakeFor = Effect.fn("fork.guardApprovals.wake")(function* (
       .notify(threadId, requestId, text)
       .pipe(Effect.catchDefect(() => Effect.succeed<GuardNotify>("failed")));
 
-  const threadId = request.threadId;
+  const threadId = entry.threadId;
   if (threadId !== null) {
     const first = yield* notify(threadId, textOf(""));
     if (first === "sent" || first === "held") return yield* sent(threadId, false, first);
     if (first === "failed") return failed("The thread that hit the guard");
   }
-  const { top } = yield* topThreadOf(cachedShells(world), threadId);
-  if (top !== null && top.id !== threadId) {
-    const note = `The thread that hit the guard (${request.threadId}) is gone or archived, so this comes to you. `;
-    const second = yield* notify(top.id, textOf(note));
-    if (second === "sent" || second === "held") return yield* sent(top.id, true, second);
+  const walked = (yield* topThreadOf(cachedShells(world), threadId)).top?.id ?? null;
+  const topId =
+    walked !== null && walked !== threadId
+      ? walked
+      : entry.topThreadId !== threadId
+        ? entry.topThreadId
+        : null;
+  if (topId !== null) {
+    const note = `The thread that hit the guard (${threadId}) is gone or archived, so this comes to you. `;
+    const second = yield* notify(topId, textOf(note));
+    if (second === "sent" || second === "held") return yield* sent(topId, true, second);
     if (second === "failed") return failed("Its top thread");
   }
   // Nobody left to wake: marked, so neither a tap nor a restart tries again.
-  yield* store.markWoken(request.id, null, now);
+  yield* store.markWoken(entry.id, null, now);
   return { type: "nobody" } satisfies GuardApprovalWake;
 });
 
-/** An earlier decision's answer: its wake sent now when it never went out and the decision holds. */
-const answerEarlier = Effect.fn("fork.guardApprovals.earlier")(function* (
+/** Sends the wake once (`waking` holds its id, set under the lock), then frees the id. */
+const wakeOnce = (
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,
-  request: GuardRequest | undefined,
-  now: number,
-) {
-  const id = request?.id;
-  if (id === undefined) return null;
-  const existing = yield* store.decision(id);
-  if (existing.type === "none") return null;
-  if (existing.type === "unreadable") {
-    return {
-      state: "unreadable",
-      issue: `a decision for ${id} exists but cannot be read; it stands as it is`,
-    } satisfies GuardApprovalDecideAnswer;
-  }
-  const { decision } = existing.decision;
-  const wake =
-    existing.decision.until > now && !(yield* store.woken(id))
-      ? yield* wakeFor(store, world, request!, decision, now)
-      : ({ type: "earlier" } satisfies GuardApprovalWake);
-  return { state: "already", decision, wake } satisfies GuardApprovalDecideAnswer;
-});
-
-export const decideGuardApproval = (
-  store: GuardApprovalsStore,
-  world: GuardApprovalsWorld,
-  input: { readonly id: string; readonly decision: GuardApprovalDecision },
+  entry: GuardLedgerEntry,
   now: number,
 ) =>
-  deciding.withPermits(1)(
-    Effect.gen(function* (): Effect.fn.Return<GuardApprovalDecideAnswer> {
-      if (!isGuardApprovalId(input.id)) return { state: "unknown" };
-      const read = yield* store.read;
-      if (!read.ok) return { state: "unreadable", issue: read.issue };
-      const request = read.requests.find((each) => each.id === input.id);
-      if (read.decided.has(input.id)) {
-        // A decision without its request (pruned by hand): it stands; there is nothing to wake with.
-        return (
-          (yield* answerEarlier(store, world, request, now)) ?? {
-            state: "unreadable",
-            issue: `${input.id} was decided, but its request file is gone`,
-          }
-        );
-      }
-      if (request === undefined || !isPending(request, read.decided, now)) {
-        return { state: "unknown" };
-      }
-      const decision = input.decision === "approve" ? "approved" : "declined";
-      const written = yield* store
-        .writeDecision({
-          version: 1,
-          id: request.id,
-          decision,
-          commandSha256: request.commandSha256,
-          cwd: request.cwd,
-          decidedAt: now,
-          until: now + DECISION_VALID_MS,
-        })
-        .pipe(Effect.result);
-      if (written._tag === "Failure") return { state: "unreadable", issue: written.failure };
-      // Another server on the same folder decided first: its decision stands, and it wakes.
-      if (written.success === "already") {
-        const earlier = yield* store.decision(request.id);
-        return earlier.type === "read"
-          ? { state: "already", decision: earlier.decision.decision, wake: { type: "earlier" } }
-          : {
-              state: "unreadable",
-              issue: `a decision for ${request.id} exists but cannot be read`,
-            };
-      }
-      const wake = yield* wakeFor(store, world, request, decision, now);
-      return { state: "decided", decision, wake };
-    }),
+  wakeFor(store, world, entry, now).pipe(
+    Effect.ensuring(Effect.sync(() => waking.delete(entry.id))),
   );
 
 /**
- * At the server's start: makes the folders, prunes what is older than 7 days, and sends each
- * decision's wake that never went out (a stop between the decision and its wake) while it holds.
+ * Whether the ledger's decision may be relayed now: recorded by this server, never woken, still
+ * valid, its request still the same command and folder, and its file the one this server wrote
+ * (written again first when a stop cut it). A decision this server did not record is never relayed.
  */
-export const sweepGuardApprovals = (
+const relayable = Effect.fn("fork.guardApprovals.relayable")(function* (
+  store: GuardApprovalsStore,
+  entry: GuardLedgerEntry,
+  now: number,
+) {
+  if (entry.wokenAt !== null || entry.until <= now || waking.has(entry.id)) return false;
+  const request = yield* store.request(entry.id);
+  if (
+    request.type !== "read" ||
+    request.request.commandSha256 !== entry.commandSha256 ||
+    request.request.cwd !== entry.cwd
+  ) {
+    return false;
+  }
+  if ((yield* store.decision(entry.id)).type === "none") {
+    yield* store.writeDecision(entry).pipe(Effect.ignore);
+  }
+  const file = yield* store.decision(entry.id);
+  return file.type === "read" && sameDecision(file.decision, entry);
+});
+
+type Step = { readonly answer: GuardApprovalDecideAnswer; readonly wake: GuardLedgerEntry | null };
+
+const answered = (answer: GuardApprovalDecideAnswer): Step => ({ answer, wake: null });
+
+/** An earlier decision of this server: "already", with its wake when it never went out. */
+const earlier = Effect.fn("fork.guardApprovals.earlier")(function* (
+  store: GuardApprovalsStore,
+  entry: GuardLedgerEntry,
+  now: number,
+) {
+  const answer: GuardApprovalDecideAnswer = {
+    state: "already",
+    decision: entry.decision,
+    wake: { type: "earlier" },
+  };
+  if (!(yield* relayable(store, entry, now))) return answered(answer);
+  waking.add(entry.id);
+  return { answer, wake: entry } satisfies Step;
+});
+
+const decideLocked = Effect.fn("fork.guardApprovals.decideLocked")(function* (
+  store: GuardApprovalsStore,
+  world: GuardApprovalsWorld,
+  input: GuardApprovalDecideInput,
+  now: number,
+) {
+  const { id } = input;
+  const recorded = yield* store.ledger(id);
+  if (recorded.type === "unreadable") {
+    return answered({
+      state: "unreadable",
+      issue: `the decision recorded for ${id} cannot be read (${recorded.issue}); it stands as it is`,
+    });
+  }
+  if (recorded.type === "read") return yield* earlier(store, recorded.entry, now);
+  if ((yield* store.decision(id)).type !== "none") {
+    return answered({
+      state: "unreadable",
+      issue: `a decision file for ${id} exists that this T3 Code did not write: it is left as it is and nothing is relayed for it`,
+    });
+  }
+  const read = yield* store.request(id);
+  if (read.type === "unusable") return answered({ state: "unreadable", issue: read.issue });
+  if (read.type !== "read" || !inLife(read.request, now)) return answered({ state: "unknown" });
+  const request = read.request;
+  // The tap approves what the page showed: a request file changed since is never decided.
+  if (request.commandSha256 !== input.commandSha256 || request.cwd !== input.cwd) {
+    return answered({ state: "changed" });
+  }
+  const { top } = yield* topThreadOf(cachedShells(world), request.threadId);
+  const decision = input.decision === "approve" ? "approved" : "declined";
+  const entry: GuardLedgerEntry = {
+    version: 1,
+    id,
+    decision,
+    commandSha256: request.commandSha256,
+    cwd: request.cwd,
+    decidedAt: now,
+    until: now + DECISION_VALID_MS,
+    command: request.command,
+    scripts: request.scripts,
+    threadId: request.threadId,
+    topThreadId: top?.id ?? null,
+    wokenAt: null,
+    wokenThreadId: null,
+  };
+  // The ledger first: a decision file is relayed only when this server recorded writing it.
+  const ledgered = yield* store.writeLedger(entry).pipe(Effect.result);
+  if (ledgered._tag === "Failure")
+    return answered({ state: "unreadable", issue: ledgered.failure });
+  if (ledgered.success === "already") {
+    const now2 = yield* store.ledger(id);
+    return now2.type === "read"
+      ? yield* earlier(store, now2.entry, now)
+      : answered({ state: "unreadable", issue: `the decision recorded for ${id} cannot be read` });
+  }
+  const written = yield* store.writeDecision(entry).pipe(Effect.result);
+  if (written._tag === "Failure") {
+    return answered({
+      state: "unreadable",
+      issue: `${written.failure}; it is recorded and written again on the next tap or start`,
+    });
+  }
+  if (written.success === "already") {
+    const file = yield* store.decision(id);
+    if (file.type !== "read" || !sameDecision(file.decision, entry)) {
+      return answered({
+        state: "unreadable",
+        issue: `a decision file for ${id} appeared that this T3 Code did not write: nothing is relayed for it`,
+      });
+    }
+  }
+  waking.add(id);
+  return {
+    answer: { state: "decided", decision, wake: { type: "earlier" } },
+    wake: entry,
+  } satisfies Step;
+});
+
+export const decideGuardApproval = Effect.fn("fork.guardApprovals.decide")(function* (
+  store: GuardApprovalsStore,
+  world: GuardApprovalsWorld,
+  input: GuardApprovalDecideInput,
+  now: number,
+) {
+  if (!isGuardApprovalId(input.id)) return { state: "unknown" } satisfies GuardApprovalDecideAnswer;
+  const step = yield* deciding.withPermits(1)(decideLocked(store, world, input, now));
+  if (step.wake === null || (step.answer.state !== "decided" && step.answer.state !== "already")) {
+    return step.answer;
+  }
+  // Outside the lock: a slow wake never holds up another tap or the list.
+  const wake = yield* wakeOnce(store, world, step.wake, now);
+  return { ...step.answer, wake } satisfies GuardApprovalDecideAnswer;
+});
+
+/**
+ * At the server's start: makes the folders, prunes files older than 7 days, and sends each wake
+ * of this server's decisions that never went out (a stop between a decision and its wake).
+ */
+export const sweepGuardApprovals = Effect.fn("fork.guardApprovals.sweep")(function* (
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,
   now: number,
-) =>
-  deciding.withPermits(1)(
+) {
+  yield* store.tidy(now);
+  const due = yield* deciding.withPermits(1)(
     Effect.gen(function* () {
-      yield* store.tidy(now);
-      const read = yield* store.read;
-      if (!read.ok) return;
-      for (const id of yield* store.decisionIds) {
-        const request = read.requests.find((each) => each.id === id);
-        if (request === undefined || (yield* store.woken(id))) continue;
-        yield* answerEarlier(store, world, request, now);
+      const out: Array<GuardLedgerEntry> = [];
+      for (const id of yield* store.ledgerIds) {
+        const recorded = yield* store.ledger(id);
+        if (recorded.type !== "read" || !(yield* relayable(store, recorded.entry, now))) continue;
+        waking.add(id);
+        out.push(recorded.entry);
       }
+      return out;
     }),
   );
+  for (const entry of due) yield* wakeOnce(store, world, entry, now);
+});

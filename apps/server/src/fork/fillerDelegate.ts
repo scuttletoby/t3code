@@ -389,6 +389,23 @@ export const runFillerNotify = Effect.fn("FillerDelegate.notify")(function* (
     : ({ type: sent } as const);
 });
 
+/** Issue 1824: a guard approval's wake through this notify; a gone or archived thread is "gone". */
+export const guardApprovalsNotify =
+  (world: FillerWorld) => (threadId: string, requestId: string, text: string) =>
+    runFillerNotify(world, {
+      parentThreadId: ThreadId.make(threadId),
+      requestId: OrchestratorMcpClientRequestId.make(requestId),
+      text,
+    }).pipe(
+      Effect.map((answer) =>
+        answer.type === "refused"
+          ? answer.code === "parent_missing"
+            ? ("gone" as const)
+            : ("failed" as const)
+          : answer.type,
+      ),
+    );
+
 const FailureJson = Schema.fromJsonString(
   Schema.Struct({ code: Schema.String, message: Schema.optional(Schema.String) }),
 );
@@ -1259,20 +1276,7 @@ export const layerRoutes = Layer.unwrap(
       threads,
       textMax: NOTIFY_TEXT_MAX,
       sweep: !heldFromBoot,
-      notify: (threadId, requestId, text) =>
-        runFillerNotify(world, {
-          parentThreadId: ThreadId.make(threadId),
-          requestId: OrchestratorMcpClientRequestId.make(requestId),
-          text,
-        }).pipe(
-          Effect.map((answer) =>
-            answer.type === "refused"
-              ? answer.code === "parent_missing"
-                ? ("gone" as const)
-                : ("failed" as const)
-              : answer.type,
-          ),
-        ),
+      notify: guardApprovalsNotify(world),
     });
     // Once the server is active: after T3's recovery and its start of the work an update held, and never in an update's
     // trial that can still roll back. `serve --hold-work` starts nothing.

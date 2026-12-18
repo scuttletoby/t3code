@@ -19,7 +19,12 @@ import { usePrimaryEnvironmentId } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { decideGuardApproval, readGuardApprovals } from "./guardApprovalsApi";
-import { decideAnswerText, guardApprovalsProblem } from "./guardApprovals.logic";
+import {
+  commandSize,
+  decideAnswerText,
+  guardApprovalsProblem,
+  shownParts,
+} from "./guardApprovals.logic";
 
 /** How often the list is read again while it shows. */
 const READ_EVERY_MS = 30_000;
@@ -75,7 +80,7 @@ export function useGuardApprovals(enabled = true): GuardApprovalsState {
 
   const decide = async (approval: GuardApproval, decision: GuardApprovalDecision) => {
     setPressing((current) => new Set(current).add(approval.id));
-    const result = await decideGuardApproval(approval.id, decision).then(
+    const result = await decideGuardApproval(approval, decision).then(
       decideAnswerText,
       (error) => ({
         text: `Not sent: ${error instanceof Error ? error.message : String(error)}`,
@@ -135,7 +140,23 @@ function ThreadLink({
   );
 }
 
-/** One request: the exact command, where, why, whose, and the two buttons (or what a tap did). */
+/** Text with its hidden characters as marked `\u{XXXX}` escapes, so a literal one looks different. */
+function Shown({ text }: { readonly text: string }) {
+  return shownParts(text).map((part) =>
+    part.escaped ? (
+      <span key={part.at} className="rounded-sm bg-warning/20 text-warning-foreground">
+        {part.text}
+      </span>
+    ) : (
+      <span key={part.at}>{part.text}</span>
+    ),
+  );
+}
+
+/**
+ * One request: the exact command, where, why, whose, and the two buttons (or what a tap did).
+ * Approve works only while the whole command shows; a long one is folded until opened.
+ */
 export function GuardApprovalCard({
   row,
   pressing,
@@ -146,14 +167,45 @@ export function GuardApprovalCard({
   readonly decide: GuardApprovalsState["decide"];
 }) {
   const { approval, result } = row;
+  const [opened, setOpened] = useState(false);
+  const size = commandSize(approval.command);
+  const whole = !size.long || opened;
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
-      <pre className="max-h-48 overflow-auto rounded-md bg-muted px-2 py-1.5 font-mono text-xs whitespace-pre">
-        {approval.command}
+      <pre
+        className={`rounded-md bg-muted px-2 py-1.5 font-mono text-xs break-all whitespace-pre-wrap ${whole ? "" : "max-h-48 overflow-hidden"}`}
+      >
+        <Shown text={approval.command} />
       </pre>
-      <p className="text-xs break-all text-muted-foreground">
-        In <span className="font-mono">{approval.cwd}</span>
+      <p className="flex items-center gap-2 text-xs text-muted-foreground">
+        <span>{size.text}</span>
+        {whole ? null : (
+          <Button size="xs" variant="outline" onClick={() => setOpened(true)}>
+            Show the whole command to approve it
+          </Button>
+        )}
       </p>
+      <p className="text-xs break-all text-muted-foreground">
+        In{" "}
+        <span className="font-mono">
+          <Shown text={approval.cwd} />
+        </span>
+      </p>
+      {approval.scripts.length === 0 ? null : (
+        <div className="text-xs text-muted-foreground">
+          <p>Also approves these scripts exactly as they are now:</p>
+          <ul className="list-inside list-disc">
+            {approval.scripts.map((script) => (
+              <li key={script.path} className="break-all">
+                <span className="font-mono">
+                  <Shown text={script.path} />
+                </span>{" "}
+                <span className="font-mono">({script.sha256.slice(0, 12)})</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {approval.reason === "" ? null : (
         <p className="text-xs text-muted-foreground">
           {approval.guard}: {approval.reason}
@@ -171,7 +223,11 @@ export function GuardApprovalCard({
       </p>
       {result === null ? (
         <div className="flex gap-2">
-          <Button size="sm" disabled={pressing} onClick={() => void decide(approval, "approve")}>
+          <Button
+            size="sm"
+            disabled={pressing || !whole}
+            onClick={() => void decide(approval, "approve")}
+          >
             Approve once
           </Button>
           <Button
@@ -215,6 +271,9 @@ export function GuardApprovalsSection({ approvals }: { readonly approvals: Guard
           Commands a guard refused: approve once or decline
         </h2>
       ) : null}
+      <p className="px-3 text-xs text-muted-foreground">
+        Approvals from other machines show on that machine&apos;s T3 page.
+      </p>
       {rows.map((row) => (
         <div
           key={row.approval.id}

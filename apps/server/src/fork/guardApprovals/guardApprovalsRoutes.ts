@@ -1,14 +1,14 @@
 /**
- * Fork (issue 1824): `GET /api/fork/guard-approvals` (read scope) and `POST .../decide` with
- * `{ id, decision }` (operate scope). No MCP tool reaches this: an agent cannot approve itself.
- * Mounted by the slot filler's routes (fillerDelegate.ts), whose in-process notify wakes the thread.
+ * Fork (issue 1824): `GET /api/fork/guard-approvals` (read scope) and `POST .../decide` (operate
+ * scope). Only a person's session reaches these, no MCP tool; an agent of the same user could still
+ * write `decisions/` itself: the guard hook is what is trusted, and T3 relays only its own ledger.
  */
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   GUARD_APPROVAL_DECIDE_PATH,
   GUARD_APPROVALS_PATH,
-  GuardApprovalDecision,
+  GuardApprovalDecideInput,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -31,9 +31,7 @@ import {
 import { type GuardApprovalsStore, makeGuardApprovalsStore } from "./guardApprovalsStore.ts";
 
 const noStore = { headers: { "cache-control": "no-store" } };
-const decodeDecideBody = Schema.decodeUnknownOption(
-  Schema.Struct({ id: Schema.String, decision: GuardApprovalDecision }),
-);
+const decodeDecideBody = Schema.decodeUnknownOption(GuardApprovalDecideInput);
 
 type Auth = Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">;
 type Threads = Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">;
@@ -125,7 +123,13 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
     textMax: input.textMax,
   };
   // The folders exist from the start (0700): a guard writes requests only where they are read.
-  yield* store.tidy(yield* Clock.currentTimeMillis);
+  // A broken folder is named on the page; it never stops the server.
+  yield* Clock.currentTimeMillis.pipe(
+    Effect.flatMap(store.tidy),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("guard approvals: the folders could not be made or tidied", { cause }),
+    ),
+  );
   if (input.sweep) {
     yield* forkParked(
       Clock.currentTimeMillis.pipe(

@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 
 /** `GET`: the pending requests, newest first. */
 export const GUARD_APPROVALS_PATH = "/api/fork/guard-approvals";
-/** `POST { id, decision }`: a person's Approve or Decline. */
+/** `POST { id, decision, commandSha256, cwd }`: a person's Approve or Decline of what the page showed. */
 export const GUARD_APPROVAL_DECIDE_PATH = "/api/fork/guard-approvals/decide";
 
 /** One pending request, as the page shows it. Every text is the guard's, shown as it is. */
@@ -18,6 +18,10 @@ export const GuardApproval = Schema.Struct({
   guard: Schema.String,
   /** The exact command an approval lets run once. */
   command: Schema.String,
+  /** The script files it runs, as the guard read them: an approval is for these texts too. */
+  scripts: Schema.Array(Schema.Struct({ path: Schema.String, sha256: Schema.String })),
+  /** The guard's hash of the command and scripts (checked by the server); sent back with the tap. */
+  commandSha256: Schema.String,
   /** The folder it runs in. */
   cwd: Schema.String,
   /** Why the guard refused it, one line. */
@@ -55,6 +59,15 @@ export type GuardApprovals = typeof GuardApprovals.Type;
 export const GuardApprovalDecision = Schema.Literals(["approve", "decline"]);
 export type GuardApprovalDecision = typeof GuardApprovalDecision.Type;
 
+/** The tap: the request's id and the hash and folder the page showed; another file is never decided. */
+export const GuardApprovalDecideInput = Schema.Struct({
+  id: Schema.String,
+  decision: GuardApprovalDecision,
+  commandSha256: Schema.String,
+  cwd: Schema.String,
+});
+export type GuardApprovalDecideInput = typeof GuardApprovalDecideInput.Type;
+
 /** Who the decision woke. `held`: queued until an agent slot frees; `top`: the requester was gone. */
 export const GuardApprovalWake = Schema.Union([
   Schema.Struct({
@@ -79,9 +92,11 @@ export const GuardApprovalDecideAnswer = Schema.Union([
     decision: Schema.Literals(["approved", "declined"]),
     wake: GuardApprovalWake,
   }),
-  /** No pending request with that id (never filed, or older than 7 days). */
+  /** No pending request with that id (never filed, unreadable, or older than 24 hours). */
   Schema.Struct({ state: Schema.Literal("unknown") }),
-  /** The folder could not be read or the decision not written. */
+  /** The request's command or folder is not what the page showed: nothing decided; read again. */
+  Schema.Struct({ state: Schema.Literal("changed") }),
+  /** A folder could not be read or the decision not written, or a decision this server did not write. */
   Schema.Struct({ state: Schema.Literal("unreadable"), issue: Schema.String }),
 ]);
 export type GuardApprovalDecideAnswer = typeof GuardApprovalDecideAnswer.Type;

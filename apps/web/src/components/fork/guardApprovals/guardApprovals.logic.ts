@@ -37,6 +37,11 @@ export function decideAnswerText(answer: GuardApprovalDecideAnswer): {
       return { text: "This request is gone or too old: nothing was decided.", retry: false };
     case "unreadable":
       return { text: `Not decided: ${answer.issue}`, retry: false };
+    case "changed":
+      return {
+        text: "The request changed since it was shown: nothing was decided. Read it again.",
+        retry: false,
+      };
     case "decided":
     case "already": {
       const verb = answer.decision === "approved" ? "Approved" : "Declined";
@@ -60,4 +65,56 @@ export function decideAnswerText(answer: GuardApprovalDecideAnswer): {
       }
     }
   }
+}
+
+/**
+ * Characters that hide, reorder or fake text: controls (all but a newline), bidi marks, zero-width
+ * and other invisible marks, unusual spaces, line and paragraph separators, lone surrogates.
+ */
+const HIDDEN =
+  /[\u0000-\u0009\u000b-\u001f\u007f-\u00a0\u00ad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180e\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ud800-\udfff\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/u;
+
+/** A piece of shown text from offset `at`; `escaped` pieces stand for one hidden character. */
+export interface ShownPart {
+  readonly at: number;
+  readonly text: string;
+  readonly escaped: boolean;
+}
+
+/** The text with every hidden character as a visible escape, so what is approved is what is seen. */
+export function shownParts(text: string): ReadonlyArray<ShownPart> {
+  const parts: Array<ShownPart> = [];
+  let plain = "";
+  let at = 0;
+  for (const char of text) {
+    if (!HIDDEN.test(char)) {
+      plain += char;
+      at += char.length;
+      continue;
+    }
+    if (plain !== "") parts.push({ at: at - plain.length, text: plain, escaped: false });
+    plain = "";
+    const code = (char.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0");
+    parts.push({ at, text: `\\u{${code}}`, escaped: true });
+    at += char.length;
+  }
+  if (plain !== "") parts.push({ at: at - plain.length, text: plain, escaped: false });
+  return parts;
+}
+
+/** Lines and characters (code points) of a command, and whether it is too long to show folded. */
+export function commandSize(command: string): {
+  readonly lines: number;
+  readonly chars: number;
+  readonly long: boolean;
+  readonly text: string;
+} {
+  const lines = command.split("\n").length;
+  const chars = Array.from(command).length;
+  return {
+    lines,
+    chars,
+    long: lines > 12 || chars > 1500,
+    text: `${lines} ${lines === 1 ? "line" : "lines"}, ${chars} ${chars === 1 ? "character" : "characters"}`,
+  };
 }
