@@ -9,6 +9,8 @@ Installed as `gh` (a link named gh, first on PATH) it stands in for GitHub's gh:
   `gh pr list`, `gh issue view N`, one request
   `gh issue list`, `gh pr checks N`,
   `gh api graphql` with no mutation)
+  `gh project item-list N` and     a cheap probe (1 point a page) reads the board's update times first; an unchanged
+  `gh project field-list N`        board serves the stored output (younger than project_max_age_seconds, 600)
   everything else                  the real gh; a write drops the cached GraphQL reads of its repository
 
 GH_CACHE=off (one call) or "enabled": false (config) is the real gh. Any cache error is the real gh. Only what the
@@ -25,7 +27,7 @@ import base64, errno, fcntl, hashlib, json, os, random, re, signal, subprocess, 
 
 MARKER = b'GH_CACHE_WRAPPER_MARKER'
 DEFAULTS = {'enabled': True, 'real_gh': '', 'ttl_seconds': 20, 'stale_on_error_seconds': 120,
-            'lock_wait_seconds': 30, 'stats': True}
+            'lock_wait_seconds': 30, 'project_max_age_seconds': 600, 'stats': True}
 PRUNE_AGE = 86400
 STATS_MAX = 20 * 1024 * 1024
 
@@ -122,7 +124,10 @@ LIST_VALUE = {'-R', '--repo', '--json', '-q', '--jq', '-t', '--template', '-A', 
 LIST_BOOL = {'-c', '--comments', '-d', '--draft', '--required'}
 TTL_COMMANDS = {('pr', 'view'), ('pr', 'list'), ('pr', 'checks'), ('issue', 'view'), ('issue', 'list')}
 READ_VERBS = {'view', 'list', 'status', 'checks', 'diff', 'download', 'watch', 'search', 'token', 'browse'}
-READ_TOP = {'auth', 'version', '--version', '-v', 'help', '--help', '-h', 'completion', 'search', 'browse', 'status',
+PROJECT_COMMANDS = {'item-list', 'field-list'}
+PROJECT_VALUE = {'--format', '-q', '--jq', '-L', '--limit', '--owner', '--query', '-t', '--template', '--field',
+                 '--field-id'}
+READ_TOP = {'event', 'auth', 'version', '--version', '-v', 'help', '--help', '-h', 'completion', 'search', 'browse', 'status',
             'config', 'alias', 'extension', 'gpg-key', 'ssh-key', 'attestation'}
 
 
@@ -201,7 +206,8 @@ def graphql_query(flags, input_data):
 
 
 def classify(argv, env):
-    """(kind, scope): 'rest' (a REST GET the cache answers), 'ttl' (a pr/issue read), 'graphql' (`gh api graphql`:
+    """(kind, scope): 'rest' (a REST GET the cache answers), 'ttl' (a pr/issue read), 'project' (a board read the
+    probe answers), 'graphql' (`gh api graphql`:
     classify_graphql decides), 'write' (anything that may change GitHub, and any shape it does not know) or 'read'
     (a read it passes on). scope: 'owner/repo', or None when unknown (the folder decides)."""
     if not argv:
@@ -228,6 +234,8 @@ def classify(argv, env):
         return 'rest', scope
     if len(argv) >= 2 and (top, argv[1]) in TTL_COMMANDS:
         return 'ttl', None
+    if top == 'project' and len(argv) >= 2 and argv[1] in PROJECT_COMMANDS:
+        return 'project', None
     if top in READ_TOP or (len(argv) >= 2 and argv[1] in READ_VERBS):
         return 'read', None
     scope = None
@@ -503,6 +511,144 @@ def answer_ttl(store, conf, gh, argv, key, scope, data):
             os.close(fd)
 
 
+# A board's state for `gh project item-list|field-list`, 1 GraphQL point a page of 100 items (the real calls cost
+# 101 a page: gh reads every item's field values). An item's updatedAt moves when one of its field values changes,
+# its content's (issue, pull request, draft) when the title, body, labels or assignees do; adding, removing or
+# archiving an item changes the list; linked pull requests (they do not move the issue's updatedAt) are read; the
+# fields (with their options and iterations) are read whole. Not seen: a label, milestone, user, team or repository
+# renamed or edited elsewhere; project_max_age_seconds bounds that.
+PROJECT_PROBE = '''query($number: Int!, $first: Int!, $after: String, $query: String, $fields: Boolean!,
+    $items: Boolean!%s) {
+  %s
+}
+fragment P on ProjectV2 {
+  id updatedAt closed title
+  fields(first: 100) @include(if: $fields) {
+    totalCount
+    nodes {
+      ... on ProjectV2FieldCommon { id name dataType updatedAt }
+      ... on ProjectV2SingleSelectField { options { id name color description } }
+      ... on ProjectV2IterationField { configuration { duration startDay
+        iterations { id title startDate duration } completedIterations { id title startDate duration } } }
+    }
+  }
+  items(first: $first, after: $after, query: $query) @include(if: $items) {
+    totalCount
+    pageInfo { hasNextPage endCursor }
+    nodes { id updatedAt isArchived type
+      content { ... on Issue { updatedAt } ... on PullRequest { updatedAt } ... on DraftIssue { updatedAt } }
+      linked: fieldValueByName(name: "Linked pull requests") {
+        ... on ProjectV2ItemFieldPullRequestValue { pullRequests(first: 20) { nodes { id } } } } }
+  }
+}'''
+PROBE_OWNER = ('repositoryOwner(login: $login) { ... on User { projectV2(number: $number) { ...P } } '
+               '... on Organization { projectV2(number: $number) { ...P } } }')
+PROBE_VIEWER = 'viewer { projectV2(number: $number) { ...P } }'
+PROBE_PAGES = 20
+
+
+def project_shape(argv):
+    """(owner, number, limit, query, items) of `gh project item-list|field-list N --owner X`; Skip otherwise."""
+    flags, plain = split_flags(argv[2:], PROJECT_VALUE, set())
+    if len(plain) != 1 or not re.match(r'^\d+$', plain[0]):
+        raise Skip('no project number: gh asks')
+    owner, limit, query = None, 30, None
+    for name, value in flags:
+        if name in ('-t', '--template'):
+            raise Skip('template')
+        if name in ('-q', '--jq') and jq_unsafe(value):
+            raise Skip('jq reads more than the response')
+        if name == '--owner':
+            owner = value
+        elif name in ('-L', '--limit'):
+            if not re.match(r'^\d+$', value) or int(value) < 1:
+                raise Skip('limit')
+            limit = int(value)
+        elif name == '--query':
+            query = value
+    if not owner:
+        raise Skip('no owner: gh asks')
+    if argv[1] == 'item-list' and limit > 100 * PROBE_PAGES:
+        raise Skip('board too big to probe')
+    return owner, int(plain[0]), limit, query, argv[1] == 'item-list'
+
+
+def project_mark(gh, shape):
+    """A hash of the board's state over the items the call lists (all pages up to its limit); Skip when the probe
+    fails or the board is too big to probe."""
+    owner, number, limit, query, items = shape
+    viewer = owner == '@me'
+    text = PROJECT_PROBE % (('', PROBE_VIEWER) if viewer else (', $login: String!', PROBE_OWNER))
+    pages, after, got = [], None, 0
+    while True:
+        variables = {'number': number, 'first': max(1, min(100, limit - got)), 'after': after, 'query': query,
+                     'fields': not pages, 'items': items}
+        if not viewer:
+            variables['login'] = owner
+        code, out, _ = capture(gh, ['api', 'graphql', '--input', '-'],
+                               json.dumps({'query': text, 'variables': variables}).encode())
+        try:
+            doc = json.loads(out) if code == 0 else None
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict) or doc.get('errors') or not isinstance(doc.get('data'), dict):
+            raise Skip('probe failed')
+        project = (doc['data'].get('viewer' if viewer else 'repositoryOwner') or {}).get('projectV2')
+        if not isinstance(project, dict):
+            raise Skip('no such project')
+        if not pages and project.get('fields', {}).get('totalCount', 0) > 100:
+            raise Skip('more than 100 fields')
+        if not items:
+            project.pop('updatedAt', None)      # it moves on every item edit; the fields carry their own times
+        pages.append(project)
+        if not items:
+            break
+        page = project['items']
+        got += len(page['nodes'])
+        if not page['pageInfo']['hasNextPage'] or got >= limit:
+            break
+        if len(pages) >= PROBE_PAGES:
+            raise Skip('board too big to probe')
+        after = page['pageInfo']['endCursor']
+    return hashlib.sha256(json.dumps(pages, sort_keys=True).encode()).hexdigest()
+
+
+def answer_project(store, conf, gh, argv, key, shape):
+    """(code, out, err, result) of a board read: the stored output when the probe sees the board as it was when
+    that output was fetched, else one request for all concurrent identical calls. The output is stored only when a
+    probe before and one after the fetch agree: the board did not change while it was read. Writes elsewhere do
+    not drop these entries: the probe sees GitHub itself."""
+    max_age = float(conf.get('project_max_age_seconds', 600))
+
+    def usable(entry):
+        return bool(entry) and entry.get('mark') == mark and time.time() - entry['at'] < max_age
+
+    mark = project_mark(gh, shape)
+    entry = store.get(key)
+    if usable(entry):
+        return entry.get('code', 0), entry['out'], entry['err'], 'hit'
+    fd = store.lock(key)
+    try:
+        entry = store.get(key)
+        if usable(entry):
+            return entry.get('code', 0), entry['out'], entry['err'], 'hit'
+        started = time.time()
+        code, out, err = capture(gh, argv, None)
+        if code != 0:
+            return code, out, err, 'fail'
+        try:
+            settled = project_mark(gh, shape) == mark
+        except Exception:
+            settled = False
+        if settled:
+            safe_put(store, key, {'v': 1, 'kind': 'project', 'at': started, 'mark': mark, 'code': 0, 'out': out,
+                                  'err': err})
+        return code, out, err, 'miss'
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def classify_graphql(argv):
     """(kind, data, extra) of `gh api graphql`: a mutation (or a shape it cannot read) is a write, a query a TTL read,
     one with --paginate and the like a plain read. data: stdin when --input - (read once, passed on); extra: the
@@ -586,6 +732,10 @@ def main(argv):
             rest_shape(argv)
             key = make_key('rest', argv, env, b'', placeholders)
             code, out, err, result = answer_rest(store, conf, gh, argv, key)
+        elif kind == 'project':
+            shape = project_shape(argv)
+            key = make_key('project', argv, env, b'', False)
+            code, out, err, result = answer_project(store, conf, gh, argv, key, shape)
         else:
             named = ttl_shape(argv) if argv[0] != 'api' else None
             scope = named or repo_scope(env.get('GH_REPO'))
@@ -647,11 +797,12 @@ def manage(argv):
         except FileNotFoundError:
             pass
     span_h = max((time.time() - first) / 3600 if first else 0, 1 / 60)
-    served = counts.get('rest/304', 0) + counts.get('ttl/hit', 0) + counts.get('rest/stale', 0) + counts.get('ttl/stale', 0)
+    gql_saved = counts.get('ttl/hit', 0) + counts.get('ttl/stale', 0) + counts.get('project/hit', 0)
+    served = counts.get('rest/304', 0) + counts.get('rest/stale', 0) + gql_saved
     summary = {'minutes': round(span_h * 60, 1), 'counts': counts,
                'per_hour': {k: round(v / span_h) for k, v in sorted(counts.items())},
                'saved_per_hour': round(served / span_h),
-               'graphql_saved_per_hour': round((counts.get('ttl/hit', 0) + counts.get('ttl/stale', 0)) / span_h),
+               'graphql_saved_per_hour': round(gql_saved / span_h),
                'rest_saved_per_hour': round((counts.get('rest/304', 0) + counts.get('rest/stale', 0)) / span_h)}
     if args.json:
         print(json.dumps(summary, indent=1))
