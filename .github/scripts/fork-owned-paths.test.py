@@ -242,6 +242,7 @@ REAL = owned([
     ".github/scripts/fork-fleet.py", ".github/scripts/fork-test-shards.cjs", ".github/scripts/fork-vitest-gc-check.cjs",
     ".github/fork-test-seconds.json",
     ".github/scripts/fork-server-shards.cjs", ".github/fork-server-test-seconds.json",
+    ".github/scripts/fork-web-shards.cjs", ".github/fork-web-test-seconds.json",
     ".github/fork-fleet.json", "fork-ci/package.json", "fork-kit/x/tsconfig.json", "package.json", "apps/web/src/a.ts",
     "docs/fork/README.md", "scripts/release-smoke.ts", "fork-ci", "fork-cix/a",
     "fork-ci/actions/pr-queue/review.vectors.json", "fork-ci/actions/pr-queue/testdata/lens-corpus.jsonl",
@@ -435,10 +436,12 @@ check("workflow: the macOS lint rule passes the script's gates through, with no 
 
 # Jobs that run on a fork-only pull request: they test the fork's own files (Lint too: `vp check` formats and lints
 # every file, the fork's included, and knip reads .github/**/*.cjs; fork_ci_result also checks that fork-checks.yml ran;
-# check_record records every run; fork_full_result follows fork_ci_result in a full run, #1858). Every other job is an app job.
+# check_record records every run; fork_full_result follows fork_ci_result in a full run, #1858). Every other job is an app job,
+# but `timings`: it runs on a split release run only (refreshing the timing tables) and tests nothing.
 RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "tooling_tests", "secrets", "lint",
         "check_record", "fork_ci_result", "fork_full_result"}
-app_jobs = sorted(set(jobs) - RUNS)
+RELEASE_ONLY = {"timings"}
+app_jobs = sorted(set(jobs) - RUNS - RELEASE_ONLY)
 check("workflow: the app jobs are the ones this switch is for",
       {"build", "test", "test_web", "test_server", "mobile_native_static_analysis"} <= set(app_jobs),
       ", ".join(app_jobs))

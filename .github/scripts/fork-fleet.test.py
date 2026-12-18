@@ -5957,6 +5957,12 @@ class Wiring(unittest.TestCase):
                 self.assertEqual(spec['runs-on'], self.expected_runs_on(j))
                 self.assertEqual(spec['needs'], 'changes')
                 shards = (spec.get('strategy') or {}).get('matrix', {}).get('shard')
+                if isinstance(shards, str):
+                    # The `changes` job's shards: a split release run's (GitHub-hosted, never routed) or the one-shard
+                    # default every routed run takes, which must match fork-fleet.json.
+                    self.assertEqual(shards, '${{ fromJSON(needs.changes.outputs.shards).%s }}' % j['job'])
+                    default = re.search(r"\|\| '(\{.*?\})' \}\}$", jobs['changes']['outputs']['shards']).group(1)
+                    shards = json.loads(default)[j['job']]
                 self.assertEqual(len(shards) if shards else None, j.get('shards'))
 
     def test_test_web_collects_chromium_garbage_after_every_file_and_checks_vitest_reads_it(self):

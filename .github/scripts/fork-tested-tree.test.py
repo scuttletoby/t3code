@@ -632,9 +632,10 @@ class Wiring(unittest.TestCase):
             self.assertIn('changes', [self.jobs[k]['needs']] if isinstance(self.jobs[k]['needs'], str)
                           else self.jobs[k]['needs'])
         # The jobs a full suite need not pass are exactly the ones that never skip for a tested tree, plus the macOS
-        # lint (judged by its result) and fleet_watch (off when `route` did not run). check_record tests nothing.
+        # lint (judged by its result) and fleet_watch (off when `route` did not run). check_record and timings (a
+        # split release run's timing refresh, after every shard passed) test nothing.
         never = set(self.jobs) - skipping - {'changes', 'fork_ci_result', 'fork_full_result'}
-        self.assertEqual(never, {'outside_pr', 'fleet_watch', 'secrets', 'check_record'})
+        self.assertEqual(never, {'outside_pr', 'fleet_watch', 'secrets', 'check_record', 'timings'})
         self.assertEqual(step('changes', 'Route')['if'], "inputs.ref == '' && !steps.already.outputs.tested_by")
 
     def test_the_full_suite_step_knows_every_changes_output(self):
@@ -646,7 +647,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(known, set(self.jobs['changes']['outputs']))
         m = re.search(r'^NOT_SUITE = (\{.*?\})$', src, re.M | re.S)
         self.assertEqual(eval(m[1]), {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis',
-                                      'check_record'})
+                                      'check_record', 'timings'})
         # fork_full_result follows fork_ci_result (#1858): no test of the tree, so not in its `needs`.
         self.assertEqual(set(self.jobs) - eval(m[1]) - {'changes', 'fork_ci_result', 'fork_full_result'}, set(SUITE))
 
