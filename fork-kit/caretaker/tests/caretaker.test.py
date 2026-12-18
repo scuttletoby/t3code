@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""caretaker: the rules, the re-read before each write, and the state question (it runs again, it stops half-way,
+it meets old or empty state or a partial answer). A fake GitHub (World) answers the same queries the kit sends.
+
+  python3 -I -B fork-kit/caretaker/tests/caretaker.test.py"""
+import json, os, re, sys, tempfile, time, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
+sys.dont_write_bytecode = True
+from caretaker import apply, cli, docs, rules, snapshot  # noqa: E402
+from caretaker.gh import GhError  # noqa: E402
+
+NOW = 1_800_000_000.0
+REPO = 'o/r'
+
+
+def iso(t):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+
+
+def pr(n, **k):
+    d = dict(number=n, title=f'PR {n}', isDraft=False, state='OPEN', merged=False, mergedAt=None, closedAt=None,
+             updatedAt=iso(NOW - 7200), createdAt=iso(NOW - 86400), headRefName=f'b{n}', headRefOid=f'{n:040x}',
+             baseRefName='main', isCrossRepository=False, mergeable='MERGEABLE', body='', labels=[], checks='SUCCESS',
+             committedAt=iso(NOW - 7200), closes=[])
+    d.update(k)
+    return d
+
+
+def issue(n, **k):
+    d = dict(number=n, state='OPEN', stateReason=None, closedAt=None, updatedAt=iso(NOW - 7200), title=f'I {n}',
+             body='', labels=[])
+    d.update(k)
+    return d
+
+
+class World:
+    """A fake `Gh`: one repository's PRs, issues, branches, one board, and the writes it was asked for."""
+
+    def __init__(self):
+        self.prs, self.issues, self.branches, self.items = {}, {}, {}, {}
+        self.timeline, self.comments = {}, {}
+        self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0}
+
+    def _pr_node(self, p):
+        n = {k: p[k] for k in ('number', 'title', 'isDraft', 'state', 'merged', 'mergedAt', 'closedAt', 'updatedAt',
+                               'createdAt', 'headRefName', 'headRefOid', 'baseRefName', 'isCrossRepository',
+                               'mergeable', 'body')}
+        n['labels'] = {'nodes': [{'name': x} for x in p['labels']]}
+        n['commits'] = {'nodes': [{'commit': {'committedDate': p['committedAt'],
+                                              'statusCheckRollup': {'state': p['checks']}}}]}
+        n['closingIssuesReferences'] = {'nodes': [{'number': i, 'repository': {'nameWithOwner': REPO}}
+                                                  for i in p['closes']]}
+        b = self.branches.get(p['headRefName'])
+        n['headRef'] = {'name': p['headRefName'], 'target': {'oid': b}} if b else None
+        return n
+
+    def _item(self, n):
+        if n in self.prs:
+            p = self.prs[n]
+            return {'__typename': 'PullRequest', 'number': n, 'state': p['state'], 'merged': p['merged'],
+                    'mergedAt': p['mergedAt'], 'closedAt': p['closedAt'], 'updatedAt': p['updatedAt'],
+                    'title': p['title'], 'isDraft': p['isDraft'], 'labels': {'nodes': []}}
+        i = self.issues.get(n)
+        if not i:
+            return None
+        return dict({k: i[k] for k in ('number', 'state', 'stateReason', 'closedAt', 'updatedAt', 'title', 'body')},
+                    __typename='Issue', labels={'nodes': [{'name': x} for x in i['labels']]})
+
+    def _content(self, ref):
+        n = ref
+        if n in self.prs:
+            p = self.prs[n]
+            return {'number': n, 'state': p['state'], 'merged': p['merged'], 'closedAt': p['closedAt'],
+                    'updatedAt': p['updatedAt'], 'isDraft': p['isDraft'], 'repository': {'nameWithOwner': REPO},
+                    'labels': {'nodes': []}}
+        i = self.issues[n]
+        return {'number': n, 'state': i['state'], 'closedAt': i['closedAt'], 'updatedAt': i['updatedAt'],
+                'repository': {'nameWithOwner': REPO}, 'labels': {'nodes': []}}
+
+    def graphql(self, query, variables=None, write=False):
+        self.calls['graphql'] += 1
+        v = variables or {}
+        if query == apply.SET_STATUS:
+            it = self.items[v['i']]
+            it['status'] = {'o-' + s: s for s in OPTIONS}[v['o']]
+            it['updatedAt'] = iso(NOW)
+            self.writes.append(('status', v['i'], it['status']))
+            return {'updateProjectV2ItemFieldValue': {'projectV2Item': {'id': v['i']}}}
+        if query == snapshot.OPEN_PRS:
+            nodes = [self._pr_node(p) for p in self.prs.values() if p['state'] == 'OPEN']
+            total = len(nodes) + (1 if self.partial else 0)
+            return {'repository': {'defaultBranchRef': {'name': 'main'}, 'pullRequests': {
+                'totalCount': total, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}}}
+        if query == snapshot.MERGED_PRS:
+            nodes = sorted((self._pr_node(p) for p in self.prs.values() if p['merged']),
+                           key=lambda x: x['updatedAt'], reverse=True)
+            return {'repository': {'pullRequests': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                                                    'nodes': nodes}}}
+        if query == snapshot.ONE_PR:
+            p = self.prs.get(v['n'])
+            return {'repository': {'pullRequest': self._pr_node(p) if p else None}}
+        if 'projectV2(number' in query:
+            nodes = [{'id': k, 'isArchived': False, 'type': 'ISSUE', 'updatedAt': it['updatedAt'],
+                      'fieldValueByName': {'name': it['status']} if it['status'] else None,
+                      'content': self._content(it['ref'])} for k, it in self.items.items()]
+            return {'user': {'projectV2': {'id': 'P1', 'closed': False, 'field': {
+                'id': 'F1', 'name': 'Status', 'options': [{'id': 'o-' + s, 'name': s} for s in OPTIONS]},
+                'items': {'totalCount': len(nodes) + (1 if self.partial else 0),
+                          'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}}}}
+        if 'node(id: $id)' in query:
+            it = self.items[v['id']]
+            return {'node': {'id': v['id'], 'isArchived': False, 'project': {'id': 'P1'},
+                             'fieldValueByName': {'name': it['status']} if it['status'] else None,
+                             'content': self._content(it['ref'])}}
+        if 'issueOrPullRequest' in query:
+            nums = [int(x) for x in re.findall(r'number: (\d+)', query)]
+            missing = [n for n in nums if self._item(n) is None]
+            if missing:
+                raise GhError('graphql: NOT_FOUND', missing=True)
+            return {'repository': {f'i{n}': self._item(n) for n in nums}}
+        raise AssertionError('unexpected query ' + query[:80])
+
+    def rest(self, method, path, body=None):
+        self.calls['rest'] += 1
+        m = re.match(r'repos/o/r/git/ref/heads/(.+)$', path)
+        if method == 'GET' and m:
+            b = m.group(1)
+            if b not in self.branches:
+                raise GhError('404', missing=True)
+            return {'ref': f'refs/heads/{b}', 'object': {'sha': self.branches[b]}}
+        if method == 'GET' and path.startswith('repos/o/r/pulls?'):
+            q = dict(x.split('=', 1) for x in path.split('?', 1)[1].split('&'))
+            return [p for p in self.prs.values() if p['state'] == 'OPEN' and (
+                ('head' in q and f'o:{p["headRefName"]}' == q['head']) or q.get('base') == p['baseRefName'])]
+        m = re.match(r'repos/o/r/issues/(\d+)/timeline', path)
+        if m:
+            return self.timeline.get(int(m.group(1)), [])
+        m = re.match(r'repos/o/r/issues/(\d+)$', path)
+        if method == 'PATCH' and m:
+            i = self.issues[int(m.group(1))]
+            i.update(state='CLOSED', closedAt=iso(NOW))
+            self.writes.append(('close', int(m.group(1))))
+            return {}
+        if method == 'DELETE' and path.startswith('repos/o/r/git/refs/heads/'):
+            b = path.rsplit('/heads/', 1)[1]
+            self.branches.pop(b)
+            self.writes.append(('delete', b))
+            return None
+        if method == 'POST' and path.endswith('/comments'):
+            self.writes.append(('comment', path))
+            cid = 70 + len(self.comments)
+            self.comments[cid] = {'id': cid, 'body': body['body'], 'issue': path}
+            return {'id': cid}
+        m = re.match(r'repos/o/r/issues/comments/(\d+)$', path)
+        if m and method == 'GET':
+            return self.comments[int(m.group(1))]
+        if m and method == 'PATCH':
+            self.comments[int(m.group(1))]['body'] = body['body']
+            self.writes.append(('edit', path))
+            return {}
+        if method == 'GET' and '/comments' in path:
+            return [c for c in self.comments.values() if path.startswith(c['issue'])]
+        raise AssertionError(f'unexpected {method} {path}')
+
+
+OPTIONS = ['Ready', 'In Progress', 'Done', 'Later']
+
+
+class Nobody:
+    """Work as the rules ask it: nobody works on anything (or T3 unreadable when unknown=True)."""
+
+    def __init__(self, busy=(), unknown=False):
+        self.busy, self.unknown, self.live = set(busy), unknown, None if unknown else set()
+
+    def names(self, repo, n):
+        if self.unknown:
+            return ['unknown: T3 down']
+        return [f'item x-{n}'] if n in self.busy else []
+
+    def queued_for_closed(self, repo):
+        return []
+
+
+def rcfg(**k):
+    c = {'name': 'r', 'repo': REPO, 'stuck': dict(cli.STUCK, conflict='queue', red='queue', graceMinutes=30),
+         'skipLabels': ['hold'], 'ownerLabel': 'status:needs-owner-decision', 'protectedBranches': [],
+         'deleteMergedBranches': True, 'closeDelivered': True, 'issueState': False, 'linkLines': False,
+         'cancelFinishedQueueItems': False, 'writer': {'parentThreadId': 't1'}}
+    c.update(k)
+    return c
+
+
+def view(p):
+    w = World()
+    w.prs[p['number']] = p
+    return snapshot.pr_view(w._pr_node(p))
+
+
+class Rules(unittest.TestCase):
+    def test_stuck_pr_queues_one_writer_only_when_quiet_and_nobody_has_it(self):
+        p = view(pr(5, mergeable='CONFLICTING'))
+        a, f, keys = rules.plan_prs(rcfg(), [p], Nobody(), {}, {}, NOW)
+        self.assertEqual(a, [])                     # first seen now: the grace starts
+        seen = {f'conflict:5:{p["head"][:12]}': NOW - 3600}
+        a, f, keys = rules.plan_prs(rcfg(), [p], Nobody(), seen, {}, NOW)
+        self.assertEqual([x['type'] for x in a], ['queue.writer'])
+        queued = {a[0]['key']: {'id': 'w', 'at': NOW}}
+        a2, f2, _ = rules.plan_prs(rcfg(), [p], Nobody(), seen, queued, NOW)
+        self.assertEqual(a2, [])                    # runs again: one writer per head
+        self.assertTrue(f2[0]['handled'])
+        for work in (Nobody(busy=[5]), Nobody(unknown=True)):
+            a3, _, _ = rules.plan_prs(rcfg(), [p], work, seen, {}, NOW)
+            self.assertEqual(a3, [], 'somebody (or maybe somebody) has it: no writer')
+        busy = view(pr(5, mergeable='CONFLICTING', updatedAt=iso(NOW - 60)))
+        self.assertEqual(rules.plan_prs(rcfg(), [busy], Nobody(), seen, {}, NOW)[0], [], 'touched a minute ago')
+        held = view(pr(5, mergeable='CONFLICTING', labels=['hold']))
+        self.assertEqual(rules.plan_prs(rcfg(), [held], Nobody(), seen, {}, NOW)[:2], ([], []))
+
+    def test_delivered_issue_closes_only_when_clear(self):
+        m = view(pr(9, state='MERGED', merged=True, mergedAt=iso(NOW - 600), closes=[3]))
+        m['headRef'] = None
+        iss = {3: {'number': 3, 'kind': 'issue', 'closed': False, 'closedAt': None, 'labels': [], 'body': ''}}
+        a, f = rules.plan_merged(rcfg(), [m], iss, [], 'main', NOW)
+        self.assertEqual([x['type'] for x in a], ['issue.close'])
+        cases = {
+            'owner label': dict(iss[3], labels=['status:needs-owner-decision']),
+            'open steps': dict(iss[3], body='<!-- issue-state -->\n- [ ] S1 x\n<!-- /issue-state -->'),
+        }
+        for why, i in cases.items():
+            a, f = rules.plan_merged(rcfg(), [m], {3: i}, [], 'main', NOW)
+            self.assertEqual(a, [], why)
+            self.assertEqual(f[0]['kind'], 'issue.delivered-open', why)
+        reopened = dict(iss[3], closedAt=iso(NOW - 300))      # closed after the merge, then opened again
+        self.assertEqual(rules.plan_merged(rcfg(), [m], {3: reopened}, [], 'main', NOW), ([], []))
+        self.assertEqual(rules.plan_merged(rcfg(), [m], iss, [], 'main', NOW, {'close:3:9': NOW})[0], [])
+        a, f = rules.plan_merged(rcfg(issueState=True), [m], iss, [], 'main', NOW)
+        self.assertEqual(a, [])
+        other = dict(m, base='dev')
+        self.assertEqual(rules.plan_merged(rcfg(), [other], iss, [], 'main', NOW)[0], [])
+
+    def test_merged_branch_deleted_only_when_untouched_and_unused(self):
+        m = view(pr(9, state='MERGED', merged=True, mergedAt=iso(NOW - 600)))
+        m['headRef'] = {'name': 'b9', 'oid': m['head']}
+        self.assertEqual([x['type'] for x in rules.plan_merged(rcfg(), [m], {}, [], 'main', NOW)[0]],
+                         ['branch.delete'])
+        moved = dict(m, headRef={'name': 'b9', 'oid': 'f' * 40})
+        a, f = rules.plan_merged(rcfg(), [moved], {}, [], 'main', NOW)
+        self.assertEqual((a, f[0]['kind']), ([], 'branch.moved'))
+        user = view(pr(10, baseRefName='b9'))
+        self.assertEqual(rules.plan_merged(rcfg(), [m], {}, [user], 'main', NOW)[0], [])
+
+    def test_board(self):
+        b = {'status': {'field': 'Status', 'done': 'Done', 'inProgress': 'In Progress', 'ready': 'Ready',
+                        'promoteFrom': ['', 'Ready'], 'keepWhenClosed': []}, 'claimHours': 24}
+
+        def item(i, status, closed=False, kind='issue', upd=NOW - 7200):
+            return {'id': f'I{i}', 'archived': False, 'type': 'ISSUE', 'updatedAt': iso(upd), 'status': status,
+                    'content': {'repo': REPO, 'number': i, 'kind': kind, 'closed': closed, 'merged': False,
+                                'draft': False, 'updatedAt': iso(upd), 'labels': []}}
+        board = {'closed': False, 'items': [item(1, 'Ready', closed=True), item(2, 'Done'), item(3, 'Ready'),
+                                            item(4, 'In Progress', upd=NOW - 3 * 86400),
+                                            item(5, 'In Progress', upd=NOW - 3 * 86400),
+                                            dict(item(6, 'Ready'), content=dict(item(6, '')['content'],
+                                                                                repo='x/other', closed=True))]}
+        prs = [view(pr(30, closes=[3]))]
+        a, f = rules.plan_board(b, board, [REPO], {REPO: prs}, Nobody(), {'I4': 'In Progress'}, NOW)
+        self.assertEqual(sorted((x['item'], x['to']) for x in a),
+                         [('I1', 'Done'), ('I3', 'In Progress'), ('I4', 'Ready')])
+        self.assertEqual(sorted((x['ref'], x['kind']) for x in f),
+                         [(f'{REPO}#2', 'board.open-done'), (f'{REPO}#5', 'board.stale-claim')])
+        a, f = rules.plan_board(b, board, [REPO], {}, Nobody(), {}, NOW)     # PRs not read: only closed -> Done
+        self.assertEqual([(x['item'], x['to']) for x in a], [('I1', 'Done')])
+
+    def test_bulk_guard_holds_a_type_over_its_limit(self):
+        acts = [{'type': 'issue.close', 'key': str(i)} for i in range(6)] + [{'type': 'board.status', 'key': 'b'}]
+        kept, f, held = rules.bulk_guard(acts)
+        self.assertEqual(([x['key'] for x in kept], len(held), f[0]['kind']), (['b'], 6, 'bulk-guard'))
+
+    def test_docs_stale_only_when_everything_named_is_closed(self):
+        lines = ['- waiting on #5 and #6', '- waiting on #5', '- #5 merged, done', '```', 'queued #5', '```',
+                 '- game waits for #5', '- next: o/r#5', '- waiting on #8']
+        c = docs.candidates(lines, REPO, {'game': 'o/sky'})
+        st = {(REPO, 5): {'closed': True}, (REPO, 6): {'closed': False}}
+        self.assertEqual([x['line'] for x in docs.stale(c, st)], [2, 8])
+        self.assertEqual(docs.candidates(['# Handoff (generated by a tool)'] + lines, REPO, {}), [])
+
+
+class Apply(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.w = World()
+        self.j = apply.Journal(os.path.join(self.tmp, 'journal.jsonl'))
+
+    def ctx(self, **k):
+        c = {'cfg': rcfg(), 'repo': REPO, 'queued': {}, 'docQueued': {}, 'owned': {}, 'leave': {}}
+        c.update(k)
+        return c
+
+    def test_reread_wins_over_the_plan_and_shadow_writes_nothing(self):
+        self.w.issues[3] = issue(3)
+        self.w.prs[9] = pr(9, state='MERGED', merged=True, mergedAt=iso(NOW - 600), closes=[3])
+        a = {'type': 'issue.close', 'key': 'close:3:9', 'issue': 3, 'pr': 9, 'mergedAt': iso(NOW - 600),
+             'closedAt': None}
+        self.assertEqual(apply.Applier(self.w, self.j, False, now=lambda: NOW).apply(a, self.ctx())[0], 'would')
+        self.assertEqual(self.w.writes, [])
+        self.w.issues[3]['labels'] = ['status:needs-owner-decision']        # a person acted in between
+        self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, self.ctx())[0], 'skip')
+        self.w.issues[3]['labels'] = []
+        self.w.timeline[3] = [{'event': 'reopened', 'created_at': iso(NOW - 300)}]
+        ctx = self.ctx()
+        self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, ctx)[0], 'skip')
+        self.assertIn('close:3:9', ctx['leave'])
+        self.w.timeline[3] = []
+        self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, self.ctx())[0], 'done')
+        self.assertEqual(self.w.writes[0], ('close', 3))
+        self.assertEqual(len(self.j.since(0)), 1)
+
+    def test_branch_with_new_commits_is_kept(self):
+        self.w.branches['b9'] = 'f' * 40
+        a = {'type': 'branch.delete', 'key': 'k', 'branch': 'b9', 'sha': '9' * 40, 'pr': 9}
+        self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, self.ctx())[0], 'skip')
+        self.assertEqual(self.w.writes, [])
+
+    def test_queue_cancel_moves_the_file_marked_once(self):
+        q = os.path.join(self.tmp, 'queue')
+        os.makedirs(q)
+        p = os.path.join(q, 'w-1.json')
+        with open(p, 'w') as f:
+            json.dump({'id': 'w-1', 'kind': 'writer', 'pr': 1}, f)
+        mt = os.path.getmtime(p)
+        filler = {'queueDir': q, 'stateDir': self.tmp, 'command': ['x']}
+        a = {'type': 'queue.cancel', 'key': 'cancel:w-1', 'path': p, 'id': 'w-1', 'pr': 1, 'mtime': mt, 'why': 'w'}
+        ap = apply.Applier(self.w, self.j, True, filler, self.tmp, now=lambda: NOW)
+        self.assertEqual(ap.apply(dict(a, mtime=mt - 1), self.ctx())[0], 'skip')     # changed since the read
+        self.assertEqual(ap.apply(a, self.ctx())[0], 'done')
+        with open(os.path.join(self.tmp, 'cancelled', 'w-1.json')) as f:
+            self.assertEqual(json.load(f)['cancelled']['by'], 'caretaker')
+        self.assertEqual(ap.apply(a, self.ctx())[0], 'skip')                         # runs again: gone
+
+
+class Cycle(unittest.TestCase):
+    """The whole cycle against the fake GitHub: what it does, and that it does it once."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        w = self.w = World()
+        w.issues[3] = issue(3)
+        w.issues[4] = issue(4)
+        w.prs[9] = pr(9, state='MERGED', merged=True, mergedAt=iso(NOW - 600), closedAt=iso(NOW - 600),
+                      updatedAt=iso(NOW - 600), closes=[3])
+        w.branches['b9'] = w.prs[9]['headRefOid']
+        w.prs[11] = pr(11, mergeable='CONFLICTING', updatedAt=iso(NOW - 7200))
+        w.items = {'I3': {'ref': 3, 'status': 'Ready', 'updatedAt': iso(NOW - 7200)},
+                   'I9': {'ref': 9, 'status': 'In Progress', 'updatedAt': iso(NOW - 7200)}}
+        self.added = []
+        self.cfg = {'mode': 'write', 'stateDir': self.tmp, 'every': dict(cli.EVERY, board=0, heartbeat=10 ** 6),
+                    'maxClosingScale': 1, 'aliases': {}, 'docs': [], 'filler': {
+                        'command': ['filler'], 'queueDir': os.path.join(self.tmp, 'q'), 'stateDir': self.tmp},
+                    'repos': [dict(rcfg(), reportIssue=1)],
+                    'boards': [{'ownerType': 'user', 'owner': 'o', 'number': 1, 'repos': [REPO], 'reportTo': 'r',
+                                'name': 'o-1', 'claimHours': 24,
+                                'status': {'field': 'Status', 'done': 'Done', 'inProgress': 'In Progress',
+                                           'ready': 'Ready', 'promoteFrom': ['', 'Ready'],
+                                           'keepWhenClosed': []}}]}
+
+    def run_filler(self, cmd, **k):
+        with open(cmd[-1]) as f:
+            it = json.load(f)
+        known = it['id'] in self.added
+        self.added.append(it['id'])
+
+        class P:
+            returncode = 0
+            stdout = json.dumps({'state': 'queued' if not known else 'inQueue', 'id': it['id']})
+            stderr = ''
+        return P()
+
+    def cycle(self, now=NOW, work=None):
+        work = work or Nobody()
+        return cli.cycle(self.cfg, self.w, work, now, run=self.run_filler)
+
+    def test_runs_again_stops_half_way_and_empty_state(self):
+        self.w.prs[11]['committedAt'] = iso(NOW - 7200)
+        s = self.cycle()
+        writes = list(self.w.writes)
+        kinds = sorted(x[0] for x in writes)
+        self.assertIn(('close', 3), writes)
+        self.assertIn(('delete', 'b9'), writes)
+        self.assertIn(('status', 'I9', 'Done'), writes)
+        self.assertEqual(kinds.count('comment'), 2)        # the closing note and the report
+        self.assertEqual(self.added, [])                   # #11 first seen now: its grace starts
+        # runs again: nothing new to write (the report is unchanged and its heartbeat is not due)
+        self.w.writes.clear()
+        self.cycle(NOW + 60)
+        self.assertEqual(self.w.writes, [])
+        # after the grace: one writer for #11; a run that stopped before saving its state asks again, and the
+        # filler's add is the same item (one id per head)
+        self.cycle(NOW + 3600)
+        self.assertEqual(len(self.added), 1)
+        os.remove(os.path.join(self.tmp, 'state.json'))
+        self.cycle(NOW + 3660)
+        self.cycle(NOW + 3660 + 3600)
+        self.assertEqual(len(set(self.added)), 1)
+        self.assertNotIn(('close', 3), self.w.writes)
+        self.assertEqual(s['repos']['r']['errors'], [])
+
+    def test_partial_or_unreadable_answers_close_nothing(self):
+        self.w.partial = True                              # open PRs and board: a count that does not add up
+        s = self.cycle()
+        self.assertEqual([x for x in self.w.writes if x[0] in ('close', 'delete', 'status')], [])
+        self.assertTrue(s['repos']['r']['errors'])
+        self.w.partial = False
+        self.w.prs[11]['committedAt'] = iso(NOW - 7200)
+        self.cycle(NOW + 3600, work=Nobody(unknown=True))  # T3 unreadable: nobody is known to be free
+        self.assertEqual(self.added, [])
+
+    def test_old_state_file_and_corrupt_journal_are_read(self):
+        with open(os.path.join(self.tmp, 'state.json'), 'w') as f:
+            json.dump({'repos': {'r': {'seen': {'old': 1}}}}, f)         # an older state: keys added since missing
+        with open(os.path.join(self.tmp, 'journal.jsonl'), 'w') as f:
+            f.write('{"t": 1, "type": "issue.close"}\n{"cut half')           # a line cut by a stop half-way
+        s = self.cycle()
+        self.assertEqual(s['repos']['r']['errors'], [])
+        with open(os.path.join(self.tmp, 'state.json')) as f:
+            self.assertNotIn('old', json.load(f)['repos']['r']['seen'])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=1)
