@@ -13,7 +13,8 @@ import {
 } from "@t3tools/contracts";
 import { useState } from "react";
 
-import { useProjects, useThreadShells } from "../../../state/entities";
+import { useProjects } from "../../../state/entities";
+import { useThreadShells } from "../../fork/forkThreadShells";
 import { useMcpProfileFacts } from "../../fork/mcpProfile/mcpProfileFactsAtom";
 import {
   mcpProfileFactsThreadIds,

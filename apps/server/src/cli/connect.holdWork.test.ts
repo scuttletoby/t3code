@@ -16,7 +16,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
-import { makeCli } from "../binCli.ts";
+import { runCliWith } from "../binCli.ts";
 import * as BootService from "../cloud/bootService.ts";
 import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import { upCommand } from "./up.ts";
@@ -117,11 +117,10 @@ const runOnHome = (run: Run, options: { readonly marked: boolean }) =>
             baseDir,
             run === "up" ? "--connect" : "--no-connect",
           ])
-        : Command.runWith(makeCli({ cloudEnabled: true }), { version: "0.0.0" })([
-            ...ARGS[run],
-            "--base-dir",
-            baseDir,
-          ]);
+        : runCliWith([...ARGS[run], "--base-dir", baseDir], {
+            version: "0.0.0",
+            cloudEnabled: true,
+          });
     const exit = yield* command.pipe(
       Effect.provideService(FetchHttpClient.Fetch, fetch),
       Effect.provideService(HostProcess.Environment, {}),

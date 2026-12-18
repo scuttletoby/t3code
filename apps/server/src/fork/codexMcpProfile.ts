@@ -11,7 +11,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { CodexAppServerClientFactoryShape } from "../orchestration-v2/Adapters/CodexAdapter.ts";
+import type { CodexAppServerClientFactoryShape } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
 import {
   ClaudeMcpProfileError,

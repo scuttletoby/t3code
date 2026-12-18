@@ -78,8 +78,11 @@ vi.mock(import("../../../state/environments"), async (original) => ({
 }));
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
-  useThreadShells: (() => [{ id: "thread-1", title: "Fix the login page" }]) as never,
   useProjects: (() => []) as never,
+}));
+
+vi.mock(import("../../fork/forkThreadShells"), () => ({
+  useThreadShells: (() => [{ id: "thread-1", title: "Fix the login page" }]) as never,
 }));
 vi.mock(import("@tanstack/react-router"), async (original) => ({
   ...(await original()),

@@ -16,7 +16,7 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 
-import { m } from "../../../i18n/messages";
+import { mSource } from "gt-react";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
 import { readThreadShells } from "../../../state/entities";
 import { serverEnvironment } from "../../../state/server";
@@ -79,7 +79,7 @@ function save(threadRef: ScopedThreadRef, failed: string, patch: ServerSettingsP
         type: "error",
         title: failed,
         description:
-          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? "The server refused it.",
+          thrownErrorMessage(squashAtomCommandFailure(result), mSource) ?? "The server refused it.",
       }),
     );
   });
