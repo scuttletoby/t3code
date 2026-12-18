@@ -105,8 +105,13 @@ nor add an output.
 
 - `import_roots`: folders searched for imports after the importing file's folder and the `sys.path` entries it can
   work out (code that loads from an install path that mirrors a repository folder).
+- `include`: optional list of repository globs for JSON fragment files (for example `["tools/*/test-select.json"]`),
+  so each tool can keep its own `tests`, `inputs` and `always_run` entries without editing the shared config. Fragments
+  are discovered from git's tracked files in sorted path order, may hold only `tests`, `inputs` and `always_run` (non-empty
+  object), and cannot duplicate entries across files or resolve to a test already listed by another file (fail closed).
+  A change to any file matching an `include` glob always runs every test.
 
-A change to the config itself, or to a workflow file (`.github/workflows/`), always runs every test.
+A change to the config itself, to an included fragment, or to a workflow file (`.github/workflows/`), always runs every test.
 
 ### Declared mode
 
