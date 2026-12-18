@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""skills-sync: link a project's agent skills into the user skill folder of every coding agent on this machine.
+
+  skills-sync apply   --config CONFIG [--dry-run]   make the links (safe to run again, or after a stopped run)
+  skills-sync check   --config CONFIG               exit 1 when a link is missing or stale, or a skill is malformed
+  skills-sync list    --config CONFIG               what each provider's folder holds, and each skill's checks
+  skills-sync install --config CONFIG [--every 1h]  Linux: systemd user units (a timer, and a path unit that runs
+                                                    it when a source folder gains or loses a skill)
+  skills-sync uninstall                             remove those units (links stay)
+
+Only symlinks are ever created, replaced or removed, and only links this tool owns: a link it recorded in its
+state file with the same target, or a link that points straight into a configured source folder. A real file or
+folder, or a link someone else made (for example into a worktree), is kept and reported. See README.md.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VERSION = 1
+TMP_RE = re.compile(r'^\..+\.skills-sync-tmp-\d+$')
+NAME_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
+MAX_NAME = 64           # Claude Code, Codex, Gemini CLI and Antigravity all cap the name at 64
+MAX_DESCRIPTION = 1024  # same cap in all four
+MAX_BODY_BYTES = 24000  # Antigravity preloads at most this much of SKILL.md and cuts the rest
+UNIT = 'skills-sync'
+
+
+def die(msg, code=2):
+    print(f'skills-sync: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+def expand(path):
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(path)))
+
+
+def default_providers():
+    """User skill folders each agent reads. Evidence per folder: README.md "Where each agent looks"."""
+    claude_home = os.environ.get('CLAUDE_CONFIG_DIR') or '~/.claude'
+    return {
+        'claude': [os.path.join(claude_home, 'skills')],
+        # Codex (preferred user root; ~/.codex/skills is its deprecated one), Gemini CLI (alias of
+        # ~/.gemini/skills) and Antigravity 1.5.16+ all read this folder.
+        'agents': ['~/.agents/skills'],
+        # Antigravity's own user root (wins over ~/.agents/skills on a name clash) and the folder T3 links into
+        # its private Antigravity profile and lists in its skill picker.
+        'antigravity': ['~/.gemini/config/skills'],
+    }
+
+
+def load_config(path):
+    try:
+        with open(expand(path), encoding='utf-8') as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as exc:
+        die(f'cannot read config {path}: {exc}')
+    if not isinstance(cfg, dict) or cfg.get('version') != VERSION:
+        die(f'config {path}: "version" must be {VERSION}')
+    sources = cfg.get('sources')
+    if not isinstance(sources, list) or not sources:
+        die(f'config {path}: "sources" must be a non-empty list')
+    for src in sources:
+        if not isinstance(src, dict) or not isinstance(src.get('dir'), str):
+            die(f'config {path}: every source needs a "dir"')
+    providers = default_providers()
+    for name, roots in (cfg.get('providers') or {}).items():
+        if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots):
+            die(f'config {path}: providers.{name} must be a list of folders ([] turns it off)')
+        providers[name] = roots
+    only_for = cfg.get('onlyFor') or {}
+    if not isinstance(only_for, dict):
+        die(f'config {path}: "onlyFor" maps a skill name to a list of providers')
+    return {
+        'path': expand(path),
+        'sources': [{'dir': expand(s['dir']), 'exclude': set(s.get('exclude') or [])} for s in sources],
+        'providers': {p: [expand(r) for r in roots] for p, roots in providers.items()},
+        'onlyFor': {k: set(v) for k, v in only_for.items()},
+        'state': expand(cfg.get('stateFile') or os.path.join(
+            os.environ.get('XDG_STATE_HOME') or '~/.local/state', 'skills-sync', 'links.json')),
+    }
+
+
+# ---------------------------------------------------------------- skills and their checks
+
+def parse_frontmatter(text):
+    """The top-level keys of a SKILL.md YAML front matter (enough YAML for name and description)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != '---':
+        return None
+    keys, key, block = {}, None, None
+    for line in lines[1:]:
+        if line.strip() == '---':
+            break
+        if block is not None and (line.startswith((' ', '\t')) or not line.strip()):
+            block.append(line.strip())
+            keys[key] = ' '.join(x for x in block if x)
+            continue
+        block = None
+        m = re.match(r'^([A-Za-z0-9_-]+):\s*(.*)$', line)
+        if not m:
+            continue
+        key, value = m.group(1), m.group(2).strip()
+        if value in ('', '|', '>', '|-', '>-', '|+', '>+'):
+            block = []
+            keys[key] = ''
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        keys[key] = value
+    else:
+        return None  # no closing ---
+    return keys
+
+
+def check_skill(folder):
+    """(errors, warnings) for one skill folder, against the rules every provider shares."""
+    errors, warnings = [], []
+    path = os.path.join(folder, 'SKILL.md')
+    try:
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return [f'SKILL.md unreadable: {exc.strerror}'], warnings
+    fm = parse_frontmatter(raw.decode('utf-8', 'replace'))
+    if fm is None:
+        return ['no front matter (a --- block at the top)'], warnings
+    name, desc = fm.get('name', ''), fm.get('description', '')
+    if not name:
+        errors.append('no name (Codex and Gemini CLI skip the skill)')
+    elif len(name) > MAX_NAME or not NAME_RE.match(name):
+        errors.append(f'name "{name}" is not 1-{MAX_NAME} lowercase letters, digits and hyphens')
+    elif name != os.path.basename(folder):
+        warnings.append(f'name "{name}" differs from the folder name')
+    if not desc:
+        errors.append('no description (no provider can tell when to use it)')
+    elif len(desc) > MAX_DESCRIPTION:
+        errors.append(f'description is {len(desc)} characters (max {MAX_DESCRIPTION})')
+    if len(raw) > MAX_BODY_BYTES:
+        warnings.append(f'SKILL.md is {len(raw)} bytes; Antigravity reads only the first {MAX_BODY_BYTES}')
+    return errors, warnings
+
+
+def wanted_skills(cfg):
+    """{skill name: absolute target folder} from every source; the first source wins a name clash."""
+    wanted, notes = {}, []
+    for src in cfg['sources']:
+        if not os.path.isdir(src['dir']):
+            notes.append(f'source missing, skipped: {src["dir"]}')
+            continue
+        for entry in sorted(os.listdir(src['dir'])):
+            folder = os.path.join(src['dir'], entry)
+            if entry.startswith('.') or entry in src['exclude']:
+                continue
+            if not os.path.isfile(os.path.join(folder, 'SKILL.md')):
+                continue
+            if entry in wanted:
+                notes.append(f'{entry}: also in {src["dir"]}, kept {wanted[entry]}')
+                continue
+            wanted[entry] = folder
+    return wanted, notes
+
+
+# ---------------------------------------------------------------- state
+
+def load_state(path):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}  # missing, empty or broken: ownership falls back to "points into a source folder"
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.links-', dir=os.path.dirname(path))
+    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+        json.dump(state, fh, indent=1, sort_keys=True)
+        fh.write('\n')
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- one root
+
+def plan_root(root, wanted, cfg, recorded):
+    """Actions for one provider folder: list of (action, name, detail)."""
+    source_dirs = [s['dir'] for s in cfg['sources']]
+    actions = []
+    entries = sorted(os.listdir(root)) if os.path.isdir(root) else []
+    for entry in entries:
+        path = os.path.join(root, entry)
+        if TMP_RE.match(entry) and os.path.islink(path):
+            actions.append(('remove-tmp', entry, ''))
+    for entry in entries:
+        path = os.path.join(root, entry)
+        if TMP_RE.match(entry) or not os.path.islink(path):
+            continue
+        target = os.readlink(path)
+        absolute = os.path.normpath(os.path.join(root, target))
+        owned = recorded.get(entry) == target or os.path.dirname(absolute) in source_dirs
+        if not owned:
+            continue
+        if entry not in wanted:
+            actions.append(('remove', entry, target))
+        elif target != wanted[entry]:
+            actions.append(('repoint', entry, f'{target} -> {wanted[entry]}'))
+    for name, target in sorted(wanted.items()):
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            current = os.readlink(path)
+            if current == target or any(a[1] == name for a in actions):
+                continue
+            actions.append(('keep-foreign', name, current))
+        elif os.path.lexists(path):
+            actions.append(('keep-real', name, 'a real file or folder, never replaced'))
+        else:
+            actions.append(('make', name, target))
+    return actions
+
+
+def apply_action(root, action, name, wanted):
+    path = os.path.join(root, name)
+    if action == 'remove-tmp' or action == 'remove':
+        if os.path.islink(path):  # checked again right before; never a real file
+            os.unlink(path)
+        return
+    if action in ('make', 'repoint'):
+        tmp = os.path.join(root, f'.{name}.skills-sync-tmp-{os.getpid()}')
+        if os.path.islink(tmp):
+            os.unlink(tmp)
+        os.symlink(wanted[name], tmp, target_is_directory=True)
+        if os.path.lexists(path) and not os.path.islink(path):
+            os.unlink(tmp)  # a real folder appeared meanwhile: keep it
+            raise OSError(f'{path} became a real file or folder; kept it')
+        os.replace(tmp, path)  # atomic: the old link or nothing, then the new link
+
+
+def run(cfg, dry_run=False, quiet=False):
+    """Returns (changes, problems): changes = actions taken or due; problems = skill check errors."""
+    import fcntl  # POSIX only; main() stops earlier on Windows
+    os.makedirs(os.path.dirname(cfg['state']), exist_ok=True)
+    with open(cfg['state'] + '.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one run at a time (timer, path unit and a hand run)
+        return _run(cfg, dry_run, quiet)
+
+
+def _run(cfg, dry_run, quiet):
+    wanted_all, notes = wanted_skills(cfg)
+    state = load_state(cfg['state'])
+    new_state = {}
+    changes = 0
+    for provider, roots in sorted(cfg['providers'].items()):
+        wanted = {n: t for n, t in wanted_all.items() if provider in cfg['onlyFor'].get(n, {provider})}
+        for root in roots:
+            recorded = state.get(root, {}) if isinstance(state.get(root), dict) else {}
+            if not dry_run:
+                os.makedirs(root, exist_ok=True)
+            actions = plan_root(root, wanted, cfg, recorded)
+            owned = {}
+            for action, name, detail in actions:
+                if action.startswith('keep'):
+                    if not quiet:
+                        print(f'{provider} {root}: kept {name} ({detail})')
+                    continue
+                changes += 1
+                if not quiet or dry_run:
+                    print(f'{provider} {root}: {action} {name} {detail}'.rstrip())
+                if dry_run:
+                    continue
+                try:
+                    apply_action(root, action, name, wanted)
+                except OSError as exc:
+                    print(f'{provider} {root}: {action} {name} failed: {exc}', file=sys.stderr)
+            for name, target in wanted.items():
+                path = os.path.join(root, name)
+                if os.path.islink(path) and os.readlink(path) == target:
+                    owned[name] = target
+            new_state[root] = owned
+    if not dry_run and new_state != state:
+        save_state(cfg['state'], new_state)
+    problems = 0
+    for name, folder in sorted(wanted_all.items()):
+        errors, warnings = check_skill(folder)
+        problems += len(errors)
+        for msg in errors:
+            print(f'skill {name}: ERROR {msg}', file=sys.stderr)
+        for msg in warnings if not quiet else []:
+            print(f'skill {name}: warning {msg}')
+    for note in notes:
+        print(f'note: {note}')
+    return changes, problems
+
+
+def cmd_list(cfg):
+    wanted_all, notes = wanted_skills(cfg)
+    for provider, roots in sorted(cfg['providers'].items()):
+        for root in roots:
+            print(f'[{provider}] {root}')
+            if not os.path.isdir(root):
+                print('  (missing)')
+                continue
+            for entry in sorted(os.listdir(root)):
+                path = os.path.join(root, entry)
+                if entry.startswith('.'):
+                    continue
+                kind = 'link' if os.path.islink(path) else 'real'
+                target = os.readlink(path) if kind == 'link' else ''
+                ok = os.path.isfile(os.path.join(path, 'SKILL.md'))
+                errors, _ = check_skill(path) if ok else (['no SKILL.md (broken link?)'], [])
+                status = 'ok' if not errors else 'ERROR ' + '; '.join(errors)
+                print(f'  {entry:32} {kind:4} {status}' + (f'  -> {target}' if target else ''))
+    for note in notes:
+        print(f'note: {note}')
+
+
+# ---------------------------------------------------------------- timer (Linux, systemd user units)
+
+def unit_dir():
+    return expand(os.path.join(os.environ.get('XDG_CONFIG_HOME') or '~/.config', 'systemd', 'user'))
+
+
+def systemctl(*args):
+    cmd = [os.environ.get('SKILLS_SYNC_SYSTEMCTL') or 'systemctl', '--user', *args]
+    return subprocess.run(cmd, check=False).returncode
+
+
+def write_if_changed(path, text):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            if fh.read() == text:
+                return False
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix='.skills-sync-', dir=os.path.dirname(path))
+    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+        fh.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    return True
+
+
+def cmd_install(cfg, every):
+    if not sys.platform.startswith('linux'):
+        die('install is for Linux (systemd user units); elsewhere run `skills-sync apply` from launchd or cron')
+    share = expand(os.path.join(os.environ.get('XDG_DATA_HOME') or '~/.local/share', 'skills-sync'))
+    os.makedirs(share, exist_ok=True)
+    tool = os.path.join(share, 'skills-sync')
+    with open(os.path.abspath(__file__), encoding='utf-8') as fh:
+        write_if_changed(tool, fh.read())
+    os.chmod(tool, 0o755)
+    units = unit_dir()
+    os.makedirs(units, exist_ok=True)
+    python = shutil.which('python3') or sys.executable
+    service = (
+        '[Unit]\nDescription=Link agent skills into every provider skill folder (skills-sync)\n\n'
+        f'[Service]\nType=oneshot\nExecStart={python} -I -B {tool} apply --quiet --config {cfg["path"]}\n'
+        'Nice=10\n')
+    timer = (
+        '[Unit]\nDescription=Run skills-sync regularly\n\n'
+        f'[Timer]\nOnBootSec=2min\nOnUnitActiveSec={every}\nPersistent=true\n\n'
+        '[Install]\nWantedBy=timers.target\n')
+    watched = ''.join(f'PathChanged={s["dir"]}\n' for s in cfg['sources'])
+    path_unit = (
+        '[Unit]\nDescription=Run skills-sync when a source folder gains or loses a skill\n\n'
+        f'[Path]\n{watched}Unit={UNIT}.service\n\n[Install]\nWantedBy=default.target\n')
+    changed = False
+    for suffix, text in (('service', service), ('timer', timer), ('path', path_unit)):
+        changed |= write_if_changed(os.path.join(units, f'{UNIT}.{suffix}'), text)
+    if changed:
+        systemctl('daemon-reload')
+    rc = systemctl('enable', '--now', f'{UNIT}.timer', f'{UNIT}.path')
+    rc |= systemctl('start', f'{UNIT}.service')
+    print(f'installed {tool}; units in {units} ({"changed" if changed else "unchanged"})')
+    return 1 if rc else 0
+
+
+def cmd_uninstall():
+    units = unit_dir()
+    systemctl('disable', '--now', f'{UNIT}.timer', f'{UNIT}.path')
+    for suffix in ('service', 'timer', 'path'):
+        path = os.path.join(units, f'{UNIT}.{suffix}')
+        if os.path.isfile(path) and not os.path.islink(path):
+            os.unlink(path)
+    systemctl('daemon-reload')
+    print('units removed; links and the state file stay (run apply with an empty source list to drop links)')
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='skills-sync', description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    for name in ('apply', 'check', 'list', 'install'):
+        p = sub.add_parser(name)
+        p.add_argument('--config', required=True)
+        if name == 'apply':
+            p.add_argument('--dry-run', action='store_true')
+            p.add_argument('--quiet', action='store_true', help='print only changes and errors')
+        if name == 'install':
+            p.add_argument('--every', default='1h', help='systemd time span between runs (default 1h)')
+    sub.add_parser('uninstall')
+    args = parser.parse_args(argv)
+    if os.name == 'nt':  # pragma: no cover
+        die('Windows is not supported yet (directory symlinks need extra rights there)')
+    if args.cmd == 'uninstall':
+        return cmd_uninstall()
+    cfg = load_config(args.config)
+    if args.cmd == 'list':
+        cmd_list(cfg)
+        return 0
+    if args.cmd == 'install':
+        return cmd_install(cfg, args.every)
+    if args.cmd == 'check':
+        changes, problems = run(cfg, dry_run=True, quiet=True)
+        if changes or problems:
+            print(f'not in step: {changes} link change(s) due, {problems} skill error(s)')
+            return 1
+        print('in step')
+        return 0
+    changes, problems = run(cfg, dry_run=args.dry_run, quiet=args.quiet)
+    if not args.quiet or changes:
+        print(f'{"would change" if args.dry_run else "changed"} {changes} link(s); {problems} skill error(s)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
