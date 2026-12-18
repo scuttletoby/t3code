@@ -59,6 +59,7 @@
   },
   "//forkFiles": "Files upstream does not have that are not named as fork files (a fork, fork-*, forkName or FORK_* folder or file). A pull request's run, which has no upstream commit, takes them for the fork's own. dir/ is everything under it, ** any folders, * any characters but /, !path never. A pattern that matches an upstream file fails the check from upstream.",
   "forkFiles": [
+    ".github/nightly-audit.json",
     ".github/scripts/.gitignore",
     ".github/secret_scanning.yml",
     ".gitleaks.toml",
