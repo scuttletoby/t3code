@@ -1792,12 +1792,18 @@ describe("CodexAdapter with MCP profiles (the seam lines)", () => {
       const runtime = yield* adapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make("session-mcp-profile"),
-        modelSelection: { instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID, model: "gpt-5.4" },
+        modelSelection: {
+          instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID,
+          model: "gpt-5.4",
+        },
         runtimePolicy: POLICY,
       });
       yield* runtime.ensureThread({
         threadId,
-        modelSelection: { instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID, model: "gpt-5.4" },
+        modelSelection: {
+          instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID,
+          model: "gpt-5.4",
+        },
         runtimePolicy: POLICY,
       });
       const [sent] = fake.sent("thread/start");

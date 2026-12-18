@@ -85,12 +85,9 @@ it.effect("parses serve --hold-work and refuses it under the launcher before cre
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hold-work-cli-" });
     const baseDir = NodePath.join(root, "state");
     const { host, env } = launcher({ connected: true, context: validContext });
-    const exit = yield* runCliWith([
-      "serve",
-      "--hold-work",
-      "--base-dir",
-      baseDir,
-    ], { version: "0.0.0" }).pipe(
+    const exit = yield* runCliWith(["serve", "--hold-work", "--base-dir", baseDir], {
+      version: "0.0.0",
+    }).pipe(
       Effect.provideService(ServiceLauncherHostProcess, host),
       Effect.provideService(HostProcess.Environment, env),
       Effect.provide(Layer.mergeAll(NodeServices.layer, NetService.layer, FetchHttpClient.layer)),
@@ -237,10 +234,7 @@ describe("serve --hold-work needs a home named with --base-dir, never the defaul
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const { host, env } = launcher({ connected: false });
-        const exit = yield* runCliWith([
-          "serve",
-          "--hold-work",
-        ], { version: "0.0.0" }).pipe(
+        const exit = yield* runCliWith(["serve", "--hold-work"], { version: "0.0.0" }).pipe(
           Effect.provideService(ServiceLauncherHostProcess, host),
           Effect.provideService(HostProcess.Environment, env),
           Effect.provide(
