@@ -1,5 +1,5 @@
 // Fork (fleet usage, fork issues 1146 & 1553): the original UsageLimitsPooled bars with linked
-// machines folded in (one deduped list, quiet reading notes, no separate fleet card).
+// machines folded in (one deduped list, no separate fleet card).
 import {
   EnvironmentId,
   ProviderDriverKind,
@@ -131,7 +131,7 @@ const atNow = (): Disposable => {
 };
 
 describe("UsageLimitsPooled with linked machines", () => {
-  it("leaves the original list untouched and shows no reading notes when unlinked", async () => {
+  it("leaves the original list untouched when unlinked", async () => {
     using _timers = atNow();
     state.answer = { ...fleet, linked: false };
     await using screen = await render(
@@ -139,10 +139,9 @@ describe("UsageLimitsPooled with linked machines", () => {
     );
     await expect.element(screen.getByText("30%").first()).toBeVisible();
     expect(document.querySelector("[data-testid=fork-fleet-usage]")).toBeNull();
-    expect(document.querySelector("[data-testid=fork-fleet-usage-notes]")).toBeNull();
   });
 
-  it("folds shared and remote-only accounts into the original bars with quiet notes and no separate card", async () => {
+  it("folds shared and remote-only accounts into the original bars with no separate card", async () => {
     using _timers = atNow();
     state.answer = fleet;
     await using screen = await render(
@@ -160,12 +159,8 @@ describe("UsageLimitsPooled with linked machines", () => {
     // Remote-only Codex account shows in the original bars with 60% left.
     await expect.element(screen.getByText("60%").first()).toBeVisible();
 
-    // Quiet reading notes identify where and when each account was read.
-    const notes = [...document.querySelectorAll("[data-testid=fork-fleet-usage-note]")].map(
-      (el) => el.textContent,
-    );
-    expect(notes).toContain("Read on Laptop, 2 min ago");
-    expect(notes).toContain("Read on Laptop, 4 min ago");
+    // No "read on <machine>" lines (fork issue 2099).
+    expect(screen.getByText(/Read on Laptop/).query()).toBeNull();
 
     // Unreachable machine's Cursor account shows as a notice with no bar.
     await expect

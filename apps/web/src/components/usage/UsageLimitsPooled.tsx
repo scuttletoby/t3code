@@ -815,9 +815,12 @@ export function UsageLimitsPooled({
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)
   presentations = forkFleet.presentations; // Fork (fleet usage)
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
+  const pools = ForkFleetUsage.combinePoolAccounts(
+    collectLimitPools(collectLimitAccounts(presentations), now),
+    now,
+  ); // Fork (combined usage bars)
   const quotaSources = collectHttpQuotaSources(presentations);
-  const notices = collectLimitNotices(presentations, m);
+  const notices = collectLimitNotices(ForkFleetUsage.withoutCoveredNotices(presentations), m); // Fork (combined usage bars)
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const unplacedLinks = externalLinks.filter(
     (link) => !pools.some((pool) => pool.driver === link.driver),
@@ -840,7 +843,7 @@ export function UsageLimitsPooled({
               now={now}
               links={externalLinks.filter((link) => link.driver === pool.driver)}
             />
-            <ForkFleetUsage.ReadingNotes pool={pool} notes={forkFleet.notes} />
+            <ForkFleetUsage.CombinedResetCredits pool={pool} now={now} />
           </Fragment>
         ))}
       </SegmentPopoverContext>
