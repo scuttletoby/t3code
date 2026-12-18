@@ -21,6 +21,10 @@ sys.path.insert(0, LIB)
 from agent_guards import config, wiring  # noqa: E402
 
 NO_MACHINE = '/nonexistent-agent-guards-test/machine.json'   # not there: every hook uses its defaults
+# Tests run inside a T3 session must not file approval requests for the owner in that real T3 (actions-disable-guard):
+# no hook a test starts sees the session's T3 folders; a test that wants them sets them itself.
+for _name in ('T3CODE_GUARD_APPROVALS_DIR', 'T3CODE_HOME', 'T3CODE_THREAD_ID'):
+    os.environ.pop(_name, None)
 # The kit's own state table (facts.KIT_TABLE, COMMANDS.md): a test that is not about it points it at a file that is not
 # there through this variable, which only RUNNER reads (the kit never does), so its tables are the test's alone.
 KIT_TABLE_VAR = 'AGENT_GUARDS_TEST_KIT_TABLE'

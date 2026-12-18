@@ -1,9 +1,9 @@
 """agent_guards.fast: the fast path of the hooks that run on every Bash call (bin/agent-guards-fast).
 
 Each Bash call runs actions-disable-guard, capacity-pipe-guard, leak-guard, memory-index-guard and rule-guard. Started as a
-script, Python compiles a hook's whole file on every call (a script's bytecode is never cached), and
-actions-disable-guard is 5,000 lines: ~30 ms of compiling and ~10 ms of regular expressions before it reads the command, on an idle machine,
-and many times that under memory pressure, up to the hook's timeout, which refuses the call.
+script, Python compiles a hook's whole file on every call (a script's bytecode is never cached): many ms each on an
+idle machine, and many times that under memory pressure. actions-disable-guard has no fast check (it is short since
+#1824); it runs from its cached bytecode.
 
 The settings entry of these hooks runs `python3 -IBS agent-guards-fast <the hook file>` (agent_guards.wiring). This
 module reads the event, and:
@@ -22,7 +22,6 @@ tests/fast.test.py runs every case of the hooks' tests both ways and expects the
 """
 import io, json, os, re, select, signal, sys, time
 
-TEXT_TOOLS = ('Bash', 'Monitor')   # the tools whose tool_input.command is shell text
 # Seconds for reading stdin and the fast check (ms when all is well). Past it the hook decides on its own clock: the
 # guard counts its 30 s budget from the process start (/proc), so it still answers within it, as without this file.
 FAST_BUDGET = 3.0
@@ -31,24 +30,6 @@ FAST_BUDGET = 3.0
 def _text(data):
     """The event as the hook reads it from its stdin: decoded the same way."""
     return data.decode(sys.stdin.encoding or 'utf-8', sys.stdin.errors or 'strict')
-
-
-def actions_disable(data, env):
-    """The guard's own fast exit (agent_guards.quick, a checked copy of the guard's), and nothing else: a tool
-    that runs no shell text, or a command of plain words quick_pass() takes and no file on PATH shadows."""
-    if env.get('ACTIONS_DISABLE_GUARD_TEST_CRASH'):
-        return False
-    from agent_guards import quick
-    if quick.SETTINGS_PROBLEM:   # the guard says so in its answer
-        return False
-    ev = json.loads(_text(data))
-    if not isinstance(ev, dict):
-        return False
-    if ev.get('tool_name') not in TEXT_TOOLS:
-        return True
-    cmd = (ev.get('tool_input') or {}).get('command') or ''
-    cwd = ev.get('cwd') or os.getcwd()
-    return quick.quick_pass(cmd) is True and not quick.quick_shadowed(cmd, cwd, env)
 
 
 def capacity_pipe(data, env):
@@ -99,6 +80,9 @@ def memory_index(data, env):
     return last == f'{st.st_mtime_ns} {st.st_size}'
 
 
+# a gh call that only reads (pr/issue/run/release view or list, pr checks/diff/status, issue status) posts nothing
+GH_READS = re.compile(r'(^|(?:[;|\n]|&&)[ \t]*)gh (?:(?:pr|issue|run|release) (?:view|list)|pr (?:checks|diff|status)|'
+                      r'issue status)(?=[ \t\n;|&]|$)')
 # the programs leak-guard reads as a post or a push: a command without one of these names anywhere in its text (quotes
 # and backslashes taken out first, so that g''h and g\\h count) holds no post
 LEAK_NAMES = re.compile(r'(?<![A-Za-z0-9_])(gh|git|curl|wget|https?|xhs?)(?![A-Za-z0-9_])')
@@ -121,8 +105,7 @@ def leak(data, env):
     cmd = (ev.get('tool_input') or {}).get('command')
     if not isinstance(cmd, str):
         return True
-    from agent_guards import quick
-    cmd = quick.QUICK_GH_READS.sub(r'\1true', cmd)   # a gh call that only reads posts nothing
+    cmd = GH_READS.sub(r'\1true', cmd)   # a gh call that only reads posts nothing
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     return not LEAK_NAMES.search(plain)
 
@@ -175,7 +158,7 @@ def rule(data, env):
             and not (GLOB.search(plain) and READ_WORDS.search(plain)))
 
 
-FAST = {'actions-disable-guard': actions_disable, 'capacity-pipe-guard': capacity_pipe,
+FAST = {'capacity-pipe-guard': capacity_pipe,
         'memory-index-guard': memory_index, 'leak-guard': leak, 'rule-guard': rule}
 
 
