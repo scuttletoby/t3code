@@ -100,6 +100,10 @@ REFUSED = [
     'echo "$(gh workflow disable 1)" "' + '$(' * 12 + 'x' + ')' * 12 + '"',
     'echo "$(' * 12 + 'gh workflow disable 1' + ')"' * 12,
     f'curl -oG -d enabled=false {API}{PERM}',
+    # a heredoc in a bare $(..) ends on its `DELIM)` line: what follows runs
+    'x=$(cat <<EOF\nhi\nEOF)\ngh workflow disable 1',
+    'x=$(cat <<EOF\nhi\nEOF) ; gh workflow disable 1',
+    'echo $(cat <<-EOF\n\thi\n\tEOF)\ngh workflow disable 1',
     'echo $(( $(gh workflow disable 1) ))',
     'echo "$(( `gh workflow disable 1` ))"',
     '(( $(gh workflow disable 1) ))',
@@ -192,6 +196,7 @@ PASSED = [
     'for f in $(ls); do echo "$(wc -l < "$f") $f"; done',
     f'curl -oFoo.json {API}{PERM}',
     'while (( i < 3 )); do i=$((i + 1)); done',
+    "x=$(cat <<'EOF'\nit's (1) ok: gh workflow disable is refused\nEOF)\necho \"$x\"",
     '(( n <<= 2 ))\necho ok',
     'echo "it costs $(echo 5)"; echo "\\`gh workflow disable 1\\`"',
 ]
