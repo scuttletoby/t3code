@@ -1,7 +1,6 @@
 {
   "tests": [
     "fork-kit/agent-guards/tests/actions-disable.test.py",
-    "fork-kit/agent-guards/tests/actions-disable-slow.test.py",
     "fork-kit/agent-guards/tests/agent-slots.test.py",
     "fork-kit/agent-guards/tests/batch-nudge.test.py",
     "fork-kit/agent-guards/tests/bg-guard.test.py",

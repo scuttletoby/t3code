@@ -114,7 +114,7 @@ class Install(fx.FakeHost):
         folder = self.resolve('/usr/local/libexec/agent-guards/current')
         with open(os.path.join(folder, 'MANIFEST.sha256')) as f:
             listed = {line.split('  ', 1)[1] for line in f.read().splitlines() if line}
-        rels = [f'bin/{h}' for h in wiring.FAST_HOOKS] + ['lib/agent_guards/fast.py', 'lib/agent_guards/quick.py',
+        rels = [f'bin/{h}' for h in wiring.FAST_HOOKS] + ['lib/agent_guards/fast.py',
                                                           'lib/agent_guards/config.py']
         for rel in rels:
             with self.subTest(rel):

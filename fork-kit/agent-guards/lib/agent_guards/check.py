@@ -254,6 +254,9 @@ def run(settings, source, say=print):
                     say(f'MISSING {hook} ({event}{", " + tool if tool else ""}): not wired in {source}')
                 continue
             env = dict(os.environ, HOME=home) if hook not in READ_ONLY else dict(os.environ)
+            if hook == 'actions-disable-guard':   # its test refusals file no request for the owner in a real T3
+                for name in ('T3CODE_GUARD_APPROVALS_DIR', 'T3CODE_HOME', 'T3CODE_THREAD_ID'):
+                    env.pop(name, None)
             if hook == 'overseer-guard':    # its entry runs the hook only in a session T3 marked an overseer
                 env['T3CODE_THREAD_ROLE'] = 'overseer'
             if hook == 'poll-loop-guard':   # its own-job case waits on a task file under tmp (speed_cases)
