@@ -96,13 +96,17 @@ def _ansi_c(body):
 
 
 def _skip_heredocs(text, i, pending):
-    """The index after the bodies of the heredocs started on the line that ended at i."""
+    """The index after the bodies of the heredocs started on the line that ended at i, or of the `)` when a body
+    ends on a `DELIM)` line (inside a bare $(..) bash takes that as the end of both: what follows runs)."""
     for delim, strip in pending:
         while i < len(text):
             end = text.find('\n', i)
             line = text[i:] if end < 0 else text[i:end]
+            cut = len(line) - len(line.lstrip('\t')) if strip else 0
+            if delim and line[cut:].startswith(delim + ')'):
+                return i + cut + len(delim)
             i = len(text) if end < 0 else end + 1
-            if (line.lstrip('\t') if strip else line) == delim:
+            if line[cut:] == delim:
                 break
     return i
 
