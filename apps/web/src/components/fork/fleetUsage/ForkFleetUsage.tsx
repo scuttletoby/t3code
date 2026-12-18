@@ -1,37 +1,27 @@
 /**
- * Fork (fleet usage, fork issues 1146 & 1553): fold linked-machine usage readings into the
- * original Usage tab's per-provider pooled bars (one deduped list, no separate card) and render
- * each account's quiet "read on <machine>" note beneath its provider section. Inert while the
- * server has no linked machine.
+ * Fork (fleet usage, fork issues 1146, 1553 & 2099): fold linked-machine usage readings into the
+ * original Usage tab's per-provider pooled bars (one deduped list, no separate card), one bar per
+ * window for a provider's accounts. The fold is inert while the server has no linked machine.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
-import type { LimitAccount, LimitPool, LimitPresentations } from "@t3tools/shared/usageLimits";
+import type { LimitPool, LimitPresentations } from "@t3tools/shared/usageLimits";
 
 import { environmentPresentations } from "../../../state/presentation";
-import { providerClients } from "../../settings/providerDriverMeta";
 import { readUsagePagePreferences } from "../../usage/usagePagePreferences";
+import { ResetCredits } from "../../usage/UsageLimits";
 import { PROVIDER_PRESENTATION } from "../../usage/usageProviders";
+import { accountLabel } from "./combinedUsage.logic";
 import { mergeFleetPresentations, type MergedFleetUsage } from "./fleetUsage.logic";
 import { useForkFleetUsage } from "./fleetUsageAtom";
 import { useFleetUsageNow } from "./fleetUsageClock";
 
-function accountInitials(email: string): string {
-  const [local = "", domain = ""] = email.split("@");
-  return `${local[0] ?? ""}${domain[0] ?? ""}`.toUpperCase() || "?";
-}
-
-function accountLabel(account: LimitAccount): string {
-  if (account.displayName) return account.displayName;
-  if (account.email) return accountInitials(account.email);
-  return providerClients.get(account.driver)?.label ?? String(account.driver);
-}
+export { combinePoolAccounts, withoutCoveredNotices } from "./combinedUsage.logic";
 
 /**
  * Merge linked-machine usage readings into `presentations` (freshest reading wins, deduped,
  * honoring the Usage page's environment and provider filters). Returns `presentations` untouched
- * and an empty `notes` map when no linked machine exists.
+ * when no linked machine exists.
  */
 export function useFleetUsage(presentations: LimitPresentations, now: number): MergedFleetUsage {
   const fleet = useForkFleetUsage();
@@ -54,40 +44,35 @@ export function useFleetUsage(presentations: LimitPresentations, now: number): M
   });
 }
 
-/** Quiet per-account reading note ("Read on <machine>, 9 min ago") beneath a provider's bars. */
-export function ReadingNotes({
+/**
+ * Reset credits of the real accounts behind a combined bar (`combinePoolAccounts`), whose own
+ * segment cannot redeem for one account.
+ */
+export function CombinedResetCredits({
   pool,
-  notes,
+  now,
 }: {
   readonly pool: LimitPool;
-  readonly notes: ReadonlyMap<string, string>;
+  readonly now: number;
 }) {
-  const items = pool.accounts.flatMap((account) => {
-    const note = notes.get(account.key);
-    return note ? [{ account, note }] : [];
-  });
+  if (pool.accounts.length < 2) return null;
+  const items = pool.accounts.flatMap((account) =>
+    account.redeem && account.limits.resetCredits?.availableCount
+      ? [{ account, redeem: account.redeem, credits: account.limits.resetCredits }]
+      : [],
+  );
   if (items.length === 0) return null;
-  const multi = pool.accounts.length > 1;
   return (
-    <ul
-      className="-mt-5 flex flex-col gap-1 text-xs text-muted-foreground"
-      data-testid="fork-fleet-usage-notes"
-    >
-      {items.map(({ account, note }) => (
-        <li
-          key={account.key}
-          className="flex min-w-0 flex-wrap items-baseline gap-x-1.5"
-          data-testid="fork-fleet-usage-note"
-        >
-          {multi ? (
-            <>
-              <span className="font-medium text-foreground/80">{accountLabel(account)}</span>
-              <span aria-hidden>·</span>
-              <span>read {note}</span>
-            </>
-          ) : (
-            <span>Read {note}</span>
-          )}
+    <ul className="-mt-5 flex flex-col gap-2" data-testid="fork-combined-reset-credits">
+      {items.map(({ account, redeem, credits }) => (
+        <li key={account.key} className="flex flex-col gap-1">
+          <span className="text-xs font-medium text-foreground/80">{accountLabel(account)}</span>
+          <ResetCredits
+            environmentId={redeem.environmentId}
+            input={redeem.input}
+            credits={credits}
+            now={now}
+          />
         </li>
       ))}
     </ul>

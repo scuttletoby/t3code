@@ -1,7 +1,7 @@
 /**
  * Fork (fleet usage, fork issues 1146 & 1553): age and fold linked-machine usage readings into the
- * original Usage tab presentations (one deduped list using the original per-provider bars, plus
- * quiet reading notes) and adapt them for the work panel.
+ * original Usage tab presentations (one deduped list using the original per-provider bars) and adapt
+ * them for the work panel.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
@@ -39,7 +39,6 @@ export interface UsageScope {
 
 export interface MergedFleetUsage {
   readonly presentations: LimitPresentations;
-  readonly notes: ReadonlyMap<string, string>;
 }
 
 const agoText = (ms: number) => {
@@ -49,9 +48,6 @@ const agoText = (ms: number) => {
   const hours = Math.round(minutes / 60);
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
 };
-
-const formatReadingNote = (label: string, ageMs: number | null) =>
-  ageMs === null ? `on ${label}` : `on ${label}, ${agoText(Math.max(0, ageMs))}`;
 
 /** Since it arrived: a refresh (once a minute) was missed, so the answer is a kept one. */
 const KEPT_AFTER_MS = 2 * 60_000;
@@ -145,9 +141,8 @@ export function asLimitAccounts(received: ReceivedFleetUsage | null, now: number
 }
 
 const isDriver = Schema.is(ProviderDriverKind);
-const EMPTY_NOTES: ReadonlyMap<string, string> = new Map();
 
-const hasUsableWindows = (
+export const hasUsableWindows = (
   limits: ServerProviderUsageLimits | undefined,
 ): limits is ServerProviderUsageLimits =>
   limits !== undefined &&
@@ -291,7 +286,6 @@ function isFreshForScope(
 interface DirectRef {
   readonly kind: "native" | "hub";
   readonly environmentId: EnvironmentId;
-  readonly envLabel: string;
   readonly driver: ServerProvider["driver"];
   readonly refKey: string;
   readonly rowKey: string;
@@ -314,8 +308,8 @@ interface GroupDecision {
 /**
  * Fold linked-machine usage readings into upstream's `LimitPresentations` so the original
  * per-provider pooled bars render every account once (freshest reading wins, direct account details
- * and reset-credit controls preserved) and return quiet reading notes keyed by `LimitAccount.key`.
- * When no linked machine exists, returns `presentations` untouched and an empty notes map.
+ * and reset-credit controls preserved). When no linked machine exists, returns `presentations`
+ * untouched.
  */
 export function mergeFleetPresentations(
   presentations: LimitPresentations,
@@ -324,7 +318,7 @@ export function mergeFleetPresentations(
   scope?: UsageScope,
 ): MergedFleetUsage {
   const answer = agedFleetUsage(received, now);
-  if (!answer?.linked || received === null) return { presentations, notes: EMPTY_NOTES };
+  if (!answer?.linked || received === null) return { presentations };
 
   const elapsed = Math.max(0, now - received.receivedAt);
   const hereEnvId = answer.machines.find((machine) => machine.here)?.environmentId;
@@ -357,7 +351,6 @@ export function mergeFleetPresentations(
   // first, then hub accounts) with exact keys and common-frame ages.
   const directRefs: Array<DirectRef> = [];
   for (const [environmentId, presentation] of presentations) {
-    const envLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (!provider.usageLimits) continue;
       const base = accountBaseKey(provider.driver, provider.auth.email, provider.usageLimits);
@@ -377,7 +370,6 @@ export function mergeFleetPresentations(
       directRefs.push({
         kind: "native",
         environmentId,
-        envLabel,
         driver: provider.driver,
         refKey: `${environmentId}:${provider.instanceId}`,
         rowKey: resolvedIdentity ?? `${environmentId}:${provider.instanceId}`,
@@ -394,7 +386,6 @@ export function mergeFleetPresentations(
     }
   }
   for (const [environmentId, presentation] of presentations) {
-    const envLabel = presentation.entry.target.label;
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       for (const account of source.accounts) {
         const base = accountBaseKey(account.driver, account.email, account.usageLimits);
@@ -409,7 +400,6 @@ export function mergeFleetPresentations(
         directRefs.push({
           kind: "hub",
           environmentId,
-          envLabel,
           driver: account.driver,
           refKey: `${environmentId}:${source.id}:${account.id}`,
           rowKey:
@@ -514,18 +504,16 @@ export function mergeFleetPresentations(
     refsByRowKey.set(ref.rowKey, [...(refsByRowKey.get(ref.rowKey) ?? []), ref]);
   }
   const decisionByRowKey = new Map<string, GroupDecision>();
-  const noteByRowKey = new Map<string, string>();
 
   for (const [rowKey, refs] of refsByRowKey) {
     let bestDirect: {
-      label: string;
       ageMs: number | null;
       windows: ServerProviderUsageLimits["windows"];
     } | null = null;
     for (const ref of refs) {
       if (!ref.usable) continue;
       if (bestDirect === null || isMoreRecentAge(ref.ageMs, bestDirect.ageMs)) {
-        bestDirect = { label: ref.envLabel, ageMs: ref.ageMs, windows: ref.windows };
+        bestDirect = { ageMs: ref.ageMs, windows: ref.windows };
       }
     }
     let bestFleet: FreshFleetAccount | null = null;
@@ -547,12 +535,6 @@ export function mergeFleetPresentations(
           ? bestDirect.windows
           : null;
     decisionByRowKey.set(rowKey, { hasUsableDirect, winningWindows });
-
-    if (fleetWins && bestFleet !== null) {
-      noteByRowKey.set(rowKey, formatReadingNote(bestFleet.readFrom.label, bestFleet.ageMs));
-    } else if (bestDirect !== null) {
-      noteByRowKey.set(rowKey, formatReadingNote(bestDirect.label, bestDirect.ageMs));
-    }
   }
 
   // Extra machine memberships to attach to matched native direct accounts (so the popover lists
@@ -782,10 +764,6 @@ export function mergeFleetPresentations(
           }),
         );
       }
-      noteByRowKey.set(
-        `${account.driver}:credential:${instanceId}`,
-        formatReadingNote(readFrom.label, account.ageMs),
-      );
       continue;
     }
 
@@ -794,9 +772,13 @@ export function mergeFleetPresentations(
     const hostMachine = visibleMachines[0];
     if (!hostMachine) continue;
     const checkedAt = new Date(now).toISOString();
+    const instanceId = syntheticInstanceId("fork-fleet-unknown", account.key);
+    // A machine-only key is `<environmentId>:<id>` (server fleetMerge); a shared one names a login,
+    // so it gets its own credential and `withoutCoveredNotices` never hides it by a lookalike name.
+    const shared = !account.key.includes(":");
     ensureEnvConfig(hostMachine).providers.push(
       makeSyntheticProvider({
-        instanceId: syntheticInstanceId("fork-fleet-unknown", account.key),
+        instanceId,
         driver: account.driver,
         displayName: account.plan ? `${account.name} · ${account.plan}` : account.name,
         auth: {
@@ -806,6 +788,7 @@ export function mergeFleetPresentations(
         checkedAt,
         usageLimits: {
           checkedAt,
+          ...(shared ? { credentialFingerprint: instanceId } : {}),
           windows: [],
           unavailable: {
             reason: "probeFailed",
@@ -858,47 +841,5 @@ export function mergeFleetPresentations(
     config.usageLimitSources = sources;
   }
 
-  // Pass 5: attach every reading note to the final pooled `LimitAccount.key` upstream's
-  // `collectLimitAccounts` assigns when iterating `merged`.
-  const { resolve: resolveFinalKey } = createIdentityResolver(merged);
-  const firstKeyByRowKey = new Map<string, string>();
-  for (const [environmentId, presentation] of merged) {
-    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
-      if (!hasUsableWindows(provider.usageLimits)) continue;
-      const rowKey =
-        resolveFinalKey({
-          driver: provider.driver,
-          email: provider.auth.email,
-          workspaceId: provider.auth.workspaceId,
-          usageLimits: provider.usageLimits,
-        }) ?? `${environmentId}:${provider.instanceId}`;
-      if (!firstKeyByRowKey.has(rowKey)) {
-        firstKeyByRowKey.set(rowKey, `${environmentId}:${provider.instanceId}`);
-      }
-    }
-  }
-  for (const [environmentId, presentation] of merged) {
-    for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
-      for (const account of source.accounts) {
-        if (!hasUsableWindows(account.usageLimits)) continue;
-        const resolved = resolveFinalKey(account);
-        const hub = resolved ? `${environmentId}:${source.id}` : hubIdentity(environmentId, source);
-        const accountKey = `${hub}:${account.id}${account.workspaceId ? `:${account.workspaceId}` : ""}`;
-        const rowKey =
-          resolved ??
-          `${hubIdentity(environmentId, source)}:${account.id}${account.workspaceId ? `:${account.workspaceId}` : ""}`;
-        if (!firstKeyByRowKey.has(rowKey)) {
-          firstKeyByRowKey.set(rowKey, accountKey);
-        }
-      }
-    }
-  }
-
-  const notes = new Map<string, string>();
-  for (const [rowKey, note] of noteByRowKey) {
-    const finalKey = firstKeyByRowKey.get(rowKey);
-    if (finalKey !== undefined) notes.set(finalKey, note);
-  }
-
-  return { presentations: merged, notes };
+  return { presentations: merged };
 }
