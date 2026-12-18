@@ -105,6 +105,15 @@ NET = {'curl', 'wget', 'http', 'https', 'xh', 'xhs'}
 GH_READ = {'view', 'list', 'ls', 'status', 'checks', 'diff', 'download', 'watch', 'checkout', 'co', 'clone'}
 GH_READ_GROUPS = {'search', 'status', 'browse', 'help', 'version', 'completion', 'auth', '--help', '-h', '--version'}
 GH_API_WRITES = ('-f', '-F', '--field', '--raw-field', '--input')
+# `gh event` (GitHub's event subscriptions): `listen` and `subscription create|list|view|delete` send GitHub only a
+# pull request URL, event type names and a subscription id, and a subscription is seen only by the account that made
+# it: nothing goes where others read it. Only these subcommands and flags count as posting nothing; any other one
+# (a later gh may add a flag that takes text) is a post.
+GH_EVENT_VALUE = {'--resource', '--event', '--subscription', '--count', '--timeout', '-q', '--jq', '-t', '--template',
+                  '--json', '-L', '--limit'}
+GH_EVENT_SWITCH = {'--follow', '--help', '-h'}
+GH_EVENT_WORDS = {('listen',): 0, ('subscription', 'create'): 0, ('subscription', 'list'): 0,
+                  ('subscription', 'view'): 1, ('subscription', 'delete'): 1}
 CURL_WRITES = ('-d', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii', '--json', '-F',
                '--form', '--form-string', '-T', '--upload-file')
 WGET_WRITES = ('--post-data', '--post-file', '--body-data', '--body-file')
@@ -485,10 +494,36 @@ def git_sub(args):
     return '', len(args), where
 
 
+def gh_event_posts(args):
+    """Whether `gh event ARGS` can post: anything but the subcommands and flags of GH_EVENT_WORDS/VALUE/SWITCH."""
+    words, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith('-'):
+            flag = a.split('=', 1)[0]
+            if flag in GH_EVENT_VALUE:
+                i += 1 if '=' in a else 2
+                continue
+            if flag in GH_EVENT_SWITCH:
+                i += 1
+                continue
+            return True
+        words.append(a)
+        i += 1
+    if not words or words == ['subscription']:
+        return False   # gh prints its help
+    for path, ids in GH_EVENT_WORDS.items():
+        if tuple(words[:len(path)]) == path and len(words) == len(path) + ids:
+            return False
+    return True
+
+
 def gh_posts(args):
     """Whether `gh ARGS` can post: anything but the read-only commands and a `gh api` GET."""
     if not args or args[0] in GH_READ_GROUPS:
         return False
+    if args[0] == 'event':
+        return gh_event_posts(args[1:])
     if args[0] == 'api':   # gh's own rule: GET, or POST once a field or --input is given; -X says which
         method = None
         for i, a in enumerate(args):
