@@ -25,7 +25,8 @@ REPO = 'scuttletoby/t3code'
 # The parts no app job reads the fork-owned paths of (.github/fork-owned-paths.txt); every other part reads every path.
 APP_PARTS = {'build', 'test', 'test_web', 'test_server', 'mobile_native'}
 # Jobs that are no part: the outside refusal, the gates, the fleet's watcher, the result jobs and this job itself.
-NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'fork_full_result', 'check_record'}
+# timings: a split release run's timing refresh, which tests nothing.
+NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'fork_full_result', 'check_record', 'timings'}
 GIT_ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
            'GIT_COMMITTER_EMAIL': 't@t', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
 CREATED = '2026-12-13T10:00:00Z'
@@ -319,7 +320,7 @@ class Coverage(unittest.TestCase):
         # A `changes` output a job reads (its if:, a step's if:, an env) can narrow what it tests: the part must name
         # it, or a narrowed run would be recorded as full. Outputs that only route, name or skip the whole job do not.
         not_narrowing = {'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'probe_seconds', 'tested_by',
-                         'tested_by_url', 'tested_main', 'tested_tree', 'tier'}
+                         'tested_by_url', 'tested_main', 'tested_tree', 'tier', 'shards', 'timings'}
         for part, (job, full) in parts_map().items():
             spec = WF['jobs'][job]
             if part == 'tooling_map':   # one step of Lint, with no if: of its own

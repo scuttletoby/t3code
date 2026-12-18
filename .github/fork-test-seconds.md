@@ -32,6 +32,9 @@ To see the split without running anything:
 
 ## Refresh
 
+A split release run keeps its own copy of this table current (`.github/fork-test-timings.md`); this is
+the committed starting point.
+
 When the step summary reports many test files that aren't in the table, or the two jobs' times drift
 apart, refresh the table from the `Test N` logs of the last green pushes to main. Save the logs first
 (this needs `gh` with read access to the Actions logs):
