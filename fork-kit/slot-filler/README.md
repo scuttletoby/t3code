@@ -846,7 +846,8 @@ checkout:
 - `kinds` (default: every kind): the item kinds this machine takes. An item of another kind skips it ("`<machine>`
   takes no `<kind>` items"), and it is not counted as idle for that item.
 - `capacity.<kind>` (or `default`): a command that must exit 0, or, with `free`, whose
-  `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used). End the
+  `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used;
+  a short `swapfree` does not count while that machine's memory reading says no pressure, as for `floor`). End the
   command in the kind's MB number (`["t3-capacity", "1536"]`) so an item's larger `capacityMb` can take its place
   (Queue). A `t3-capacity` command's last argument is taken as MB; for another command set `"mbArg": true` (and
   `"mbArg": false` turns it off). Any other trailing number (`--timeout 30`) is never replaced. `free` must be an
@@ -1331,9 +1332,10 @@ ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s eac
   in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task ended, one older than that
   whose task T3 does not show live, and one more than 60 s in the future (a wrong clock) count for nothing, so a
   crash never leaves a reservation that blocks for good.
-- `floor`: `memoryFloorMb` of the machine, else `memory.floorMb` (default 1024): memory (and swap, where the machine
-  has swap: free swap must stay at least the floor or half the swap) every start leaves. earlyoom stays the last
-  guard.
+- `floor`: `memoryFloorMb` of the machine, else `memory.floorMb` (default 1024): memory every start leaves. Swap
+  (where the machine has swap: free swap at least the floor or half the swap) counts only with memory pressure, as
+  the machine rule says: low swap beside a reading with no pressure is cold pages and starts go on; low swap with the
+  pressure unknown waits. earlyoom stays the last guard.
 - Memory pressure (PSI `some` avg10 >= 10 % or `full` >= 2 %, or the level a linked T3 reports) at `elevated` or
   `severe` starts nothing there this run.
 
