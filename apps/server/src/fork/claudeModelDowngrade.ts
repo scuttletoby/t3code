@@ -9,7 +9,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
 
-import type { ClaudeAgentSdkQueryRunnerError } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import type { ClaudeAgentSdkQueryRunnerError } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import {
   type ClaudeModelCatalog,
   resolveClaudeCatalogModel,

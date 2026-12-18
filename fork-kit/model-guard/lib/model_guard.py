@@ -65,7 +65,7 @@ CLAUDE_BOOLEAN_IDS = ('fastMode', 'thinking')
 # A pick of such a row must name its effort there, or the driver runs its default or the parent's level.
 DRIVER_EFFORT_IDS = {
     CLAUDE_DRIVER: 'effort',          # apps/server/src/claudeModelOptions.ts
-    'codex': 'reasoningEffort',       # apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+    'codex': 'reasoningEffort',       # apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
     'fx': 'effort',                   # packages/provider-fx/src/server/acpSupport.ts FX_EFFORT_CONFIG_ID
     'grok': 'reasoningEffort',        # retired built-in, still used by older linked servers
     'kiro': 'reasoningEffort',        # packages/provider-kiro/src/server/adapter.ts applyKiroEffort
