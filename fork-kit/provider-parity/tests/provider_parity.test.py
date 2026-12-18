@@ -41,6 +41,28 @@ class ProviderParity(unittest.TestCase):
                          ['fork-kit/fixed-now', 'fork-kit/new-hook', 'fork-kit/removed'])
         self.assertIn('new-hook/README.md:1', problems[1])
         self.assertEqual(pp.check(root, {'new-hook': 'Claude login only'}), [])
+        kit('word-only', {'README.md': 'reads ~/.claude/projects; pages with endCursor; see AGENTS.md\n'})
+        self.assertIn('fork-kit/word-only', pp.check(root, {'new-hook': 'x'})[0])
+
+    def test_list_only_shrinks_against_the_base(self):
+        root = tempfile.mkdtemp(prefix='provider-parity-git-')
+        self.addCleanup(shutil.rmtree, root)
+        path = os.path.join(root, *pp.LIST_REL.split('/'))
+        os.makedirs(os.path.dirname(path))
+
+        def commit(kits):
+            with open(path, 'w', encoding='utf-8') as fh:
+                json.dump({'kits': kits}, fh)
+            for args in (('add', '-A'), ('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x')):
+                pp.git(root, *args)
+        self.assertIsNotNone(pp.git(root, 'init', '-q'))
+        commit({'old': 'reason'})
+        commit({'old': 'reason', 'new': 'reason'})
+        before, why = pp.base_kits(root, 'HEAD~1')
+        self.assertEqual(before, {'old'}, why)
+        self.assertEqual(len(pp.grown({'old': 'r', 'new': 'r'}, before)), 1)
+        self.assertEqual(pp.grown({}, before), [])
+        self.assertIsNone(pp.base_kits(root, 'no-such-rev')[0])
 
 
 if __name__ == '__main__':

@@ -7,15 +7,23 @@ mechanism (~/.claude, CLAUDE.md, Claude Code hook events, managed settings) and 
 Kits that were Claude-only when the check came in are listed in claude-only.json with a reason; the list only
 shrinks: a new Claude-only kit fails, and so does a listed kit that is no longer Claude-only (drop its line).
 
-  provider-parity [--root <fork checkout>]   exit 0: in step, 1: findings (printed)
+  provider-parity [--root <fork checkout>] [--base <git rev>]   exit 0: in step, 1: findings (printed)
+
+"Only shrinks" is checked against the base: the merge commit's first parent when HEAD is one (a pull request's CI
+checkout), else the merge base with origin/main. No base, or no list at the base yet: that comparison is skipped and
+said so.
 """
-import argparse, json, os, re, sys
+import argparse, json, os, re, subprocess, sys
+
+LIST_REL = 'fork-kit/provider-parity/claude-only.json'
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLAUDE_ONLY = re.compile(r'\.claude/|~/\.claude\b|CLAUDE\.md|CLAUDE_CONFIG_DIR|managed-settings|'
                          r'\b(PreToolUse|PostToolUse|UserPromptSubmit|SessionStart|SubagentStop)\b|'
                          r'Claude Code (hook|Stop hook|settings)')
-OTHER = re.compile(r'codex|gemini|antigravity|AGENTS\.md|opencode|cursor', re.I)
+# whole words only ('cursor' inside 'endCursor' is no provider); a bare AGENTS.md is no proof either (Claude reads
+# project AGENTS.md files too, and none of the others' global files is called just that)
+OTHER = re.compile(r'(?<![A-Za-z])(codex|gemini|antigravity|opencode|cursor)(?![A-Za-z])', re.I)
 SKIP_DIRS = {'tests', '__pycache__', 'node_modules'}
 MAX_FILE = 2_000_000
 
@@ -74,12 +82,52 @@ def load_list(path):
     return kits
 
 
+def git(root, *args):
+    try:
+        done = subprocess.run(['git', '-C', root, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except OSError:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def base_kits(root, base=None):
+    """(kit names listed at the base, or None, and why not)"""
+    if base is None:
+        if git(root, 'rev-parse', '--verify', '-q', 'HEAD^2') is not None:
+            base = 'HEAD^1'
+        else:
+            out = git(root, 'merge-base', 'HEAD', 'origin/main')
+            base = out.strip() if out else None
+    if not base:
+        return None, 'no base found (not a git checkout, or no origin/main)'
+    text = git(root, 'show', f'{base}:{LIST_REL}')
+    if text is None:
+        return None, f'no {LIST_REL} at the base {base}'
+    try:
+        kits = json.loads(text).get('kits')
+    except (ValueError, AttributeError):
+        return None, f'the base copy of {LIST_REL} is not valid'
+    return (set(kits) if isinstance(kits, dict) else None), ''
+
+
+def grown(listed, before):
+    return [f'fork-kit/{kit}: added to claude-only.json; the list only shrinks. Deliver the tool to every provider '
+            f'instead' for kit in sorted(set(listed) - before)]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--root', default=os.path.dirname(os.path.dirname(HERE)))
     ap.add_argument('--list', default=os.path.join(HERE, 'claude-only.json'))
+    ap.add_argument('--base', help='git revision whose claude-only.json the list may not grow past')
     args = ap.parse_args(argv)
-    problems = check(args.root, load_list(args.list))
+    listed = load_list(args.list)
+    problems = check(args.root, listed)
+    before, why = base_kits(args.root, args.base)
+    if before is None:
+        print(f'note: "only shrinks" not checked: {why}', file=sys.stderr)
+    else:
+        problems += grown(listed, before)
     for line in problems:
         print(line)
     return 1 if problems else 0

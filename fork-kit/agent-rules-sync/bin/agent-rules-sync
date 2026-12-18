@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-rules-sync: one source of global agent rules, written into every coding agent's global instruction file.
 
-  agent-rules-sync apply   --config CONFIG [--dry-run] [--force] [--quiet]
+  agent-rules-sync apply   --config CONFIG [--dry-run] [--force] [--quiet]   exit 1: a file kept or a fetch failed
   agent-rules-sync check   --config CONFIG            exit 1 when a file is not in step (or the rules are too long)
   agent-rules-sync show    --config CONFIG [--provider P]   the rules this machine gets, as each file would hold them
   agent-rules-sync install --config CONFIG [--every 1h]     a timer (systemd user units, launchd or a scheduled task)
@@ -23,6 +23,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.parse
 
 VERSION = 1
 NAME = 'agent-rules-sync'
@@ -37,27 +39,53 @@ KEEP_BACKUPS = 5
 DEFAULT_MAX_BYTES = 8000
 
 
+# no console window for gh when the timer runs this with pythonw on Windows
+NO_WINDOW = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if os.name == 'nt' else {}
+
+
 class Refused(Exception):
     pass
 
 
-def expand(path):
-    return os.path.abspath(os.path.expanduser(os.path.expandvars(path)))
+class Empty(Refused):
+    """The rules for one provider on this machine are empty."""
+
+
+def expand(path, base=None):
+    """~ and $VARS expanded; a relative path is relative to `base` (the config file's folder), never to the folder
+    the tool happens to run in (a timer runs it from elsewhere)."""
+    path = os.path.expanduser(os.path.expandvars(path))
+    return os.path.abspath(os.path.join(base, path) if base and not os.path.isabs(path) else path)
 
 
 def state_dir():
-    return expand(os.path.join(os.environ.get('XDG_STATE_HOME') or '~/.local/state', NAME))
+    # Fixed, not $XDG_STATE_HOME: a timer and a hand run must share one state file and one lock (config: stateDir).
+    return expand(os.path.join('~', '.local', 'state', NAME))
 
 
-def default_targets():
-    """Each provider's user-wide instruction file. Evidence per file: README.md "Where each agent looks"."""
-    return {
-        'claude': [os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or '~/.claude', 'CLAUDE.md')],
-        'codex': [os.path.join(os.environ.get('CODEX_HOME') or '~/.codex', 'AGENTS.md')],
-        # Gemini CLI's global context file; Antigravity (agy) reads it as its global rules too, and T3 links or
-        # copies it into the private Antigravity profile it starts agy with.
-        'gemini': ['~/.gemini/GEMINI.md'],
-    }
+# Each provider's user-wide instruction file. Evidence per file: README.md "Where each agent looks". Fixed paths,
+# not $CLAUDE_CONFIG_DIR / $CODEX_HOME: a timer does not see a shell's variables, so a hand run and the timer would
+# write different files. Another config folder is one more entry in the config's `targets`.
+DEFAULT_TARGETS = {
+    'claude': ['~/.claude/CLAUDE.md'],
+    'codex': ['~/.codex/AGENTS.md'],
+    # Gemini CLI's global context file; Antigravity (agy) reads it as its global rules too, and T3 links or copies it
+    # into the private Antigravity profile it starts agy with.
+    'gemini': ['~/.gemini/GEMINI.md'],
+}
+ENV_HOMES = {'claude': ('CLAUDE_CONFIG_DIR', 'CLAUDE.md'), 'codex': ('CODEX_HOME', 'AGENTS.md')}
+
+
+def env_hints(cfg):
+    """A provider home set in this shell that the config does not cover (it would be missed)."""
+    hints = []
+    for provider, (var, name) in ENV_HOMES.items():
+        if os.environ.get(var):
+            wanted = expand(os.path.join(os.environ[var], name))
+            if wanted not in cfg['targets'].get(provider, []):
+                hints.append(f'{var} is set here, but {wanted} is not in targets.{provider}; add it to the config '
+                             'if that provider runs with it')
+    return hints
 
 
 def load_config(path):
@@ -78,20 +106,36 @@ def load_config(path):
         gh = src['github']
         if not isinstance(gh, dict) or not all(isinstance(gh.get(k), str) and gh[k] for k in ('repo', 'path')):
             raise Refused(f'config {path}: source.github needs "repo" (owner/name) and "path"')
-    targets = default_targets()
-    for name, files in (cfg.get('targets') or {}).items():
-        if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
-            raise Refused(f'config {path}: targets.{name} must be a list of files ([] turns it off)')
+    if 'file' in src and not (isinstance(src['file'], str) and src['file']):
+        raise Refused(f'config {path}: source.file must be a path')
+    targets = dict(DEFAULT_TARGETS)
+    extra = cfg.get('targets') or {}
+    if not isinstance(extra, dict):
+        raise Refused(f'config {path}: "targets" must map a provider to a list of files')
+    for name, files in extra.items():
+        if not re.match(r'^[a-z0-9_-]+$', name) or not isinstance(files, list) or \
+                not all(isinstance(f, str) and f for f in files):
+            raise Refused(f'config {path}: targets.{name} must be a list of files ([] turns it off); '
+                          'provider names are lowercase')
         targets[name] = files
-    sdir = expand(cfg.get('stateDir') or state_dir())
+    max_bytes = cfg.get('maxBytes', DEFAULT_MAX_BYTES)
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
+        raise Refused(f'config {path}: "maxBytes" must be a positive whole number')
+    for key in ('stateDir', 'label'):
+        if key in cfg and not isinstance(cfg[key], str):
+            raise Refused(f'config {path}: "{key}" must be text')
+    base = os.path.dirname(expand(path))
+    sdir = expand(cfg['stateDir'], base) if cfg.get('stateDir') else state_dir()
+    if 'file' in src:
+        src = dict(src, file=expand(src['file'], base))
     return {
         'path': expand(path),
         'machine': machine,
         'source': src,
         'label': str(src.get('label') or 'the agent-rules source'),
-        'cache': expand(src.get('cache') or os.path.join(sdir, 'source.md')),
-        'targets': {p: [expand(f) for f in files] for p, files in targets.items()},
-        'maxBytes': int(cfg.get('maxBytes') or DEFAULT_MAX_BYTES),
+        'cache': expand(src['cache'], base) if src.get('cache') else os.path.join(sdir, 'source.md'),
+        'targets': {p: [expand(f, base) for f in files] for p, files in targets.items()},
+        'maxBytes': max_bytes,
         'stateDir': sdir,
     }
 
@@ -101,26 +145,38 @@ def load_config(path):
 def fetch_github(cfg):
     """Fetch the source with the GitHub CLI (it holds the login); keep the last good copy in the cache."""
     gh = cfg['source']['github']
-    ref = gh.get('ref') or 'HEAD'
-    cmd = [os.environ.get('AGENT_RULES_SYNC_GH') or 'gh', 'api', '-H', 'Accept: application/vnd.github.raw',
-           f'repos/{gh["repo"]}/contents/{gh["path"]}?ref={ref}']
+    url = f'repos/{gh["repo"]}/contents/{urllib.parse.quote(gh["path"].strip("/"))}'
+    if gh.get('ref'):
+        url += '?ref=' + urllib.parse.quote(gh['ref'], safe='')
+    cmd = [os.environ.get('AGENT_RULES_SYNC_GH') or 'gh', 'api', '-H', 'Accept: application/vnd.github.raw', url]
     try:
-        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, **NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f'fetch failed ({exc}); using the cached copy'
-    text = done.stdout.decode('utf-8', 'replace')
+    try:
+        text = done.stdout.decode('utf-8')
+    except UnicodeDecodeError:
+        return 'fetch failed (the answer is not UTF-8 text); using the cached copy'
     if done.returncode or not text.strip():
         err = (done.stderr.decode('utf-8', 'replace') or 'empty answer').strip().splitlines()
         return f'fetch failed ({err[-1][:200] if err else done.returncode}); using the cached copy'
-    if read_text(cfg['cache']) != text:
-        atomic_write(cfg['cache'], text, None)
+    if text.lstrip().startswith('['):
+        try:
+            if isinstance(json.loads(text), list):
+                return f'fetch failed ({gh["path"]} is a folder, not a file); using the cached copy'
+        except ValueError:
+            pass
+    old = read_text(cfg['cache'])
+    if old != text:
+        remove_stale_tmp(cfg['cache'])
+        atomic_write(cfg['cache'], text, old)
     return None
 
 
 def load_source(cfg, fetch):
     notes = []
     if 'file' in cfg['source']:
-        text = read_text(expand(cfg['source']['file']))
+        text = read_text(cfg['source']['file'])
         if text is None:
             raise Refused(f'source {cfg["source"]["file"]} is missing or unreadable; nothing written')
         return text, notes
@@ -134,11 +190,12 @@ def load_source(cfg, fetch):
     return text, notes
 
 
-def render(text, machine, provider):
+def render(text, machine, provider, providers=None):
     """The source with `<!-- only machines=a,b providers=x -->` ... `<!-- /only -->` parts kept or dropped, and
-    other HTML comments on lines of their own (notes for whoever edits the source) left out."""
-    out, stack, note = [], [], None
-    for lineno, line in enumerate(text.splitlines(), 1):
+    other HTML comments on lines of their own (notes for whoever edits the source) left out. `providers`: the names
+    a `providers=` list may use (a typo would silently drop the part)."""
+    out, stack, note, fence = [], [], None, False
+    for lineno, line in enumerate(text.lstrip('\ufeff').splitlines(), 1):
         s = line.strip()
         if note is not None:
             if '-->' in s:
@@ -148,7 +205,7 @@ def render(text, machine, provider):
             continue
         if BEGIN in line or END in line:
             raise Refused(f'source line {lineno}: holds an agent-rules-sync marker; the source must not')
-        if s.startswith('<!--') and '-->' not in s:
+        if s.startswith('<!--') and '-->' not in s and not fence:
             note = lineno
             continue
         m = ONLY_RE.match(s)
@@ -159,6 +216,12 @@ def render(text, machine, provider):
                 if key not in ('machines', 'providers') or not value:
                     raise Refused(f'source line {lineno}: "{word}" (use machines=a,b and/or providers=x,y)')
                 cond[key] = set(value.split(','))
+                unknown = cond[key] - set(providers or cond[key]) if key == 'providers' else set()
+                if unknown:
+                    raise Refused(f'source line {lineno}: unknown provider {", ".join(sorted(unknown))} '
+                                  f'(known: {", ".join(sorted(providers))})')
+            if not cond:
+                raise Refused(f'source line {lineno}: <!-- only --> needs machines=... and/or providers=...')
             stack.append(cond)
             continue
         if ONLY_END_RE.match(s):
@@ -166,17 +229,23 @@ def render(text, machine, provider):
                 raise Refused(f'source line {lineno}: <!-- /only --> without an opening <!-- only ... -->')
             stack.pop()
             continue
-        if COMMENT_RE.match(s):
+        if COMMENT_RE.match(s) and not fence:
             continue
         if all(machine in c.get('machines', {machine}) and provider in c.get('providers', {provider}) for c in stack):
-            out.append(line.rstrip())
+            if s.startswith(('```', '~~~')):
+                fence = not fence
+            # at most one blank line in a row (parts left out leave gaps), except inside a code block
+            if not s and not fence and (not out or not out[-1].strip()):
+                continue
+            out.append(line)
     if note is not None:
         raise Refused(f'source line {note}: a note (<!--) is never closed with -->')
     if stack:
         raise Refused('source: an <!-- only ... --> part is never closed with <!-- /only -->')
-    body = re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).strip('\n')
+    body = '\n'.join(out).strip('\n')
     if not body.strip():
-        raise Refused('the rules for this machine are empty; nothing written (an empty source never wipes files)')
+        raise Empty(f'the rules for {provider} on this machine are empty; nothing written for it '
+                    '(an empty source never wipes files)')
     return body
 
 
@@ -235,25 +304,27 @@ def digest(text):
 
 
 def plan_file(path, new_block, recorded, force):
-    """(new text or None when in step, why) for one file. Refused when it must be kept as it is."""
-    current = read_text(path)
-    if current is None and os.path.lexists(path) and not os.path.islink(path):
+    """(what the file holds now, new text or None when in step, why) for one file. Refused when it must be kept."""
+    read = read_text(path)
+    if read is None and os.path.lexists(path) and not os.path.islink(path):
         raise Refused('unreadable (not UTF-8 text?); kept as it is')
+    bom = '\ufeff' if read and read.startswith('\ufeff') else ''
+    current = read[len(bom):] if read else read
     newline = '\r\n' if current and '\r\n' in current else '\n'
     wanted = new_block.replace('\n', newline)
     if current is None or not current.strip():
-        return wanted + newline, 'new file' if current is None else 'empty file filled'
+        return read, bom + wanted + newline, 'new file' if read is None else 'empty file filled'
     span = find_block(current)
     if span is None:
         # A hand-written file: the rules go on top, everything that was there stays below.
-        return wanted + newline + newline + current, 'block added on top of the hand-written text'
+        return read, bom + wanted + newline + newline + current, 'block added on top of the hand-written text'
     old = current[span[0]:span[1]]
     if digest(old) == digest(new_block):
-        return None, 'in step'
+        return read, None, 'in step'
     if recorded and digest(old) != recorded and not force:
         raise Refused('the block was edited by hand since the last run; kept. Move the edit into the source, or '
                       'run apply --force to replace it (a backup is made first)')
-    return current[:span[0]] + wanted + current[span[1]:], 'block updated'
+    return read, bom + current[:span[0]] + wanted + current[span[1]:], 'block updated'
 
 
 def backup(cfg, provider, path, text):
@@ -301,8 +372,13 @@ def lock(cfg):
     fh = open(os.path.join(cfg['stateDir'], 'lock'), 'a+')
     if os.name == 'nt':  # pragma: no cover
         import msvcrt
-        fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        while True:  # LK_LOCK gives up after 10 s, and a run holds the lock through a fetch of up to 120 s
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(1)
     else:
         import fcntl
         fcntl.flock(fh, fcntl.LOCK_EX)  # one run at a time: the timer, the path unit and a hand run
@@ -330,63 +406,77 @@ def run(cfg, dry_run=False, force=False, quiet=False, fetch=True):
 
 def _run(cfg, dry_run, force, quiet, fetch):
     say = (lambda *_: None) if quiet and not dry_run else print
+    state_path = os.path.join(cfg['stateDir'], 'state.json')
+    for path in (state_path, cfg['cache']):
+        remove_stale_tmp(path)
     text, notes = load_source(cfg, fetch)
-    state = load_state(cfg)
-    new_state = dict(state)
-    changes = problems = 0
-    owner = {}  # real file -> provider: two providers' files linked to one file would overwrite each other
     for note in notes:
         print(f'note: {note}', file=sys.stderr)
         if not dry_run:
             log(cfg, f'note: {note}')
+    # Every provider's rules first, so a source that cannot be used is refused before any file is written.
+    bodies, empty = {}, []
     for provider, files in sorted(cfg['targets'].items()):
-        if not files:
-            continue
-        body = render(text, cfg['machine'], provider)
-        size = len(body.encode('utf-8'))
-        if size > cfg['maxBytes']:
+        if files:
+            try:
+                bodies[provider] = render(text, cfg['machine'], provider, set(cfg['targets']))
+            except Empty as exc:
+                empty.append((provider, exc))
+    if not bodies:
+        raise Refused('the rules for this machine are empty; nothing written (an empty source never wipes files)')
+    state = load_state(cfg)
+    new_state = dict(state)
+    changes = problems = 0
+    try:
+        for provider, exc in empty:
             problems += 1
-            print(f'{provider}: the rules are {size} bytes, over maxBytes {cfg["maxBytes"]} (every call pays for '
-                  'them); shorten the source', file=sys.stderr)
-        new_block = block(cfg, body)
-        for path in files:
-            real = os.path.realpath(path)  # a link (e.g. into another home) stays a link; its target is written
-            if owner.setdefault(real, provider) != provider:
+            print(f'{provider}: {exc}', file=sys.stderr)
+        owner = {}  # real file -> provider: two providers' files linked to one file would overwrite each other
+        for provider, body in bodies.items():
+            size = len(body.encode('utf-8'))
+            if size > cfg['maxBytes']:
                 problems += 1
-                print(f'{provider} {path}: the same file as {owner[real]}\'s ({real}); each provider gets its own '
-                      'rules, so give it its own file (remove the link)', file=sys.stderr)
-                continue
-            try:
-                remove_stale_tmp(real)
-                new_text, why = plan_file(real, new_block, state.get(real), force)
-            except Refused as exc:
-                problems += 1
-                print(f'{provider} {path}: {exc}', file=sys.stderr)
-                if not dry_run:
-                    log(cfg, f'kept {path}: {exc}')
-                continue
-            if new_text is None:
+                print(f'{provider}: the rules are {size} bytes, over maxBytes {cfg["maxBytes"]} (every call pays '
+                      'for them); shorten the source', file=sys.stderr)
+            new_block = block(cfg, body)
+            for path in cfg['targets'][provider]:
+                real = os.path.realpath(path)  # a link (e.g. into another home) stays a link; its target is written
+                if owner.setdefault(real, provider) != provider:
+                    problems += 1
+                    print(f'{provider} {path}: the same file as {owner[real]}\'s ({real}); each provider gets its '
+                          'own rules, so give it its own file (remove the link)', file=sys.stderr)
+                    continue
+                try:
+                    remove_stale_tmp(real)
+                    old, new_text, why = plan_file(real, new_block, state.get(real), force)
+                except Refused as exc:
+                    problems += 1
+                    print(f'{provider} {path}: {exc}', file=sys.stderr)
+                    if not dry_run:
+                        log(cfg, f'kept {path}: {exc}')
+                    continue
+                if new_text is None:
+                    new_state[real] = digest(new_block)
+                    continue
+                changes += 1
+                say(f'{provider} {path}: {why}' + (' (dry run)' if dry_run else ''))
+                if dry_run:
+                    continue
+                try:
+                    if old:
+                        backup(cfg, provider, real, old)
+                    atomic_write(real, new_text, old)  # `old` is what plan_file read: an edit since then is kept
+                except (OSError, Refused) as exc:
+                    problems += 1
+                    print(f'{provider} {path}: write failed: {exc}', file=sys.stderr)
+                    log(cfg, f'write failed {path}: {exc}')
+                    continue
                 new_state[real] = digest(new_block)
-                continue
-            changes += 1
-            say(f'{provider} {path}: {why}' + (' (dry run)' if dry_run else ''))
-            if dry_run:
-                continue
-            old = read_text(real)
-            try:
-                if old:
-                    backup(cfg, provider, real, old)
-                atomic_write(real, new_text, old)
-            except (OSError, Refused) as exc:
-                problems += 1
-                print(f'{provider} {path}: write failed: {exc}', file=sys.stderr)
-                log(cfg, f'write failed {path}: {exc}')
-                continue
-            new_state[real] = digest(new_block)
-            log(cfg, f'{provider} {path}: {why}')
-    if not dry_run and new_state != state:
-        atomic_write(os.path.join(cfg['stateDir'], 'state.json'), json.dumps(new_state, indent=1, sort_keys=True)
-                     + '\n', read_text(os.path.join(cfg['stateDir'], 'state.json')))
+                log(cfg, f'{provider} {path}: {why}')
+    finally:
+        # also after a failure half-way: what was written is recorded, so a later hand edit of it is still seen
+        if not dry_run and new_state != state:
+            atomic_write(state_path, json.dumps(new_state, indent=1, sort_keys=True) + '\n', read_text(state_path))
     return changes, problems, len(notes)
 
 
@@ -431,7 +521,8 @@ def job(cfg, platform, home, argv, seconds, path_env):
                  f'-Action (New-ScheduledTaskAction -Execute {power_shell(exe)} -Argument {power_shell(args)}) '
                  f'-Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval '
                  f'(New-TimeSpan -Seconds {seconds})) '
-                 '-Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) | Out-Null; '
+                 '-Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries '
+                 '-DontStopIfGoingOnBatteries) | Out-Null; '
                  f'Start-ScheduledTask -TaskName {power_shell(NAME)}')
         stop = f'Unregister-ScheduledTask -Confirm:$false -TaskName {power_shell(NAME)}'
         ps = ['powershell', '-NoProfile', '-NonInteractive', '-Command']
@@ -449,7 +540,7 @@ def job(cfg, platform, home, argv, seconds, path_env):
     enable = [f'{NAME}.timer']
     if watched:
         files[path_unit] = ('[Unit]\nDescription=Run agent-rules-sync when the rules source changes\n\n'
-                            f'[Path]\nPathChanged={watched}\nUnit={NAME}.service\n\n'
+                            f'[Path]\nPathChanged={watched.replace("%", "%%")}\nUnit={NAME}.service\n\n'
                             '[Install]\nWantedBy=default.target\n')
         enable.append(f'{NAME}.path')
     sc = [os.environ.get('AGENT_RULES_SYNC_SYSTEMCTL') or 'systemctl', '--user']
@@ -474,7 +565,11 @@ def cmd_install(cfg, every, platform=sys.platform):
         if read_text(tool) != (code := fh.read()):
             atomic_write(tool, code, read_text(tool))
     os.chmod(tool, 0o755)
-    python = getattr(sys, '_base_executable', None) or sys.executable
+    remove_stale_tmp(tool)
+    # sys.executable, the path a person runs (a Microsoft Store Python's base executable lives in WindowsApps, where
+    # the scheduler cannot start it); the base one only inside a venv, which may be deleted later
+    in_venv = sys.prefix != getattr(sys, 'base_prefix', sys.prefix)
+    python = (getattr(sys, '_base_executable', None) if in_venv else None) or sys.executable
     argv = [python, '-I', '-B', tool, 'apply', '--quiet', '--config', cfg['path']]
     path_env = os.environ.get('PATH') or '/usr/local/bin:/usr/bin:/bin'
     files, start, _ = job(cfg, platform, home, argv, seconds, path_env)
@@ -483,10 +578,15 @@ def cmd_install(cfg, every, platform=sys.platform):
             atomic_write(path, text, read_text(path))
     rc = 0
     for i, command in enumerate(start):
-        try:
-            done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        except OSError as exc:
-            raise Refused(f'{command[0]}: {exc.strerror}')
+        for attempt in range(5):
+            try:
+                done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, **NO_WINDOW)
+            except OSError as exc:
+                raise Refused(f'{command[0]}: {exc.strerror}')
+            # launchd may still be tearing the old job down right after bootout ("5: Input/output error")
+            if not (done.returncode and command[:2] == ['launchctl', 'bootstrap']):
+                break
+            time.sleep(1)
         # the first launchctl/systemctl call only clears an older job; it may fail when there is none
         if done.returncode and not (i == 0 and len(start) > 1 and command[-1].endswith(('.path', LABEL))):
             print(f'{command[0]} exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}',
@@ -507,6 +607,9 @@ def cmd_uninstall(platform=sys.platform):
     for path in list(files) + [os.path.join(units, f'{NAME}.path')]:
         if os.path.isfile(path) and not os.path.islink(path):
             os.unlink(path)
+    if platform not in ('darwin', 'win32'):
+        sc = os.environ.get('AGENT_RULES_SYNC_SYSTEMCTL') or 'systemctl'
+        subprocess.run([sc, '--user', 'daemon-reload'], stdin=subprocess.DEVNULL, capture_output=True)
     print('timer removed; the files and their rules block stay (delete the block by hand to drop the rules)')
     return 0
 
@@ -533,9 +636,12 @@ def main(argv=None):
         if args.cmd == 'uninstall':
             return cmd_uninstall()
         cfg = load_config(args.config)
+        if args.cmd in ('install', 'check'):
+            for hint in env_hints(cfg):
+                print(f'note: {hint}', file=sys.stderr)
         if args.cmd == 'show':
             text, _ = load_source(cfg, fetch=False)
-            print(block(cfg, render(text, cfg['machine'], args.provider)))
+            print(block(cfg, render(text, cfg['machine'], args.provider, set(cfg['targets']))))
             return 0
         if args.cmd == 'install':
             changes, problems, _ = run(cfg, quiet=True)
@@ -550,11 +656,13 @@ def main(argv=None):
                 return 1
             print('in step')
             return 0
-        changes, problems, _ = run(cfg, dry_run=args.dry_run, force=args.force, quiet=args.quiet,
-                                   fetch=not args.dry_run)
+        changes, problems, notes = run(cfg, dry_run=args.dry_run, force=args.force, quiet=args.quiet,
+                                       fetch=not args.dry_run)
         if not args.quiet or changes:
-            print(f'{"would change" if args.dry_run else "changed"} {changes} file(s); {problems} problem(s)')
-        return 1 if problems else 0
+            print(f'{"would change" if args.dry_run else "changed"} {changes} file(s); {problems} problem(s)'
+                  + (f'; {notes} fetch failure(s)' if notes else ''))
+        # a failed fetch fails the run too (the timer's unit or task shows it), though the files keep the last copy
+        return 1 if problems or notes else 0
     except Refused as exc:
         print(f'{NAME}: {exc}', file=sys.stderr)
         return 2

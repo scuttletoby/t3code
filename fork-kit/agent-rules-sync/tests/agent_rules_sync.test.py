@@ -201,12 +201,47 @@ class AgentRulesSync(unittest.TestCase):
         self.write(answer, SOURCE.replace('Fix the root cause.', 'From GitHub.'))
         self.assertEqual(self.main('apply')[0], 0)
         self.assertIn('From GitHub.', self.read(self.files['gemini']))
+        self.write(answer, SOURCE.replace('Fix the root cause.', 'From GitHub, changed.'))  # every later fetch lands
+        self.assertEqual(self.main('apply')[0], 0)
+        self.assertIn('From GitHub, changed.', self.read(self.files['gemini']))
         os.unlink(answer)
         rc, out = self.main('apply')
-        self.assertEqual(rc, 0, out)  # an unreachable GitHub is a note for the timer, not a failure
+        self.assertEqual(rc, 1, out)  # an unreachable GitHub fails the run (the timer shows it) ...
         self.assertIn('using the cached copy', out)
-        self.assertEqual(self.main('check')[0], 1)  # but check says so
-        self.assertIn('From GitHub.', self.read(self.files['gemini']))
+        self.assertIn('From GitHub, changed.', self.read(self.files['gemini']))  # ... and the last copy stays
+        self.assertEqual(self.main('check')[0], 1)
+
+    def test_one_provider_empty_and_odd_sources(self):
+        # a provider whose rules are empty is reported; the others are written and their state saved
+        self.write(self.source, '<!-- only providers=claude -->\nClaude only.\n<!-- /only -->\n')
+        rc, out = self.main('apply')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('the rules for codex on this machine are empty', out)
+        self.assertIn('Claude only.', self.read(self.files['claude']))
+        self.assertFalse(os.path.exists(self.files['codex']))
+        text = self.read(self.files['claude'])
+        self.write(self.files['claude'], text.replace('Claude only.', 'Edited by hand.'))
+        rc, out = self.main('apply')
+        self.assertIn('edited by hand', out)  # known from the saved state, so kept
+        self.assertIn('Edited by hand.', self.read(self.files['claude']))
+
+        # relative paths in the config are read from the config's folder, wherever the tool runs
+        self.config('server', source={'file': 'ops/agent-rules.md', 'label': 'ops rules'},
+                    targets={'claude': ['rel/CLAUDE.md'], 'codex': [], 'gemini': []})
+        self.write(self.source, SOURCE)
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(tempfile.gettempdir())
+        self.assertEqual(self.main('apply')[0], 0)
+        self.assertIn('Fix the root cause.', self.read(os.path.join(self.home, 'rel', 'CLAUDE.md')))
+
+        names = {'claude', 'codex', 'gemini'}
+        for bad in ('<!-- only -->\nx\n<!-- /only -->\n', '<!-- only providers=cladue -->\nx\n<!-- /only -->\n'):
+            with self.assertRaises(ars.Refused):
+                ars.render(bad, 'server', 'claude', names)
+        fenced = ('\ufeffTop  \nnext\n\n\n```\na\n\n\nb\n<!-- kept in code -->\n```\n')
+        self.assertEqual(ars.render(fenced, 'server', 'claude', names),
+                         'Top  \nnext\n\n```\na\n\n\nb\n<!-- kept in code -->\n```')
 
     def test_install_writes_units_once(self):
         calls = os.path.join(self.home, 'calls')
@@ -229,6 +264,7 @@ class AgentRulesSync(unittest.TestCase):
         self.assertIn('<key>WatchPaths</key>', next(iter(plist.values())))
         _, start, _ = ars.job(ars.load_config(self.cfg_path), 'win32', self.home, ['python3', 'x'], 3600, '')
         self.assertIn('Register-ScheduledTask', start[0][-1])
+        self.assertIn('-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries', start[0][-1])
 
 
 if __name__ == '__main__':

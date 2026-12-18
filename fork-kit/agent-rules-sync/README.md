@@ -9,7 +9,7 @@ Python 3 standard library only; Linux, macOS and Windows. Run it from a checkout
 `bin/agent-rules-sync`; `install` copies itself for the timer.
 
 ```sh
-agent-rules-sync apply   --config CONFIG [--dry-run] [--force] [--quiet]
+agent-rules-sync apply   --config CONFIG [--dry-run] [--force] [--quiet]   # exit 1: a file kept or a fetch failed
 agent-rules-sync check   --config CONFIG     # exit 1 when a file is not in step, the rules are too long or the fetch failed
 agent-rules-sync show    --config CONFIG [--provider P]   # what this machine's files get
 agent-rules-sync install --config CONFIG [--every 1h]     # timer; runs apply once now
@@ -37,19 +37,23 @@ One small file per machine and user, also outside the fork ([`config.example.jso
 - `machine`: this machine's name, matched against `machines=`.
 - `source`: `{"file": "<path>"}` (a checkout on this machine; a change is picked up at once on Linux and macOS) or
   `{"github": {"repo": "owner/name", "path": "...", "ref": "main"}}`, fetched with `gh api` and the machine's own
-  `gh` login. The last good copy is kept in the state folder (`source.md`): a failed fetch is a note, the files stay as
-  the last good copy made them, and `check` says so. `label` names the source in the block's first line.
+  `gh` login. The last good copy is kept in the state folder (`source.md`): on a failed fetch the files stay as the
+  last good copy made them and the run exits 1 (the timer's unit or task shows failed). `label` names the source in
+  the block's first line.
 - `targets` (optional): replaces one provider's list of files (`[]` turns it off), or adds a provider:
   `"opencode": ["~/.config/opencode/AGENTS.md"]` (the key is what `providers=` matches).
-- `stateDir` (optional, default `$XDG_STATE_HOME` or `~/.local/state`, then `agent-rules-sync`): state, cache,
-  backups and log.
+- `stateDir` (optional, default `~/.local/state/agent-rules-sync`): state, cache, backups and log.
+
+Relative paths in the config are read from the config file's folder. No environment variable picks a file or folder,
+so the timer and a run by hand always use the same files, state and lock. When `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is
+set and its file is not in `targets`, `install` and `check` print a note: add it to `targets`.
 
 ## Where each agent looks (the default targets)
 
 | key | file | evidence |
 | --- | --- | --- |
-| `claude` | `$CLAUDE_CONFIG_DIR/CLAUDE.md`, else `~/.claude/CLAUDE.md` | Claude Code memory docs: user memory `~/.claude/CLAUDE.md`, read in every project |
-| `codex` | `$CODEX_HOME/AGENTS.md`, else `~/.codex/AGENTS.md` | Codex docs (AGENTS.md): global guidance in the Codex home, before the project's files; an `AGENTS.override.md` there would be read instead, so keep none. T3's Codex shadow homes link every entry of `~/.codex` but `auth.json`, `auth.lock` and the models cache ([`CodexHomeLayout.ts`](../../apps/server/src/provider/Drivers/CodexHomeLayout.ts)), so they see the same file; a separate Codex home of an extra instance is one more file in `targets.codex` |
+| `claude` | `~/.claude/CLAUDE.md` | Claude Code memory docs: user memory `~/.claude/CLAUDE.md`, read in every project |
+| `codex` | `~/.codex/AGENTS.md` | Codex docs (AGENTS.md): global guidance in the Codex home, before the project's files; an `AGENTS.override.md` there would be read instead, so keep none. T3's Codex shadow homes link every entry of `~/.codex` but `auth.json`, `auth.lock` and the models cache ([`CodexHomeLayout.ts`](../../apps/server/src/provider/Drivers/CodexHomeLayout.ts)), so they see the same file; a separate Codex home of an extra instance is one more file in `targets.codex` |
 | `gemini` | `~/.gemini/GEMINI.md` | Gemini CLI docs: global context file `~/.gemini/GEMINI.md`. Antigravity (`agy`) reads the same global rules; T3 starts it with a private profile and links (Windows: copies, at every start) `~/.gemini/GEMINI.md` and `AGENTS.md` into it ([`antigravityAuthSupport.ts`](../../apps/server/src/provider/antigravityAuthSupport.ts) `linkAntigravityUserConfig`). Only `GEMINI.md` is written, so agy never reads the rules twice |
 
 A target that is a link is written through: the link stays, its target gets the block.
@@ -71,9 +75,11 @@ The block is `<!-- agent-rules-sync:begin generated from <label>: edit the sourc
 - **Stops half-way**: each file is written as a whole new file next to it (temp file, then rename), so a file is
   either old or new, never half. A leftover temp file is removed on the next run. A lost or broken `state.json`
   makes a block already there count as ours (it carries the markers), and the next run records it again.
-- **Two runs at once**: a lock in the state folder; the second waits. A file changed by someone else while the run
+- **Two runs at once**: a lock in the state folder; the second waits (on Windows it retries every second). A file changed by someone else while the run
   read it is left alone (re-read just before the rename) and done on the next run.
 - **Source missing, empty for this machine, or never fetched**: nothing is written; files keep their last good rules.
+  Rules empty for one provider only: that provider is reported (exit 1), the others are written. Every provider's
+  rules are made before any file is written, and `state.json` is saved even when a run stops on an error.
 - Backups: `backups/<provider>-<hash>-<name>.<time>` in the state folder, the newest 5 per file.
 
 ## Install
@@ -84,7 +90,8 @@ The block is `<!-- agent-rules-sync:begin generated from <label>: edit the sourc
 - **Linux**: systemd user units `agent-rules-sync.service` + `.timer`, and a `.path` unit on a file source (applies on
   every change of the source). Needs `loginctl enable-linger` for a user without a login session.
 - **macOS**: a launchd agent `fork-kit.agent-rules-sync` (`StartInterval`, plus `WatchPaths` on a file source).
-- **Windows**: a scheduled task `agent-rules-sync` for the user, repeating, run with `pythonw` (no window).
+- **Windows**: a scheduled task `agent-rules-sync` for the user, repeating, run with `pythonw` and `gh` without a
+  console window, also on battery. It uses the Python that ran `install` (outside a venv).
 
 Running `install` again replaces the timer with the same one. `uninstall` removes it; the files and their blocks
 stay. To remove the rules from a file, delete the block by hand after `uninstall`.
@@ -98,8 +105,11 @@ python3 -I -B fork-kit/agent-rules-sync/tests/agent_rules_sync.test.py
 They run the tool on a stand-in home in a temporary folder: fresh files and a second run that changes nothing;
 machine and provider parts; a hand-written file, an empty file and a link; edits outside the block; a block edited by
 hand (kept, then `--force`); a run stopped half-way (temp file left, state lost); broken markers; a bad, missing or
-empty source; a GitHub source with a fake `gh` (no copy yet, fetched, fetch failing on the cached copy); the Linux
-units with a fake `systemctl`, and the macOS and Windows job text.
+empty source; rules empty for one provider; relative config paths from another folder; notes, code blocks and a BOM
+in the source; a GitHub source with a fake `gh` (no copy yet, fetched, fetched again with new text, fetch failing on
+the cached copy); the Linux units with a fake `systemctl`. The macOS plist and the Windows task are only built as
+text and looked at for their key parts here; neither `launchctl` nor PowerShell runs in the tests, so a real install
+on each is the proof.
 
 ## General vs project
 
