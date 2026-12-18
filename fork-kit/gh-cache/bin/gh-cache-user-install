@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""gh-cache-user-install: the gh-cache wrapper as this user's `gh` (fork-kit/gh-cache/README.md).
+
+  gh-cache-user-install [--real-gh PATH]
+  gh-cache-user-install --uninstall
+
+Copies bin/gh-cache to ~/.local/share/fork-kit/gh-cache/, links ~/.local/bin/gh and ~/.local/bin/gh-cache to it,
+writes ~/.config/gh-cache/config.json when there is none (an existing one keeps its settings; only a missing or
+broken "real_gh" is set) and, on Linux with systemd, ~/.config/environment.d/995-gh-cache.conf so the user's systemd
+units find ~/.local/bin first too. Run again: updates the copy. --uninstall takes the links, the copy and the
+drop-in away and leaves the config and the cache. Refuses to replace a ~/.local/bin/gh that is not its own. No root.
+Exit 0 done, 2 an error.
+"""
+import argparse, json, os, shutil, subprocess, sys
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SOURCE = os.path.join(KIT, 'bin', 'gh-cache')
+MARKER = b'GH_CACHE_WRAPPER_MARKER'
+# sorts after 99-environment.conf (Ubuntu: /etc/environment, which sets PATH outright) and 990-snapd.conf
+DROP_IN = '995-gh-cache.conf'
+
+
+class Refused(Exception):
+    pass
+
+
+def paths(home):
+    return {'copy': os.path.join(home, '.local', 'share', 'fork-kit', 'gh-cache', 'gh-cache'),
+            'bin': os.path.join(home, '.local', 'bin'),
+            'config': os.path.join(home, '.config', 'gh-cache', 'config.json'),
+            'drop_in': os.path.join(home, '.config', 'environment.d', DROP_IN)}
+
+
+def write(path, data, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    part = path + '.part'
+    with open(part, 'wb') as f:
+        f.write(data)
+    os.chmod(part, mode)
+    os.replace(part, path)
+
+
+def is_wrapper(path):
+    try:
+        with open(path, 'rb') as f:
+            return MARKER in f.read(512)
+    except OSError:
+        return False
+
+
+def find_real_gh(given, search_path):
+    if given:
+        if not (os.path.isabs(given) and os.access(given, os.X_OK)) or is_wrapper(given):
+            raise Refused(f'--real-gh {given}: not an absolute path to an executable gh')
+        return given
+    for folder in search_path.split(os.pathsep):
+        path = os.path.join(folder or '.', 'gh')
+        if os.path.isfile(path) and os.access(path, os.X_OK) and not is_wrapper(path):
+            return path
+    raise Refused('no gh on PATH: install GitHub CLI first, or pass --real-gh')
+
+
+def link(target, name):
+    """`name` -> `target`; refuses to replace anything that is not a link to a gh-cache wrapper."""
+    if os.path.lexists(name):
+        if not (os.path.islink(name) and is_wrapper(name)) and not (os.path.islink(name) and not os.path.exists(name)):
+            raise Refused(f'{name} exists and is not gh-cache: move it away first')
+        os.unlink(name)
+    os.makedirs(os.path.dirname(name), exist_ok=True)
+    os.symlink(target, name)
+
+
+def install(home, given=None, platform=sys.platform, search_path=None, run=subprocess.run):
+    p = paths(home)
+    real = find_real_gh(given, search_path if search_path is not None else os.environ.get('PATH', os.defpath))
+    done = run([real, '--version'], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if done.returncode:
+        raise Refused(f'{real} --version exited {done.returncode}')
+    with open(SOURCE, 'rb') as f:
+        code = f.read()
+    # -IB as one word: Linux passes the rest of a #! line as one argument
+    shebang = f'#!{getattr(sys, "_base_executable", None) or sys.executable} -IB\n'.encode()
+    write(p['copy'], shebang + code.split(b'\n', 1)[1], 0o755)
+    for name in ('gh', 'gh-cache'):
+        link(p['copy'], os.path.join(p['bin'], name))
+    try:
+        with open(p['config'], 'rb') as f:
+            conf = json.loads(f.read())
+        if not isinstance(conf, dict):
+            raise ValueError
+    except FileNotFoundError:
+        conf = {'enabled': True, 'ttl_seconds': 20, 'stale_on_error_seconds': 120, 'stats': True}
+    except ValueError:
+        raise Refused(f'{p["config"]} is not a JSON object: fix or remove it') from None
+    named = conf.get('real_gh')
+    if not (isinstance(named, str) and os.path.isabs(named) and os.access(named, os.X_OK) and not is_wrapper(named)):
+        conf['real_gh'] = real
+        write(p['config'], (json.dumps(conf, indent=2) + '\n').encode())
+    if platform.startswith('linux') and shutil.which('systemctl'):
+        write(p['drop_in'], (f'# gh-cache (fork-kit/gh-cache): user units find the cached gh first\n'
+                             f'PATH={p["bin"]}:${{PATH}}\n').encode())
+    print(f'installed: {os.path.join(p["bin"], "gh")} -> {p["copy"]} (real gh {conf["real_gh"]})')
+    print(f'rollback: rm {os.path.join(p["bin"], "gh")} {p["drop_in"]}')
+
+
+def uninstall(home):
+    p = paths(home)
+    for name in ('gh', 'gh-cache'):
+        path = os.path.join(p['bin'], name)
+        if os.path.islink(path) and os.path.realpath(path) == os.path.realpath(p['copy']):
+            os.unlink(path)
+    for path in (p['drop_in'], p['copy']):
+        if os.path.isfile(path) and not os.path.islink(path):
+            os.unlink(path)
+    print('uninstalled; the config and the cache stay')
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='gh-cache-user-install')
+    parser.add_argument('--real-gh', metavar='PATH')
+    parser.add_argument('--uninstall', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        if os.geteuid() == 0:
+            raise Refused('run it as the user whose gh calls it caches, not as root')
+        home = os.path.expanduser('~')
+        uninstall(home) if args.uninstall else install(home, args.real_gh)
+        return 0
+    except (Refused, OSError) as ex:
+        print(f'gh-cache-user-install: {ex}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
