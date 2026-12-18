@@ -16,7 +16,7 @@ STUCK = {'conflict': 'report', 'red': 'report', 'green': 'report', 'idle': 'repo
          'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2,
          'infra': 'report', 'infraSteps': rules.INFRA_STEPS, 'flakyTests': [], 'maxReruns': 5,
          'summaryJobs': rules.SUMMARY_JOBS}
-EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60}
+EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60, 'merged': 30}
 MERGED_DAYS, FULL_DAYS = 3, 21
 
 
@@ -154,13 +154,16 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
     names known flaky tests. Infra failures are kept per runner for the runner alert."""
     st, repo, skip = r['stuck'], r['repo'], set(r['skipLabels'])
     cache, used, out = rs.get('ci') or {}, set(), {}
+    etags = rs.get('runsEtag') if isinstance(rs.get('runsEtag'), dict) else {}
+    heads = set()
     seen_jobs = {e.get('job') for e in state['runnerEvents']}
     for pr in prs:
         if (pr['checks'] not in ('FAILURE', 'ERROR') or pr['fork'] or r['ownerLabel'] in pr['labels']
                 or any(l in skip for l in pr['labels'])):
             continue
         try:
-            runs = snapshot.head_runs(gh, repo, pr['head'])
+            heads.add(pr['head'])
+            runs = snapshot.head_runs(gh, repo, pr['head'], etags)
             causes = {}
             for run_ in runs:
                 if run_['status'] != 'completed' or run_['conclusion'] not in rules.FAILED:
@@ -199,6 +202,7 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
         except GhError as e:
             errs.append(f'CI runs of #{pr["number"]} ({e})')
     rs['ci'] = {k: v for k, v in cache.items() if k in used}
+    rs['runsEtag'] = {k: v for k, v in etags.items() if k in heads}
     return out
 
 
@@ -254,7 +258,7 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         ctxs[name] = ctx
         actions = []
         try:
-            default, prs = snapshot.open_prs(gh, repo)
+            default, prs, mark = snapshot.open_prs(gh, repo)
             open_by_repo[repo.lower()] = prs
         except GhError as e:
             errors[name].append(f'open PRs ({e})')
@@ -274,31 +278,44 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         actions += writers
         full = _due(rs, 'lastFull', cfg['every']['full'], now)
         days = FULL_DAYS if full else MERGED_DAYS
-        try:
-            merged, complete = snapshot.merged_prs(gh, repo, applymod.iso(now - days * 86400),
-                                                   max_pages=30 if full else 8)
-            nums = rules.issue_numbers(r, merged)
-            stored = {int(k) for k in (rs.get('openDelivered') or {})}
-            issues = snapshot.items(gh, repo, nums | stored) if nums | stored else {}
-            a, f = rules.plan_merged(r, merged, issues, prs, default, now, rs['leave'])
-            seen_refs = {x['ref'] for x in f}
-            # delivered-but-open issues from older scans stay listed until they are closed or the next full scan
-            keep = {} if full else {k: v for k, v in (rs.get('openDelivered') or {}).items()
-                                    if f'#{k}' not in seen_refs and issues.get(int(k))
-                                    and not issues[int(k)]['closed']}
-            for x in f:
-                if x['kind'] == 'issue.delivered-open':
-                    keep[x['ref'][1:]] = x
-            rs['openDelivered'] = keep
-            f += [v for k, v in keep.items() if f'#{k}' not in seen_refs]
-            findings[name] += f
-            actions += a
-            if full and complete:
-                rs['lastFull'] = now
-            if not complete:
-                errors[name].append('merged PRs: only part read (page cap)')
-        except GhError as e:
-            errors[name].append(f'merged PRs ({e})')
+        # the merged scan (pages of merged PRs and the issues they close) only when a PR was merged or a merged PR
+        # changed since the last scan, the last scan planned writes, or every.merged minutes passed
+        if not full and mark is not None and rs.get('mergedMark') == mark and not _due(
+                rs, 'mergedScanAt', cfg['every']['merged'], now):
+            kept = rs.get('mergedFindings')
+            findings[name] += [x for x in kept if isinstance(x, dict)] if isinstance(kept, list) else []
+        else:
+            rs.pop('mergedMark', None)
+            try:
+                merged, complete = snapshot.merged_prs(gh, repo, applymod.iso(now - days * 86400),
+                                                       max_pages=30 if full else 8)
+                nums = rules.issue_numbers(r, merged)
+                stored = {int(k) for k in (rs.get('openDelivered') or {})}
+                issues = snapshot.items(gh, repo, nums | stored) if nums | stored else {}
+                a, f = rules.plan_merged(r, merged, issues, prs, default, now, rs['leave'])
+                seen_refs = {x['ref'] for x in f}
+                # delivered-but-open issues from older scans stay listed until closed or the next full scan
+                keep = {} if full else {k: v for k, v in (rs.get('openDelivered') or {}).items()
+                                        if f'#{k}' not in seen_refs and issues.get(int(k))
+                                        and not issues[int(k)]['closed']}
+                for x in f:
+                    if x['kind'] == 'issue.delivered-open':
+                        keep[x['ref'][1:]] = x
+                rs['openDelivered'] = keep
+                f += [v for k, v in keep.items() if f'#{k}' not in seen_refs]
+                findings[name] += f
+                actions += a
+                if full and complete:
+                    rs['lastFull'] = now
+                if complete:
+                    # planned writes are checked by a fresh scan on the next run; a scan that plans none is kept
+                    rs['mergedFindings'], rs['mergedScanAt'] = f, now
+                    if mark is not None and not a:
+                        rs['mergedMark'] = mark
+                if not complete:
+                    errors[name].append('merged PRs: only part read (page cap)')
+            except GhError as e:
+                errors[name].append(f'merged PRs ({e})')
         if r['cancelFinishedQueueItems'] and cfg['filler'] and work.live is not None:
             entries = work.queued_for_closed(repo)
             if entries:
