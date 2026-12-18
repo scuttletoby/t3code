@@ -15,6 +15,9 @@ name: Fork tests daily
 #   needs this run's "Tests / fork-ci-result" green (main may have moved on meanwhile; the tested commit is released).
 # - alert: a red run (or a release that could not be started) opens one issue; the next green run closes it.
 # By hand: Run workflow on main (trusted like the schedule: no inputs, tests the commit it runs on).
+# A schedule run of a commit that a schedule run already tested green in the last 7 days (main did not move) skips
+# tests, release and alert (`seen`): the same full suite again would only spend runner time. A week on, it tests the
+# commit again, so drift outside the tree still shows. A run by hand (the release kick) always tests.
 on:
   schedule:
     - cron: "11 7 * * *"
@@ -24,9 +27,50 @@ permissions:
   contents: read
 
 jobs:
+  # A schedule run whose commit a schedule run of this workflow tested green in the last 7 days (its "Tests /
+  # fork-ci-result" job passed; a run that skipped has none, so a skip never counts) names that run in `tested_by`.
+  # Fail closed: an API error, or anything else, leaves it empty and every job runs. The job always runs (its step
+  # only on a schedule): a skipped job would skip `release` too (GitHub's success() covers every job before it).
+  seen:
+    name: Commit already tested
+    if: github.repository_id == '1455037189'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    outputs:
+      tested_by: ${{ steps.find.outputs.tested_by }}
+    steps:
+      - name: A green schedule run of this commit in the last 7 days
+        id: find
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          if ! ids=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/fork-tests-daily.yml/runs" \
+              -f event=schedule -f branch=main -f head_sha="$GITHUB_SHA" -f status=success -f per_page=5 \
+              --jq ".workflow_runs[] | select(.id != $RUN_ID and .head_sha == \"$GITHUB_SHA\") | .id"); then
+            echo "::warning::could not list the earlier runs: every job runs"
+            exit 0
+          fi
+          for id in $ids; do
+            [[ "$id" =~ ^[0-9]+$ ]] || continue
+            ok=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" -f filter=latest -f per_page=100 \
+              --jq "[.jobs[] | select(.name == \"Tests / fork-ci-result\" and .conclusion == \"success\" and .completed_at >= \"$since\")] | length" || echo 0)
+            if [[ "$ok" =~ ^[1-9] ]]; then
+              echo "tested_by=$id" >> "$GITHUB_OUTPUT"
+              echo "Commit \`$GITHUB_SHA\` was tested green by run $id in the last 7 days: tests, release and alert skip." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "No green schedule run of \`$GITHUB_SHA\` in the last 7 days: every job runs." >> "$GITHUB_STEP_SUMMARY"
+
   tests:
     name: Tests
-    if: github.repository_id == '1455037189'
+    needs: seen
+    if: ${{ !cancelled() && github.repository_id == '1455037189' && !needs.seen.outputs.tested_by }}
     # A called workflow's job may not ask for more than this grants, even a skipped one, or GitHub refuses the whole
     # run at start-up: fork-tests.yml's fleet_watch asks for actions: write, its changes job for actions: read and
     # pull-requests: read (a head run's pull request lookup). Test: fork-reusable-permissions.test.py.
@@ -55,8 +99,8 @@ jobs:
 
   alert:
     name: Daily alert
-    needs: [tests, release]
-    if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' }}
+    needs: [seen, tests, release]
+    if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' && !needs.seen.outputs.tested_by }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Two runs at once (a schedule and a dispatch) would both find no open issue and open two.
