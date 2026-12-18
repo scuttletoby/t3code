@@ -466,6 +466,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "assistant-home",
+    title: "Assistant home",
+    to: FORK_PAGE,
+    searchTerms: ["assistant home one device server always on sync offline"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "assistant-thread",
     title: "Assistant thread",
     to: FORK_PAGE,
