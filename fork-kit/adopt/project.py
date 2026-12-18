@@ -31,7 +31,8 @@ STEP_KEY = re.compile(r'^[ \t]*(?:-[ \t]+)?(run|uses)[ \t]*:(?:[ \t]+|$)(.*)$')
 YAML_COMMENT = re.compile(r'(^|\s)#.*$', re.M)
 SCAN_CHECK = 'Secret scan'
 INDEX_KEYS = ('version', 'repository', 'commands', 'workflow', 'forkCi', 'policies', 'apps', 'toolFitReport',
-              'requiredChecks', 'secretScan', 'pinFiles', 'pinRunsOn', 'pinConfigs')
+              'requiredChecks', 'secretScan', 'pinFiles', 'pinRunsOn', 'pinConfigs', 'precheck')
+PRECHECK = ('lint', 'test')   # fork-precheck's own commands (fork-kit/agent-guards kitcmds.project_precheck)
 CHECKOUT = 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'  # v6
 SHA = re.compile(r'[0-9a-f]{40}')
 TAG = re.compile(r'ci/v([1-9][0-9]*)')
@@ -79,6 +80,12 @@ def parse_index(raw):
         if (not isinstance(command, list) or not command or not all(isinstance(arg, str) and '\0' not in arg
                                                                     for arg in command) or not command[0]):
             raise TemplateError(f'commands.{key} must be a nonempty argument list')
+    precheck = raw.get('precheck', {})
+    _keys('precheck', precheck, PRECHECK)
+    for key, cmds in precheck.items():
+        if not isinstance(cmds, list) or not all(
+                isinstance(c, list) and c and c[0] and all(isinstance(w, str) and '\0' not in w for w in c) for c in cmds):
+            raise TemplateError(f'precheck.{key} must be a list of nonempty argument lists')
     workflow = raw.get('workflow', STARTER)
     if not isinstance(workflow, str) or not WORKFLOW.fullmatch(workflow) or workflow == PIN_WORKFLOW:
         raise TemplateError('workflow must name a CI workflow under .github/workflows')
