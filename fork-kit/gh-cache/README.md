@@ -13,7 +13,7 @@ script that runs instead of `gh` and calls GitHub's own `gh` for everything it d
 | other reads (`--paginate`, `--template`, `--include`, `--silent`, `run view`, job logs, `auth`, a terminal on stdout, ...)                                                                                 | runs the real `gh` (`exec`, nothing added)                                                                                                                                                           |
 
 **Exact or not at all.** What is stored is what the real `gh` printed (stdout and stderr, byte for byte) with exit
-0, so `--jq` output is the real `gh`'s own. The key is a hash of the whole command line, the GH\_/GITHUB\_ variables
+0 (and `pr checks`' own exit 1, a check failed, or 8, one pending: a list on stdout and nothing on stderr; the exit code is stored too), so `--jq` output is the real `gh`'s own. The key is a hash of the whole command line, the GH\_/GITHUB\_ variables
 (a token only inside that hash), the gh login file and, when it decides the repository (`{owner}`/`{repo}`, or
 `pr`/`issue` without `-R`), the folder. Not cached: `--template`, a `--jq` that reads more than the response
 (`now`, `env`, `input`), `pr view`/`pr checks` without a number (the folder's branch decides), output to a terminal,

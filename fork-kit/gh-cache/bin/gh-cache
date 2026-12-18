@@ -467,6 +467,12 @@ def ttl_shape(argv):
     return next((repo_scope(v) for n, v in flags if n in ('-R', '--repo')), None)
 
 
+def is_checks_verdict(argv, code, out, err):
+    """`gh pr checks` exits 1 when a check failed and 8 when one is pending, with the list on stdout and nothing on
+    stderr; every error prints to stderr. Such an exit is an answer, stored like exit 0."""
+    return argv[:2] == ['pr', 'checks'] and code in (1, 8) and bool(out) and not err
+
+
 def answer_ttl(store, conf, gh, argv, key, scope, data):
     """(code, out, err, result) of a GraphQL read: a stored answer younger than ttl_seconds and no write since, else
     one request for all concurrent identical calls."""
@@ -477,19 +483,20 @@ def answer_ttl(store, conf, gh, argv, key, scope, data):
 
     entry = store.get(key)
     if fresh(entry, ttl):
-        return 0, entry['out'], entry['err'], 'hit'
+        return entry.get('code', 0), entry['out'], entry['err'], 'hit'
     fd = store.lock(key)
     try:
         entry = store.get(key)
         if fresh(entry, ttl):
-            return 0, entry['out'], entry['err'], 'hit'
+            return entry.get('code', 0), entry['out'], entry['err'], 'hit'
         started = time.time()
         code, out, err = capture(gh, argv, data)
-        if code == 0:
-            safe_put(store, key, {'v': 1, 'kind': 'ttl', 'at': started, 'out': out, 'err': err})
+        if code == 0 or is_checks_verdict(argv, code, out, err):
+            safe_put(store, key, {'v': 1, 'kind': 'ttl', 'at': started, 'code': code, 'out': out, 'err': err})
             return code, out, err, 'miss'
         if RETRYABLE.search(err) and fresh(entry, stale):
-            return 0, entry['out'], entry['err'] + b'gh-cache: GitHub failed: served a stored answer\n', 'stale'
+            note = b'gh-cache: GitHub failed: served a stored answer\n'
+            return entry.get('code', 0), entry['out'], entry['err'] + note, 'stale'
         return code, out, err, 'fail'
     finally:
         if fd is not None:

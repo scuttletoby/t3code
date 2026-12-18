@@ -2,7 +2,8 @@
 """A stand-in for GitHub's gh in the gh-cache tests: no network. Every call is one line in $FAKE_GH_DIR/calls.jsonl.
 
 State in $FAKE_GH_DIR: `rest` (the REST body; its ETag is a hash of it), `gql` (what GraphQL reads print), `fail`
-(an HTTP status every call fails with), `sleep` (seconds each GraphQL read takes). Like gh 2.x: `--include` prints a
+(an HTTP status every call fails with), `sleep` (seconds each GraphQL read takes), `checks_exit`
+(what `pr checks` exits with: 1 a check failed, 8 one is pending). Like gh 2.x: `--include` prints a
 status line and CRLF headers, then a blank CRLF line; a matching If-None-Match is a 304 with exit 1; --jq takes
 `.name` (a string prints raw) or `.items[]` (one value per line).
 """
@@ -40,6 +41,9 @@ def main(argv):
         if fail:
             sys.stderr.write(f'HTTP {fail}: Bad Gateway (https://api.github.com/graphql)\n')
             return 1
+        if argv[:2] == ['pr', 'checks']:
+            sys.stdout.write(read('gql'))
+            return int(read('checks_exit', '0') or 0)
         if argv[:2] == ['pr', 'merge']:
             sys.stdout.write('merged\n')
             return 0

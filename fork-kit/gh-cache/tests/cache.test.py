@@ -98,6 +98,16 @@ class Cache(unittest.TestCase):
         self.assertEqual(self.run_gh(PR_VIEW).stdout, b'{"data":{"title":"second"}}\n')
         self.assertEqual(len(self.calls()), 3)
 
+    def test_failing_or_pending_checks_are_answers_and_are_served_for_the_ttl(self):
+        argv = ['pr', 'checks', '5', '-R', 'o/r']
+        for exit_code in (8, 1):
+            self.put('checks_exit', str(exit_code))
+            self.run_gh(['pr', 'edit', '5', '-R', 'o/r', '--add-label', 'x'])      # a write: the next read is fresh
+            first, second = self.run_gh(argv), self.run_gh(argv)
+            self.assertEqual([(r.returncode, r.stdout, r.stderr) for r in (first, second)],
+                             [(exit_code, b'{"data":{"title":"first"}}\n', b'')] * 2)
+        self.assertEqual([c['argv'][:2] for c in self.calls()], [['pr', 'edit'], ['pr', 'checks']] * 2)
+
     def test_concurrent_identical_calls_send_one_request(self):
         self.put('sleep', '0.8')
         argv = ['api', 'graphql', '--input', '-']
