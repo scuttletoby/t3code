@@ -2,7 +2,8 @@
 # (fork-kit/desk/README.md, "Windows"). Run it in a normal Windows PowerShell window (not as administrator):
 #   powershell -ExecutionPolicy Bypass -File start-desk.ps1 -Repo OWNER/REPO -Sha RELEASE_SHA -MachineFile machine.json
 #     [-FleetConfig fork-fleet.json] [-Distro fork-desk] [-MemoryGB N] [-SwapGB 4] [-Uninstall]
-# -MemoryGB is the [wsl2] memory cap; without it, a higher one already in .wslconfig is kept, up to the RAM less 2 GB.
+# -MemoryGB is the [wsl2] memory cap; without it, half the RAM (the PC stays its person's), and a lower one already in
+# .wslconfig (4 GB or more) is kept.
 # It prints this PC's facts and asks before it changes anything. Safe to run again: every step checks what is there.
 # Steps: the distro (Ubuntu 24.04); .wslconfig's [wsl2] memory cap and NAT (a dated copy of the old file is kept;
 # other keys stay); the distro's own settings (the WSL walls: no interop, no Windows PATH or drives, its own
@@ -273,12 +274,12 @@ function CapKb([string]$v) {
   if ($v -cnotmatch '^([0-9]{1,13})([KMGT]?)B?$') { return [long]-1 }
   [long][math]::Min(1e15, [math]::Floor([double]$Matches[1] * [math]::Pow(1024, ' KMGT'.IndexOf($Matches[2])) / 1024))
 }
-# The memory cap to want: $gb GB, or the one already in .wslconfig, kept as it is written (neither lowered nor a FAIL,
-# and the live check holds WSL to it) while WSL reads it and it is $gb to $most GB.
-function WantMemory([string]$path, [int]$gb, [int]$most) {
+# The memory cap to want: $gb GB, or the one already in .wslconfig, kept as it is written (neither changed nor a FAIL,
+# and the live check holds WSL to it) while WSL reads it and it is $least to $most GB.
+function WantMemory([string]$path, [int]$gb, [int]$least, [int]$most) {
   $have = (Wsl2Keys (Read-WslConfig $path))['memory']
   $kb = if ($have) { CapKb $have } else { -1 }
-  if ($kb -ge [long]$gb * 1048576 -and $kb -le [long]$most * 1048576) { return $have }
+  if ($kb -ge [long]$least * 1048576 -and $kb -le [long]$most * 1048576) { return $have }
   "${gb}GB"
 }
 function WslVersion([string[]]$lines, [string]$name) {   # the WSL version of one distro in `wsl -l -v`; 0: not there
@@ -319,7 +320,7 @@ try {
   $os = Get-CimInstance Win32_OperatingSystem; $cs = Get-CimInstance Win32_ComputerSystem
   $ram = [math]::Floor($cs.TotalPhysicalMemory / 1GB)
   $asked = $MemoryGB -ne 0
-  if (-not $asked) { $MemoryGB = [math]::Max(4, [math]::Min([math]::Floor($ram * 3 / 4), $ram - 6)) }
+  if (-not $asked) { $MemoryGB = [math]::Max(4, [math]::Floor($ram / 2)) }   # WSL's own default; the rest is the person's
   if (-not $Uninstall -and $MemoryGB -gt $ram - 2) {
     if ($asked) { throw "-MemoryGB $MemoryGB leaves Windows less than 2 GB of this PC's $ram GB" }
     throw "this PC has $ram GB of RAM: a desk needs at least 4 GB for WSL and 2 GB for Windows"
@@ -354,9 +355,11 @@ try {
   $ours = Test-Path -LiteralPath $Made
   if ($have -and -not $ours) { wsl.exe -d $Distro -u root --cd / -- test -e /etc/fork-kit/desk-distro; $ours = $LASTEXITCODE -eq 0 }
 
-  # -MemoryGB given: it is the cap; not given: a higher one a person set is kept, up to what leaves Windows 2 GB
-  $most = if ($asked) { $MemoryGB } else { $ram - 2 }
-  $want = [ordered]@{ memory = (WantMemory $WslConfig $MemoryGB $most); swap = "${SwapGB}GB"; networkingMode = 'nat'; dnsTunneling = 'true'; guiApplications = 'false' }
+  # -MemoryGB given: it is the cap; not given: half the RAM at most, so WSL's page cache (which fills the VM to its cap
+  # and is slow to go back) never starves the person's own apps and games; a lower one a person set (4 GB or more) is
+  # kept, and a higher one is lowered
+  $least = if ($asked) { $MemoryGB } else { 4 }
+  $want = [ordered]@{ memory = (WantMemory $WslConfig $MemoryGB $least $MemoryGB); swap = "${SwapGB}GB"; networkingMode = 'nat'; dnsTunneling = 'true'; guiApplications = 'false' }
   $changes = @(Changes (Read-WslConfig $WslConfig) $want)
   Write-Host ''
   Write-Host "Next: the distro $Distro; .wslconfig (for ALL your WSL distros; a dated copy is kept):" -ForegroundColor Yellow
