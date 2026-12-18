@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/view-coverage/tests/view-coverage.test.mjs"],
+  "inputs": [
+    {
+      "test": "fork-kit/view-coverage/**",
+      "reads": ["fork-kit/view-coverage/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and matched-views, whose PNG writer and compare its test uses (the browser it loads at run time is not used by the test)"
+    }
+  ]
+}
