@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/labels/tests/labels.test.py", "fork-kit/labels/tests/status.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/labels/**",
+      "reads": [".t3code/issues.json", "fork-ci/actions/owner-questions/**", "fork-kit/labels/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

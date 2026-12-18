@@ -1,0 +1,27 @@
+{
+  "tests": [
+    "fork-kit/heavy/tests/capacity_rule.test.py",
+    "fork-kit/heavy/tests/facts.test.py",
+    "fork-kit/heavy/tests/install.test.py",
+    "fork-kit/heavy/tests/measure.test.py",
+    "fork-kit/heavy/tests/queue.test.py",
+    "fork-kit/heavy/tests/sweep.test.py",
+    "fork-kit/heavy/tests/heavy.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/heavy/**",
+      "reads": [
+        ".github/scripts/fork-ci-release.test.py",
+        ".github/scripts/fork-ci-tests.cjs",
+        "docs/fork/**",
+        "fork-kit/gardener/**",
+        "fork-kit/heavy/**",
+        "packages/shared/src/capacity/**",
+        "packages/shared/src/cliRelease.ts",
+        "packages/shared/src/model.ts"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
+    }
+  ]
+}

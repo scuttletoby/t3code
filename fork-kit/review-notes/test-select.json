@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/review-notes/tests/review-notes.test.mjs"],
+  "inputs": [
+    {
+      "test": "fork-kit/review-notes/**",
+      "reads": ["fork-kit/review-notes/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and matched-views, whose PNG reader, compare and helpers it imports (Node's standard library only)"
+    }
+  ]
+}

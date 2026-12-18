@@ -1,0 +1,29 @@
+{
+  "tests": ["fork-kit/desk/tests/install.test.py", "fork-kit/desk/tests/windows.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/desk/**",
+      "reads": [
+        ".github/fork-fleet.json",
+        ".github/fork-fleet.md",
+        ".github/scripts/fork-ci-release.test.py",
+        ".github/scripts/fork-fleet-desk-agent.py",
+        ".github/scripts/fork-fleet-desk-agent.service",
+        ".github/scripts/fork-fleet-desk-seed.py",
+        ".github/scripts/fork-fleet-desk-wire.py",
+        ".github/scripts/fork-fleet-hook.sh",
+        ".github/scripts/fork-fleet-job-paths.txt",
+        ".github/scripts/fork-fleet-launch.sh",
+        ".github/scripts/fork-fleet-refresh.service",
+        ".github/scripts/fork-fleet-refresh.timer",
+        ".github/scripts/fork-fleet-seed.service",
+        ".github/scripts/fork-fleet-seed.timer",
+        ".github/scripts/fork-fleet-walls.py",
+        ".github/scripts/fork-fleet-walls/**",
+        ".github/scripts/fork-fleet.py",
+        "fork-kit/desk/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

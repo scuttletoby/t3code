@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/purpose-map/tests/purpose-map.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/purpose-map/**",
+      "reads": ["fork-kit/purpose-map/**"],
+      "why": "the kit itself: purpose_map.py, its README and adapter.example.json"
+    }
+  ]
+}

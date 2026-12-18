@@ -1,0 +1,22 @@
+{
+  "tests": [
+    "fork-kit/gh-apps/tests/install.test.py",
+    "fork-kit/gh-apps/tests/mint.test.py",
+    "fork-kit/gh-apps/tests/parity.test.py",
+    "fork-kit/gh-apps/tests/policy.test.py",
+    "fork-kit/gh-apps/tests/run.test.py",
+    "fork-kit/gh-apps/tests/wrapper.test.py",
+    "fork-kit/gh-apps/tests/root.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/gh-apps/**",
+      "reads": [
+        ".github/scripts/fork-ci-release.test.py",
+        ".github/scripts/fork-ci-tests.cjs",
+        "fork-kit/gh-apps/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the tooling_tests job checks out)"
+    }
+  ]
+}

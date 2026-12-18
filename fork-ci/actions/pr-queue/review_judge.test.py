@@ -1296,32 +1296,10 @@ FORK_CONFIG = '.github/fork-pr-queue.json'
 # Every other file under .github stays critical: a new one fails this test until it is sorted.
 NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/fork-test-names.json')
 # fork-kit folders that are gate settings (#82): review is the lens-format checker and the lens skill (what a lens
-# report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). The
-# other kits run machines and agents (adopt: shows and plans a repository's GitHub setup from a template, read only;
-# placement-facts: example scripts a machine runs for its facts; slot-filler: starts queued agent tasks into free
-# slots; labels: makes the issue labels and sets them from links and claims, the conveyor's two by name only;
-# claude-settings: merges one config's keys into each user's Claude Code settings.json; blindspot: checks the
-# blind-spot explorer's findings and files them as labelled issues; turn-end-guard: a Stop hook that keeps an
-# orchestrator from ending a turn with open work and nothing to wake it; unit-watch: tells a T3 thread of failed
-# systemd units; checkout-cleanup: deletes agent checkouts that are over, once a day), and the merge gate reads none of
-# them.
+# report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). Every
+# other fork-kit folder runs machines, agents or checkout tools and is read by no part of the merge gate, so it stays
+# normal with the code lens (discovered from fork-kit/ without a hand-kept list).
 GATE_KITS = ('gh-apps', 'review')
-OTHER_KITS = ('.gitignore', 'README.md', 'adopt', 'agent-guards', 'blind-review', 'blindspot', 'checkout-cleanup',
-              'ci-lane', 'claude-login', 'claude-settings', 'cleaner', 'common', 'desk', 'direction-board',
-              'event-replay', 'gardener', 'golive', 'heartbeat', 'heavy', 'homelab', 'labels', 'matched-views',
-              'model-guard', 'pc-agents', 'placement-facts', 'playtest-web', 'purpose-map', 'review-notes',
-              'schedule-kick', 'slot-filler', 'source-trace', 'toolfit', 'turn-end-guard', 'unit-watch',
-              'update-policy')
-# toolfit (#859): a report format, its checker and a skill for project tool fit; it neither decides what the gate checks
-# nor holds its keys, so it stays normal with the code lens. matched-views (#2033): compares two folders of captured
-# views by name for an agent that judges visual work; it neither decides what the gate checks nor holds its keys.
-# blind-review (#2043): blind case packs, an answer form and scoring against a sealed key, likewise.
-# purpose-map (#2034) is the same: a checker of a project adapter's output that writes a report, read by no part of the
-# gate. direction-board (#2042): a board for choosing a visual direction, built on matched-views; the same holds.
-# review-notes (#2040): keep and change notes on those views; it neither decides what the gate checks nor holds its keys.
-# source-trace (#2041): maps built outputs to their sources for an agent; it neither decides what the gate checks nor
-# holds its keys.
-# event-replay (#2039): lines up event tracks with recorded footage for an agent or a person; the same holds.
 
 
 class ForkConfig(unittest.TestCase):
@@ -1485,21 +1463,34 @@ class ForkConfig(unittest.TestCase):
                 self.assertTrue(j.protected)
                 self.assertEqual((j.weight, j.lenses), ('critical', gate))
 
-    def test_every_fork_kit_folder_is_sorted(self):   # a new kit must be sorted too
+    def test_every_fork_kit_folder_is_sorted(self):   # gate kits stay critical; every other kit stays normal (code lens)
         top = sorted(os.listdir(os.path.join(ROOT, 'fork-kit')))
         self.assertTrue(set(GATE_KITS) <= set(top), 'a gate kit moved: update GATE_KITS and the gate rule')
+        gate_rule_kits = {p.split('/')[1] for p in self.critical.paths if p.startswith('fork-kit/')} - {'*'}
+        self.assertEqual(gate_rule_kits, set(GATE_KITS),
+                         f'gate rule fork-kit paths in {FORK_CONFIG} must match GATE_KITS')
+        # A kit's test-select.json is a part of the test map (.github/fork-test-select.json includes it): it decides
+        # which tests every later pull request runs, the merge-ready run too, so it keeps the map's two gate lenses
+        # in every kit, a new kit's own (new-kit) and a pull request that changes nothing else included (#2068).
+        for name in (*top, 'new-kit'):
+            if name.endswith('.md'):
+                continue
+            path = f'fork-kit/{name}/test-select.json'
+            with self.subTest(path):
+                j = self.judge(path)
+                self.assertEqual((j.weight, j.lenses), ('critical', self.critical.lenses),
+                                 f'{path} is part of the test map and needs the gate lenses')
         for name in top:
             path = f'fork-kit/{name}' + ('/x' if os.path.isdir(os.path.join(ROOT, 'fork-kit', name)) else '')
             with self.subTest(path):
-                weight = self.judge(path).weight
+                j = self.judge(path)
                 if name in GATE_KITS:
-                    self.assertEqual(weight, 'critical', f'{path} is a gate kit (GATE_KITS): add it to the gate rule')
+                    self.assertEqual(j.weight, 'critical', f'{path} is a gate kit (GATE_KITS): add it to the gate rule')
+                elif name.endswith('.md'):
+                    self.assertEqual(j.weight, 'light', f'{path} is a doc and should stay light')
                 else:
-                    self.assertIn(name, OTHER_KITS, f'{path} is new: add it to the gate rule of {FORK_CONFIG} and '
-                                  'GATE_KITS (it decides what the gate checks or holds its keys, #82), or to '
-                                  'OTHER_KITS with why')
-                    self.assertEqual(weight, 'light' if name == 'README.md' else 'normal',
-                                     f'{path} is in OTHER_KITS but judged {weight}')
+                    self.assertEqual((j.weight, j.lenses), ('normal', ('code',)),
+                                     f'{path} is not in GATE_KITS and must stay normal with the code lens')
 
     def test_an_app_change_that_lists_a_test_needs_the_code_lens(self):   # the dry run's refusals
         # Since #1390 most tests are listed by their own entry file under docs/fork/ci-tests/ (outside .github, so no

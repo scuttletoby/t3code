@@ -1,0 +1,47 @@
+{
+  "tests": [
+    "fork-kit/update-policy/tests/baseline.test.py",
+    "fork-kit/update-policy/tests/exposure.test.py",
+    "fork-kit/update-policy/tests/idle.test.py",
+    "fork-kit/update-policy/tests/install.test.py",
+    "fork-kit/update-policy/tests/tick.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/update-policy/**",
+      "reads": [
+        "apps/server/src/auth/EnvironmentAuth.ts",
+        "apps/server/src/claudeModelOptions.ts",
+        "apps/server/src/cli/auth.ts",
+        "apps/server/src/cli/config.ts",
+        "apps/server/src/cli/forkReport.ts",
+        "apps/server/src/cli/server.ts",
+        "apps/server/src/cli/servicePreflight.ts",
+        "apps/server/src/cli/sshHelper.ts",
+        "apps/server/src/cli/update.ts",
+        "apps/server/src/cloud/bootService.ts",
+        "apps/server/src/cloud/pinnedRuntime.ts",
+        "apps/server/src/cloud/servicePreflight.ts",
+        "apps/server/src/cloud/serviceProtocol.ts",
+        "apps/server/src/config.ts",
+        "apps/server/src/desktopUpdate/DesktopUpdateMarker.ts",
+        "apps/server/src/fork/modelPolicyRoutesMarker.ts",
+        "apps/server/src/golive/forkReport.ts",
+        "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+        "apps/server/src/persistence/Sqlite.ts",
+        "apps/server/src/provider/Drivers/AntigravityDriver.ts",
+        "apps/server/src/provider/Drivers/ClaudeDriver.ts",
+        "apps/server/src/provider/Drivers/CodexDriver.ts",
+        "apps/server/src/provider/ModelManifest.ts",
+        "apps/server/src/provider/builtInDrivers.ts",
+        "apps/server/src/provider/model-manifest.json",
+        "apps/server/src/serverOwnership.ts",
+        "apps/server/src/serverRuntimeState.ts",
+        "apps/server/src/serviceLauncher.ts",
+        "apps/server/src/usage/UsagePacingGate.ts",
+        "fork-kit/update-policy/**"
+      ],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}
