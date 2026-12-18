@@ -465,6 +465,7 @@ class Precheck(Base):
         git('clone', '-q', bare, self.repo, cwd=self.tmp)
         for f, text in {'src/a.ts': 'a\n', 'src/a.test.ts': 't\n', 'src/b.ts': 'b\n', 'tools/x.py': 'x\n',
                         'tools/x.test.py': 'print("x ok")\n', 'gone.ts': 'g\n', 'README.md': 'r\n',
+                        'package.json': json.dumps({'devDependencies': {'vite-plus': '1'}}),   # a vp project
                         **{f: 'up\n' for f in UPSTREAM_FILES.split()},
                         '.github/fork-seams.json': json.dumps({'files': {}, 'forkFiles': ['src/', 'tools/', 'gone.ts']})
                         }.items():
@@ -693,6 +694,14 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('OK: fmt, lint', r.stdout)
         self.assertNotIn('fork checks', r.stdout)
+        # a base with no fork check at all (a project that only uses the fork's CI): a note, never a failure
+        self.on_main(lambda: git('rm', '-q', '-r', '.github/scripts', cwd=self.repo) or
+                     git('commit', '-q', '-m', 'no fork checks', cwd=self.repo))
+        r = self.precheck('--no-tests')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('no fork checks in this project (.github/workflows/fork-checks.yml is not in origin/main): '
+                      'skipped', r.stdout)
+        self.assertIn('OK: fmt, lint\n', r.stdout)
 
     # --push: the step before every push (docs/fork/agent-rules.md) -------------------------------------------
 
@@ -783,6 +792,50 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([w[0] for w in self.words('vp')], ['fmt', 'lint'])
         self.assertTrue(all(c[1] == self.repo for c in self.calls('vp')))
+
+    def test_a_project_that_is_not_a_vp_project_runs_its_own_commands_else_notes_there_are_none(self):
+        """An npm project (no vite-plus, no vp anywhere): no index, an old index without precheck, or an empty list
+        runs no vp and fails nothing; its precheck commands run from the top, once, and their failure fails. Run
+        again: the same. A malformed key fails, the other steps still run."""
+        self.only_these_tools()
+        os.unlink(os.path.join(self.bin, 'vp'))
+        self.capacity()
+        write(os.path.join(self.repo, 'package.json'), json.dumps({'scripts': {'test': 'x'}}))
+        index = os.path.join(self.repo, '.t3code', 'project.json')
+        old = {'version': 1, 'repository': 'o/p', 'forkCi': {'repo': 'o/f', 'tag': 'ci/v1', 'sha': 'a' * 40}}
+        for name, text in (('no index', None), ('old index', json.dumps(old)),
+                           ('empty', json.dumps({**old, 'precheck': {'lint': [], 'test': []}}))):
+            with self.subTest(name):
+                if text:
+                    write(index, text)
+                r = self.precheck('--no-fork-checks')
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn('note: no lint command configured', r.stdout)
+                self.assertIn('note: no test command configured', r.stdout)
+                self.assertIn('x ok 2', r.stdout, 'a touched Python test still runs')
+                self.assertNotIn('FAILED', r.stdout + r.stderr)
+                if name != 'empty':
+                    self.assertIn('1 touched test file(s) not run (src/a.test.ts)', r.stdout)
+        self.fake('npm', 'sys.exit(1 if sys.argv[1:] == ["test"] and os.environ.get("FAKE_TEST_FAIL") else 0)')
+        write(index, json.dumps({**old, 'precheck': {'lint': [['npm', 'run', 'lint'], ['npm', 'exec', 'tsc']],
+                                                      'test': [['npm', 'test']]}}))
+        for _ in range(2):
+            r = self.precheck('--no-fork-checks')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('OK: lint (2 project command(s)) and 2 test command(s)', r.stdout)
+        self.assertEqual(self.words('npm')[-3:], [['run', 'lint'], ['exec', 'tsc'], ['test']])
+        self.assertTrue(all(c[1] == self.repo for c in self.calls('npm')), 'run from the checkout\'s top')
+        self.assertEqual(self.calls('vp'), [])
+        r = self.precheck('--no-fork-checks', env={'FAKE_TEST_FAIL': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('npm test (exit 1)', r.stdout)
+        for bad in ({'lint': 'npm run lint'}, {'lint': [[]]}, {'fmt': [['x']]}, []):
+            with self.subTest(bad):
+                write(index, json.dumps({**old, 'precheck': bad}))
+                r = self.precheck('--no-fork-checks', '--no-tests')
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn('FAILED: project config (.t3code/project.json)', r.stdout)
+                self.assertIn('note: no lint command configured', r.stdout)
 
     def test_push_fails_when_the_base_cannot_be_fetched(self):
         self.fake('vp', 'sys.exit(0)')
