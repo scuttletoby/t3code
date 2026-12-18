@@ -269,6 +269,9 @@ class Rules(unittest.TestCase):
         self.assertEqual(rules.job_cause(tests_red), 'real')
         self.assertEqual(rules.job_cause(tests_red, flaky=[r'bg-guard\.test'], log='FAIL bg-guard.test.ts'), 'flaky')
         self.assertIsNone(rules.job_cause(job(c='success')))
+        names = [{'name': n} for n in ('Test 1', 'fork-ci-result', 'fork-full-result')]
+        self.assertEqual(rules.drop_summaries(names, ['infra', 'real', 'real']), ['infra', None, None])
+        self.assertEqual(rules.drop_summaries(names, [None, 'real', None]), [None, 'real', None], 'alone: real')
         run1 = {'id': 5, 'name': 'Fast', 'status': 'completed', 'conclusion': 'failure', 'attempt': 1}
         self.assertEqual(rules.plan_ci([run1], {5: ['infra', None]}), ([run1], []))
         self.assertIsNone(rules.plan_ci([run1], {5: ['infra', 'real']}), 'a real failure: an ordinary red PR')
@@ -500,7 +503,9 @@ class Cycle(unittest.TestCase):
             w.runs[rid] = {'id': rid, 'name': f'Fast {n}', 'workflow_id': 1, 'status': 'completed',
                            'conclusion': 'failure', 'attempt': 1, 'head': w.prs[n]['headRefOid'],
                            'jobs': [{'id': rid * 10, 'name': 'tests', 'conclusion': 'failure', 'runner': 'fleet-3',
-                                     'steps': steps}]}
+                                     'steps': steps},
+                                    {'id': rid * 10 + 1, 'name': 'fork-ci-result', 'conclusion': 'failure',
+                                     'runner': 'hosted 9', 'steps': [['Require every job to pass', 'failure']]}]}
         w.runs[502] = dict(w.runs[501], id=502, workflow_id=2, conclusion='success', jobs=[])
         w.partial_runs = True                              # a runs list cut short: nothing from it
         self.cycle(NOW)

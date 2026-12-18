@@ -82,6 +82,16 @@ def job_cause(job, infra_steps=INFRA_STEPS, flaky=(), log=None):
     return 'real'
 
 
+SUMMARY_JOBS = r'(?i)(^|[-_ ])(result|results|summary|required|all[-_ ]jobs)$'
+
+
+def drop_summaries(jobs, causes, summary=SUMMARY_JOBS):
+    """A job that only sums up others (fork-ci-result: "require every job to pass") fails because they did: its
+    cause is left out while another job of the run failed. Alone it stays what job_cause said."""
+    other = any(c for j, c in zip(jobs, causes) if not re.search(summary, j['name']))
+    return [None if other and c and re.search(summary, j['name']) else c for j, c in zip(jobs, causes)]
+
+
 def plan_ci(runs, causes):
     """A red head's finished failed runs, read with their jobs' causes ({run id: [cause, ...]}): (rerun, again) or
     None when any failed job failed for real (then it is an ordinary red PR). `rerun` are first attempts whose every

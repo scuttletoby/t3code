@@ -14,7 +14,8 @@ from .work import Work
 DEFAULT_CONFIG = '~/.config/caretaker/config.json'
 STUCK = {'conflict': 'report', 'red': 'report', 'green': 'report', 'idle': 'report', 'graceMinutes': 30,
          'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2,
-         'infra': 'report', 'infraSteps': rules.INFRA_STEPS, 'flakyTests': [], 'maxReruns': 5}
+         'infra': 'report', 'infraSteps': rules.INFRA_STEPS, 'flakyTests': [], 'maxReruns': 5,
+         'summaryJobs': rules.SUMMARY_JOBS}
 EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60}
 MERGED_DAYS, FULL_DAYS = 3, 21
 
@@ -57,7 +58,7 @@ def load_config(path):
         if r['stuck']['infra'] not in ('report', 'rerun'):
             raise ConfigError(f'{r["name"]}: stuck.infra must be "report" or "rerun"')
         try:
-            for p_ in [r['stuck']['infraSteps']] + list(r['stuck']['flakyTests']):
+            for p_ in [r['stuck']['infraSteps'], r['stuck']['summaryJobs']] + list(r['stuck']['flakyTests']):
                 re.compile(p_)
         except (re.error, TypeError) as e:
             raise ConfigError(f'{r["name"]}: stuck.infraSteps / flakyTests: {e}')
@@ -166,8 +167,8 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
                     continue
                 k = f'{run_["id"]}:{run_["attempt"]}'
                 if k not in cache:
-                    cs = []
-                    for j in snapshot.run_jobs(gh, repo, run_['id']):
+                    cs, jobs = [], snapshot.run_jobs(gh, repo, run_['id'])
+                    for j in jobs:
                         c = rules.job_cause(j, st['infraSteps'])
                         if c == 'real' and st['flakyTests']:
                             c = rules.job_cause(j, st['infraSteps'], st['flakyTests'],
@@ -177,7 +178,7 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
                             seen_jobs.add(j['id'])
                             state['runnerEvents'].append({'t': now, 'runner': j['runner'], 'repo': r['name'],
                                                           'pr': pr['number'], 'job': j['id']})
-                    cache[k] = cs
+                    cache[k] = rules.drop_summaries(jobs, cs, st['summaryJobs'])
                 used.add(k)
                 causes[run_['id']] = cache[k]
             v = rules.plan_ci(runs, causes)
