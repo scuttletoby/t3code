@@ -41,7 +41,7 @@ class World:
     def __init__(self):
         self.prs, self.issues, self.branches, self.items = {}, {}, {}, {}
         self.timeline, self.comments = {}, {}
-        self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0}
+        self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0, 'notModified': 0}
         self.runs, self.logs, self.partial_runs = {}, {}, False                      # Actions runs {id: run + 'jobs'}; job logs {job id: text}
 
     def text(self, path):
@@ -100,8 +100,10 @@ class World:
         if query == snapshot.OPEN_PRS:
             nodes = [self._pr_node(p) for p in self.prs.values() if p['state'] == 'OPEN']
             total = len(nodes) + (1 if self.partial else 0)
+            last = sorted((p for p in self.prs.values() if p['merged']), key=lambda p: p['updatedAt'])[-1:]
             return {'repository': {'defaultBranchRef': {'name': 'main'}, 'pullRequests': {
-                'totalCount': total, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}}}
+                'totalCount': total, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes},
+                'lastMerged': {'nodes': [{'number': p['number'], 'updatedAt': p['updatedAt']} for p in last]}}}
         if query == snapshot.MERGED_PRS:
             nodes = sorted((self._pr_node(p) for p in self.prs.values() if p['merged']),
                            key=lambda x: x['updatedAt'], reverse=True)
@@ -130,6 +132,16 @@ class World:
                 raise GhError('graphql: NOT_FOUND', missing=True)
             return {'repository': {f'i{n}': self._item(n) for n in nums}}
         raise AssertionError('unexpected query ' + query[:80])
+
+    def get_if_changed(self, path, etag=None):
+        """Like Gh: a 304 (counted apart) when the answer hashes to the ETag sent."""
+        data = self.rest('GET', path)
+        new = 'W/"%s"' % hash(json.dumps(data, sort_keys=True))
+        if etag == new:
+            self.calls['rest'] -= 1
+            self.calls['notModified'] += 1
+            return None, etag
+        return data, new
 
     def rest(self, method, path, body=None):
         self.calls['rest'] += 1
@@ -539,6 +551,52 @@ class Cycle(unittest.TestCase):
         self.cycle(NOW + 300)
         self.assertEqual(len([x for x in w.writes if x[0] == 'rerun']), 2)
         self.assertEqual(len({i for i in self.added if '-infra-' in i}), 1)
+
+    def test_unchanged_reads_cost_no_quota_and_any_change_reads_again(self):
+        w = self.w
+        self.cfg['repos'][0]['stuck']['infra'] = 'rerun'
+        self.cfg['every']['board'] = 10
+        w.prs[20] = pr(20, checks='FAILURE')
+        w.runs[601] = {'id': 601, 'name': 'Fast', 'workflow_id': 1, 'status': 'completed', 'conclusion': 'failure',
+                       'attempt': 1, 'head': w.prs[20]['headRefOid'], 'jobs': [
+                           {'id': 6010, 'name': 'tests', 'conclusion': 'failure', 'runner': 'r',
+                            'steps': [['Run tests', 'failure']]}]}
+        state = os.path.join(self.tmp, 'state.json')
+
+        def calls(now):
+            w.calls = {'rest': 0, 'graphql': 0, 'writes': 0, 'notModified': 0}
+            s = self.cycle(now)
+            self.assertEqual(s['repos']['r']['errors'], [])
+            return dict(w.calls)
+
+        calls(NOW)                                         # plans the close of #3: the next run scans again
+        calls(NOW + 60)
+        quiet = calls(NOW + 120)                           # nothing changed: open PRs only, runs list unchanged (304)
+        self.assertEqual((quiet['graphql'], quiet['rest'], quiet['notModified']), (1, 0, 1))
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('#20', f.read())                 # the red PR's finding is still reported
+        w.prs[12] = pr(12, state='MERGED', merged=True, mergedAt=iso(NOW + 150), closedAt=iso(NOW + 150),
+                       updatedAt=iso(NOW + 150), closes=[4])
+        w.runs[601]['attempt'] = 2                         # a merge and a new run attempt: both read again
+        busy = calls(NOW + 180)
+        self.assertGreater(busy['graphql'], 1)
+        self.assertEqual(busy['notModified'], 0)
+        self.assertIn(('close', 4), w.writes)
+        calls(NOW + 240)
+        self.assertEqual(calls(NOW + 300)['graphql'], 1)
+        self.assertGreater(calls(NOW + 240 + 1800)['graphql'], 1)   # every.merged minutes: scanned anyway
+        # old, empty or hand-edited state: everything is read again, nothing breaks
+        with open(state) as f:
+            st = json.load(f)
+        st['repos']['r']['runsEtag'] = {w.prs[20]['headRefOid']: {'etag': 'x', 'runs': 'bad'}}
+        st['repos']['r']['mergedMark'] = 7
+        with open(state, 'w') as f:
+            json.dump(st, f)
+        again = calls(NOW + 240 + 1860)
+        self.assertEqual((again['notModified'], again['graphql'] > 1), (0, True))
+        os.remove(state)
+        again = calls(NOW + 240 + 1920)
+        self.assertEqual((again['notModified'], again['graphql'] > 1), (0, True))
 
     def test_partial_or_unreadable_answers_close_nothing(self):
         self.w.partial = True                              # open PRs and board: a count that does not add up
