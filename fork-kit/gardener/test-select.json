@@ -1,5 +1,6 @@
 {
   "tests": [
+    "fork-kit/gardener/tests/align.test.py",
     "fork-kit/gardener/tests/checks.test.py",
     "fork-kit/gardener/tests/ci_cost.test.py",
     "fork-kit/gardener/tests/install.test.py",
@@ -20,6 +21,18 @@
         "fork-kit/heavy/**"
       ],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    },
+    {
+      "test": "fork-kit/gardener/tests/align.test.py",
+      "reads": [
+        ".t3code/issues.json",
+        "fork-ci/**",
+        "fork-kit/*/sbin/*-install",
+        "fork-kit/adopt/**",
+        "fork-kit/labels/**",
+        "fork-kit/toolfit/**"
+      ],
+      "why": "fork-align runs the release's fork-kit/adopt folder and kit bootstraps; the trace follows the paths those name"
     }
   ]
 }
