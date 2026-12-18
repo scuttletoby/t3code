@@ -203,6 +203,9 @@ jobs:
     uses: ./.github/workflows/fork-tests.yml
     with:
       ref: ${{ needs.preflight.outputs.ref }}
+      # The app ships here, not the host tools: their tests (fork-tests.yml's tooling job) gate Fork CI release
+      # through Fork tests daily instead. Every app job still runs. To roll back: drop this line.
+      app_only: true
 
   build_bundle:
     name: Build JS bundle
