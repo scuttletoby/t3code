@@ -20,6 +20,7 @@
         "apps/server/src/cli/config.ts",
         "apps/server/src/cli/forkReport.ts",
         "apps/server/src/cli/serverCommand.ts",
+        "apps/server/src/cli/serverFlags.ts",
         "apps/server/src/cli/servicePreflight.ts",
         "apps/server/src/cli/sshHelper.ts",
         "apps/server/src/cli/update.ts",
