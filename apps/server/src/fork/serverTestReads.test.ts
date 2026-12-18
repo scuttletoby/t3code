@@ -78,22 +78,15 @@ describe("server test reads by path", () => {
       ),
     ).toBe(true);
     expect(
-      has(
-        "apps/server/testkit/fixtures/index.ts",
-        "folder",
-        "apps/server/testkit/fixtures",
-      ),
+      has("apps/server/testkit/fixtures/index.ts", "folder", "apps/server/testkit/fixtures"),
     ).toBe(true);
   });
 
   it("changing a fixture a server test reads selects that test", () => {
-    const fixture =
-      "apps/server/testkit/fixtures/provider_thread_resume/codex_transcript.ndjson";
+    const fixture = "apps/server/testkit/fixtures/provider_thread_resume/codex_transcript.ndjson";
     const { counted } = shards.changedReaders(reads, [fixture]);
     // Counted as changed, so vitest picks the test itself and every test that imports a counted testkit.
-    expect(counted).toContain(
-      "apps/server/replays/Recovery.replay.test.ts",
-    );
+    expect(counted).toContain("apps/server/replays/Recovery.replay.test.ts");
     expect(counted).toContain("apps/server/testkit/fixtures/index.ts");
     expect(counted).not.toContain("apps/server/src/fork/continuationSlot.test.ts");
   });

@@ -5,13 +5,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { FORK_AGENT_WRITABLE_KEYS, FORK_PERSON_ONLY_KEYS } from "./forkSettings.ts";
 import { ClientSettingsSchema, ServerSettings, ServerSettingsPatch } from "./settings.ts";
-import {
-  EMPTY_THREAD_ROLES,
-  type ThreadRoleSubject,
-  ThreadRolesFromSettingsFile,
-  threadRoleProblem,
-  threadRoleTitle,
-} from "./threadRoles.ts";
+import { type ThreadRoleSubject, threadRoleProblem, threadRoleTitle } from "./threadRolesRule.ts";
+import { EMPTY_THREAD_ROLES, ThreadRolesFromSettingsFile } from "./threadRoles.ts";
 
 const decodeServer = Schema.decodeUnknownSync(ServerSettings);
 const encodeServer = Schema.encodeSync(ServerSettings);
