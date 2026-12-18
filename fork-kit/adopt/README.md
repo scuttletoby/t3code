@@ -129,6 +129,31 @@ a release that knows the key (`project check` refuses it otherwise). `project pi
 workflow's entry point. It expects a clean checkout at the current default branch tip. An interrupted run can reuse its
 own already-pushed branch if it contains the same changes. A PR does not merge itself.
 
+A machine-side timer can run `project pin --open-pr --service --json` in each project's checkout on every release.
+`--service` lets it run when `forkCi.scheduled` is `false` (the service owns pin updates there). The last line of
+`pin --json` (plan or `--open-pr`) is one JSON object: `{"status": ..., "from": "ci/vN", "to": "ci/vM" or null, "pr":
+url or null, "hold": the index's hold or null}`. `status` is `current` (`to` is `from`), `held` (`to` is null; nothing
+read or changed), `planned` (plan only, exit 2), `opened` (a new PR), `exists` (a PR an earlier run opened) or
+`disabled` (`--open-pr` without `--service` while `scheduled` is `false`). An error prints `adopt: ...` and no JSON
+line, exit 1. Run it again after any stop: an existing PR or pushed branch is reused, and `--write` finishes its
+pending release.
+
+These index keys shape the update:
+
+| Key                 | Meaning                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `forkCi.hold`       | `{"until": "YYYY-MM-DD", "why": "..."}`, both required: the project stays on its pin through that UTC date. `pin`, `--write` and `--open-pr` print `held until <date>: <why>` and change nothing; after the date they update as usual, say the hold ran out and keep the hold in the index as it is. A hold without an end date is refused.                                |
+| `forkCi.bumpLabels` | label names `--open-pr` puts on the pin PR (`gh pr create --label`), and adds to the PR an earlier run opened when one is missing; for a merge queue that picks up labelled PRs. The labels must exist in the project.                                                                                                                                                     |
+| `pinConfigs`        | extra JSON pin files shaped like `.github/fork-ci.json` (`repo`, `sha`, `tag`, `files` blob map), project-relative paths (not the index, the pin file, a workflow or a `pinFiles` entry). Each must exist (a missing one is named and stops the run); the update moves it like the pin file, each blob id read again at the new sha, and `check` compares it the same way. |
+| `pinFiles`          | text files with fork references (above).                                                                                                                                                                                                                                                                                                                                   |
+| `pinRunsOn`         | the scheduled workflow's runner (below).                                                                                                                                                                                                                                                                                                                                   |
+
+A workflow line that holds the pin outside a `uses:` step, such as `KIT_TREE: "<sha>:fork-kit/schedule-kick" # ci/vN`,
+moves when it has the old full sha and a `# <old tag>` comment; a line with the old sha beside another tag stays, and
+`check` names any such line whose sha or tag is not the index's. `forkCi.hold` and `forkCi.bumpLabels` are checked
+strictly, so a pinned release that does not know them refuses the index (it never ignores a hold): add them once the
+pin is at a release that knows them. A release before `pinConfigs` keeps the key but does not move those files.
+
 The scheduled workflow runs on `ubuntu-latest`. `"pinRunsOn"` in the index names another runner: one label, or a list
 of labels the runner must all carry (`"pinRunsOn": ["self-hosted", "light"]`). That runner needs `git` 2.31 or newer
 (the step stops on an older one), `bash`, `gh` and `python3` on its path. Git gets `FORK_ADOPT_TOKEN` from `gh`
