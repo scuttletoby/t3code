@@ -4,6 +4,7 @@
  * dispatch read. No orchestration imports, so the settings file can use it. Docs: assistant.md.
  */
 import {
+  assistantHomeIsElsewhere,
   DEFAULT_MODEL_BY_PROVIDER,
   MCP_PROFILE_ASSISTANT,
   type ModelSelection,
@@ -38,6 +39,14 @@ const assistantThreadId = (index: number): ThreadId =>
  * `threadRoles.assistant` while the assistant is on.
  */
 export const AssistantKeeperSave = Context.Reference<boolean>("t3/fork/assistantKeeperSave", {
+  defaultValue: () => false,
+});
+
+/**
+ * Set by the keeper around its archive of a retired assistant (its home is elsewhere): the only
+ * archive of the pointed thread the backstop lets through while the assistant is on.
+ */
+export const AssistantKeeperRetire = Context.Reference<boolean>("t3/fork/assistantKeeperRetire", {
   defaultValue: () => false,
 });
 
@@ -137,6 +146,8 @@ export interface AssistantKeeperPorts {
     Pick<ServerSettings, "assistant" | "threadRoles" | "mcpThreadProfiles">,
     AssistantKeeperError
   >;
+  /** This server's environment id, to tell whether `assistant.home` names it. */
+  readonly environmentId: string;
   /** One settings save; `keeper` marks the pointer save ({@link AssistantKeeperSave}). */
   readonly save: (
     patch: ServerSettingsPatch,
@@ -152,12 +163,18 @@ export interface AssistantKeeperPorts {
     modelSelection: ModelSelection,
   ) => Effect.Effect<"made" | "used", AssistantKeeperError>;
   readonly unarchive: (threadId: ThreadId) => Effect.Effect<void, AssistantKeeperError>;
+  /** Archives a retired assistant ({@link AssistantKeeperRetire}). */
+  readonly archive: (threadId: ThreadId) => Effect.Effect<void, AssistantKeeperError>;
   readonly unsettle: (threadId: ThreadId) => Effect.Effect<void, AssistantKeeperError>;
 }
 
 /** What one run did, for the log and the tests. */
 export type AssistantKeeperOutcome =
   | { readonly _tag: "Off" }
+  /** `assistant.home` names another environment and this server keeps no assistant. */
+  | { readonly _tag: "Elsewhere" }
+  /** Its home is elsewhere: the thread it kept is archived (not deleted) and its pointer cleared. */
+  | { readonly _tag: "Retired"; readonly threadId: ThreadId }
   | { readonly _tag: "Kept"; readonly threadId: ThreadId }
   | { readonly _tag: "Unarchived"; readonly threadId: ThreadId }
   | { readonly _tag: "Unsettled"; readonly threadId: ThreadId }
@@ -178,6 +195,25 @@ const isSettled = (thread: NonNullable<KeeperThread>): boolean =>
   thread.settledOverride === "settled" || thread.settledAt != null;
 
 /**
+ * The assistant lives on another environment (fork issue 1598): nothing is made or adopted here,
+ * and a thread this server kept is archived, then its pointer cleared, in that order, so a stop
+ * between the two is finished by the next run. Its messages and pick stay; naming this server the
+ * home again adopts and unarchives the same thread.
+ */
+const retire = Effect.fn("AssistantKeep.retire")(function* (
+  ports: AssistantKeeperPorts,
+  pointer: ThreadId | null,
+) {
+  if (pointer === null) return { _tag: "Elsewhere" } as AssistantKeeperOutcome;
+  const thread = yield* ports.thread(pointer);
+  if (thread !== null && thread.deletedAt == null && thread.archivedAt == null) {
+    yield* ports.archive(pointer);
+  }
+  yield* ports.save({ threadRoles: { assistant: null } }, true);
+  return { _tag: "Retired", threadId: pointer } as AssistantKeeperOutcome;
+});
+
+/**
  * One keeper run: keeps, unarchives/unsettles, adopts (a thread it made before) or makes the
  * assistant's thread, pick first. Runs one at a time; the fixed ids keep one thread across restarts
  * and processes too (a create on a used id is refused).
@@ -187,6 +223,9 @@ export const ensureAssistant = Effect.fn("AssistantKeep.ensure")(function* (
 ) {
   const current = yield* ports.settings;
   if (!current.assistant.enabled) return { _tag: "Off" } as AssistantKeeperOutcome;
+  if (assistantHomeIsElsewhere(current.assistant, ports.environmentId)) {
+    return yield* retire(ports, current.threadRoles.assistant);
+  }
   const picked = new Set<ThreadId>();
   /** The thread's pick `assistant`, saved once. */
   const pick = Effect.fn("AssistantKeep.pick")(function* (threadId: ThreadId) {

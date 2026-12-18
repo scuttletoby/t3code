@@ -2,6 +2,7 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
+import { assistantHomeIsElsewhere } from "./assistant.ts";
 import { FORK_PERSON_ONLY_KEYS } from "./forkSettings.ts";
 import { ServerSettings, ServerSettingsPatch } from "./settings.ts";
 
@@ -27,5 +28,24 @@ describe("assistant settings", () => {
     expect(decodePatch({ assistant: { enabled: true } }).assistant).toEqual({ enabled: true });
     expect(() => decodePatch({ assistant: { enabled: "yes" } })).toThrow();
     expect(FORK_PERSON_ONLY_KEYS).toContain("assistant");
+  });
+
+  it("reads the home leniently (blank or bad: none named) and saves it strictly (fork issue 1598)", () => {
+    expect(decodeServer({ assistant: { enabled: true, home: " env-a " } }).assistant).toEqual({
+      enabled: true,
+      home: "env-a",
+    });
+    for (const home of [null, "", 7]) {
+      expect(decodeServer({ assistant: { enabled: true, home } }).assistant).toEqual({
+        enabled: true,
+      });
+    }
+    expect(decodePatch({ assistant: { home: "env-a" } }).assistant).toEqual({ home: "env-a" });
+    expect(decodePatch({ assistant: { home: null } }).assistant).toEqual({ home: null });
+    expect(() => decodePatch({ assistant: { home: "  " } })).toThrow();
+    expect(assistantHomeIsElsewhere({ home: "env-a" }, "env-b")).toBe(true);
+    for (const home of [undefined, null, "env-b"]) {
+      expect(assistantHomeIsElsewhere({ home }, "env-b")).toBe(false);
+    }
   });
 });

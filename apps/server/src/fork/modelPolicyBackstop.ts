@@ -19,7 +19,7 @@ import {
   OrchestratorCommandRejectedError,
 } from "../orchestration-v2/Orchestrator.ts";
 import type * as ServerSettings from "../serverSettings.ts";
-import { assistantCommandProblem } from "./assistantKeep.ts";
+import { AssistantKeeperRetire, assistantCommandProblem } from "./assistantKeep.ts";
 import * as LinkedSenderOwner from "./linkedSenderOwner.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as OrchestratorSettleGuard from "./orchestratorSettleGuard.ts";
@@ -141,6 +141,8 @@ const keptAssistantCheck = Effect.fn("ModelPolicyBackstop.keptAssistant")(functi
   serverSettings: ServerSettings.ServerSettingsService["Service"],
 ) {
   if (!KEPT_ASSISTANT_TYPES.has(command.type)) return;
+  // The keeper retiring the assistant of a server whose home is elsewhere (fork issue 1598).
+  if (command.type === "thread.archive" && (yield* AssistantKeeperRetire)) return;
   const settings = yield* serverSettings.getSettings.pipe(Effect.option);
   if (Option.isNone(settings)) return;
   const problem = assistantCommandProblem(command, settings.value);

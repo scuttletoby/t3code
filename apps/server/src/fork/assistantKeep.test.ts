@@ -68,6 +68,7 @@ function fakeServer(input: {
   };
   const ports: AssistantKeeperPorts = {
     settings: Effect.sync(() => state.settings),
+    environmentId: "env-self",
     save: (patch: ServerSettingsPatch, keeper: boolean) =>
       Effect.gen(function* () {
         const next = applyServerSettingsPatch(state.settings, patch);
@@ -117,6 +118,12 @@ function fakeServer(input: {
         state.steps.push(`unarchive ${threadId}`);
         const existing = state.threads.get(threadId) ?? top();
         state.threads.set(threadId, { ...existing, archivedAt: null });
+      }),
+    archive: (threadId: ThreadId) =>
+      Effect.sync(() => {
+        state.steps.push(`archive ${threadId}`);
+        const existing = state.threads.get(threadId) ?? top();
+        state.threads.set(threadId, { ...existing, archivedAt: "2026-12-18T00:00:00.000Z" });
       }),
     unsettle: (threadId: ThreadId) =>
       Effect.sync(() => {
@@ -290,6 +297,47 @@ describe("assistant keeper", () => {
       assert.strictEqual(outcome._tag === "Some" && outcome.value._tag, "Adopted");
       assert.deepStrictEqual(next.state.steps, ["point"]);
     }),
+  );
+
+  it.effect(
+    "a device (home elsewhere) retires its assistant without deleting it, and can return",
+    () =>
+      Effect.gen(function* () {
+        const kept = {
+          threadRoles: { assistant: "t3-assistant" },
+          mcpThreadProfiles: { "t3-assistant": "assistant" },
+        };
+        // Stops half-way: archived, but the pointer save fails.
+        const stopped = fakeServer({
+          settings: { assistant: { enabled: true, home: "env-server" }, ...kept },
+          threads: { "t3-assistant": top() },
+          pointerFails: true,
+        });
+        assert.strictEqual((yield* stopped.run)._tag, "None");
+        assert.deepStrictEqual(stopped.state.steps, ["archive t3-assistant"]);
+        // The next run only clears the pointer; the thread stays (archived), never deleted.
+        const device = fakeServer({
+          settings: { assistant: { enabled: true, home: "env-server" }, ...kept },
+          threads: Object.fromEntries(stopped.state.threads),
+        });
+        const retired = yield* device.run;
+        assert.strictEqual(retired._tag === "Some" && retired.value._tag, "Retired");
+        assert.deepStrictEqual(device.state.steps, ["point"]);
+        assert.strictEqual(device.state.settings.threadRoles.assistant, null);
+        assert.isNotNull(device.state.threads.get("t3-assistant")?.archivedAt);
+        // Runs again: nothing made, adopted or archived (an empty device, too).
+        const again = yield* device.run;
+        assert.strictEqual(again._tag === "Some" && again.value._tag, "Elsewhere");
+        assert.deepStrictEqual(device.state.steps, ["point"]);
+        // Named the home again: the same thread comes back, unarchived.
+        device.state.settings = {
+          ...device.state.settings,
+          assistant: { enabled: true, home: "env-self" },
+        };
+        const back = yield* device.run;
+        assert.strictEqual(back._tag === "Some" && back.value._tag, "Unarchived");
+        assert.deepStrictEqual(device.state.steps, ["point", "unarchive t3-assistant", "point"]);
+      }),
   );
 
   it.effect("while on, only the keeper moves or clears the pointer; off, a person may", () =>
