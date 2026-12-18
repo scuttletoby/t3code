@@ -594,56 +594,71 @@ function runScripts(workflow) {
   return scripts;
 }
 
-// The check job's first step on a title or body edit: it checks out only the default branch
-// (sparse) and runs the default branch's fork-checks-ran.py --copy, which needs a token with
-// actions: read for the run and job lists. It is the one place the token may appear, so it is
-// pinned whole: any change to it leaves it in the text below, where its token and checkout fail.
-const COPY_STEP = [
-  "      - name: Copy the newest real check (a title or body edit)",
-  "        if: ${{ env.ONLY_COPY == 'true' }}",
-  "        timeout-minutes: 10",
-  "        env:",
-  "          DEFAULT_SHA: ${{ github.sha }}",
-  "          HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
-  "          PR_NUMBER: ${{ github.event.pull_request.number }}",
-  "          GITHUB_TOKEN: ${{ github.token }}",
-  "        run: |",
-  "          set -euo pipefail",
-  "          git init -q",
-  '          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"',
-  '          git fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$DEFAULT_SHA"',
-  "          git sparse-checkout set --no-cone /.github/scripts/ /.github/fork-actions-policies.json",
-  '          git checkout -q --detach "$DEFAULT_SHA"',
-  "          python3 -I .github/scripts/fork-checks-ran.py --copy",
-].join("\n");
+// Since owner 12-18 the check job checks no pull request: on pull_request_target only outside_pr runs, and it checks
+// nothing out, gets no token and fails. Every other job skips on that event (its if: ends with SKIPS_PR) and runs only
+// when Fork tests daily calls the file on main (workflow_call: the caller's schedule or dispatch event and main's sha),
+// so its token and its checkout of github.sha never meet pull request code. fork-contracts.test.py (checks-daily)
+// evaluates the if: expressions; this pins the text.
+const SKIPS_PR = "&& (github.event_name != 'pull_request_target') }}";
+const OUTSIDE_RUN = [
+  'echo "::error::outside PR: not tested here; a maintainer must review"',
+  "exit 1",
+];
 // Why a workflow may run pull request code or hand it a token; empty when it cannot.
 function prCodeProblems(workflow) {
   const problems = [];
   const expect = (ok, why) => ok || problems.push(why);
-  const stripped = workflow.replace(/^\s*#.*$/gm, "");
-  expect(stripped.split(COPY_STEP).length <= 2, "the copy step is there more than once");
-  // Only the whole step: the next line that is not blank must start a new step or job (indent 6 or
-  // less), or a line added to its run block would be stripped with it.
-  const at = stripped.indexOf(COPY_STEP);
-  const after = at < 0 ? "" : stripped.slice(at + COPY_STEP.length);
-  const whole = at >= 0 && /^\n(?:[ \t]*\n)*(?: {0,6}\S|$)/.test(after);
-  const code = whole ? stripped.slice(0, at) + after : stripped;
-  expect(/^on:\n {2}pull_request_target:/m.test(code), "not triggered by pull_request_target");
+  const code = workflow.replace(/^\s*#.*$/gm, "");
   expect(!/^\s+pull_request:/m.test(code), "triggered by pull_request");
-  // The only checkout is of the default branch (`github.sha` under pull_request_target).
-  const banned = /actions\/checkout|\bref:|secrets\.|GITHUB_TOKEN|github\.token/.exec(code);
+  const at = code.search(/^jobs:\n/m);
+  const jobs =
+    at < 0
+      ? []
+      : code
+          .slice(at)
+          .split(/^ {2}(?=[\w-]+:\n)/m)
+          .slice(1);
+  expect(
+    jobs.some((job) => job.startsWith("outside_pr:")),
+    "no outside_pr job",
+  );
+  for (const job of jobs) {
+    const name = job.match(/^([\w-]+):/)[1];
+    if (name === "outside_pr") {
+      expect(/^ {4}permissions: \{\}$/m.test(job), "outside_pr gets a token's permissions");
+      expect(
+        !/token|GITHUB_TOKEN|secrets\.|\benv:/.test(job),
+        "outside_pr reaches a token or an env",
+      );
+      const lines = runScripts(job).flatMap((script) =>
+        script.split("\n").map((line) => line.trim()),
+      );
+      expect(
+        lines.filter(Boolean).join("\n") === OUTSIDE_RUN.join("\n"),
+        `outside_pr runs ${lines.filter(Boolean).join("; ")}`,
+      );
+    } else {
+      expect(
+        (job.match(/^ {4}if: (.*)$/m)?.[1] ?? "").endsWith(SKIPS_PR),
+        `${name} runs on pull_request_target`,
+      );
+    }
+  }
+  const banned = /actions\/checkout|\bref:|secrets\./.exec(code);
   expect(!banned, `uses ${banned?.[0]}`);
+  // The only checkout is of the commit the run checks: github.sha, main's tip when Fork tests daily calls it.
   const checkouts = code.match(/git (checkout|switch|worktree|reset|read-tree)\b.*/g) ?? [];
   expect(
-    checkouts.length === 1 && checkouts[0] === 'git checkout -q --detach "$DEFAULT_SHA"',
+    checkouts.length === 1 && checkouts[0] === 'git checkout -q --detach "$HEAD_SHA"',
     `checks out ${checkouts.join(", ")}`,
   );
-  const defaultShas = code.match(/DEFAULT_SHA:.*/g) ?? [];
-  expect(
-    defaultShas.length > 0 &&
-      defaultShas.every((line) => line === "DEFAULT_SHA: ${{ github.sha }}"),
-    "DEFAULT_SHA is not github.sha",
-  );
+  for (const key of ["DEFAULT_SHA", "HEAD_SHA"]) {
+    const lines = code.match(new RegExp(`${key}:.*`, "g")) ?? [];
+    expect(
+      lines.length > 0 && lines.every((line) => line === `${key}: \${{ github.sha }}`),
+      `${key} is not github.sha`,
+    );
+  }
   // Event values reach the shell only through env, never pasted into a script.
   for (const script of runScripts(code)) {
     expect(
@@ -658,7 +673,7 @@ function prCodeProblems(workflow) {
   return problems;
 }
 
-test("the workflow runs the default branch's copy and never runs pull request code", () => {
+test("no pull request runs the check job, and the workflow never runs pull request code or hands it a token", () => {
   assert.deepEqual(prCodeProblems(fs.readFileSync(WORKFLOW, "utf8")), []);
 });
 
@@ -692,10 +707,10 @@ test("runScripts reads one-line runs and whole run blocks", () => {
 
 test("a workflow that pastes PR values into a script or reaches a token fails the check", () => {
   const workflow = fs.readFileSync(WORKFLOW, "utf8");
-  assert.ok(workflow.includes(COPY_STEP), "the copy step is pinned as it is in the workflow");
   // The checkout step's `run: |` block: a line after its first, where a one-line check misses it.
   const block = /^ +run: \|\n( +)(\S.*)\n/m;
   assert.match(workflow, block);
+  const outsideStep = /^( {6}- name: Refuse an outside pull request\n)/m;
   const mutants = {
     "a PR title inside a run block": workflow.replace(
       block,
@@ -705,24 +720,39 @@ test("a workflow that pastes PR values into a script or reaches a token fails th
       block,
       (all, indent) => `${all}${indent}true\n\n${indent}git log -1 \${{ github.head_ref }}\n`,
     ),
-    "github.token in an env": workflow.replace(
-      /^( +)env:\n/m,
-      (line, indent) => `${line}${indent}  GH_TOKEN: \${{ github.token }}\n`,
+    "github.token for outside_pr": workflow.replace(
+      outsideStep,
+      "$1        env:\n          GH_TOKEN: ${{ github.token }}\n",
+    ),
+    "permissions for outside_pr": workflow.replace(
+      /^( {2}outside_pr:\n(?: {4}.*\n)*? {4})permissions: \{\}$/m,
+      "$1permissions:\n      contents: read",
+    ),
+    "outside_pr running something": workflow.replace(
+      /^( {10})exit 1$/m,
+      "$1bash .github/scripts/fork-schema-check.cjs\n$1exit 1",
     ),
     "GITHUB_TOKEN in an env": workflow.replace(
       /^( +)env:\n/m,
       (line, indent) => `${line}${indent}  T: \${{ secrets.GITHUB_TOKEN }}\n`,
     ),
     "a pull_request trigger": workflow.replace(/^on:\n/m, "on:\n  pull_request:\n"),
-    "the copy step checking out the head": workflow.replace(
-      /^( {10}git checkout -q --detach )"\$DEFAULT_SHA"\n( {10}python3 -I .*--copy)$/m,
-      '$1"$HEAD_SHA"\n$2',
+    "the check job on pull requests": workflow.replace(
+      /^( {2}no_schema_changes:\n(?: {4}.*\n)*? {4}if: .*) && \(github\.event_name != 'pull_request_target'\) \}\}$/m,
+      "$1 }}",
     ),
-    "the copy step running something else too": workflow.replace(
-      /^( {10}python3 -I .*--copy)$/m,
-      "$1\n          node .github/scripts/fork-schema-check.cjs x y",
+    "a new job without the skip": workflow.replace(
+      /^( {2}outside_pr:\n)/m,
+      "  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n\n$1",
     ),
-    "a second copy of the copy step": workflow.replace(COPY_STEP, `${COPY_STEP}\n\n${COPY_STEP}`),
+    "the pull request's head checked out": workflow.replace(
+      /^( {10}HEAD_SHA: )\$\{\{ github\.sha \}\}$/m,
+      "$1${{ github.event.pull_request.head.sha }}",
+    ),
+    "a second checkout": workflow.replace(
+      /^( {10})(git checkout -q --detach "\$HEAD_SHA")$/m,
+      "$1$2\n$1git checkout -q FETCH_HEAD",
+    ),
     // `run:` alone, the script on the next line.
     "an expression in a run value that starts on the next line": workflow.replace(
       /^( +)run: (node --test .*)$/m,
@@ -784,26 +814,43 @@ function scratchRepo() {
   return { dir, env, git, commit, check };
 }
 
-// The workflow's checkout step, run as CI runs it, against `origin` (a local repository).
-function runCheckoutStep(origin, shas) {
+// The workflow's range step (it checks out the commit the run checks), run as CI runs it, against `origin` (a local
+// repository), with a gh on PATH that answers the previous daily run's commit: PREV.
+function runCheckoutStep(origin, env) {
   const workflow = fs.readFileSync(WORKFLOW, "utf8");
   const block = workflow.match(
-    /^ {6}- name: Check out the default branch and fetch[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n)+)/m,
+    /^ {6}- name: Check out main and find the commits[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n|\n)+)/m,
   );
   assert.ok(block && /git init/.test(block[1]), "the checkout step's run block is found");
   const script = block[1].replace(/^ {10}/gm, "");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-checks-runner-"));
+  const bin = path.join(dir, ".bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "gh"), "#!/bin/sh\nprintf '%s\\n' \"$PREV\"\n", { mode: 0o755 });
+  const output = path.join(dir, ".output");
+  fs.writeFileSync(output, "");
   const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", script], {
     cwd: dir,
     env: {
       ...origin.env,
+      PATH: `${bin}:${process.env.PATH}`,
       GITHUB_SERVER_URL: `file://${path.dirname(origin.dir)}`,
       GITHUB_REPOSITORY: path.basename(origin.dir),
-      ...shas,
+      GITHUB_WORKFLOW_REF: "o/r/.github/workflows/fork-tests-daily.yml@refs/heads/main",
+      GITHUB_OUTPUT: output,
+      RUNNER_TEMP: dir,
+      BRANCH: "main",
+      GH_TOKEN: "x",
+      ...env,
     },
     encoding: "utf8",
   });
-  return { dir, code: result.status, output: result.stdout + result.stderr };
+  return {
+    dir,
+    code: result.status,
+    output: result.stdout + result.stderr,
+    base: /^base=(.*)$/m.exec(fs.readFileSync(output, "utf8"))?.[1],
+  };
 }
 
 /** A gitlink with no .gitmodules, as upstream's tree has under .repos/alchemy-effect/submodules/. */
@@ -1443,28 +1490,24 @@ test("e2e: the workflow's checkout works on a tree with gitlinks and no .gitmodu
   origin.git("config", "uploadpack.allowAnySHA1InWant", "true");
   const runners = [];
   try {
-    origin.commit(BASE_TREE);
-    const main = addGitlink(origin, ".repos/vendor/submodules/dep", "1".repeat(40));
-    const pr = origin.commit({ "apps/server/src/feature/Store.ts": "export const x = 2;\n" });
-    origin.git("checkout", "-q", "--detach", main);
+    const prev = origin.commit(BASE_TREE);
+    addGitlink(origin, ".repos/vendor/submodules/dep", "1".repeat(40));
+    const tip = origin.commit({ "apps/server/src/feature/Store.ts": "export const x = 2;\n" });
 
-    const run = runCheckoutStep(origin, { DEFAULT_SHA: main, BASE_SHA: main, HEAD_SHA: pr });
+    const run = runCheckoutStep(origin, { HEAD_SHA: tip, PREV: prev });
     runners.push(run.dir);
     assert.equal(run.code, 0, run.output);
     const git = (...args) =>
       execFileSync("git", args, { cwd: run.dir, env: origin.env, encoding: "utf8" }).trim();
-    assert.equal(git("rev-parse", "HEAD"), main, "the default branch is checked out, not the PR");
-    assert.equal(git("cat-file", "-t", pr), "commit", "the PR head is fetched as objects");
+    assert.equal(git("rev-parse", "HEAD"), tip, "the commit the run checks is checked out");
+    assert.equal(run.base, prev, "the range starts at the previous run's commit");
     assert.ok(fs.existsSync(path.join(run.dir, CHECK_FILES[0])));
 
     // Fail closed: a commit the remote does not have stops the job.
-    const missing = runCheckoutStep(origin, {
-      DEFAULT_SHA: main,
-      BASE_SHA: main,
-      HEAD_SHA: "3".repeat(40),
-    });
+    const missing = runCheckoutStep(origin, { HEAD_SHA: "3".repeat(40), PREV: prev });
     runners.push(missing.dir);
     assert.notEqual(missing.code, 0, missing.output);
+    assert.equal(missing.base, undefined);
   } finally {
     for (const dir of [origin.dir, ...runners]) fs.rmSync(dir, { recursive: true, force: true });
   }

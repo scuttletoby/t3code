@@ -4423,18 +4423,28 @@ test("this repository names upstream in one place, its follow config, as a GitHu
   assert.match(named.url, /^https:\/\/github\.com\/[^\s/]+\/[^\s/]+\.git$/);
 });
 
-// fork-checks (pull_request_target, main's copy, full history) counts from upstream; fork-tests'
-// run on the merge commit is shallow (two commits), so it says --no-upstream instead of being
-// refused there. The other run must never say it.
-test("fork-checks counts from upstream and fork-tests' shallow run passes --no-upstream", () => {
+// fork-checks counts from upstream (main's tip with its full history), and only Fork tests daily runs it (owner
+// 12-18: a pull request blocks only on build, the tests of the changed code and the secret scan). Fork tests' runs
+// check out two commits, so they run no seam check at all: no --no-upstream copy of it on a pull request.
+test("only the daily fork-checks run checks fork lines, counted from upstream on main's full history", () => {
   const read = (file) => fs.readFileSync(path.join(REPO_ROOT, ".github/workflows", file), "utf8");
   const runs = (text) => text.split("\n").filter((line) => line.includes("fork-seam-check.cjs "));
-  const checks = runs(read("fork-checks.yml"));
+  const checksFile = read("fork-checks.yml");
+  const checks = runs(checksFile);
   assert.equal(checks.length, 1);
   assert.doesNotMatch(checks[0], /--no-upstream|--upstream/);
-  const tests = runs(read("fork-tests.yml"));
-  assert.equal(tests.length, 1);
-  assert.match(tests[0], /fork-seam-check\.cjs --no-upstream HEAD\^1 HEAD$/);
+  // The range step fetches main's tip without --depth: the count needs the history down to upstream.
+  const tipFetch = checksFile
+    .split("\n")
+    .filter((line) => /fetch .*origin "\$HEAD_SHA"$/.test(line));
+  assert.equal(tipFetch.length, 1);
+  assert.doesNotMatch(tipFetch[0], /--depth/);
+  assert.deepEqual(runs(read("fork-tests.yml")), []);
+  // Fork tests daily calls it.
+  assert.match(
+    read("fork-tests-daily.yml"),
+    /^ {4}uses: \.\/\.github\/workflows\/fork-checks\.yml$/m,
+  );
 });
 
 // A pull request's run judged a "pending" file from the merge-base, where swapping an upstream
