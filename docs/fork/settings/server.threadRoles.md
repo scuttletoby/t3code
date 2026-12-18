@@ -28,7 +28,7 @@ role row, no badge) until the thread is unarchived. **Settings → Fork → Calm
 of the selected environment, each marked when it gives no role now (missing, deleted, archived, a
 sub-agent, or in another project; a missing or deleted thread by its id), with Remove for each.
 The sidebar, this list and the assistant's `t3_thread_roles` read one rule
-(`packages/contracts/src/threadRoles.ts`).
+(`packages/contracts/src/threadRolesRule.ts`).
 
 **Sub-orchestrators** ([#1533](https://github.com/scuttletoby/t3code/issues/1533)).
 `subOrchestrators` (optional) maps a thread to the orchestrator it works under (thread id to

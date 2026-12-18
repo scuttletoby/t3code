@@ -89,6 +89,10 @@ import {
   WaitForSettingsPatch,
 } from "./waitFor.ts";
 
+// Fork modules settings.ts re-exports, so each is in settings.ts's import closure: one that imports a
+// value from an upstream module that itself imports settings.ts (orchestrationV2.ts does, through
+// assets, server, resourceTelemetry and ipc) makes a cycle that crashes at load. Those go in
+// forkContracts.ts.
 export * from "./assistant.ts";
 export * from "./forkAccountThreadRules.ts";
 export * from "./forkArmedSweep.ts";
@@ -102,7 +106,6 @@ export * from "./forkNeedsYouSteps.ts";
 export * from "./forkOwnerQuestionList.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
-export * from "./forkRoleQuestions.ts";
 export * from "./forkSupervisor.ts";
 export * from "./forkWorkPanel.ts";
 export * from "./handoff.ts";

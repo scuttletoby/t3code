@@ -272,7 +272,9 @@ describe("calm home view: shelf counts", () => {
   it("leaves the role rows moved to the top out of their shelf's count", () => {
     const view = layout({ items: shelfItems([plainA, assistant, orchestrator, working], 2) });
     if (view.kind !== "calm") throw new Error("calm expected");
-    expect(view.data.find((item) => item.type === "list-working-shelf")).toMatchObject({ count: 1 });
+    expect(view.data.find((item) => item.type === "list-working-shelf")).toMatchObject({
+      count: 1,
+    });
     expect(keys(view.data)).toEqual([
       threadKey(assistant),
       threadKey(orchestrator),

@@ -247,10 +247,10 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
         Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
         Layer.mock(ThreadImportService.ThreadImportService)({}),
         Layer.merge(
-  // The services the tools declare; these tests never move a thread (was ThreadHandoff.testkit.ts).
-  Layer.mock(ThreadHandoff.ThreadHandoff)({}),
-  Layer.mock(HandoffImport.HandoffImport)({}),
-),
+          // The services the tools declare; these tests never move a thread (was ThreadHandoff.testkit.ts).
+          Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+          Layer.mock(HandoffImport.HandoffImport)({}),
+        ),
         Layer.mock(ThreadSearch.ThreadSearch)({}),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
         Layer.mock(SecretRequests.SecretRequests)({}),
