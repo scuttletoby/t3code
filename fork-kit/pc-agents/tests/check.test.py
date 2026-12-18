@@ -459,11 +459,12 @@ class Unit(Case):
         deny = next(x for x in unit.splitlines() if x.startswith('IPAddressDeny=')).split('=', 1)[1].split()
         self.assertEqual(set(deny), set(k.BLOCKED4 + k.BLOCKED6))
         self.assertIn('\nIPAddressAllow=100.101.102.103/32 169.254.211.1/32\nNetworkNamespacePath=/run/netns/pc-agents\n', unit)
-        self.assertIn('\nRequires=pc-agents-network.service\n', unit)   # systemd opens the namespace at the start
+        self.assertIn('\nWants=pc-agents-network.service\n', unit)   # systemd opens the namespace at the start
         self.assertIn('\nExecStartPre=+/usr/bin/nsenter --net=/proc/1/ns/net -- /opt/pc-agents/current/sbin/pc-agents '
                       'load-firewall\n', unit)
-        self.assertIn('\nExecStart=/opt/pc-agents/current/sbin/pc-agents load-firewall\n',
-                      files['/etc/systemd/system/pc-agents-network.service'][0])
+        network = files['/etc/systemd/system/pc-agents-network.service'][0]
+        self.assertIn('\nExecStart=/opt/pc-agents/current/sbin/pc-agents load-firewall\n', network)
+        self.assertNotIn('RemainAfterExit', network)   # inactive once done: every start and restart of T3 runs it again
         self.assertIn('\nStartLimitBurst=5\n', unit)
         self.assertIn('\nRestartPreventExitStatus=77\n', unit)   # a policy T3 cannot apply is not retried
         self.assertIn('\nSuccessExitStatus=130\n', unit)   # T3's exit on SIGTERM: a stop is not a failure
@@ -503,6 +504,9 @@ class Unit(Case):
         nft = k.render(k.config())['/etc/pc-agents/firewall.nft'][0]
         self.assertLess(nft.index('iifname "pca-host" ip daddr { 10.1.0.0/16 } accept'), nft.index('iifname "pca-host" ip daddr { 0.0.0.0/8'))
         self.assertIn('ip saddr { 100.101.102.103/32, 10.1.0.0/16 } tcp dport 3800 accept', nft)
+        self.machine({**CONFIG, 'allow': ['100.64.0.0/10']})   # a peer inside an allowed net: nft refuses overlaps
+        nft = k.render(k.config())['/etc/pc-agents/firewall.nft'][0]
+        self.assertIn('ip saddr { 100.64.0.0/10 } tcp dport 3800 accept', nft)
         for bad in ('80-90', '5000-4000', '4100', '4100-70000', ' 4100-4199', 4100):
             with self.subTest(devPorts=bad):
                 self.machine({**CONFIG, 'devPorts': bad})
@@ -534,6 +538,18 @@ class Unit(Case):
                 self.assertEqual(code, 1, out)
                 self.assertIn('FAIL  ' + wall, out)
 
+    def test_network_notes(self):
+        """An agent with no network fails no wall (offline is no hole), but the check says why it may have none:
+        no link out, or another forward chain that drops by default (rootful Docker, ufw, another WSL distro's)."""
+        self.walled()
+        self.assertNotIn('(note:', self.check()[1])
+        self.write('/proc/sys/net/ipv4/ip_forward', '0\n')
+        self.write('/log/nft-loaded', self.read('/log/nft-loaded') + 'table ip filter {\n\tchain FORWARD {\n'
+                   '\t\ttype filter hook forward priority filter; policy drop;\n\t}\n}\n')
+        out = self.check()[1]
+        self.assertIn('no link out (pca-host gone or IPv4 forwarding off)', out)
+        self.assertIn('a forward chain drops by default (ip filter FORWARD)', out)
+
     def test_config(self):
         # The kit passes these; T3 itself tells a complete object from a partial one and does not start on a partial.
         ok = {'agentSlots': {'maxPerMachine': 2}, 'providerInstances.codex-work': {'driver': 'codex'},
@@ -542,7 +558,7 @@ class Unit(Case):
         bad = {'providerInstances.codex-work.enabled': True, 'agentSlots.a.b': {'x': 1}, 'linkedEnvironmentsEnabled': False,
                'linkedEnvironmentsEnabled.x': 1, 'Agent': 1, 'a..b': 1}
         self.assertEqual([p for p, v in bad.items() if not k.locked_problem(p, v)], [])
-        for section in ({**CONFIG, 'organization': '   '}, {**CONFIG, 'peers': []},
+        for section in ({**CONFIG, 'organization': '   '}, {**CONFIG, 'peers': []}, {**CONFIG, 'peers': ['fd7a::1']},
                         {key: v for key, v in CONFIG.items() if key != 'peers'}):
             with self.subTest(section=section):
                 self.machine(section)

@@ -618,6 +618,34 @@ class Setup(Case):
         self.assertEqual(self.setup_run()[0], 0)
         self.assertEqual(self.log('usermod'), [])   # once
 
+    def test_namespace_made_once_and_never_the_hosts(self):
+        """load-firewall makes the agent's namespace, its veth and route, and IPv4 forwarding; a rerun keeps a live
+        one (T3 is not restarted for it); a namespace file that is the host's own is made again, so the veth and the
+        default route never go to the host's namespace (#2132)."""
+        self.ready()
+        ip = self.log('ip')
+        for line in ('netns add pc-agents', 'link add pca-host type veth peer name pca-agent netns pc-agents',
+                     '-n pc-agents route replace default via 169.254.211.1'):
+            self.assertIn(line, ip)
+        self.assertEqual(self.read('/proc/sys/net/ipv4/ip_forward'), '1\n')
+        ns = os.stat(self.path('/run/netns/pc-agents')).st_ino
+        os.unlink(self.path('/log/ip'))
+        os.unlink(self.path('/log/systemctl'))
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertNotIn('netns add pc-agents', self.log('ip'))
+        self.assertEqual(os.stat(self.path('/run/netns/pc-agents')).st_ino, ns)
+        self.assertNotIn('restart t3code-agents.service', self.log())
+        os.unlink(self.path('/run/netns/pc-agents'))   # `ip netns attach pc-agents 1`: the host's own namespace
+        os.link(self.path('/proc/1/ns/net'), self.path('/run/netns/pc-agents'))
+        os.unlink(self.path('/log/ip'))
+        code, out = self.setup_run()
+        self.assertEqual(code, 0, out)
+        ip = self.log('ip')
+        self.assertLess(ip.index('netns delete pc-agents'), ip.index('netns add pc-agents'))
+        self.assertLess(ip.index('netns add pc-agents'), ip.index('link add pca-host type veth peer name pca-agent netns pc-agents'))
+        self.assertNotEqual(os.stat(self.path('/run/netns/pc-agents')).st_ino, os.stat(self.path('/proc/1/ns/net')).st_ino)
+        self.assertIn('restart t3code-agents.service', self.log())   # T3 was in the old one
+
 
 class RestartPending(Case):
     """The restart wall with setup: a T3 that started before setup's last change fails `check`."""
@@ -813,7 +841,7 @@ UNIT = '/etc/systemd/system/t3code-agents.service'
 # #1047 changed it on purpose by EXIT_130 alone (exit 130: success, and restarted unless systemd stopped it): the unit without those lines is still the one before (OLD_UNIT_SHA).
 # #1771 changed it on purpose by NO_DRIVES alone: /mnt is an empty tmpfs, no longer in InaccessiblePaths= (OLD_HIDDEN).
 # #2132 changed it on purpose by fake_distro.OWN_NETNS alone: T3 in the agent's own network namespace (BEFORE_NETNS_SHA without it).
-DEFAULT_UNIT_SHA = 'f108d9950c73be914eaedc17bfabc29ba07b7a67c1a24098a878f0ca2340ab7d'
+DEFAULT_UNIT_SHA = '7267a7ee8cf9e8fdc46cf4731a5021f73fcb3cd93e5aec725849542b44bf515d'
 BEFORE_NETNS_SHA = '939a76f64472a4d4985c6ada223d047b2afdf1e5aa171fd340eb6b2fd3be1fd1'
 OLD_UNIT_SHA = '11263b1dddb775e704fec1371ee56b99965581a35cfee361c3e02f8e8e98142a'
 EXIT_130 = ("# 130: T3's own exit on SIGTERM (a stop), not a failure (#1047); restarted all the same when the SIGTERM "

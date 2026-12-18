@@ -177,17 +177,18 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
     'usr/sbin/nft': 'R="${0%/usr/sbin/nft}"\ncase "$1" in -f) cp "$R$2" "$R/log/nft-loaded";;\n'
                     'list) cat "$R/log/nft-loaded" 2>/dev/null || exit 1;; esac\n',
     # ip (iproute2), what the kit runs of it: a namespace is a file /run/netns/NAME (`netns add` refuses one that is
-    # there), the veth pair is /log/ip-veth (gone with its namespace); the rest succeeds. /log/ip-fail: it fails.
+    # there), the veth pair is /log/ip-veth and /sys/class/net/pca-host (gone with its namespace); the rest succeeds.
+    # /log/ip-fail: it fails.
     'usr/bin/ip': 'R="${0%/usr/bin/ip}"; echo "$*" >>"$R/log/ip"\n'
                   '[ -e "$R/log/ip-fail" ] && { echo "ip: failed (test)" >&2; exit 1; }\n'
                   'n=; [ "$1" = -n ] && { n=$2; shift 2; }\n'
                   'case "$n $1 $2" in\n'
                   '" netns add") [ -e "$R/run/netns/$3" ] && { echo "Cannot create namespace file: File exists" >&2; '
                   'exit 1; }; mkdir -p "$R/run/netns"; : >"$R/run/netns/$3";;\n'
-                  '" netns delete") rm -f "$R/run/netns/$3" "$R/log/ip-veth";;\n'
-                  '" link add") : >"$R/log/ip-veth";;\n'
+                  '" netns delete") rm -f "$R/run/netns/$3" "$R/log/ip-veth" "$R/sys/class/net/pca-host";;\n'
+                  '" link add") : >"$R/log/ip-veth"; mkdir -p "$R/sys/class/net"; : >"$R/sys/class/net/pca-host";;\n'
                   '" link delete") [ -e "$R/log/ip-veth" ] || { echo "Cannot find device" >&2; exit 1; }; '
-                  'rm -f "$R/log/ip-veth";;\n'
+                  'rm -f "$R/log/ip-veth" "$R/sys/class/net/pca-host";;\n'
                   '*) [ -z "$n" ] || [ -e "$R/run/netns/$n" ] || { echo "Cannot open network namespace" >&2; exit 1; }\n'
                   '   [ "$1 $2 $3" != "link show pca-agent" ] || [ -e "$R/log/ip-veth" ] || '
                   '{ echo "Device does not exist" >&2; exit 1; };;\n'
@@ -198,8 +199,10 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
 }
 # T3's unit lines #2132 changed (T3 in the agent's own network namespace), as (now, before) for CONFIG and LINUX_CONFIG
 OWN_NETNS = (  # (#2132's line, the line before it)
-    ('# the agent\'s network namespace (NetworkNamespacePath= below) must be there before systemd starts the unit\n'
-     'Requires=pc-agents-network.service\nAfter=network-online.target pc-agents-network.service\n',
+    ('# the agent\'s network namespace (NetworkNamespacePath= below) must be there before systemd starts the unit: NETWORK\n'
+     '# makes it before every start, restarts too. Wants=, not Requires=: a NETWORK that failed fails this start only where\n'
+     '# the namespace is missing (systemd cannot join it), and Restart= below tries again, NETWORK first\n'
+     'Wants=pc-agents-network.service\nAfter=network-online.target pc-agents-network.service\n',
      'After=network-online.target\n'),
     ('# in the host\'s network namespace (where the firewall, the routes and the other units are), not the agent\'s\n', ''),
     ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''), ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''),
@@ -277,9 +280,12 @@ class Case(unittest.TestCase):
         files['proc/sys/kernel/random/boot_id'] = '0f8e4f9c-1b6a-4d2e-9a57-3c1d2e4f5a6b\n'
         files['log/'] = files['opt/'] = files['etc/systemd/system/'] = ''   # as in a fresh Ubuntu
         files['log/packages/nftables'] = 'install ok installed'   # and no libatomic1 or unzip, as in a fresh Ubuntu
+        files['log/packages/iproute2'] = 'install ok installed'
         files.update({rel: {'text': '#!/bin/sh\n' + text, 'mode': '755'} for rel, text in TOOLS.items()})
         for rel, value in files.items():
             self.write('/' + rel, value)
+        os.unlink(self.path('/proc/self/ns/net'))   # the fleet walls' fixture's: here the host's, where setup runs
+        os.link(self.path('/proc/1/ns/net'), self.path('/proc/self/ns/net'))
         os.symlink('../run/systemd/resolve/stub-resolv.conf' if linux else '/mnt/wsl/resolv.conf',
                    self.path('/etc/resolv.conf'))
         os.symlink(shutil.which('openssl'), self.path('/usr/bin/openssl'))   # the attestation check's

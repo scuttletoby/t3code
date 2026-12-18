@@ -966,8 +966,9 @@ def own_walls(c, before_enable=False):
         f'{k.sha(k.render(c)[k.STATE + "/firewall.nft"][0])}\n{listing}' else \
         f'the loaded {tables} are not the ones from the kit\'s firewall.nft (pc-agents load-firewall)'
     out.append(('firewall', 'the kit\'s agent firewall is what is loaded', fw))
-    out.append(('network', f'T3 runs in the agent\'s own network namespace ({k.NETNS}), not the host\'s',
-                k.network_problem(before_enable)))
+    notes = k.network_notes()
+    out.append(('network', f'T3 runs in the agent\'s own network namespace ({k.NETNS}), not the host\'s' +
+                (' (note: ' + '; '.join(notes) + ')' if notes else ''), k.network_problem(before_enable)))
     gateway = None
     try:
         with open(k.ROOT + '/proc/net/route', encoding='utf-8') as f:

@@ -330,7 +330,7 @@ class OldMachineFile(Case):
 # (#1027 item 3): with no setting (or "gpu": false) it stays byte for byte this one.
 # #1047 changed it on purpose by the exit 130 lines alone (setup.test.py EXIT_130): without them, OLD_LINUX_UNIT_SHA.
 # #2132 changed it on purpose by fake_distro.OWN_NETNS alone: without them, BEFORE_NETNS_LINUX_SHA.
-LINUX_UNIT_SHA = '7d48f2bd44798a96e953750482f6f2162b351c352cf60625ddb7c4c0f113f2fb'
+LINUX_UNIT_SHA = '12ea72ea22a49fc3aa35cf1f996b7055280f1cc369061b206363add6ff7e5af3'
 BEFORE_NETNS_LINUX_SHA = '537093869000c3344819ea49606b0dbc36c28e8ebc4553d6ed4d4318ffb790f3'
 OLD_LINUX_UNIT_SHA = '6cb2a94d01fbb9b59c0b4c614c297a18591e6b236e4e8ee74a9f27e821519141'
 EXIT_130 = ("# 130: T3's own exit on SIGTERM (a stop), not a failure (#1047); restarted all the same when the SIGTERM "
