@@ -52,7 +52,7 @@ import {
   type SlotObserveInput,
   slicePath,
 } from "./SlotObserver.ts";
-import { denyAccess } from "../testUtils/forkFileAccess.ts";
+import { withAccessDenied } from "../testUtils/forkFileAccess.ts";
 
 const MAIN = ProviderInstanceId.make("codex");
 const MB = 1024 * 1024;
@@ -1962,13 +1962,15 @@ describe("SlotGate enforce mode", () => {
       yield* fs.makeDirectory(stateDir, { recursive: true });
       const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(5000) } });
       yield* fs.writeFileString(file, kept);
-      const restore = denyAccess(file, "read");
       // The read fails (EACCES): start costs, learned in memory only...
-      const [next, shown] = yield* afterTwoRuns(1000, peaksFileIn(baseDir));
+      const [next, shown] = yield* withAccessDenied(
+        file,
+        "read",
+        afterTwoRuns(1000, peaksFileIn(baseDir)),
+      );
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
       // ...and the twenty runs it holds are still there (on main: replaced by this server's own).
-      restore();
       assert.strictEqual(yield* fs.readFileString(file), kept);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -2060,18 +2062,22 @@ describe("SlotGate enforce mode", () => {
         Effect.gen(function* () {
           yield* warmUp;
           // Read at load; then it can no longer be read (mode changed, EIO).
-          const restore = denyAccess(file, "read");
-          yield* lightRun(world, "l1", 1000);
-          yield* ask(LIGHT_KIND);
-          yield* settle;
-          for (let sample = 0; sample < 3; sample += 1) {
-            yield* TestClock.adjust(Duration.seconds(30));
-            yield* settle;
-          }
-          // The writer met the unreadable file (its save is real I/O, not a scheduler turn).
-          yield* Queue.take(saved);
+          yield* withAccessDenied(
+            file,
+            "read",
+            Effect.gen(function* () {
+              yield* lightRun(world, "l1", 1000);
+              yield* ask(LIGHT_KIND);
+              yield* settle;
+              for (let sample = 0; sample < 3; sample += 1) {
+                yield* TestClock.adjust(Duration.seconds(30));
+                yield* settle;
+              }
+              // The writer met the unreadable file (its save is real I/O, not a scheduler turn).
+              yield* Queue.take(saved);
+            }),
+          );
           // Readable again: memory only still, so nothing is written over.
-          restore();
           yield* TestClock.adjust(Duration.seconds(30));
           yield* settle;
         }),

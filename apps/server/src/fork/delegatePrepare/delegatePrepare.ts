@@ -225,13 +225,19 @@ const lastLines = (text: string): string =>
 // oxlint-disable-next-line t3code/no-global-process-runtime -- A plain node script, no Effect runtime.
 const WINDOWS = NodeOS.platform() === "win32";
 
+const POSIX_SAFE = /^[\w./@%+=:,-]+$/;
+const WINDOWS_SAFE = /^[\w./@+:-]+$/;
+const WINDOWS_META = /([()\][!^"`<>&|;,=*? \t])/g;
+
 /**
- * Quoting for the shell the commands run in, for the `{files}` list: `sh`, or `cmd.exe` on Windows,
- * which knows only double quotes (no file name there holds one).
+ * Quoting for `{files}` in `sh` or Windows `cmd.exe`: caret-escaping outer quotes/metachars keeps
+ * `.exe` and `.cmd` args intact (including `,`, `=`, `;`), and `%%cd:~0,0%` prevents `%VAR%` expansion.
  */
 export const shellQuote = (value: string, windows = WINDOWS): string => {
-  if (/^[\w./@%+=:,-]+$/.test(value)) return value;
-  return windows ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
+  if ((windows ? WINDOWS_SAFE : POSIX_SAFE).test(value)) return value;
+  if (!windows) return `'${value.replaceAll("'", "'\\''")}'`;
+  const quoted = `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`;
+  return quoted.replace(WINDOWS_META, "^$1").replaceAll("%", "%%cd:~0,0%");
 };
 
 /** A touched file as the baseline command gets it: never read as an option (`-x` -> `./-x`). */
@@ -282,11 +288,12 @@ function runCommand(
           if (child.exitCode !== null || child.signalCode !== null) return;
           // Killing cmd.exe alone leaves what it started running: /T ends those too.
           const system = NodePath.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
-          NodeChildProcess.spawnSync(
+          const kill = NodeChildProcess.spawnSync(
             NodePath.join(system, "taskkill.exe"),
             ["/pid", String(child.pid), "/T", "/F"],
             { stdio: "ignore", windowsHide: true },
           );
+          if (kill.error !== undefined || kill.status !== 0) child.kill("SIGKILL");
         } else process.kill(-child.pid, "SIGKILL");
       } catch {
         // Already gone.

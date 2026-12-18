@@ -15,7 +15,7 @@ import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as HoldWorkConnect from "./holdWorkConnect.ts";
-import { denyAccess, withAccessDenied } from "../testUtils/forkFileAccess.ts";
+import { withAccessDenied } from "../testUtils/forkFileAccess.ts";
 
 const ORIGIN = "http://127.0.0.1:1";
 
@@ -233,10 +233,9 @@ describe("holdWorkConnect held-copy marker", () => {
           const marker = markerIn(baseDir);
           // What a start stopped right after creating the file leaves behind.
           yield* fs.writeFileString(marker, "");
-          const restore = readable ? () => {} : denyAccess(marker, "read");
-          const again = yield* buildOn(baseDir, true);
+          const build = buildOn(baseDir, true);
+          const again = yield* readable ? build : withAccessDenied(marker, "read", build);
           expect(again.markerAtBuild).toEqual([true]);
-          restore();
           expect(yield* fs.readFileString(marker)).toBe("");
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -308,14 +307,14 @@ describe("holdWorkConnect CLI refusal on a held copy's home", () => {
       else if (home.marker === "dangling") yield* fs.symlink(`${baseDir}/gone`, marker);
       else if (home.marker !== undefined) {
         yield* fs.writeFileString(marker, home.marker === "empty" ? "" : "{not json");
-        if (home.marker === "unreadable") denyAccess(marker, "read");
       }
-      const restore = home.unsearchable ? denyAccess(baseDir, "search") : () => {};
-      const exit = yield* HoldWorkConnect.refuseCliOnHeldCopy({
+      let check = HoldWorkConnect.refuseCliOnHeldCopy({
         baseDir,
         serverRuntimeStatePath,
       }).pipe(Effect.exit);
-      restore();
+      if (home.unsearchable) check = withAccessDenied(baseDir, "search", check);
+      if (home.marker === "unreadable") check = withAccessDenied(marker, "read", check);
+      const exit = yield* check;
       return { marker, exit };
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
   const running = {
