@@ -1,0 +1,12 @@
+# gardener kit: written by gardener-install. Do not edit: run the installer again.
+[Unit]
+Description=fork-align tick: repositories and this machine against the fork's latest release (fork-kit/gardener)
+ConditionPathExists=/usr/local/libexec/gardener/current/bin/fork-align
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/gardener/current/bin/fork-align tick
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+UMask=0077
