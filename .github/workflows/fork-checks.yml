@@ -140,9 +140,9 @@ jobs:
       # The fork's add-ons live in their own files and layers, so these upstream files stay exactly
       # upstream's (upstream's own changes reach main through fork-follow's rebase, not a PR). Runs
       # even when the schema step refused, so a run shows both reasons. The approvals
-      # (.github/fork-upstream-files-approvals.json) name pull requests, and a daily run has none: an approved edit
-      # merged since the last green run shows here, and every next run until the edit is undone or the file leaves
-      # the list (the range does not move past a red run).
+      # (.github/fork-upstream-files-approvals.json) name pull requests: the daily run applies the entries of the
+      # pull requests merged in its range (each commit's "(#N)" subject; no API call), so an approved edit stays
+      # green and any other edit of that file in the range fails it.
       - name: Refuse changes to upstream files the fork leaves alone
         if: ${{ !cancelled() && steps.range.outputs.base != '' }}
         timeout-minutes: 5

@@ -373,7 +373,8 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
       approved.output.includes(`${file}: changed, approved for this pull request by https://`),
       approved.output,
     );
-    // Another pull request, a run without an event (a machine), and no config ref stay refused.
+    // Another pull request, a run without an event (its commit "pr" names no pull request), and no
+    // config ref stay refused.
     assert.equal(repo.check(base, head, undefined, { configRef: main, pr: 8 }).code, 1);
     assert.equal(repo.check(base, head, undefined, { configRef: main }).code, 1);
     assert.equal(repo.check(base, head, undefined, { pr: 7 }).code, 1);
@@ -416,6 +417,39 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
         /fork-upstream-files-approvals\.json at \w+ cannot be read/,
         text,
       );
+    }
+  } finally {
+    repo.done();
+  }
+});
+
+test("e2e: the daily run (no pull request) passes an approved edit merged in its range; an unapproved one fails it", () => {
+  const { subjectPullRequest } = require(SCRIPT);
+  assert.equal(subjectPullRequest("feat: a (#881) (#1993)"), 1993);
+  assert.equal(subjectPullRequest("Merge pull request #12 from o/b"), 12);
+  assert.equal(subjectPullRequest("fix: no number"), undefined);
+  const repo = scratchRepo();
+  try {
+    const file = LISTED[0];
+    const approval = JSON.stringify({
+      approvals: [{ pr: 7, files: [file], decision: "https://example.invalid/decision" }],
+    });
+    const base = repo.commit(UPSTREAM_TREE, "upstream");
+    repo.commit({ [APPROVALS]: approval }, "approve the edit (#6)");
+    const approvedEdit = repo.commit({ [file]: `${UPSTREAM_TREE[file]}// fork\n` }, "edit it (#7)");
+    const green = repo.check(base, approvedEdit, undefined, { configRef: approvedEdit });
+    assert.equal(green.code, 0, green.output);
+    assert.ok(green.output.includes(`${file}: changed, approved for #7 by https://`), green.output);
+    // Another pull request's edit of the same file in the range, or a commit without one, fails it.
+    for (const subject of ["edit it again (#8)", "edit it directly"]) {
+      repo.git("checkout", "-q", "--detach", approvedEdit);
+      const red = repo.commit(
+        { [file]: `${UPSTREAM_TREE[file]}// fork\n// ${subject}\n` },
+        subject,
+      );
+      const result = repo.check(base, red, undefined, { configRef: red });
+      assert.equal(result.code, 1, `${subject}: ${result.output}`);
+      assert.ok(result.output.includes(`- ${file}: this branch changes it`), result.output);
     }
   } finally {
     repo.done();
