@@ -69,6 +69,7 @@ import * as Semaphore from "effect/Semaphore";
 import { rowsFor } from "../fork/supervise/dryRun.ts";
 import { resolveTarget } from "../pullRequest/pullRequestTarget.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { normalizeThreadPullRequestKey } from "../sourceControl/threadPullRequests.ts";
 import type { SlotGate, SlotGrant } from "../slots/SlotGate.ts";
 import type { WaitDelivery, WaitDeliveryResult } from "./WaitDelivery.ts";
 import {
@@ -427,7 +428,11 @@ const readPrUrl = Effect.fn("WaitService.readPrUrl")(function* (input: WaitForIn
   if (pr.number !== undefined && pr.number !== number) {
     return { ok: false as const, message: `The URL names #${number}, not #${pr.number}.` };
   }
-  if (pr.repository !== undefined && pr.repository.toLowerCase() !== repository.toLowerCase()) {
+  const named =
+    pr.repository === undefined
+      ? repository
+      : normalizeThreadPullRequestKey({ host, repository: pr.repository, number }).repository;
+  if (named !== repository) {
     return { ok: false as const, message: `The URL names ${repository}, not ${pr.repository}.` };
   }
   const { url: _url, ...rest } = pr;

@@ -18,6 +18,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { type PullRequestTargetError, resolveTarget } from "../pullRequest/pullRequestTarget.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import { normalizeThreadPullRequestKey } from "../sourceControl/threadPullRequests.ts";
 import type { WaitJudge } from "./WaitJudges.ts";
 
 /** A pull request's seen head is forgotten when no wait has read it for this long. */
@@ -180,16 +181,15 @@ export const makePrJudge = Effect.fn("WaitPrJudge.make")(function* () {
     if (repository === null) return remoteProblem(NO_REPOSITORY, registering);
     // A wait keeps the host and repository of its first read: a later remote change (a
     // fork's remote flipped to upstream) must not end it from another pull request's number.
-    const target = yield* Effect.result(
-      resolveTarget(
-        {
-          repository,
-          number: spec.number,
-          ...(spec.host === undefined ? {} : { host: spec.host }),
-        },
-        withRemote,
-      ),
-    );
+    // A pinned host (a first read's, or a pull request URL's) is the pull request's key as it
+    // is: building a URL from it would refuse every host without a public URL shape (Azure,
+    // self-hosted), though the pull request service reads by key and routes by host itself.
+    const target =
+      spec.host === undefined
+        ? yield* Effect.result(resolveTarget({ repository, number: spec.number }, withRemote))
+        : Result.succeed(
+            normalizeThreadPullRequestKey({ host: spec.host, repository, number: spec.number }),
+          );
     if (Result.isFailure(target)) return targetProblem(target.failure, registering);
     const ref: PullRequestRef = {
       projectId: context.projectId,

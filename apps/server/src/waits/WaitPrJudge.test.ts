@@ -475,8 +475,7 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         const service = yield* makeService(filePath, yield* makePrJudge());
 
         // Without a repository, or naming one no project of T3 has as its remote, the host is
-        // unknown. The refusal never says "pass url" or "pass host" (fields link_pull_request
-        // has, wait_for not), and says what to do instead.
+        // unknown. The refusal points to pr.url, never to "pass host" (a field wait_for has not).
         for (const [input, words] of [
           [prWait({ number: 7 }), "Name the pull request by its URL (pr.url)"],
           [
