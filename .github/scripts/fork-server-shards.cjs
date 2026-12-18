@@ -137,7 +137,7 @@ const DECLARED_READS = {
   // `new URL(scenario.file, import.meta.url)`: each scenario's file is a literal or `${FIXTURES}/...` in SCENARIOS.
   "apps/server/scripts/dev-replay-agent.ts": [
     "apps/server/scripts/dev-replay",
-    "apps/server/src/orchestration-v2/testkit/fixtures",
+    "apps/server/testkit/fixtures",
   ],
 };
 // More spellings than this of one path: only its common start is kept (an open text).

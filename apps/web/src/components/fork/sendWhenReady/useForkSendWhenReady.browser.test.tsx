@@ -7,7 +7,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render } from "../../../../test/render";
-import { resolveThreadSyncPhase } from "../../../threadSync";
+import { resolveThreadSyncPhase } from "@t3tools/client-runtime/state/threads";
 import { type ComposerThreadTarget, useComposerDraftStore } from "../../../composerDraftStore";
 import { ensureClientSettingsHydrated } from "../../../hooks/useSettings";
 import { ComposerBannerStack } from "../../chat/ComposerBannerStack";

@@ -8,7 +8,8 @@
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
-import { useProjects, useThreadShells } from "../../../state/entities";
+import { useProjects } from "../../../state/entities";
+import { useThreadShells } from "../../fork/forkThreadShells";
 import { Button } from "../../ui/button";
 import { Switch } from "../../ui/switch";
 import { useSettingsScope } from "../SettingsScopeContext";

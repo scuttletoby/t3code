@@ -76,6 +76,13 @@ const topLevel = (id: string) => ({
 });
 vi.mock(import("../../../state/entities"), async (original) => ({
   ...(await original()),
+  useProjects: (() => [
+    { environmentId: "env-0", id: "project-game", title: "Game" },
+    { environmentId: "env-0", id: "project-site", title: "Site" },
+  ]) as never,
+}));
+
+vi.mock(import("../../fork/forkThreadShells"), () => ({
   useThreadShells: (() => [
     {
       environmentId: "env-0",
@@ -87,10 +94,6 @@ vi.mock(import("../../../state/entities"), async (original) => ({
       archivedAt: null,
       deletedAt: null,
     },
-  ]) as never,
-  useProjects: (() => [
-    { environmentId: "env-0", id: "project-game", title: "Game" },
-    { environmentId: "env-0", id: "project-site", title: "Site" },
   ]) as never,
 }));
 

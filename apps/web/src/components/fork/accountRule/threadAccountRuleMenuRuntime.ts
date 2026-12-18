@@ -13,7 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { AuthSettingsWriteScope, type ScopedThreadRef } from "@t3tools/contracts";
 
-import { m } from "../../../i18n/messages";
+import { mSource } from "gt-react";
 import { appAtomRegistry } from "../../../rpc/atomRegistry";
 import { readThreadShell } from "../../../state/entities";
 import { serverEnvironment } from "../../../state/server";
@@ -57,7 +57,7 @@ function runAccountRuleMenuAction(threadRef: ScopedThreadRef, id: AccountRuleMen
         type: "error",
         title: "Account rule not saved",
         description:
-          thrownErrorMessage(squashAtomCommandFailure(result), m) ?? "The server refused it.",
+          thrownErrorMessage(squashAtomCommandFailure(result), mSource) ?? "The server refused it.",
       }),
     );
   });

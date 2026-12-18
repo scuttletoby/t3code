@@ -35,6 +35,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import * as CodexAdapter from "../orchestration-v2/Adapters/CodexAdapter.ts";
+import * as CodexAdapterSupport from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { makeReplayServerConfig } from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerConfig from "../config.ts";
@@ -1676,7 +1677,7 @@ describe("profiledClientFactory (settings and thread store)", () => {
       }
       const fake = makeFakeCodex({ servers: ["alpha", "beta"] });
       const opened: Array<unknown> = [];
-      const factory: CodexAdapter.CodexAppServerClientFactoryShape = {
+      const factory: CodexAdapterSupport.CodexAppServerClientFactoryShape = {
         open: (input) => Effect.sync(() => void opened.push(input)).pipe(Effect.as(fake.client)),
       };
       const { clientFactory } = yield* profiledClientFactory(factory);
@@ -1769,7 +1770,7 @@ describe("CodexAdapter with MCP profiles (the seam lines)", () => {
         payload: {
           ...makeTurnInput({
             threadId,
-            instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID,
+            instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID,
             providerThread: { id: ProviderThreadId.make("p"), threadId } as never,
             runtimePolicy: POLICY,
             now: NOW,
@@ -1778,25 +1779,25 @@ describe("CodexAdapter with MCP profiles (the seam lines)", () => {
         },
       } as never);
       const adapter = yield* CodexAdapter.createCodexAdapter({
-        instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID,
+        instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID,
         displayName: undefined,
         environment: [],
         enabled: true,
         config: decodeCodexSettings({}),
       }).pipe(
-        Effect.provideService(CodexAdapter.CodexAppServerClientFactory, {
+        Effect.provideService(CodexAdapterSupport.CodexAppServerClientFactory, {
           open: () => Effect.succeed(fake.client),
         }),
       );
       const runtime = yield* adapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make("session-mcp-profile"),
-        modelSelection: { instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID, model: "gpt-5.4" },
+        modelSelection: { instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID, model: "gpt-5.4" },
         runtimePolicy: POLICY,
       });
       yield* runtime.ensureThread({
         threadId,
-        modelSelection: { instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID, model: "gpt-5.4" },
+        modelSelection: { instanceId: CodexAdapterSupport.CODEX_DEFAULT_INSTANCE_ID, model: "gpt-5.4" },
         runtimePolicy: POLICY,
       });
       const [sent] = fake.sent("thread/start");
