@@ -626,9 +626,9 @@ class Script(unittest.TestCase):
                     if n.startswith('.wslconfig.bak-'):
                         os.unlink(os.path.join(d, n))
 
-    # The desk's own keys (start-desk.ps1's $want), -MemoryGB not given: 8 GB, a higher cap kept up to 30 GB.
+    # The desk's own keys (start-desk.ps1's $want), for the merge: 8 GB wanted, a cap set by hand kept from 8 to 30 GB.
     VALUES_SCRIPT = ('\nforeach ($path in $args) {\n  try {\n'
-                     '    $want = [ordered]@{ memory = (WantMemory $path 8 30); swap = "4GB"; networkingMode = "nat"; '
+                     '    $want = [ordered]@{ memory = (WantMemory $path 8 8 30); swap = "4GB"; networkingMode = "nat"; '
                      'dnsTunneling = "true"; guiApplications = "false" }\n'
                      '    $k = Wsl2Keys (Read-WslConfig $path); $x = SectionKeys (Read-WslConfig $path) "experimental"\n'
                      '    $o = [ordered]@{ path = $path; want = $want.memory; memory = $k["memory"]; swap = $k["swap"]; '
@@ -797,7 +797,7 @@ class Script(unittest.TestCase):
         put(path + '.new', '[wsl2]\nmemory=2GB\n')
         script = os.path.join(d, 'merge.ps1')
         with open(script, 'w', encoding='ascii') as f:
-            f.write(wslconfig_part() + '\n$want = [ordered]@{ memory = (WantMemory $args[0] 8 30); swap = "4GB"; '
+            f.write(wslconfig_part() + '\n$want = [ordered]@{ memory = (WantMemory $args[0] 8 8 30); swap = "4GB"; '
                     'networkingMode = "nat"; dnsTunneling = "true"; guiApplications = "false" }\n'
                     '"changed=$(Merge-WslConfig $args[0] $want)"\n')
         r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, path], capture_output=True,
@@ -810,47 +810,54 @@ class Script(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
     def test_the_memory_cap_kept_is_one_wsl_reads_within_its_bounds(self):
-        """Without -MemoryGB, a higher cap a person set (more agents or jobs in WSL) is neither lowered nor a FAIL, nor
-        a `wsl --shutdown` on every run (the live check's cap is the one kept), up to the RAM less 2 GB. With
-        -MemoryGB, that is the cap. A value WSL itself cannot read (it then runs on half the RAM) is rewritten: its
-        parser takes a number and B, K, KB, M, MB, G, GB, T or TB exactly, no space, upper case (#296)."""
+        """Without -MemoryGB the cap is at most half the RAM (16 GB here): the PC stays its person's, since WSL's page
+        cache fills the VM to its cap and is slow to give it back (12-18: a 23 GB cap, three quarters of a 31 GB PC,
+        left the person's games and apps 8 GB and froze it). A lower cap a person set is neither raised (one under
+        4 GB only to 4 GB) nor a FAIL, nor a `wsl --shutdown` on every run (the live check's cap is the one kept); a higher one is lowered.
+        With -MemoryGB, that is the cap. A value WSL itself cannot read (it then runs on half the RAM) is rewritten:
+        its parser takes a number and B, K, KB, M, MB, G, GB, T or TB exactly, no space, upper case (#296)."""
         d = tempfile.mkdtemp(prefix='desk-wslconfig-test-')
         self.addCleanup(shutil.rmtree, d, True)
         path = os.path.join(d, '.wslconfig')
         script = os.path.join(d, 'memory.ps1')
-        with open(script, 'w', encoding='ascii') as f:
-            f.write(wslconfig_part() + '\n$want = [ordered]@{ memory = (WantMemory $args[0] 8 $args[1]); swap = "4GB" }\n'
+        with open(script, 'w', encoding='ascii') as f:   # as start-desk.ps1 calls it: the cap, the least kept, the cap
+            f.write(wslconfig_part() + '\n$want = [ordered]@{ memory = (WantMemory $args[0] $args[1] $args[2] $args[1]); '
+                    'swap = "4GB" }\n'
                     '"want=$($want.memory) kb=$(CapKb $want.memory)"\n'
                     '"notes=$(@(Changes (Read-WslConfig $args[0]) $want) -join \'|\')"\n'
                     '$null = Merge-WslConfig $args[0] $want\n$cfg = Wsl2Keys (Read-WslConfig $args[0])\n'
                     '"check=$(@($want.Keys | Where-Object { $cfg[$_] -ne $want[$_] }).Count)"\n')
-        for old, most, want, kb, note in (
-                ('memory=26GB', 30, '26GB', 27262976, ''),   # raised: kept, no change, no FAIL
-                ('memory=30GB', 30, '30GB', 31457280, ''),   # the RAM less 2 GB
-                ('memory = 30720MB', 30, '30720MB', 31457280, ''),
-                ('memory=8GB', 30, '8GB', 8388608, ''),
-                ('memory=9G', 30, '9G', 9437184, ''),
-                ('memory=31GB', 30, '8GB', 8388608, '[wsl2] memory: 31GB -> 8GB'),   # Windows would keep under 2 GB
-                ('memory=64GB', 30, '8GB', 8388608, '[wsl2] memory: 64GB -> 8GB'),   # from a bigger PC
-                ('memory=16777216TB', 30, '8GB', 8388608, '[wsl2] memory: 16777216TB -> 8GB'),   # WSL: 0, its default
-                ('memory=26 GB', 30, '8GB', 8388608, '[wsl2] memory: 26 GB -> 8GB'),   # WSL rejects these two
-                ('memory=30720mb', 30, '8GB', 8388608, '[wsl2] memory: 30720mb -> 8GB'),
-                ('memory=26Gb', 30, '8GB', 8388608, '[wsl2] memory: 26Gb -> 8GB'),   # the unit is case-sensitive
+        for old, cap, least, want, kb, note in (
+                ('memory=12GB', 16, 4, '12GB', 12582912, ''),   # lowered by hand: kept, no change, no FAIL
+                ('memory=4GB', 16, 4, '4GB', 4194304, ''),
+                ('memory = 4096MB', 16, 4, '4096MB', 4194304, ''),
+                ('memory=9G', 16, 4, '9G', 9437184, ''),
+                ('memory=16GB', 16, 4, '16GB', 16777216, ''),
+                ('memory=16384MB', 16, 4, '16384MB', 16777216, ''),
+                ('memory=23GB', 16, 4, '16GB', 16777216, '[wsl2] memory: 23GB -> 16GB'),   # the old default: lowered
+                ('memory=16385MB', 16, 4, '16GB', 16777216, '[wsl2] memory: 16385MB -> 16GB'),
+                ('memory=64GB', 16, 4, '16GB', 16777216, '[wsl2] memory: 64GB -> 16GB'),   # from a bigger PC
+                ('memory=16777216TB', 16, 4, '16GB', 16777216, '[wsl2] memory: 16777216TB -> 16GB'),   # WSL: 0
+                ('memory=12 GB', 16, 4, '16GB', 16777216, '[wsl2] memory: 12 GB -> 16GB'),   # WSL rejects these two
+                ('memory=12288mb', 16, 4, '16GB', 16777216, '[wsl2] memory: 12288mb -> 16GB'),
+                ('memory=12Gb', 16, 4, '16GB', 16777216, '[wsl2] memory: 12Gb -> 16GB'),   # the unit is case-sensitive
                 # WSL trims only space and tab: a non-breaking space (pasted from a web page) or a form feed after
                 # the unit stays in its value, and it rejects that (#321)
-                ('memory=26GB\u00a0', 30, '8GB', 8388608, '[wsl2] memory: 26GB\u00a0 -> 8GB'),
-                ('memory=26GB\f', 30, '8GB', 8388608, '[wsl2] memory: 26GB\f -> 8GB'),
-                ('memory=\u00a026GB', 30, '8GB', 8388608, '[wsl2] memory: \u00a026GB -> 8GB'),
-                ('memory=4GB', 30, '8GB', 8388608, '[wsl2] memory: 4GB -> 8GB'),   # below: raised
-                ('memory=8191MB', 30, '8GB', 8388608, '[wsl2] memory: 8191MB -> 8GB'),
-                ('memory=lots', 30, '8GB', 8388608, '[wsl2] memory: lots -> 8GB'),
-                ('', 30, '8GB', 8388608, '[wsl2] memory: (not set) -> 8GB'),
-                ('memory=26GB', 8, '8GB', 8388608, '[wsl2] memory: 26GB -> 8GB'),   # -MemoryGB 8 lowers it
-                ('memory=8192MB', 8, '8192MB', 8388608, '')):   # -MemoryGB 8, the same size: left as written
-            with self.subTest(old=old, most=most):
+                ('memory=12GB\u00a0', 16, 4, '16GB', 16777216, '[wsl2] memory: 12GB\u00a0 -> 16GB'),
+                ('memory=12GB\f', 16, 4, '16GB', 16777216, '[wsl2] memory: 12GB\f -> 16GB'),
+                ('memory=\u00a012GB', 16, 4, '16GB', 16777216, '[wsl2] memory: \u00a012GB -> 16GB'),
+                ('memory=3GB', 16, 4, '4GB', 4194304, '[wsl2] memory: 3GB -> 4GB'),   # too little for a desk: the least
+                ('memory=4095MB', 16, 4, '4GB', 4194304, '[wsl2] memory: 4095MB -> 4GB'),
+                ('memory=0', 16, 4, '16GB', 16777216, '[wsl2] memory: 0 -> 16GB'),   # WSL's own default
+                ('memory=lots', 16, 4, '16GB', 16777216, '[wsl2] memory: lots -> 16GB'),
+                ('', 16, 4, '16GB', 16777216, '[wsl2] memory: (not set) -> 16GB'),
+                ('memory=12GB', 8, 8, '8GB', 8388608, '[wsl2] memory: 12GB -> 8GB'),   # -MemoryGB 8 lowers it
+                ('memory=6GB', 8, 8, '8GB', 8388608, '[wsl2] memory: 6GB -> 8GB'),   # ... and raises it
+                ('memory=8192MB', 8, 8, '8192MB', 8388608, '')):   # -MemoryGB 8, the same size: left as written
+            with self.subTest(old=old, cap=cap, least=least):
                 with open(path, 'w', encoding='utf-8', newline='\n') as f:
                     f.write(f'[wsl2]\n{old}\nswap=4GB\n')
-                r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, path, str(most)],
+                r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, path, str(cap), str(least)],
                                    capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn(f'want={want} kb={kb}\n', r.stdout)
@@ -862,9 +869,10 @@ class Script(unittest.TestCase):
     def test_the_memory_cap_decides_through_wantmemory(self):
         src = text().decode('ascii')
         body = src[src.index('try {'):]
-        # -MemoryGB given: it is the cap; not given: a higher one is kept up to what leaves Windows 2 GB
-        self.assertIn('$most = if ($asked) { $MemoryGB } else { $ram - 2 }', body)
-        self.assertIn('$want = [ordered]@{ memory = (WantMemory $WslConfig $MemoryGB $most);', body)
+        # not given: half the RAM, a lower one a person set kept down to 4 GB; given: it is the cap
+        self.assertIn('if (-not $asked) { $MemoryGB = [math]::Max(4, [math]::Floor($ram / 2)) }', body)
+        self.assertIn('$least = if ($asked) { $MemoryGB } else { 4 }', body)
+        self.assertIn('$want = [ordered]@{ memory = (WantMemory $WslConfig $MemoryGB $least $MemoryGB);', body)
         self.assertIn('("WANT_KB=$(CapKb $want.memory)`n" + $Live)', body)   # the cap kept, not -MemoryGB
         self.assertNotIn('$MemoryGB * 1048576', body)
 
