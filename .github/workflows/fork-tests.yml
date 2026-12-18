@@ -2073,15 +2073,15 @@ jobs:
 
   # A split release run only: refreshes the timing tables from this run's Test, Test Web and Test Server logs and saves
   # them for the next split run (.github/fork-test-timings.md), so the cut follows the tests without a hand refresh.
-  # Only when every shard passed (a failed shard's times are not the whole picture). Never fails the run: without it
-  # the next split run cuts by the tables this one used. Test: fork-test-timings.test.cjs.
+  # Only when every shard passed (a failed shard's times are not the whole picture). It fails loudly (the quiet law of
+  # fork-contracts.test.py) and fork_ci_result needs it; "Re-run failed jobs" re-runs only it. Not a split run: skipped
+  # (the `timings` gate is false). Test: fork-test-timings.test.cjs.
   timings:
     name: Test timings
     needs: [changes, test, test_web, test_server]
-    if: ${{ !cancelled() && needs.changes.outputs.timings == 'true' && needs.test.result == 'success' && needs.test_web.result == 'success' && needs.test_server.result == 'success' }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.outputs.timings == 'true' && needs.test.result == 'success' && needs.test_web.result == 'success' && needs.test_server.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    continue-on-error: true
     # actions: read for this run's job list and logs.
     permissions:
       actions: read
@@ -2117,12 +2117,17 @@ jobs:
           gh api --paginate "repos/$REPO/actions/runs/$RUN/jobs?filter=latest&per_page=100" \
             -q '.jobs[] | select(.conclusion == "success") | "\(.id) \(.name)"' > "$LOGS/jobs.txt"
           while read -r id name; do
-            if [[ "$name" =~ (^|/ )"Test Server "[0-9]+$ ]]; then kind=server
-            elif [[ "$name" =~ (^|/ )"Test Web "[0-9]+$ ]]; then kind=web
-            elif [[ "$name" =~ (^|/ )"Test "[0-9]+$ ]]; then kind=test
+            if [[ "$name" =~ (^|/ )"Test Server "[0-9]+$ ]]; then kind="server"
+            elif [[ "$name" =~ (^|/ )"Test Web "[0-9]+$ ]]; then kind="web"
+            elif [[ "$name" =~ (^|/ )"Test "[0-9]+$ ]]; then kind="test"
             else continue
             fi
-            gh api "repos/$REPO/actions/jobs/$id/logs" > "$LOGS/$kind/$RUN-$id.log"
+            # A blip gets two more tries; a log that still will not come fails the job (re-run it alone).
+            for try in 1 2 3; do
+              gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs" > "$LOGS/$kind/$RUN-$id.log" && break
+              [[ $try == 3 ]] && exit 1
+              sleep 10
+            done
             echo "$kind: $name"
           done < "$LOGS/jobs.txt"
 
@@ -2145,7 +2150,7 @@ jobs:
             fi
           }
           UNDER=apps/server refresh fork-server-test-seconds.json server node .github/scripts/fork-server-shards.cjs --refresh
-          UNDER= refresh fork-test-seconds.json test node .github/scripts/fork-test-seconds.cjs
+          UNDER='' refresh fork-test-seconds.json test node .github/scripts/fork-test-seconds.cjs
           UNDER=apps/web refresh fork-web-test-seconds.json web node .github/scripts/fork-web-shards.cjs --refresh
 
       - name: Save the tables for the next split run
@@ -2466,6 +2471,7 @@ jobs:
         test_server,
         mobile_native_static_analysis,
         check_record,
+        timings,
       ]
     runs-on: ubuntu-24.04
     # 87: the fork-checks steps' worst case and 5 min for the rest (fork-contracts.test.py, policies).
@@ -2499,7 +2505,8 @@ jobs:
             secrets: "release run: the commit was scanned on its way to main",
             tooling_tests: "a pull request none of whose affected tooling tests is a kit, action, fleet walls, root or secret scan test",
             outside_pr: "not a pull request from another fork",
-            fleet_watch: "no job of this run went to the fleet"
+            fleet_watch: "no job of this run went to the fleet",
+            timings: "not a split release run, or a shard failed"
           }'
           # The jobs the cheap tier skips (`changes` tier, see the header).
           # shellcheck disable=SC2016

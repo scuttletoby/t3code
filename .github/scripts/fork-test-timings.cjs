@@ -1,6 +1,5 @@
 // Fork only: keeps the shard timing tables current (.github/fork-test-timings.md). A split release run's Timings job
-// refreshes each table from this run's logs (the table's own script, --refresh) and merges it into the table the
-// run's shards used:
+// merges each table's fresh times (its own script's --refresh) into the table the run's shards used:
 //   node fork-test-timings.cjs <used.json> <fresh.json> <out.json> [--under <dir>]
 // --under: the folder the table's keys are relative to (apps/server for Test Server's).
 const childProcess = require("node:child_process");
