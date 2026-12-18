@@ -4535,10 +4535,21 @@ class Filler:
         if left < 0:
             return None, (f'{name} low on memory ({r["availableMb"]} MB available, {pend} MB pending, {cost} MB '
                           f'needed, {floor} MB kept free)')
+        # Low swap alone is cold pages of idle processes: it counts only with memory pressure (the machine rule;
+        # 12-18 full swap beside 12 GB available held every start). Pressure elevated or severe returned above, so
+        # it holds a start here only while the pressure is unknown (no PSI there): unknown never passes as calm.
         st, sf = r.get('swapTotalMb'), r.get('swapFreeMb')
-        if whole_mb(st) and whole_mb(sf) is not None and sf < min(floor, st // 2):
-            return None, f'{name} low on swap ({sf} of {st} MB free, {min(floor, st // 2)} MB kept free)'
+        if (self.swap_counts(name) and whole_mb(st) and whole_mb(sf) is not None
+                and sf < min(floor, st // 2)):
+            return None, (f'{name} low on swap ({sf} of {st} MB free, {min(floor, st // 2)} MB kept free) and its '
+                          'memory pressure is unknown')
         return left, None
+
+    def swap_counts(self, name):
+        """Whether low swap on that machine holds a start: not while its memory reading says no pressure
+        ('none'); with pressure, or no reading, or a reading without a pressure level, it does."""
+        r = self.reading(name)
+        return not (isinstance(r, dict) and r.get('pressure') == 'none')
 
     def needs_workflow_push(self, it):
         """Whether the item's child must push from a machine that can push workflow files: it says so (`needs`), or,
@@ -4783,7 +4794,7 @@ class Filler:
             vals = dict(re.findall(r'(\w+)=(\d+)MB', line))
             try:
                 ok = (int(vals['available']) >= int(free.get('availableMb', 0))
-                      and int(vals['swapfree']) >= int(free.get('swapfreeMb', 0)))
+                      and (int(vals['swapfree']) >= int(free.get('swapfreeMb', 0)) or not self.swap_counts(name)))
             except (KeyError, ValueError):
                 return f'{name} capacity unreadable ({" ".join(command)})'
             return None if ok else f'{name} low on memory ({line.strip()[:80]})'
