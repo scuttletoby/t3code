@@ -3,11 +3,11 @@
 switch off a workflow or Actions, and agent sessions without this machine's hooks; text that only mentions them, and
 scripts whose commands cannot switch anything off, pass. A refusal files a request for the owner's one tap in T3 and
 answers at once; an approved command passes once. Its settings entry (missing hook, failed hook) is tested in
-wiring.test.py; T3's side of the approvals (the top thread, the wake) in apps/server/src/fork/guardApprovals.test.ts.
+wiring.test.py; T3's side of the approvals (the top thread, the wake) in apps/server/src/fork/guardApprovals/guardApprovals.test.ts.
 
   node .github/scripts/fork-ci-tests.cjs fork-kit/agent-guards/tests/actions-disable.test.py
 """
-import datetime, hashlib, json, os, shutil, sys, tempfile, time, unittest
+import datetime, json, os, shutil, sys, tempfile, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
@@ -38,6 +38,21 @@ REFUSED = [
     "g'h' work\"flow\" dis\\able 1",
     'ls \\\n  && gh workflow disable 1',
     'cat <<EOF\ntext\nEOF\ngh workflow disable 1',
+    'echo $((1<<2))\ngh workflow disable 1',
+    # inside double quotes, eval, find -exec, xargs and the other wrappers (review of #1824)
+    'x="$(gh workflow disable 1)"',
+    'echo "done: $(gh workflow disable 1 2>&1)"',
+    'echo "`gh workflow disable 1`"',
+    f'out="$(gh api -X PUT {WF})"',
+    'echo "$(echo "$(gh workflow disable 1)")"',
+    'eval "gh workflow disable 1"',
+    f"eval 'gh api -X PUT {WF}'",
+    'find . -name "*.yml" -exec gh workflow disable {} \\;',
+    'gh workflow list --json id -q ".[].id" | xargs -I{} gh workflow disable {}',
+    'echo ci.yml | xargs -n 1 -P 4 gh workflow disable',
+    'xargs -I % gh api -X PUT repos/o/r/actions/workflows/%/disable < ids',
+    'setsid stdbuf -o L ionice -c 3 doas -u me gh workflow disable 1',
+    'chrt -f 10 taskset 0x1 builtin command gh workflow disable 1',
     # into a shell's -c text
     "bash -c 'gh workflow disable 1'",
     "sudo sh -ec 'cd /tmp && gh workflow disable 1'",
@@ -66,6 +81,9 @@ REFUSED = [
     f'curl -T body.json {API}{PERM}',
     f'wget --method PUT {API}{PERM}',
     f'curl -X PUT https://ghe.example/api/v3/{PERM}',
+    f'curl -X DELETE {API}orgs/o/actions/permissions/repositories/42',
+    f'wget --method=DELETE {API}orgs/o/actions/permissions/repositories/42',
+    f'curl -d enabled=false {API}{PERM}',
     # 5. agent sessions without hooks
     'claude --bare -p hi',
     'claude -p --safe-mode hi',
@@ -123,6 +141,7 @@ PASSED = [
     'codex login --api-key x',
     'codex mcp list',
     'codex help exec',
+    'codex exec --help',
     'claude -p "use --bare"',
     'claude --version',
     'unset CLAUDE_CODE_SIMPLE',
@@ -134,6 +153,11 @@ PASSED = [
     'curl -fsSL https://vite.plus | VP_NODE_MANAGER=no bash',
     'f() { "$@"; }; f ls',
     'eval "$(tool env)"; for r in a b; do ids=$(gh api repos/$r/rulesets --jq ".[].id"); done',
+    'echo "built at $(date -u)" "`hostname`"',
+    'find . -name "*.yml" -exec grep -l "workflow disable" {} +',
+    'ls | xargs -n1 echo disable',
+    'eval "$(ssh-agent -s)"',
+    'echo $((1<<2))',
 ]
 
 
@@ -207,7 +231,8 @@ class ScriptFileTest(unittest.TestCase):
                  'perm.sh': f'#!/bin/sh\ncurl -X PUT -d x {API}{PERM}\n',
                  'nested.sh': "#!/bin/sh\nbash -c 'gh workflow disable 1'\n",
                  'calls-other.sh': '#!/bin/sh\nbash off.sh\n',   # only one level deep
-                 'plain': 'gh workflow disable 1\n',            # no first line naming a shell
+                 'plain': 'gh workflow disable 1\n',            # no #! line: runs as shell
+                 'sub/inner.sh': '#!/bin/sh\ngh workflow disable 1\n',
                  'off.py': '#!/usr/bin/python3\nimport os\nos.system("gh workflow disable 1")\n',
                  'big.sh': '#!/bin/sh\n' + '# padding\n' * 110_000 + 'gh workflow disable 1\n'}
         for name, text in files.items():
@@ -232,9 +257,11 @@ class ScriptFileTest(unittest.TestCase):
                 # real switch-offs in a script
                 ('bash off.sh', True), ('./off.sh', True), (f'{t}/off.sh', True), ('source off.sh', True),
                 ('. ./off.sh', True), ('sudo bash -e off.sh arg', True), ('bash perm.sh', True),
-                ('bash nested.sh', True), ("bash -c 'bash off.sh'", True),
+                ('bash nested.sh', True), ("bash -c 'bash off.sh'", True), ('./plain', True),
+                ('cd sub && bash inner.sh', True), (f'cd {t}/sub; ./inner.sh', True), ('bash --rcfile x off.sh', True),
                 # not read
-                ('bash calls-other.sh', False), ('./plain', False), ('./off.py', False), ('bash big.sh', False),
+                ('bash inner.sh', False), ('cd "$D" && bash off.sh', False),
+                ('bash calls-other.sh', False), ('./off.py', False), ('bash big.sh', False),
                 ('bash fifo.sh', False), ('bash -n off.sh', False), ('bash missing.sh', False),
                 ('bash "$D/off.sh"', False), ('cat off.sh', False), ('bash -s < off.sh', False)):
             with self.subTest(cmd=cmd):
@@ -287,9 +314,9 @@ class HookCase(unittest.TestCase):
     def run_event(self, event, **env):
         return fx.run_hook('actions-disable-guard', event, env=dict(self.env, **env))
 
-    def bash(self, cmd, tool_use_id='toolu_1', **env):
+    def bash(self, cmd, tool_use_id='toolu_1', cwd=None, **env):
         return self.run_event({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'tool_use_id': tool_use_id,
-                               'cwd': self.home}, **env)
+                               'cwd': cwd or self.home}, **env)
 
 
 class HookTest(HookCase):
@@ -348,13 +375,13 @@ class ApprovalTest(HookCase):
                 out.append(json.load(f))
         return out
 
-    def decide_as_t3(self, rid, decision, cmd=None, decided=None):
+    def decide_as_t3(self, req, decision, decided=None):
+        """T3's decision on a request: commandSha256 and cwd copied from it."""
         os.makedirs(os.path.join(self.dir, 'decisions'), exist_ok=True)
         decided = time.time() if decided is None else decided
-        sha = hashlib.sha256(' '.join((cmd or self.CMD).split()).encode()).hexdigest()
-        with open(os.path.join(self.dir, 'decisions', f'{rid}.json'), 'w') as f:
-            json.dump({'version': 1, 'id': rid, 'decision': decision, 'commandSha256': sha, 'cwd': self.home,
-                       'decidedAt': iso(decided), 'until': iso(decided + 86400)}, f)
+        with open(os.path.join(self.dir, 'decisions', f'{req["id"]}.json'), 'w') as f:
+            json.dump({'version': 1, 'id': req['id'], 'decision': decision, 'commandSha256': req['commandSha256'],
+                       'cwd': req['cwd'], 'decidedAt': iso(decided), 'until': iso(decided + 86400)}, f)
 
     def test_a_refusal_files_a_request_and_never_waits(self):
         start = time.monotonic()
@@ -374,13 +401,18 @@ class ApprovalTest(HookCase):
         r = self.bash(self.CMD + '  ', tool_use_id='toolu_2')
         self.assertIn('already open', r.stdout)
         self.assertEqual(len(self.requests()), 1)
+        # one too long for the owner to read: no request
+        r = self.bash(self.CMD + ' # ' + 'x' * G.MAX_STORED, tool_use_id='toolu_3')
+        self.assertIn('too long', r.stdout)
+        self.assertEqual(len(self.requests()), 1)
 
     def test_an_approved_command_passes_once(self):
         self.bash(self.CMD)
         [req] = self.requests()
-        self.decide_as_t3(req['id'], 'approved')
+        self.decide_as_t3(req, 'approved')
         self.assertEqual(fx.answer(self.bash('gh workflow disable  ci.yml -R o/r', tool_use_id='toolu_ok')), 'passed')
         self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_ok')), 'passed')   # the same call again
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, 'used', req['id'])))   # in T3's folder, not in HOME
         r = self.bash(self.CMD, tool_use_id='toolu_next')
         self.assertEqual(fx.answer(r), 'refused')
         self.assertEqual(len(self.requests()), 2)   # a new request for the next run
@@ -389,15 +421,33 @@ class ApprovalTest(HookCase):
     def test_a_declined_or_old_decision(self):
         self.bash(self.CMD)
         [req] = self.requests()
-        self.decide_as_t3(req['id'], 'declined')
+        self.decide_as_t3(req, 'declined')
         r = self.bash(self.CMD, tool_use_id='toolu_2')
         self.assertEqual(fx.answer(r), 'refused')
         self.assertIn('declined', r.stdout)
         self.assertEqual(len(self.requests()), 1)
-        self.decide_as_t3(req['id'], 'approved', decided=time.time() - 3 * 86400)   # long gone
+        self.decide_as_t3(req, 'approved', decided=time.time() - 3 * 86400)   # long gone
         r = self.bash(self.CMD, tool_use_id='toolu_3')
         self.assertEqual(fx.answer(r), 'refused')
         self.assertEqual(len(self.requests()), 2)
+
+    def test_an_approval_is_for_its_folder_and_script_text(self):
+        other = os.path.join(self.home, 'other')
+        os.makedirs(other)
+        self.bash(self.CMD)
+        [req] = self.requests()
+        self.decide_as_t3(req, 'approved')
+        self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_2', cwd=other)), 'refused')
+        self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_3')), 'passed')
+        script = os.path.join(self.home, 'off.sh')
+        with open(script, 'w') as f:
+            f.write('#!/bin/sh\ngh workflow disable 1\n')
+        self.bash('bash off.sh', tool_use_id='toolu_4')
+        req = [r for r in self.requests() if r['command'] == 'bash off.sh'][0]
+        self.decide_as_t3(req, 'approved')
+        with open(script, 'a') as f:
+            f.write('gh workflow disable 2\n')   # changed after the owner's tap
+        self.assertEqual(fx.answer(self.bash('bash off.sh', tool_use_id='toolu_5')), 'refused')
 
     def test_at_most_five_open_requests_per_thread(self):
         for k in range(7):
@@ -410,7 +460,8 @@ class ApprovalTest(HookCase):
     def test_broken_files_and_old_state(self):
         os.makedirs(os.path.join(self.dir, 'decisions'))
         for name, text in (('aaaaaaaaaaaaaaaa.json', '{broken'), ('bbbbbbbbbbbbbbbb.json', '[]'),
-                           ('cccccccccccccccc.json', json.dumps({'version': 1, 'id': 'other'})), ('x.json', '{}')):
+                           ('cccccccccccccccc.json', json.dumps({'version': 1, 'id': 'other'})), ('x.json', '{}'),
+                           ('dddddddddddddddd.json', '[' * 100_000 + ']' * 100_000)):
             with open(os.path.join(self.dir, 'decisions', name), 'w') as f:
                 f.write(text)
         r = self.bash(self.CMD)

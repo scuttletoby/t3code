@@ -9,18 +9,21 @@ and reports, any workflow or Actions setting that is off anyway.
 
 How it reads a command (small on purpose):
   - The text is split into simple commands at ; & | ( ) ` and newlines; quotes and backslashes are removed as the
-    shell does; a comment and a heredoc's body are text, not commands; a redirection's target is no word.
+    shell does; a comment and a heredoc's body are text, not commands; a redirection's target is no word; the text
+    of a $(..) or `..` inside double quotes is read as commands too.
   - In front of the program it skips NAME=value, the shell keywords (if, then, do, ! ..), and the wrappers sudo,
-    env, command, exec, nohup, timeout and nice (with their flags), `gh-as <app> --` and `gh-admin` (which is gh).
-  - It looks one level into `bash -c '..'` / `sh -c '..'` (any sh family name), and one level into a script file the
-    command runs (`bash FILE`, `sh FILE`, `source FILE`, `. FILE`, `./FILE` or `dir/FILE` with a shell first line):
-    there only rules 1 to 4 apply, and a file it cannot read, or over 1 MB, is not read.
+    doas, env, command, builtin, exec, nohup, setsid, timeout, nice, ionice, chrt, taskset, stdbuf and xargs (with
+    their flags), `gh-as <app> --` and `gh-admin` (which is gh). It reads the command of `find .. -exec`.
+  - It looks one level into `bash -c '..'` / `sh -c '..'` (any sh family name) and `eval ..`, and one level into a
+    script file the command runs (`bash FILE`, `sh FILE`, `source FILE`, `. FILE`, `./FILE` or `dir/FILE` with a
+    shell first line or none): there only rules 1 to 4 apply, and a file it cannot read, or over 1 MB, is not read.
+    A relative path is taken from the event's cwd, moved by a plain `cd DIR` earlier in the command.
 Refuses:
   1. `gh workflow disable`.
   2. `gh api` to a workflow's switch-off path (.../actions/workflows/<id>/disable).
   3. `gh api` that writes to the Actions permissions path of a repo (repos/<o>/<r>/actions/permissions) or an
      organisation (orgs/<o>/actions/permissions, its repositories list), unless the only field is enabled=true.
-  4. `curl` or `wget` to a GitHub API URL of shape 2, or of shape 3 with PUT.
+  4. `curl` or `wget` to a GitHub API URL of shape 2, or of shape 3 with a method other than GET or HEAD.
   5. A script of the machine file's actionsDisable.refuseScripts run with its flag (a project tool that switches
      workflows off itself), and starting an agent session that runs without this machine's hooks: `claude --bare`,
      `claude --safe-mode`, CLAUDE_CODE_SIMPLE set in the command, and `codex` (`codex login`, `logout`, `help`,
@@ -34,15 +37,16 @@ The owner's one tap (#1824): a refusal also files an approval request in T3's gu
 (T3CODE_GUARD_APPROVALS_DIR, else $T3CODE_HOME/userdata/guard-approvals) and answers at once. The agent is told that
 the command waits for the owner, and goes on with other work or ends its turn: nothing waits or polls. T3 shows the
 request to the owner (Waiting on you, and the top thread), writes the owner's decision and wakes the thread. The same
-command run again after an approval passes once; a declined one is refused without a new request (approval_*).
+command, in the same folder and with the same script files, run again after an approval passes once; a declined one
+is refused without a new request (approval_*).
 
 The hook answers within BUDGET seconds of its start. If the guard itself fails or runs out of time, it lets the call
 run when the text holds none of the words a refusal needs (TRIGGER), else it refuses. Facts from the machine file:
-actionsDisable.stateDir (the log of refusals and the used approvals, default ~/.local/state/actions-disable-guard)
+actionsDisable.stateDir (the log of refusals, default ~/.local/state/actions-disable-guard)
 and actionsDisable.refuseScripts (default none); actionsDisable.strict is no longer read.
 Tests: fork-kit/agent-guards/tests/actions-disable.test.py
 """
-import datetime, hashlib, json, os, re, secrets, signal, sys, time
+import datetime, hashlib, json, math, os, re, secrets, signal, sys, time
 
 START = time.monotonic()
 # An entry that says its timeout (AGENT_GUARDS_HOOK_SECONDS, 600 s since #1891) gives the guard half of it; an entry
@@ -100,8 +104,31 @@ def _skip_heredocs(text, i, pending):
     return i
 
 
-def commands(text):
-    """The simple commands of a shell text, each a list of words with quotes removed."""
+def _close_paren(text, i):
+    """The index of the `)` that closes a `$(` whose text starts at i (len(text) when there is none)."""
+    depth, n = 1, len(text)
+    while i < n:
+        c = text[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c in '\'"':
+            j = text.find(c, i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def commands(text, subs=None):
+    """The simple commands of a shell text, each a list of words with quotes removed. subs (a list) gets the text of
+    each $(..) and `..` inside double quotes ("$(gh ..)"), which the shell runs too."""
     out, words, word = [], [], []
     started = drop_next = False
     pending = []   # heredocs started on this line: (delimiter, strip leading tabs)
@@ -150,11 +177,29 @@ def commands(text):
                     if text[j + 1] != '\n':
                         buf.append(text[j + 1])
                     j += 2
+                elif text[j] == '`' or (text.startswith('$(', j) and not text.startswith('$((', j)):
+                    if text[j] == '`':
+                        k = j + 1
+                        while k < n and text[k] != '`':
+                            k += 2 if text[k] == '\\' else 1
+                        inner = text[j + 1:k]
+                    else:
+                        k = _close_paren(text, j + 2)
+                        inner = text[j + 2:k]
+                    if subs is not None:
+                        subs.append(inner)
+                    buf.append(text[j:k + 1])
+                    j = k + 1
                 else:
                     buf.append(text[j])
                     j += 1
             word.append(''.join(buf))
             started, i = True, j + 1
+        elif c == '$' and text.startswith('$((', i):   # arithmetic: its << is a shift, no heredoc
+            j = text.find('))', i + 3)
+            j = n if j < 0 else j + 2
+            word.append(text[i:j])
+            started, i = True, j
         elif c in ' \t\r':
             end_word()
             i += 1
@@ -211,7 +256,17 @@ WRAPPERS = {
     'nohup': ('', set(), 0),
     'nice': ('n', {'--adjustment'}, 0),
     'timeout': ('sk', {'--signal', '--kill-after'}, 1),
+    'xargs': ('IdELnPsa', {'--max-args', '--max-procs', '--max-chars', '--delimiter', '--arg-file',
+                           '--process-slot-var'}, 0),
+    'setsid': ('', set(), 0),
+    'stdbuf': ('ioe', {'--input', '--output', '--error'}, 0),
+    'ionice': ('cnpPu', {'--class', '--classdata', '--pid', '--pgid', '--uid'}, 0),
+    'chrt': ('TPD', {'--sched-runtime', '--sched-period', '--sched-deadline'}, 1),
+    'taskset': ('', set(), 1),
+    'doas': ('uC', set(), 0),
+    'builtin': ('', set(), 0),
 }
+SHELL_VALUE = {'--rcfile', '--init-file'}   # a shell's long options that take a value
 SHELL = re.compile(r'r?(?:ba|da|z|k|mk|a|lk|pdk|ya|po)?sh[\d.]*$')
 INTERPRETER = re.compile(r'(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|perl|ruby|php|uv|tsx|ts-node|'
                          r'r?(?:ba|da|z|k|mk|a)?sh[\d.]*)$')
@@ -384,12 +439,16 @@ def http_reason(base, args):
                 method = a.split('X', 1)[1] or nxt
             elif a in ('-T', '--upload-file') or a.startswith('--upload-file='):
                 method = method or 'PUT'
+            elif a in ('-d', '-F', '--form') or a.startswith(('--data', '--json', '--form=')):
+                method = method or 'POST'
         elif a == '--method':
             method = nxt
         elif a.startswith('--method='):
             method = a.split('=', 1)[1]
-    if (method or '').upper() == 'PUT':
-        return f'`{base}` PUT to an Actions permissions path can switch Actions off'
+        elif a.startswith(('--post-data', '--post-file')):
+            method = method or 'POST'
+    if method and method.upper() not in ('GET', 'HEAD'):
+        return f'`{base}` that writes to an Actions permissions path can switch Actions off'
     return None
 
 
@@ -414,7 +473,8 @@ def session_reason(base, words, args):
                         '(a plain `claude -p` runs them)')
     if base == 'codex':
         pos = positional(args)
-        if not (pos and pos[0] in CODEX_SETUP) and not (not pos and set(args) & CODEX_INFO):
+        info = set(args) & (CODEX_INFO if not pos else {'--help', '-h'})   # `codex exec --help` starts nothing
+        if not (pos and pos[0] in CODEX_SETUP) and not info:
             return ('`codex` starts an agent session that runs none of this machine\'s hooks (only `codex login`, '
                     '`logout`, `help`, `completion`, `mcp` and `--version` pass)')
     return None
@@ -425,12 +485,34 @@ SIMPLE = 'CLAUDE_CODE_SIMPLE starts agent sessions that run without this machine
 
 MAX_SCRIPT = 1_000_000
 SHEBANG = re.compile(r'#!\s*(?:\S*/)?(?:env\s+(?:-\S+\s+)*)?' + SHELL.pattern.rstrip('$') + r'(?:\s|$)')
-WHERE = {'cwd': None}   # the folder the command runs in (the event's cwd), for a script file's relative path
+# the folder the command runs in (the event's cwd, then a plain `cd DIR` in it), for a script file's relative path
+WHERE = {'cwd': None}
+SCRIPTS = []   # (real path, sha256) of each script file read for this command: an approval is for these texts too
+
+
+def follow_cd(words):
+    """After `cd DIR` / `pushd DIR` the commands that follow run in DIR (unknown when it is made at run time)."""
+    if not words or words[0] not in ('cd', 'pushd'):
+        return
+    args = [a for a in words[1:] if a not in ('-L', '-P', '-e', '-@', '--')]
+    target = args[0] if args else '~'
+    home = os.environ.get('HOME') or ''
+    if target == '~' or target.startswith('~/'):
+        target = os.path.join(home, target[2:]) if os.path.isabs(home) else ''
+    if not target or '$' in target or '`' in target or target.startswith(('-', '~')):
+        WHERE['cwd'] = None
+    elif os.path.isabs(target):
+        WHERE['cwd'] = os.path.normpath(target)
+    elif WHERE['cwd'] and os.path.isabs(WHERE['cwd']):
+        WHERE['cwd'] = os.path.normpath(os.path.join(WHERE['cwd'], target))
+    else:
+        WHERE['cwd'] = None
 
 
 def script_text(path, need_shebang):
     """The text of the shell script file a command runs, or None: a word made at run time, no regular file, one it
-    cannot read or over MAX_SCRIPT, or (need_shebang) a file whose first line names no shell."""
+    cannot read or over MAX_SCRIPT, or (need_shebang: run as ./FILE) a program file or a first line naming another
+    program (a file without a #! line runs as shell)."""
     if not path or '$' in path or '`' in path:
         return None
     if path.startswith('~/'):
@@ -454,15 +536,20 @@ def script_text(path, need_shebang):
     except OSError:
         return None
     text = data.decode('utf-8', 'replace')
-    if len(data) > MAX_SCRIPT or (need_shebang and not SHEBANG.match(text.split('\n', 1)[0])):
+    first = text.split('\n', 1)[0]
+    if len(data) > MAX_SCRIPT or (need_shebang and (data.startswith(b'\x7fELF') or b'\0' in data[:512] or (
+            first.startswith('#!') and not SHEBANG.match(first)))):
         return None
+    entry = (os.path.realpath(path), hashlib.sha256(data).hexdigest())
+    if entry not in SCRIPTS:
+        SCRIPTS.append(entry)
     return text
 
 
 def script_reason(base, words, args):
     """For a command that runs a shell script file: what in that file is refused (rules 1 to 4 only), else None."""
     if SHELL.fullmatch(base):
-        i = skip_options(args, 0, 'oO', set())
+        i = skip_options(args, 0, 'oO', SHELL_VALUE)
         flags = ''.join(f[1:] for f in args[:i] if f.startswith('-') and not f.startswith('--'))
         if set('csn') & set(flags) or i >= len(args):   # -c text (read above), -s stdin, -n reads only
             return None
@@ -503,23 +590,53 @@ def command_reason(words, depth, in_script=False):
     if base in ('curl', 'wget'):
         return http_reason(base, args)
     if SHELL.fullmatch(base) and depth <= 1:
-        i = skip_options(args, 0, 'oO', set())
+        i = skip_options(args, 0, 'oO', SHELL_VALUE)
         if i < len(args) and any(f.startswith('-') and not f.startswith('--') and 'c' in f for f in args[:i]):
             why = text_reason(args[i], depth + 1, in_script)
             if why:
                 return why
+    if base == 'eval' and depth <= 1:
+        why = text_reason(' '.join(args), depth + 1, in_script)
+        if why:
+            return why
+    if base == 'find':   # find .. -exec CMD {} ; (or +)
+        k = 0
+        while k < len(args):
+            if args[k] in ('-exec', '-execdir', '-ok', '-okdir'):
+                end = k + 1
+                while end < len(args) and args[end] not in (';', '+'):
+                    end += 1
+                why = command_reason(args[k + 1:end], depth, in_script)
+                if why:
+                    return why
+                k = end
+            k += 1
     if not in_script:
         why = script_reason(base, words, args) if depth <= 1 else None
         return why or refuse_script(base, args, words) or session_reason(base, words, args)
     return None
 
 
-def text_reason(text, depth=0, in_script=False):
-    for words in commands(text):
-        why = command_reason(words, depth, in_script)
-        if why:
-            return why
-    return None
+MAX_NEST = 8   # "$(..)" inside "$(..)": how deep these are read
+
+
+def text_reason(text, depth=0, in_script=False, nest=0):
+    """What in a shell text is refused, else None. A `cd` in it moves WHERE for what follows, until it ends."""
+    subs, here = [], WHERE['cwd']
+    try:
+        for words in commands(text, subs if nest < MAX_NEST else None):
+            if not in_script:
+                follow_cd(words)
+            why = command_reason(words, depth, in_script)
+            if why:
+                return why
+        for sub in subs:
+            why = text_reason(sub, depth, in_script, nest + 1)
+            if why:
+                return why
+        return None
+    finally:
+        WHERE['cwd'] = here
 
 
 def reason(what):
@@ -528,6 +645,7 @@ def reason(what):
 
 def decide(cmd, cwd=None):
     """None to let the command run, else the refusal. cwd: the folder it runs in (a script file's relative path)."""
+    del SCRIPTS[:]
     if not cmd:
         return None
     WHERE['cwd'] = cwd
@@ -612,21 +730,28 @@ def log(cmd, why, env):
 #   {"version": 1, "id", "guard": "actions-disable-guard", "threadId", "command", "commandSha256", "cwd", "reason",
 #    "createdAt"}
 # A decision: {"version": 1, "id", "decision": "approved" | "declined", "commandSha256", "cwd", "decidedAt", "until"}.
-# commandSha256 is the sha256 of the command with its runs of white space made one space (approval_sha). An approved
-# decision lets the same command run once until its `until` (at most a day after decidedAt): its use is a file in
-# stateDir/approvals-used made with O_EXCL that holds the tool call's id, so the same call asked twice passes twice
-# and no other call does. The guard catches mistakes; an agent of the same user could write a decision itself, and
-# keep-on is the net for that (README, "The owner's one tap").
+# commandSha256 (approval_sha) is the sha256 of the command with its runs of white space made one space, and of the
+# script files it runs that the guard read (their path and sha256), so an approval of `bash x.sh` ends when x.sh
+# changes; T3 copies it from the request. An approved decision lets the same command run once, in the same folder
+# (cwd), until its `until` (at most a day after decidedAt). Its use is a file in <folder>/used made with O_EXCL that
+# holds the tool call's id, so the same call asked twice passes twice and no other call does. Any thread may use it:
+# T3 may wake the top thread instead of the one that asked. The guard catches mistakes; an agent of the same user
+# could write a decision itself, and keep-on is the net for that (README, "The owner's one tap").
 APPROVALS_ENV = 'T3CODE_GUARD_APPROVALS_DIR'
 APPROVAL_ID = re.compile(r'[a-z0-9]{16}')
 APPROVAL_LIFE = 24 * 3600.0
 MAX_PENDING = 5        # open requests per thread; more refusals file none until the owner answers
-MAX_SCAN = 2000        # files read per folder at most (T3 removes old ones)
-MAX_STORED = 20000     # characters of the command kept in a request (its sha256 covers all of it)
+MAX_SCAN = 2000        # the newest files read per folder at most (T3 removes old ones)
+MAX_STORED = 20000     # a longer command gets no request: the owner could not read all of what they approve
 
 
-def approval_sha(cmd):
-    return hashlib.sha256(' '.join(cmd.split()).encode('utf-8', 'surrogateescape')).hexdigest()
+def approval_sha(cmd, scripts=()):
+    text = ' '.join(cmd.split()) + ''.join(f'\0{path}\0{sha}' for path, sha in scripts)
+    return hashlib.sha256(text.encode('utf-8', 'surrogateescape')).hexdigest()
+
+
+def _same_dir(a, b):
+    return isinstance(a, str) and isinstance(b, str) and os.path.realpath(a) == os.path.realpath(b)
 
 
 def approvals_dir(env):
@@ -659,16 +784,23 @@ def _read_small(path, limit=1_000_000):
 
 def _records(folder):
     """The version 1 records of a folder (<id>.json); unreadable or broken ones are skipped."""
+    found = []
     try:
-        names = sorted(n for n in os.listdir(folder) if n.endswith('.json') and APPROVAL_ID.fullmatch(n[:-5]))
+        with os.scandir(folder) as entries:
+            for e in entries:
+                if e.name.endswith('.json') and APPROVAL_ID.fullmatch(e.name[:-5]):
+                    try:
+                        found.append((e.stat(follow_symlinks=False).st_mtime, e.name))
+                    except OSError:
+                        pass
     except OSError:
         return []
     out = []
-    for name in names[-MAX_SCAN:]:
+    for _, name in sorted(found)[-MAX_SCAN:]:
         data = _read_small(os.path.join(folder, name), 200_000)
         try:
             rec = json.loads(data) if data else None
-        except ValueError:
+        except Exception:   # noqa: BLE001 - broken, not UTF-8, or nested too deep (RecursionError)
             continue
         if isinstance(rec, dict) and rec.get('version') == 1 and rec.get('id') == name[:-5]:
             out.append(rec)
@@ -680,6 +812,8 @@ def _when(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
         return value / 1000.0 if value > 1e11 else float(value)
     if isinstance(value, str):
         try:
@@ -702,12 +836,10 @@ def _live_until(decision):
     return min(until, end) if until is not None else end
 
 
-def use_approval(decision, tool_use_id, env):
-    """True when this call may use an approved decision: its first use, or the same tool call asked again."""
-    d = state_dir(env) or state_dir({'HOME': os.path.expanduser('~')})
-    if not d:
-        return False
-    folder = os.path.join(d, 'approvals-used')
+def use_approval(decision, tool_use_id, approvals):
+    """True when this call may use an approved decision: its first use, or the same tool call asked again. The mark
+    sits in T3's folder, so one approval is one use in that T3 whatever HOME or stateDir a session has."""
+    folder = os.path.join(approvals, 'used')
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, decision['id'])
     tag = (tool_use_id or '').encode()
@@ -731,14 +863,19 @@ def approval(cmd, what, ev, env):
     if not folder:
         return (' This session does not run in a T3 that takes approvals, so no approval request could be filed. If '
                 'the command is really needed, stop and ask the owner: name the repo, the workflow and why.'), None
-    sha, now = approval_sha(cmd), time.time()
+    if len(cmd) > MAX_STORED:
+        return (f' The command is too long for an approval request (over {MAX_STORED} characters: the owner could '
+                'not read all of it). If it is really needed, put it in a script file and run that, or ask the '
+                'owner: name the repo, the workflow and why.'), None
+    here = ev.get('cwd') if isinstance(ev.get('cwd'), str) and ev.get('cwd') else os.getcwd()
+    sha, now = approval_sha(cmd, SCRIPTS), time.time()
     decided, declined = {}, None
     for d in sorted(_records(os.path.join(folder, 'decisions')), key=lambda d: _when(d.get('decidedAt')) or 0):
         decided[d['id']] = d
         end = _live_until(d)
-        if d.get('commandSha256') != sha or end is None or now > end:
+        if d.get('commandSha256') != sha or not _same_dir(d.get('cwd'), here) or end is None or now > end:
             continue
-        if d.get('decision') == 'approved' and use_approval(d, ev.get('tool_use_id'), env):
+        if d.get('decision') == 'approved' and use_approval(d, ev.get('tool_use_id'), folder):
             return 'pass', d['id']
         if d.get('decision') == 'declined':
             declined = d
@@ -751,7 +888,7 @@ def approval(cmd, what, ev, env):
         created = _when(r.get('createdAt'))
         if r['id'] in decided or created is None or now - created > APPROVAL_LIFE or r.get('threadId') != thread:
             continue
-        if r.get('commandSha256') == sha:
+        if r.get('commandSha256') == sha and _same_dir(r.get('cwd'), here):
             return (f' Waiting for owner approval: request {r["id"]} for this same command is already open. Do not '
                     'retry, wait or poll: go on with other work, or end your turn. T3 wakes this thread when the '
                     'owner answers.'), r['id']
@@ -761,20 +898,35 @@ def approval(cmd, what, ev, env):
                 'wait or poll: go on with other work, or end your turn; T3 wakes this thread when the owner '
                 'answers.'), None
     rid = secrets.token_hex(8)
-    req = {'version': 1, 'id': rid, 'guard': 'actions-disable-guard', 'threadId': thread,
-           'command': cmd[:MAX_STORED], 'commandSha256': sha, 'cwd': ev.get('cwd') or os.getcwd(),
-           'reason': what[:1000], 'createdAt': _iso(now)}
-    if len(cmd) > MAX_STORED:
-        req['commandTruncated'] = True
+    req = {'version': 1, 'id': rid, 'guard': 'actions-disable-guard', 'threadId': thread, 'command': cmd,
+           'commandSha256': sha, 'cwd': here, 'reason': what[:1000], 'createdAt': _iso(now)}
     d = os.path.join(folder, 'requests')
     os.makedirs(d, mode=0o700, exist_ok=True)
+    _drop_old_tmp(d, now)
     tmp = os.path.join(d, f'.{rid}.tmp')
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
         json.dump(req, f)
     os.replace(tmp, os.path.join(d, f'{rid}.json'))   # T3 never sees half a request
-    return (f' Waiting for owner approval: request {rid} is on the owner\'s list in T3 (Waiting on you, and the top '
-            'thread). Do not retry, wait or poll: go on with other work, or end your turn. If the owner approves, '
-            f'T3 wakes this thread (guard-approval:{rid}); then run exactly the same command once and it passes.'), rid
+    where = 'Waiting on you, and the top thread' if thread else 'Waiting on you'
+    return (f' Waiting for owner approval: request {rid} is on the owner\'s list in T3 ({where}). Do not retry, '
+            'wait or poll: go on with other work, or end your turn. If the owner approves, T3 wakes this thread or '
+            f'the top one ([guard approval {rid}]); then run exactly the same command once, in {here}, and it '
+            'passes.'), rid
+
+
+def _drop_old_tmp(folder, now):
+    """Removes the temp files of requests that a crash left more than an hour ago."""
+    try:
+        with os.scandir(folder) as entries:
+            for e in entries:
+                if e.name.startswith('.') and e.name.endswith('.tmp'):
+                    try:
+                        if now - e.stat(follow_symlinks=False).st_mtime > 3600:
+                            os.unlink(e.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 def with_problem(out):
@@ -855,6 +1007,7 @@ def answer():
     what = why[len(PREFIX):].replace(f'. {RULE}', '')
     note, rid = '', None
     if cmd and isinstance(ev, dict):
+        alarm(max(BUDGET - since_start(), 2.0))   # also after a Slow or a crash: the files are read with a limit
         try:
             note, rid = approval(cmd, what, ev, env)
         except BaseException as e:   # noqa: BLE001 - the refusal goes out anyway
