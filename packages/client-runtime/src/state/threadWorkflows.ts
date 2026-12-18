@@ -182,16 +182,21 @@ export function getUserQueuedThreadRuns(
 ): ReadonlyArray<Run> {
   if (!projection.runs.some((run) => run.status === "queued")) return [];
 
-  const automaticCompletionMessageIds = new Set(
+  // Fork: only what a person typed is listed; the server still delivers the rest in queue order.
+  const machineSentMessageIds = new Set(
     projection.messages
       .filter(
         (message) =>
-          message.delegatedCompletion !== undefined || message.notification !== undefined,
+          message.delegatedCompletion !== undefined ||
+          message.notification !== undefined ||
+          message.createdBy === "agent" ||
+          message.createdBy === "system" ||
+          message.scheduledTaskId !== undefined,
       )
       .map((message) => message.id),
   );
   return projection.runs.filter(
-    (run) => run.status === "queued" && !automaticCompletionMessageIds.has(run.userMessageId),
+    (run) => run.status === "queued" && !machineSentMessageIds.has(run.userMessageId),
   );
 }
 
