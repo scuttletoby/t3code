@@ -132,13 +132,16 @@ class GitHub:
 
 def base_config(sha, cwd=None, env=None):
     """fork_checks of CONFIG_PATH on commit sha, fetched from origin when the checkout lacks it."""
-    def git(*args):
+    def git(*args, local=False):
+        # local: no lazy fetch. In the partial checkout cat-file would fetch a missing commit from origin itself, a
+        # fetch the timeout cuts and nothing tries again (#2050's summary failed closed so); the fetch below is the one.
+        run_env = {**(os.environ if env is None else env), 'GIT_NO_LAZY_FETCH': '1'} if local else env
         try:
-            return subprocess.run(['git', *args], cwd=cwd, env=env, capture_output=True, timeout=GIT_TIMEOUT)
+            return subprocess.run(['git', *args], cwd=cwd, env=run_env, capture_output=True, timeout=GIT_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise ConfigError(f'git {args[0]} failed: {e}') from None
 
-    if git('cat-file', '-e', f'{sha}^{{commit}}').returncode != 0:
+    if git('cat-file', '-e', f'{sha}^{{commit}}', local=True).returncode != 0:
         r = git('fetch', '-q', '--no-tags', '--no-recurse-submodules', '--depth=1', '--filter=blob:none', 'origin', sha)
         if r.returncode != 0:
             raise ConfigError(f'cannot fetch the base commit {sha}: {r.stderr.decode(errors="replace").strip()}')
