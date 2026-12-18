@@ -1,6 +1,6 @@
 /**
  * Fork (assistant, issue 879): `t3_thread_roles` lists the `threadRoles` pointers, each marked by
- * the contracts threadRoles.ts rule, and an orchestrator thread that names no effort (issue 876).
+ * the contracts threadRolesRule.ts rule, and an orchestrator thread that names no effort (issue 876).
  * Read only. Docs: docs/fork/assistant.md.
  */
 import {

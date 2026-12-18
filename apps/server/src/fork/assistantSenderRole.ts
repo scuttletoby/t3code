@@ -1,6 +1,6 @@
 /**
  * Fork: keeps the contracts' assistant id (forkAssistantSender.ts) equal to the thread that holds
- * `threadRoles.assistant` now by threadRoles.ts's `threadRoleProblem`, following the setting and that
+ * `threadRoles.assistant` now by threadRolesRule.ts's `threadRoleProblem`, following the setting and that
  * thread's events; a failed read, lost events or a stopped follower hold `null`. Wired in
  * forkLayers.ts (boot span).
  */

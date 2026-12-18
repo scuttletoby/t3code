@@ -811,11 +811,13 @@ it.effect(
           Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
           Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
           Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
-          Layer.provide(Layer.merge(
-  // The services the tools declare; these tests never move a thread (was ThreadHandoff.testkit.ts).
-  Layer.mock(ThreadHandoff.ThreadHandoff)({}),
-  Layer.mock(HandoffImport.HandoffImport)({}),
-)),
+          Layer.provide(
+            Layer.merge(
+              // The services the tools declare; these tests never move a thread (was ThreadHandoff.testkit.ts).
+              Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+              Layer.mock(HandoffImport.HandoffImport)({}),
+            ),
+          ),
         ),
       ),
     ),
