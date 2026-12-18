@@ -372,24 +372,19 @@ class QueueTests(unittest.TestCase):
         self.host.set_slice(used_mb=0)
         self.assertTrue(self.decide(6000, keep=False)[0])
 
-    def test_swap_under_the_floor_with_little_free_memory_admits_nobody(self):
-        # 2124 MB available: the job (100) and vmReserveMb (1024) fit, swapFreeMinMb (1024) besides does not
-        self.host.set_avail(2124, swap_total_mb=4096, swap_free_mb=900)
-        ok, why, _ = self.decide(100, keep=False)
-        self.assertFalse(ok)
-        self.assertIn('swap free 900 MB is under swapFreeMinMb 1024 MB', why)
-        self.assertTrue(self.decide(100, keep=False, swapFreeMinMb=0)[0])
-        self.host.set_avail(2124, swap_total_mb=4096, swap_free_mb=1100)
-        self.assertTrue(self.decide(100, keep=False)[0])
-        self.host.set_avail(2124, swap_total_mb=0, swap_free_mb=0)      # no swap at all: no swap check
-        self.assertTrue(self.decide(100, keep=False)[0])
-
-    def test_swap_under_the_floor_beside_plenty_of_free_memory_admits(self):
-        # 12-13: 214 MB of swap free (cold pages) beside 22 GB available held CI for an hour
-        self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=214)
+    def test_low_swap_counts_only_with_memory_pressure(self):
+        # 12-13: 214 MB of swap free (cold pages) beside 22 GB available held CI for an hour; 12-18: full swap asked
+        # each job for 1 GB of available memory on top, beside ~1 % pressure. Low swap asks nothing more of memory:
+        # the job and vmReserveMb fit in available memory, so it starts while the machine is calm
+        self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=0)
         self.assertTrue(self.decide(3072, keep=False)[0])
-        self.host.set_avail(2148, swap_total_mb=4096, swap_free_mb=900)    # 100 + 1024 + 1024: just covered
+        self.host.set_avail(1124, swap_total_mb=4096, swap_free_mb=0)     # 100 + vmReserveMb 1024: just covered
         self.assertTrue(self.decide(100, keep=False)[0])
+        self.host.set_avail(1123, swap_total_mb=4096, swap_free_mb=0)     # the box check still holds it
+        self.assertFalse(self.decide(100, keep=False)[0])
+        self.host.set_avail(2124, swap_total_mb=0, swap_free_mb=0)        # no swap at all: no swap check
+        self.assertTrue(self.decide(100, keep=False)[0])
+        self.host.set_avail(2124, swap_total_mb=4096, swap_free_mb=900)
         self.host.set_slice(used_mb=0, full10=6.0)      # real pressure still holds it
         self.assertFalse(self.decide(100, keep=False)[0])
 
@@ -1819,10 +1814,7 @@ MUTATIONS = {
     'the pressure brake': ("if facts['full10'] > cfg['pressureFull10'] or facts['some60'] > cfg['pressureSome60']:",
                            'if False:', 'test_memory_pressure_admits_nobody'),
     'the swap floor': ('            if swap_free < floor:\n', '            if False:\n',
-                       'test_swap_under_the_floor_with_little_free_memory_admits_nobody'),
-    'free memory covers low swap': ('                if box_room < min(me.mb * MB, budget) + floor:\n',
-                                    '                if True:\n',
-                                    'test_swap_under_the_floor_beside_plenty_of_free_memory_admits'),
+                       'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
     'machine pressure holds low swap': ("if psi[0] > cfg['pressureFull10'] or psi[1] > cfg['pressureSome60']:",
                                         'if False:', 'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
     'unknown machine pressure holds low swap': ("psi = facts.get('machinePsi')\n",

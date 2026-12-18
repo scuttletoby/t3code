@@ -17,10 +17,10 @@ owed     for every admitted job: the part of its reservation it has not used yet
          job that has not grown yet still holds its room, and a job that has grown is counted once
 
 and the slice is not under memory pressure (full avg10 > pressureFull10 or some avg60 > pressureSome60), and the
-machine has swapFreeMinMb of swap free or, short of that, room in MemAvailable (less vmReserveMb and owed) for the
-job and swapFreeMinMb besides and no memory pressure on the whole machine (/proc/pressure/memory, same limits; low
-swap with that file missing or garbled, or with no SwapFree or MemAvailable figure, waits; not checked on a machine
-without swap), and then the optional admitCommand
+machine has swapFreeMinMb of swap free or, short of that, no memory pressure on the whole machine
+(/proc/pressure/memory, same limits: low swap alone is cold pages, it counts only with memory pressure; low swap with
+that file missing or garbled, or with no SwapFree or MemAvailable figure, waits; not checked on a machine without
+swap), and then the optional admitCommand
 (the machine's own check, argv with {mb} filled in, run under the queue lock with a time limit) exits 0; any other
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it
 by the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of
@@ -597,9 +597,10 @@ class Queue:
             return False, (f'the slice is under memory pressure (full avg10 {facts["full10"]:.1f}%, '
                            f'some avg60 {facts["some60"]:.1f}%)'), fig
         # Low swap alone is cold pages of idle processes (swapped out once, never touched again): it holds jobs
-        # only while memory is tight too, when MemAvailable less vmReserveMb and what admitted jobs owe cannot take
-        # this job and swapFreeMinMb besides (12-13: 214 MB of swap free beside 22 GB available held CI an hour),
-        # or while the whole machine waits for memory. Swap is a machine-wide state: the slice's own pressure (the
+        # only while the whole machine waits for memory (12-13: 214 MB of swap free beside 22 GB available held CI
+        # an hour; 12-18: full swap held every job for 1 GB of available memory beside 12 GB available and ~1 %
+        # pressure). The job's own room in MemAvailable is the box check above, with no swap extra on top.
+        # Swap is a machine-wide state: the slice's own pressure (the
         # brake above) says nothing about other slices swapping hard, so the machine's PSI counts here, and a PSI
         # that cannot be read waits (a wrong admit is the worst outcome; lib/capacity_rule.py counts it elevated).
         # A figure missing from meminfo is never a silent pass.
@@ -613,8 +614,6 @@ class Queue:
                 psi = facts.get('machinePsi')
                 if box_room is None:
                     return False, f'{low} and available memory is unknown (no MemAvailable figure in meminfo)', fig
-                if box_room < min(me.mb * MB, budget) + floor:
-                    return False, f'{low} and available memory does not cover it', fig
                 if psi is None:
                     return False, (f'{low} and the machine memory pressure is unknown (its PSI file is missing, '
                                    f'unreadable or garbled): cannot tell cold pages from swapping'), fig

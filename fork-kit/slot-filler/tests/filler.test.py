@@ -3171,9 +3171,10 @@ class ItemCapacity(Base):
         self.assertTrue(any('waiting l1:' in l and 'waiting for 2048 MB on local: local low on memory '
                             '(available=1500MB' in l for l in self.log_lines()))
         self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=500MB\nNOT OK\n')
-        self.run_filler()                                         # swapfree keeps the rule's own 1024
+        self.w.local_memory['pressure'] = None
+        self.run_filler()                                         # swapfree keeps the rule's own 1024 ...
         self.assertEqual(self.started_ids(), ['l0'])
-        self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=1100MB\nNOT OK\n')
+        self.w.local_memory['pressure'] = 'none'                  # ... but low swap counts only with pressure
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l0', 'l1'])
 
@@ -6346,7 +6347,10 @@ MUTATIONS = {
         "if r.get('pressure') in ('elevated', 'severe'):", "if False:",
         'Memory.test_memory_pressure_and_low_swap_brake_a_machine'),
     'memory: low swap brakes': (
-        "sf < min(floor, st // 2):", "sf < 0:", 'Memory.test_memory_pressure_and_low_swap_brake_a_machine'),
+        "and sf < min(floor, st // 2)):", "and sf < 0):", 'Memory.test_memory_pressure_and_low_swap_brake_a_machine'),
+    'memory: low swap counts only with pressure': (
+        "return not (isinstance(r, dict) and r.get('pressure') == 'none')", "return True",
+        'Memory.test_low_swap_without_memory_pressure_starts'),
     'memory: a failed linked reading is skipped': (
         "elif a.get('error') or whole_mb(a.get('availableMb')) is None:", "elif False:",
         'Memory.test_a_linked_machine_whose_reading_fails_is_skipped_for_the_pass'),
@@ -7266,13 +7270,23 @@ class Memory(Base):
 
     def test_memory_pressure_and_low_swap_brake_a_machine(self):
         self.w.api.mem = {'env-north': {'availableMb': 60000, 'pressure': 'elevated'}}
-        self.w.local_memory.update(swapFreeMb=300)
+        self.w.local_memory.update(swapFreeMb=300, pressure=None)     # low swap with pressure unknown waits
         self.item('w1')
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
         lines = self.log_lines()
         self.assertTrue(any('north memory pressure elevated' in l for l in lines))
         self.assertTrue(any('local low on swap (300 of 4096 MB free' in l for l in lines))
+
+    def test_low_swap_without_memory_pressure_starts(self):
+        # 12-18: full swap (cold pages of idle containers) beside plenty of available memory and no pressure held
+        # every start; the machine rule counts swap only with memory pressure
+        self.w.local_memory.update(swapFreeMb=0, pressure='none')
+        self.w.api.mem = {'env-north': {'availableMb': 100, 'totalMb': 8192, 'pressure': 'none'}}   # no room there
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.machine_of('w1'), 'local')
 
     def test_a_workflow_writer_goes_only_where_the_token_can_push_workflows(self):
         self.w.local_memory['availableMb'] = 60000          # local has the most room
