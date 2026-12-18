@@ -670,12 +670,15 @@ class Wiring(unittest.TestCase):
         self.assertEqual(job['uses'], './.github/workflows/fork-tests.yml')
         # release mode (every job, never a skip) of exactly the commit it runs on, where its checks land
         self.assertEqual(job['with'], {'ref': '${{ github.sha }}'})
-        # A schedule run skips only a commit a schedule run tested green (`seen`); a run by hand always tests.
+        # A schedule run skips only a commit a run on main (schedule or by hand) tested green (`seen`); a run by
+        # hand always tests.
         self.assertEqual(job['needs'], 'seen')
         self.assertIn('!needs.seen.outputs.tested_by', job['if'])
         find = d['jobs']['seen']['steps'][0]
         self.assertEqual(find['if'], "github.event_name == 'schedule'")
         self.assertIn('Tests / fork-ci-result', find['run'])
+        self.assertIn('-f branch=main', find['run'])
+        self.assertNotIn('event=', find['run'])
         self.assertIn('!needs.seen.outputs.tested_by', d['jobs']['alert']['if'])
 
     def test_fork_tests_daily_saves_the_caches_only_a_push_saved(self):
