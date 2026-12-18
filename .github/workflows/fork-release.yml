@@ -2,7 +2,8 @@ name: Fork release
 
 # Builds this fork's release `v<upstream>.fork.<n>` (nightly) or `v<upstream>-fork.<n>` (stable):
 # upstream's tests, the Linux x64 server archive, and the desktop apps (Linux x64, Windows x64,
-# macOS arm64), with SHA256SUMS over all of them, on GitHub-hosted runners and unsigned
+# macOS arm64), with SHA256SUMS over all of them, on GitHub-hosted runners (a manual run on main:
+# the macOS jobs on the owner's Mac when it is free, see the `route` job) and unsigned
 # (macOS: ad hoc) unless signing secrets exist. <upstream> is the newest upstream tag of the
 # channel (variable FORK_FOLLOW_CHANNEL, default nightly) the commit contains; <n> counts the
 # fork's earlier builds of it. Both names read as the app's stable track, so the builds use the
@@ -206,6 +207,169 @@ jobs:
       # The app ships here, not the host tools: their tests (fork-tests.yml's tooling job) gate Fork CI release
       # through Fork tests daily instead. Every app job still runs. To roll back: drop this line.
       app_only: true
+
+  # Where the macOS build and its signature check run (.github/fork-fleet.md, "The release pool"): the
+  # owner's Mac when this is a manual run on main by the owner (the upstream sync's release, a
+  # workflow_call, never is) and the Mac's dispatcher reported a free slot (awake, on power, lid
+  # open, memory free) within 3 minutes; GitHub-hosted otherwise, and always with the repository
+  # variable FORK_RELEASE_RUNNERS=github. The script comes from this workflow's own commit. Each
+  # label ends with -a<this attempt>, so a re-run of failed jobs (route does not run again) takes
+  # the hosted runner. A job that waits 3 minutes for the Mac's runner cancels the run
+  # (release_watch), and fork-fleet.yml's rescue then re-runs the failed jobs GitHub-hosted.
+  route:
+    name: Route macOS jobs
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      attempt: ${{ steps.route.outputs.attempt }}
+      watch: ${{ steps.route.outputs.watch }}
+      want: ${{ steps.route.outputs.want }}
+      mac_build: ${{ steps.route.outputs.mac_build }}
+      mac_verify: ${{ steps.route.outputs.mac_verify }}
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ github.workflow_sha }}
+          HISTORY: tip
+          SPARSE: /.github/fork-fleet.json /.github/scripts/
+        run: |
+          set -euo pipefail
+          # git_retry: a copy of .github/scripts/fork-git-retry.sh (the checkout has no files yet); fork-git-retry.test.py holds it to that file.
+          git_retry() {
+            local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+            net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
+            net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
+            net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
+            real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
+            read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
+            while :; do
+              limit=$((end - SECONDS))
+              ((limit < ${GIT_RETRY_TRY:-90})) || limit=${GIT_RETRY_TRY:-90}
+              ((limit > 0)) || limit=1
+              code=0
+              if [[ -n "${GIT_RETRY_STDIN:-}" ]]; then
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&- < "$GIT_RETRY_STDIN")" || code=$?; } 3>&1
+              else
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&-)" || code=$?; } 3>&1
+              fi
+              [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+              ((code)) || return 0
+              if ((code != 124 && code != 137)) && { ! grep -qE "$net" <<< "$err" || grep -qE "$real" <<< "$err"; }; then
+                return "$code"
+              fi
+              if ((try > ${#waits[@]})) || ((SECONDS + ${waits[try - 1]} + 5 > end)); then
+                echo "::error::git $1: a connection error on try $try, the last one (git_retry: no tries or time left)" >&2
+                return "$code"
+              fi
+              echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
+          case "$HISTORY" in
+            full) history=(--filter=blob:none) ;;
+            tip) history=(--depth=1 --filter=blob:none) ;;
+            *) echo "::error::HISTORY is full or tip, not '$HISTORY'." >&2; exit 1 ;;
+          esac
+          read -r -a sparse <<< "$SPARSE"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
+          # name first.
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+          git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Route
+        id: route
+        # Any trouble here leaves every output empty: GitHub-hosted, as before the release pool.
+        continue-on-error: true
+        shell: bash
+        env:
+          FLEET_MODE: ${{ vars.FORK_RELEASE_RUNNERS }}
+          FLEET_BEACON_MAC: ${{ vars.FLEET_BEACON_MAC }}
+        run: python3 -I .github/scripts/fork-fleet.py route-release
+
+  release_watch:
+    name: Release pool watch
+    needs: [route]
+    if: needs.route.outputs.watch == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      actions: write
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ github.workflow_sha }}
+          HISTORY: tip
+          SPARSE: /.github/fork-fleet.json /.github/scripts/
+        run: |
+          set -euo pipefail
+          # git_retry: a copy of .github/scripts/fork-git-retry.sh (the checkout has no files yet); fork-git-retry.test.py holds it to that file.
+          git_retry() {
+            local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+            net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
+            net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
+            net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
+            real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
+            read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
+            while :; do
+              limit=$((end - SECONDS))
+              ((limit < ${GIT_RETRY_TRY:-90})) || limit=${GIT_RETRY_TRY:-90}
+              ((limit > 0)) || limit=1
+              code=0
+              if [[ -n "${GIT_RETRY_STDIN:-}" ]]; then
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&- < "$GIT_RETRY_STDIN")" || code=$?; } 3>&1
+              else
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&-)" || code=$?; } 3>&1
+              fi
+              [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+              ((code)) || return 0
+              if ((code != 124 && code != 137)) && { ! grep -qE "$net" <<< "$err" || grep -qE "$real" <<< "$err"; }; then
+                return "$code"
+              fi
+              if ((try > ${#waits[@]})) || ((SECONDS + ${waits[try - 1]} + 5 > end)); then
+                echo "::error::git $1: a connection error on try $try, the last one (git_retry: no tries or time left)" >&2
+                return "$code"
+              fi
+              echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+            done
+          }
+          [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
+          case "$HISTORY" in
+            full) history=(--filter=blob:none) ;;
+            tip) history=(--depth=1 --filter=blob:none) ;;
+            *) echo "::error::HISTORY is full or tip, not '$HISTORY'." >&2; exit 1 ;;
+          esac
+          read -r -a sparse <<< "$SPARSE"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
+          # name first.
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+          git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Cancel the run if a macOS job waits too long for the Mac
+        shell: bash
+        env:
+          FLEET_WANT: ${{ needs.route.outputs.want }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/fork-fleet.py watch --release
 
   build_bundle:
     name: Build JS bundle
@@ -414,7 +578,7 @@ jobs:
 
   desktop_mac_arm64:
     name: Desktop macOS arm64
-    needs: [preflight, build_bundle]
+    needs: [preflight, build_bundle, route]
     uses: ./.github/workflows/release-desktop.yml
     secrets:
       CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -442,7 +606,8 @@ jobs:
       clerk_cli_oauth_client_id: ""
       relay_url: ""
       label: macOS arm64
-      runner: ${{ vars.FORK_MACOS_RUNNER || 'macos-26' }}
+      # The Mac (route's JSON labels) for route's own attempt; GitHub-hosted otherwise.
+      runner: ${{ needs.route.outputs.attempt == github.run_attempt && needs.route.outputs.mac_build || vars.FORK_MACOS_RUNNER || 'macos-26' }}
       platform: mac
       target: dmg
       arch: arm64
@@ -469,8 +634,8 @@ jobs:
   # hashes this job prints with SHA256SUMS, so the files that ship are the ones checked here.
   verify_mac_signature:
     name: Verify macOS signatures
-    needs: [desktop_mac_arm64]
-    runs-on: ${{ vars.FORK_MACOS_RUNNER || 'macos-26' }}
+    needs: [desktop_mac_arm64, route]
+    runs-on: ${{ needs.route.outputs.attempt == github.run_attempt && needs.route.outputs.mac_verify && fromJSON(needs.route.outputs.mac_verify) || vars.FORK_MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 120
     permissions: {}
     outputs:
