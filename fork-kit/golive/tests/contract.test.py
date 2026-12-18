@@ -94,7 +94,7 @@ UPSTREAM = [
     ('apps/server/src/cli/update.ts', 'allowDowngrade: Flag.Boolean("allow-downgrade")',
      'back: update --allow-downgrade'),
     ('apps/server/src/cli/update.ts', 'yes: Flag.Boolean("yes")', 'back: update --yes restarts the service'),
-    ('apps/server/src/cli/config.ts', 'export const baseDirFlag = Flag.String("base-dir")', 'back: update --base-dir'),
+    ('apps/server/src/cli/serverFlags.ts', 'export const baseDirFlag = Flag.String("base-dir")', 'back: update --base-dir'),
     # keptruntime.py: upstream prunes old runtimes at the end of every update, so W1 keeps its own copy
     ('apps/server/src/cli/update.ts', '      keep: [currentVersion, targetVersion],',
      'keptruntime: every update prunes the runtimes it does not keep (the old build after the switch, W2, W3)'),
@@ -161,11 +161,11 @@ REHEARSE_UPSTREAM = [
      'R2: auth commands open the database through layerCliConfig'),
     ('apps/server/src/persistence/Sqlite.ts', 'export const layerCliConfig = makeLayerConfig(\n  '
      'makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),', 'R2: layerCliConfig migrates as owner'),
-    ('apps/server/src/cli/server.ts', 'const holdWorkFlag = Flag.Boolean("hold-work")', 'R3 serve --hold-work'),
-    ('apps/server/src/cli/config.ts', 'const portFlag = Flag.Int("port")', 'R3 --port'),
-    ('apps/server/src/cli/config.ts', 'const hostFlag = Flag.String("host")', 'R3 --host'),
-    ('apps/server/src/cli/config.ts', 'const noBrowserFlag = Flag.Boolean("no-browser")', 'R3 --no-browser'),
-    ('apps/server/src/cli/config.ts', 'export const baseDirFlag = Flag.String("base-dir")', '--base-dir'),
+    ('apps/server/src/cli/serverCommand.ts', 'const holdWorkFlag = Flag.Boolean("hold-work")', 'R3 serve --hold-work'),
+    ('apps/server/src/cli/serverFlags.ts', 'const portFlag = Flag.Int("port")', 'R3 --port'),
+    ('apps/server/src/cli/serverFlags.ts', 'const hostFlag = Flag.String("host")', 'R3 --host'),
+    ('apps/server/src/cli/serverFlags.ts', 'const noBrowserFlag = Flag.Boolean("no-browser")', 'R3 --no-browser'),
+    ('apps/server/src/cli/serverFlags.ts', 'export const baseDirFlag = Flag.String("base-dir")', '--base-dir'),
 ]
 
 REPORT_FILE = 'apps/server/src/golive/forkReport.ts'

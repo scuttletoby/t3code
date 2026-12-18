@@ -13,7 +13,7 @@ import {
 } from "@t3tools/contracts";
 import { useState } from "react";
 
-import { useThreadShells } from "../../../state/entities";
+import { useThreadShells } from "../../fork/forkThreadShells";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../../ui/select";

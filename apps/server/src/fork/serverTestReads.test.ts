@@ -72,29 +72,29 @@ describe("server test reads by path", () => {
     // The replay fixtures: by a literal path, and through the scenario folder a template names.
     expect(
       has(
-        `${S}/orchestration-v2/testkit/OrchestratorReplayRecovery.integration.test.ts`,
+        "apps/server/replays/Recovery.replay.test.ts",
         "file",
-        `${S}/orchestration-v2/testkit/fixtures/provider_thread_resume/codex_transcript.ndjson`,
+        "apps/server/testkit/fixtures/provider_thread_resume/codex_transcript.ndjson",
       ),
     ).toBe(true);
     expect(
       has(
-        `${S}/orchestration-v2/testkit/fixtures/index.ts`,
+        "apps/server/testkit/fixtures/index.ts",
         "folder",
-        `${S}/orchestration-v2/testkit/fixtures`,
+        "apps/server/testkit/fixtures",
       ),
     ).toBe(true);
   });
 
   it("changing a fixture a server test reads selects that test", () => {
     const fixture =
-      "apps/server/src/orchestration-v2/testkit/fixtures/provider_thread_resume/codex_transcript.ndjson";
+      "apps/server/testkit/fixtures/provider_thread_resume/codex_transcript.ndjson";
     const { counted } = shards.changedReaders(reads, [fixture]);
     // Counted as changed, so vitest picks the test itself and every test that imports a counted testkit.
     expect(counted).toContain(
-      "apps/server/src/orchestration-v2/testkit/OrchestratorReplayRecovery.integration.test.ts",
+      "apps/server/replays/Recovery.replay.test.ts",
     );
-    expect(counted).toContain("apps/server/src/orchestration-v2/testkit/fixtures/index.ts");
+    expect(counted).toContain("apps/server/testkit/fixtures/index.ts");
     expect(counted).not.toContain("apps/server/src/fork/continuationSlot.test.ts");
   });
 

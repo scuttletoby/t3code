@@ -3,7 +3,7 @@
 import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
 import { useEffect } from "react";
 
-import type { ThreadSyncPhase } from "../../../threadSync";
+import type { ThreadSyncPhase } from "@t3tools/client-runtime/state/threads";
 import {
   composerDraftHasUserContent,
   composerTargetKey,
