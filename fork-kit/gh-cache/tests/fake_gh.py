@@ -5,7 +5,8 @@ State in $FAKE_GH_DIR: `rest` (the REST body; its ETag is a hash of it), `gql` (
 (an HTTP status every call fails with), `sleep` (seconds each GraphQL read takes), `checks_exit`
 (what `pr checks` exits with: 1 a check failed, 8 one is pending), `project` (what `project item-list|field-list`
 prints), `probe` (the board's updatedAt in a project probe; `probe_items` items, `probe_fail` makes the probe
-fail). Like gh 2.x: `--include` prints a
+fail, `probe_item` the first item's updatedAt, `probe_after` the board's updatedAt once the next real board read ran). Like
+gh 2.x: `--include` prints a
 status line and CRLF headers, then a blank CRLF line; a matching If-None-Match is a 304 with exit 1; --jq takes
 `.name` (a string prints raw) or `.items[]` (one value per line).
 """
@@ -43,7 +44,8 @@ def probe(v):
         total, start = int(read('probe_items', '3')), int(v['after'] or -1) + 1
         end = min(total, start + v['first'])
         project['items'] = {'totalCount': total, 'pageInfo': {'hasNextPage': end < total, 'endCursor': str(end - 1)},
-                            'nodes': [{'id': 'I%d' % i} for i in range(start, end)]}
+                            'nodes': [{'id': 'I%d' % i, 'updatedAt': read('probe_item') if i == 0 else 't'}
+                                      for i in range(start, end)]}
     root = {'projectV2': project}
     sys.stdout.write(json.dumps({'data': {'viewer': root} if 'login' not in v else {'repositoryOwner': root}}))
     return 0
@@ -59,6 +61,8 @@ def main(argv):
     if argv[:2] == ['api', 'graphql'] and stdin and 'on ProjectV2' in stdin:
         return probe(json.loads(stdin)['variables'])
     if argv[:1] == ['project']:
+        if read('probe_after'):                 # the board changes while this call reads it
+            os.replace(os.path.join(D, 'probe_after'), os.path.join(D, 'probe'))
         sys.stdout.write(read('project'))
         return 0
     if argv[:2] == ['api', 'graphql'] or argv[:1] == ['pr'] or argv[:1] == ['issue']:

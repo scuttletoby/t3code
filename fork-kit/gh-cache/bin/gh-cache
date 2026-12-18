@@ -127,7 +127,7 @@ READ_VERBS = {'view', 'list', 'status', 'checks', 'diff', 'download', 'watch', '
 PROJECT_COMMANDS = {'item-list', 'field-list'}
 PROJECT_VALUE = {'--format', '-q', '--jq', '-L', '--limit', '--owner', '--query', '-t', '--template', '--field',
                  '--field-id'}
-READ_TOP = {'auth', 'version', '--version', '-v', 'help', '--help', '-h', 'completion', 'search', 'browse', 'status',
+READ_TOP = {'event', 'auth', 'version', '--version', '-v', 'help', '--help', '-h', 'completion', 'search', 'browse', 'status',
             'config', 'alias', 'extension', 'gpg-key', 'ssh-key', 'attestation'}
 
 
@@ -514,8 +514,9 @@ def answer_ttl(store, conf, gh, argv, key, scope, data):
 # A board's state for `gh project item-list|field-list`, 1 GraphQL point a page of 100 items (the real calls cost
 # 101 a page: gh reads every item's field values). An item's updatedAt moves when one of its field values changes,
 # its content's (issue, pull request, draft) when the title, body, labels or assignees do; adding, removing or
-# archiving an item changes the list; the fields (with their options and iterations) are read whole. Not seen: a
-# label, milestone or repository renamed elsewhere; project_max_age_seconds bounds that.
+# archiving an item changes the list; linked pull requests (they do not move the issue's updatedAt) are read; the
+# fields (with their options and iterations) are read whole. Not seen: a label, milestone, user, team or repository
+# renamed or edited elsewhere; project_max_age_seconds bounds that.
 PROJECT_PROBE = '''query($number: Int!, $first: Int!, $after: String, $query: String, $fields: Boolean!,
     $items: Boolean!%s) {
   %s
@@ -535,7 +536,9 @@ fragment P on ProjectV2 {
     totalCount
     pageInfo { hasNextPage endCursor }
     nodes { id updatedAt isArchived type
-      content { ... on Issue { updatedAt } ... on PullRequest { updatedAt } ... on DraftIssue { updatedAt } } }
+      content { ... on Issue { updatedAt } ... on PullRequest { updatedAt } ... on DraftIssue { updatedAt } }
+      linked: fieldValueByName(name: "Linked pull requests") {
+        ... on ProjectV2ItemFieldPullRequestValue { pullRequests(first: 20) { nodes { id } } } } }
   }
 }'''
 PROBE_OWNER = ('repositoryOwner(login: $login) { ... on User { projectV2(number: $number) { ...P } } '
@@ -565,6 +568,8 @@ def project_shape(argv):
             query = value
     if not owner:
         raise Skip('no owner: gh asks')
+    if argv[1] == 'item-list' and limit > 100 * PROBE_PAGES:
+        raise Skip('board too big to probe')
     return owner, int(plain[0]), limit, query, argv[1] == 'item-list'
 
 
@@ -593,6 +598,8 @@ def project_mark(gh, shape):
             raise Skip('no such project')
         if not pages and project.get('fields', {}).get('totalCount', 0) > 100:
             raise Skip('more than 100 fields')
+        if not items:
+            project.pop('updatedAt', None)      # it moves on every item edit; the fields carry their own times
         pages.append(project)
         if not items:
             break
@@ -608,9 +615,9 @@ def project_mark(gh, shape):
 
 def answer_project(store, conf, gh, argv, key, shape):
     """(code, out, err, result) of a board read: the stored output when the probe sees the board as it was when
-    that output was fetched, else one request for all concurrent identical calls. The mark is taken before the
-    fetch: a change in between only makes the next call fetch again. Writes elsewhere do not drop these entries:
-    the probe sees GitHub itself."""
+    that output was fetched, else one request for all concurrent identical calls. The output is stored only when a
+    probe before and one after the fetch agree: the board did not change while it was read. Writes elsewhere do
+    not drop these entries: the probe sees GitHub itself."""
     max_age = float(conf.get('project_max_age_seconds', 600))
 
     def usable(entry):
@@ -627,11 +634,16 @@ def answer_project(store, conf, gh, argv, key, shape):
             return entry.get('code', 0), entry['out'], entry['err'], 'hit'
         started = time.time()
         code, out, err = capture(gh, argv, None)
-        if code == 0:
+        if code != 0:
+            return code, out, err, 'fail'
+        try:
+            settled = project_mark(gh, shape) == mark
+        except Exception:
+            settled = False
+        if settled:
             safe_put(store, key, {'v': 1, 'kind': 'project', 'at': started, 'mark': mark, 'code': 0, 'out': out,
                                   'err': err})
-            return code, out, err, 'miss'
-        return code, out, err, 'fail'
+        return code, out, err, 'miss'
     finally:
         if fd is not None:
             os.close(fd)

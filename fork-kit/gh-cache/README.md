@@ -21,11 +21,13 @@ script that runs instead of `gh` and calls GitHub's own `gh` for everything it d
 and `GH_FORCE_TTY`. A failed call is never stored. Tokens and headers are never stored (bodies, one ETag, times).
 
 **Board reads.** The probe hashes the board, its fields (with options and iterations) and, for each listed item,
-its id, `updatedAt` (it moves when one of the item's field values changes), archived flag and its issue's, pull
-request's or draft's `updatedAt` (title, body, labels, assignees). Items added, removed or reordered change the
-list. What it cannot see (a label, milestone or repository renamed elsewhere) lasts at most
-`project_max_age_seconds`. A failed probe, more than 100 fields, more than 20 pages or no `--owner` or number: the
-real `gh`. Writes do not drop board entries: the probe asks GitHub itself.
+its id, `updatedAt` (it moves when one of the item's field values changes), archived flag, its issue's, pull
+request's or draft's `updatedAt` (title, body, labels, assignees) and its linked pull requests (they do not move
+the issue's `updatedAt`). Items added, removed or reordered change the list. An output is stored only when a probe
+before and one after the real call agree (the board did not change while it was read). What it cannot see (a
+label, milestone, user, team or repository renamed or edited elsewhere) lasts at most `project_max_age_seconds`. A
+failed probe, more than 100 fields, a `--limit` above 2000 or no `--owner` or number: the real `gh`. Writes do not
+drop board entries: the probe asks GitHub itself. `gh event ...` is a read (it changes nothing the cache holds).
 
 **Failures.** Any cache error (disk, lock, a broken config) runs the real `gh`. A 5xx or rate-limit failure with an
 answer younger than `stale_on_error_seconds` (120) prints that answer, exit 0, and a `gh-cache:` line on stderr; an

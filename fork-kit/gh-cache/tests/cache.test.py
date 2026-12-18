@@ -197,7 +197,17 @@ class Cache(unittest.TestCase):
         self.put('project', '{"items":[3]}\n')
         self.config(project_max_age_seconds=0)                      # renames the probe cannot see: bounded by age
         self.assertEqual(self.run_gh(argv).stdout, b'{"items":[3]}\n')
-        self.assertEqual(self.results(), ['miss', 'hit', 'miss', 'miss'])
+        self.config(project_max_age_seconds=600)
+        self.put('probe_item', 'edited')                            # one item's field value changed
+        self.assertEqual(self.run_gh(argv).stdout, b'{"items":[3]}\n')
+        self.put('probe_items', '151')                              # an item was added
+        self.run_gh(argv)
+        self.put('probe_item', 'edited again')
+        self.put('probe_after', 't3')                               # changed while the real call read it: not stored
+        self.run_gh(argv)
+        self.run_gh(argv)
+        self.run_gh(argv)
+        self.assertEqual(self.results(), ['miss', 'hit', 'miss', 'miss', 'miss', 'miss', 'miss', 'miss', 'hit'])
         fields = ['project', 'field-list', '1', '--owner', '@me']
         self.run_gh(fields)
         self.assertEqual({k: v for k, v in self.board()[1][-1].items() if k in ('items', 'login')}, {'items': False})
