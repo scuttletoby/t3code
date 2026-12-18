@@ -1,0 +1,14 @@
+# caretaker (fork-kit/caretaker): written by caretaker-user-install. Run the installer again to change it.
+[Unit]
+Description=caretaker: keep issues, boards, branches, the agent queue and handoff files in step (fork-kit/caretaker)
+ConditionPathExists=%h/.config/caretaker/config.json
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GH_PROMPT_DISABLED=1
+UnsetEnvironment=GH_TOKEN GITHUB_TOKEN
+ExecStart=/usr/bin/python3 -I -B %h/.local/share/fork-kit/caretaker/bin/caretaker run --config %h/.config/caretaker/config.json
+Nice=10
+TimeoutStartSec=20min
+UMask=0077

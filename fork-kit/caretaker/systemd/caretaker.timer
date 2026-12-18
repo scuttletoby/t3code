@@ -1,0 +1,11 @@
+# caretaker (fork-kit/caretaker): written by caretaker-user-install. Run the installer again to change it.
+[Unit]
+Description=caretaker every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target
