@@ -64,6 +64,12 @@ vi.mock(import("@effect/atom-react"), async (original) => ({
   useAtomValue: (() => false) as never,
 }));
 
+// Fork (lineage pins): every atom reads `false` here, so the pins read none.
+vi.mock(import("../fork/lineagePins/ForkLineagePins"), async (original) => ({
+  ...(await original()),
+  useForkLineagePins: (() => []) as never,
+}));
+
 vi.mock(import("../../state/entities"), () => ({
   useReopenedRemoteTasks: () => new Set(),
   useQuietThreadShell: ((ref: { environmentId: EnvironmentId; threadId: ThreadId } | null) =>
