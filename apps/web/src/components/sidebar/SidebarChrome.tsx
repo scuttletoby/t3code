@@ -45,6 +45,7 @@ import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUp
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { ForkSidebarMemory } from "../fork/sidebarMemory/ForkSidebarMemory"; // Fork: sidebar Memory section
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -337,6 +338,7 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
         <SidebarHostPressureWarning />
         <SidebarProviderUpdatePill />
         <SidebarUpdateArchitectureWarning />
+        <ForkSidebarMemory />
       </div>
       <SidebarUtilityMenu />
     </SidebarFooter>

@@ -421,21 +421,20 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "client",
+    key: "sidebarMemoryEnabled",
+    default: false,
+    off: true,
+    reason: "The sidebar stays upstream's until its owner turns the Memory section on (right-click the sidebar).",
+    decidedIn: "#PRNUM",
+  },
+  {
+    scope: "client",
     key: "ownerQuestionsPage",
     default: true,
     off: false,
     reason:
       "On by default (the owner's decision): Issues opens Waiting on you, the open owner questions of every project, instead of upstream's Issues page. It changes which page the Issues entry opens, nothing else; turn it off in Settings > Fork for upstream's page.",
     decidedIn: "#828",
-  },
-  {
-    scope: "client",
-    key: "workPanelEnabled",
-    default: true,
-    off: false,
-    reason:
-      "On by default: a thread's side panel shows capacity and linked pull request CI next to its sub-agents, matching the working setup.",
-    decidedIn: "#1556",
   },
   {
     scope: "client",

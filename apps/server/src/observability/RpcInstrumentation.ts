@@ -288,7 +288,6 @@ const RPC_AGGREGATES = {
   [WS_METHODS.subscribeServerConfig]: "server",
   [WS_METHODS.subscribeServerLifecycle]: "server",
   [WS_METHODS.subscribeAuthAccess]: "auth",
-  "fork.workPanel": "server", // Fork (work panel)
   "fork.mcpProfileFacts": "server", // Fork (MCP profile facts)
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
