@@ -1,0 +1,14 @@
+# gardener kit: written by gardener-install. Do not edit: run the installer again.
+[Unit]
+Description=fork-align kits: install the latest fork release of each configured kit, as root (fork-kit/gardener)
+ConditionPathExists=/usr/local/libexec/gardener/current/bin/fork-align
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/gardener/current/bin/fork-align kits --apply
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h
+UMask=0022

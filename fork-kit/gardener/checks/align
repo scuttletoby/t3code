@@ -1,0 +1,73 @@
+#!/usr/bin/python3 -IB
+"""align: the findings of fork-align's last run (<stateDir>/latest.json): repositories behind the fork's latest CI
+release, holds that expired or have no end date, bump pull requests closed without merging, kits on this machine
+behind the release, kit upgrades that failed, the T3 build behind, skills of one name with different content in two
+repositories, and a run that is too old. Report only; fork-align's own timers fix what they can.
+
+Options:
+  state         "~/.local/state/fork-align/latest.json"
+  staleMinutes  90: a result older than this is a finding (the timer runs every 15 minutes)
+"""
+import datetime, json, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+ctx = read_context()
+opt = ctx['options']
+path = opt.get('state') or '~/.local/state/fork-align/latest.json'
+path = os.path.join(os.path.expanduser('~'), path[2:]) if path.startswith('~/') else path
+stale = int(opt.get('staleMinutes') or 90)
+FIX_RUN = 'systemctl --user enable --now fork-align.timer (fork-kit/gardener/README.md, fork-align)'
+
+try:
+    with open(path, encoding='utf-8') as f:
+        r = json.load(f)
+    at = datetime.datetime.fromisoformat(r['at'])
+except (OSError, ValueError, KeyError, TypeError):
+    emit('align.no-result', 'warn', f'fork-align has no readable result at {path}', where=path, fix=FIX_RUN)
+    sys.exit(0)
+
+age = (datetime.datetime.now(datetime.timezone.utc) - at).total_seconds() / 60
+if age > stale:
+    emit('align.stale', 'warn', f'fork-align last ran {int(age)} minutes ago', where=path, fix=FIX_RUN)
+for e in r.get('errors') or []:
+    emit('align.unreadable', 'warn', e, where=r.get('source', ''), key=e[:80])
+latest = (r.get('latest') or {}).get('tag', '?')
+for x in r.get('repos') or []:
+    repo, hold, pr = x.get('repo', ''), x.get('hold') or {}, x.get('pr') or {}
+    if x.get('status') == 'unreadable':
+        emit('align.unreadable', 'warn', f'{repo}: {x.get("error", "")}', where=repo, key=repo)
+    if hold.get('state') == 'no-end':
+        emit('align.hold-no-end', 'error', f'{repo} holds {x.get("tag")} with no end date ({hold.get("why", "")})',
+             where=repo, fix='give forkCi.hold an "until" date, or remove the hold', key=repo)
+    elif hold.get('state') == 'expired':
+        emit('align.hold-expired', 'warn', f'{repo}: the hold on {x.get("tag")} ended {hold.get("until")}',
+             where=repo, fix='remove the hold; the next fork-align tick opens the pin pull request', key=repo)
+    if x.get('status') == 'behind':
+        text = f'{repo} pins {x.get("tag")}, {x.get("behind")} behind {latest}'
+        if pr.get('state') == 'CLOSED':
+            emit('align.bump-closed', 'error', f'{text}: its pin pull request was closed without merging',
+                 where=pr.get('url', repo), fix='reopen and merge it, or add a hold with an end date', key=repo)
+        elif pr.get('url'):
+            emit('align.pin-behind', 'info', f'{text}: pin pull request {pr["url"]} {pr.get("state", "")}',
+                 where=pr['url'], key=repo)
+        else:
+            emit('align.pin-behind', 'warn', text + (f' (bump failed: {pr["error"]})' if pr.get('error') else ''),
+                 where=repo, fix='fork-align tick opens the pin pull request', key=repo)
+for k in r.get('kits') or []:
+    if k.get('status') == 'behind':
+        emit('align.kit-behind', 'warn', f'kit {k["kit"]} runs {k.get("sha", "")[:12]}, not {latest}'
+             + ('' if k.get('managed') else ' (no automatic upgrade configured)'), where=k['kit'], key=k['kit'],
+             fix='fork-align kits --apply (root), or the kit\'s bootstrap')
+for name, a in sorted(((r.get('kitApply') or {}).get('kits') or {}).items()):
+    if a.get('result') in ('failed', 'rolled-back'):
+        emit('align.kit-upgrade-failed', 'error', f'kit {name}: upgrade to {a.get("sha", "")[:12]} {a["result"]}: '
+             f'{a.get("error", "")}', where=name, key=name, fix='read the error, fix, run fork-align kits --apply')
+t3 = r.get('t3') or {}
+if t3.get('status') == 'behind':
+    emit('align.t3-behind', 'warn', f'T3 runs {t3.get("active")}, latest release {t3.get("latest")}', where='t3',
+         fix='let T3 update itself (Settings), or install the latest release')
+for s in r.get('skillCopies') or []:
+    emit('align.skill-copies', 'warn', f'skill {s["name"]} differs between '
+         + ', '.join(f'{c["repo"]}:{c["path"]}' for c in s['copies']), where=s['name'], key=s['name'],
+         fix='keep one general copy in the fork kit and a thin project adapter')

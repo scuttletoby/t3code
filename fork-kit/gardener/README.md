@@ -7,7 +7,8 @@ issue per project, updated in place. It reports; it changes nothing, unless a ch
 (and then only what that check documents as its fix).
 
 Linux, plain Python 3 standard library. A systemd user timer runs it every hour; each project runs once a day, in
-its own window.
+its own window. The kit also ships [fork-align](#fork-align-every-repository-and-machine-on-the-latest-release),
+which keeps every project repository and this machine's kits on the fork's latest release, every 15 minutes.
 
 ## What one run does
 
@@ -163,6 +164,10 @@ More than 200 findings are cut to 200 and one `gardener.more-findings`.
 
 All report only, and none needs root. Options as in each script's header.
 
+- **align**: the last result of [fork-align](#fork-align-every-repository-and-machine-on-the-latest-release)
+  (`state`, default `~/.local/state/fork-align/latest.json`): repositories behind the latest release, holds with no
+  end (an error) or expired, bump pull requests closed without merging (an error), kits behind and failed kit
+  upgrades (an error), the T3 build behind, skill copies that differ, and a result older than `staleMinutes` (90).
 - **cleaner-daily**: the last daily run of the [cleaner](../cleaner/README.md) (`fork-cleaner daily`), from its status
   file (`statusFile`, default `~/.local/state/fork-cleaner/daily/last.json`). A run that ended 1 (something failed or
   could not be read: the paths are named) or 2 (it refused to run, for example while an old timer is on) is
@@ -590,6 +595,83 @@ that does want a paid model can point `endpoint` at an OpenAI-compatible gateway
 - **One project fails** (a broken state folder, a GitHub error, any error inside the gardener): the others still
   run; the exit code is 1.
 
+## fork-align: every repository and machine on the latest release
+
+`fork-align` (lib/gardener/align.py) keeps project repositories and this machine in line with the fork's latest CI
+release, without being asked. No model calls; each run reads the release tags and each repository's head with
+`git ls-remote`, and reads a repository's project index and skill folders through the GitHub API only when its head
+or the release changed.
+
+- `fork-align tick` (user timer `fork-align.timer`, every 15 minutes): for each repository in its config that pins
+  an older `ci/vN` (`.t3code/project.json` `forkCi.tag`), with `"bump": true` and no active hold, it runs the latest
+  release's own `fork-kit/adopt/project.py pin --open-pr --service --json` in a fresh shallow clone: the same pin
+  pull request a project's scheduled workflow opens, from the machine's `gh` login, so a project needs no token
+  secret of its own. Once per release; the next ticks only look at that pull request. One **closed without
+  merging** is reported (`align.bump-closed`), never reopened: close it only with a hold. A failed bump is tried
+  again after `retryMinutes`.
+- `fork-align kits --apply` (system timer `fork-align-kits.timer`, hourly, root): each kit in `kits` whose `current`
+  link is not the latest release is installed with that kit's own bootstrap (which refuses a commit not on the
+  protected `ci-release` branch; fork-align also installs nothing when the latest tag is not that branch's tip),
+  then its `selfCheck` runs. A failed bootstrap or self-check installs the release it had before again and is
+  reported; that (kit, release) is not tried again until a newer release. The gardener kit (this code) goes last.
+  Without `--apply` it lists what it would do and writes nothing.
+- `fork-align check` reads and reports only; `fork-align report` prints the last report.
+
+**Holds.** A repository stays on an older pin only with a hold that ends: `forkCi.hold {"until": "YYYY-MM-DD",
+"why": "..."}` in its project index, or the machine file's `holds` (`"what"`: `OWNER/NAME` or `kit:FOLDER`). A
+hold with no end date counts as drift (`align.hold-no-end`, an error, and the repository is bumped anyway); an
+expired one is reported.
+
+**Results.** `<stateDir>/latest.json` (one record per repository, kit, the kit upgrade record, the T3 build) and
+`report.md`, an "Alignment" markdown section a live report can include as it is. The general check `align` turns
+`latest.json` into gardener findings (repositories behind, holds, failed bumps and kit upgrades, the T3 build
+behind its latest release, skills of one name with different content in two repositories, and a result older than
+`staleMinutes`). The T3 build is report only: T3 updates itself.
+
+Config: the machine file's `"fork-align"` section (placeholder names):
+
+```json
+"fork-align": {
+  "source": "FORK_OWNER/FORK",
+  "repos": [{ "repo": "OWNER/APP" }, { "repo": "OWNER/LIBRARY", "bump": false }],
+  "skillDirs": [".claude/skills", ".agents/skills", "Skills", "skills"],
+  "holds": [{ "what": "kit:example-kit", "until": "2027-01-31", "why": "waiting for a fix" }],
+  "kits": [
+    { "dir": "gardener", "args": ["--kit", "gardener", "--timer"], "selfCheck": ["gardener-install", "self-check"] },
+    { "dir": "heavy", "bootstrap": "fork-kit/heavy/bootstrap.sh", "selfCheck": ["heavy-install", "self-check"] }
+  ]
+}
+```
+
+| Key            | Default                         | Meaning                                                                        |
+| -------------- | ------------------------------- | ------------------------------------------------------------------------------ |
+| `source`       | (required)                      | the fork: its `ci/vN` tags, `ci-release` branch and app releases               |
+| `stateDir`     | `~/.local/state/fork-align`     | `cache.json`, `latest.json`, `report.md`, the lock                             |
+| `gh`, `git`    | `gh`, `git`                     | the commands it runs                                                           |
+| `repos`        | `[]`                            | `{"repo", "bump": true}`: repositories to keep on the latest release           |
+| `skillDirs`    | the four above                  | folders whose `<name>/SKILL.md` count as skills                                |
+| `holds`        | `[]`                            | `{"what", "until", "why"}`, all required                                       |
+| `libexec`      | `/usr/local/libexec`            | kit folders (`<dir>/current` -> `versions/<sha>`); every one there is reported |
+| `kits`         | `[]`                            | kits `kits --apply` upgrades (below)                                           |
+| `kitsState`    | `/var/lib/fork-align/kits.json` | the kit upgrade record root writes and every user reads                        |
+| `t3Home`       | `~/.t3`                         | the T3 home whose `runtime/service-state.json` names the build in use          |
+| `retryMinutes` | `60`                            | wait after a failed bump                                                       |
+
+A `kits` entry: `dir` (its folder under `libexec`), `bootstrap` (the script's path in the release, default
+`fork-kit/common/bootstrap.sh`), `args` (never `--repo`, `--sha` or `--source`: fork-align sets them) and `selfCheck`
+(a command run after the install).
+
+Enable: as the user (with a `gh` login that can push branches and open pull requests in each repository)
+`systemctl --user daemon-reload && systemctl --user enable --now fork-align.timer`, and as root
+`systemctl daemon-reload && systemctl enable --now fork-align-kits.timer`. Add `{"name": "align"}` to a gardener
+project's checks for the daily report.
+
+State: every file is written whole (a temporary file, then a rename), so a stop half-way keeps the last whole
+version; a missing, broken or other-version `cache.json` or kit record is read as empty (everything is read again;
+a bump already open is found again by its branch); one run at a time (a lock; a second run stops at once). A bump
+stopped half-way is finished by project.py itself (it reuses its pushed branch). A kit upgrade stopped half-way is
+the kit installer's own case (safe to run again); the next hourly run installs it again.
+
 ## Install
 
 As root, from a commit on the fork's protected `ci-release` branch (the shared
@@ -633,7 +715,7 @@ copy of the code and shows its test then fails.
 ## General vs project
 
 General (this kit): the runner, the check contract, the report issue, the state, the general checks (review-tiers
-too: how a tier is judged; the lens rules come from the merge gate) and the timer.
+too: how a tier is judged; the lens rules come from the merge gate), fork-align and the timers.
 Project, in the project's own repository: its review tiers (the file `tiersFile` names, read from the default
 branch each run) and the queue config's review rules: what the project's CI and reviews follow is what the
 gardener judges by, with no copy on any machine to go stale.

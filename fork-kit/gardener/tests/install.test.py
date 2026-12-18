@@ -16,7 +16,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gardener_fixture as gf  # noqa: E402
 
 SHA1, SHA2 = fx.SHA1, fx.SHA2
-UNITS = ('/etc/systemd/user/gardener.service', '/etc/systemd/user/gardener.timer')
+UNITS = ('/etc/systemd/user/gardener.service', '/etc/systemd/user/gardener.timer',
+         '/etc/systemd/user/fork-align.service', '/etc/systemd/user/fork-align.timer',
+         '/etc/systemd/system/fork-align-kits.service', '/etc/systemd/system/fork-align-kits.timer')
+NONE, ALL = [False] * len(UNITS), [True] * len(UNITS)
 FOREIGN = '[Timer]\nOnCalendar=daily\n'
 
 
@@ -34,7 +37,7 @@ class Install(fx.FakeHost):
         code, out, err = self.install()
         self.assertEqual(code, 0, err)
         self.assertEqual(self.config(), {'version': 1, 'timer': False})
-        self.assertEqual(self.units(), [False, False])                 # no timer unless asked
+        self.assertEqual(self.units(), NONE)                 # no timer unless asked
         self.assertIn(', no timer', out)
         self.assertEqual(self.run_main('self-check')[0], 0)
 
@@ -59,7 +62,7 @@ class Install(fx.FakeHost):
                     self.assertTrue(os.path.islink(self.path('/usr/local/bin/gardener')))
                 code, _, err = self.install('--timer')
                 self.assertEqual(code, 0, err)
-                self.assertEqual(self.units(), [True, True])
+                self.assertEqual(self.units(), ALL)
                 self.assertEqual(self.run_main('self-check')[0], 0)
 
     def test_a_config_it_cannot_read_is_refused(self):
@@ -89,7 +92,13 @@ class Install(fx.FakeHost):
         self.assertIn('OnCalendar=hourly\n', text)
         self.assertIn('WantedBy=timers.target\n', text)
         names = os.listdir(self.path('/etc/systemd/user'))
-        self.assertEqual(sorted(n for n in names if n.endswith('.timer')), ['gardener.timer'])   # one timer only
+        self.assertEqual(sorted(n for n in names if n.endswith('.timer')), ['fork-align.timer', 'gardener.timer'])
+        self.assertIn('systemctl enable --now fork-align-kits.timer', out)     # root's own, said apart
+        for unit, command in ((UNITS[2], 'fork-align tick\n'), (UNITS[4], 'fork-align kits --apply\n')):
+            with open(self.path(unit)) as f:
+                self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/gardener/current/bin/' + command,
+                              f.read())
+        self.assertTrue(os.path.islink(self.path('/usr/local/bin/fork-align')))
         self.assertTrue(self.config()['timer'])
         self.assertEqual(self.run_main('self-check')[0], 0)
 
@@ -122,20 +131,20 @@ class Install(fx.FakeHost):
     def test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall(self):
         self.assertEqual(self.install('--timer')[0], 0)
         self.assertEqual(self.install(sha=SHA2)[0], 0)                 # upgrade without the option: kept
-        self.assertEqual(self.units(), [True, True])
+        self.assertEqual(self.units(), ALL)
         self.assertTrue(os.path.isdir(self.path(f'/usr/local/libexec/gardener/versions/{SHA1}')))
         code, out, _ = self.install('--no-timer', sha=SHA2)
         self.assertEqual(code, 0)
         self.assert_disable_said_first(out)
-        self.assertEqual(self.units(), [False, False])
+        self.assertEqual(self.units(), NONE)
         self.assertEqual(self.install(sha=SHA2)[0], 0)                 # again without the option: still off
-        self.assertEqual(self.units(), [False, False])
+        self.assertEqual(self.units(), NONE)
         self.assertEqual(self.run_main('self-check')[0], 0)
         self.assertEqual(self.install('--timer', sha=SHA2)[0], 0)
         code, out, _ = self.run_main('uninstall')
         self.assertEqual(code, 0)
         self.assert_disable_said_first(out)
-        self.assertEqual(self.units(), [False, False])
+        self.assertEqual(self.units(), NONE)
         for gone in ('/usr/local/libexec/gardener', '/etc/gardener', '/usr/local/bin/gardener',
                      '/usr/local/sbin/gardener-install'):
             self.assertFalse(os.path.lexists(self.path(gone)), gone)
@@ -194,8 +203,8 @@ MUTATIONS = {
         'installer', "bool(self.read_config().get('timer'))", 'False',
         'test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall'),
     'units: disable is said before they are removed': (
-        'installer', "        if ours:\n            self.say(f'the timer goes: each user who enabled it runs `{DISABLE}` first')\n",
-        '', 'test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall'),
+        'installer', "        if ours:\n            self.say(f'the timers go: each user who enabled them runs `{DISABLE}` first, and root '\n"
+        "                     f'`{DISABLE_ROOT}`')\n", '', 'test_timer_kept_by_an_upgrade_and_removed_by_no_timer_and_uninstall'),
 }
 
 
