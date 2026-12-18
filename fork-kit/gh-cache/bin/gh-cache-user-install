@@ -6,7 +6,7 @@
 
 Copies bin/gh-cache to ~/.local/share/fork-kit/gh-cache/, links ~/.local/bin/gh and ~/.local/bin/gh-cache to it,
 writes ~/.config/gh-cache/config.json when there is none (an existing one keeps its settings; only a missing or
-broken "real_gh" is set) and, on Linux with systemd, ~/.config/environment.d/60-gh-cache.conf so the user's systemd
+broken "real_gh" is set) and, on Linux with systemd, ~/.config/environment.d/995-gh-cache.conf so the user's systemd
 units find ~/.local/bin first too. Run again: updates the copy. --uninstall takes the links, the copy and the
 drop-in away and leaves the config and the cache. Refuses to replace a ~/.local/bin/gh that is not its own. No root.
 Exit 0 done, 2 an error.
@@ -17,7 +17,8 @@ sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SOURCE = os.path.join(KIT, 'bin', 'gh-cache')
 MARKER = b'GH_CACHE_WRAPPER_MARKER'
-DROP_IN = '60-gh-cache.conf'
+# sorts after 99-environment.conf (Ubuntu: /etc/environment, which sets PATH outright) and 990-snapd.conf
+DROP_IN = '995-gh-cache.conf'
 
 
 class Refused(Exception):

@@ -55,13 +55,13 @@ fork-kit/gh-cache/bin/gh-cache-user-install [--real-gh /usr/bin/gh]
 
 It copies the wrapper to `~/.local/share/fork-kit/gh-cache/`, links `~/.local/bin/gh` and `~/.local/bin/gh-cache`
 to it, writes the config (an existing one keeps its settings) and, on Linux with systemd,
-`~/.config/environment.d/60-gh-cache.conf` (`PATH=~/.local/bin:${PATH}`) so user units without their own PATH find
-it too. The user manager reads that file when it starts: `systemctl --user daemon-reexec` (safe for running units)
-or the next login. Units with `Environment=PATH=` need `~/.local/bin` first in it. Run again to update; it refuses
+`~/.config/environment.d/995-gh-cache.conf` (`PATH=~/.local/bin:${PATH}`; numbered to come after `99-environment.conf`, which on Ubuntu sets PATH outright) so user units without their own PATH find
+it too. The user manager reads that file on `systemctl --user daemon-reload` (safe for running units)
+or the next login; a service gets it at its next start. Units with `Environment=PATH=` need `~/.local/bin` first in it. Run again to update; it refuses
 to replace a `~/.local/bin/gh` that is not its own. `--uninstall` removes the links, the copy and the drop-in, and
 keeps the config and the cache.
 
-**Rollback in one line:** `rm ~/.local/bin/gh ~/.config/environment.d/60-gh-cache.conf` (the next `gh` call is the
+**Rollback in one line:** `rm ~/.local/bin/gh ~/.config/environment.d/995-gh-cache.conf` (the next `gh` call is the
 real one; no restart needed).
 
 ## Numbers
