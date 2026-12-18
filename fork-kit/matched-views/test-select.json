@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/matched-views/tests/matched-views.test.mjs"],
+  "inputs": [
+    {
+      "test": "fork-kit/matched-views/**",
+      "reads": ["fork-kit/matched-views/**"],
+      "why": "its own folder: the kit reads nothing else (Node's standard library only)"
+    }
+  ]
+}
