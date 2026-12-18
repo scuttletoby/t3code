@@ -66,7 +66,9 @@ sys.path.insert(0, os.path.join(HERE, '..', 'docs-scope'))
 import docs_scope   # noqa: E402  (the same release: the change as docs-scope computes it, and its glob rule)
 
 DEFAULT_CONFIG = '.github/test-select.json'
-KEYS = {'tests', 'always_all', 'always_run', 'import_roots', 'inputs', 'follow_calls', 'mode', 'no_test_reads'}
+KEYS = {'tests', 'always_all', 'always_run', 'import_roots', 'inputs', 'follow_calls', 'mode', 'no_test_reads',
+        'include'}
+FRAG_KEYS = {'tests', 'inputs', 'always_run'}
 MODES = ('traced', 'declared')
 BUILTIN_ALL = (('.github/workflows/**', 'a workflow file (how the tests run, which release judges them)'),)
 SCRIPT_EXT = ('.sh', '.bash', '.mjs', '.cjs', '.js')
@@ -1561,7 +1563,26 @@ def reaches(changed, files, dirs, globs=()):
 
 # ---------------------------------------------------------------- the config and the decision
 
-def load_config(root, path):
+def _parse_pairs(obj, key, path):
+    items = obj.get(key, [])
+    if not isinstance(items, list) or not all(
+            isinstance(a, dict) and set(a) == {'glob', 'why'} and all(isinstance(v, str) and v for v in a.values())
+            for a in items):
+        raise SystemExit(f'test-select: {path}: "{key}" must be a list of {{"glob", "why"}}')
+    return [(a['glob'], a['why']) for a in items]
+
+
+def _parse_inputs(obj, path):
+    items = obj.get('inputs', [])
+    if not isinstance(items, list) or not all(
+            isinstance(a, dict) and set(a) == {'test', 'reads', 'why'} and isinstance(a['test'], str) and a['test']
+            and isinstance(a['why'], str) and a['why'] and isinstance(a['reads'], list)
+            and all(isinstance(g, str) and g for g in a['reads']) for a in items):
+        raise SystemExit(f'test-select: {path}: "inputs" must be a list of {{"test", "reads": [globs], "why"}}')
+    return [(a['test'], a['reads'], a['why']) for a in items]
+
+
+def load_config(root, path, tracked=None):
     try:
         with open(os.path.join(root, path), encoding='utf-8') as f:
             c = json.load(f)
@@ -1570,29 +1591,22 @@ def load_config(root, path):
     if not isinstance(c, dict) or set(c) - KEYS or 'tests' not in c:
         raise SystemExit(f'test-select: {path}: needs "tests" and only the keys {sorted(KEYS)} '
                          f'(unknown: {sorted(set(c) - KEYS) if isinstance(c, dict) else "not an object"})')
+    include = c.get('include', [])
+    if not isinstance(include, list) or not all(
+            isinstance(g, str) and g and not g.startswith('/') and '..' not in g.split('/') and '\0' not in g
+            for g in include):
+        raise SystemExit(f'test-select: {path}: "include" must be a list of repository globs')
     tests = c['tests']
-    if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t for t in tests):
+    if not isinstance(tests, list) or (not tests and not include) or not all(isinstance(t, str) and t for t in tests):
         raise SystemExit(f'test-select: {path}: "tests" must be a list of globs')
     mode = c.get('mode', 'traced')
     if mode not in MODES:
         raise SystemExit(f'test-select: {path}: "mode" must be one of {list(MODES)}, not {mode!r}')
-    pairs = {}
-    for key in ('always_all', 'always_run', 'follow_calls', 'no_test_reads'):
-        always = c.get(key, [])
-        if not isinstance(always, list) or not all(
-                isinstance(a, dict) and set(a) == {'glob', 'why'} and all(isinstance(v, str) and v for v in a.values())
-                for a in always):
-            raise SystemExit(f'test-select: {path}: "{key}" must be a list of {{"glob", "why"}}')
-        pairs[key] = [(a['glob'], a['why']) for a in always]
+    pairs = {key: _parse_pairs(c, key, path) for key in ('always_all', 'always_run', 'follow_calls', 'no_test_reads')}
     roots = c.get('import_roots', [])
     if not isinstance(roots, list) or not all(isinstance(r, str) and docs_scope.plain_path(r) for r in roots):
         raise SystemExit(f'test-select: {path}: "import_roots" must be a list of repository folders')
-    inputs = c.get('inputs', [])
-    if not isinstance(inputs, list) or not all(
-            isinstance(a, dict) and set(a) == {'test', 'reads', 'why'} and isinstance(a['test'], str) and a['test']
-            and isinstance(a['why'], str) and a['why'] and isinstance(a['reads'], list)
-            and all(isinstance(g, str) and g for g in a['reads']) for a in inputs):
-        raise SystemExit(f'test-select: {path}: "inputs" must be a list of {{"test", "reads": [globs], "why"}}')
+    inputs = _parse_inputs(c, path)
     if mode == 'declared':
         # Nothing is traced: what tracing needs, or what only a traced run reads, is a mistake here.
         for key in ('import_roots', 'follow_calls'):
@@ -1601,8 +1615,71 @@ def load_config(root, path):
                                  f'each test\'s reads in "inputs"')
     elif 'no_test_reads' in c:
         raise SystemExit(f'test-select: {path}: "no_test_reads" is for the declared mode ("mode": "declared")')
-    return (tests, pairs['always_all'], roots, pairs['always_run'], [(a['test'], a['reads'], a['why']) for a in inputs],
-            pairs['follow_calls'], {'mode': mode, 'no_test_reads': pairs['no_test_reads']})
+    tests, always_run, inputs = list(tests), list(pairs['always_run']), list(inputs)
+    seen_tests, seen_inputs, seen_always_run = {}, {}, {}
+    test_sources = []
+
+    def add_unique(seen, key, kind, src):
+        if key in seen:
+            raise SystemExit(f'test-select: {src}: duplicate {kind} entry {key!r} (already in {seen[key]})')
+        seen[key] = src
+
+    for t in tests:
+        add_unique(seen_tests, t, 'tests', path)
+        test_sources.append((path, t))
+    for g, _, _ in inputs:
+        add_unique(seen_inputs, g, 'inputs', path)
+    for g, _ in always_run:
+        add_unique(seen_always_run, g, 'always_run', path)
+    if include:
+        if tracked is None:
+            tracked = tracked_files(root)
+        frag_paths = []
+        for g in include:
+            rx = docs_scope.glob_re(g)
+            for f in sorted(tracked):
+                if rx.match(f) and f not in frag_paths:
+                    if f == path:
+                        raise SystemExit(f'test-select: {path}: "include" glob {g!r} matches the config itself')
+                    frag_paths.append(f)
+        for frag in frag_paths:
+            try:
+                with open(os.path.join(root, frag), encoding='utf-8') as f:
+                    fc = json.load(f)
+            except (OSError, ValueError) as e:
+                raise SystemExit(f'test-select: cannot read the config fragment {frag} ({type(e).__name__}: {e})')
+            if not isinstance(fc, dict) or not fc or set(fc) - FRAG_KEYS:
+                raise SystemExit(f'test-select: {frag}: fragment must be a non-empty object with only '
+                                 f'{sorted(FRAG_KEYS)} '
+                                 f'(unknown: {sorted(set(fc) - FRAG_KEYS) if isinstance(fc, dict) else "not an object"})')
+            ftests = fc.get('tests', [])
+            if not isinstance(ftests, list) or not all(isinstance(t, str) and t for t in ftests):
+                raise SystemExit(f'test-select: {frag}: "tests" must be a list of globs')
+            finputs = _parse_inputs(fc, frag)
+            falways = _parse_pairs(fc, 'always_run', frag)
+            for t in ftests:
+                add_unique(seen_tests, t, 'tests', frag)
+                tests.append(t)
+                test_sources.append((frag, t))
+            for item in finputs:
+                add_unique(seen_inputs, item[0], 'inputs', frag)
+                inputs.append(item)
+            for item in falways:
+                add_unique(seen_always_run, item[0], 'always_run', frag)
+                always_run.append(item)
+        if not tests:
+            raise SystemExit(f'test-select: {path}: "tests" is empty (no tests in config or included fragments)')
+        if frag_paths:
+            owner = {}
+            for src, g in test_sources:
+                hits = ([g] if g in tracked else []) if not re.search(r'[*?\[]', g) else [
+                    f for f in sorted(tracked) if docs_scope.glob_re(g).match(f)]
+                for h in hits:
+                    if h in owner and owner[h] != src:
+                        raise SystemExit(f'test-select: {src}: test file {h} is already listed by {owner[h]}')
+                    owner.setdefault(h, src)
+    return (tests, pairs['always_all'], roots, always_run, inputs, pairs['follow_calls'],
+            {'mode': mode, 'no_test_reads': pairs['no_test_reads'], 'include': include})
 
 
 def declared_gaps(every, declared, no_test_reads, tracked):
@@ -1653,7 +1730,7 @@ def check_config(root, config_path, runs):
     matched the way the selector matches)? A file the full run runs that the config misses is never picked on a pull
     request; one the config names that the full run does not run is picked and never run."""
     tracked = tracked_files(root)
-    tests, always, import_roots, always_run, inputs, follow_calls, extra = load_config(root, config_path)
+    tests, always, import_roots, always_run, inputs, follow_calls, extra = load_config(root, config_path, tracked)
     every = universe(tests, tracked)
     always_run_of(always_run, every, config_path)
     declared = declared_of(inputs, every, config_path)
@@ -1730,13 +1807,15 @@ def universe(tests, tracked):
 
 
 def decide(root, config_path, tests, always, changed, tracked, import_roots=(), always_run=None, declared=None,
-           follow=(), no_test_reads=None):
+           follow=(), no_test_reads=None, include=()):
     """(chosen test files, reason lines). always_run: {test file: why}, chosen on every pull request; declared:
     declared_of(); follow: follow_of(). no_test_reads not None: the declared mode (no tracing; see declare())."""
     lines = []
     if not changed:
         raise AllTests('the change touches no file')
-    rules = [(config_path, 'the test-select config')] + list(BUILTIN_ALL) + always
+    rules = ([(config_path, 'the test-select config')]
+             + [(g, 'a test-select config fragment') for g in include]
+             + list(BUILTIN_ALL) + always)
     for c in changed:
         for g, why in rules:
             if docs_scope.glob_re(g).match(c):
@@ -1815,7 +1894,7 @@ def main(argv=None):
     if not a.event:
         raise SystemExit('test-select: --event is required')
     tracked = tracked_files(root)
-    tests, always, import_roots, always_run, inputs, follow_calls, extra = load_config(root, a.config)
+    tests, always, import_roots, always_run, inputs, follow_calls, extra = load_config(root, a.config, tracked)
     every = universe(tests, tracked)
     always_run = always_run_of(always_run, every, a.config)
     declared = declared_of(inputs, every, a.config)
@@ -1844,7 +1923,7 @@ def main(argv=None):
                 os.chdir(cwd)
             changed = sorted({r[0] for r in rows})
         chosen, lines = decide(root, a.config, every, always, changed, tracked, import_roots, always_run, declared,
-                               follow, no_test_reads)
+                               follow, no_test_reads, include=extra['include'])
         everything = False
         head = (f'selected {len(chosen)} of {len(every)} test files' if chosen else
                 f'no tool test touched: 0 of {len(every)} test files take in the {len(changed)} changed paths')
