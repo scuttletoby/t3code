@@ -1,8 +1,15 @@
 {
-  "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the work panel's `fork.workPanel` (fork issue 1136) is a read, like upstream's host resources read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a read of thread facts, like the work panel's.",
+  "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the work panel's `fork.workPanel` (fork issue 1136) is a read, like upstream's host resources read. The fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a read of thread facts, like the work panel's. The guard approvals list `fork.guardApprovals` (fork issue 2156) is a read, like the work panel's; its decide `fork.guardApprovalDecide` changes what an agent may run, so it takes the operate scope, as the guard approvals decide route does.",
   "added": [
     "\"fork.workPanel\": AuthOrchestrationReadScope, // Fork (work panel)",
     "\"fork.fleetUsage\": AuthOrchestrationReadScope, // Fork (fleet usage)",
     "\"fork.mcpProfileFacts\": AuthOrchestrationReadScope, // Fork (MCP profile facts)"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-18",
+    "added": [
+      "\"fork.guardApprovals\": AuthOrchestrationReadScope, // Fork (guard approvals)",
+      "\"fork.guardApprovalDecide\": AuthOrchestrationOperateScope, // Fork (guard approvals)"
+    ]
+  }
 }
