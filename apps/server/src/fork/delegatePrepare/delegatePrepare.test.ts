@@ -230,7 +230,10 @@ describe("runPrepare", () => {
         "src/café.txt": "x\n",
         "..notes.md": "x\n",
         "--reporter=evil.txt": "x\n",
+        "a %TEMP% b.txt": "x\n",
         "a$&b.txt": "x\n",
+        "a%OS%b.txt": "x\n",
+        "a,b=c;d.txt": "x\n",
         "q$'r$`s$$.txt": "x\n",
       },
       "odd names",
@@ -243,16 +246,32 @@ describe("runPrepare", () => {
       [
         "./--reporter=evil.txt",
         "..notes.md",
+        "a %TEMP% b.txt",
         "a$&b.txt",
+        "a%OS%b.txt",
+        "a,b=c;d.txt",
         "q$'r$`s$$.txt",
         "src/café.txt",
         "src/feature.txt",
         "src/it's a file.txt",
       ],
     );
-    assert.strictEqual(shellQuote("a/b-c.ts"), "a/b-c.ts");
+    assert.strictEqual(shellQuote("a/b-c.ts", false), "a/b-c.ts");
+    assert.strictEqual(shellQuote("a%OS%b,c=d.ts", false), "a%OS%b,c=d.ts");
     assert.strictEqual(shellQuote("it's a.ts", false), "'it'\\''s a.ts'");
-    assert.strictEqual(shellQuote("it's a.ts", true), '"it\'s a.ts"');
+    assert.strictEqual(shellQuote("a/b-c.ts", true), "a/b-c.ts");
+    assert.strictEqual(shellQuote("it's a.ts", true), '^"it\'s^ a.ts^"');
+    // cmd.exe delimiters (, = ;) and %VAR% (including substring/substitution forms) stay literal.
+    assert.strictEqual(shellQuote("a,b.ts", true), '^"a^,b.ts^"');
+    assert.strictEqual(shellQuote("a=b.ts", true), '^"a^=b.ts^"');
+    assert.strictEqual(shellQuote("a;b.ts", true), '^"a^;b.ts^"');
+    assert.strictEqual(shellQuote("a%OS%b.ts", true), '^"a%%cd:~0,0%OS%%cd:~0,0%b.ts^"');
+    assert.strictEqual(shellQuote("a %TEMP% b.ts", true), '^"a^ %%cd:~0,0%TEMP%%cd:~0,0%^ b.ts^"');
+    assert.strictEqual(shellQuote("a%OS:x=y%b.ts", true), '^"a%%cd:~0,0%OS:x^=y%%cd:~0,0%b.ts^"');
+    assert.strictEqual(shellQuote('a" & calc', true), '^"a\\^"^ ^&^ calc^"');
+    assert.strictEqual(shellQuote("a\\b\\", true), '^"a\\b\\\\^"');
+    assert.strictEqual(shellQuote("a^b.ts", true), '^"a^^b.ts^"');
+    assert.strictEqual(shellQuote("", true), '^"^"');
   });
 
   it("skips the baseline when there are no touched files", async () => {
