@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/gh-cache/tests/cache.test.py", "fork-kit/gh-cache/tests/install.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/gh-cache/**",
+      "reads": ["fork-kit/gh-cache/**"],
+      "why": "its own folder only: the wrapper, the installer and the fake gh"
+    }
+  ]
+}

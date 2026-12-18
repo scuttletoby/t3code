@@ -1,0 +1,179 @@
+"""gh-cache: the wrapper against a fake gh that counts its calls and serves 200/304 with ETags (tests/fake_gh.py).
+No network, no real gh.
+
+  python3 -I -B fork-kit/gh-cache/tests/cache.test.py
+"""
+import json, os, shutil, subprocess, sys, tempfile, time, unittest
+
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WRAPPER = os.path.join(KIT, 'bin', 'gh-cache')
+FAKE = os.path.join(KIT, 'tests', 'fake_gh.py')
+PR_VIEW = ['pr', 'view', '5', '-R', 'o/r', '--json', 'title']
+
+
+class Cache(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='gh-cache-test-'))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fake_dir = self.mkdir('fake')
+        bin_dir = self.mkdir('bin')
+        self.real = os.path.join(bin_dir, 'real-gh')
+        with open(self.real, 'w') as f:
+            f.write(f'#!/bin/sh\nexec {sys.executable} -I -B {FAKE} "$@"\n')
+        os.chmod(self.real, 0o755)
+        self.gh = os.path.join(bin_dir, 'gh')
+        os.symlink(WRAPPER, self.gh)
+        # without a usable config the wrapper takes the next gh on PATH: the fake, never a real one
+        os.symlink(self.real, os.path.join(self.mkdir('fake-bin'), 'gh'))
+        self.config(ttl_seconds=20)
+        self.env = {'PATH': os.pathsep.join([bin_dir, os.path.join(self.tmp, 'fake-bin'), '/usr/bin', '/bin']), 'HOME': self.tmp,
+                    'FAKE_GH_DIR': self.fake_dir, 'XDG_CACHE_HOME': self.mkdir('cache'),
+                    'GH_CACHE_CONFIG': os.path.join(self.tmp, 'config.json'), 'GH_CONFIG_DIR': self.mkdir('ghconf')}
+        self.put('rest', '{"name":"one","items":[1,"two"]}')
+        self.put('gql', '{"data":{"title":"first"}}\n')
+
+    def mkdir(self, name):
+        path = os.path.join(self.tmp, name)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def config(self, **values):
+        with open(os.path.join(self.tmp, 'config.json'), 'w') as f:
+            json.dump(dict({'real_gh': self.real}, **values), f)
+
+    def put(self, name, text):
+        with open(os.path.join(self.fake_dir, name), 'w') as f:
+            f.write(text)
+
+    def run_gh(self, argv, stdin=b'', **env):
+        return subprocess.run([self.gh] + argv, input=stdin, capture_output=True, env=dict(self.env, **env), cwd=self.tmp)
+
+    def direct(self, argv):
+        """What the real (fake) gh prints for argv, without the wrapper."""
+        return subprocess.run([self.real] + argv, capture_output=True, env=self.env).stdout
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.fake_dir, 'calls.jsonl')) as f:
+                return [json.loads(line) for line in f]
+        except FileNotFoundError:
+            return []
+
+    def results(self):
+        with open(os.path.join(self.env['XDG_CACHE_HOME'], 'gh-cache', 'stats.jsonl')) as f:
+            return [json.loads(line)['r'] for line in f]
+
+    def test_rest_get_asks_with_the_etag_and_a_304_serves_the_stored_output(self):
+        argv = ['api', 'repos/o/r/labels']
+        first, second = self.run_gh(argv), self.run_gh(argv)
+        self.assertEqual((first.returncode, second.returncode), (0, 0), second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual(second.stderr, b'')
+        sent = self.calls()[1]['argv']
+        self.assertIn('--include', sent)
+        self.assertTrue(sent[sent.index('-H') + 1].startswith('If-None-Match: W/"'))
+        self.put('rest', '{"name":"changed","items":[]}')
+        self.assertEqual(self.run_gh(argv).stdout, b'{"name":"changed","items":[]}')
+        self.assertEqual(self.results(), ['miss', '304', 'miss'])
+
+    def test_jq_output_is_what_the_real_gh_prints(self):
+        for argv in (['api', 'repos/o/r/x'], ['api', 'repos/o/r/x', '--jq', '.name'],
+                     ['api', 'repos/o/r/x', '-q', '.items[]']):
+            with self.subTest(argv):
+                want = self.direct(argv)
+                self.assertTrue(want)
+                self.assertEqual(self.run_gh(argv).stdout, want)       # stored from a 200
+                self.assertEqual(self.run_gh(argv).stdout, want)       # served on a 304
+        self.assertEqual(self.results(), ['miss', '304'] * 3)
+
+    def test_graphql_reads_are_served_for_the_ttl(self):
+        self.config(ttl_seconds=2)
+        query = ['api', 'graphql', '-f', 'query=query { viewer { login } }']
+        for argv in (PR_VIEW, query):
+            self.assertEqual(self.run_gh(argv).stdout, b'{"data":{"title":"first"}}\n')
+        self.put('gql', '{"data":{"title":"second"}}\n')
+        self.assertEqual(self.run_gh(PR_VIEW).stdout, b'{"data":{"title":"first"}}\n')
+        self.assertEqual(len(self.calls()), 2)
+        time.sleep(2.1)
+        self.assertEqual(self.run_gh(PR_VIEW).stdout, b'{"data":{"title":"second"}}\n')
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_failing_or_pending_checks_are_answers_and_are_served_for_the_ttl(self):
+        argv = ['pr', 'checks', '5', '-R', 'o/r']
+        for exit_code in (8, 1):
+            self.put('checks_exit', str(exit_code))
+            self.run_gh(['pr', 'edit', '5', '-R', 'o/r', '--add-label', 'x'])      # a write: the next read is fresh
+            first, second = self.run_gh(argv), self.run_gh(argv)
+            self.assertEqual([(r.returncode, r.stdout, r.stderr) for r in (first, second)],
+                             [(exit_code, b'{"data":{"title":"first"}}\n', b'')] * 2)
+        self.assertEqual([c['argv'][:2] for c in self.calls()], [['pr', 'edit'], ['pr', 'checks']] * 2)
+
+    def test_concurrent_identical_calls_send_one_request(self):
+        self.put('sleep', '0.8')
+        argv = ['api', 'graphql', '--input', '-']
+        body = b'{"query":"query { viewer { login } }"}'
+        procs = [subprocess.Popen([self.gh] + argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=self.env, cwd=self.tmp) for _ in range(5)]
+        outs = [p.communicate(body)[0] for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0] * 5)
+        self.assertEqual(set(outs), {b'{"data":{"title":"first"}}\n'})
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]['stdin'], body.decode())
+
+    def test_writes_pass_through_and_drop_their_repositorys_entries(self):
+        other = ['pr', 'view', '5', '-R', 'x/y', '--json', 'title']
+        self.run_gh(PR_VIEW), self.run_gh(other)
+        merged = self.run_gh(['pr', 'merge', '5', '-R', 'O/R', '--squash'])
+        self.assertEqual((merged.returncode, merged.stdout), (0, b'merged\n'))
+        self.put('gql', '{"data":{"title":"after merge"}}\n')
+        self.assertEqual(self.run_gh(PR_VIEW).stdout, b'{"data":{"title":"after merge"}}\n')
+        self.assertEqual(self.run_gh(other).stdout, b'{"data":{"title":"first"}}\n')      # another repository
+        mutation = b'{"query":"mutation { addStar(input:{starrableId:\\"x\\"}) { clientMutationId } }"}'
+        done = self.run_gh(['api', 'graphql', '--input', '-'], stdin=mutation)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(self.calls()[-1]['stdin'], mutation.decode())
+        self.put('gql', '{"data":{"title":"after mutation"}}\n')
+        self.assertEqual(self.run_gh(other).stdout, b'{"data":{"title":"after mutation"}}\n')
+        self.assertEqual([c['argv'][:2] for c in self.calls()],
+                         [['pr', 'view'], ['pr', 'view'], ['pr', 'merge'], ['pr', 'view'], ['api', 'graphql'],
+                          ['pr', 'view']])
+
+    def test_gh_cache_off_is_the_real_gh(self):
+        for _ in range(2):
+            self.assertEqual(self.run_gh(PR_VIEW, GH_CACHE='off').stdout, b'{"data":{"title":"first"}}\n')
+        self.assertEqual(len(self.calls()), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.env['XDG_CACHE_HOME'], 'gh-cache')))
+
+    def test_a_failed_call_is_never_stored_and_a_recent_answer_covers_an_outage(self):
+        self.config(ttl_seconds=0.2, stale_on_error_seconds=0)
+        self.put('fail', '502')
+        for argv in (PR_VIEW, ['api', 'repos/o/r/x']):
+            failed = self.run_gh(argv)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn(b'502', failed.stderr)
+        self.put('fail', '')
+        self.assertEqual(self.run_gh(PR_VIEW).stdout, b'{"data":{"title":"first"}}\n')
+        self.assertEqual(self.run_gh(['api', 'repos/o/r/x']).returncode, 0)
+        self.assertNotIn('-H', self.calls()[-1]['argv'])       # no ETag was stored from the failure
+        time.sleep(0.3)
+        self.put('fail', '502')
+        self.assertEqual(self.run_gh(PR_VIEW).returncode, 1)  # stale_on_error 0: the failure shows
+        self.config(ttl_seconds=0.2, stale_on_error_seconds=60)
+        stale = self.run_gh(PR_VIEW)
+        self.assertEqual((stale.returncode, stale.stdout), (0, b'{"data":{"title":"first"}}\n'))
+        self.assertIn(b'served a stored answer', stale.stderr)
+
+    def test_a_cache_error_falls_back_to_the_real_gh(self):
+        with open(os.path.join(self.tmp, 'not-a-folder'), 'w') as f:
+            f.write('x')
+        for env in ({'XDG_CACHE_HOME': os.path.join(self.tmp, 'not-a-folder')}, {}):
+            if not env:
+                with open(self.env['GH_CACHE_CONFIG'], 'w') as f:
+                    f.write('{broken')
+            done = self.run_gh(PR_VIEW, **env)
+            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b'{"data":{"title":"first"}}\n', b''))
+        self.assertEqual(len(self.calls()), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
