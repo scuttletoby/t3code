@@ -383,11 +383,19 @@ class Cycle(unittest.TestCase):
 
     def test_runs_again_stops_half_way_and_empty_state(self):
         self.w.prs[11]['committedAt'] = iso(NOW - 7200)
+        old = NOW - 5 * 86400                              # older than a normal run's window: full scans only
+        self.w.prs[8] = pr(8, state='MERGED', merged=True, mergedAt=iso(old), closedAt=iso(old), updatedAt=iso(old))
+        self.w.branches['b8'] = self.w.prs[8]['headRefOid']
+        self.cfg['mode'] = 'shadow'                        # a shadow run first: writes nothing ...
+        self.cycle(NOW - 60)
+        self.assertEqual(self.w.writes, [])
+        self.cfg['mode'] = 'write'                         # ... and its full scan does not hold back the first write run
         s = self.cycle()
         writes = list(self.w.writes)
         kinds = sorted(x[0] for x in writes)
         self.assertIn(('close', 3), writes)
         self.assertIn(('delete', 'b9'), writes)
+        self.assertIn(('delete', 'b8'), writes)
         self.assertIn(('status', 'I9', 'Done'), writes)
         self.assertEqual(kinds.count('comment'), 2)        # the closing note and the report
         self.assertEqual(self.added, [])                   # #11 first seen now: its grace starts

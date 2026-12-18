@@ -75,7 +75,8 @@ The daily gardener report stays the safety net.
   journal reader skips a cut line.
 - *It meets old or empty state:* missing keys in an old state file are filled; an empty state starts every grace
   from now (no writer at once); `--dry-run` and `mode: "shadow"` write nothing and keep the plan in
-  `<stateDir>/plan.json`.
+  `<stateDir>/plan.json`; the first run in a new mode reads everything again (full scan, boards, files), so the
+  switch from shadow to write does at once what the shadow run planned.
 
 ## Config (`~/.config/caretaker/config.json`, private)
 

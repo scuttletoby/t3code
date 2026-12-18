@@ -144,6 +144,15 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
     state.setdefault('repos', {})
     state.setdefault('boards', {})
     write = cfg['mode'] == 'write' and not dry_run
+    if not dry_run and state.get('mode') != cfg['mode']:
+        # a new mode (shadow -> write) reads everything again at once: a shadow run's full scan, board and file
+        # reads planned writes it could not do, and its timers must not hold them back for a day
+        for rs_ in state['repos'].values():
+            rs_.pop('lastFull', None)
+        for bs_ in state['boards'].values():
+            bs_.pop('last', None)
+        state.get('docs', {}).pop('last', None)
+        state['mode'] = cfg['mode']
     journal = applymod.Journal(os.path.join(sd, 'journal.jsonl'))
     kw = {'run': run} if run else {}
     ap = applymod.Applier(gh, journal, write, cfg['filler'], sd, now=lambda: now, **kw)
