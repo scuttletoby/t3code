@@ -528,3 +528,9 @@ export function setRolePatch(
       : { threadRoles: { orchestrators: { [slot.projectId!]: threadId } } }
   ) as ServerSettingsPatch;
 }
+
+export {
+  type AssistantHomeServer,
+  type AssistantHomeView,
+  assistantHomeView,
+} from "./assistantHome.ts";

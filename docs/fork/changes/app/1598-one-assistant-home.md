@@ -1,0 +1,5 @@
+- Change: One assistant for all devices: `assistant.home` names the server it lives on (by default the always-on one, named by the sidebar once clear); the sidebar shows one Assistant row with no machine name, other devices keep the same thread open so their local copy is readable while the home is off, and a server whose home is elsewhere archives (never deletes) its own assistant.
+- Why: Three "Assistant" rows (one per machine) were confusing; the owner wants one thread, on the always-on server, still readable when that server is down.
+- Setting: `assistant.home` (server); Settings → Fork → Assistant home
+- Default: none named (Automatic): the always-on server once known; a single machine is unchanged
+- PR: [#2106](https://github.com/scuttletoby/t3code/pull/2106)

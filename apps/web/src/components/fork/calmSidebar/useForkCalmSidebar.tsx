@@ -23,6 +23,7 @@ import {
 } from "./calmSidebar.logic";
 import type { Top } from "./calmSidebarList";
 import { forkAssistantOnAtom, forkThreadRolesAtom } from "./threadRolesAtom";
+import { useAssistantHomeSync } from "./useAssistantHomeSync";
 // Installs the Role entry's reads and saves for both thread menus (threadRoleMenu.ts).
 import "./threadRoleMenuRuntime";
 // Installs the "Account rule" entry's reads and saves for both thread menus (fork issue 881).
@@ -58,6 +59,7 @@ export function useForkCalmSidebar(input: {
   const enabled = useClientSettings((settings) => settings.calmSidebarEnabled);
   const roles = useAtomValue(forkThreadRolesAtom);
   const assistantOn = useAtomValue(forkAssistantOnAtom);
+  useAssistantHomeSync();
   const delegatedUnderParent = useDelegatedUnderParent();
   const [expanded, setExpanded] = useLocalStorage(CALM_OTHER_EXPANDED_KEY, false, Schema.Boolean);
   const view = calmSidebarView({

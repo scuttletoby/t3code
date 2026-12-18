@@ -4,6 +4,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  EnvironmentId,
   type OrchestrationV2ThreadShell,
   ProjectId,
   ProviderDriverKind,
@@ -25,6 +26,7 @@ import * as Schema from "effect/Schema";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -294,7 +296,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           // Mirror ForkLayers.layerRuntimeServices: provideMerge gives AssistantKeeper ThreadRoleTargets.
           const keeperLayer = AssistantKeeper.layer.pipe(
             Layer.provideMerge(dynamicTargets),
-            Layer.provide(Layer.mergeAll(mockThreads, mockFolders, mockRegistry)),
+            Layer.provide(
+              Layer.mergeAll(
+                mockThreads,
+                mockFolders,
+                mockRegistry,
+                Layer.succeed(ServerEnvironment.ServerEnvironment, {
+                  getEnvironmentId: Effect.succeed(EnvironmentId.make("this-environment")),
+                  getDescriptor: Effect.die("unused"),
+                }),
+              ),
+            ),
           );
           const logger = Logger.layer(
             [
