@@ -1,0 +1,5 @@
+- Change: clock kit: `clock-install` makes exactly one time daemon own each clock (role `owner`: chrony following the Hyper-V clock in one WSL distro; `follower`: none; `system`: the OS default), `clock-check` (a timer every 10 minutes) alerts once when the clock is over 1 s off or the role's daemons are wrong, and `set-w32time.ps1` makes a Windows host keep real time.
+- Why: a stopped w32time put a host 11 s ahead; the WSL kernel and a timesyncd in every distro then stepped one shared clock back and forth (±11/22 s) and time-based CI tests failed.
+- Setting: none (the machine file's `clock` section)
+- Default: not installed; with no `clock` section the role is `system`, which changes nothing
+- PR: this PR
