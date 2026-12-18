@@ -22,8 +22,10 @@ Per project, once a night, inside the project's window (UTC, from its config):
    - a critical group (a path in `criticalPaths`, or one the merge gate's own review rules weigh critical, read from
      `criticalFrom`): a second, independent lens (`...-b`) on the slot filler's `audit-second` job kind: Neon high
      when it has usage, else Opus high. It never waits for Neon (see the host setup below).
+
    Lenses are queued through the [slot filler](../slot-filler/README.md) (`slot-filler --json add`, idempotent by id)
    and report as one comment each on the night's report issue (label `nightly-audit`).
+
 4. **Findings become work**, as each lens reports:
    - a blocker or major: a fix writer for that report (`<lens item>-fix`), through the slot filler; it lands through
      the fast lane like any change;
@@ -62,18 +64,18 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
 
 Read at the target commit; no file means the project is off. See [project.example.json](project.example.json).
 
-| Key | Meaning |
-| --- | --- |
-| `version` | `1` |
-| `window` | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done |
-| `suites` | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` in an input is the target |
-| `deployed` | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed` |
-| `criticalFrom` | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths |
-| `criticalPaths`, `ignorePaths` | globs in the gate's dialect (`**` whole segments, `*` within one) |
-| `areas`, `areaDepth` | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units |
-| `lensPrompt` | a path in the project the lenses also apply |
-| `lens`, `writer` | `{"priority": n}`; writer also `capacityMb` |
-| `baselineSince`, `baselineDays`, `maxGroups`, `maxAttempts`, `branch` | see above |
+| Key                                                                   | Meaning                                                                                                    |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `version`                                                             | `1`                                                                                                        |
+| `window`                                                              | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done           |
+| `suites`                                                              | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` in an input is the target |
+| `deployed`                                                            | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                       |
+| `criticalFrom`                                                        | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                  |
+| `criticalPaths`, `ignorePaths`                                        | globs in the gate's dialect (`**` whole segments, `*` within one)                                          |
+| `areas`, `areaDepth`                                                  | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                   |
+| `lensPrompt`                                                          | a path in the project the lenses also apply                                                                |
+| `lens`, `writer`                                                      | `{"priority": n}`; writer also `capacityMb`                                                                |
+| `baselineSince`, `baselineDays`, `maxGroups`, `maxAttempts`, `branch` | see above                                                                                                  |
 
 ## Host config: `~/.config/nightly-audit/config.json`
 

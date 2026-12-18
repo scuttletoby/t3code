@@ -35,11 +35,11 @@ Kept outside the fork (project facts, private paths):
 - `onlyFor`: a skill that only makes sense for some providers (the keys below).
 - `providers`: replaces a provider's folder list (`[]` turns it off). Default folders:
 
-| Key           | Folder                    | Read by                                                                                   |
-| ------------- | ------------------------- | ----------------------------------------------------------------------------------------- |
-| `claude`      | `$CLAUDE_CONFIG_DIR/skills`, else `~/.claude/skills` | Claude Code                                                 |
-| `agents`      | `~/.agents/skills`        | Codex (its user folder; `~/.codex/skills` is deprecated), Gemini CLI, Antigravity 1.5.16+ |
-| `antigravity` | `~/.gemini/config/skills` | Antigravity (wins over `~/.agents/skills` on a name clash); T3 links it into its private Antigravity profile and lists it |
+| Key           | Folder                                               | Read by                                                                                                                   |
+| ------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `claude`      | `$CLAUDE_CONFIG_DIR/skills`, else `~/.claude/skills` | Claude Code                                                                                                               |
+| `agents`      | `~/.agents/skills`                                   | Codex (its user folder; `~/.codex/skills` is deprecated), Gemini CLI, Antigravity 1.5.16+                                 |
+| `antigravity` | `~/.gemini/config/skills`                            | Antigravity (wins over `~/.agents/skills` on a name clash); T3 links it into its private Antigravity profile and lists it |
 
 Not written on purpose: `~/.codex/skills` (deprecated; also holds Codex's `.system` skills), `~/.gemini/skills`
 (Gemini CLI reads `~/.agents/skills` as the same tier) and `~/.gemini/antigravity/skills` (legacy IDE folder).
