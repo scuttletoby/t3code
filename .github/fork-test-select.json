@@ -1063,6 +1063,7 @@
         ".gitattributes",
         ".github/*review-kit*.json",
         ".github/fork-ci-tests.txt",
+        ".github/fork-daytime-ci.json",
         ".github/fork-lens-approach.md",
         ".github/fork-lens-code.md",
         ".github/fork-lens-merge-path.md",
