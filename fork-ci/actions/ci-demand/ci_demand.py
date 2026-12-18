@@ -15,7 +15,9 @@ counted), and queue wait includes time a job waits for an environment approval, 
 It only ever sends GET requests (`gh api -X GET`): it never writes to GitHub. Rate limit: it stops before
 X-RateLimit-Remaining falls below --reserve (default 20% of X-RateLimit-Limit, so a workflow token's 1000
 an hour works too) and after --max-requests requests; on 403/429 it waits Retry-After or
-the reset time when that is short (MAX_WAIT), else it stops. A stop prints what it has, marked INCOMPLETE (exit 3):
+the reset time when that is short (MAX_WAIT), else it stops. An isolated 5xx on one run's jobs page after retries skips
+that run so the rest can finish (counted in runs_without_jobs, exit 3); MAX_JOB_ERRORS consecutive live failures or
+every run failing still aborts (exit 2). A stop prints what it has, marked INCOMPLETE (exit 3):
 run it again with the same --cache and it goes on from the pages it already saved. A cache that could not be
 written is in the result (`cache_write_failed`), and then a stop does not say to run again: the pages
 that failed were not saved.
@@ -32,7 +34,7 @@ counting reads, or a list emptied while total_count is above 0), saved for anoth
 fetched again; a failed write only costs the cache; `.part-` files older than an hour go (one that cannot be removed
 is reported, also as `cache_cleanup_failed` in --json, and the run goes on).
 Exit: 0 complete, 2 bad arguments (a config file of the wrong shape too) or an API error (an answer with a field
-missing or of the wrong type too), 3 incomplete (budget).
+missing or of the wrong type too), 3 incomplete (budget or isolated run 5xx).
 """
 import argparse, contextlib, datetime as dt, hashlib, json, math, os, re, subprocess, sys, time
 
@@ -42,6 +44,7 @@ PART_AGE = 3600
 PAGE = 100
 SEARCH_CAP = 1000       # the runs list returns at most this many runs for one `created` query
 RETRIES = 3
+MAX_JOB_ERRORS = 3      # consecutive live runs whose /jobs hit 5xx after retries: treat as an outage and abort
 FORMAT = 1              # cache file format: a file of another format (older or newer tool) is fetched again
 RESERVE_PCT = 20        # default --reserve: this share of X-RateLimit-Limit (1000 when the limit is not given)
 sleep = time.sleep      # tests replace these two
@@ -53,7 +56,9 @@ class Budget(Exception):
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, msg, status=None):
+        super().__init__(msg)
+        self.status = status
 
 
 def shown(text):
@@ -187,10 +192,15 @@ class Api:
                     raise Budget(f'rate limited ({status}), wait {wait}s')
                 sleep(max(wait, 1))
                 continue
-            if status >= 500 and attempt < RETRIES:
-                sleep(2 ** (attempt + 1))
-                continue
-            raise ApiError(f'{endpoint}: HTTP {status} {shown(body[:200])}')
+            if status >= 500:
+                reserve = self.reserve_for(h)
+                if remaining is not None and remaining < reserve:
+                    self.stop = f'rate limit: {remaining} left, reserve {reserve}'
+                    raise Budget(self.stop)
+                if attempt < RETRIES:
+                    sleep(2 ** (attempt + 1))
+                    continue
+            raise ApiError(f'{endpoint}: HTTP {status} {shown(body[:200])}', status=status)
         raise ApiError(f'{endpoint}: gave up')   # not reached
 
     def reserve_for(self, headers):
@@ -494,6 +504,7 @@ def main(argv=None):
         print(f'ci-demand: {shown(e)}', file=sys.stderr)
         return 2
     runs, jobs, stopped, listed = {}, {}, None, False
+    job_errors, consecutive_errors = [], 0
     try:
         day = since
         while day <= until:   # one query per day keeps each window small (the 1000-run cap) and its pages cacheable
@@ -502,30 +513,52 @@ def main(argv=None):
             day += dt.timedelta(days=1)
         listed = True
         for r in runs_needing_jobs(runs):
-            jobs[r['id']] = run_jobs(api, repo, r)
+            before = api.requests
+            try:
+                jobs[r['id']] = run_jobs(api, repo, r)
+            except ApiError as e:
+                if e.status is None or e.status < 500:
+                    raise
+                consecutive_errors += 1
+                if consecutive_errors >= MAX_JOB_ERRORS:
+                    raise
+                job_errors.append((r['id'], e))
+                print(f'ci-demand: skipping run {r["id"]} ({e})', file=sys.stderr)
+                continue
+            if api.requests > before:   # only a live success clears an outage streak, not a cache hit
+                consecutive_errors = 0
+        if job_errors and not jobs:   # every run needing jobs failed with 5xx: treat as an API error
+            raise job_errors[0][1]
     except Budget as e:
         stopped = str(e)
     except ApiError as e:
         print(f'ci-demand: {e}', file=sys.stderr)
         return 2
+    reasons = [stopped] if stopped else []
+    if job_errors:
+        n = len(job_errors)
+        first_id, first_err = job_errors[0]
+        reasons.append(f'{n} {"run" if n == 1 else "runs"} failed with a server error '
+                       f'(first {first_id}: HTTP {first_err.status})')
+    incomplete = '; '.join(reasons) or None
     out = report(summarize(runs, jobs))
     missing = sum(r['runs_without_jobs'] for k, r in out.items() if k != 'total')
     head = f'{repo} {since}..{until} (UTC days, by run creation): {api.requests} requests, {api.hits} cached pages'
-    if stopped:
-        head += (f'; INCOMPLETE: {stopped}, ' + ('' if listed else 'run list not finished, ') + f'{missing} runs without jobs'
+    if incomplete:
+        head += (f'; INCOMPLETE: {incomplete}, ' + ('' if listed else 'run list not finished, ') + f'{missing} runs without jobs'
                  + ('' if api.save_failed else '; run again with the same --cache'))
     if api.save_failed:   # the pages that failed were not saved: a run again would fetch them again
         head += f'; cache not written ({shown(api.save_failed)})' + (
-            ', so a run again asks for the same pages: fix --cache first' if stopped else '')
+            ', so a run again asks for the same pages: fix --cache first' if incomplete else '')
     if args.json:
         print(json.dumps({'repo': repo, 'since': str(since), 'until': str(until), 'requests': api.requests,
-                          'cached': api.hits, 'incomplete': stopped, 'run_list_complete': listed,
+                          'cached': api.hits, 'incomplete': incomplete, 'run_list_complete': listed,
                           'cache_write_failed': api.save_failed, 'cache_cleanup_failed': api.cleanup_failed,
                           'days': out}, indent=1))
     else:
         print(head)
         print(text(out))
-    return 3 if stopped else 0
+    return 3 if incomplete else 0
 
 
 if __name__ == '__main__':

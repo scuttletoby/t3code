@@ -54,7 +54,10 @@ Two choices to keep in mind when comparing before and after:
   the reset time (when it is at most 2 minutes away) or 60 s for a secondary limit; a longer wait stops the run.
   The default reserve is 20% of the token's hourly limit: 1000 of a user's 5000, 200 of a workflow `GITHUB_TOKEN`'s
   1000, so it also runs inside a workflow.
-  Server errors and network trouble are retried three times with back-off.
+  Server errors and network trouble are retried three times with back-off. If a single run's jobs page still returns
+  HTTP 5xx after retries, that run is skipped (logged on stderr, counted in `runs_without_jobs`, marked `INCOMPLETE`,
+  exit 3) so the remaining runs still finish; three consecutive live runs failing with 5xx (a cache hit does not reset
+  the streak) or every run failing aborts with exit 2.
 - **Stops half-way, runs again.** A stop prints what it has, says `INCOMPLETE` (and whether the run list was
   finished) and exits 3. Run the same command again later: every page it saved is read from `--cache`, so no page is
   asked for twice. If the cache could not be written (a read-only folder, a full disk), the result says so (in the
@@ -85,7 +88,8 @@ Two choices to keep in mind when comparing before and after:
   `$XDG_CACHE_HOME/ci-demand` or `~/.cache/ci-demand`. `gh` output and the config file are read as UTF-8 whatever the
   locale (a BOM is fine in the config file).
 - Exit codes: 0 complete, 2 bad arguments (also a config file that is not JSON or not of the shape above) or an API
-  error (404, no access, network down after retries, an answer with a field missing or of the wrong type), 3 incomplete.
+  error (404, no access, network down after retries, an outage of repeated 5xx, an answer with a field missing or of
+  the wrong type), 3 incomplete (budget or isolated run 5xx).
   A bad file or answer is one line on stderr, not a traceback.
 
 ## Scorecard: time and cost per delivered change
