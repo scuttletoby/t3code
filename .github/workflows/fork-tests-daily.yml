@@ -13,12 +13,18 @@ name: Fork tests daily
 # Since the fork CI cleanup (#1858) Fork tests has no push trigger, so this is main's only full run:
 # - release: when it is green on main, it starts Fork CI release (fork-ci-release.yml) for exactly this commit, which
 #   needs this run's "Tests / fork-ci-result" green (main may have moved on meanwhile; the tested commit is released).
+# - fork_checks: fork-checks.yml (no schema or migration change, the upstream files the fork leaves alone, fork lines
+#   in upstream files) over the main commits since this workflow's previous finished run. Pull requests no longer run
+#   them (owner 12-18: a pull request blocks only on build, tests of the changed code and the secret scan); the lints
+#   and upstream compares of Fork tests' `workflows` job run here too, in `tests` (they skip only on pull requests).
+#   A finding fails this run, so the alert below opens its issue. It does not hold back the release.
 # - alert: a red run (or a release that could not be started) opens one issue; the next green run closes it.
 # By hand: Run workflow on main (trusted like the schedule: no inputs, tests the commit it runs on).
 # A schedule run of a commit that a run of this workflow on main (schedule or by hand, e.g. the nightly audit or the
 # release kick) already tested green in the last 7 days skips tests, release and alert (`seen`): the same full suite
 # again would only spend runner time. A week on, it tests the commit again, so drift outside the tree still shows. A
-# run by hand always tests.
+# run by hand always tests. Its fork checks still run (from the last green run, so nothing to check when that run
+# tested this commit) and alert when they fail.
 on:
   schedule:
     - cron: "11 7 * * *"
@@ -83,6 +89,17 @@ jobs:
     with:
       ref: ${{ github.sha }}
 
+  # Called jobs are named "Fork checks / <job>": no ruleset or pull request reads them.
+  fork_checks:
+    name: Fork checks
+    if: ${{ github.repository_id == '1455037189' && github.ref == 'refs/heads/main' }}
+    # The called check job's actions: read is for this workflow's run list (its previous run). Test:
+    # fork-reusable-permissions.test.py.
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/fork-checks.yml
+
   release:
     name: Start Fork CI release
     needs: tests
@@ -100,8 +117,9 @@ jobs:
 
   alert:
     name: Daily alert
-    needs: [seen, tests, release]
-    if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' && !needs.seen.outputs.tested_by }}
+    needs: [seen, tests, release, fork_checks]
+    # A run that `seen` skipped still alerts when its fork checks fail (never a quiet red run).
+    if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' && (!needs.seen.outputs.tested_by || needs.fork_checks.result != 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Two runs at once (a schedule and a dispatch) would both find no open issue and open two.
@@ -123,8 +141,8 @@ jobs:
       - name: Open, update or close the daily issue
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.tests.result == 'success' && needs.release.result || needs.tests.result }}
+          RESULT: ${{ needs.fork_checks.result != 'success' && needs.fork_checks.result || needs.tests.result == 'success' && needs.release.result || needs.tests.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: >-
           bash .github/scripts/fork-run-alert.sh --title "Fork tests daily failed" --result "$RESULT"
-          --message "The daily full run of Fork tests on main failed, or could not start Fork CI release (see the run). Main is red until a run is green again."
+          --message "The daily full run of Fork tests on main failed, its fork checks (schema, upstream files, fork lines in upstream files) found a problem in the main commits since the previous run, or it could not start Fork CI release (see the run). Main is red until a run is green again."

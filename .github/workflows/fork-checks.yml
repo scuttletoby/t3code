@@ -1,125 +1,130 @@
 name: Fork checks
 
-# Rules for this fork's own changes, run on every pull request. Upstream's CI needs runners a fork
-# does not have; fork-tests.yml runs upstream's tests on hosted runners instead.
+# Rules for this fork's own changes: no schema or migration change, no change to the upstream files the fork leaves
+# alone, fork lines in upstream files only where .github/fork-seams.json pins them. Since owner 12-18 (a dev
+# environment: a pull request blocks only on build and typecheck, the tests of the changed code and the secret scan)
+# they check no pull request: Fork tests daily (fork-tests-daily.yml) calls this file on main once a day, and the
+# check job judges the main commits since that workflow's previous run. A finding fails the daily run, which opens
+# its alert issue. Test: fork-contracts.test.py (checks-daily).
 #
-# pull_request_target, not pull_request: GitHub then runs this workflow file and the check script
-# from the default branch, so a pull request cannot weaken, skip or delete the check that judges
-# it. The pull request's commits are only fetched as git objects and read as text; nothing from
-# them is checked out or run, so the base branch's permissions never reach pull request code.
+# pull_request_target stays for one job, outside_pr: a pull request from another fork gets it, and it fails. It
+# checks nothing out, runs nothing from the pull request, gets no token. pull_request_target runs this file from the
+# default branch, so a pull request cannot weaken it (its if: has no repository test, unchanged since #1858). Every
+# other job starts with the pull request guard (this repository; on a pull request, only one whose branch is in this
+# repository) and skips on pull_request_target. A
+# job skipped by its if: counts as passed, so a ruleset that requires a check of this file must also require
+# "Outside pull request". Test: fork-contracts.test.py (pr-guard).
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
+  # Fork tests daily only. A called run's event (schedule, workflow_dispatch), sha and workflow ref are the caller's.
+  workflow_call:
 
 permissions:
   contents: read
 
-# Every job but `outside_pr` starts with the same condition: on a pull request, only one whose branch
-# is in this repository. A pull request from another fork runs none of them, not even after approval
-# (the repository asks approval only for pull_request runs, and pull_request_target skips that, but
-# this file always comes from the default branch). It gets only `outside_pr`, which checks nothing
-# out, runs nothing from the pull request, gets no token and fails. A job skipped by its if: counts
-# as passed, so a ruleset that requires "No database schema changes" must also require "Outside pull
-# request". A head repository GitHub no longer knows reads as "another fork". Test:
-# fork-contracts.test.py.
-#
-# `edited` (a title, body or base change): a base change checks again. A title or body edit leaves the
-# head unchanged and no job reads the title or the body, so the check job runs only its first step: it
-# waits for and copies the result of the newest earlier run of this pull request on the head that
-# really checked (fork-checks-ran.py --copy, about 15 s; no such run, or one it cannot read, fails).
-# The job must not be skipped: a skipped check counts as passed, and would stand next to a red check
-# from a base change (#1134). outside_pr runs on every edit too. Test: fork-contracts.test.py
-# (checks-edited).
 jobs:
-  # It also refuses changes to the upstream files listed in its last step. Keep the name: it is what
-  # a ruleset would require.
+  # It also refuses changes to the upstream files listed in its fifth step.
   no_schema_changes:
     name: No database schema changes
-    if: ${{ (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request_target') }}
     runs-on: ubuntu-latest
-    # Room for the copy step's wait (COPY_WAIT_SECONDS in fork-checks-ran.py). The real check's steps keep
-    # the old 5-minute bound each (it takes about 4 in all).
-    timeout-minutes: 12
-    # actions: read for the copy's run and job lists. Nothing from the pull request is run either way.
+    timeout-minutes: 30
+    # actions: read for the caller's run list (the previous daily run).
     permissions:
       actions: read
       contents: read
-    env:
-      ONLY_COPY: ${{ github.event.action == 'edited' && !github.event.changes.base }}
     steps:
-      # Keep it the first step and keep its name (COPY_STEP): a copy tells a real check from another copy by it.
-      - name: Copy the newest real check (a title or body edit)
-        if: ${{ env.ONLY_COPY == 'true' }}
+      # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ but no .gitmodules, and checkout's
+      # credential cleanup runs `git submodule foreach`, which fails on them. Full history without blobs (the checks
+      # read the merge-base and every commit of the range); the checkout fetches the tip's blobs in one batch.
+      # The range starts at the commit the caller's previous finished run (green or red, not cancelled) checked, so
+      # each main commit is checked once and a red run's commits are not checked again: its alert issue holds them.
+      # fork-follow rebases main onto newer upstream tags, which rewrites main: that commit is then no ancestor of
+      # the tip, and the range starts at its rebased copy (same author, author time and subject on the tip's first
+      # parents). No copy, or the run list unreadable: the step fails (never a silent pass). No previous run at all
+      # (the first one): the main commits of the last 24 hours (author time). Test: fork-contracts.test.py
+      # (checks-daily) runs this script on a scratch repository.
+      - name: Check out main and find the commits since the previous daily run
+        id: range
         timeout-minutes: 10
         env:
-          DEFAULT_SHA: ${{ github.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git init -q
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          git fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$DEFAULT_SHA"
-          git sparse-checkout set --no-cone /.github/scripts/ /.github/fork-actions-policies.json
-          git checkout -q --detach "$DEFAULT_SHA"
-          python3 -I .github/scripts/fork-checks-ran.py --copy
-
-      # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ but no
-      # .gitmodules, and checkout's credential cleanup runs `git submodule foreach`, which fails on
-      # them. The full checkout fetches the default branch's blobs in one batch; a sparse one leaves
-      # the check to fetch every blob it reads one at a time.
-      - name: Check out the default branch and fetch the pull request's commits (not checked out)
-        if: ${{ env.ONLY_COPY != 'true' }}
-        timeout-minutes: 5
-        env:
-          DEFAULT_SHA: ${{ github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          git init -q
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          git fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin \
-            "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
-          git checkout -q --detach "$DEFAULT_SHA"
+          git fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$HEAD_SHA"
+          git checkout -q --detach "$HEAD_SHA"
+          caller=${GITHUB_WORKFLOW_REF%@*}
+          caller=${caller##*/}
+          prev=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$caller/runs?branch=$BRANCH&status=completed&per_page=30" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0].head_sha // empty')
+          log="$RUNNER_TEMP/fork-checks-main.log"
+          if [[ -z "$prev" ]]; then
+            git log --first-parent --format='%H %at' HEAD > "$log"
+            base=$(awk -v t="$(($(date +%s) - 86400))" '$2 < t { print $1; exit }' "$log")
+            if [[ -z "$base" ]]; then
+              echo "::error::No earlier run of $caller and no main commit older than 24 hours: nothing to start the range at."
+              exit 1
+            fi
+            echo "::notice::No earlier run of $caller: checking the main commits of the last 24 hours."
+          elif git merge-base --is-ancestor "$prev" HEAD 2>/dev/null; then
+            base=$prev
+          else
+            if ! git fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$prev"; then
+              echo "::error::The previous run of $caller checked $prev, which can no longer be fetched: check the commits since then by hand."
+              exit 1
+            fi
+            key=$(git log -1 --format='%an%x1f%ae%x1f%at%x1f%s' "$prev")
+            git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' HEAD > "$log"
+            base=$(KEY="$key" awk -F '\037' '$2 FS $3 FS $4 FS $5 == ENVIRON["KEY"] { print $1; exit }' "$log")
+            if [[ -z "$base" ]]; then
+              echo "::error::The previous run of $caller checked $prev, which is not on main and has no rebased copy there: check the commits since then by hand."
+              exit 1
+            fi
+            echo "::notice::main was rewritten since the previous run: $prev is now $base."
+          fi
+          echo "Checking $(git rev-list --count "$base..HEAD") main commit(s): $base..$HEAD_SHA"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
       - name: Test the check
-        if: ${{ env.ONLY_COPY != 'true' }}
         timeout-minutes: 5
         run: node --test .github/scripts/fork-schema-check.test.cjs .github/scripts/fork-upstream-files-check.test.cjs .github/scripts/fork-seam-check.test.cjs
 
       # T3 has no down-migrations, so a fork migration strands installs that return to upstream.
       - name: Refuse schema and migration changes
-        if: ${{ env.ONLY_COPY != 'true' }}
         timeout-minutes: 5
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ github.sha }}
         run: node .github/scripts/fork-schema-check.cjs "$BASE_SHA" "$HEAD_SHA"
 
       # The fork's add-ons live in their own files and layers, so these upstream files stay exactly
       # upstream's (upstream's own changes reach main through fork-follow's rebase, not a PR). Runs
-      # even when the schema step refused, so a PR sees both reasons.
+      # even when the schema step refused, so a run shows both reasons. The approvals
+      # (.github/fork-upstream-files-approvals.json) name pull requests, and a daily run has none: an approved edit
+      # merged since the previous run shows here once.
       - name: Refuse changes to upstream files the fork leaves alone
-        if: ${{ !cancelled() && env.ONLY_COPY != 'true' }}
+        if: ${{ !cancelled() && steps.range.outputs.base != '' }}
         timeout-minutes: 5
         env:
-          # The approvals (.github/fork-upstream-files-approvals.json) are read here, never from the PR.
           DEFAULT_SHA: ${{ github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ github.sha }}
           # The list, separated by spaces. To guard one more file, add its path here.
           UPSTREAM_FILES: apps/server/src/orchestration-v2/Orchestrator.ts apps/server/src/provider/agentContextBudget.json
         run: node .github/scripts/fork-upstream-files-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"
 
       - name: Fork lines in upstream files
-        if: ${{ !cancelled() && env.ONLY_COPY != 'true' }}
+        if: ${{ !cancelled() && steps.range.outputs.base != '' }}
         timeout-minutes: 5
         env:
           DEFAULT_SHA: ${{ github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ github.sha }}
         run: node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
 
   outside_pr:
