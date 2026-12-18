@@ -31,20 +31,20 @@ import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
-import { provideDeterministicTestRuntime } from "../orchestration-v2/testkit/DeterministicRuntime.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
+import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapter.testkit.ts";
+import { provideDeterministicTestRuntime } from "../../testkit/DeterministicRuntime.ts";
 import {
   materializeFixtureInput,
   type OrchestratorFixtureInput,
-} from "../orchestration-v2/testkit/fixtures/shared.ts";
+} from "../../testkit/fixtures/shared.ts";
 import {
   findReplayFixture,
   readReplayFixtureTranscript,
-} from "../orchestration-v2/testkit/ProviderReplayFixtures.ts";
-import { runOrchestratorV2ProviderReplayScenario } from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
-import { materializeReplayTranscriptRuntimeInstructions } from "../orchestration-v2/testkit/ReplayRuntimeInstructions.ts";
+} from "../../testkit/ProviderReplayFixtures.ts";
+import { runOrchestratorV2ProviderReplayScenario } from "../../testkit/ProviderReplayHarness.ts";
+import { materializeReplayTranscriptRuntimeInstructions } from "../../testkit/ReplayRuntimeInstructions.ts";
 import { layerTest as settingsLayerTest, ServerSettingsService } from "../serverSettings.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
 import { ownerQuestionId, ownerQuestionReply } from "./roleQuestion.ts";
@@ -198,8 +198,8 @@ it.layer(NodeServices.layer)("RoleQuestionSeat", (it) => {
 
 describe("RoleQuestionSeat in the Claude adapter", () => {
   const ROLE_THREAD = ThreadId.make("thread-claude-role");
-  const INSTANCE = ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER);
-  const POLICY = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+  const INSTANCE = ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER);
+  const POLICY = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
     runtimeMode: "full-access",
     interactionMode: "default",
     cwd: "/workspace",
@@ -212,10 +212,10 @@ describe("RoleQuestionSeat in the Claude adapter", () => {
 
   it.effect("keeps the agent's AskUserQuestion; T3's resume dialog waits for the owner", () =>
     Effect.gen(function* () {
-      let opened: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+      let opened: ClaudeAdapter.ClaudeAgentSdkQueryOptions | undefined;
       const fileSystem = yield* FileSystem.FileSystem;
-      const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-        instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+      const adapter = yield* ClaudeAdapter.makeClaudeAdapter({
+        instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: CLAUDE_SETTINGS,
         environment: {},
         attachmentsDir: yield* fileSystem.makeTempDirectoryScoped(),

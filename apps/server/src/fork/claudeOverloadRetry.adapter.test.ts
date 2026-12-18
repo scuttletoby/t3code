@@ -31,19 +31,19 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecovery from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
-import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
-const INSTANCE = ProviderInstanceId.make(ClaudeAdapterV2.CLAUDE_PROVIDER);
+const INSTANCE = ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER);
 const MODEL = { instanceId: INSTANCE, model: "claude-sonnet-4-6" } satisfies ModelSelection;
 const CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
 const CONTINUE = "Continue where you left off.";
@@ -143,10 +143,10 @@ const overloadText = {
 const makeClaude = Effect.fn("test.makeClaude")(function* (
   seen: Queue.Queue<string>,
   processes: Array<ClaudeProcess>,
-  continuationRequests?: ClaudeAdapterV2.ClaudeAdapterV2Options["continuationRequests"],
+  continuationRequests?: ClaudeAdapter.ClaudeAdapterOptions["continuationRequests"],
 ) {
-  return yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-    instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+  return yield* ClaudeAdapter.makeClaudeAdapter({
+    instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
     settings: CLAUDE_SETTINGS,
     environment: {},
     attachmentsDir: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
@@ -175,7 +175,7 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
                 if (process.refusesPrompt) {
                   process.refusesPrompt = false;
                   return Effect.fail(
-                    new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                    new ClaudeAdapter.ClaudeAgentSdkQueryRunnerError({
                       method: "offer",
                       cause: "refused",
                     }),
@@ -226,7 +226,7 @@ const startTurn = Effect.gen(function* () {
   const processes: Array<ClaudeProcess> = [];
   const adapter = yield* makeClaude(seen, processes);
   const threadId = ThreadId.make("thread-claude-overload");
-  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+  const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
     runtimeMode: "full-access",
     interactionMode: "default",
     cwd: "/workspace",
@@ -244,7 +244,7 @@ const startTurn = Effect.gen(function* () {
   });
   const retries: Array<{ readonly attempt: number; readonly retryDelayMs: number | null }> = [];
   const replies = new Set<string>();
-  let providerTurnId: ProviderAdapter.ProviderAdapterV2InterruptInput["providerTurnId"] | undefined;
+  let providerTurnId: ProviderAdapter.ProviderAdapterInterruptInput["providerTurnId"] | undefined;
   yield* runtime.events.pipe(
     Stream.runForEach((event) => {
       if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message") {

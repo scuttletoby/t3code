@@ -6,17 +6,17 @@
     "apps/desktop/src/electron/ElectronShell.ts": 3,
     "apps/desktop/vite.config.ts": 2,
     "apps/server/src/background/BackgroundPolicy.ts": 1,
-    "apps/server/src/binCli.ts": 2,
+    "apps/server/src/binCli.ts": 4,
     "apps/server/src/binMain.ts": 6,
     "apps/server/src/cli/config.ts": 2,
-    "apps/server/src/cli/server.ts": 17,
+    "apps/server/src/cli/serverCommand.ts": 17,
     "apps/server/src/cloud/selfUpdate.ts": 4,
     "apps/server/src/config.ts": 2,
     "apps/server/src/mcp/McpHttpServer.ts": 14,
     "apps/server/src/mcp/toolkits/project/handlers.test.ts": 48,
-    "apps/server/src/orchestration-v2/EffectWorker.ts": 24,
+    "apps/server/src/orchestration-v2/EffectWorker.ts": 27,
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": 127,
-    "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": 93,
+    "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": 95,
     "apps/server/src/orchestration-v2/ThreadLaunchService.ts": 12,
     "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 261,
     "apps/server/src/orchestration-v2/runtimeLayer.ts": 28,
@@ -64,7 +64,7 @@
     ".gitleaks.toml",
     ".gitleaksignore",
     "apps/desktop/src/settings/DesktopClientSettings.removedKeys.test.ts",
-    "apps/server/integration/ForkWireBenchmarkAllowance*",
+    "apps/server/benchmarks/ForkWireBenchmarkAllowance*",
     "apps/server/src/cli/connect.holdWork.test.ts",
     "apps/server/src/cli/server.holdWork.test.ts",
     "apps/server/src/cloud/autoUpdate*",
@@ -122,6 +122,7 @@
     "!scripts/scenarios/fork-title-follows-language.e2e.ts",
     "!scripts/scenarios/fork-title-regenerates-from-inherited-history.e2e.ts",
     "!.repos/effect/packages/effect/test/utils/forkRegistration.ts",
+    "!.repos/effect/packages/effect/src/ui/internal/fork.ts",
     "!scripts/scenarios/fork-pr-checkout-uses-its-own-worktree.e2e.ts",
     "!scripts/scenarios/fork-request-found-for-local-tracking-branch.e2e.ts"
   ],
@@ -147,7 +148,7 @@
       "lines": 1,
       "gone": 1
     },
-    "apps/server/src/cli/server.ts": {
+    "apps/server/src/cli/serverCommand.ts": {
       "lines": 3,
       "gone": 3
     },

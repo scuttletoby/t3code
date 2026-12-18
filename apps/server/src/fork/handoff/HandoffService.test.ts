@@ -48,7 +48,7 @@ import { Waits } from "../../waits/WaitWorker.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
-import { ClaudeProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { ClaudeProviderCapabilities } from "../../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
@@ -733,7 +733,7 @@ const working = (
       status: "ready",
       cwd: "/project",
       model: modelSelection.model,
-      capabilities: ClaudeProviderCapabilitiesV2,
+      capabilities: ClaudeProviderCapabilities,
       createdAt: at(),
       updatedAt: at(),
       lastError: null,

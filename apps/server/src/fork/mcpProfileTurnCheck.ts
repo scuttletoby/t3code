@@ -34,7 +34,7 @@ import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
 type ProfileFor = Effect.Success<typeof makeThreadMcpProfiles>;
 /** What a turn start, and a resume, are given that the check reads. */
 type TurnIds = Pick<
-  ProviderAdapter.ProviderAdapterV2TurnInput,
+  ProviderAdapter.ProviderAdapterTurnInput,
   "appThread" | "threadId" | "runId" | "providerThread"
 >;
 
@@ -120,9 +120,9 @@ const makeWrap = (profileFor: ProfileFor) => {
   const refuseUnless =
     <I extends TurnIds>(
       instance: ProviderInstance,
-      run: (input: I) => Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error>,
+      run: (input: I) => Effect.Effect<void, ProviderAdapter.ProviderAdapterError>,
     ) =>
-    (input: I): Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error> =>
+    (input: I): Effect.Effect<void, ProviderAdapter.ProviderAdapterError> =>
       checkTurnProfile(profileFor, instance, input.appThread).pipe(
         Effect.mapError(
           (cause) =>
@@ -153,8 +153,8 @@ const makeWrap = (profileFor: ProfileFor) => {
     if (known !== undefined) return known;
     const adapter = instance.orchestrationAdapter;
     const checked = (
-      runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
-    ): ProviderAdapter.ProviderAdapterV2SessionRuntime =>
+      runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+    ): ProviderAdapter.ProviderAdapterSessionRuntime =>
       withOverrides(runtime, {
         startTurn: refuseUnless(instance, runtime.startTurn),
         ...(runtime.resumeTurn === undefined

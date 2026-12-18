@@ -11,7 +11,7 @@ import {
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 
-import { claudeApprovalPresentation } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { claudeApprovalPresentation } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import {
   type CallerTask,
   childPromptAnswerCommandId,

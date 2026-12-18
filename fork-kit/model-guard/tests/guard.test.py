@@ -2417,7 +2417,7 @@ class Contract(unittest.TestCase):
         'ClaudeDriver': ('apps/server/src/provider/Drivers/ClaudeDriver.ts',
                          [('apps/server/src/claudeModelOptions.ts', READ)]),
         'CodexDriver': ('apps/server/src/provider/Drivers/CodexDriver.ts',
-                        [('apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts', READ)]),
+                        [('apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts', READ)]),
         'FxDriver': ('packages/provider-fx/src/client.ts', [
             ('packages/provider-fx/src/server/acpSupport.ts', r'const FX_EFFORT_CONFIG_ID = "{}";'),
             ('packages/provider-fx/src/server/acpSupport.ts',
