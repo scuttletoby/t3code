@@ -1207,25 +1207,35 @@ def opens_round(entry):
 
 def fix_rounds(history, change_of=None):
     """(rounds, reads). reads: how many different changes the lens headers read. rounds: how many of those reads are fix
-    rounds (issue #100): the first read, and each later one whose round before had a blocker or major (opens_round). A
-    round marker (`r3`) higher than the reads says a read was deleted, and its findings are unknown: then every read
-    counts (as before), and the marker if higher. history: [(lens name, sha or None) or (lens name, sha or None, body or
-    None)] of every lens header that counts (lens.Review.round_history), in post order, old, edited and hidden ones too,
-    a short sha too. change_of(sha): what the pull request changes at that commit (head_check.own_change: the diff from
-    its merge base with the base, so a commit that only merges the base in, or another lens's read of the same change,
-    is the same round); without it each different sha is one. A round's reads are ordered by its first read. (0, 0): no
-    lens header yet."""
+    rounds (issue #100): the first read, and each later new change after a report with a blocker or major (opens_round),
+    walked in one chronological pass. A round marker (`r3`) raises the floor at its chronological position (never
+    back-propagated to an earlier read of the same change), so a later clean read never drops below it and a later fix
+    after a marked finding advances past it. A no-sha report counts no read of its own, but its round marker sets a
+    floor at that point and its open or unknown findings open a fix round for the next new change.
+    history: [(lens name, sha or None) or (lens name, sha or None, body or None)] of every lens header that counts
+    (lens.Review.round_history), in chronological (when, index) order, old, edited and hidden ones too, a short sha
+    too. change_of(sha): what the pull request changes at that commit (head_check.own_change: the diff from its merge
+    base with the base, so a commit that only merges the base in, or another lens's read of the same change, is the same
+    round); without it each different sha is one. (0, 0): no lens header yet."""
     change_of = change_of or (lambda sha: sha)
-    opens = {}   # each read change, in the order of its first read: whether it opens a fix round
+    seen = set()
+    r, open_now = 0, False
     for entry in history:
+        m = round_marker(entry[0])
         if entry[1]:
             change = change_of(entry[1].lower())
-            opens[change] = opens.get(change, False) or opens_round(entry)
-    marker = max([round_marker(entry[0]) for entry in history], default=0)
-    if marker > len(opens):
-        return marker, len(opens)
-    before = list(opens.values())[:-1]   # whether the round before each later read opens a fix round
-    return (1 if opens else 0) + sum(before), len(opens)
+            if change not in seen:
+                if not seen:
+                    r = max(r, 1)
+                if open_now:
+                    r += 1
+                    open_now = False
+                seen.add(change)
+        if m > r:
+            r = m
+        if opens_round(entry):
+            open_now = True
+    return r, len(seen)
 
 
 # How judge_rounds reads each lens's newest entry (head_check.review_rounds says which one it is):

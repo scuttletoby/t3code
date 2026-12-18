@@ -481,6 +481,20 @@ class Merge(unittest.TestCase):
                 code, out, gh = self.run_merge(head, self.lenses_at(read), tip=tip)
                 self.assertHeld(code, out, gh, 'is not the change read at')
 
+    def test_a_rebased_head_that_silently_reverts_a_base_commit_is_held(self):   # #2088
+        b0 = self.w.commit(base_files(**{'apps/server/src/auth.ts': 'OLD\n', 'apps/server/src/docs.ts': 'base\n'}),
+                           [self.tip])
+        p = self.w.commit(base_files(**{'apps/server/src/auth.ts': 'FIXED\n', 'apps/server/src/docs.ts': 'base\n'}),
+                          [b0])
+        read = self.w.commit(base_files(**{'apps/server/src/auth.ts': 'OLD\n', 'apps/server/src/docs.ts': 'edited\n'}),
+                             [p])
+        tip = self.w.commit(base_files(**{'apps/server/src/auth.ts': 'FIXED\n', 'apps/server/src/docs.ts': 'base\n'}),
+                            [b0], 'security fix on main')
+        head = self.w.commit(base_files(**{'apps/server/src/auth.ts': 'OLD\n', 'apps/server/src/docs.ts': 'edited\n'}),
+                             [tip])
+        code, out, gh = self.run_merge(head, [('code', read)], tip=tip)
+        self.assertHeld(code, out, gh, 'is not the change read at')
+
     # --- fix round 1 of #1289 -----------------------------------------------------------------------------------------
     def test_a_hold_turns_an_armed_auto_merge_off(self):   # else GitHub merges the held head once CI is green
         head = self.head(**{'fork-ci/actions/x.py': 'changed\n'})

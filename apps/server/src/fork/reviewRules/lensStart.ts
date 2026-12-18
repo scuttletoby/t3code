@@ -883,6 +883,9 @@ function readPull(
   };
 }
 
+/** Clean body for startRounds' synthetic placeholder so asking about an earlier clean change never flips it open. */
+const SYNTHETIC_CLEAN_BODY = "blocker: none\nmajor: none";
+
 /**
  * The rounds as a read of `head` would make them, counted as the gate counts them: the reads so far
  * plus one of this head, which is one more round only if no lens read that change yet and the round before it had a
@@ -894,7 +897,13 @@ export function startRounds(
   head: string,
   changeOf?: (sha: string) => string,
 ): Rounds {
-  return judgeRounds(review, [...history, ["lens_start", head]], {}, false, changeOf);
+  return judgeRounds(
+    review,
+    [...history, ["lens_start", head, SYNTHETIC_CLEAN_BODY]],
+    {},
+    false,
+    changeOf,
+  );
 }
 
 const digest = (text: string, n: number) =>
