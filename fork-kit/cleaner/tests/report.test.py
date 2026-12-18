@@ -424,6 +424,69 @@ class Sizes(Case):
     def test_a_folder_that_is_gone_counts_nothing(self):
         self.assertEqual(self.c.report.Sizer().size(self.path('no-such')), (0, None, []))
 
+    def test_a_too_deep_path_is_counted_as_could_not_read_without_failing_the_report(self):
+        """A tree deeper than PATH_MAX (ENAMETOOLONG) is counted as could not read on its class and carried in
+        everything else, while the rest of the class still counts and the report still exits 0."""
+        def make_deep(top, depth=1500):
+            os.makedirs(top)
+            fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for _ in range(depth):
+                    os.mkdir('dd', dir_fd=fd)
+                    down = os.open('dd', os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                    os.close(fd)
+                    fd = down
+                os.close(os.open('f', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+            finally:
+                os.close(fd)
+
+        def remove_deep(top):
+            if not os.path.lexists(top):
+                return
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            below, fd = [], os.open(top, flags)
+            try:
+                while True:
+                    sub = None
+                    with os.scandir(fd) as entries:
+                        for e in entries:
+                            if e.is_dir(follow_symlinks=False):
+                                sub = e.name
+                                break
+                            os.unlink(e.name, dir_fd=fd)
+                    if sub is not None:
+                        down = os.open(sub, flags, dir_fd=fd)
+                        os.close(fd)
+                        fd = down
+                        below.append(sub)
+                    elif below:
+                        up = os.open('..', flags, dir_fd=fd)
+                        os.close(fd)
+                        fd = up
+                        os.rmdir(below.pop(), dir_fd=fd)
+                    else:
+                        break
+            finally:
+                os.close(fd)
+            os.rmdir(top)
+
+        self.big(self.path('tmp', 'job-good', 'a.bin'), 2)
+        deep = self.path('tmp', 'job-deep')
+        self.addCleanup(remove_deep, deep)
+        make_deep(deep)
+        cfg = self.tmp_cfg({'job-*': 7})
+        sized = self.classes(cfg)['temp']
+        self.assertEqual(sized.problems, [])
+        self.assertEqual(len(sized.soft_unread), 1, sized.soft_unread)
+        self.assertIn('File name too long', sized.soft_unread[0])
+        self.assertGreaterEqual(sized.total, 2 * MB)
+        code, lines = self.report(cfg)
+        self.assertEqual(code, 0, lines)
+        text = self.part(lines[0], 'temp')
+        self.assertTrue(text.startswith('0.0 GB (could not read 1 path: '), text)
+        self.assertIn('File name too long', text)
+        self.assertIn('(with what could not be read)', self.part(lines[0], 'everything else'))
+
 
 class Freed(Case):
     def deleted(self, path, size='1.0 GB', rule='tmp', ago=0):
@@ -748,6 +811,10 @@ MUTATIONS = {
     'hard links: once': ('report', 'if key in self.seen:', 'if False:', Sizes, 'test_hard_links_count_once_in_a_class_and_across_classes'),
     'could not read: a folder': ('report', "problems.append(f'{folder}: {ex.strerror}')", 'pass',
                                  Sizes, 'test_a_class_that_cannot_be_read_says_so_and_the_rest_still_prints'),
+    'could not read: ENAMETOOLONG does not fail the report': (
+        'report', 'SOFT_UNREAD = frozenset({errno.ENAMETOOLONG, errno.ELOOP, errno.ENOTDIR, errno.EOVERFLOW})',
+        'SOFT_UNREAD = frozenset()', Sizes,
+        'test_a_too_deep_path_is_counted_as_could_not_read_without_failing_the_report'),
     'could not read: fails the report': ('report', 'failed = (any(s.problems or s.unread for s in classes) or', 'failed = (False and',
                                          Sizes, 'test_a_class_that_cannot_be_read_says_so_and_the_rest_still_prints'),
     'could not read: a pattern folder': ('report', "raise Unreadable(f'{base}: {ex.strerror}') from None", 'continue',
