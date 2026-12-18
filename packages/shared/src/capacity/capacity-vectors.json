@@ -1632,7 +1632,7 @@
     },
     {
       "name": "elevated by swap nearly full",
-      "why": "600 of 4096 MB swap free is under 15%, and it fell from 800 MB at the last read: by 200 MB, more than swapFillingMb (64), so swap is filling.",
+      "why": "600 of 4096 MB swap free is under 15%, and it fell from 800 MB at the last read: by 200 MB, more than swapFillingMb (64), so swap is filling. The read before (10 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
       "facts": "measured-host-now",
       "patch": {
         "swap": {
@@ -1650,7 +1650,8 @@
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
-        "swapFreeMb": 800
+        "swapFreeMb": 800,
+        "elevatedSeenMs": 990000
       },
       "nowMs": 1000000
     },
@@ -2010,8 +2011,8 @@
       }
     },
     {
-      "name": "up at once",
-      "why": "PSI full 2% is the elevated limit: up from ok on the first such read, no wait.",
+      "name": "one spike stays ok",
+      "why": "PSI full 2% is the elevated limit, but the read before was not elevated (a state without elevatedSeenMs, as an older one): one sample is no trend. The level stays ok and keeps when it saw this one; the ask fits.",
       "facts": "measured-host-now",
       "patch": {
         "psi": {
@@ -2028,7 +2029,175 @@
         "kind": "agent-light"
       },
       "expect": {
-        "level": "elevated"
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "elevatedSeenMs": 1000000
+      }
+    },
+    {
+      "name": "two elevated reads in a row: elevated",
+      "why": "PSI full 2% is the elevated limit. The read before was elevated too (elevatedSeenMs, 10 s earlier: pressure.elevatedConfirmSeconds), so this second sample in a row takes the level up.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 2
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "elevatedSeenMs": 990000
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "level": "elevated",
+        "reason": "elevated",
+        "elevatedSeenMs": null
+      }
+    },
+    {
+      "name": "the same sample again stays ok",
+      "why": "A read 9 s after the first elevated one (under pressure.elevatedConfirmSeconds, 10): asks a moment apart read the same 10 s PSI average, so it is no second sample. The level stays ok and keeps the first time.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 2
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "elevatedSeenMs": 991000
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": true,
+        "level": "ok",
+        "elevatedSeenMs": 991000
+      }
+    },
+    {
+      "name": "a read that is not elevated ends the row",
+      "why": "An elevated read was seen, then this one is not: the next elevated read starts the row again.",
+      "facts": "measured-host-now",
+      "patch": {},
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "elevatedSeenMs": 900000
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "level": "ok",
+        "elevatedSeenMs": null
+      }
+    },
+    {
+      "name": "unreadable: elevated at once",
+      "why": "PSI that cannot be read is elevated on the first read, no second one: a wrong admit is the worst outcome.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": "x",
+          "fullAvg10Pct": 0
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": false,
+        "reason": "elevated",
+        "level": "elevated",
+        "elevatedSeenMs": null
+      }
+    },
+    {
+      "name": "severe: at once",
+      "why": "PSI full 10% is severe: up from ok on the first such read, no second one.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 10
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": false,
+        "reason": "severe",
+        "level": "severe",
+        "elevatedSeenMs": null
+      }
+    },
+    {
+      "name": "a clock that went back: elevated at once",
+      "why": "The first elevated read is kept as later than now: the gap cannot be told, so this read counts as the second.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 2
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "elevatedSeenMs": 2000000
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "level": "elevated",
+        "elevatedSeenMs": null
+      }
+    },
+    {
+      "name": "no clock: elevated at once",
+      "why": "Without nowMs no second sample can be told from the first: an elevated read takes the level up at once.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 2
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "level": "elevated",
+        "elevatedSeenMs": null
       }
     },
     {
@@ -2755,13 +2924,28 @@
     },
     {
       "name": "#800 both ways: filling swap exactly at the elevated share",
-      "why": "Swap 600 of 4000 MB free is 15%, not under pressure.elevated.swapFreeBelowPercent (15); it fell 100 MB (filling): still ok.",
+      "why": "Swap 600 of 4000 MB free is 15%, not under pressure.elevated.swapFreeBelowPercent (15); it fell 100 MB (filling): still ok. The read before was elevated (elevatedSeenMs 10 s earlier): this one is not, so the row ends and nothing is kept.",
       "facts": "host-12gb-idle",
-      "patch": { "swap": { "totalMb": 4000, "freeMb": 600 } },
-      "previous": { "level": "ok", "calmSinceMs": null, "swapFreeMb": 700 },
+      "patch": {
+        "swap": {
+          "totalMb": 4000,
+          "freeMb": 600
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "swapFreeMb": 700,
+        "elevatedSeenMs": 990000
+      },
       "nowMs": 1000000,
-      "ask": { "kind": "agent-light" },
-      "expect": { "level": "ok" }
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "level": "ok",
+        "elevatedSeenMs": null
+      }
     },
     {
       "name": "#800 both ways: full PSI just under the severe line",
@@ -2821,13 +3005,27 @@
     },
     {
       "name": "#800 both ways: swap that fell one MB more than swapFillingMb is filling",
-      "why": "Swap 100 of 4000 free (2.5%, under 15%) fell from 165: by 65 MB, more than pressure.swapFillingMb (64): filling, elevated.",
+      "why": "Swap 100 of 4000 free (2.5%, under 15%) fell from 165: by 65 MB, more than pressure.swapFillingMb (64): filling, elevated. The read before (10 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
       "facts": "host-12gb-idle",
-      "patch": { "swap": { "totalMb": 4000, "freeMb": 100 } },
-      "previous": { "level": "ok", "calmSinceMs": null, "swapFreeMb": 165 },
+      "patch": {
+        "swap": {
+          "totalMb": 4000,
+          "freeMb": 100
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "swapFreeMb": 165,
+        "elevatedSeenMs": 990000
+      },
       "nowMs": 1000000,
-      "ask": { "kind": "agent-light" },
-      "expect": { "level": "elevated" }
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "level": "elevated"
+      }
     },
     {
       "name": "#1762: what many agents owe together does not keep the only job out",

@@ -147,6 +147,9 @@ def parse_rule(value, fmt=None):
         errors.append('rule.learnedBounds: minPercent is above maxPercent')
     if rule['readingBounds']['minTotalMb'] > rule['readingBounds']['maxTotalMb']:
         errors.append('rule.readingBounds: minTotalMb is above maxTotalMb')
+    if 'elevatedConfirmSeconds' not in rule['pressure']:    # a format file older than this code checks none
+        errors.append('rule.pressure.elevatedConfirmSeconds: missing (the capacity format file is older than the rule '
+                      'needs)')
     if 'growthRoom' not in rule:    # a format file older than this code checks no growthRoom (#1816 item 4)
         errors.append('rule.growthRoom: missing (the capacity format file is older than the rule needs)')
     elif rule['growthRoom']['agentsPerKeptGrowth'] < 1:
@@ -175,37 +178,54 @@ def read_psi(value):
 
 
 def raw_level(prule, r, margin, previous_swap_free=None):
-    """(level, calm, trend known). Swap counts by its trend, not its level: nearly full and filling is elevated,
-    filling is never calm; with no previous swap read the trend is unknown (see next_pressure)."""
+    """(level, calm, trend known, unread). Swap counts by its trend, not its level: nearly full and filling is
+    elevated, filling is never calm; with no previous swap read the trend is unknown (see next_pressure). unread: the
+    level is "elevated" because a part could not be read (it then goes up at once, see next_pressure)."""
     el, sev, calm = prule['elevated'], prule['severe'], prule['calm']
     reads = [p for p in (r['psi'], r['boxPsi']) if isinstance(p, dict)]
     avail100 = r['availableMb'] * 100
     if (any(p['fullAvg10Pct'] >= sev['psiFullAvg10Pct'] for p in reads)
             or avail100 < margin * sev['availableBelowMarginPercent'] or r['osLevel'] == 'severe'):
-        return 'severe', False, True
+        return 'severe', False, True, False
     swap = r['swap'] if isinstance(r['swap'], dict) else None
     trend_known = swap is None or is_num(previous_swap_free)
     filling = (swap is not None and is_num(previous_swap_free)
                and previous_swap_free - swap['freeMb'] > prule['swapFillingMb'])
-    if ('unreadable' in (r['psi'], r['boxPsi'], r['swap'], r['osLevel']) or r['osLevel'] == 'elevated'
+    if 'unreadable' in (r['psi'], r['boxPsi'], r['swap'], r['osLevel']):
+        return 'elevated', False, True, True
+    if (r['osLevel'] == 'elevated'
             or any(p['someAvg10Pct'] >= el['psiSomeAvg10Pct'] or p['fullAvg10Pct'] >= el['psiFullAvg10Pct']
                    for p in reads)
             or avail100 < margin * el['availableBelowMarginPercent']
             or (filling and swap['freeMb'] * 100 < swap['totalMb'] * el['swapFreeBelowPercent'])):
-        return 'elevated', False, True
+        return 'elevated', False, True, False
     quiet = (all(p['someAvg10Pct'] < calm['psiSomeAvg10Pct'] and p['fullAvg10Pct'] < calm['psiFullAvg10Pct']
                  for p in reads)
              and avail100 >= margin * calm['availableAtLeastMarginPercent']
              and not filling)
-    return 'ok', quiet, trend_known
+    return 'ok', quiet, trend_known, False
 
 
 def next_pressure(prule, raw, previous, now_ms):
-    level, calm, trend_known = raw
+    """capacityPressure.ts nextPressure: severe at once; from "ok" up to "elevated" only on the second elevated read
+    in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was), at once when a part
+    could not be read, without a clock, or with a clock that went back; no previous state: the raw level."""
+    level, calm, trend_known, unread = raw
     if level == 'severe':
         return {'level': 'severe', 'calmSinceMs': None}
-    if previous is None or previous.get('level') == 'ok':
+    if previous is None:
         return {'level': level, 'calmSinceMs': None}
+    if previous.get('level') == 'ok':
+        if level == 'ok':
+            return {'level': 'ok', 'calmSinceMs': None}
+        seen = previous.get('elevatedSeenMs')
+        if unread or not is_num(now_ms):
+            return {'level': 'elevated', 'calmSinceMs': None}
+        if not is_num(seen):                    # the first elevated read: one sample is no trend yet
+            return {'level': 'ok', 'calmSinceMs': None, 'elevatedSeenMs': now_ms}
+        if seen <= now_ms < seen + prule['elevatedConfirmSeconds'] * 1000:     # the same sample again
+            return {'level': 'ok', 'calmSinceMs': None, 'elevatedSeenMs': seen}
+        return {'level': 'elevated', 'calmSinceMs': None}       # a second sample, or a clock that went back
 
     def step_down(to, seconds):
         if not is_num(now_ms):
@@ -453,40 +473,52 @@ def fill(rule, facts, steps, learned=None, previous=None, now_ms=None):
 # ---------- slotObserve.ts: learned agent costs (dynamic slots D5) ----------
 # The server's numbers, kept here as the server keeps them in its code; agent-learning.json holds both to them.
 
-AGENT_PEAK_RUNS = 20            # finished runs a kind's learned cost looks back on
-AGENT_RUNS_TO_LOWER = 10        # finished runs before a learned cost may go below the start cost
-PEAK_OUTLIER_PERCENT = 15       # the highest runs a learned cost leaves out, at least one (3 of 20)
+AGENT_PEAK_RUNS = 200           # finished runs kept per kind, newest last (more than a busy day's)
+AGENT_PEAK_WINDOW_MS = 24 * 60 * 60 * 1000      # a learned cost looks back on the runs of the last 24 hours only
+AGENT_RUNS_TO_LOWER = 10        # runs in the window before a learned cost may go below the start cost
+PEAK_OUTLIER_PERCENT = 5        # p95: the highest 5 % of the window's runs are left out, at least one
 PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak left plus this much...
 PEAK_ROUND_MB = 128             # ...rounded up to this many MB
 
 
-def record_agent_peak(runs, peak_mb):
-    """recordAgentPeak for one kind: `runs` with one more finished run. A peak that is not a positive finite number
-    (an agent always uses memory) is no run, so it never counts toward AGENT_RUNS_TO_LOWER."""
-    if not (is_num(peak_mb) and peak_mb > 0):
+def record_agent_peak(runs, peak_mb, at_ms):
+    """recordAgentPeak for one kind: `runs` with one more finished run ({mb, atMs}) that ended at at_ms (epoch ms). A
+    peak that is not a positive finite number (an agent always uses memory) or a run with no time (an old file's bare
+    number) is no run, so it never counts toward AGENT_RUNS_TO_LOWER."""
+    if not (is_num(peak_mb) and peak_mb > 0 and is_num(at_ms)):
         return list(runs)
-    return (list(runs) + [math.ceil(peak_mb)])[-AGENT_PEAK_RUNS:]
+    return (list(runs) + [{'mb': math.ceil(peak_mb), 'atMs': math.floor(at_ms)}])[-AGENT_PEAK_RUNS:]
 
 
-def short_run_counts(rule, runs, kind, peak_mb):
+def recent_peaks(runs, now_ms):
+    """recentAgentPeaks: the peaks of the runs that ended less than AGENT_PEAK_WINDOW_MS from now_ms, either way (a
+    clock that went back a little keeps the runs it now sees ahead; further is no run). No clock: none."""
+    if not is_num(now_ms):
+        return []
+    return [r['mb'] for r in runs if abs(now_ms - r['atMs']) < AGENT_PEAK_WINDOW_MS]
+
+
+def short_run_counts(rule, runs, kind, peak_mb, now_ms):
     """shortAgentRunCounts: a run too short to show what its kind needs (a failed start) counts only when it used more
     than the kind's cost, and never when counting it would lower that cost."""
-    before = learned_agent_mb(rule, runs, kind)
-    return peak_mb > before and learned_agent_mb(rule, record_agent_peak(runs, peak_mb), kind) >= before
+    before = learned_agent_mb(rule, runs, kind, now_ms)
+    return peak_mb > before and learned_agent_mb(rule, record_agent_peak(runs, peak_mb, now_ms), kind, now_ms) >= before
 
 
-def learned_agent_mb(rule, runs, kind):
-    """learnedAgentMb: the highest of the kind's last runs without the top 15 % (at least one: a single run never
-    sets a cost) x 1.15, rounded up to 128 MB, at most maxPercent of the start cost. Below AGENT_RUNS_TO_LOWER runs
-    the start cost is the floor (few runs only raise it); from then on the rule's minPercent of it."""
+def learned_agent_mb(rule, runs, kind, now_ms):
+    """learnedAgentMb: the p95 of the kind's runs of the last 24 hours (the highest 5 % left out, at least one: a
+    single run never sets a cost) x 1.15, rounded up to 128 MB, at most maxPercent of the start cost. Below
+    AGENT_RUNS_TO_LOWER runs in the window the start cost is the floor (few runs only raise it); from then on the rule's
+    minPercent of it. No run in the window: the start cost, never an old highest."""
     start = rule['kinds'][kind]['startMb']
-    left_out = max(1, len(runs) * PEAK_OUTLIER_PERCENT // 100)
-    if len(runs) <= left_out:
+    peaks = recent_peaks(runs, now_ms)
+    left_out = max(1, len(peaks) * PEAK_OUTLIER_PERCENT // 100)
+    if len(peaks) <= left_out:
         return start
-    peak = sorted(runs, reverse=True)[left_out]
+    peak = sorted(peaks, reverse=True)[left_out]
     learned = math.ceil((peak * PEAK_HEADROOM_PERCENT) / (100 * PEAK_ROUND_MB)) * PEAK_ROUND_MB
     lo, hi = rule['learnedBounds']['minPercent'], rule['learnedBounds']['maxPercent']
-    floor = math.ceil((start * lo) / 100) if len(runs) >= AGENT_RUNS_TO_LOWER else start
+    floor = math.ceil((start * lo) / 100) if len(peaks) >= AGENT_RUNS_TO_LOWER else start
     return min(math.floor((start * hi) / 100), learned if learned > floor else floor)
 
 
@@ -507,5 +539,6 @@ def run_vector(rule, vectors, vector):
         return fill(rule, facts, vector['fill'], *args)
     d = decision(rule, facts, vector['ask'], *args)
     return {'admit': d['admit'], 'reason': d['reason'], 'level': d['level'],
-            'calmSinceMs': d['pressure']['calmSinceMs'], 'freeMb': d['freeMb'], 'marginMb': d['marginMb'],
+            'calmSinceMs': d['pressure']['calmSinceMs'], 'elevatedSeenMs': d['pressure'].get('elevatedSeenMs'),
+            'freeMb': d['freeMb'], 'marginMb': d['marginMb'],
             'owedMb': d['owedMb'], 'reservedMb': d['reservedMb'], 'costMb': d['costMb']}
