@@ -10,7 +10,8 @@ and reports, any workflow or Actions setting that is off anyway.
 How it reads a command (small on purpose):
   - The text is split into simple commands at ; & | ( ) ` and newlines; quotes and backslashes are removed as the
     shell does; a comment and a heredoc's body are text, not commands; a redirection's target is no word; the text
-    of a $(..) or `..` inside double quotes is read as commands too.
+    of a $(..) or `..` inside double quotes is read as commands too (quotes, comments and heredoc bodies inside it
+    are skipped to find its end, so a lone ' or ) in a commit message is text; one with no end is plain text).
   - In front of the program it skips NAME=value, the shell keywords (if, then, do, ! ..), and the wrappers sudo,
     doas, env, command, builtin, exec, nohup, setsid, timeout, nice, ionice, chrt, taskset, stdbuf and xargs (with
     their flags), `gh-as <app> --` and `gh-admin` (which is gh). It reads the command of `find .. -exec`.
@@ -23,7 +24,8 @@ Refuses:
   2. `gh api` to a workflow's switch-off path (.../actions/workflows/<id>/disable).
   3. `gh api` that writes to the Actions permissions path of a repo (repos/<o>/<r>/actions/permissions) or an
      organisation (orgs/<o>/actions/permissions, its repositories list), unless the only field is enabled=true.
-  4. `curl` or `wget` to a GitHub API URL of shape 2, or of shape 3 with a method other than GET or HEAD.
+  4. `curl` or `wget` to a GitHub API URL of shape 2, or of shape 3 with a method other than GET or HEAD (curl's
+     -T, -d and -F imply PUT or POST, also inside -sT; with -G, -d is a GET).
   5. A script of the machine file's actionsDisable.refuseScripts run with its flag (a project tool that switches
      workflows off itself), and starting an agent session that runs without this machine's hooks: `claude --bare`,
      `claude --safe-mode`, CLAUDE_CODE_SIMPLE set in the command, and `codex` (`codex login`, `logout`, `help`,
@@ -104,17 +106,113 @@ def _skip_heredocs(text, i, pending):
     return i
 
 
-def _close_paren(text, i):
-    """The index of the `)` that closes a `$(` whose text starts at i (len(text) when there is none)."""
-    depth, n = 1, len(text)
+def _arith_end(text, i):
+    """For the `$((` at i: the index after the `))` that closes it, or None when it is no arithmetic but a `$(`
+    holding a subshell (`$((cmd) | wc -l)`) or has no end."""
+    depth, j, n = 0, i + 3, len(text)
+    while j < n:
+        c = text[j]
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            if depth:
+                depth -= 1
+            elif text.startswith('))', j):
+                return j + 2
+            else:
+                return None
+        j += 1
+    return None
+
+
+def _close_backquote(text, i):
+    """The index of the backquote that closes one whose text starts at i, or None."""
+    n = len(text)
+    while i < n and text[i] != '`':
+        i += 2 if text[i] == '\\' else 1
+    return i if i < n else None
+
+
+def _close_quote(text, i, nest):
+    """The index of the `"` that closes a double quote whose text starts at i, or None."""
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            return i
+        if c == '\\':
+            i += 2
+        elif c == '`':
+            k = _close_backquote(text, i + 1)
+            if k is None:
+                return None
+            i = k + 1
+        elif text.startswith('$(', i) and not (text.startswith('$((', i) and _arith_end(text, i) is not None):
+            k = _close_paren(text, i + 2, nest + 1)
+            if k is None:
+                return None
+            i = k + 1
+        else:
+            i += 1
+    return None
+
+
+def _close_paren(text, i, nest=0):
+    """The index of the `)` that closes a `$(` whose text starts at i, or None when it has none (or is nested too
+    deep). Quotes, comments, heredoc bodies and $((..)) are skipped as the shell does, so a `)` or a lone quote in a
+    commit message's heredoc is text."""
+    if nest > MAX_NEST:
+        return None
+    depth, n, pending, at_word = 1, len(text), [], True
     while i < n:
         c = text[i]
         if c == '\\':
-            i += 2
+            i, at_word = i + 2, False
             continue
-        if c in '\'"':
-            j = text.find(c, i + 1)
-            i = n if j < 0 else j + 1
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None
+            i, at_word = j + 1, False
+            continue
+        if c == '"' or c == '`':
+            j = _close_quote(text, i + 1, nest) if c == '"' else _close_backquote(text, i + 1)
+            if j is None:
+                return None
+            i, at_word = j + 1, False
+            continue
+        if c == '#' and at_word:
+            j = text.find('\n', i)
+            if j < 0:
+                return None
+            i = j
+            continue
+        if c == '$' and text.startswith('$((', i) and _arith_end(text, i) is not None:
+            i, at_word = _arith_end(text, i), False
+            continue
+        if c == '$' and text.startswith('$(', i):
+            j = _close_paren(text, i + 2, nest + 1)
+            if j is None:
+                return None
+            i, at_word = j + 1, False
+            continue
+        if text.startswith('<<', i) and not text.startswith('<<<', i):
+            i += 2
+            strip = text[i:i + 1] == '-'
+            i += strip
+            while i < n and text[i] in ' \t':
+                i += 1
+            delim = []
+            while i < n and text[i] not in HEREDOC_WORD_END:
+                if text[i] not in '\'"\\':
+                    delim.append(text[i])
+                i += 1
+            pending.append((''.join(delim), strip))
+            at_word = True
+            continue
+        if c == '\n' and pending:
+            i, at_word = _skip_heredocs(text, i + 1, pending), True
+            pending.clear()
             continue
         if c == '(':
             depth += 1
@@ -122,15 +220,16 @@ def _close_paren(text, i):
             depth -= 1
             if depth == 0:
                 return i
+        at_word = c in ' \t\n;&|()<>'
         i += 1
-    return n
+    return None
 
 
 def commands(text, subs=None):
     """The simple commands of a shell text, each a list of words with quotes removed. subs (a list) gets the text of
     each $(..) and `..` inside double quotes ("$(gh ..)"), which the shell runs too."""
     out, words, word = [], [], []
-    started = drop_next = False
+    started = drop_next = lost = False   # lost: a "$(" with no end was seen; later ones are read as text
     pending = []   # heredocs started on this line: (delimiter, strip leading tabs)
     i, n = 0, len(text)
 
@@ -177,15 +276,13 @@ def commands(text, subs=None):
                     if text[j + 1] != '\n':
                         buf.append(text[j + 1])
                     j += 2
-                elif text[j] == '`' or (text.startswith('$(', j) and not text.startswith('$((', j)):
-                    if text[j] == '`':
-                        k = j + 1
-                        while k < n and text[k] != '`':
-                            k += 2 if text[k] == '\\' else 1
-                        inner = text[j + 1:k]
-                    else:
-                        k = _close_paren(text, j + 2)
-                        inner = text[j + 2:k]
+                elif not lost and (text[j] == '`' or (text.startswith('$(', j) and not (
+                        text.startswith('$((', j) and _arith_end(text, j) is not None))):
+                    k = _close_backquote(text, j + 1) if text[j] == '`' else _close_paren(text, j + 2)
+                    if k is None:   # no end: the rest is plain text, as before "$(..)" was read
+                        lost = True
+                        continue
+                    inner = text[j + 1:k] if text[j] == '`' else text[j + 2:k]
                     if subs is not None:
                         subs.append(inner)
                     buf.append(text[j:k + 1])
@@ -195,9 +292,8 @@ def commands(text, subs=None):
                     j += 1
             word.append(''.join(buf))
             started, i = True, j + 1
-        elif c == '$' and text.startswith('$((', i):   # arithmetic: its << is a shift, no heredoc
-            j = text.find('))', i + 3)
-            j = n if j < 0 else j + 2
+        elif c == '$' and text.startswith('$((', i) and _arith_end(text, i) is not None:   # its << is a shift
+            j = _arith_end(text, i)
             word.append(text[i:j])
             started, i = True, j
         elif c in ' \t\r':
@@ -427,7 +523,7 @@ def http_reason(base, args):
         return f'`{base}` to a workflow\'s .../disable path switches it off'
     if not any(PERM_PATH.search(u) for u in urls):
         return None
-    method = None
+    method, get = None, False   # get: curl -G sends -d data as a GET query
     for k, a in enumerate(args):
         nxt = args[k + 1] if k + 1 < len(args) else ''
         if base == 'curl':
@@ -435,18 +531,28 @@ def http_reason(base, args):
                 method = nxt
             elif a.startswith('--request='):
                 method = a.split('=', 1)[1]
-            elif re.match(r'-[A-Za-z]*X', a) and not a.startswith('--'):
-                method = a.split('X', 1)[1] or nxt
-            elif a in ('-T', '--upload-file') or a.startswith('--upload-file='):
+            elif a in ('--upload-file',) or a.startswith('--upload-file='):
                 method = method or 'PUT'
-            elif a in ('-d', '-F', '--form') or a.startswith(('--data', '--json', '--form=')):
+            elif a in ('--form',) or a.startswith(('--data', '--json', '--form=')):
                 method = method or 'POST'
+            elif a == '--get':
+                get = True
+            elif not a.startswith('--') and (m := re.match(r'-([A-Za-z0-9#:]*?)([XTdF])(.*)', a, re.S)):
+                get = get or 'G' in m.group(1)
+                if m.group(2) == 'X':   # -X PUT, -XPUT, -sXPUT
+                    method = m.group(3) or nxt
+                else:   # -T (PUT), -d and -F (POST), also inside -sT or -sd
+                    method = method or ('PUT' if m.group(2) == 'T' else 'POST')
+            elif re.fullmatch(r'-[A-Za-z0-9#:]*G[A-Za-z0-9#:]*', a):
+                get = True
         elif a == '--method':
             method = nxt
         elif a.startswith('--method='):
             method = a.split('=', 1)[1]
         elif a.startswith(('--post-data', '--post-file')):
             method = method or 'POST'
+    if get and method == 'POST' and not any(re.match(r'-[A-Za-z0-9#:]*X|--request', a) for a in args):
+        method = 'GET'
     if method and method.upper() not in ('GET', 'HEAD'):
         return f'`{base}` that writes to an Actions permissions path can switch Actions off'
     return None
@@ -621,20 +727,20 @@ MAX_NEST = 8   # "$(..)" inside "$(..)": how deep these are read
 
 
 def text_reason(text, depth=0, in_script=False, nest=0):
-    """What in a shell text is refused, else None. A `cd` in it moves WHERE for what follows, until it ends."""
-    subs, here = [], WHERE['cwd']
+    """What in a shell text is refused (the first such thing), else None. A `cd` in it moves WHERE for what follows,
+    until it ends. It reads on after a refusal, so every script file the text runs is in SCRIPTS (the approval's
+    hash covers them all)."""
+    subs, here, first = [], WHERE['cwd'], None
     try:
         for words in commands(text, subs if nest < MAX_NEST else None):
             if not in_script:
                 follow_cd(words)
-            why = command_reason(words, depth, in_script)
-            if why:
-                return why
+            why = command_reason(words, depth, in_script)   # always called: it reads the script files
+            first = first or why
         for sub in subs:
             why = text_reason(sub, depth, in_script, nest + 1)
-            if why:
-                return why
-        return None
+            first = first or why
+        return first
     finally:
         WHERE['cwd'] = here
 
@@ -731,15 +837,19 @@ def log(cmd, why, env):
 #    "createdAt"}
 # A decision: {"version": 1, "id", "decision": "approved" | "declined", "commandSha256", "cwd", "decidedAt", "until"}.
 # commandSha256 (approval_sha) is the sha256 of the command with its runs of white space made one space, and of the
-# script files it runs that the guard read (their path and sha256), so an approval of `bash x.sh` ends when x.sh
+# script files it runs that the guard read (their path and sha256; it reads the whole command, also after the part
+# it refuses), so an approval of `bash x.sh` ends when x.sh
 # changes; T3 copies it from the request. An approved decision lets the same command run once, in the same folder
-# (cwd), until its `until` (at most a day after decidedAt). Its use is a file in <folder>/used made with O_EXCL that
+# (cwd), until its `until` (at most a day after decidedAt; a decidedAt over 5 minutes ahead is ignored), and one
+# broken or odd file is skipped, never the others. The folder must exist (T3 makes it at every start). Its use is a
+# file in <folder>/used made with O_EXCL that
 # holds the tool call's id, so the same call asked twice passes twice and no other call does. Any thread may use it:
 # T3 may wake the top thread instead of the one that asked. The guard catches mistakes; an agent of the same user
 # could write a decision itself, and keep-on is the net for that (README, "The owner's one tap").
 APPROVALS_ENV = 'T3CODE_GUARD_APPROVALS_DIR'
 APPROVAL_ID = re.compile(r'[a-z0-9]{16}')
 APPROVAL_LIFE = 24 * 3600.0
+CLOCK_SKEW = 300.0     # a decision dated further ahead than this is ignored
 MAX_PENDING = 5        # open requests per thread; more refusals file none until the owner answers
 MAX_SCAN = 2000        # the newest files read per folder at most (T3 removes old ones)
 MAX_STORED = 20000     # a longer command gets no request: the owner could not read all of what they approve
@@ -751,7 +861,10 @@ def approval_sha(cmd, scripts=()):
 
 
 def _same_dir(a, b):
-    return isinstance(a, str) and isinstance(b, str) and os.path.realpath(a) == os.path.realpath(b)
+    try:
+        return isinstance(a, str) and isinstance(b, str) and os.path.realpath(a) == os.path.realpath(b)
+    except (ValueError, OSError):   # a NUL in a path
+        return False
 
 
 def approvals_dir(env):
@@ -759,7 +872,7 @@ def approvals_dir(env):
     T3CODE_HOME when T3 made it, so a T3 without approvals never gets a request no one reads."""
     d = env.get(APPROVALS_ENV) or ''
     if os.path.isabs(d):
-        return d
+        return d if os.path.isdir(d) else None   # T3 makes it at every start: no folder, no T3 reading it
     home = env.get('T3CODE_HOME') or ''
     d = os.path.join(home, 'userdata', 'guard-approvals')
     return d if os.path.isabs(home) and os.path.isdir(d) else None
@@ -808,21 +921,23 @@ def _records(folder):
 
 
 def _when(value):
-    """Seconds since the epoch of an ISO 8601 time or a number (ms when it is that big), else None."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        if not math.isfinite(value):
+    """Seconds since the epoch of an ISO 8601 time or a number (ms when it is that big), else None (also for a
+    number too big for a float, or one that is no number at all)."""
+    try:
+        if isinstance(value, bool):
             return None
-        return value / 1000.0 if value > 1e11 else float(value)
-    if isinstance(value, str):
-        try:
+        if isinstance(value, (int, float)):
+            value = float(value)
+            if not math.isfinite(value):
+                return None
+            return value / 1000.0 if value > 1e11 else value
+        if isinstance(value, str):
             t = datetime.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
-        except ValueError:
-            return None
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=datetime.timezone.utc)
-        return t.timestamp()
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=datetime.timezone.utc)
+            return t.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
     return None
 
 
@@ -840,13 +955,15 @@ def use_approval(decision, tool_use_id, approvals):
     """True when this call may use an approved decision: its first use, or the same tool call asked again. The mark
     sits in T3's folder, so one approval is one use in that T3 whatever HOME or stateDir a session has."""
     folder = os.path.join(approvals, 'used')
-    os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, decision['id'])
     tag = (tool_use_id or '').encode()
     try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         return bool(tag) and _read_small(path, 4096) == tag
+    except OSError:   # `used` is a file, or the folder is read-only: no mark, so no use
+        return False
     with os.fdopen(fd, 'wb') as f:
         f.write(tag)
     return True
@@ -872,8 +989,9 @@ def approval(cmd, what, ev, env):
     decided, declined = {}, None
     for d in sorted(_records(os.path.join(folder, 'decisions')), key=lambda d: _when(d.get('decidedAt')) or 0):
         decided[d['id']] = d
-        end = _live_until(d)
-        if d.get('commandSha256') != sha or not _same_dir(d.get('cwd'), here) or end is None or now > end:
+        end, at = _live_until(d), _when(d.get('decidedAt'))
+        if d.get('commandSha256') != sha or not _same_dir(d.get('cwd'), here) or end is None or now > end or (
+                at > now + CLOCK_SKEW):   # decided in the future: no such decision
             continue
         if d.get('decision') == 'approved' and use_approval(d, ev.get('tool_use_id'), folder):
             return 'pass', d['id']

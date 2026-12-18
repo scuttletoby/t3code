@@ -188,11 +188,12 @@ Approve and Decline. T3 writes the decision (`decisions/<id>.json`, never overwr
 top thread, when the first is gone) with `[guard approval <id>]`. The same command, run again within a day in the same
 folder, then passes once, in any thread of that T3: the use is a file in the approvals folder's `used/` made with
 `O_EXCL`, holding the tool call's id (Claude Code may ask the hook twice for one call). The request's `commandSha256`
-covers the command with its runs of blanks made one space and every script file the guard read for it (path and
-sha256), so an approval of `bash x.sh` ends when `x.sh` changes; T3 copies it into the decision. A declined command is
+covers the command with its runs of blanks made one space and every script file the command runs that the guard
+read (path and sha256; it reads on after the refused part), so an approval of `bash x.sh` ends when `x.sh` changes; T3 copies it into the decision. A declined command is
 refused again without a new request; one thread has at most 5 open requests, the same command from the same thread and
-folder files one, and a command over 20,000 characters files none (the owner could not read it all). Outside T3 there
-is no folder, and the refusal says to ask the owner.
+folder files one, and a command over 20,000 characters files none (the owner could not read it all). A decision dated
+more than 5 minutes ahead is ignored, and one broken file never stops the others. Outside T3 there is no folder (the
+guard never makes it), and the refusal says to ask the owner.
 
 This catches mistakes; it is not a wall. The agents run as the same user as T3, so an agent set on it could write a
 decision file itself. The net under that is keep-on (`fork-kit/schedule-kick`), which turns every workflow and Actions

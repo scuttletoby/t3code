@@ -84,6 +84,14 @@ REFUSED = [
     f'curl -X DELETE {API}orgs/o/actions/permissions/repositories/42',
     f'wget --method=DELETE {API}orgs/o/actions/permissions/repositories/42',
     f'curl -d enabled=false {API}{PERM}',
+    f'curl -sT body.json {API}{PERM}',
+    f'curl -sXPUT -d x {API}{PERM}',
+    # after a commit message in a heredoc: a lone quote or `)` in the message is text
+    "git commit -m \"$(cat <<'EOF'\nguard: don't refuse installers\nEOF\n)\" && gh workflow disable 1",
+    "gh pr create --body \"$(cat <<'EOF'\nfits a 5\" screen (wip\nEOF\n)\"\ngh workflow disable 1",
+    "git commit -m \"$(cat <<'EOF'\nFixes:\n1) first\nEOF\n)\"; gh workflow disable 1",
+    'n=$((git ls-files) | wc -l)\ngh workflow disable 1',
+    'echo "$(echo "a)b"; gh workflow disable 1)"',
     # 5. agent sessions without hooks
     'claude --bare -p hi',
     'claude -p --safe-mode hi',
@@ -158,6 +166,13 @@ PASSED = [
     'ls | xargs -n1 echo disable',
     'eval "$(ssh-agent -s)"',
     'echo $((1<<2))',
+    'echo "$(( (1 + 2) << 3 ))"',
+    f'curl -G -d per_page=5 {API}{PERM}',
+    # a commit message in a heredoc with `1)`, a lone quote and a backquoted mention of a refused command
+    "git commit -m \"$(cat <<'EOF'\nTwo fixes:\n1) don't refuse `gh workflow disable 1` mentions\n"
+    "a) # also this\nEOF\n)\" && echo \"see `codex --version`\"",
+    "x=\"$(printf '%s' \"a)b\")\"",
+    'echo "it costs $(echo 5)"; echo "\\`gh workflow disable 1\\`"',
 ]
 
 
@@ -363,6 +378,7 @@ class ApprovalTest(HookCase):
     def setUp(self):
         super().setUp()
         self.dir = os.path.join(self.home, 'approvals')
+        os.makedirs(self.dir)   # T3 makes it at every start
         self.env.update({G.APPROVALS_ENV: self.dir, 'T3CODE_THREAD_ID': 'child-thread'})
 
     def requests(self):
@@ -448,6 +464,15 @@ class ApprovalTest(HookCase):
         with open(script, 'a') as f:
             f.write('gh workflow disable 2\n')   # changed after the owner's tap
         self.assertEqual(fx.answer(self.bash('bash off.sh', tool_use_id='toolu_5')), 'refused')
+        later = os.path.join(self.home, 'later.sh')   # a script after the refused command counts too
+        with open(later, 'w') as f:
+            f.write('#!/bin/sh\necho ok\n')
+        cmd = 'gh workflow disable 3; bash later.sh'
+        self.bash(cmd, tool_use_id='toolu_6')
+        self.decide_as_t3([r for r in self.requests() if r['command'] == cmd][0], 'approved')
+        with open(later, 'a') as f:
+            f.write('rm -rf build\n')
+        self.assertEqual(fx.answer(self.bash(cmd, tool_use_id='toolu_7')), 'refused')
 
     def test_at_most_five_open_requests_per_thread(self):
         for k in range(7):
@@ -464,17 +489,29 @@ class ApprovalTest(HookCase):
                            ('dddddddddddddddd.json', '[' * 100_000 + ']' * 100_000)):
             with open(os.path.join(self.dir, 'decisions', name), 'w') as f:
                 f.write(text)
+        for name, extra in (('eeeeeeeeeeeeeeee', {'decidedAt': 10 ** 400}), ('ffffffffffffffff', {'cwd': 'a\0b'}),
+                            ('1111111111111111', {'decidedAt': 'not a date', 'until': float('nan')})):
+            with open(os.path.join(self.dir, 'decisions', f'{name}.json'), 'w') as f:
+                json.dump(dict({'version': 1, 'id': name, 'decision': 'approved', 'commandSha256': 'x', 'cwd': '/',
+                                'decidedAt': iso(time.time())}, **extra), f)
         r = self.bash(self.CMD)
         self.assertEqual(fx.answer(r), 'refused')
-        self.assertEqual(len(self.requests()), 1)
+        [req] = self.requests()
+        self.decide_as_t3(req, 'approved', decided=time.time() + 3600)   # dated in the future: no such decision
+        self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_2')), 'refused')
+        self.decide_as_t3(req, 'approved')   # one bad file never stops the others
+        self.assertEqual(fx.answer(self.bash(self.CMD, tool_use_id='toolu_3')), 'passed')
 
     def test_outside_t3_and_the_t3_home_fallback(self):
         env = {k: v for k, v in self.env.items() if k != G.APPROVALS_ENV}
         r = fx.run_hook('actions-disable-guard', {'tool_name': 'Bash', 'tool_input': {'command': self.CMD}}, env=env)
         self.assertEqual(fx.answer(r), 'refused')
         self.assertIn('does not run in a T3 that takes approvals', r.stdout)
-        self.assertFalse(os.path.exists(self.dir))
-        t3 = os.path.join(self.home, 't3')
+        gone = dict(env, **{G.APPROVALS_ENV: os.path.join(self.home, 'no-such-folder')})   # no T3 made it
+        r = fx.run_hook('actions-disable-guard', {'tool_name': 'Bash', 'tool_input': {'command': self.CMD}}, env=gone)
+        self.assertIn('does not run in a T3 that takes approvals', r.stdout)
+        self.assertEqual((self.requests(), os.path.exists(gone[G.APPROVALS_ENV])), ([], False))
+        t3 =os.path.join(self.home, 't3')
         event = {'tool_name': 'Bash', 'tool_input': {'command': self.CMD}}
         r = fx.run_hook('actions-disable-guard', event, env=dict(env, T3CODE_HOME=t3))   # a T3 without approvals
         self.assertIn('does not run in a T3 that takes approvals', r.stdout)
