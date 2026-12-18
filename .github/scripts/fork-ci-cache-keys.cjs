@@ -9,12 +9,15 @@ const root = path.resolve(__dirname, "../..");
 
 // download: the key names the tool's version. output (built here): the key hashes the lockfiles, restore keys keep that
 // hash, it ends with the commit (exact: inputs only, no restore key) and is saved under the key the job restored.
+// record (measured, not built: a split release run's timing tables): one entry per run, its key ending with the run
+// and its attempt, restored by its prefix (the newest); it never decides a result, only how tests split.
 // events: saved only after every earlier step passed, on only these. A pull request's save is its own: GitHub keeps
 // it for that pull request's merge ref, so neither main nor another pull request reads it.
 const FAMILIES = [
   { prefix: "electron-", kind: "download" },
   { prefix: "playwright-chromium-shell-", kind: "download" },
   { prefix: "windows-tests-packages-v1-", kind: "download" },
+  { prefix: "fork-test-timings-v1-", kind: "record" },
   { prefix: "vp-tasks-v1-", kind: "output", lockfiles: ["pnpm-lock.yaml"] },
   {
     prefix: "vitest-modules-",
@@ -336,6 +339,16 @@ function check(text, file = "workflow") {
     if (family.kind === "download") {
       if (!/\$\{\{[^}]*\}\}/.test(key.slice(family.prefix.length)))
         say("a download cache's key must name the version it holds");
+      continue;
+    }
+    if (family.kind === "record") {
+      if (!/\$\{\{\s*github\.run_id\s*\}\}-\$\{\{\s*github\.run_attempt\s*\}\}$/.test(key))
+        say(
+          "a record cache's key must end with ${{ github.run_id }}-${{ github.run_attempt }}: one entry per run",
+        );
+      for (const restoreKey of step.kind === "save" ? [] : step.restoreKeys)
+        if (!key.startsWith(restoreKey))
+          say(`the restore key ${JSON.stringify(restoreKey)} is not a prefix of the key`);
       continue;
     }
 
