@@ -101,25 +101,36 @@ function opensRound(read: HistoryRead): boolean {
 }
 
 /**
- * review_judge.fix_rounds: [fix rounds, reads]. A read counts only when the round before it had a blocker or major
- * (or unknown findings); a round marker above the reads (a deleted read) makes every read count, and the marker.
- * changeOf(sha): the pull request's own change at that commit; without it each different sha is one change.
+ * review_judge.fix_rounds: [fix rounds, reads], walked in one chronological pass. Round markers set a floor at their
+ * chronological position (never back-propagated to an earlier read of the same change); no-sha reports count no read,
+ * but their markers set a floor and open/unknown findings open a fix round for the next new change. changeOf(sha): the
+ * pull request's own change at that commit; without it each different sha is one change.
  */
 function fixRounds(
   history: ReadonlyArray<HistoryRead>,
   changeOf: (sha: string) => string = (sha) => sha,
 ): readonly [number, number] {
-  const opens = new Map<string, boolean>();
+  const seen = new Set<string>();
+  let r = 0;
+  let openNow = false;
   for (const read of history) {
+    const m = roundMarker(read[0]);
     const sha = read[1];
-    if (!sha) continue;
-    const change = changeOf(sha.toLowerCase());
-    opens.set(change, (opens.get(change) ?? false) || opensRound(read));
+    if (sha) {
+      const change = changeOf(sha.toLowerCase());
+      if (!seen.has(change)) {
+        if (seen.size === 0) r = Math.max(r, 1);
+        if (openNow) {
+          r += 1;
+          openNow = false;
+        }
+        seen.add(change);
+      }
+    }
+    if (m > r) r = m;
+    if (opensRound(read)) openNow = true;
   }
-  const marker = history.reduce((most, [name]) => Math.max(most, roundMarker(name)), 0);
-  if (marker > opens.size) return [marker, opens.size];
-  const before = [...opens.values()].slice(0, -1);
-  return [(opens.size > 0 ? 1 : 0) + before.filter(Boolean).length, opens.size];
+  return [r, seen.size];
 }
 
 export interface Rounds {

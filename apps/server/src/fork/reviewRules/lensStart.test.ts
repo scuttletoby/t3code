@@ -165,15 +165,13 @@ function gatePasses(
   if (review.mode === "enforce") {
     pathLenses.forEach((name) => required.add(lensKey(name)));
     // The gate counts fix rounds by each read's body (lens.Review.round_history): none for an edited or hidden one.
-    const history = posts
-      .filter((p) => p.override === undefined)
-      .flatMap((p) =>
-        lensScan([p], V.override_prefix).history.map(([name, sha]): HistoryRead => [
-          name,
-          sha,
-          p.edited || p.hidden || p.unread ? null : p.body,
-        ]),
-      );
+    const history = lensPosts.flatMap(({ p }) =>
+      lensScan([p], V.override_prefix).history.map(([name, sha]): HistoryRead => [
+        name,
+        sha,
+        p.edited || p.hidden || p.unread ? null : p.body,
+      ]),
+    );
     if (judgeRounds(review, history, {}, false, changeOf).approach)
       required.add(lensKey(review.rounds.approach_lens!));
     // review_rounds: UNREAD (no full sha, a newer override) or a REPORT with no findings section fails the head.
@@ -1867,5 +1865,65 @@ describe("lens_start: a round that requires the approach lens but names none", (
     assert.deepStrictEqual(lensesOf(plan), []);
     assert.lengthOf(plan.refused, 1);
     assert.include(plan.refused[0]!.reason, "names no approach lens");
+  });
+});
+
+describe("round ordering and startRounds regressions (#2084, #2085, #2086)", () => {
+  it("orders mixed post kinds by time so round_history counts fix rounds chronologically", () => {
+    const majorA = `lens: code · reviewer: x · read at: ${A}\nblocker: none\nmajor: two writers race`;
+    const cleanA = `lens: code · reviewer: x · read at: ${A}\nblocker: none\nmajor: none`;
+    const majorB = `lens: code · reviewer: x · read at: ${B}\nblocker: none\nmajor: two writers race`;
+    const cleanB = `lens: code · reviewer: x · read at: ${B}\nblocker: none\nmajor: none`;
+    const review: ReviewBlock = {
+      ...basic,
+      mode: "enforce",
+      rounds: { approach_at: 2, max: 2, approach_lens: "approach" },
+    };
+    for (const kind of ["review", "inline"] as const) {
+      // Round 1 PR review / inline has major; round 2 plain comment is clean -> round 2, approach required.
+      const under = vectorPosts([
+        { body: cleanB, when: "2026-01-01T00:00:09Z" },
+        { body: majorA, kind, when: "2026-01-01T00:00:01Z" },
+      ]);
+      const rUnder = gateRounds(review, under, B);
+      assert.strictEqual(rUnder.round, 2, `${kind} under-count`);
+      assert.isTrue(rUnder.approach, `${kind} approach required`);
+
+      // Round 1 PR review / inline is clean; round 2 plain comment has major -> round 1, approach not required.
+      const over = vectorPosts([
+        { body: majorB, when: "2026-01-01T00:00:09Z" },
+        { body: cleanA, kind, when: "2026-01-01T00:00:01Z" },
+      ]);
+      const rOver = gateRounds(review, over, B);
+      assert.strictEqual(rOver.round, 1, `${kind} over-count`);
+      assert.isFalse(rOver.approach, `${kind} approach not required`);
+    }
+  });
+
+  it("startRounds does not flip an earlier clean change when reverting back to it (#2085)", () => {
+    const cleanA = `lens: code · reviewer: x · read at: ${A}\nblocker: none\nmajor: none`;
+    const cleanB = `lens: code · reviewer: x · read at: ${B}\nblocker: none\nmajor: none`;
+    const review: ReviewBlock = {
+      ...basic,
+      mode: "enforce",
+      rounds: { approach_at: 2, max: 1, approach_lens: "approach" },
+    };
+    const history: ReadonlyArray<HistoryRead> = [
+      ["code", A, cleanA],
+      ["code", B, cleanB],
+    ];
+    const reverted = startRounds(review, history, A);
+    assert.strictEqual(reverted.round, 1);
+    assert.isFalse(reverted.approach);
+    assert.isFalse(reverted.overCap);
+
+    // Through planLensStart: reverting to earlier clean A stays at round 1 (not refused past max=1).
+    const posts = vectorPosts([
+      { body: cleanA, when: "2026-01-01T00:00:01Z" },
+      { body: cleanB, when: "2026-01-01T00:00:02Z" },
+    ]);
+    const plan = planLensStart(input({ review, pullList: [pull(7, { head: A, posts })] }));
+    assert.deepStrictEqual(plan.refused, []);
+    assert.strictEqual(plan.starts[0]?.prs[0]?.round, 1);
   });
 });
