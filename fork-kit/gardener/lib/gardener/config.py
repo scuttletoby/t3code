@@ -32,7 +32,7 @@ REQ = machine_file.REQUIRED
 MachineFileError = machine_file.MachineFileError
 
 CHECKS_DIR = os.path.join(_kit, 'checks')
-GENERAL_CHECKS = ('checkouts', 'ci-cost', 'cleaner-daily', 'context-budget', 'disk', 'facts', 'flakes',
+GENERAL_CHECKS = ('align', 'checkouts', 'ci-cost', 'cleaner-daily', 'context-budget', 'disk', 'facts', 'flakes',
                   'install-drift', 'machine-tools', 'queue-wait', 'reservations', 'review-tiers', 'tool-turns',
                   'units', 'workflows-off', 'worktrees')
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')

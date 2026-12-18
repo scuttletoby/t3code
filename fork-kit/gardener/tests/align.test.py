@@ -1,0 +1,386 @@
+"""fork-align (lib/gardener/align.py) and the gardener check `align`, on a fake GitHub, fake kit folders and a
+temporary state folder. No network, no root, no systemd. The state question: each part runs again, stops half-way,
+and meets old or empty state.
+
+  python3 -I -B fork-kit/gardener/tests/align.test.py
+"""
+import base64, datetime, json, os, shutil, subprocess, sys, tempfile, unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+from gardener import align, contract  # noqa: E402
+
+SRC = 'example-owner/fork'
+APP = 'example-owner/app'
+OTHER = 'example-owner/other'
+SHA = {n: f'{n:040x}' for n in range(1, 10)}
+NOW = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)   # the check `align` reads the clock
+
+
+def day(n):
+    return (NOW.date() + datetime.timedelta(days=n)).isoformat()
+
+
+def index(tag, sha='', **fork_ci):
+    return {'version': 1, 'repository': APP, 'forkCi': {'repo': SRC, 'tag': tag, 'sha': sha, **fork_ci}}
+
+
+class FakeEnv:
+    """The fork has releases ci/v1..ci/v<latest>; each repository a head, an index and skill folders."""
+
+    def __init__(self, latest=8):
+        self.gh, self.git = 'gh', 'git'
+        self.latest, self.tip = latest, SHA[latest]
+        self.repos = {}                 # repo -> {'head', 'index', 'skills': {dir/name: tree sha}}
+        self.calls = []
+        self.pin = {}                   # repo -> CompletedProcess for project.py pin
+        self.pr_state = {}              # url -> state
+        self.old_tool = False           # project.py without --service/--json
+        self.boot = {}                  # (kit, sha) -> returncode
+        self.selfcheck = {}             # self-check command -> the kit sha it fails at
+        self.libexec = None             # folder of kit folders: a good bootstrap switches current
+
+    def ls_remote(self, repo, *refs):
+        self.calls.append(('ls-remote', repo))
+        if repo == SRC:
+            out = {f'refs/tags/ci/v{n}': f'{n:040x}'.replace('0', 'f', 1) for n in range(1, self.latest + 1)}
+            out.update({f'refs/tags/ci/v{n}^{{}}': SHA[n] for n in range(1, self.latest + 1)})
+            out['refs/heads/ci-release'] = self.tip
+            out['HEAD'] = (self.repos.get(SRC) or {}).get('head', SHA[self.latest])
+            return out
+        if repo not in self.repos:
+            raise align.Unreadable(f'git ls-remote {repo}: not found')
+        return {'HEAD': self.repos[repo]['head']}
+
+    def api(self, path):
+        self.calls.append(('api', path))
+        if path.endswith('/releases/latest'):
+            return {'tag_name': 'v1.0.0'}
+        repo = '/'.join(path.split('/')[1:3])
+        if '/contents/fork-kit/adopt?' in path:      # the release's adopt folder
+            return [{'name': n, 'type': 'file'} for n in ('adopt.py', 'project.py', 'README.md')] + \
+                [{'name': 'tests', 'type': 'dir'}]
+        r = self.repos[repo]
+        if '/contents/.t3code/project.json' in path:
+            if r['index'] is None:
+                return None
+            return {'content': base64.b64encode(json.dumps(r['index']).encode()).decode()}
+        sha = path.split('/git/trees/')[1].split('?')[0]
+        dirs = sorted({k.rsplit('/', 1)[0] for k in r['skills']})
+        if sha == r['head']:          # the root: each first folder part
+            return {'tree': [{'path': d.split('/')[0], 'type': 'tree', 'sha': 'T:' + d.split('/')[0]} for d in dirs]}
+        folder = sha[2:]
+        subs = {d.split('/', 1)[1].split('/')[0] for d in dirs if d.startswith(folder + '/')}
+        if subs and '?recursive' not in path:
+            return {'tree': [{'path': s, 'type': 'tree', 'sha': f'T:{folder}/{s}'} for s in sorted(subs)]}
+        tree = []
+        for k, t in sorted(r['skills'].items()):
+            if k.rsplit('/', 1)[0] == folder:
+                name = k.rsplit('/', 1)[1]
+                tree += [{'path': name, 'type': 'tree', 'sha': t}, {'path': f'{name}/SKILL.md', 'type': 'blob'}]
+        return {'tree': tree}
+
+    def raw(self, repo, sha, rel):
+        self.calls.append(('raw', rel, sha))
+        self.last_raw = rel
+        return b'#!/bin/sh\n'
+
+    def run(self, args, cwd=None, timeout=600, env=None):
+        self.calls.append(('run', tuple(args)))
+        ok = lambda out='', code=0, err='': subprocess.CompletedProcess(args, code, out, err)  # noqa: E731
+        if 'clone' in args:
+            os.makedirs(args[-1])
+            return ok()
+        if 'pin' in args:
+            if self.old_tool and '--service' in args:
+                return ok(code=2, err='project.py: error: unrecognized arguments: --service --json')
+            return self.pin[APP]
+        if args[:3] == ['gh', 'pr', 'view']:
+            return ok(self.pr_state.get(args[3], 'OPEN') + '\n')
+        if args[0] == 'sh':             # a kit's bootstrap: --kit names it, else the folder of its own script
+            sha = args[args.index('--sha') + 1]
+            kit = args[args.index('--kit') + 1] if '--kit' in args else self.last_raw.split('/')[1]
+            code = self.boot.get((kit, sha), 1)
+            if code == 0:
+                link = os.path.join(self.libexec, kit, 'current')
+                os.unlink(link)
+                os.symlink(f'versions/{sha}', link)
+            return ok(code=code)
+        bad = self.selfcheck.get(args[0])
+        kit = args[0].removesuffix('-install')
+        return ok(code=1 if bad and os.readlink(os.path.join(self.libexec, kit, 'current')).endswith(bad) else 0)
+
+
+class Base(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='align-test-')
+        self.env = FakeEnv()
+        self.cfg = align.parse({'source': SRC, 'stateDir': os.path.join(self.tmp, 'state'),
+                                'repos': [{'repo': APP}], 'libexec': os.path.join(self.tmp, 'libexec'),
+                                'kitsState': os.path.join(self.tmp, 'kits', 'kits.json'),
+                                't3Home': os.path.join(self.tmp, 't3')}, 'test')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def app(self, tag='ci/v5', head=SHA[1], skills=None, **fork_ci):
+        self.env.repos[APP] = {'head': head, 'index': index(tag, **fork_ci) if tag else None,
+                               'skills': skills or {}}
+
+    def opens(self, url=f'https://github.com/{APP}/pull/7'):
+        status = {'status': 'opened', 'from': 'ci/v5', 'to': 'ci/v8', 'pr': url, 'hold': None}
+        self.env.pin[APP] = subprocess.CompletedProcess([], 0, f'ci/v5 -> ci/v8\n{url}\n{json.dumps(status)}\n', '')
+
+    def pin_runs(self):
+        return [c for c in self.env.calls if c[0] == 'run' and 'pin' in c[1]]
+
+    def tick(self, now=NOW):
+        return align.run(self.cfg, self.env, open_prs=True, now=now)
+
+    def findings(self, result_path=None, stale=None):
+        ctx = {'version': contract.VERSION, 'project': {'name': 'x', 'repo': APP, 'root': self.tmp}, 'check': 'align',
+               'options': {'state': result_path or os.path.join(self.tmp, 'state', 'latest.json'),
+                           **({'staleMinutes': stale} if stale else {})},
+               'fix': False, 'today': '2026-12-18', 'gh': 'gh'}
+        r = subprocess.run([sys.executable, '-I', '-B', os.path.join(KIT, 'checks', 'align')], input=json.dumps(ctx),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [contract.parse_finding(ln) for ln in r.stdout.splitlines() if ln.strip()]
+
+
+class Pins(Base):
+
+    def test_a_repository_behind_gets_one_pin_pull_request_per_release(self):
+        self.app()
+        self.opens()
+        r = self.tick()
+        self.assertEqual(r['repos'][0]['status'], 'behind')
+        self.assertEqual(r['repos'][0]['behind'], 3)
+        self.assertEqual(r['repos'][0]['pr']['url'], f'https://github.com/{APP}/pull/7')
+        run = self.pin_runs()
+        self.assertEqual(len(run), 1)
+        # the release's whole adopt folder is fetched (project.py imports adopt.py), not its tests folder
+        self.assertEqual(sorted(c[1] for c in self.env.calls if c[0] == 'raw'),
+                         ['fork-kit/adopt/README.md', 'fork-kit/adopt/adopt.py', 'fork-kit/adopt/project.py'])
+        self.assertIn('--service', run[0][1])              # past a project's own scheduled: false
+        # runs again: the pull request is looked at, never opened twice, and nothing but the heads is read again
+        self.env.calls.clear()
+        r = self.tick(NOW + datetime.timedelta(minutes=15))
+        self.assertEqual(self.pin_runs(), [])
+        self.assertFalse([c for c in self.env.calls if c[0] == 'api' and APP in c[1]])
+        self.assertEqual(r['repos'][0]['pr']['state'], 'OPEN')
+        # a newer release: a new pull request
+        self.env.latest = self.env.latest + 1
+        self.env.tip = SHA[self.env.latest]
+        self.tick(NOW + datetime.timedelta(minutes=30))
+        self.assertEqual(len(self.pin_runs()), 1)
+
+    def test_current_source_and_not_adopted_are_left_alone(self):
+        self.app(tag='ci/v8')
+        self.env.repos[SRC] = {'head': SHA[8], 'index': None, 'skills': {}}
+        self.env.repos[OTHER] = {'head': SHA[2], 'index': None, 'skills': {}}
+        self.cfg['repos'] += [{'repo': SRC, 'bump': True}, {'repo': OTHER, 'bump': True}]
+        r = self.tick()
+        self.assertEqual([x['status'] for x in r['repos']], ['current', 'source', 'not-adopted'])
+        self.assertEqual(self.pin_runs(), [])
+        self.assertEqual(self.findings(), [])
+
+    def test_holds_with_and_without_an_end(self):
+        self.app(hold={'until': day(10), 'why': 'waiting for a fix'})
+        self.opens()
+        r = self.tick()
+        self.assertEqual(r['repos'][0]['status'], 'held')
+        self.assertEqual(self.pin_runs(), [])
+        self.app(head=SHA[2], hold={'why': 'forever'})            # no end date: drift, and it is bumped
+        r = self.tick()
+        self.assertEqual(r['repos'][0]['status'], 'behind')
+        self.assertEqual(r['repos'][0]['hold']['state'], 'no-end')
+        self.assertIn('align.hold-no-end', [f['id'] for f in self.findings() if f['severity'] == 'error'])
+        self.app(head=SHA[3], hold={'until': day(-2), 'why': 'old'})
+        r = self.tick()
+        self.assertEqual(r['repos'][0]['hold']['state'], 'expired')
+        self.assertIn('align.hold-expired', [f['id'] for f in self.findings()])
+
+    def test_a_machine_file_hold_counts_too(self):
+        self.cfg = align.parse(dict(source=SRC, stateDir=self.cfg['stateDir'], repos=[{'repo': APP}],
+                                    holds=[{'what': APP, 'until': day(3), 'why': 'release week'}]), 'test')
+        self.app()
+        self.assertEqual(self.tick()['repos'][0]['status'], 'held')
+
+    def test_a_pull_request_closed_without_merging_is_reported_never_reopened(self):
+        self.app()
+        self.opens()
+        self.tick()
+        self.env.pr_state[f'https://github.com/{APP}/pull/7'] = 'CLOSED'
+        self.tick(NOW + datetime.timedelta(minutes=15))
+        self.assertEqual(len(self.pin_runs()), 1)
+        self.assertIn('align.bump-closed', [f['id'] for f in self.findings()])
+
+    def test_a_failed_bump_waits_before_it_is_tried_again(self):
+        self.app()
+        self.env.pin[APP] = subprocess.CompletedProcess([], 1, '', 'adopt: origin does not match')
+        r = self.tick()
+        self.assertIn('origin does not match', r['repos'][0]['pr']['error'])
+        self.tick(NOW + datetime.timedelta(minutes=15))
+        self.assertEqual(len(self.pin_runs()), 1)                 # within retryMinutes: not again
+        self.opens()
+        r = self.tick(NOW + datetime.timedelta(minutes=61))
+        self.assertEqual(len(self.pin_runs()), 2)
+        self.assertEqual(r['repos'][0]['pr']['state'], 'OPEN')
+        self.assertFalse(os.listdir(os.path.join(self.tmp, 'state')) and
+                         [n for n in os.listdir(os.path.join(self.tmp, 'state')) if n.startswith('bump-')])
+
+    def test_a_release_without_the_new_options_is_run_the_old_way(self):
+        self.app()
+        self.env.old_tool = True
+        url = f'https://github.com/{APP}/pull/9'
+        self.env.pin[APP] = subprocess.CompletedProcess([], 0, f'ci/v5 -> ci/v8\n{url}\n', '')
+        self.assertEqual(self.tick()['repos'][0]['pr']['url'], url)
+
+    def test_skills_of_one_name_with_different_content_are_found(self):
+        self.app(tag='ci/v8', skills={'.claude/skills/review': 'aaa', 'Skills/release': 'bbb'})
+        self.env.repos[OTHER] = {'head': SHA[2], 'index': index('ci/v8'),
+                                 'skills': {'skills/review': 'ccc', 'skills/release': 'bbb'}}
+        self.cfg['repos'].append({'repo': OTHER, 'bump': True})
+        r = self.tick()
+        self.assertEqual(r['repos'][0]['skills'], {'.claude/skills/review': 'aaa', 'Skills/release': 'bbb'})
+        self.assertEqual([s['name'] for s in r['skillCopies']], ['review'])
+        self.assertEqual([f['id'] for f in self.findings()], ['align.skill-copies'])
+
+
+class State(Base):
+
+    def test_old_empty_or_broken_state_is_read_again(self):
+        self.app()
+        self.opens()
+        state = os.path.join(self.tmp, 'state')
+        os.makedirs(state)
+        for text in ('', '{broken', json.dumps({'version': 99, 'bumps': {APP: {'to': 'ci/v8', 'url': 'x'}}})):
+            with self.subTest(text=text[:10]):
+                with open(os.path.join(state, 'cache.json'), 'w') as f:
+                    f.write(text)
+                r = self.tick()
+                self.assertEqual(r['repos'][0]['status'], 'behind')
+                self.assertEqual(r['repos'][0]['pr']['url'], f'https://github.com/{APP}/pull/7')
+
+    def test_a_stop_while_writing_keeps_the_last_whole_file(self):
+        self.app(tag='ci/v8')
+        self.tick()
+        path = os.path.join(self.tmp, 'state', 'latest.json')
+        with open(path) as f:
+            before = f.read()
+        with mock.patch.object(align.json, 'dump', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick(NOW + datetime.timedelta(minutes=15))
+        with open(path) as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.startswith('.')], [])
+        self.assertEqual(self.tick()['repos'][0]['status'], 'current')
+
+    def test_one_run_at_a_time(self):
+        self.app(tag='ci/v8')
+        with align.Lock(os.path.join(self.tmp, 'state', 'lock')):
+            with self.assertRaises(align.Unreadable):
+                self.tick()
+
+    def test_an_unreadable_repository_is_a_finding_not_a_stop(self):
+        self.cfg['repos'].append({'repo': OTHER, 'bump': True})
+        self.app(tag='ci/v8')
+        r = self.tick()
+        self.assertEqual([x['status'] for x in r['repos']], ['current', 'unreadable'])
+        self.assertEqual([f['id'] for f in self.findings()], ['align.unreadable'])
+
+    def test_no_result_and_an_old_result_are_findings(self):
+        self.assertEqual([f['id'] for f in self.findings()], ['align.no-result'])
+        self.app(tag='ci/v8')
+        align.run(self.cfg, self.env, now=NOW - datetime.timedelta(hours=3))
+        self.assertIn('align.stale', [f['id'] for f in self.findings()])
+
+
+class Kits(Base):
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = align.parse({'source': SRC, 'stateDir': self.cfg['stateDir'], 'libexec': self.cfg['libexec'],
+                                'kitsState': self.cfg['kitsState'], 't3Home': self.cfg['t3Home'],
+                                'kits': [{'dir': 'gardener', 'args': ['--kit', 'gardener'],
+                                          'selfCheck': ['gardener-install', 'self-check']},
+                                         {'dir': 'heavy', 'bootstrap': 'fork-kit/heavy/bootstrap.sh',
+                                          'selfCheck': ['heavy-install', 'self-check']}]}, 'test')
+        self.env.libexec = self.cfg['libexec']
+        for kit in ('gardener', 'heavy', 'other'):
+            os.makedirs(os.path.join(self.cfg['libexec'], kit))
+            os.symlink(f'versions/{SHA[5]}', os.path.join(self.cfg['libexec'], kit, 'current'))
+
+    def current(self, kit):
+        return os.readlink(os.path.join(self.cfg['libexec'], kit, 'current')).split('/')[-1]
+
+    def boots(self):
+        return [c for c in self.env.calls if c[0] == 'run' and c[1][0] == 'sh']
+
+    def test_behind_kits_are_installed_gardener_last_then_left_alone(self):
+        self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+        s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual({k: v['result'] for k, v in s['kits'].items()}, {'gardener': 'installed',
+                                                                            'heavy': 'installed'})
+        self.assertEqual([c[1][-1] for c in self.boots()], [SHA[8], SHA[8]])
+        self.assertNotIn('--kit', self.boots()[0][1])              # heavy first: the kit that runs this code last
+        self.assertEqual(self.current('gardener'), SHA[8])
+        self.env.calls.clear()
+        align.apply_kits(self.cfg, self.env, NOW)                   # runs again: nothing to do
+        self.assertEqual(self.boots(), [])
+        r = align.run(self.cfg, self.env, now=NOW)
+        self.assertEqual({k['kit']: k['status'] for k in r['kits']}, {'gardener': 'current', 'heavy': 'current',
+                                                                       'other': 'behind'})
+        self.assertEqual([f['id'] for f in self.findings()], ['align.kit-behind'])   # 'other' has no upgrade
+
+    def test_a_failed_self_check_rolls_back_and_is_not_tried_again_until_a_newer_release(self):
+        self.cfg['kits'] = self.cfg['kits'][:1]
+        self.env.boot = {('gardener', SHA[8]): 0, ('gardener', SHA[5]): 0}
+        self.env.selfcheck = {'gardener-install': SHA[8]}      # broken at the new release only
+        s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(s['kits']['gardener']['result'], 'rolled-back')
+        self.assertEqual(self.current('gardener'), SHA[5])
+        self.env.calls.clear()
+        align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=1))
+        self.assertEqual(self.boots(), [])
+        align.run(self.cfg, self.env, now=NOW)
+        self.assertIn('align.kit-upgrade-failed', [f['id'] for f in self.findings()])
+        self.env.latest, self.env.tip = 9, SHA[9]
+        self.env.selfcheck = {}
+        self.env.boot[('gardener', SHA[9])] = 0
+        s = align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=2))
+        self.assertEqual(s['kits']['gardener']['result'], 'installed')
+
+    def test_a_release_that_is_not_the_release_branch_tip_installs_nothing(self):
+        self.env.tip = SHA[7]
+        s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertIn('not the ci-release tip', s['note'])
+        self.assertEqual(self.boots(), [])
+
+    def test_a_dry_run_writes_nothing(self):
+        s = align.apply_kits(self.cfg, self.env, NOW, dry_run=True)
+        self.assertEqual(s['kits']['heavy']['result'], 'behind')
+        self.assertFalse(os.path.exists(self.cfg['kitsState']))
+        self.assertEqual(self.boots(), [])
+
+
+class Config(unittest.TestCase):
+
+    def test_what_it_refuses(self):
+        for bad, text in (({'source': SRC, 'x': 1}, "unknown key 'x'"),
+                          ({'source': SRC, 'holds': [{'what': APP, 'why': 'x'}]}, '"until" is missing'),
+                          ({'source': SRC, 'kits': [{'dir': 'heavy', 'args': ['--sha']}]}, 'set by fork-align'),
+                          ({'source': SRC, 'repos': [{'repo': APP}, {'repo': APP}]}, 'given twice'),
+                          ({'source': 'nope'}, 'OWNER/NAME')):
+            with self.subTest(text=text):
+                with self.assertRaises(align.MachineFileError) as e:
+                    align.parse(bad, 'test')
+                self.assertIn(text, str(e.exception))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
