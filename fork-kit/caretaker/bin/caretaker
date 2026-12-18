@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""caretaker: see fork-kit/caretaker/README.md. Finds its library beside it (lib/) and the kit's shared T3 client
+(common/ in the installed copy, ../common in a checkout)."""
+import os, sys
+
+sys.dont_write_bytecode = True
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+for p in (os.path.join(KIT, 'lib'), os.path.join(KIT, 'common'), os.path.join(os.path.dirname(KIT), 'common')):
+    if os.path.isdir(p):
+        sys.path.insert(0, p)
+from caretaker.cli import main  # noqa: E402
+
+sys.exit(main())

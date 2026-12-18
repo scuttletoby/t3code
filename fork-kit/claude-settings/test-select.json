@@ -1,0 +1,13 @@
+{
+  "tests": [
+    "fork-kit/claude-settings/tests/cache_report.test.py",
+    "fork-kit/claude-settings/tests/settings.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/claude-settings/**",
+      "reads": ["fork-kit/claude-settings/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

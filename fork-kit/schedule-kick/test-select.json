@@ -1,0 +1,17 @@
+{
+  "tests": [
+    "fork-kit/schedule-kick/tests/cron.test.py",
+    "fork-kit/schedule-kick/tests/heads.test.py",
+    "fork-kit/schedule-kick/tests/install.test.py",
+    "fork-kit/schedule-kick/tests/keepon.test.py",
+    "fork-kit/schedule-kick/tests/kick.test.py",
+    "fork-kit/schedule-kick/tests/late.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/schedule-kick/**",
+      "reads": ["fork-kit/schedule-kick/**"],
+      "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
+    }
+  ]
+}

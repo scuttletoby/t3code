@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/blind-review/tests/blind-review.test.mjs"],
+  "inputs": [
+    {
+      "test": "fork-kit/blind-review/**",
+      "reads": ["fork-kit/blind-review/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and matched-views, whose file import, content hashes and PNG reader it uses"
+    }
+  ]
+}

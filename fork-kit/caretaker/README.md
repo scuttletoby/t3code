@@ -1,0 +1,180 @@
+# caretaker: issues, boards, branches, the agent queue and handoff files kept in step with the work, every 5 minutes
+
+Keeps the bookkeeping around the work in step with the work itself, every few minutes, so outdated or stuck things
+are fixed or listed before anybody has to look for them. Routine work makes no model calls: it reads GitHub, T3 and
+the slot filler's queue, writes the small fixes itself, and hands only real work (a stuck pull request, a stale
+handoff file) to the slot filler as a writer item.
+
+Plain Python 3 standard library plus `gh` (logged in). One private config file names the repositories, boards,
+files and parent threads; nothing about a project or machine lives in this kit.
+
+## What it fixes by itself
+
+| Thing                                                                                                       | When                                                                                                                                                                                                                                                        | What it writes                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Board card of a closed or merged issue/PR                                                                   | its status is not the board's "done"                                                                                                                                                                                                                        | status -> done                                                                                                                                                                                                                                                                                                              |
+| Board card of an open issue/PR                                                                              | status empty or "Ready", and an open non-draft PR closes it or a live agent has it                                                                                                                                                                          | status -> "In Progress"                                                                                                                                                                                                                                                                                                     |
+| A card the caretaker itself set "In Progress"                                                               | no open PR and no live agent for `claimHours` (24)                                                                                                                                                                                                          | back to "Ready" (without `releaseClaims` a status someone else set is only reported)                                                                                                                                                                                                                                        |
+| Open issue a merged PR closes                                                                               | merged into the default branch; no owner label; no open steps in its `issue-state` block; not opened again after the merge (checked on the issue's timeline); the repository has no issue-state job (`issueState: false`); `closeDelivered: true`           | closes it (reason "completed") with a short comment                                                                                                                                                                                                                                                                         |
+| Head branch of a merged PR                                                                                  | still at the merged head; same repository; not protected; no open PR uses it as head or base; `deleteMergedBranches`                                                                                                                                        | deletes it (the PR page can restore it)                                                                                                                                                                                                                                                                                     |
+| Conflicted or red open PR (`stuck.conflict` / `stuck.red`: `"queue"`)                                       | quiet (no push, no update) for `graceMinutes`; nobody works on it; no skip or owner label; same repository                                                                                                                                                  | queues ONE writer per head through `slot-filler add` (`care-<repo>-<kind>-<pr>-<head7>`), at most `maxPerRun` per run                                                                                                                                                                                                       |
+| Green, mergeable open PR nobody merged (`stuck.green: "queue"`)                                             | as above; checks not running                                                                                                                                                                                                                                | one writer that finds what holds it (a night-only check, a label, the queue) and lands it through the repository's own merge lane; the caretaker itself never merges                                                                                                                                                        |
+| Any other open PR, drafts too (`stuck.idle: "queue"`)                                                       | as above; checks not running                                                                                                                                                                                                                                | one writer that brings it to merge-ready and onto the merge lane, or marks it for the owner if it is superseded                                                                                                                                                                                                             |
+| Red PR whose run failed before its tests ran (`stuck.infra: "rerun"`)                                       | the run is finished; every failed job failed at a checkout or runner step (`infraSteps`), lost its runner, or its log names a known flaky test (`flakyTests`); a summary job (`summaryJobs`, such as `fork-ci-result`) that failed with them does not count | reruns the failed jobs once (`rerun-failed-jobs`, first attempt only); if the rerun fails so again, one writer at once (kind `infra`, when `stuck.red` is `"queue"`) that confirms it from the logs, runs the changed code's tests, lands it through the owner-bypass path and opens one follow-up issue; never a parked PR |
+| Board claim "In Progress" of a dead agent (`boards[].releaseClaims: true`)                                  | no open PR and no live agent for `claimHours`                                                                                                                                                                                                               | back to "Ready"                                                                                                                                                                                                                                                                                                             |
+| Writer item still queued for a PR merged or closed before the item was written (`cancelFinishedQueueItems`) | not started                                                                                                                                                                                                                                                 | moves it to `cancelled/` marked `{"by": "caretaker"}`, under the filler's lock                                                                                                                                                                                                                                              |
+| Handoff, queue or doc file (`docs[].fix: "queue"`)                                                          | a line speaks of work as going on while everything it names is closed or merged (a file whose first three lines say "generated by", "do not edit" or "history only" is skipped)                                                                             | queues one tidy writer per file and set of lines (at most once a day per file)                                                                                                                                                                                                                                              |
+
+"Nobody works on it" is read the way the slot filler reads it: a queue, held, parked or backlog item that names
+the PR (its `pr` field, id, title or brief), a started item whose T3 task is live, or a live T3 child whose title
+names it. When T3 cannot be asked, nobody is known to be free and no writer is queued (fail closed). A conflict
+resolver from the merge conveyor or catch-up-rebase is a queue item, so it goes first; the caretaker's grace is the
+fallback.
+
+## What it only reports
+
+One comment per repository on its report issue (`reportIssue`; the gardener's report issue where there is one),
+marked `<!-- caretaker-report:NAME -->` and edited in place: when what it says changes, and at least once per
+`every.heartbeat` minutes so its time shows the caretaker runs. Text anyone else wrote on the issue is never
+touched. A local copy is in `<stateDir>/report-NAME.md`. Listed:
+
+- open PRs that wait on the owner (owner label): with the fast lane on, these should be the only open PRs left;
+- open PRs of a kind set to `"report"` once quiet for `idleHours`, PRs from another repository, a writer that ran
+  and left the head as it was, a slot filler that refused a writer;
+- open issues a merged PR closes but that the caretaker may not close (owner label, open steps, merged into
+  another base, or a repository with its own issue-state job);
+- `Part of #N: done ...` lines of PRs merged in the last 7 days that the issue's state block does not list yet
+  (issue-state repositories);
+- a merged PR's branch that got commits after the merge;
+- board cards open but "Done", "In Progress" claims with no PR or agent, cards without a status;
+- stale lines in files with `fix: "report"` (base name and count only);
+- a red PR whose CI cannot run at all (the runner service is paused, a spend limit or billing stop): its rerun
+  failed so again and the log says so; only the owner can lift it, so no writer is queued;
+- a runner with `runnerAlert.jobs` (3) or more jobs failed before their tests ran in `runnerAlert.hours` (6), by
+  name;
+- what could not be read this run, and runs held by the bulk guard.
+
+The daily gardener report stays the safety net. Daytime fast lane (every kind `"queue"`): an open PR that does not
+wait on the owner and that no live writer has is caretaker work, so the only open work left is the owner's. The
+nightly audit keeps its own to-do list; the caretaker never holds a PR open for it.
+
+## Safety
+
+- **Read again before every write.** Each write reads its object again right before it changes it and goes on
+  only when it is still what the plan saw: a status a person changed, a label added, a push, an issue opened
+  again all win. Every write goes to `<stateDir>/journal.jsonl` with what was there before.
+- **Never from a partial answer.** A list (open PRs, board items) that does not add up to GitHub's own total, a
+  GraphQL answer with errors, or a page that did not come is an error for that part: nothing is planned from it.
+  An item GitHub does not return is unknown, never "closed".
+- **Bulk guard.** More than 5 issue closes, 25 branch deletes or 5 queue cancels planned for one repository in
+  one run (times `maxClosingScale`) does none of that type and reports it.
+- **Budget.** A run starts only with `minRemaining` GraphQL and REST points left (default 1000 each). A normal
+  run reads open PRs, 3 days of merged PRs and the issues they name; a board every `every.board` minutes; files
+  every `every.docs` minutes; 21 days of merged PRs once a day.
+- **Only what is configured.** It reads and writes only the repositories in `repos` and the boards in `boards`;
+  a board card of another repository is ignored, a file line naming another repository is kept.
+- **Public reports.** What is published names `#N` references and file base names only; home paths, addresses,
+  thread ids and tokens are masked.
+- **One run at a time** (a lock in `stateDir`).
+
+### The state question
+
+- _It runs again:_ every write is planned from what GitHub says now, so a done write is not planned again; a
+  writer item has one id per PR head, and `slot-filler add` takes the same id once.
+- _It stops half-way:_ the state file is written at the end. A run that stopped plans again from GitHub's state;
+  a writer it queued is the same id; a queue cancel writes the marked copy before it removes the queue file; the
+  journal reader skips a cut line.
+- _It meets old or empty state:_ missing keys in an old state file are filled; an empty state starts every grace
+  from now (no writer at once); `--dry-run` and `mode: "shadow"` write nothing and keep the plan in
+  `<stateDir>/plan.json`; the first run in a new mode reads everything again (full scan, boards, files), so the
+  switch from shadow to write does at once what the shadow run planned.
+
+## Config (`~/.config/caretaker/config.json`, private)
+
+```json
+{
+  "mode": "shadow",
+  "stateDir": "~/.local/state/caretaker",
+  "server": { "url": "http://127.0.0.1:3773", "tokenFile": "~/.config/slot-filler/token" },
+  "filler": {
+    "command": ["python3", "-I", "-B", "<slot-filler>", "--config", "<its config>"],
+    "queueDir": "<queue>",
+    "stateDir": "<filler state>",
+    "defaultRepo": "OWNER/REPO",
+    "localMachine": "<the filler's name for this machine>"
+  },
+  "parents": ["<parent thread ids whose children count as workers>"],
+  "aliases": { "short": "OWNER/REPO" },
+  "repos": [
+    {
+      "name": "short",
+      "repo": "OWNER/REPO",
+      "reportIssue": 1,
+      "closeDelivered": true,
+      "issueState": false,
+      "deleteMergedBranches": true,
+      "cancelFinishedQueueItems": false,
+      "skipLabels": ["hold"],
+      "protectedBranches": [],
+      "ownerLabel": "status:needs-owner-decision",
+      "stuck": {
+        "conflict": "queue",
+        "red": "queue",
+        "green": "queue",
+        "idle": "queue",
+        "graceMinutes": 45,
+        "idleHours": 72,
+        "maxPerRun": 2,
+        "infra": "rerun",
+        "flakyTests": ["<a known flaky test's name in the log>"],
+        "maxReruns": 5
+      },
+      "writer": {
+        "parentThreadId": "<thread>",
+        "model": "<model>",
+        "effort": "high",
+        "priority": 5,
+        "briefHeader": "<file put before each brief>"
+      }
+    }
+  ],
+  "boards": [
+    {
+      "ownerType": "user",
+      "owner": "OWNER",
+      "number": 1,
+      "repos": ["OWNER/REPO"],
+      "reportTo": "short",
+      "claimHours": 6,
+      "releaseClaims": true
+    }
+  ],
+  "docs": [{ "path": "<handoff file>", "reportTo": "short", "fix": "report" }]
+}
+```
+
+Board status names default to Status / Ready / In Progress / Done (`boards[].status` changes them). Never set the
+"done" status on an open issue: a board's "auto-close" workflow would close it; the caretaker only sets "done" on
+closed or merged items.
+
+## Commands
+
+```
+caretaker run [--config FILE] [--dry-run]    one cycle (the timer runs this); --dry-run writes nothing
+caretaker status [--config FILE]             the last cycle's numbers
+caretaker-user-install [--config FILE]       copy to ~/.local/share/fork-kit/caretaker and start the 5-minute timer
+caretaker-user-install --uninstall           stop it; config, state and journal stay
+```
+
+Rollout: install with `"mode": "shadow"`, read `<stateDir>/plan.json` after one cycle, then set `"mode": "write"`.
+
+## Tests
+
+`python3 -I -B fork-kit/caretaker/tests/caretaker.test.py`: the rules, the read-again before each write, and the
+state question against a fake GitHub.
+
+## General vs project
+
+General (this kit): the rules, the safety, the report and the installer, for any repositories, boards and files.
+Project (private config only): which repositories, boards, report issues, handoff files, parent threads, model,
+writer brief headers and machine names.

@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/caretaker/tests/caretaker.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/caretaker/**",
+      "reads": ["fork-kit/caretaker/**", "fork-kit/common/**", "fork-kit/slot-filler/**"],
+      "why": "its own folder, and the shared T3 client it loads and installs (common/t3_api.py), and the slot filler its tests queue writers through"
+    }
+  ]
+}

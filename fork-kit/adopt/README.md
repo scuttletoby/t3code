@@ -31,6 +31,14 @@ existing `review`, `capacity`, and `models` config files. Their consumers and de
 [review kit](../review/README.md), [capacity kit](../heavy/README.md), and [model routing](../slot-filler/README.md)
 as before. Private host settings and credentials stay outside the project index.
 
+The optional `precheck` key names the commands `fork-precheck` ([agent-guards](../agent-guards/COMMANDS.md)) runs in
+place of vp's: `"precheck": {"lint": [["npm", "run", "lint"], ["npx", "tsc", "--noEmit"]], "test": [["npm", "test"]]}`.
+Each key is a list of argument lists, run in order from the checkout's top with no file names added; `lint` replaces
+`vp fmt` and `vp lint` (`fork-precheck --push` runs it too, so give commands that only check), `test` replaces
+`vp test run`. A project that is not a vp project and sets neither (an index from before the key, or `[]`) gets a note
+that no command is configured, not a failure. A pinned release that does not know the key refuses the index in
+`project check`; a pin update still keeps it. Add it once the pin is at a release that knows it.
+
 The last step validates and renders the project's [tool-fit kickoff report](../toolfit/SKILL.md). If there is no report
 at `.t3code/tool-fit.json` (or the `toolFitReport` path in your index), the command reports that the kickoff audit
 remains and exits 2. Run `project audit` again once an agent has collected evidence and written the report. An audit

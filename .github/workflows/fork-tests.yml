@@ -228,6 +228,7 @@ jobs:
             /.github/scripts/fork-tested-tree.py
             /.github/fork-ci-tests.txt
             /.github/fork-test-select.json
+            /fork-kit/*/test-select.json
             /.github/scripts/fork-tooling-select.py
             /.github/workflows/fork-tests.yml
             /fork-ci/actions/test-select/test_select.py
@@ -2070,7 +2071,7 @@ jobs:
             unzip -p "$dir/record.zip" record.json > "$dir/record.json" || continue
             mapfile -t commits < <(jq -r '.tested, .head' "$dir/record.json" 2>/dev/null; jq -r .head_sha "$dir/run.json" 2>/dev/null)
             for c in "${commits[@]}"; do
-              if [[ "$c" =~ ^[0-9a-f]{40}$ ]] && ! git cat-file -e "$c^{commit}" 2>/dev/null; then
+              if [[ "$c" =~ ^[0-9a-f]{40}$ ]] && ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$c^{commit}" 2>/dev/null; then
                 # Tried again after a connection error only. Still missing: no record (empty outputs), every part runs.
                 if ! git_retry fetch -q --no-tags --filter=blob:none origin "$c"; then
                   echo "::warning title=check-record::cannot fetch $c of run $id's record: every part runs" | tee -a "$GITHUB_STEP_SUMMARY"
