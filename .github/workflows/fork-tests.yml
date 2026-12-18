@@ -2755,7 +2755,7 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          python3 -I - <<'SUITE'
+          python3 -I - <<'PYTHON_FULL_SUITE'
           import json, os, re
 
           # `changes` outputs that say which jobs run and how much: a full suite has each exactly so.
@@ -2808,7 +2808,7 @@ jobs:
               f.write(f'mark={mark}\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
               f.write(f'Tested tree: `{mark}`\n' if mark else f'Tested tree: none ({why})\n')
-          SUITE
+          PYTHON_FULL_SUITE
 
       # The mark in this step's name (the jobs API shows evaluated step names); `none` when the run was no full suite.
       - name: Tested tree ${{ steps.suite.outputs.mark || 'none' }}
