@@ -18,11 +18,11 @@ provider-hooks uninstall   # remove the units and every file this tool wrote
 
 ## What it writes
 
-| Provider    | File | How the provider reads it |
-| ----------- | ---- | ------------------------- |
-| Codex       | `/etc/codex/requirements.toml`: managed `[hooks]`, `[features] hooks = true` pinned | Managed hooks are trusted by policy and cannot be turned off by a user or project config. T3's Codex sessions read it as well, since it does not depend on `CODEX_HOME`. |
-| Codex       | `/usr/local/libexec/provider-hooks/codex/NN-<guard>`: one script per guard, holding the guard's own command | `managed_dir` of the hooks above (Codex wants managed hook commands under it). |
-| Antigravity | `/etc/fork-kit/provider-hooks/antigravity-hooks.json` + `antigravity-plan.json` | Linked as `~/.gemini/config/hooks.json` for each user in the machine config. T3 links that file into its private Antigravity profile (see the T3 seam). |
+| Provider    | File                                                                                                        | How the provider reads it                                                                                                                                                |
+| ----------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Codex       | `/etc/codex/requirements.toml`: managed `[hooks]`, `[features] hooks = true` pinned                         | Managed hooks are trusted by policy and cannot be turned off by a user or project config. T3's Codex sessions read it as well, since it does not depend on `CODEX_HOME`. |
+| Codex       | `/usr/local/libexec/provider-hooks/codex/NN-<guard>`: one script per guard, holding the guard's own command | `managed_dir` of the hooks above (Codex wants managed hook commands under it).                                                                                           |
+| Antigravity | `/etc/fork-kit/provider-hooks/antigravity-hooks.json` + `antigravity-plan.json`                             | Linked as `~/.gemini/config/hooks.json` for each user in the machine config. T3 links that file into its private Antigravity profile (see the T3 seam).                  |
 
 Machine config (`/etc/fork-kit/machine.json`, optional):
 
