@@ -867,13 +867,17 @@ class Audit:
     def queue_red(self, p, st, cur, failing):
         wid = f'na-red-{p["name"]}-{cur["target"][:12]}'
         last = st['markers']['lastPassed']
+        # an unpinned suite tests the branch head its run got, which may be newer than the target
+        tested = sorted({cur['suites'][wf].get('tested') or cur['target'] for wf in failing})
         out = [f'# Nightly audit: full suites red on {p["repo"]} {cur["target"][:12]}', '',
-               f'The nightly full suites failed on {cur["target"]} (report: issue #{cur["issue"]}).', '']
+               f'The nightly full suites failed on {", ".join(tested)} (night target {cur["target"]}; report: issue '
+               f'#{cur["issue"]}).', '']
         for wf in failing:
             rec = cur['suites'][wf]
-            out.append(f'- {wf}: {rec.get("conclusion")} {rec.get("url")}')
+            out.append(f'- {wf}: {rec.get("conclusion")} on {(rec.get("tested") or cur["target"])[:12]} {rec.get("url")}')
+        ranges = ' or '.join(f'{(last[:12] + "..") if last else ""}{t[:12]}' for t in tested)
         out += ['', f'Last passed commit: {last or "none known (no earlier pass recorded)"}. The first bad change is '
-                    f'in {(last[:12] + "..") if last else ""}{cur["target"][:12]} on `{cur["config"]["branch"]}`.', '',
+                    f'in {ranges} on `{cur["config"]["branch"]}`.', '',
                 '- Read the failing jobs, reproduce once, find the first bad change (bisect over first-parent commits '
                 'only when the log does not say).',
                 '- Fix forward; never revert a migration or touch stored data without a backup.', '']
