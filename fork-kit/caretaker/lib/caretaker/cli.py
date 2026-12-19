@@ -570,7 +570,7 @@ def main(argv=None):
 
         def send(payload, what):
             # bytes: a text pipe on Windows would turn each newline into CRLF
-            p = subprocess.run(cmd, input=payload.encode(), capture_output=True,
+            p = subprocess.run(cmd, input=payload, capture_output=True,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))  # Windows: no console flash
             if p.returncode != 0:
                 why = (p.stderr or p.stdout).decode(errors='replace').strip()[-300:]
@@ -583,16 +583,16 @@ def main(argv=None):
             print(f'caretaker report: {e}; no worktree list sent', file=sys.stderr)
             ok = False
         else:
-            ok = send(prune.REPORT_HEAD + text, 'worktrees')
+            ok = send(prune.payload(prune.REPORT_HEAD, text), 'worktrees')
         if a.pins or a.pin_names:    # pins not read here: an empty pins report, so they are unknown there at once
             try:
                 pins = prune.local_pin_text(a.pins, a.pin_names) + '\n'
-                if len((prune.PINS_HEAD + pins).encode()) > prune.MAX_REPORT:
+                if len(prune.payload(prune.PINS_HEAD, pins)) > prune.MAX_REPORT:
                     raise OSError(f'more than {prune.MAX_REPORT} bytes of pins')
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 print(f'caretaker report: pins: {e}; sent as unreadable', file=sys.stderr)
                 pins, ok = '', False
-            ok = send(prune.PINS_HEAD + pins, 'pins') and ok
+            ok = send(prune.payload(prune.PINS_HEAD, pins), 'pins') and ok
         return 0 if ok else 1
     if a.command == 'receive':
         if len(a.globs) != 1:

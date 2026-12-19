@@ -34,6 +34,8 @@ GONE_CAP = 2000           # deleted refs remembered per repository (a ref put ba
 MACHINE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 REPORT_HEAD = 'caretaker-report v1 worktrees\n'
 PINS_HEAD = 'caretaker-report v1 pins\n'      # the same transport, a second payload: what `caretaker pins` prints
+REPORT_END = b'caretaker-report v1 end '       # last line: the byte count of what came between (a cut-off payload
+END_LINE = re.compile(rb'caretaker-report v1 end (\d+)\n')    # has none, or a count that does not match)
 MAX_REPORT = 1_000_000
 
 
@@ -88,10 +90,11 @@ def check_config(cfg, repos):
         else:
             if 'command' in s and ('globs' in s or 'names' in s):
                 raise PruneConfigError(f'prune.pins {s["name"]}: "command" or "globs"/"names", not both')
-            if s.get('report') is True and (not MACHINE.fullmatch(s['name']) or
-                                            any(k in s for k in ('command', 'globs', 'names'))):
+            if s.get('report') is True and (not MACHINE.fullmatch(s['name']) or any(
+                    k in s for k in ('command', 'globs', 'names', 'maxAgeHours', 'timeoutSeconds'))):
                 raise PruneConfigError(f'prune.pins {s["name"]}: a "report" source\'s name is its folder (letters, '
-                                       'digits, ".", "_" and "-" only), with no "command", "globs" or "names"')
+                                       'digits, ".", "_" and "-" only), with no "command", "globs", "names", '
+                                       '"maxAgeHours" or "timeoutSeconds" (it counts only when fresh)')
             for k in ('globs', 'names'):
                 if k in s and not _str_list(s[k]):
                     raise PruneConfigError(f'prune.pins {s["name"]}: "{k}" must be a list of globs')
@@ -588,24 +591,52 @@ def worktrees_text(globs):
         f'worktree {globs[0]}\ndetached\n\n'
 
 
+def payload(head, text):
+    """What `caretaker report` sends: the first line, the text, and an end line with the text's byte count."""
+    body = text.encode('utf-8', 'replace')       # a file name that is not UTF-8 never stops the report
+    return head.encode() + body + REPORT_END + b'%d\n' % len(body)
+
+
+def _unwrap(data, head):
+    """The text between `head` and the end line, or None when the end line is missing or its count does not match
+    (ssh cut, or the reporter killed, part way: half a list must never read as the whole one)."""
+    rest = data[len(head):]
+    i = rest.rfind(REPORT_END)
+    if i < 0 or not END_LINE.fullmatch(rest[i:]) or int(END_LINE.fullmatch(rest[i:]).group(1)) != i:
+        return None
+    return rest[:i].decode('utf-8', 'replace')
+
+
+def _drop_old_parts(d, now, age_s=600):
+    """Temp files a killed `receive` left (each has its own name, so none is ever written over)."""
+    for f in glob.glob(os.path.join(glob.escape(d), '*.part')):
+        try:
+            if now - os.stat(f).st_mtime > age_s:
+                os.unlink(f)
+        except OSError:
+            pass
+
+
 def receive(machines_dir, sources, name, data, now, pin_sources=()):
     """`caretaker receive NAME` (another machine's pinned ssh command; its `caretaker report` sends the payload):
     stores that machine's worktree list as `<machines_dir>/<NAME>/worktrees.json`, or (first line PINS_HEAD) its
     pinned text as `pins.json`, with this machine's clock as "received". Only a configured "report" source (worktree
-    or pin), one payload of at most MAX_REPORT bytes that lists a worktree, or pinned text that is not empty; the
-    file is replaced in one rename, so a pass never reads half of it. A pins payload refused from a configured
-    machine replaces its pins.json with the reason (its pins are unknown from then on, not the last good ones).
-    Returns what was stored, in words."""
-    if isinstance(data, bytes) and data.startswith(PINS_HEAD.encode()) or \
-            isinstance(data, str) and data.startswith(PINS_HEAD):
+    or pin), one payload of at most MAX_REPORT bytes that ends with its end line (byte count matching), and lists a
+    worktree, or holds pinned text that is not empty; the file is replaced in one rename, so a pass never reads half
+    of it. A pins payload refused from a configured machine replaces its pins.json with the reason (its pins are
+    unknown from then on, not the last good ones). Returns what was stored, in words."""
+    if isinstance(data, str):
+        data = data.encode()
+    d = os.path.join(machines_dir, name)
+    if data.startswith(PINS_HEAD.encode()):
         if not any(s.get('report') is True and s.get('name') == name for s in pin_sources):
             raise ValueError(f'{name} is not a "report" pin source in this config')
-        d = os.path.join(machines_dir, name)
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        text = data.decode('utf-8', 'replace') if isinstance(data, bytes) else data
-        text = text[len(PINS_HEAD):]
+        text = None if len(data) > MAX_REPORT else _unwrap(data, PINS_HEAD.encode())
         why = f'more than {MAX_REPORT} bytes' if len(data) > MAX_REPORT else \
+            'cut off on the way (no end line, or its byte count does not match)' if text is None else \
             'the pins report is empty (its pins could not be read there)' if not text.strip() else None
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        _drop_old_parts(d, now)
         _save(os.path.join(d, 'pins.json'), {'received': now, 'error': why} if why else {'received': now, 'pins': text},
               True)
         if why:
@@ -615,14 +646,15 @@ def receive(machines_dir, sources, name, data, now, pin_sources=()):
         raise ValueError(f'{name} is not a "report" worktree source in this config')
     if len(data) > MAX_REPORT:
         raise ValueError(f'more than {MAX_REPORT} bytes')
-    text = data.decode('utf-8') if isinstance(data, bytes) else data
-    if not text.startswith(REPORT_HEAD):
+    if not data.startswith(REPORT_HEAD.encode()):
         raise ValueError('not a caretaker worktrees report (first line)')
-    text = text[len(REPORT_HEAD):]
+    text = _unwrap(data, REPORT_HEAD.encode())
+    if text is None:
+        raise ValueError('cut off on the way (no end line, or its byte count does not match)')
     if not any(line.startswith('worktree ') for line in text.splitlines()):
         raise ValueError('the report lists no worktree')
-    d = os.path.join(machines_dir, name)
     os.makedirs(d, mode=0o700, exist_ok=True)
+    _drop_old_parts(d, now)
     _save(os.path.join(d, 'worktrees.json'), {'received': now, 'worktrees': text}, True)
     return f'{len(_porcelain(text))} branches'
 

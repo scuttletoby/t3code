@@ -277,10 +277,12 @@ ssh command: what `caretaker pins <--pins globs> --names <--pin-names globs>` pr
 a pin read that fails sends an empty pins payload, so its pins are unknown at once). Without them no pins go, and
 a `"report": true` pin source for that machine holds its tags.
 
-`caretaker receive mac` takes only a configured `report` source, one payload under 1 MB that lists a worktree
-(`worktrees.json`) or pinned text that is not empty (`pins.json`; a refused pins payload replaces the file with
-the reason, so the last good pins stop counting), and replaces the file in one rename with this machine's clock as
-`received`. A list counts when it arrived after
+`caretaker receive mac` takes only a configured `report` source, one payload under 1 MB that ends with its end
+line (`caretaker-report v1 end <byte count>`: a payload cut off on the way is refused, never stored as the whole)
+and lists a worktree (`worktrees.json`) or pinned text that is not empty (`pins.json`; a refused pins payload
+replaces the file with the reason, so the last good pins stop counting), and replaces the file in one rename
+(through its own temp file) with this machine's clock as `received`. Two reports of one machine at once: the one
+that lands last stays, at most one reporter minute old. A list counts when it arrived after
 the previous pass started: a machine that is off, asleep or cut off is unknown after one pass, and no branch is
 deleted until it reports again (a checkout made after its last report and before the delete is the one gap; the
 archive and the other live checks cover it). The first pass after an install, or with old state, has no previous
