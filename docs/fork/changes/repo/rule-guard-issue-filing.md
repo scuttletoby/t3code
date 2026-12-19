@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `rule-guard` rule `issueFiling` refuses a new issue filed past a repo's checked command (`gh issue create|new`, `gh api` POST to `repos/OWNER/REPO/issues`, an MCP `create_issue` tool call) for the repos a machine lists, and names that command; the checked command runs gh in its own process, so it passes.
+- Why: a project that checks every new issue for overlap and writes its relation line at filing time keeps its issues current at that event; a raw `gh issue create` skips both.
+- Setting: the machine file's `agent-guards.ruleGuard.issueCheckedRepos` (`[{"repo": "owner/name", "use": "the command"}]`)
+- Default: off (no repository)
+- PR: [#2274](https://github.com/scuttletoby/t3code/pull/2274)

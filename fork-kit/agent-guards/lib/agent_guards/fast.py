@@ -133,7 +133,7 @@ def rule(data, env):
     rules read (git, gh, curl, wget, rm, a T3 name, a heavy command, a package runner; with testJobs on, a test
     command), holds no heredoc, no hint of a secrets or key file and no glob or brace with a program that reads files;
     a Read or Grep whose path and glob hold no such hint and no glob or brace; any other tool, but create_issue where
-    ruleGuard.issueDuplicates names a repo (#1769)."""
+    ruleGuard.issueDuplicates (#1769) or ruleGuard.issueCheckedRepos (issueFiling) names a repo."""
     from agent_guards import config
     settings, problem = config.load('ruleGuard')
     if problem:   # the guard says so in its answer
@@ -147,7 +147,8 @@ def rule(data, env):
             isinstance(tool_input.get(k), str) and (SECRET_HINT.search(tool_input[k]) or GLOB.search(tool_input[k]))
             for k in ('file_path', 'path', 'glob')))
     if tool not in {'Bash', 'Monitor'}:
-        return not (settings['issueDuplicates'] and str(tool).endswith('__create_issue'))
+        return not ((settings['issueDuplicates'] or settings['issueCheckedRepos'])
+                    and str(tool).endswith('__create_issue'))
     cmd = tool_input.get('command') if isinstance(tool_input, dict) else None
     if not isinstance(cmd, str):
         return True

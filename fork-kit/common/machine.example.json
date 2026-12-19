@@ -154,6 +154,7 @@
       "issueLabels": { "example-owner/repo": ["type:", "size:", "area:"] },
       "issueDuplicates": ["example-owner/repo"],
       "directMergeRepos": ["example-owner/repo-without-conveyor"],
+      "issueCheckedRepos": [{ "repo": "example-owner/repo", "use": "example issue new" }],
       "sharedUnits": [
         "ci.slice",
         "heavy.slice",
