@@ -1,0 +1,7 @@
+{
+  "why": "The Codex replay harness provides its own default settings to the adapter (upstream #56425), which hid a test's own settings given from outside. A test can pass its settings layer instead (used by apps/server/src/fork/roleQuestionSeat.test.ts for role-thread questions); without one the harness is upstream's. Upstream's settings line gains the fallback (the one lost line).",
+  "added": [
+    "readonly settings?: Layer.Layer<ServerSettings.ServerSettingsService>; // Fork: a test's settings",
+    "input.settings ?? ServerSettings.layerTest().pipe(Layer.orDie), // Fork: a test's settings"
+  ]
+}
