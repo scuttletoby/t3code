@@ -2801,12 +2801,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         storedQueuedRun !== undefined &&
         (yield* forkQueueGate.holds(
           threadId,
-          storedQueuedRun.userMessageId,
+          storedQueuedRun,
+          projection.runs,
           latestStartedRun(projection.runs),
         ))
       ) {
         storedQueuedRun = queuedRunsInDeliveryOrder(projection).find(
-          (run) => run.queueHeld !== true && forkQueueGate.passes(threadId, run.userMessageId),
+          (run) => run.queueHeld !== true && forkQueueGate.passes(threadId, run, projection.runs),
         );
       }
       // A wake that outlived some of its pull requests tells only the current ones.
@@ -3700,10 +3701,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
       ),
     );
-  // Fork: the queue goes on once its hold ends.
+  // Fork: the queue goes on once its hold ends, as after the run that held it (a failed one holds).
   if (forkQueueGate !== undefined)
     yield* forkQueueGate.setStartQueue((threadId) =>
-      threadDispatch.withLock(threadId, startNextQueuedRun(threadId)),
+      threadDispatch.withLock(threadId, startNextQueuedRun(threadId, { latestRunEnded: true })),
     );
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
@@ -8910,7 +8911,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       startsOrQueuesRun &&
       (yield* forkQueueGate.holds(
         command.threadId,
-        command.messageId,
+        {
+          userMessageId: command.messageId,
+          restartContinuationOfRunId: command.restartContinuationOfRunId,
+        },
+        projection.runs,
         latestStartedRun(projection.runs),
       ))
         ? latestStartedRun(projection.runs)

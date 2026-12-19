@@ -1998,16 +1998,20 @@ export const make = Effect.gen(function* () {
     return true;
   });
 
-  /** A loop that ended (not replaced): its hold goes, unless the handoff's own send is still to start. */
+  /**
+   * After a loop ended (not replaced) and left the map: its hold goes, unless a later loop holds it
+   * or the handoff's own send is still to start.
+   */
   const releaseUnlessUnderWay = Effect.fn("HandoffService.releaseUnlessUnderWay")(
     function* (threadId: ThreadId) {
       if (queueGate === undefined || !queueGate.isHeld(threadId)) return;
+      // A write turn's end that came while the loop was leaving armed none; one after it, this one.
+      if (yield* FiberMap.has(timers, threadId)) return;
       const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
       // Its start lets go (the event handler); a write turn's end arms a loop that ends this again.
       const underWay = runs.some(
         (run) =>
-          (run.status === "queued" || isActiveRun(run)) &&
-          isHandoffSend(threadId, run.userMessageId),
+          (run.status === "queued" || isActiveRun(run)) && isHandoffSend(threadId, run, runs),
       );
       if (!underWay) yield* queueGate.release(threadId);
     },
@@ -2406,10 +2410,17 @@ export const make = Effect.gen(function* () {
         ),
       ),
       // Replaced (interrupted), the new loop owns the queue hold; ended, this one lets go.
+      // Judged once this fiber has left the map, so a write turn's end in between is not lost.
       Effect.onExit((exit) =>
         Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
           ? Effect.void
-          : releaseUnlessUnderWay(threadId),
+          : Effect.flatMap(Effect.fiber, (self) =>
+              Effect.asVoid(
+                Effect.forkDetach(
+                  Effect.andThen(Fiber.await(self), releaseUnlessUnderWay(threadId)),
+                ),
+              ),
+            ),
       ),
       // The whole timer, its clean-up too (the loop's own span ends before it).
       Effect.withSpan("HandoffService.handOffTimer"),
@@ -2855,9 +2866,13 @@ export const make = Effect.gen(function* () {
           const run = event.payload;
           const handoff = parseHandoffMessageId(run.threadId, run.userMessageId);
           if (handoff !== null) {
-            // The handoff run started (or went): the queue's hold ends, what waited follows it.
+            // The handoff run started (or went): the queue's hold ends, what waited follows it. A
+            // late end of an earlier handoff run lets go only of its own hold.
             if (run.status !== "queued" && queueGate !== undefined) {
-              yield* queueGate.release(run.threadId);
+              yield* queueGate.release(
+                run.threadId,
+                RUN_ENDED.has(run.status) ? (handoff.runId as RunId) : undefined,
+              );
             }
             if (
               run.status === "completed" ||

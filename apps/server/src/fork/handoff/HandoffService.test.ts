@@ -5432,6 +5432,14 @@ describe("HandoffService: a due handoff runs first and alone", () => {
     });
   const childResult = "child-result:1";
   const ended = run();
+  /** The orchestrator's ask, before it starts a run for `messageId` on the idle thread. */
+  const ask = (
+    gate: ThreadQueueGate.ThreadQueueGateShape,
+    messageId: string,
+    latest: OrchestrationV2Run | undefined,
+    runs: ReadonlyArray<OrchestrationV2Run> = [],
+    restartContinuationOfRunId?: RunId,
+  ) => gate.holds(threadId, { userMessageId: messageId, restartContinuationOfRunId }, runs, latest);
   /**
    * The thread's turn ended at 160K behind the queue gate. As upstream's orchestrator does, the
    * handoff's send on the idle thread starts its run; the gate's release records the queue's start.
@@ -5442,6 +5450,8 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       const starts: Array<string> = [];
       /** A wake asks to start right as each write turn (the old session's notes) ends. */
       const heldAfterWrite: Array<boolean> = [];
+      /** And upstream's continuation of that write turn, as after a provider restart. */
+      const continuationHeld: Array<boolean> = [];
       yield* queueGate.setStartQueue((id) => Effect.sync(() => void starts.push(id)));
       const state: Parameters<typeof harness>[0] = {
         data: working(sized(160_000), null),
@@ -5451,8 +5461,17 @@ describe("HandoffService: a due handoff runs first and alone", () => {
           Effect.gen(function* () {
             if (command.type !== "message.dispatch") return;
             if (command.messageId.startsWith("handoff-write:")) {
-              const write = state.data.runs.at(-1);
-              heldAfterWrite.push(yield* queueGate.holds(threadId, childResult, write));
+              const write = state.data.runs.at(-1)!;
+              heldAfterWrite.push(yield* ask(queueGate, childResult, write));
+              continuationHeld.push(
+                yield* ask(
+                  queueGate,
+                  `message:restart-continuation:${write.id}`,
+                  write,
+                  state.data.runs,
+                  write.id,
+                ),
+              );
               return;
             }
             if (!command.messageId.startsWith("handoff:")) return;
@@ -5479,20 +5498,36 @@ describe("HandoffService: a due handoff runs first and alone", () => {
         yield* Queue.offer(started.events, runUpdated(handoffRun));
         yield* turns;
       });
-      return { ...started, state, queueGate, starts, heldAfterWrite, handoffRunStarts };
+      return {
+        ...started,
+        state,
+        queueGate,
+        starts,
+        heldAfterWrite,
+        continuationHeld,
+        handoffRunStarts,
+      };
     });
 
   it.effect("a wake in the settle or after the notes turn waits for the size handoff", () =>
     Effect.gen(function* () {
       // The `agent` source: the old session writes its notes in a turn of its own first.
-      const { state, queueGate, starts, heldAfterWrite, sent, events, handoffRunStarts } =
-        yield* gated({ settings: on });
+      const {
+        state,
+        queueGate,
+        starts,
+        heldAfterWrite,
+        continuationHeld,
+        sent,
+        events,
+        handoffRunStarts,
+      } = yield* gated({ settings: on });
       // The orchestrator asks at the turn's end, before the service hears of it: the handoff is due.
-      expect(yield* queueGate.holds(threadId, childResult, ended)).toBe(true);
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
       yield* Queue.offer(events, runUpdated(ended));
       yield* pass(HANDOFF_SETTLE_MS / 2);
       // Inside the settle the child result lands: it queues behind the ended turn and waits.
-      expect(yield* queueGate.holds(threadId, childResult, ended)).toBe(true);
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
       const queuedChild = run({
         id: RunId.make("child-run"),
         ordinal: 2,
@@ -5509,10 +5544,11 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       expect(messages(sent).map((message) => message.messageId)).toEqual([
         `${handoffMessageId}${HANDOFF_LOUD_SUFFIX}`,
       ]);
-      // Right after the notes turn ended it waited too.
+      // Right after the notes turn ended it waited too; a restart's continuation of that turn did not.
       expect(heldAfterWrite).toEqual([true]);
+      expect(continuationHeld).toEqual([false]);
       // The handoff's own send is never held; what waits starts only once its run has started.
-      expect(yield* queueGate.holds(threadId, handoffMessageId, ended)).toBe(false);
+      expect(yield* ask(queueGate, handoffMessageId, ended)).toBe(false);
       expect(starts).toEqual([]);
       yield* handoffRunStarts;
       expect(queueGate.isHeld(threadId)).toBe(false);
@@ -5525,7 +5561,7 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       const { queueGate, starts, sent, events } = yield* gated({
         session: { busy: false, ended: 0, stuck: true },
       });
-      expect(yield* queueGate.holds(threadId, childResult, ended)).toBe(true);
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
       yield* Queue.offer(events, runUpdated(ended));
       yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
       expect(queueGate.isHeld(threadId)).toBe(true);
@@ -5534,7 +5570,7 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       expect(queueGate.isHeld(threadId)).toBe(false);
       expect(starts).toEqual([threadId]);
       // Once let go, the same ended run is not decided again: the queue goes on.
-      expect(yield* queueGate.holds(threadId, childResult, ended)).toBe(false);
+      expect(yield* ask(queueGate, childResult, ended)).toBe(false);
     }),
   );
 
@@ -5544,7 +5580,7 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       const { queueGate, starts, sent, handoffRunStarts } = yield* gated();
       expect(queueGate.isHeld(threadId)).toBe(false);
       // Recovery resumes the queue: its first ask decides and arms the handoff, with no event.
-      expect(yield* queueGate.holds(threadId, childResult, ended)).toBe(true);
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
       yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
       expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
       yield* handoffRunStarts;

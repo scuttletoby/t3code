@@ -54,6 +54,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
+import * as ThreadQueueGate from "./threadQueueGate.ts";
 
 const INSTANCE = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId: INSTANCE, model: "gpt-5.4" } satisfies ModelSelection;
@@ -88,6 +89,8 @@ const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
 });
 const layerRuntime = Layer.mergeAll(
   RuntimeLayer.layer,
+  // The orchestrator's own gate (one layer by reference): unowned, it holds nothing.
+  ThreadQueueGate.layer,
   RuntimeLayer.layerEventSink,
   ProjectionStore.layer,
   ThreadCommandExecutor.layer,
@@ -311,5 +314,116 @@ describe("QueuedRunsAtReady", () => {
       expect(yield* looksOf(false)).toEqual(["after ready"]);
       expect(yield* looksOf(true)).toEqual([]);
     }),
+  );
+});
+
+// Fork: the handoff's queue hold (threadQueueGate.ts) in upstream's own orchestrator; its use by the
+// handoff: handoff/HandoffService.test.ts.
+describe("a held queue (threadQueueGate.ts)", () => {
+  const threadId = ThreadId.make("queue-gate:thread");
+
+  const send = (name: string, type: "start_immediately" | "queue_after_active") =>
+    Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:${name}`),
+        threadId,
+        messageId: MessageId.make(name),
+        text: name,
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type },
+      }),
+    );
+
+  const runsByMessage = Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+    return (name: string) => runs.find((run) => run.userMessageId === name)!;
+  });
+
+  /** The run's end as its events record it (no provider runs here). */
+  const ends = (name: string) =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const locks = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const run = (yield* runsByMessage)(name);
+      const now = yield* DateTime.now;
+      yield* locks.withLock(
+        threadId,
+        eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:${name}:ended`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        }),
+      );
+    });
+
+  it.effect(
+    "a held queue starts only its owner's sends; once let go, the queue goes on in order",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const gate = yield* ThreadQueueGate.ThreadQueueGate;
+        const decided: Array<string> = [];
+        yield* gate.setOwner({
+          decide: (_, runId) => Effect.sync(() => (decided.push(runId), true)),
+          passes: (_, { userMessageId }) => userMessageId.startsWith("owner:"),
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Queue gate",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* send("turn", "start_immediately");
+        yield* send("wake", "queue_after_active");
+        yield* ends("turn");
+
+        // The first ask after the turn's end decides: held, a person's message queues behind it.
+        yield* send("person", "start_immediately");
+        let run = yield* runsByMessage;
+        expect(decided).toEqual([run("turn").id]);
+        expect([run("wake").status, run("person").status]).toEqual(["queued", "queued"]);
+        // The owner's own send starts on the held thread.
+        yield* send("owner:notes", "start_immediately");
+        run = yield* runsByMessage;
+        expect(run("owner:notes").status).toBe("starting");
+        yield* ends("owner:notes");
+
+        // Let go: the queue starts in its order, and the owner's ended run is not decided again.
+        yield* gate.release(threadId);
+        yield* eventSink.stream({ threadId, afterSequence: 0 }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.userMessageId === "wake" &&
+              event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+        run = yield* runsByMessage;
+        expect(run("person").status).toBe("queued");
+        expect(decided).toEqual([run("turn").id]);
+      }).pipe(Effect.scoped, Effect.provide(layerRuntime)),
   );
 });

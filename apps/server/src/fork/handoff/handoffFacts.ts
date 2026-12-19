@@ -437,7 +437,24 @@ export function handoffDispatchDropped(
   return latest?.id !== handoff.runId && !written;
 }
 
-/** A handoff's own send (its write turn or its run): a held queue starts it (threadQueueGate.ts). */
-export const isHandoffSend = (threadId: ThreadId, messageId: string) =>
-  parseHandoffMessageId(threadId, messageId) !== null ||
-  parseHandoffWriteMessageId(threadId, messageId) !== null;
+/**
+ * A handoff's own send (its write turn, a restart's continuation of it, or its run): a held queue
+ * starts it (threadQueueGate.ts).
+ */
+export const isHandoffSend = (
+  threadId: ThreadId,
+  send: {
+    readonly userMessageId: string;
+    readonly restartContinuationOfRunId?: string | undefined;
+  },
+  runs: ReadonlyArray<OrchestrationV2Run>,
+) => {
+  if (
+    parseHandoffMessageId(threadId, send.userMessageId) !== null ||
+    parseHandoffWriteMessageId(threadId, send.userMessageId) !== null
+  ) {
+    return true;
+  }
+  const source = runs.find((run) => run.id === send.restartContinuationOfRunId);
+  return source !== undefined && handoffWriteChain(threadId, source, runs) !== null;
+};
