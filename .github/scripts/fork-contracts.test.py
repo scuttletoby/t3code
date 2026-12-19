@@ -54,14 +54,13 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                of that workflow except the ones in RESULT_OPTIONAL (fork_full_result, required itself),
                so no job's failure can merge.
   full-result  fork-tests.yml's fork_full_result reports `fork-full-result` only in a full run of the run's own
-               commit (`changes` tier `full`, and no `ref` but a head run's), red unless fork_ci_result passed
-               (also when a job before it failed: always()); in a cheap run, a `labeled` run for another
-               label, an outside pull request, a run whose `changes` said no tier, or a dispatch or call that
-               tests another `ref`, it skips under a name that is an expression and renders as another name,
-               never fork-full-result (#1858).
+               commit (`changes` ran, so its tier is `full`, and no `ref` but a head run's), red unless
+               fork_ci_result passed (also when a job before it failed: always()); on an outside pull request,
+               a run whose `changes` said no tier, or a dispatch or call that tests another `ref`, it skips
+               under a name that is an expression and renders as another name, never fork-full-result (#1858).
   required     every check in .github/fork-pr-queue.json's required_checks (the ruleset's list) but the
                gate App's head_check is the name of a job a pull request starts in a fork workflow (#1769), as a
-               push or the fork:merge-ready label's full run renders it (fork-full-result: only the full run).
+               push renders it (fork-full-result: only the full run).
   quiet       nothing in fork-tests.yml may fail quietly: no continue-on-error on a job or a step. A step whose
                run's code lines (not its comment lines) name a fork test, fork-kit, fork-ci or a test file is a
                test step, held to an allowlist, so its exit status is its tests': its run is only lines of the
@@ -104,11 +103,10 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                minute to spare for the job's set-up and 5 for the job's other steps.
   tests-concurrency  fork-tests.yml: a newer run of a pull request cancels the older one; a push to
                main, a dispatch (merge train, release mode) and a call each have a group of their own (the
-               run id), so they never cancel, wait for or are cancelled by another run (#1090); so does a
-               `labeled` run for another label than fork:merge-ready (#1858).
-  label-run    fork-tests.yml starts on opened, synchronize, reopened and labeled; a `labeled` run for
-               another label than fork:merge-ready starts no job and its fork_ci_result skips under a name
-               that is an expression, never fork-ci-result (#1858).
+               run id), so they never cancel, wait for or are cancelled by another run (#1090).
+  one-run      fork-tests.yml starts a pull request run only on opened, synchronize and reopened (no label
+               starts a run, #1858, owner 12-19), and a push starts changes and fork_ci_result, named
+               fork-ci-result.
   pr-checks-nightly  the owner's own pull request blocks only on build and typecheck, the tests of the changed
                code and the secret scan (owner 12-18): in fork-tests.yml the lints, the upstream compares,
                the fork lines in upstream files and the fork-checks steps skip on it and its head runs and
@@ -270,10 +268,7 @@ RESULT_JOBS = {"fork-tests.yml": "fork_ci_result"}
 # The second required check (#1858, the full-result check below): it needs fork_ci_result and is required next to
 # it, so fork_ci_result need not (and cannot: a needs cycle) need it.
 FULL_RESULT_JOB = "fork_full_result"
-# Its if: always(), but not on a `labeled` run for another label than fork:merge-ready, which runs nothing (#1858; the
-# label-run check below).
-LABEL_RUN_OK = "(github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready')"
-RESULT_IF = f"{HOME} && always() && " + LABEL_RUN_OK
+RESULT_IF = f"{HOME} && always()"
 RESULT_REFUSAL = ('if [[ "$OUTSIDE_PR" == true ]]; then\n'
                   '  echo "::error::outside PR: not tested here; a maintainer must review"\n'
                   '  exit 1\n'
@@ -3998,13 +3993,11 @@ PR_TRIGGERS = {"pull_request", "pull_request_target"}
 queue_config = json.loads((root / ".github/fork-pr-queue.json").read_text())
 
 
-# A job name with ${{ }} (fork_ci_result's, #1858) counts by what a pull request run renders it to: a push (the cheap
-# tier) or the fork:merge-ready label's full run. fork_full_result is named plainly only in that full run (#1858), so a
-# name rendered with no `needs` context (`fork-full-result (no full run)`) would not count.
+# A job name with ${{ }} (fork_full_result's, #1858) counts by what a pull request push's run renders it to: the full
+# run, whose `changes` says tier `full`. A name rendered with no `needs` context (`fork-full-result (no full run)`)
+# would not count.
 PUSH_CTX = {"github": {"event_name": "pull_request", "event": {"action": "synchronize", "pull_request": {"number": 1}}}}
-PR_RUN_CTXS = [{**PUSH_CTX, "needs": {"changes": {"outputs": {"tier": tier}}}} for tier in ("cheap", "full")]
-PR_RUN_CTXS[1]["github"] = {"event_name": "pull_request", "event": {
-    "action": "labeled", "label": {"name": "fork:merge-ready"}, "pull_request": {"number": 1}}}
+PR_RUN_CTXS = [{**PUSH_CTX, "needs": {"changes": {"outputs": {"tier": "full"}}}}]
 
 
 def required_problems(wfs, config):
@@ -5841,10 +5834,8 @@ def rendered(text, ctx):
     return re.sub(r"\$\{\{(.*?)\}\}", part, str(text), flags=re.S)
 
 
-def tests_run(event, run_id, pr=None, ref=None, label=None):
+def tests_run(event, run_id, pr=None, ref=None):
     payload = {"pull_request": {"number": pr}} if pr else {}
-    if label:
-        payload.update(action="labeled", label={"name": label})
     return {"github": {"event_name": event, "run_id": run_id, "sha": "a" * 40, "ref": "refs/heads/main",
                        "event": payload}, "inputs": {"ref": ref} if ref is not None else {}}
 
@@ -5855,10 +5846,6 @@ TESTS_RUNS = [
     ("pull request #7, first push", tests_run("pull_request", 100, pr=7), True),
     ("pull request #7, next push", tests_run("pull_request", 101, pr=7), True),
     ("pull request #8", tests_run("pull_request", 102, pr=8), True),
-    # #1858: fork:merge-ready starts the full run (it cancels the cheap one); another label's run runs nothing and must
-    # cancel nothing.
-    ("pull request #7, fork:merge-ready added", tests_run("pull_request", 103, pr=7, label="fork:merge-ready"), True),
-    ("pull request #7, another label added", tests_run("pull_request", 104, pr=7, label="size:L"), False),
     ("a push to main", tests_run("push", 200), False),
     ("a second push run of that commit", tests_run("push", 201), False),
     ("a dispatch with ref=main (merge train, release mode)", tests_run("workflow_dispatch", 300, ref="main"), False),
@@ -5883,9 +5870,8 @@ def tests_concurrency_problems(wf):
         if got != cancels:
             problems.append(f"fork-tests.yml: {label} {'cancels' if got else 'does not cancel'} an older run of its group")
     pr = [label for label, _, cancels in TESTS_RUNS if cancels]
-    if groups[pr[0]] != groups[pr[1]] or groups[pr[0]] != groups[pr[3]]:
-        problems.append("fork-tests.yml: two pushes (or a push and the merge-ready label) of one pull request are in "
-                        "different groups (nothing cancels)")
+    if groups[pr[0]] != groups[pr[1]]:
+        problems.append("fork-tests.yml: two pushes of one pull request are in different groups (nothing cancels)")
     if groups[pr[0]] == groups[pr[2]]:
         problems.append("fork-tests.yml: two pull requests share a group (one cancels the other)")
     for label, _, cancels in TESTS_RUNS:
@@ -5907,9 +5893,6 @@ for label, conc in {
         "group": "fork-tests-${{ github.event.pull_request.number || github.run_id }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"},
     "one group for every run": {"group": "fork-tests", "cancel-in-progress": False},
-    "the group before #1858 (another label's run cancels the pull request's run)": {
-        "group": "fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' && !inputs.ref }}"},
     "cancel-in-progress always": {
         "group": "fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
         "cancel-in-progress": True},
@@ -5924,23 +5907,20 @@ for label, conc in {
         wf["concurrency"] = conc
     check(f"tests-concurrency: {label} fails", bool(tests_concurrency_problems(wf)))
 
-# --- label-run (#1858) ---------------------------------------------------------------------------
-# fork-tests.yml also starts on `labeled`: adding fork:merge-ready starts the full run. A `labeled` run for any other
-# label must run nothing and report no fork-ci-result: a job skipped by its if: counts as passed for a required check,
-# and the newest check run of a name is the one that counts, so a skipped fork-ci-result would turn a red head green.
-# So `changes` skips, every job that needs it skips (one whose if: has a status function, which GitHub then does not
-# AND with success(), says so itself: needs.changes.result), and fork_ci_result skips under a name that is an expression
-# (GitHub lists a skipped job by the raw text) and renders as another name too. A push and the merge-ready label
-# start changes and fork_ci_result, under its own name.
-LABEL_TYPES = ["opened", "synchronize", "reopened", "labeled"]
+# --- one-run (#1858, owner 12-19) -----------------------------------------------------------------
+# Every pull request push gets one run of fork-tests.yml, and it is the full run: no label starts a run, so a ready
+# pull request is mergeable the moment it is labelled (its push's run already posted fork-full-result). A `labeled`
+# trigger would start a second run per label (and, in the group of the pull request, cancel the push's run). A push
+# starts changes and fork_ci_result, under its own name (a job skipped by its if: counts as passed for a required
+# check, and GitHub lists a skipped job whose name has an expression by the raw text).
+PR_TYPES = ["opened", "synchronize", "reopened"]
 STATUS_FN = re.compile(r"\b(?:success|failure|cancelled|always)\(\s*\)")
 
 
-def label_ctx(action, label=None):
-    event = {"action": action, "pull_request": {"number": 7, "head": {"repo": {"full_name": "o/r"}}}}
-    if label:
-        event["label"] = {"name": label}
-    return {"github": {"event_name": "pull_request", "repository": "o/r", "repository_id": HOME_ID, "event": event}, "inputs": {}}
+def push_ctx():
+    event = {"action": "synchronize", "pull_request": {"number": 7, "head": {"repo": {"full_name": "o/r"}}}}
+    return {"github": {"event_name": "pull_request", "repository": "o/r", "repository_id": HOME_ID, "event": event},
+            "inputs": {}}
 
 
 def started(wf, ctx):
@@ -5963,33 +5943,25 @@ def started(wf, ctx):
     return out
 
 
-def label_run_problems(wf):
+def one_run_problems(wf):
     on = wf.get(True, wf.get("on")) or {}
     problems = []
-    if ((on.get("pull_request") or {}) if isinstance(on, dict) else {}).get("types") != LABEL_TYPES:
-        problems.append(f"fork-tests.yml: pull_request types are not exactly {LABEL_TYPES}")
+    if ((on.get("pull_request") or {}) if isinstance(on, dict) else {}).get("types") != PR_TYPES:
+        problems.append(f"fork-tests.yml: pull_request types are not exactly {PR_TYPES} (a label must start no run)")
     result = (wf.get("jobs") or {}).get("fork_ci_result") or {}
-    for label, ctx, quiet in (("another label added", label_ctx("labeled", "size:L"), True),
-                              ("fork:merge-ready added", label_ctx("labeled", "fork:merge-ready"), False),
-                              ("a push", label_ctx("synchronize"), False)):
-        try:
-            ran = sorted(j for j, yes in started(wf, ctx).items() if yes)
-            name = rendered(result.get("name", "fork_ci_result"), ctx)
-        except ValueError as e:
-            return problems + [f"fork-tests.yml: cannot be evaluated ({e})"]
-        if quiet and ran:
-            problems.append(f"fork-tests.yml: {label} starts {', '.join(ran)} (it must start nothing)")
-        if quiet and ("${{" not in str(result.get("name")) or name == "fork-ci-result"):
-            problems.append(f"fork-tests.yml: on {label}, fork_ci_result's name is no expression that renders as "
-                            "another name (skipped, it would report a passed fork-ci-result)")
-        if not quiet and ({"changes", "fork_ci_result"} - set(ran) or name != "fork-ci-result"):
-            problems.append(f"fork-tests.yml: {label} does not start changes and fork_ci_result named fork-ci-result")
+    try:
+        ran = set(j for j, yes in started(wf, push_ctx()).items() if yes)
+        name = rendered(result.get("name", "fork_ci_result"), push_ctx())
+    except ValueError as e:
+        return problems + [f"fork-tests.yml: cannot be evaluated ({e})"]
+    if {"changes", "fork_ci_result"} - ran or name != "fork-ci-result":
+        problems.append("fork-tests.yml: a push does not start changes and fork_ci_result named fork-ci-result")
     return problems
 
 
-problems = label_run_problems(real.get("fork-tests.yml", {}))
-check("label-run: fork:merge-ready starts the full run; another label's run starts nothing and reports no "
-      "fork-ci-result", not problems, "; ".join(problems))
+problems = one_run_problems(real.get("fork-tests.yml", {}))
+check("one-run: a pull request run starts only on a push (opened, synchronize, reopened), never on a label, and "
+      "reports fork-ci-result", not problems, "; ".join(problems))
 
 
 def _set_if(job, text):
@@ -5997,42 +5969,36 @@ def _set_if(job, text):
 
 
 for label, mutate in {
-    "no labeled trigger": lambda wf: wf[True].__setitem__("pull_request", None),
-    "changes without the label filter": _set_if("changes", "${{ " + PR_GUARD + " }}"),
-    "the test job without needs.changes.result": lambda wf: wf["jobs"]["test"].__setitem__(
-        "if", wf["jobs"]["test"]["if"].replace("needs.changes.result != 'skipped' && ", "")),
-    "fork_ci_result on always()": _set_if("fork_ci_result", "${{ always() }}"),
-    "fork_ci_result under a plain name": lambda wf: wf["jobs"]["fork_ci_result"].__setitem__("name", "fork-ci-result"),
-    "fork_ci_result's name an expression that renders as fork-ci-result": lambda wf: wf["jobs"]["fork_ci_result"]
-        .__setitem__("name", "${{ 'fork-ci-result' }}"),
+    "a labeled trigger": lambda wf: wf[True]["pull_request"].__setitem__("types", [*PR_TYPES, "labeled"]),
+    "GitHub's default types (unwritten)": lambda wf: wf[True].__setitem__("pull_request", None),
+    "changes skipped on a push": _set_if("changes", "${{ false }}"),
+    "fork_ci_result under another name": lambda wf: wf["jobs"]["fork_ci_result"].__setitem__(
+        "name", "fork-ci-result${{ ' (label run, nothing ran)' }}"),
 }.items():
     wf = copy.deepcopy(real.get("fork-tests.yml", {}))
     try:
         mutate(wf)
-    except (KeyError, AttributeError):
-        check(f"label-run: {label} fails", False, "the mutant's shape is missing")
+    except (KeyError, AttributeError, TypeError):
+        check(f"one-run: {label} fails", False, "the mutant's shape is missing")
         continue
-    check(f"label-run: {label} fails", bool(label_run_problems(wf)))
+    check(f"one-run: {label} fails", bool(one_run_problems(wf)))
 
 # --- full-result (#1858) ------------------------------------------------------------------------
-# A push runs the cheap tier, whose green fork-ci-result says only "cheap tier green", and GitHub's merge button and
-# auto-merge read only the ruleset's required checks. So fork_full_result, required next to fork-ci-result, reports
-# `fork-full-result` only in a full run, red unless fork_ci_result passed, and in every other run skips under a name
-# that is an expression rendering as another name: a skipped job counts as passed for a required check. A dispatch or
+# GitHub's merge button and auto-merge read only the ruleset's required checks. So fork_full_result, required next to
+# fork-ci-result, reports `fork-full-result` only in a full run of the run's own commit (`changes` ran: tier `full`),
+# red unless fork_ci_result passed, and in every other run skips under a name that is an expression rendering as
+# another name: a skipped job counts as passed for a required check. A dispatch or
 # call with `ref` that is no head run tests `ref`, not github.sha where its checks land, so it is no full run of that
 # head. Each case is evaluated as GitHub would: the job's if: (with GitHub's implicit success() when it names no status
 # function), its rendered name, and its step run by bash.
 FULL_RESULT_NAME = "fork-full-result"
 
 
-def full_result_ctx(event, action=None, tier=None, changes="success", result="success", outside=False, label=None,
-                    inputs=None):
+def full_result_ctx(event, action=None, tier=None, changes="success", result="success", outside=False, inputs=None):
     payload = {}
     if event == "pull_request":
         payload = {"action": action, "pull_request": {"number": 7, "head": {"repo": {
             "full_name": "x/fork" if outside else "o/r"}}}}
-        if label:
-            payload["label"] = {"name": label}
     outputs = {} if tier is None else {"tier": tier}
     return {"github": {"event_name": event, "repository": "o/r", "repository_id": HOME_ID, "event": payload},
             "inputs": inputs or {}, "status": "success" if changes == result == "success" else "failure",
@@ -6041,28 +6007,21 @@ def full_result_ctx(event, action=None, tier=None, changes="success", result="su
 
 FULL_RESULT_CASES = [
     # (what, ctx, full run)
-    ("a push (cheap tier)", full_result_ctx("pull_request", "synchronize", "cheap"), False),
-    ("a push, fork-ci-result red (cheap tier)", full_result_ctx("pull_request", "synchronize", "cheap",
-                                                                 result="failure"), False),
-    ("another label added (changes skipped)", full_result_ctx("pull_request", "labeled", changes="skipped",
-                                                              result="skipped", label="size:L"), False),
     ("an outside pull request (changes skipped)", full_result_ctx("pull_request", "opened", changes="skipped",
                                                                   result="failure", outside=True), False),
-    ("changes cancelled before its tier (no outputs)", full_result_ctx("pull_request", "labeled", changes="cancelled",
-                                                                       result="failure", label="fork:merge-ready"),
-     False),
+    ("changes cancelled before it started (no outputs)", full_result_ctx("pull_request", "synchronize",
+                                                                         changes="cancelled", result="failure"), False),
     ("a plain dispatch of another ref (tests ref, not this head)", full_result_ctx(
         "workflow_dispatch", tier="full", inputs={"ref": "main", "head": False}), False),
     ("a release or the daily run (workflow_call with ref)", full_result_ctx("schedule", tier="full",
                                                                            inputs={"ref": "abc"}), False),
-    ("fork:merge-ready added (full)", full_result_ctx("pull_request", "labeled", "full", label="fork:merge-ready"), True),
-    ("a push while labelled (full)", full_result_ctx("pull_request", "synchronize", "full"), True),
+    ("a push (full)", full_result_ctx("pull_request", "synchronize", "full"), True),
+    ("a new pull request (full)", full_result_ctx("pull_request", "opened", "full"), True),
     ("a head run (full)", full_result_ctx("workflow_dispatch", tier="full", inputs={"ref": "abc", "head": True}), True),
     # Runs (red: its step) although a job before it failed: without always() it would skip, and an older green
     # fork-full-result of the head would stand.
-    ("a full run, fork-ci-result red", full_result_ctx("pull_request", "labeled", "full", result="failure",
-                                                       label="fork:merge-ready"), True),
-    ("changes failed before its tier (it falls back to full)", full_result_ctx(
+    ("a full run, fork-ci-result red", full_result_ctx("pull_request", "synchronize", "full", result="failure"), True),
+    ("changes failed (its tier is still full)", full_result_ctx(
         "pull_request", "synchronize", "full", changes="failure", result="failure"), True),
 ]
 
@@ -6108,7 +6067,7 @@ def full_result_problems(wf):
             problems.append(f"{what}: {FULL_RESULT_JOB} runs, or would skip as {FULL_RESULT_NAME} (= passed)")
     try:
         for tier, result, want in (("full", "success", 0), ("full", "failure", 1), ("full", "cancelled", 1),
-                                   ("full", "skipped", 1), ("cheap", "success", 1), ("", "success", 1)):
+                                   ("full", "skipped", 1), ("", "success", 1)):
             if (full_result_step(job, tier, result) == 0) != (want == 0):
                 problems.append(f"{FULL_RESULT_JOB}'s step on tier {tier!r}, fork-ci-result {result}: "
                                 f"{'passes' if want else 'fails'}")
@@ -6127,10 +6086,8 @@ for label, mutate in {
                                                                                                FULL_RESULT_NAME),
     "fork_full_result's name an expression that renders as fork-full-result": lambda wf: wf["jobs"][FULL_RESULT_JOB]
         .__setitem__("name", "${{ 'fork-full-result' }}"),
-    "fork_full_result running in the cheap tier": lambda wf: wf["jobs"][FULL_RESULT_JOB].__setitem__(
+    "fork_full_result without the mark that changes ran": lambda wf: wf["jobs"][FULL_RESULT_JOB].__setitem__(
         "if", wf["jobs"][FULL_RESULT_JOB]["if"].replace(" && needs.changes.outputs.tier == 'full'", "")),
-    "fork_full_result on any tier but cheap": lambda wf: wf["jobs"][FULL_RESULT_JOB].__setitem__(
-        "if", wf["jobs"][FULL_RESULT_JOB]["if"].replace("tier == 'full'", "tier != 'cheap'")),
     "fork_full_result green whatever fork-ci-result is": lambda wf: wf["jobs"][FULL_RESULT_JOB]["steps"][0]
         .__setitem__("run", "true\n"),
     "fork_full_result's step with continue-on-error": lambda wf: wf["jobs"][FULL_RESULT_JOB]["steps"][0]

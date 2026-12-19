@@ -1,5 +1,5 @@
-- Change: a pull request push runs only the cheap tier of Fork tests (Changes, Lint, the secret scan and the affected tooling tests of the short jobs, about 4 min). Adding `fork:merge-ready` starts the full run (still only the affected jobs and tests), and so does a push while the label is on. Only a full run posts `tested main`; `review_kit.py merge` holds a head whose newest green `fork-ci-result` posted none. A label run for any other label runs nothing.
-- Why: every push started the full run, and a pull request was pushed about 2.75 times before it merged (#1858: one full run per pull request).
-- Setting: repository variable `FORK_CI_CHEAP_TIER` (`off`: every run is a full run).
-- Default: on.
+- Change: every pull request push (opened, synchronize, reopened) runs the full run of Fork tests (still only the affected jobs and tests); no label starts a run. Only a full run posts `tested main` and `fork-full-result`; `review_kit.py merge` holds a head whose newest green `fork-ci-result` posted none (a cheap-tier run from before this change: push, close and reopen, or dispatch a head run).
+- Why: the cheap tier plus a `fork:merge-ready` label run gave each pull request about 4.5 runs; the owner rule (12-19) is one changed-code run per push, and a ready pull request merges on the next conveyor tick.
+- Setting: none.
+- Default: always.
 - PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858)

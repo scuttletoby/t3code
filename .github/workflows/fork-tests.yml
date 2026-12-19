@@ -30,7 +30,8 @@ name: Fork tests
 #
 # Require `fork-ci-result` and `fork-full-result` in a ruleset: fork-ci-result needs every other job, so jobs
 # can be added, split or resharded without touching the ruleset; fork-full-result (needs it) is posted only by a
-# full run, so a cheap-tier green alone never satisfies GitHub's merge button or auto-merge (#1858; see that job).
+# full run of the run's own commit, so a run that tested another commit never satisfies GitHub's merge button or
+# auto-merge (#1858; see that job).
 #
 # Runners: the `route` step of `changes` picks, per Linux job, this
 # repository's own fleet or GitHub-hosted Ubuntu 24.04 (like upstream's runners,
@@ -51,19 +52,13 @@ name: Fork tests
 # Two modes:
 # - pull_request / push to main: CI. Jobs a change cannot affect are skipped by
 #   upstream's detector; every skip is named with its reason in the run summary.
-#   A pull request has two tiers (#1858: one full run per pull request; the `tooling` step of `changes`,
-#   .github/scripts/fork-tooling-select.py). A push runs the cheap tier: Changes, Lint, the secret scan and the
-#   chosen tooling tests of the short jobs (workflows, tooling_tests without the kit tests); the app jobs and the secret
-#   scan's tests skip, and the run posts no `tested main`, so its green fork-ci-result says only "cheap tier green"
-#   and the merge conveyor never merges on it (review_kit.py merge holds a head whose newest green fork-ci-result
-#   has no `tested main`). Adding fork:merge-ready starts the full run (a `labeled` run; still only the jobs and
-#   tooling tests the change affects), and so does a push while the label is on, or while auto-merge is on. The
-#   full run posts `tested main`, which the conveyor reads. A `labeled` run for any other label runs nothing:
-#   its own concurrency group (it cancels no run), `changes` skips, so every job skips, and fork_ci_result skips
-#   under another check name (a skipped job counts as passed for a required check, and GitHub names a skipped job
-#   whose name has an expression by the raw text). The repository variable FORK_CI_CHEAP_TIER `off` makes
-#   every run full. Tests: fork-tooling-select.test.py (Tier), fork-contracts.test.py (tests-concurrency,
-#   label-run).
+#   Every push to a pull request (opened, synchronize, reopened) gets one run, and it is the full run (#1858, owner
+#   12-19): build and typecheck, the tests of the changed code (the jobs and tooling tests the change affects: the
+#   detector, and the `tooling` step of `changes`, .github/scripts/fork-tooling-select.py) and the secret scan. It
+#   posts `tested main` (the merge conveyor reads it) and fork-full-result, so a pull request is mergeable the moment
+#   it is labelled fork:merge-ready. No label starts a run: a pull request run is never a `labeled` run (the cheap
+#   tier, where a push ran only the short jobs and the label started the full run, is gone). Tests:
+#   fork-contracts.test.py (tests-concurrency, one-run).
 # - workflow_call / workflow_dispatch with `ref`: release. Every Linux job runs
 #   on that commit, no path filter. Covers release.yml's quality, test, test_web
 #   and test_server (ci.yml checks a superset of them).
@@ -81,9 +76,9 @@ name: Fork tests
 # (fork-tests-daily.yml) runs the full suite on main once a day and saves the caches. The `already` step below and the
 # push conditions stay for a push run started by hand or a later return of the trigger.
 on:
-  # GitHub's default three, and `labeled` for fork:merge-ready (the full run, see above).
+  # GitHub's default three, written out: no label starts a run (see above).
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   workflow_call:
     inputs:
       split_tests:
@@ -128,14 +123,10 @@ permissions:
 # on pull_request is never put in the pull request's group. A called run's run id is its caller's.
 # The secret scan does not depend on this: the newest head's scan reads every earlier head of the branch too, and the
 # daily sweep every tip any branch had.
-# A `labeled` run for another label than fork:merge-ready runs nothing, so it too has a group of its own: it must not
-# cancel the pull request's run. Adding fork:merge-ready cancels the pull request's older run (its cheap run, or a
-# full run when the label was taken off and put on again: a deliberate new full run).
-# (`!inputs.ref` last in cancel-in-progress: actionlint types the expression as a string otherwise.)
 # Test: fork-contracts.test.py (tests-concurrency).
 concurrency:
-  group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'labeled' && github.event.label.name != 'fork:merge-ready') && !inputs.ref }}
+  group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.ref }}
 
 # Every job but two starts with the same condition: on a pull request, only one whose branch is in
 # this repository. A pull request from another fork gets only `outside_pr`, which checks nothing
@@ -171,9 +162,7 @@ jobs:
 
   changes:
     name: Changes
-    # Not on a `labeled` run for another label than fork:merge-ready: every job needs this one, so every job skips
-    # (see the header; the app jobs, whose if: has !cancelled(), skip on `needs.changes.result`).
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # pull-requests: read for a head run's pull request lookup (the resolve step); actions: read for the run and job
@@ -186,19 +175,19 @@ jobs:
       # Release runs: the commit every job checks out. Empty on pull_request and
       # push, where each checkout already takes the run's own commit.
       sha: ${{ steps.resolve.outputs.sha }}
-      typecheck: ${{ steps.release.outputs.typecheck || steps.cheap.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.typecheck_gate.outputs.typecheck }}
-      build: ${{ steps.release.outputs.build || steps.cheap.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
-      desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.cheap.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
-      test: ${{ steps.release.outputs.test || steps.cheap.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
+      typecheck: ${{ steps.release.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.typecheck_gate.outputs.typecheck }}
+      build: ${{ steps.release.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
+      desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
+      test: ${{ steps.release.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
       test_packages: ${{ steps.release.outputs.test_packages || steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
       # The vitest option the Test and Test Web jobs add: --changed=HEAD^1 or nothing (every file). The `vitest` step.
       vitest_changed: ${{ steps.vitest.outputs.changed }}
-      test_web: ${{ steps.release.outputs.test_web || steps.cheap.outputs.test_web || steps.fork_only.outputs.test_web || steps.detect.outputs.test_web }}
-      test_server: ${{ steps.release.outputs.test_server || steps.cheap.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server }}
+      test_web: ${{ steps.release.outputs.test_web || steps.fork_only.outputs.test_web || steps.detect.outputs.test_web }}
+      test_server: ${{ steps.release.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server }}
       rust: ${{ steps.release.outputs.rust || steps.fork_only.outputs.rust || steps.detect.outputs.rust }}
       release_smoke: ${{ steps.release.outputs.release_smoke || steps.fork_only.outputs.release_smoke || steps.detect.outputs.release_smoke }}
       # The `fork` step takes the fork_only step's answer (else the detector's) and adds the fork's own rule.
-      mobile_native: ${{ steps.release.outputs.mobile_native || steps.cheap.outputs.mobile_native || steps.fork.outputs.mobile_native }}
+      mobile_native: ${{ steps.release.outputs.mobile_native || steps.fork.outputs.mobile_native }}
       # 'true' only on a pull request whose every changed path is fork-owned (the `fork_only` step); its
       # gates also come first on a pull request with only some paths fork-owned (those are left out).
       fork_only: ${{ steps.fork_only.outputs.fork_only || 'false' }}
@@ -210,9 +199,12 @@ jobs:
       fleet_mode: ${{ steps.route.outputs.mode }}
       fleet_attempt: ${{ steps.route.outputs.attempt }}
       fleet_watch: ${{ steps.route.outputs.watch || 'false' }}
-      # `cheap` or `full` (the `tooling` step; a release run, and any run whose step gave none: full). A cheap run's
-      # `cheap` step turns the app gates off above.
-      tier: ${{ steps.tooling.outputs.tier || steps.app_only.outputs.tier || 'full' }}
+      # Always `full`: every run is a full run since the cheap tier went (#1858). It stays as the mark that `changes`
+      # ran: a job's outputs are empty when it skipped (an outside pull request) or never started (a run cancelled
+      # before it), so fork_full_result reads `tier == 'full'` as "changes ran" and posts nothing otherwise; a
+      # `changes` that started and failed still says `full`, and fork_full_result then ends red. The check record and
+      # the `suite` step keep it too.
+      tier: full
       # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
       # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does the tooling job have a test to run, and are the
       # secret scan's own among them (a pull request: only when the scanner's files change)?
@@ -273,8 +265,8 @@ jobs:
 
       # The typecheck gate (Build's Typecheck step): the detector's, else its build gate. Upstream's detector has none
       # since its lint pass type checks (upstream #53461); on such a tree Build's Typecheck has no task to run.
-      # `gates`: the detector's gates with that typecheck gate (fork-owned-paths.cjs `gates()`), for the cheap tier
-      # and the routing: without it the routing reads a missing typecheck gate as "runs" and gives Build a runner.
+      # `gates`: the detector's gates with that typecheck gate (fork-owned-paths.cjs `gates()`), for the routing:
+      # without it the routing reads a missing typecheck gate as "runs" and gives Build a runner.
       - name: Typecheck gate
         id: typecheck_gate
         if: inputs.ref == ''
@@ -326,8 +318,7 @@ jobs:
       # job checks out (its sparse checkout below: why this job checks out this workflow), has auto-merge
       # on when the run starts (GitHub keeps it on after a push and merges on this run's green), or when the
       # repository variable FORK_CI_TOOLING_SELECT is `off`. A tooling test the map does not name runs on every pull
-      # request. It also says the tier (`tier`, see the header): a cheap run keeps the chosen tests of the short jobs
-      # only. Never fails: any error means every test and the full tier. Release runs skip it (every test, full).
+      # request. Never fails: any error means every test. Release runs skip it (every test).
       - name: Tooling tests to run
         id: tooling
         if: inputs.ref == ''
@@ -337,20 +328,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           # Off (every tooling test) on a pull request that is not the owner's (see the header).
           FORK_CI_TOOLING_SELECT: ${{ github.event_name == 'pull_request' && !(github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]'))) && 'off' || vars.FORK_CI_TOOLING_SELECT }}
-          FORK_CI_CHEAP_TIER: ${{ vars.FORK_CI_CHEAP_TIER }}
         run: python3 -I .github/scripts/fork-tooling-select.py
-
-      # The cheap tier (see the header): the app jobs and the macOS lint skip; the others keep the detector's answer
-      # (Rust and Release Smoke are Lint steps). All gates, so `route` sends no job that does not run.
-      - name: Cheap tier
-        id: cheap
-        if: inputs.ref == '' && steps.tooling.outputs.tier == 'cheap'
-        env:
-          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}
-        run: |
-          jq -r '. + {typecheck: "false", build: "false", desktop_launch: "false", test: "false", test_web: "false",
-            test_server: "false", mobile_native: "false"} | to_entries[] | "\(.key)=\(.value)"' <<< "$GATES" >> "$GITHUB_OUTPUT"
-          echo "Cheap tier: Changes, Lint, the secret scan and the short jobs' tooling tests. Adding fork:merge-ready starts the full run." >> "$GITHUB_STEP_SUMMARY"
 
       # A branch name is resolved once, here: jobs start minutes apart, and a
       # branch that moves in between would otherwise test two commits in one run.
@@ -497,9 +475,9 @@ jobs:
       # and whose second parent must be the head (else: none). A push to the main branch, a head run on it and a
       # release run of the name `main` test main itself, recorded only when the tested commit is the one this run's
       # checks land on (a release run of `main` dispatched on another branch tests main's tip, not that branch's head).
-      # Anything else tested no main commit (a stacked pull request, a train, a release of a SHA or tag, a cheap-tier
-      # pull request run, #1858: the conveyor then sees no full run of that main): empty. A full run that ran only the
-      # affected tooling tests posts it (#1858: the label's full run is the one the conveyor merges on). Never
+      # Anything else tested no main commit (a stacked pull request, a train, a release of a SHA or tag): empty. A
+      # pull request run that ran only the affected jobs and tooling tests posts it (#1858: every push's run is the
+      # full run the conveyor merges on). Never
       # fails the run; the conveyor checks the commit is on main and reruns when it is not (fail closed). Test:
       # fork-ci-tested-main.test.py.
       - name: Tested main
@@ -515,7 +493,6 @@ jobs:
           RESOLVED: ${{ steps.resolve.outputs.sha }}
           PR_BASE: ${{ steps.resolve.outputs.pr_base }}
           RUN_SHA: ${{ github.sha }}
-          TIER: ${{ steps.tooling.outputs.tier || 'full' }}
         run: |
           tested=$(git rev-parse --verify -q "${RESOLVED:-HEAD}^{commit}" || true)
           base=""
@@ -525,7 +502,7 @@ jobs:
           }
           on_main=false
           [[ -n "$DEFAULT_BRANCH" && "$RUN_REF" == "refs/heads/$DEFAULT_BRANCH" ]] && on_main=true
-          if [[ -z "$tested" || -z "$DEFAULT_BRANCH" || "${TIER:-full}" != full ]]; then
+          if [[ -z "$tested" || -z "$DEFAULT_BRANCH" ]]; then
             :
           elif [[ -z "$REF" ]]; then
             if [[ "$EVENT" == pull_request ]]; then
@@ -589,7 +566,7 @@ jobs:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           FLEET_BEACON_PC: ${{ vars.FLEET_BEACON_PC }}
           FLEET_BEACON_VM: ${{ vars.FLEET_BEACON_VM }}
-          GATES: ${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}
+          GATES: ${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}
         run: python3 -I .github/scripts/fork-fleet.py route
 
   # A fleet job that waits too long for its runner cancels the run with an
@@ -2190,7 +2167,7 @@ jobs:
   # What this run tested, part by part (#1858, fork-ci check-record; the parts and what each reads:
   # .github/fork-check-record.json), and what a check record would have let it skip. In shadow mode: no job reads the
   # plan, so nothing skips on it yet.
-  # - Plan: the newest record of an earlier run of this head (a cheap run before the label's full run, a re-run) is
+  # - Plan: the newest record of an earlier run of this head (a re-run, an earlier run of the same head) is
   #   checked against the base as the action's README says, and the summary names each part it would reuse. A reused
   #   part that failed in this run is a miss (`check-record miss` annotation): the inputs map was wrong, so reuse must
   #   stay off until it is fixed. This is the comparison of the plan with full runs that comes before any skip.
@@ -2476,14 +2453,11 @@ jobs:
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing result.
   fork_ci_result:
-    # The required check. On a `labeled` run for another label than fork:merge-ready (which runs nothing, see the
-    # header) the job skips, and a skipped job whose name has an expression is listed by the raw text, not as
-    # fork-ci-result: a skipped fork-ci-result would count as passed, newer than a red one on the same head. A literal
-    # prefix: readers of job names (fork-ci-rerun.py's shown()) take each ${{ }} for any text.
-    name: fork-ci-result${{ github.event.action == 'labeled' && github.event.label.name != 'fork:merge-ready' && ' (label run, nothing ran)' || '' }}
+    # The required check.
+    name: fork-ci-result
     # Runs on every pull request, outside ones too, so that it fails there (its first step; it checks out only for the
     # fork-checks steps, which never run on an outside pull request).
-    if: ${{ github.repository_id == '1455037189' && always() && (github.event.action != 'labeled' || github.event.label.name == 'fork:merge-ready') }}
+    if: ${{ github.repository_id == '1455037189' && always() }}
     needs:
       [
         outside_pr,
@@ -2536,21 +2510,15 @@ jobs:
             fleet_watch: "no job of this run went to the fleet",
             timings: "not a split release run, or a shard failed"
           }'
-          # The jobs the cheap tier skips (`changes` tier, see the header).
-          # shellcheck disable=SC2016
-          cheap='if $tier == "cheap" and (.key | IN("build", "test", "test_web", "test_server",
-            "mobile_native_static_analysis")) then "cheap tier: fork:merge-ready starts the full run" else null end'
           {
             echo "### fork-ci-result"
             echo
             echo "| Job | Result | Why skipped |"
             echo "| --- | --- | --- |"
-            echo "$RESULTS" | jq -r --arg release "$RELEASE_RUN" --arg tier "$(echo "$RESULTS" | jq -r '.changes.outputs.tier // "full"')" "$why as \$why
+            echo "$RESULTS" | jq -r --arg release "$RELEASE_RUN" "$why as \$why
               | (.changes.outputs.tested_by // \"\") as \$by
               | to_entries[]
-              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (if \$by != \"\" and (.key | IN(\"outside_pr\", \"fleet_watch\") | not) then \"tree already tested by run \(\$by)\" else (($cheap) // \$why[.key] // \"no reason: fails\") end) else \"\" end) |\""
-            echo
-            echo "Tier: $(echo "$RESULTS" | jq -r '.changes.outputs.tier // "full"') (a cheap run posts no \`tested main\`: the merge conveyor merges only on a full run)."
+              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (if \$by != \"\" and (.key | IN(\"outside_pr\", \"fleet_watch\") | not) then \"tree already tested by run \(\$by)\" else (\$why[.key] // \"no reason: fails\") end) else \"\" end) |\""
             if [[ "$(echo "$RESULTS" | jq -r '.changes.outputs.fork_only')" == true ]]; then
               echo
               echo "Fork-only pull request: every changed path is fork-owned (.github/fork-owned-paths.txt), so the app jobs were skipped."
@@ -3028,17 +2996,15 @@ jobs:
           MARK: ${{ steps.suite.outputs.mark }}
         run: echo "Tested tree ${MARK:-none}"
 
-  # The second required check (#1858): green only when a full run of this head is green. A push runs the cheap tier,
-  # whose green fork-ci-result says only "cheap tier green", and GitHub's merge button and auto-merge read only required
-  # checks; with fork-ci-result alone they would merge a head no full run tested. So this job reports `fork-full-result`
-  # only in a full run of this run's own commit (`changes` says tier `full`: the fork:merge-ready label's run, a push
-  # while it or auto-merge is on, a head run), and it is red unless fork_ci_result passed. In any other run (the cheap
-  # tier, a `labeled` run for another label, an outside pull request, `changes` cancelled before it said its tier, and a
-  # dispatch or call with `ref` that is no head run: it tests `ref`, not github.sha where its checks land, so a
-  # release, the daily run and a plain dispatch on a pull request's branch post none) it skips under a name that is an
-  # expression, so GitHub lists no `fork-full-result` at all: a skipped job counts as passed for a required check, so it
-  # must never skip under this name. `always()` as in fork_ci_result: a full run cancelled after `changes`, and a run
-  # whose `changes` failed before its `tooling` step (the tier falls back to `full`), still end red here. What reads it:
+  # The second required check (#1858): green only when a full run of this head is green. GitHub's merge button and
+  # auto-merge read only required checks. This job reports `fork-full-result` only in a full run of this run's own
+  # commit (`changes` ran, so it says tier `full`: every pull request push's run, and a head run), and it is red unless
+  # fork_ci_result passed. In any other run (an outside pull request, `changes` skipped or cancelled before it
+  # started, and a dispatch or call with `ref` that is no head run: it tests `ref`, not github.sha where its checks
+  # land, so a release, the daily run and a plain dispatch on a pull request's branch post none) it skips under a name
+  # that is an expression, so GitHub lists no `fork-full-result` at all: a skipped job counts as passed for a required
+  # check, so it must never skip under this name. `always()` as in fork_ci_result: a full run cancelled after
+  # `changes`, and a run whose `changes` failed, still end red here. What reads it:
   # the ruleset of main (as a required status check, next to fork-ci-result); the merge conveyor and `review_kit.py merge`
   # keep their stricter proof (the `tested main` notice of the newest fork-ci-result). Test: fork-contracts.test.py
   # (full-result).
