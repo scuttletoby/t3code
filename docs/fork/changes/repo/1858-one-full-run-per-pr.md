@@ -2,4 +2,4 @@
 - Why: the cheap tier plus a `fork:merge-ready` label run gave each pull request about 4.5 runs; the owner rule (12-19) is one changed-code run per push, and a ready pull request merges on the next conveyor tick.
 - Setting: none.
 - Default: always.
-- PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858)
+- PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858), [#2221](https://github.com/scuttletoby/t3code/pull/2221)
