@@ -9,7 +9,9 @@ above `maxPerAccount` per provider account, or below `minFreeMemoryMb` of free m
 These routes start a new agent run and go through the same gate, with the same count
 (`apps/server/src/fork/agentSlotRoutes.ts`):
 
-- `delegate_task`, `create_threads` and `t3_thread_launch` are refused with `slots_full`. A thread
+- `delegate_task`, `create_threads` and `t3_thread_launch` are refused with `slots_full`. A
+  `delegate_task` worktree child that names no machine goes to a linked machine with room first
+  ([placement](../placement.md#when-this-machine-is-full)). A thread
   made without a prompt (or a launch without a message or attachment) starts no agent and is not
   gated. A retry of an accepted call (same `clientRequestId`) that already started its run is let
   through; one that stopped before its run is counted again. `create_threads` checks the whole

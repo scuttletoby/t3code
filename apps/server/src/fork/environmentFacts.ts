@@ -12,6 +12,10 @@ import {
   PositiveInt,
   type ServerSettings,
 } from "@t3tools/contracts";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- a sync digest, computed once at load.
+import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
+
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -47,6 +51,8 @@ export const Placement = Schema.Struct({
   memoryFloorMb: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   /** Free memory the gate measured with the counts, in MB. */
   freeMemoryMb: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  /** The same on every server of one host, so placement counts that host's room once. */
+  hostKey: Schema.optionalKey(Schema.String),
   /** When these facts were read (ms since the epoch). */
   factsAt: NonNegativeInt,
 });
@@ -166,6 +172,16 @@ const agentCosts = Effect.gen(function* () {
 }).pipe(Effect.catchCause(() => Effect.succeed({} as Readonly<Record<string, number>>)));
 
 /**
+ * A hash of the host name: WSL takes the Windows computer name by default, so a Windows server and
+ * the one in its WSL VM match. Two hosts with one name share a key and count as one: less room, never more.
+ */
+const hostName = NodeOS.hostname().trim().toLowerCase();
+const hostKey =
+  hostName === ""
+    ? undefined
+    : NodeCrypto.createHash("sha256").update(`t3-host:${hostName}`).digest("hex").slice(0, 16);
+
+/**
  * The facts for this machine's `t3_environment_read`. `hostResources` is left out when the host
  * sampler is not there or its read fails; `placement` is always given.
  */
@@ -202,6 +218,7 @@ export const read = Effect.gen(function* () {
     ...slots,
     labels: self.labels,
     ...(reasons.length === 0 ? {} : { available: false, reason: reasons.join(" ") }),
+    ...(hostKey === undefined ? {} : { hostKey }),
     factsAt: yield* Clock.currentTimeMillis,
   };
   return {

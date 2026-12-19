@@ -1,7 +1,8 @@
 /**
- * Fork (placement P8, `enforce`): sends a `delegate_task` worktree child that names no machine to
- * the one the rules pick, through upstream's own `delegateTask` with `target.environmentId` set (so
- * P7's pin and the P1 gates there apply), or returns `undefined` and upstream's call runs as before.
+ * Fork (placement P8, `enforce`, and a full machine's spill): sends a `delegate_task` worktree
+ * child that names no machine to the one the rules pick, through upstream's own `delegateTask`
+ * with `target.environmentId` set (so P7's pin and the P1 gates there apply), or runs upstream's
+ * call here. A child refused here with `slots_full` goes to a linked machine with room.
  */
 import {
   type EnvironmentId,
@@ -23,6 +24,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { delegateCommandId } from "./fillerDelegate.ts";
+import { asPlaced } from "./placedWorktree.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { makePlacementPicks, pickKey } from "./placementPicks.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
@@ -64,6 +66,13 @@ const WHY_NONE_FITS = "no machine fits, so upstream's own checks decide here.";
 export const WHY_UNPUSHED = "the parent's commit is not pushed, so only this machine has it.";
 const WHY_RANK_FAILED = "the machines could not be ranked now.";
 export const WHY_NO_MODEL = "the call names a provider here without a model.";
+const WHY_REFUSED_BEFORE =
+  "the machine this call was sent to before refused it and started nothing.";
+
+/** Joined to this machine's `slots_full` when no linked machine took the child. */
+export const SPILL_NONE_PREFIX = "No linked machine took it either:";
+const SPILL_SHARED =
+  "Only a worktree child moves to a linked machine with room (isolation \"worktree\", from the parent's pushed commit); a shared child works in this machine's folder.";
 
 /** A call that already went to a linked machine here, whose pick is gone (the store was lost). */
 export const lostPickRefusal = new OrchestratorMcpFailure({
@@ -100,26 +109,50 @@ const withKeyLock = <A, E, R>(key: string | undefined, effect: Effect.Effect<A, 
 };
 
 /**
- * Places `input` or returns `undefined` (upstream's call then runs as before). Only a worktree
- * child whose call names neither a machine nor a project is placed. A retry (its pick stored, or
- * its receipts here) goes where it went before whatever `placement.mode`, the links or the model
- * say now, or is refused; any other call is placed only while the mode is `enforce`.
+ * A call naming a machine or project: `undefined`, upstream's call runs as before. Else it runs
+ * here, or (a worktree child) where placement picks: a retry where it went before, else the
+ * `enforce` pick; refused here with `slots_full` (nothing started), on a linked machine with room.
  */
 export const delegate = Effect.fn("PlacementEnforce.delegate")(function* (
   scope: Scope,
   input: OrchestratorMcpDelegateTaskInput,
   delegateTask: DelegateTask,
 ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult | undefined, OrchestratorMcpFailure> {
-  if (input.isolation !== "worktree") return undefined;
   if (input.target?.environmentId !== undefined || input.target?.projectId !== undefined) {
     return undefined;
+  }
+  const here = delegateTask(scope, input);
+  if (input.isolation !== "worktree") {
+    return yield* here.pipe(
+      Effect.catchIf(
+        (failure) => failure.code === "slots_full",
+        (full) =>
+          Effect.flatMap(remoteBlocker(scope), (blocker) =>
+            Effect.fail(blocker === undefined ? withMessage(full, SPILL_SHARED) : full),
+          ),
+      ),
+    );
   }
   const thread = scope.thread;
   const key =
     thread === undefined || input.clientRequestId === undefined
       ? undefined
       : pickKey(scope.requestNamespace, thread.threadId, input.clientRequestId);
-  return yield* withKeyLock(key, place(scope, input, delegateTask, key));
+  // Here's try is inside the lock too, so a retry at the same time never starts it here while
+  // this call sends it to another machine.
+  return yield* withKeyLock(
+    key,
+    Effect.gen(function* () {
+      const placed = yield* place(scope, input, delegateTask, key);
+      if (placed !== undefined) return placed;
+      return yield* here.pipe(
+        Effect.catchIf(
+          (failure) => failure.code === "slots_full",
+          (full) => spill(scope, input, delegateTask, key, full),
+        ),
+      );
+    }),
+  );
 });
 
 const place = Effect.fn("PlacementEnforce.place")(function* (
@@ -153,43 +186,7 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
     return yield* stay(why);
   });
 
-  /**
-   * What the task runs as there: the parent's driver and model unless the call names them. An
-   * instance id is this machine's, so it is not sent; there the instance of the same id runs it,
-   * else its first of that driver (H7 checked the driver and model there). Every try of the call
-   * sends this same target.
-   */
-  const placedTarget = Effect.gen(function* () {
-    if (thread === undefined || Option.isNone(threads)) return undefined;
-    const shell = yield* threads.value
-      .getThreadShell(thread.threadId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (shell === null) return undefined;
-    const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
-    const providers = Option.isNone(registry)
-      ? []
-      : yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => []));
-    const driverOf = (instanceId: string) =>
-      providers.find((provider) => provider.instanceId === instanceId)?.driver;
-    const inherited = shell.modelSelection;
-    const instanceId = input.target?.providerInstanceId ?? inherited.instanceId;
-    const driverKind = input.target?.driverKind ?? driverOf(instanceId);
-    // The parent's model only on the parent's own instance and driver, as upstream inherits it.
-    const inheritsModel =
-      instanceId === inherited.instanceId && driverKind === driverOf(inherited.instanceId);
-    const model = input.target?.model ?? (inheritsModel ? inherited.model : undefined);
-    if (model === undefined || driverKind === undefined) return WHY_NO_MODEL;
-    const runtimeMode: RuntimeMode =
-      input.runtimeMode === undefined || input.runtimeMode === "inherit"
-        ? shell.runtimeMode
-        : input.runtimeMode;
-    const { providerInstanceId: _instanceHere, ...rest } = input.target ?? {};
-    return {
-      target: { ...rest, driverKind, model },
-      projectId: shell.projectId,
-      runtimeMode,
-    } as const;
-  });
+  const placedTarget = placedTargetOf(scope, input);
 
   /** Upstream's remote path to `environmentId`; the pick is stored first (`set` fails: unsent). */
   const sendTo = Effect.fn("PlacementEnforce.sendTo")(function* (
@@ -197,10 +194,10 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
     target: NonNullable<OrchestratorMcpDelegateTaskInput["target"]>,
   ) {
     if (key !== undefined && picks !== undefined) yield* picks.set(key, environmentId);
-    return yield* delegateTask(scope, {
-      ...input,
-      target: { ...target, environmentId: environmentId as EnvironmentId },
-    }).pipe(Effect.result);
+    return yield* delegateTask(
+      scope,
+      asPlaced({ ...input, target: { ...target, environmentId: environmentId as EnvironmentId } }),
+    ).pipe(Effect.result);
   });
 
   /**
@@ -233,10 +230,10 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
     if (pick === scope.environmentId) return yield* stay(WHY_RETRY_HERE);
     if (pick !== undefined) {
       const target = yield* retryTarget(pick);
-      const sent = yield* delegateTask(scope, {
-        ...input,
-        target: { ...target, environmentId: pick as EnvironmentId },
-      }).pipe(Effect.result);
+      const sent = yield* delegateTask(
+        scope,
+        asPlaced({ ...input, target: { ...target, environmentId: pick as EnvironmentId } }),
+      ).pipe(Effect.result);
       if (Result.isSuccess(sent)) return withNote(sent.success, sentNote(pick, [], true));
       if (!startsNothing(sent.failure)) return yield* sent.failure;
       refusals.push({ environmentId: pick, failure: sent.failure });
@@ -289,9 +286,8 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
     Option.isNone(settings) ||
     (yield* readPlacementForThisOs(settings.value)).mode !== "enforce"
   ) {
-    // The stored machine refused, and placing is no longer on: nothing moves on its own.
-    const refused = refusals.at(-1);
-    return refused === undefined ? undefined : yield* refused.failure;
+    // The stored machine refused and started nothing: here tries it, then a full machine's spill.
+    return refusals.length === 0 ? undefined : yield* keepHere(WHY_REFUSED_BEFORE);
   }
 
   // Whether this caller could send work to another machine at all; else upstream runs here.
@@ -354,6 +350,162 @@ const place = Effect.fn("PlacementEnforce.place")(function* (
   // Every machine that fits refused, and this one is not among them: the last refusal stands.
   const last = refusals.at(-1);
   return last === undefined ? yield* keepHere(WHY_RANK_FAILED) : yield* last.failure;
+});
+
+/**
+ * What the task runs as there: the parent's driver and model unless the call names them. An
+ * instance id is this machine's, so it is not sent; there the instance of the same id runs it,
+ * else its first of that driver (H7 checked the driver and model there). Every try of the call
+ * sends this same target.
+ */
+const placedTargetOf = Effect.fn("PlacementEnforce.placedTarget")(function* (
+  scope: Scope,
+  input: OrchestratorMcpDelegateTaskInput,
+) {
+  const thread = scope.thread;
+  const threads = yield* Effect.serviceOption(ThreadManagement.ThreadManagementService);
+  if (thread === undefined || Option.isNone(threads)) return undefined;
+  const shell = yield* threads.value
+    .getThreadShell(thread.threadId)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (shell === null) return undefined;
+  const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  const providers = Option.isNone(registry)
+    ? []
+    : yield* registry.value.getProviders.pipe(Effect.orElseSucceed(() => []));
+  const driverOf = (instanceId: string) =>
+    providers.find((provider) => provider.instanceId === instanceId)?.driver;
+  const inherited = shell.modelSelection;
+  const instanceId = input.target?.providerInstanceId ?? inherited.instanceId;
+  const driverKind = input.target?.driverKind ?? driverOf(instanceId);
+  // The parent's model only on the parent's own instance and driver, as upstream inherits it.
+  const inheritsModel =
+    instanceId === inherited.instanceId && driverKind === driverOf(inherited.instanceId);
+  const model = input.target?.model ?? (inheritsModel ? inherited.model : undefined);
+  if (model === undefined || driverKind === undefined) return WHY_NO_MODEL;
+  const runtimeMode: RuntimeMode =
+    input.runtimeMode === undefined || input.runtimeMode === "inherit"
+      ? shell.runtimeMode
+      : input.runtimeMode;
+  const { providerInstanceId: _instanceHere, ...rest } = input.target ?? {};
+  return {
+    target: { ...rest, driverKind, model },
+    projectId: shell.projectId,
+    runtimeMode,
+  } as const;
+});
+
+/** `failure` with `more` after its text, its code kept. */
+const withMessage = (failure: OrchestratorMcpFailure, more: string) =>
+  new OrchestratorMcpFailure({ code: failure.code, message: `${failure.message} ${more}` });
+
+/** How a spilled child's reply note starts. */
+export const SPILL_NOTE_PREFIX = "This machine's agent slots are full:";
+
+/**
+ * Sends a worktree child refused here with `slots_full` to the fitting linked machine with the most
+ * room, by placement's rules in any mode; the next after a refusal that started nothing. The pick
+ * is stored before each send (under the key lock), so a retry goes there.
+ */
+const spill = Effect.fn("PlacementEnforce.spill")(function* (
+  scope: Scope,
+  input: OrchestratorMcpDelegateTaskInput,
+  delegateTask: DelegateTask,
+  key: string | undefined,
+  full: OrchestratorMcpFailure,
+): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
+  const none = (why: string) => Effect.fail(withMessage(full, `${SPILL_NONE_PREFIX} ${why}`));
+  const blocker = yield* remoteBlocker(scope);
+  if (blocker !== undefined) return yield* none(blocker);
+  const picks = yield* makePlacementPicks;
+  if (picks === undefined && key !== undefined) return yield* none(WHY_NO_STORE);
+  const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const settings = Option.isNone(settingsService)
+    ? Option.none()
+    : yield* settingsService.value.getSettings.pipe(Effect.option);
+  if (Option.isNone(settings)) return yield* none(WHY_RANK_FAILED);
+  const placed = yield* placedTargetOf(scope, input);
+  if (placed === undefined) return yield* none(WHY_RANK_FAILED);
+  if (typeof placed === "string") return yield* none(placed);
+
+  const advice = yield* PlacementAdvice.make();
+  const ranked = yield* advice
+    .rank(
+      {
+        settings: settings.value,
+        projectId: placed.projectId,
+        runtimeMode: placed.runtimeMode,
+        driverKind: placed.target.driverKind,
+        model: placed.target.model,
+      },
+      { onlyFullAccess: true, mode: "enforce" },
+    )
+    .pipe(
+      Effect.timeoutOption(PlacementAdvice.ADVICE_TIMEOUT),
+      Effect.map(Option.getOrUndefined),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("slot spill: ranking failed", cause).pipe(Effect.as(undefined)),
+      ),
+    );
+  if (ranked === undefined) return yield* none(WHY_RANK_FAILED);
+  const { result, names, asked, slow } = ranked;
+
+  const refusals: Array<Refusal> = [];
+  let picked = false;
+  /** Nothing started anywhere: a retry tries here first again, not the last machine that refused. */
+  const giveUp = (why: string) =>
+    (picked && key !== undefined && picks !== undefined
+      ? picks.set(key, scope.environmentId).pipe(Effect.ignore)
+      : Effect.void
+    ).pipe(Effect.andThen(none(why)));
+  const order =
+    result.kind === "picked" ? result.order.filter((id) => id !== scope.environmentId) : [];
+  for (const environmentId of order) {
+    if (key !== undefined && picks !== undefined) {
+      const stored = yield* picks.set(key, environmentId).pipe(Effect.result);
+      if (Result.isFailure(stored)) {
+        return yield* giveUp(
+          `${refusedText(names, refusals)} ${WHY_STORE_FAILED} (${stored.failure}).`.trim(),
+        );
+      }
+      picked = true;
+    }
+    const sent = yield* delegateTask(
+      scope,
+      asPlaced({
+        ...input,
+        target: { ...placed.target, environmentId: environmentId as EnvironmentId },
+      }),
+    ).pipe(Effect.result);
+    if (Result.isSuccess(sent)) {
+      return withNote(
+        sent.success,
+        `${SPILL_NOTE_PREFIX} the worktree child runs on ${nameOf(names, environmentId)}, the linked machine with the most free room that fits.${refusals.length === 0 ? "" : ` ${refusedText(names, refusals)}`}`,
+      );
+    }
+    if (sent.failure.code === "parent_not_pushed") {
+      return yield* giveUp(`${WHY_UNPUSHED} ${sent.failure.message}`);
+    }
+    if (!startsNothing(sent.failure)) return yield* sent.failure;
+    refusals.push({ environmentId, failure: sent.failure });
+  }
+  const tried = new Set(refusals.map((refusal) => refusal.environmentId));
+  const passedOver =
+    result.kind === "off"
+      ? []
+      : result.verdicts.filter((verdict) => !verdict.here && !tried.has(verdict.environmentId));
+  const why = [
+    refusals.length === 0 ? undefined : refusedText(names, refusals),
+    passedOver.length > 0
+      ? PlacementAdvice.verdictsText(names, passedOver, slow)
+      : refusals.length === 0
+        ? result.kind === "none" && result.verdicts.length === 0
+          ? result.reason
+          : "no linked machine with a full-access link answered."
+        : undefined,
+    asked,
+  ].filter((part) => part !== undefined);
+  return yield* giveUp(why.join(" "));
 });
 
 /** Whether `environmentId` has an unexpired full-access link here now (a retry is sent only so). */

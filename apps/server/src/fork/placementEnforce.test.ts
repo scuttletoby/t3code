@@ -103,8 +103,10 @@ interface World {
   hereCpu: number | undefined;
   /** What each machine answers to the next sends, in turn; past the list: "ok". */
   outcomes: Map<string, Array<Outcome>>;
-  /** Each send, by machine ("here" for upstream's own call, which these tests never make). */
+  /** Each send to a linked machine. */
   sent: Array<string>;
+  /** How many times upstream's call ran here (its outcomes: `outcomes.get("here")`). */
+  ranHere: number;
   /** The targets of the sends. */
   targets: Array<OrchestratorMcpDelegateTaskInput["target"]>;
   receipts: Set<string>;
@@ -134,6 +136,7 @@ const newWorld = (): World => ({
   hereCpu: undefined,
   outcomes: new Map(),
   sent: [],
+  ranHere: 0,
   targets: [],
   receipts: new Set(),
   remoteTasks: new Map(),
@@ -271,11 +274,20 @@ const resultFor = (environmentId: string): OrchestratorMcpDelegateTaskResult =>
     status: "starting",
   }) as unknown as OrchestratorMcpDelegateTaskResult;
 
+/** What upstream's call here answers when it runs; `delegateIn` reads it as `undefined`. */
+const RAN_HERE = resultFor("here");
+
 /** Upstream's `delegateTask` as the handler passes it: every send goes to `world`. */
 const delegateTaskIn =
   (world: World) => (_scope: unknown, input: OrchestratorMcpDelegateTaskInput) =>
     Effect.gen(function* () {
       const there = input.target?.environmentId ?? "here";
+      if (there === "here") {
+        world.ranHere += 1;
+        const outcome = world.outcomes.get(there)?.shift() ?? "ok";
+        if (outcome === "ok") return RAN_HERE;
+        return yield* new OrchestratorMcpFailure({ code: outcome, message: `here: ${outcome}` });
+      }
       world.sent.push(there);
       world.targets.push(input.target);
       if (world.onSend !== undefined) yield* world.onSend(there);
@@ -291,6 +303,7 @@ const delegateIn = (
   scope: McpInvocationContext.McpInvocationScope = baseScope,
 ) =>
   PlacementEnforce.delegate(scope, input, delegateTaskIn(world)).pipe(
+    Effect.map((result) => (result === RAN_HERE ? undefined : result)),
     Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
     Effect.result,
   );
@@ -993,6 +1006,57 @@ describe("fork placement enforce (P8)", () => {
           success(yield* delegateIn(world, task(null)));
           assert.deepStrictEqual(world.sent, [boxId]);
           assert.strictEqual(yield* storedPick(), undefined);
+        }),
+      );
+    });
+  });
+  describe("a full machine's spill (placement off)", () => {
+    it.effect("full here: the linked machine with room runs it, and a retry goes there", () => {
+      const world = newWorld();
+      world.mode = "off";
+      world.cpu.set(box2Id, 0.99);
+      world.outcomes.set("here", ["slots_full"]);
+      return run(
+        world,
+        Effect.gen(function* () {
+          const result = success(yield* delegateIn(world));
+          assert.strictEqual(world.ranHere, 1);
+          assert.deepStrictEqual(world.sent, [boxId]);
+          assert.include(
+            result?.usagePacingNote,
+            `${PlacementEnforce.SPILL_NOTE_PREFIX} the worktree child runs on Build box (${boxId})`,
+          );
+          assert.strictEqual(yield* storedPick(), boxId);
+          // Here is free now, yet a retry goes where the call went: it never starts twice.
+          success(yield* delegateIn(world));
+          assert.strictEqual(world.ranHere, 1);
+          assert.deepStrictEqual(world.sent, [boxId, boxId]);
+        }),
+      );
+    });
+
+    it.effect("no linked machine has room: slots_full names each machine and why", () => {
+      const world = newWorld();
+      world.mode = "off";
+      world.cpu.set(boxId, 0.99);
+      world.outcomes.set("here", ["slots_full", "ok"]);
+      world.outcomes.set(box2Id, ["slots_full"]);
+      return run(
+        world,
+        Effect.gen(function* () {
+          const refused = failure(yield* delegateIn(world));
+          assert.strictEqual(refused?.code, "slots_full");
+          assert.include(
+            refused?.message,
+            `here: slots_full ${PlacementEnforce.SPILL_NONE_PREFIX}`,
+          );
+          assert.include(refused?.message, `Second box (${box2Id}) refused it (slots_full:`);
+          assert.include(refused?.message, `Build box (${boxId}): H8 The machine's CPU is at 95 %`);
+          assert.deepStrictEqual(world.sent, [box2Id]);
+          // Nothing started anywhere: a retry tries here first again.
+          assert.strictEqual(yield* storedPick(), hereId);
+          assert.strictEqual(success(yield* delegateIn(world)), undefined);
+          assert.strictEqual(world.ranHere, 2);
         }),
       );
     });
