@@ -4,7 +4,6 @@
  * the groups fixed as each query opens. A profile that cannot be applied refuses the turn instead
  * of starting it with every tool: the owner chose refusing over warning.
  */
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   BUILTIN_TOOL_NAMES,
   type HookCallback,
@@ -29,7 +28,6 @@ import {
 import { isDelegatedTaskThread } from "@t3tools/provider-core/server/IdAllocator";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -37,7 +35,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
-import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { projectionStoreOn } from "./storeOnSql.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import {
@@ -792,13 +790,7 @@ const makeLineageReadsWith = Effect.fnUntraced(function* (override?: FindThread)
         : "MCP profiles: no thread store here, so a thread with a parent is refused: its parent cannot be read",
     );
   }
-  const store = Option.isSome(sql)
-    ? yield* ProjectionStore.ProjectionStoreV2.pipe(
-        // Upstream's store layer needs a Digest; this read builds its own store.
-        Effect.provide(ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest))),
-        Effect.provideService(SqlClient.SqlClient, sql.value),
-      )
-    : undefined;
+  const store = Option.isSome(sql) ? yield* projectionStoreOn(sql.value) : undefined;
   // A parent that cannot be read refuses the thread, as a missing one does.
   const findThread: FindThread | undefined =
     override ??
