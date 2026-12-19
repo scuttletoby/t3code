@@ -1604,6 +1604,47 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(hq.waits(self.host.state, 1, self.clock.now())[0]['gaveUp'], 2)
 
 
+class WaitSignal(unittest.TestCase):
+    """skyrpg #2647: a heavy stopped past the end of a signal wait (a cgroup freeze and thaw, SIGSTOP and SIGCONT)
+    got a siginfo of uninitialised memory from CPython 3.12 sigtimedwait (si_signo 2088548239), and its next wait
+    for that "signal" died with "signal number out of range". Both copies of wait_signal (bin/heavy, the queue) are
+    stopped past their deadline in a real child: a timeout (None), while a real signal still comes through."""
+
+    def wait_in_child(self, fn, timeout, act):
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(r)
+                signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+                os.write(w, b'r')
+                info = fn([signal.SIGUSR1], timeout)
+                os.write(w, repr(None if info is None else info.si_signo).encode())
+            finally:
+                os._exit(0)
+        os.close(w)
+        try:
+            self.assertEqual(os.read(r, 1), b'r')
+            time.sleep(0.2)
+            act(pid)
+            os.waitpid(pid, 0)
+            return os.read(r, 100).decode()
+        finally:
+            os.close(r)
+
+    def test_a_stop_past_the_deadline_is_a_timeout_and_a_signal_still_comes(self):
+        def freeze(pid):
+            os.kill(pid, signal.SIGSTOP)
+            time.sleep(1.5)
+            os.kill(pid, signal.SIGCONT)
+        copies = (('heavy', load_module('heavy_bin_wait', HEAVY)), ('queue', load_module('heavy_q_wait', QUEUE)))
+        for name, mod in copies:
+            with self.subTest(copy=name):
+                self.assertEqual(self.wait_in_child(mod.wait_signal, 1.0, freeze), 'None')
+                self.assertEqual(self.wait_in_child(mod.wait_signal, 10.0, lambda pid: os.kill(pid, signal.SIGUSR1)),
+                                 str(int(signal.SIGUSR1)))
+
+
 class CommandLine(unittest.TestCase):
     def setUp(self):
         self.heavy = load_module('heavy_bin', HEAVY)

@@ -206,6 +206,17 @@ class Stopped(Exception):
         self.sig = sig
 
 
+def wait_signal(wanted, timeout=None):
+    """The siginfo of one of the blocked signals `wanted` that came within `timeout` seconds (None: no limit), else
+    None. CPython 3.12 sigtimedwait hands back a siginfo of uninitialised memory when an EINTR (the process stopped
+    and continued: SIGSTOP/SIGCONT, a cgroup freeze and thaw) ends the wait after its deadline; such a siginfo names
+    no wanted signal, and it is a timeout. One rule with bin/heavy wait_signal (plain heavy loads no kit module, so
+    that copy stays); tests/queue.test.py WaitSignal stops and continues both."""
+    wanted = list(wanted)
+    info = signal.sigwaitinfo(wanted) if timeout is None else signal.sigtimedwait(wanted, max(0.0, timeout))
+    return info if info is not None and info.si_signo in wanted else None
+
+
 def say(msg):
     try:
         sys.stderr.write(f'heavy: {msg}\n')
@@ -441,16 +452,16 @@ class Queue:
             (self.sleep or time.sleep)(seconds)
             return
         if self.sleep is None:
-            info = signal.sigtimedwait(self.sigs, seconds)
+            info = wait_signal(self.sigs, seconds)
         else:                       # tests: a fake clock, then a look at what is pending
             self.sleep(seconds)
-            info = signal.sigtimedwait(self.sigs, 0)
+            info = wait_signal(self.sigs, 0)
         if info is not None:
             raise Stopped(info.si_signo)
 
     def stop_pending(self):
         if self.sigs:
-            info = signal.sigtimedwait(self.sigs, 0)
+            info = wait_signal(self.sigs, 0)
             if info is not None:
                 raise Stopped(info.si_signo)
 
@@ -1053,10 +1064,10 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
             stuck.check(waited, f'waiting for capacity for {_dur(waited)}, not free yet: {why}')
             seconds = max(0.0, min(poll_s, limit - waited + 0.01))
             if sleep is None:
-                info = signal.sigtimedwait(sigs, seconds) if sigs else time.sleep(seconds)
+                info = wait_signal(sigs, seconds) if sigs else time.sleep(seconds)
             else:                       # tests: a fake clock, then a look at what is pending
                 sleep(seconds)
-                info = signal.sigtimedwait(sigs, 0) if sigs else None
+                info = wait_signal(sigs, 0) if sigs else None
             if info is not None:
                 raise Stopped(info.si_signo)
     finally:
@@ -1068,7 +1079,7 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
 def stopped_already():
     """Raise Stopped for an INT/TERM/HUP that is pending (blocked, as enter(keep_blocked=True) leaves them)."""
     sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
-    info = signal.sigtimedwait(sigs, 0) if sigs else None
+    info = wait_signal(sigs, 0) if sigs else None
     if info is not None:
         raise Stopped(info.si_signo)
 

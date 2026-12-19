@@ -775,6 +775,17 @@ class ScopeGuard:
             self.w = None
 
 
+def wait_signal(wanted, timeout=None):
+    """The siginfo of one of the blocked signals `wanted` that came within `timeout` seconds (None: no limit), else
+    None. CPython 3.12 sigtimedwait hands back a siginfo of uninitialised memory when an EINTR (the process stopped
+    and continued: SIGSTOP/SIGCONT, a cgroup freeze and thaw) ends the wait after its deadline; such a siginfo names
+    no wanted signal, and it is a timeout. One rule with lib/heavy_queue.py wait_signal (plain heavy loads no kit
+    module, so this copy stays); tests/queue.test.py WaitSignal stops and continues both."""
+    wanted = list(wanted)
+    info = signal.sigwaitinfo(wanted) if timeout is None else signal.sigtimedwait(wanted, max(0.0, timeout))
+    return info if info is not None and info.si_signo in wanted else None
+
+
 def load_prctl():
     try:   # loaded before a fork: the child only calls it
         import ctypes
@@ -813,7 +824,7 @@ class GroupProbe:
                     prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
                     prctl(PR_SET_NAME, PROBE_NAME, 0, 0, 0)
                 while os.read(r_cmd, 1):                      # 'd': drain; end of file: heavy is done
-                    while signal.sigtimedwait(signals, 0) is not None:
+                    while wait_signal(signals, 0) is not None:
                         pass
                     os.write(w_ack, b'k')
             finally:
@@ -1169,19 +1180,18 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         wanted = watch + forward + [signal.SIGCHLD]
         if sampler is not None:         # a queued job: look at its memory every few seconds for its peak
             wait = sampler.interval if deadline is None else min(sampler.interval, deadline - time.monotonic())
-            info = signal.sigtimedwait(wanted, max(0.0, wait))
+            info = wait_signal(wanted, wait)
             if info is None:
                 sampler.sample()
         else:
-            info = (signal.sigwaitinfo(wanted) if deadline is None
-                    else signal.sigtimedwait(wanted, max(0.0, deadline - time.monotonic())))
+            info = wait_signal(wanted, None if deadline is None else deadline - time.monotonic())
         if info is None or info.si_signo == signal.SIGCHLD:
             continue
         sig = info.si_signo
         # A sender that signals heavy and then the whole group (timeout(1)) has done both after this moment; the
         # same signal again now is the same event, not a second signal.
         time.sleep(0.05)
-        while signal.sigtimedwait([sig], 0) is not None:
+        while wait_signal([sig], 0) is not None:
             pass
         group = probe.got(sig) and same_group(child.pid)    # the command got this one itself
         probe.drain()
