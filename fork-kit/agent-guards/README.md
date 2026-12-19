@@ -29,32 +29,42 @@ usage is read at the moment of the start ([`common/usage_reserve.py`](../common/
   "reserve": {
     "usedPercentByAccount": { "<account>": 60 },
     "windows": ["seven_day"],
-    "importantKinds": {
-      "open-pr": { "about": "finishes or reviews an open PR", "evidence": "(#|/pull/)\\d+" }
-    },
+    "importantKinds": { "hotfix": { "about": "a hotfix release", "evidence": "#\\d+" } },
     "readOnlyAgentTypes": ["Explore", "Plan", "claude-code-guide", "web-fetch"],
     "minReasonChars": 10,
+    "staleMarginPoints": 10,
     "log": "~/.local/state/usage-guard/reserve.jsonl"
   }
 }
 ```
 
-Only `usedPercentByAccount` is needed; the rest show the defaults (the built-in kinds are `red-main`, `deploy`,
-`security`, `data-loss`, `open-pr` and `read-only`). A start says it is important with one line in its prompt (any
-text field of the tool input): `[important:<kind>] <reason>`. The guard checks it: the kind must be configured, the
-reason long enough, and it must match the kind's `evidence` pattern (`open-pr` must name the PR). A native `Agent` of a
-read-only subagent type counts as `read-only` by its type. Each decision in reserve mode (allowed or refused) is one
-JSON line in `log`, so marked starts can be audited afterwards.
+Only `usedPercentByAccount` is needed; the rest show the defaults, except `importantKinds`, which adds to the built-in
+kinds (`red-main` and `deploy` must name a run, commit or issue; `security`; `data-loss`; `open-pr` must name the PR
+as `PR #n`); a kind set to `null` is removed. Other keys are refused. Reserve mode is global: any listed account in
+reserve slows every start on the machine, so list only accounts whose usage the machine reads.
+
+A start says it is important with one line in its prompt (any text field of the tool input):
+`[important:<kind>] <reason>`. The guard checks it: the kind must be configured, the reason long enough, and it must
+match the kind's `evidence` pattern. Read-only work is never declared, only shown by its shape: a native `Agent` of a
+read-only subagent type, or an MCP start with `outsideInput: true` (read-only host tools) or
+`interactionMode: "plan"`. `create_threads` starts only when every thread is important. Each decision in reserve mode
+is one JSON line in `log`, so marked starts can be audited afterwards.
+
+Roll-out order: install the kit (so `/usr/local/bin/usage-guard` exists) before adding `Agent|Task` to the matcher;
+the hook refuses every call when its command is missing.
 
 The state question, safe side for each:
 
-- **Missing, empty or corrupt reading, no weekly window, a reading older than `maxAgeMinutes` that is below the
-  line, a bad `reserve` config:** reserve mode with the usage unknown. Important work still starts and the rest
-  waits, so the guard never blocks everything and never lets everything through. (The MCP tools keep refusing a
-  missing or old reading as before, important or not.)
-- **An old reading at or above the line:** still reserve mode, because usage only grows inside a window.
-- **The window resets:** a window whose `resetsAt` has passed no longer counts, so reserve mode ends by itself. With
-  no fresh reading after that, the usage is unknown, as above.
+- **Missing, empty or corrupt reading, no weekly window, no `checkedAt`, a bad `reserve` config, a fault in the
+  code:** reserve mode with the usage unknown. Important work still starts and the rest waits, so the guard never
+  blocks everything and never lets everything through. A crash of the hook refuses the start (exit 2), it never lets
+  it through. (The MCP tools keep refusing a missing or old reading as before, important or not.)
+- **A reading older than `maxAgeMinutes`:** at or above the line it is still reserve mode, because usage only grows
+  inside a window. Below the line it still counts while it is at least `staleMarginPoints` below; closer than that
+  the usage is unknown, as above. (Measured on one machine, 30 days to 12-19: the Claude reading was old 4 times,
+  each time with the account at 97-100% used.)
+- **The window resets:** a window whose `resetsAt` has passed counts as a new week at 0% used, so reserve mode ends
+  by itself, also with no fresh reading.
 - **Runs again or stops half-way:** the guard keeps no state. The same reading and input give the same answer, and
   the log is one `O_APPEND` write that never changes the decision. With no guard config at all the native `Agent` tool
   is not guarded, as before; a config that cannot be read counts as reserve mode with the usage unknown.

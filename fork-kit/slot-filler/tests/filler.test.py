@@ -997,25 +997,37 @@ class Usage(Base):
         week = lambda used, resets: [{'id': 'seven_day', 'usedPercent': used, 'resetsAt': resets}]  # noqa: E731
         self.meter('claudeAgent', 0, windows=week(62, '2026-11-21T12:10:00Z'))
         self.item('plain', machines=['local'], priority=9)
-        self.item('red', machines=['local'], important={'kind': 'red-main', 'reason': 'main CI red since run 77'})
-        self.w.prs = {42: green()}
+        self.item('red', machines=['local'],
+                  important={'kind': 'red-main', 'reason': 'main CI red since run 12345678'})
+        self.w.prs = {42: green(), 43: {'state': 'MERGED', 'headRefOid': HEAD}}
         self.item('fix', kind='lens', machines=['local'], pr=42)    # a review of its open PR
+        self.item('done', kind='lens', machines=['local'], pr=43)   # its PR is merged: not important
         self.item('nice', machines=['local'], important={'kind': 'nice', 'reason': 'would be nice to have'})
         self.run_filler()
         self.assertEqual(self.started_ids(), ['fix', 'red'])
-        self.assertTrue(os.path.exists(os.path.join(self.q, 'plain.json')))     # kept, not dropped
+        for kept in ('plain', 'done', 'nice'):                       # kept, not dropped
+            self.assertTrue(os.path.exists(os.path.join(self.q, kept + '.json')), kept)
         line = [l for l in self.log_lines() if 'waiting plain' in l][0]
         self.assertIn('reserve mode: claudeAgent at 38% left; only important items start', line)
         self.assertTrue(any('waiting nice' in l and 'kind nice is not one of' in l for l in self.log_lines()))
+        self.assertTrue(any('waiting done' in l and 'PR #43 is merged' in l for l in self.log_lines()))
         with open(log) as f:
             self.assertEqual(sorted(json.loads(x)['item'] for x in f), ['fix', 'red'])
         self.run_filler()                                           # runs again: nothing new starts
         self.assertEqual(self.started_ids(), ['fix', 'red'])
-        self.meter('claudeAgent', 0, windows=week(50, '2026-11-21T12:10:00Z'), age_min=200)
-        self.run_filler()                                           # an old reading under the line: unknown
-        self.assertEqual(self.started_ids(), ['fix', 'red'])
+        # a reserve config that cannot be trusted: usage unknown, an important item still starts, the rest wait
+        self.cfg['usage']['reserve'] = {'usedPercentByAccount': {'claudeAgent': 60}, 'log': log, 'bogus': 1}
+        self.item('red2', machines=['local'],
+                  important={'kind': 'deploy', 'reason': 'live service down, see issue #77'})
+        self.meter('claudeAgent', 0, windows=week(10, '2026-11-21T12:10:00Z'))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix', 'red', 'red2'])
+        self.assertTrue(any('waiting plain' in l and 'usage unknown (reserve has unknown key bogus' in l
+                            for l in self.log_lines()))
+        self.cfg['usage']['reserve'] = {'usedPercentByAccount': {'claudeAgent': 60}, 'log': log}
         self.meter('claudeAgent', 0, windows=week(62, '2026-11-21T12:10:00Z'))
         self.w.now = lambda: NOW + datetime.timedelta(minutes=20)  # the week reset: reserve ends by itself
+        self.cfg['machines']['local'].update(maxAgents=4, maxWriters=3)   # one slot more than the three running
         self.run_filler()
         self.assertIn('plain', self.started_ids())
         self.assertNotIn('nice', self.started_ids())                # its slot went to plain (priority 9)
@@ -2803,7 +2815,7 @@ class AddItem(Base):
 
     def test_the_item_fields_the_timer_takes_are_known_to_add(self):
         it = self.spec('w2', parentThreadId='thread-sub', excludeFamilies=['openai'], soleReviewer=True,
-                       needs=['workflowPush'])
+                       needs=['workflowPush'], important={'kind': 'red-main', 'reason': 'main red since run 12345678'})
         rc, out, err = self.add(it)
         self.assertEqual((rc, err), (0, ''))
         self.assertEqual(sf.read_json(os.path.join(self.q, 'w2.json')), it)
@@ -2827,6 +2839,8 @@ class AddItem(Base):
             (self.spec('e1', effort=''), '"effort" must be a non-empty string'),
             (self.spec('e2', model=5), '"model" must be a string'),
             (self.spec('i1', isolation='own'), '"isolation" must be "shared" or "worktree"'),
+            (self.spec('p1', important={'kind': 'nice', 'reason': 'it would be nice'}), 'kind nice is not one of'),
+            (self.spec('p2', important='red-main'), '"important" must be {"kind"'),
         )
         for it, why in cases:
             with self.subTest(why=why):

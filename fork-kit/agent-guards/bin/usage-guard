@@ -35,6 +35,8 @@ def main():
     if not native and not any(tool.endswith(t) for t in MCP_TOOLS):
         return
     inp = ev.get("tool_input") or {}
+    if not isinstance(inp, dict):
+        refuse("the tool input is not an object: start refused")
     now = datetime.datetime.now(datetime.timezone.utc)
     try:
         cfg = json.load(open(CFG))
@@ -46,11 +48,11 @@ def main():
         refuse(f"config {CFG} unreadable (missing): start refused")
     except Exception as e:
         if native:   # reserve mode with the usage unknown: important work still starts
-            reserve_gate(None, ev, tool, inp, now, unreadable=f"config {CFG} unreadable ({e})")
+            reserve_gate(None, ev, tool, [inp], now, unreadable=f"config {CFG} unreadable ({e})")
             return
         refuse(f"config {CFG} unreadable ({e}): start refused")
     if native:
-        reserve_gate(cfg, ev, tool, inp, now)
+        reserve_gate(cfg, ev, tool, [inp], now)
         return
     targets = []
     if tool.endswith("create_threads"):
@@ -59,14 +61,15 @@ def main():
     else:
         targets.append(inp)
     for t in targets:
+        if not isinstance(t, dict):
+            refuse("each thread must be an object: start refused")
         check(cfg, t)
-    for t in targets:
-        reserve_gate(cfg, ev, tool, t, now)
+    reserve_gate(cfg, ev, tool, targets, now)
 
 
-def reserve_gate(cfg, ev, tool, inp, now, unreadable=None):
-    """Usage reserve mode: a start that is not important is refused; each decision is logged. Stateless: the same
-    reading and input give the same answer on every run."""
+def reserve_gate(cfg, ev, tool, targets, now, unreadable=None):
+    """Usage reserve mode: a call with any start that is not important is refused whole; each start's decision is
+    logged. Stateless: the same reading and input give the same answer on every run."""
     if unreadable:
         st, r = {"on": True, "account": "usage-guard config", "left": None, "why": unreadable}, None
     else:
@@ -74,16 +77,22 @@ def reserve_gate(cfg, ev, tool, inp, now, unreadable=None):
         if not st or not st["on"]:
             return
         r = usage_reserve.config(cfg)[0]
-    if not isinstance(inp, dict):
-        inp = {}
-    agent_type = inp.get("subagent_type") if tool in AGENT_TOOLS else None
-    kind, reason = usage_reserve.declared(r, usage_reserve.strings(inp), agent_type)
-    title = inp.get("description") or inp.get("title") or ""
-    usage_reserve.log(r, {"tool": tool, "account": st["account"], "left": st["left"], "unknown": st["why"],
-                          "started": bool(kind), "kind": kind, "reason": str(reason)[:300],
-                          "title": str(title)[:120], "session": ev.get("session_id"), "cwd": ev.get("cwd")}, now)
-    if not kind:
-        refuse(usage_reserve.refusal(st, r, reason))
+    native = tool in AGENT_TOOLS
+    decided = []
+    for inp in targets:
+        inp = inp if isinstance(inp, dict) else {}
+        shape = (usage_reserve.read_only_agent(r, inp.get("subagent_type")) if native
+                 else usage_reserve.read_only_start(inp))
+        decided.append((inp, *usage_reserve.declared(r, usage_reserve.strings(inp), shape)))
+    started = all(kind for _, kind, _ in decided)
+    for inp, kind, reason in decided:
+        title = inp.get("description") or inp.get("title") or ""
+        usage_reserve.log(r, {"tool": tool, "account": st["account"], "left": st["left"], "unknown": st["why"],
+                              "started": started, "kind": kind, "reason": str(reason)[:300],
+                              "title": str(title)[:120], "session": ev.get("session_id"), "cwd": ev.get("cwd")}, now)
+    for _, kind, reason in decided:
+        if not kind:
+            refuse(usage_reserve.refusal(st, r, reason))
 
 
 def target_of(inp):
@@ -186,4 +195,9 @@ def check(cfg, inp):
         refuse(f"usage data for {acct} is {age:.0f} min old (limit {cfg.get('maxAgeMinutes', 45)}): refresh it in T3 (provider status) before starting")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - a crashed hook (exit 1) would let the start through: refuse it
+        refuse(f"internal error ({type(e).__name__}: {e}): start refused")

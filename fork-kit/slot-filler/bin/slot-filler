@@ -1766,6 +1766,7 @@ class Filler:
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
         self.reserve = False    # usage reserve mode, read once per pass (reserve_state)
         self.reserve_ok = {}    # item id -> (kind, reason): important in reserve mode, logged when it starts
+        self.reserve_cfg = None   # the guard config's checked `reserve` object, read with self.reserve
         self.antigravity_usage = {}   # (machine, instance, model) -> usage answer, read once per pass
         self.ledger_path = os.path.join(self.state, LEDGER_FILE)
         self.model_tiers, self.tier_errors, self.model_tiers_error = parse_model_tiers(cfg.get('modelTiers'))
@@ -5059,40 +5060,48 @@ class Filler:
             if u is None:
                 self.reserve = {'on': True, 'account': 'usage config', 'left': None,
                                 'why': f'{self.cfg["usage"].get("guardConfig")} unreadable'}
+                self.reserve_cfg = None
             else:
-                self.reserve = usage_reserve.state(u, self.w.now())
+                self.reserve = usage_reserve.state(u, self.w.now())     # never raises
+                self.reserve_cfg = usage_reserve.config(u)[0] if self.reserve else None
         return self.reserve
 
     def reserve_why(self, it):
         """None when the item may start as far as reserve mode goes, else why it waits (it stays queued). Important:
-        an `important` object {kind, reason} that passes the guard's checks, or an item that names its open pull
-        request (`pr`: lens, fix round, rebase) while `open-pr` is a kind. Each start in reserve mode is logged."""
+        an `important` object {kind, reason} that passes the guard's checks, or an item that names its pull request
+        (`pr`: lens, fix round, rebase) while that PR is open and `open-pr` is a kind. Each start in reserve mode is
+        logged."""
         st = self.reserve_state()
         if not st or not st['on']:
             return None
-        u = self.usage_cfg()
-        r = usage_reserve.config(u)[0] if u is not None else None
         imp = it.get('important')
         texts = []
         if isinstance(imp, dict) and isinstance(imp.get('kind'), str) and isinstance(imp.get('reason'), str):
             texts.append(f'[important:{imp["kind"]}] {imp["reason"]}')
-        pr = it.get('pr')
-        if type(pr) is int and pr > 0:
-            texts.append(f'[important:open-pr] works on its open PR #{pr}')
-        kind, reason = usage_reserve.declared(r, texts)
+        pr, pr_why = it.get('pr'), None
+        if pr_number_ok(pr):
+            try:
+                p = self.pr(pr, self.item_repo(it))
+                if p['state'] == 'OPEN':
+                    texts.append(f'[important:open-pr] works on its open PR #{pr}')
+                else:
+                    pr_why = f'PR #{pr} is {str(p["state"]).lower()}'
+            except Exception as e:  # noqa: BLE001 - GitHub unreadable: not known to be open
+                pr_why = f'PR #{pr} state unknown ({type(e).__name__})'
+        kind, reason = usage_reserve.declared(self.reserve_cfg, texts)
         if kind:
             self.reserve_ok[it['id']] = (kind, reason)
             return None
-        return (f'{usage_reserve.headline(st)}; only important items start (an "important" {{kind, reason}}); it '
-                'starts after the weekly reset' + (f' ({reason})' if imp is not None else ''))
+        why = '; '.join(w for w in (pr_why, reason if imp is not None else None) if w)
+        return (f'{usage_reserve.headline(st)}; only important items start (an "important" {{kind, reason}}, or an '
+                'open "pr"); it starts after the weekly reset' + (f' ({why})' if why else ''))
 
     def reserve_started(self, it):
         """Logs an important item that started in reserve mode (the guard's log, one line per start)."""
         got = self.reserve_ok.get(it['id'])
         st = self.reserve_state()
         if got and st and st['on']:
-            u = self.usage_cfg()
-            usage_reserve.log(usage_reserve.config(u)[0] if u is not None else None,
+            usage_reserve.log(self.reserve_cfg,
                               {'tool': 'slot-filler', 'account': st['account'], 'left': st['left'],
                                'unknown': st['why'], 'started': True, 'kind': got[0], 'reason': got[1][:300],
                                'title': str(it.get('title') or '')[:120], 'item': it['id']}, self.w.now())
@@ -7425,7 +7434,7 @@ ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, a
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
 ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
               'isolation', 'capacityMb', 'pr', 'prs', 'issue', 'area', 'lens', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
-              'otherReviewerFamily', 'soleReviewer', 'round') + PARENT_KEYS
+              'otherReviewerFamily', 'soleReviewer', 'round', 'important') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
 # cannot tell these from the item's, so same_started does not compare them (account: only that it is one of the item's).
 START_PICKS = ('account', 'provider', 'model', 'effort')
@@ -7478,6 +7487,15 @@ def add_problem(f, it, backlog):
                 'other work use a new id')
     if 'issue' in it and not pr_number_ok(it['issue']):
         return '"issue" must be a whole number above 0'
+    if 'important' in it:
+        imp, u = it['important'], f.usage_cfg()
+        r, bad = usage_reserve.config(u) if u is not None else (None, None)
+        if not (isinstance(imp, dict) and set(imp) == {'kind', 'reason'}
+                and isinstance(imp['kind'], str) and isinstance(imp['reason'], str)):
+            return '"important" must be {"kind": <kind>, "reason": <text>} (usage reserve mode)'
+        kind, why = usage_reserve.declared(r if not bad else None, [f'[important:{imp["kind"]}] {imp["reason"]}'])
+        if not kind:
+            return f'"important" is not counted: {why}'
     if it.get('area') and f.cfg.get('areas') and it['area'] not in f.cfg['areas']:
         return f'"area" {it["area"]} is not in the config\'s "areas" ({", ".join(f.cfg["areas"])})'
     if os.path.exists(os.path.join(f.held_dir, name)):

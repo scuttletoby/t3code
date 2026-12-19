@@ -643,14 +643,17 @@ The usage guard's `reserve` config ([agent-guards](../agent-guards/README.md#usa
 `usage.guardConfig`, or `usage.reserve` here) applies to the queue as well. While a configured account's weekly window
 is at or above its reserve line, an item starts only when it is important:
 
-- `"important": {"kind": "red-main", "reason": "main CI red since run 123"}`, checked like the guard's
-  `[important:<kind>] <reason>` line (a configured kind, a long enough reason, the kind's evidence); or
-- it names its open pull request (`pr`: lenses, fix rounds, rebases) while `open-pr` is a kind.
+- `"important": {"kind": "red-main", "reason": "main CI red since run 12345678"}`, checked like the guard's
+  `[important:<kind>] <reason>` line (a configured kind, a long enough reason, the kind's evidence); `add` refuses
+  one that would not count; or
+- it names its pull request (`pr`: lenses, fix rounds, rebases), GitHub says that PR is open, and `open-pr` is a
+  kind.
 
 Every other item stays in the queue or backlog, logged once as `waiting <id>: reserve mode: <account> at X% left; ...;
 kept`. It counts as waiting work, so there is no idle alarm, and its issues are not claimed. It starts on the first run
-after the window resets. The reading is taken once per run. A missing or old reading counts as reserve mode with the
-usage unknown, as in the guard, and so does a guard config that cannot be read. An important item that starts in
+after the window resets. The reading is taken once per run and judged as in the guard (a missing or corrupt reading,
+or an old one close to the line, counts as reserve mode with the usage unknown), and so does a guard config that
+cannot be read. An important item that starts in
 reserve mode is logged in the guard's reserve log (`"tool": "slot-filler"`). A start already in flight (its marker)
 is finished, not held.
 
