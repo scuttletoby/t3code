@@ -109,7 +109,11 @@ import { UsageProviderSettings } from "./UsageProviderSettings";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
-import { readCodexSetupMode } from "./CodexSetupSection.logic";
+import {
+  codexSignInHome,
+  codexSignInSharedWith,
+  readCodexSetupMode,
+} from "./CodexSetupSection.logic";
 import { getProviderReinstallCommand } from "./providerStatus";
 import { providerClients } from "./providerDriverMeta";
 import { useSearchableSetting } from "./settingsSearch";
@@ -995,7 +999,18 @@ export function EnvironmentProviderSettings({
   const favorites = settings.favorites.length > 0 ? settings.favorites : NO_FAVORITES;
 
   const representativeProjectId = projectIds[0];
+  // Fork: enabled Codex providers that sign in to one auth.json switch accounts together.
+  const codexSignInHomes = serverProviders.map((provider) => ({
+    instanceId: provider.instanceId,
+    name: provider.displayName ?? provider.instanceId,
+    home: codexSignInHome(
+      provider,
+      readCodexSetupMode(settings.providerInstances?.[provider.instanceId]?.config),
+    ),
+  }));
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
+    const ownSignInHome =
+      codexSignInHomes.find((entry) => entry.instanceId === row.instanceId)?.home ?? null;
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
     return (
@@ -1034,6 +1049,7 @@ export function EnvironmentProviderSettings({
         modelPreferences={settings.providerModelPreferences?.[row.instanceId]}
         favorites={favorites}
         actions={actions}
+        sharedSignInWith={codexSignInSharedWith(ownSignInHome, row.instanceId, codexSignInHomes)}
       />
     );
   };
@@ -1319,6 +1335,7 @@ function ProviderInstanceRow({
   modelPreferences,
   favorites,
   actions,
+  sharedSignInWith,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
@@ -1341,6 +1358,7 @@ function ProviderInstanceRow({
     | undefined;
   readonly favorites: UnifiedSettings["favorites"];
   readonly actions: ProviderInstanceRowActions;
+  readonly sharedSignInWith: ReadonlyArray<string>;
 }) {
   const gt = useGT();
   const allProjects = useProjects();
@@ -1395,6 +1413,7 @@ function ProviderInstanceRow({
       instance={instance}
       driverOption={driverOption}
       liveProvider={liveProvider}
+      sharedSignInWith={sharedSignInWith}
       mode={mode}
       selected={selected}
       onSelect={mode === "list" ? () => actions.selectInstance(instanceId) : undefined}

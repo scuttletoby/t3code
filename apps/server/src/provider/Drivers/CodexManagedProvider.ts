@@ -40,6 +40,18 @@ import {
 import { codexContinuationIdentity } from "./CodexHomeLayout.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { HttpClient } from "effect/http";
+
+/**
+ * Fork: name the real reason a managed Codex check failed (for example a shadow home that
+ * Windows refused to link), instead of a bare "could not check".
+ */
+export function codexCheckFailureMessage(cause: unknown): string {
+  const reason = cause instanceof Error ? cause.message.trim() : "";
+  if (!reason) return "Could not check Codex right now. Retry, or reconnect in provider settings.";
+  const shown = reason.length > 300 ? `${reason.slice(0, 297)}...` : reason;
+  return `Could not check Codex right now: ${shown} Retry, or reconnect in provider settings.`;
+}
+
 const DRIVER = ProviderDriverKind.make("codex");
 const INSTALLING_PHASES: ReadonlySet<ProviderInstallState["phase"]> = new Set([
   "downloading",
@@ -263,7 +275,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             : {}),
         }),
       ),
-      Effect.catch(() =>
+      Effect.catch((cause) =>
         runtime.auth.read.pipe(
           Effect.orElseSucceed(() => Option.none()),
           Effect.map((current) => ({
@@ -288,7 +300,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             ...(Option.isSome(current) && current.value.scopes.includes("chatgpt.tokens.use.direct")
               ? { usageLimits }
               : {}),
-            message: "Could not check Codex right now. Retry, or reconnect in provider settings.",
+            message: codexCheckFailureMessage(cause),
           })),
         ),
       ),

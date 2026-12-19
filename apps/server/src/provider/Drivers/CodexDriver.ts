@@ -272,6 +272,12 @@ export const CodexDriver: ProviderDriver<
         canAuthenticate: true,
         canInstall: ["", "codex"].includes(config.binaryPath.trim()),
       },
+      // Fork: as managed accounts do, so settings can warn when two instances share one auth.json.
+      runtimePaths: {
+        homePath: homeLayout.sharedHomePath,
+        shadowHomePath:
+          homeLayout.mode === "authOverlay" ? (homeLayout.effectiveHomePath ?? null) : null,
+      },
     });
     const effectiveConfig = {
       ...config,
