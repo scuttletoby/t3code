@@ -194,7 +194,8 @@ its scope as a job).
   a reason to wait, and asks no memory on top). Swap is a machine-wide state, so with low swap the machine's level
   counts, not only the slice's pressure, also with `capacityCheck` false; low swap with no level (heavy facts did
   not answer), or a meminfo without a SwapFree or MemAvailable figure, waits (a wrong admit is the worst outcome).
-  Skipped on a machine without swap. budget
+  Only a job that would start asks the level (one `heavy facts` run under the queue lock), never every waiter on
+  each look. Skipped on a machine without swap. budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
   that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
   the part of its reservation its scope has not used yet (so a job that has not grown yet still holds its room, and
@@ -858,8 +859,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   cache (a note). The folder is opened once without following a link, and every cache and hold file is reached
   through that open folder, so one swapped for a link after its check is never followed. Pressure levels carry from it (at most
   5 minutes old) so calm must last before a level drops, and a level goes up from "ok" to "elevated" only on a
-  second elevated reading at least 10 s after the first (`elevatedConfirmSeconds`; a cached reading or a burst of
-  calls is the same sample; unreadable and severe still go up at once). Without a cache folder, with a cache file that is there
+  second elevated reading at least 25 s after the first (`elevatedConfirmSeconds`; any reading closer to the first,
+  a cached one or a burst of calls, is the same sample; unreadable and severe still go up at once). Without a cache folder, with a cache file that is there
   but cannot be used (broken, from the future, other settings in `$HEAVY_FACTS_CACHE`), or with no file of its own
   yet but another cache file of this user's written in the last 5 minutes beside it (another version, as once after
   an update, or other settings), nothing carries, so the call starts "elevated" (only the rule's floors admit; never

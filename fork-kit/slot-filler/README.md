@@ -733,7 +733,7 @@ comes after about three minutes instead of 45 seconds.
       "capacity": {
         "writer": { "command": ["t3-capacity", "3072"] },
         "default": {
-          "command": ["t3-capacity", "1024"],
+          "command": ["t3-capacity", "--long", "1024"],
           "free": { "availableMb": 1024, "swapfreeMb": 1024 }
         }
       }
