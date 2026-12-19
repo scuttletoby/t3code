@@ -25,6 +25,7 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as BackgroundCompactionService from "../../orchestration-v2/BackgroundCompactionService.ts";
 import * as IdleCompactionService from "../../orchestration-v2/IdleCompactionService.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
@@ -160,6 +161,7 @@ const compaction = (state: State, completions = 1) =>
       Layer.mock(ServerSettings.ServerSettingsService)({
         getSettings: Effect.sync(() => settingsOf(state)),
       }),
+      BackgroundCompactionService.layer,
     );
     // The wrapper reads the same settings through its own handle, so a test can fail only its read.
     const ownerSettings = Layer.mock(ServerSettings.ServerSettingsService)({

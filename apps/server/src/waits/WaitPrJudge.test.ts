@@ -126,6 +126,7 @@ const fakeHost = () => {
     });
   const services = Layer.mergeAll(
     Layer.mock(PullRequestService.PullRequestService)({
+      pollsChecks: () => false,
       detail: (ref) =>
         find(ref, "detail").pipe(
           Effect.map(
@@ -666,6 +667,7 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
     const host = fakeHost();
     let checksOf: ReadonlyArray<PullRequestCheck> = [];
     const mixed = Layer.mock(PullRequestService.PullRequestService)({
+      pollsChecks: () => false,
       detail: (ref) =>
         Effect.sync(
           () =>

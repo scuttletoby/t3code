@@ -76,6 +76,7 @@ const layerFixedPeerLink = (
           capabilities: box.capabilities,
         }),
       recordOutcome: () => Effect.void,
+      recordRevoked: () => Effect.void, // Fork: a link the peer revoked ends here too
       recordExpiry: () => Effect.void,
       ...overrides,
     }),

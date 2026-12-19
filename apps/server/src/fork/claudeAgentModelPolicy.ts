@@ -140,10 +140,15 @@ export function claudeConfigDirOfTranscript(
  * A SKILL.md's frontmatter as T3's skill list reads it (`parseSkillFrontmatter`, which repairs the
  * unquoted `: ` in a value that Claude Code accepts); `undefined` when it cannot be read.
  */
-function skillFrontmatter(text: string): Record<string, unknown> | undefined {
-  const read = parseSkillFrontmatter(text);
+function skillFrontmatter(
+  text: string,
+  parseYaml: typeof import("yaml").parse,
+): Record<string, unknown> | undefined {
+  // The skill list's own block match (ClaudeSkills.ts' FRONTMATTER_PATTERN); the parse is shared.
+  const block = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
   // Something that looks like frontmatter but is not read as such here may be read by Claude Code.
-  if (read.kind === "missing") return /^\uFEFF?\s*---/.test(text) ? undefined : {};
+  if (block === null) return /^\uFEFF?\s*---/.test(text) ? undefined : {};
+  const read = parseSkillFrontmatter(block[1] ?? "", parseYaml);
   return read.kind === "parsed" && !Array.isArray(read.record) ? read.record : undefined;
 }
 
@@ -204,7 +209,10 @@ const readSkillCopy = Effect.fn("readSkillCopy")(function* (
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const text = yield* fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
-  const frontmatter = text === undefined ? undefined : skillFrontmatter(text);
+  const frontmatter =
+    text === undefined
+      ? undefined
+      : skillFrontmatter(text, (yield* Effect.promise(() => import("yaml"))).parse);
   if (frontmatter === undefined) return { kind: "unreadable" } satisfies SkillCopy;
   const { context, model, effort } = frontmatter;
   const named = (value: unknown) => value !== undefined && value !== null;

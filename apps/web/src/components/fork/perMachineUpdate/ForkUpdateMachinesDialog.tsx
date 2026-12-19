@@ -710,16 +710,17 @@ function ForkUpdateMachinesDialogContent({
       }
       const bridge = window.desktopBridge;
       if (bridge && desktopAction !== "none") {
-        let ready = desktopAction === "install";
-        if (desktopAction === "download") {
-          ready = await downloadLocalUpdate(bridge, { notifyDownloaded: false });
-        }
-        if (!ready) {
+        // The installer must stay on the version this download fetched (or the one already ready).
+        const ready =
+          desktopAction === "download"
+            ? await downloadLocalUpdate(bridge, { notifyDownloaded: false })
+            : localUpdateVersion;
+        if (ready === null) {
           ok = false;
           setLocalFailure("Could not download update.");
           return;
         }
-        const installed = await installLocalUpdate(bridge);
+        const installed = await installLocalUpdate(bridge, ready);
         if (!installed) {
           ok = false;
           setLocalFailure("Could not install update.");

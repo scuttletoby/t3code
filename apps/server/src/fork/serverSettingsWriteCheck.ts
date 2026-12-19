@@ -12,6 +12,7 @@ import {
 } from "@t3tools/shared/forkSettingsPatch";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -135,3 +136,12 @@ export const withCheck =
   ) =>
   (current: ServerSettings): Effect.Effect<ServerSettings, E | ServerSettingsError> =>
     update(current).pipe(Effect.tap((next) => check(current, next, settingsPath)));
+
+/**
+ * The top-level Duration values of test settings overrides, kept whole. Upstream's test settings
+ * deep-merge overrides into the defaults, and that merge spreads a Duration into a plain object
+ * that no longer decodes; upstream lifts its own Duration settings out first, and the fork's
+ * (headlessUsageRefreshInterval) comes back whole through this.
+ */
+export const wholeDurations = (overrides: object): Record<string, Duration.Duration> =>
+  Object.fromEntries(Object.entries(overrides).filter(([, value]) => Duration.isDuration(value)));

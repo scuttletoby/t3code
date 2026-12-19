@@ -37,6 +37,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../config.ts";
 import * as DelegatedTaskQuestionReactor from "../orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as BackgroundCompactionService from "../orchestration-v2/BackgroundCompactionService.ts";
 import * as IdleCompactionService from "../orchestration-v2/IdleCompactionService.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -1131,6 +1132,7 @@ const compaction = (
       Effect.provideService(Orchestrator.OrchestratorV2, slots.orchestrator),
       Effect.provide(
         Layer.mergeAll(
+          BackgroundCompactionService.layer,
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             findSettled: () => Effect.succeed(null),
           }),
