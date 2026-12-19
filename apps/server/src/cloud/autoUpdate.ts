@@ -26,6 +26,7 @@ import { HttpClient } from "effect/http";
 import packageJson from "../../package.json" with { type: "json" };
 import { resolveMirrorVersion, resolveNewestVersion } from "../cli/update.ts";
 import * as ServerConfig from "../config.ts";
+import { throughUpdateCommand } from "../golive/updateCommand.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror } from "../policy/managedUpdates.ts";
@@ -865,7 +866,10 @@ const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
   const settings = yield* ServerSettings.ServerSettingsService;
-  const selfUpdate = yield* ServerSelfUpdate;
+  // Fork: automatic updates too go to `updateCommand` when this home names one.
+  const selfUpdate = yield* ServerSelfUpdate.pipe(
+    Effect.flatMap((inner) => throughUpdateCommand(inner, "automatic")),
+  );
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const runner = yield* ProcessRunner.ProcessRunner;
   const fs = yield* FileSystem.FileSystem;

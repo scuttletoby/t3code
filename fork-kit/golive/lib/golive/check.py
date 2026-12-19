@@ -301,10 +301,47 @@ def _report(cfg, report, result, add):
     readable = report.get('ok') is True
     add('report: home readable', readable,
         'database and settings read cleanly' if readable else named or 'the report says it is not ok')
+    automatic, button, note = update_path(cfg, report)  # the target's report: the live build may not know the
+    if automatic is not None:                            # setting yet, so only automatic updates refuse here
+        add('updates through the kit', False, automatic)
+    result['info'] += [said for said in (button, note) if said is not None]
     db = report.get('database') if isinstance(report.get('database'), dict) else {}
     result['counts'] = db.get('counts')
     result['pendingMigrations'] = db.get('pendingMigrations')
     result['providers'] = providers_sum(report)  # switch's verify: the same after as before
+
+
+UPDATE_COMMAND = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin',
+                              't3-golive-update')
+
+
+def update_path(cfg, report):
+    """Who installs this home's updates (#1656), from a fork build's report on the home and the home's settings.json:
+    (automatic, button, note), each None or a sentence. T3 hands an in-app update (the button, a client's request,
+    automatic updates) to the fork setting updateCommand when it is set; on a golive-managed home that must be this
+    kit's bin/t3-golive-update, so every update is a switch. When it is not: `automatic` while automatic updates are
+    on; else `button` when the build knows updateCommand (its report has fork.settings.updateCommandSet), or `note`
+    when it does not (older than the setting): its button cannot be routed yet."""
+    fork = report.get('fork') if isinstance(report.get('fork'), dict) else {}
+    said = fork.get('settings') if isinstance(fork.get('settings'), dict) else {}
+    features = fork.get('features') if isinstance(fork.get('features'), dict) else {}
+    automatic = said.get('automaticUpdates') is True or features.get('automaticUpdates') == 'on'
+    try:
+        with open(os.path.join(cfg.home, 'userdata', 'settings.json'), encoding='utf-8') as f:
+            named = json.load(f).get('updateCommand')
+    except (OSError, ValueError, AttributeError):
+        named = None
+    if isinstance(named, str) and named.strip() and os.path.realpath(named.strip()) == UPDATE_COMMAND:
+        return None, None, None
+    now = f'updateCommand is {json.dumps(named.strip()) if isinstance(named, str) and named.strip() else "not set"}'
+    set_it = f'set updateCommand (Settings, Updates, Advanced) to {UPDATE_COMMAND}'
+    if automatic:
+        return (f'automatic updates are on and {now}: T3 would install updates past the kit (no copy, rehearsal or '
+                f'way back); {set_it}, or switch automatic updates off'), None, None
+    if 'updateCommandSet' in said:
+        return None, f'{now}: the Update button installs past the kit (no copy, rehearsal or way back); {set_it}', None
+    return None, None, ('this build has no updateCommand setting: its Update button installs past the kit until a '
+                        'build that has it runs here (then set it to the kit\'s bin/t3-golive-update)')
 
 
 def features_answer(cfg, target_fork, server):
@@ -489,6 +526,12 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
+    sub.add_parser('update-request', help='what T3 runs for an in-app update (bin/t3-golive-update, the fork setting '
+                   'updateCommand): start the switch', description='Run by T3 (bin/t3-golive-update) for the button, '
+                   'a client\'s request or automatic updates, with T3CODE_UPDATE_TARGET_VERSION and '
+                   'T3CODE_UPDATE_ORIGIN (manual or automatic) set: checks the asked build is the rehearsed target and '
+                   'starts `t3-golive switch` detached (manual: now, SSH clients included; automatic: at a quiet '
+                   'point). Exit 0: it started; else the first line says why.')
     p = sub.add_parser('switch-guard', help='after a switch run that died: put T3 back as its journal says',
                        description='What the switch guard runs (its unit and timer). Waits for the kit lock, then '
                                    'acts only if the given switch run is the last run and has no end line (it was '
@@ -527,8 +570,10 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     if args.command in ('back', 'status'):
         from golive import back  # it uses this module
         return back.main(args, cfg, adapter, out, err)
-    if args.command in ('switch', 'switch-guard'):
+    if args.command in ('switch', 'switch-guard', 'update-request'):
         from golive import switch
+        if args.command == 'update-request':
+            return switch.update_request(cfg, adapter, os.environ, out, err)
         if args.command == 'switch-guard':
             switch.guard(cfg, adapter, args.run, args.wait, say=lambda line: print(line, file=out, flush=True),
                          lose_work_since=args.lose_work_since)

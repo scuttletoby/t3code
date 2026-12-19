@@ -586,6 +586,8 @@ function readSettings(
         activityProbe: settings.activityProbe,
         automaticUpdates: settings.automaticUpdates,
         automaticUpdatesQuietCommandSet: settings.automaticUpdatesQuietCommand !== "",
+        // Set: updates go through that command (the go-live kit's status reads which one).
+        updateCommandSet: settings.updateCommand !== "",
         usagePacing: settings.usagePacing,
         // The window kinds each instance spends first: an old `burnFirst` without a list is
         // every kind. Instances that spend nothing first are left out.

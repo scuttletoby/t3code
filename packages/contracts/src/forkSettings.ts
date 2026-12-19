@@ -145,6 +145,9 @@ const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
 export const ForkServerSettingsFields = {
   /** Optional executable asked before an automatic update; a non-zero exit means "not now". */
   automaticUpdatesQuietCommand: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** Optional executable that runs every server update instead of T3's own launcher handoff (the
+   * Update button, a client's request, automatic updates); exit 0 means it took the update over. */
+  updateCommand: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Answers "is T3 busy?" read-only on loopback (GET /api/fork/activity); on by default. */
   activityProbe: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Usage pacing per provider instance; an instance without an entry has no reserve. */
@@ -258,6 +261,7 @@ export type ForkServerSettingKey = keyof typeof ForkServerSettingsFields;
 /** The settings patch's fork fields: one per server field, how a client may change it. */
 export const ForkServerSettingsPatchFields = {
   automaticUpdatesQuietCommand: Schema.optionalKey(TrimmedString),
+  updateCommand: Schema.optionalKey(TrimmedString),
   activityProbe: Schema.optionalKey(Schema.Boolean),
   usagePacing: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, Schema.NullOr(UsagePacingInstanceSettingsPatch)),
@@ -335,6 +339,7 @@ export type ForkPatchRule =
 /** One rule per fork patch field. */
 export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatchRule } = {
   automaticUpdatesQuietCommand: "replace",
+  updateCommand: "replace",
   activityProbe: "replace",
   usagePacing: { mergeEntries: DEFAULT_USAGE_PACING_INSTANCE_SETTINGS },
   usagePacingGate: "replace",

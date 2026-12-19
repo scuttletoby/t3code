@@ -6,7 +6,7 @@ target is not installed, migrates the database and prunes the other runtimes, as
 BaseException raised right after a journal line, with the run's end line then cut off, as a SIGKILL leaves it.
 Nothing here stops, starts or reads a real T3.
 python3 -I -B fork-kit/golive/tests/switch.test.py"""
-import datetime, hashlib, io, json, os, shutil, signal, sys, tempfile, threading, time, unittest
+import datetime, hashlib, io, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -770,6 +770,83 @@ class Refusals(SwitchBase):
         self.rehearsed()
         os.unlink(switch.BOOT_ID)
         self.refused('boot')
+
+
+class AlreadyLive(SwitchBase):
+    """#1656: T3 was moved to the target outside the kit (an in-app update of a build that did not hand it over)."""
+
+    def moved_outside(self):
+        """What upstream's in-app update leaves: the release's runtime, the service state naming it, its server."""
+        shutil.copytree(os.path.join(self.m.stage, fx.TARGET), self.m.path(f'home/runtime/versions/{fx.TARGET}'))
+        self.m.write(f'home/runtime/versions/{fx.TARGET}/.install-complete', fx.TARGET)
+        self.m.write('home/runtime/service-state.json', json.dumps({'protocol': 4, 'activeVersion': fx.TARGET}))
+        self.m.set_report(self.after)
+        self.m.spawn_server(fx.TARGET)
+        self.relink(fx.TARGET)
+
+    def test_a_target_already_live_is_verified_and_recorded_once(self):
+        self.moved_outside()
+        killed = self.kill_after('verify', 'started')  # stopped half-way: it only read, nothing to settle
+        self.assertFalse(journal.needs_settling(killed))
+        self.assertEqual(self.switch(), {'adopted': fx.TARGET})
+        self.assertEqual(self.names(), ['verify'])
+        self.assertEqual(self.done('verify')[0]['version'], fx.TARGET)
+        self.assertTrue(self.done('verify')[0]['adopted'])
+        self.assertFalse(journal.needs_settling(self.last_run()))
+        self.assertEqual(self.calls(), [])  # nothing stopped, started, hooked or copied
+        code, lines = back.status(config.load(), self.adapter)
+        self.assertEqual([line for line in lines if line.startswith('FAIL')], [])
+        self.assertEqual(self.switch(), {'nothing': 'already-on-target'})  # run again: nothing to do
+        self.assertEqual(self.steps(), [])
+
+    def test_a_live_target_the_switch_s_checks_do_not_pass_is_refused_and_not_recorded(self):
+        self.moved_outside()
+        with mock.patch.object(live, 'service_build', return_value=fx.LIVE):  # the old launcher is the main process
+            self.refused('not recorded as verified', f'main process (pid {os.getpid()}) still runs t3 {fx.LIVE}')
+        with open(self.m.path(f'home/runtime/versions/{fx.TARGET}/lib/runtime.txt'), 'a') as f:
+            f.write('changed')  # not the staged release byte for byte
+        self.refused('not recorded as verified', 'not the rehearsed build')
+        self.assertIsNone(next(filter(None, map(back._verified, journal.read(self.m.state)[0])), None))
+        # the main process's build is read from its binary: a runtime of this home, or nothing is claimed
+        launcher = subprocess.Popen([self.m.path(f'home/runtime/versions/{fx.LIVE}/t3'), '60'])
+        self.addCleanup(fx.kill, launcher)
+        self.assertEqual(live.service_build(self.m.home, launcher.pid), fx.LIVE)
+        self.assertIsNone(live.service_build(self.m.home, os.getpid()))
+
+
+class UpdateRequest(SwitchBase):
+    """#1656: T3 hands an in-app update to updateCommand (bin/t3-golive-update): it starts the switch or says why."""
+
+    def request(self, target=fx.TARGET, origin='manual'):
+        out = io.StringIO()
+        env = {'T3CODE_UPDATE_TARGET_VERSION': target, 'T3CODE_UPDATE_ORIGIN': origin}
+        return switch.update_request(config.load(), self.adapter, env, out, out), out.getvalue()
+
+    def detached(self):
+        return [c[2] for c in self.m.calls('fake-adapter-calls.jsonl') if c[0] == 'run_detached']
+
+    def test_a_request_for_the_rehearsed_target_starts_the_switch_detached(self):
+        self.rehearsed()
+        self.assertEqual(self.request()[0], 0)
+        self.assertEqual(self.request(origin='automatic')[0], 0)
+        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok'],
+                                           [coldcopy.KIT_BIN, 'switch', '--here']])
+
+    def test_a_request_is_refused_with_why_on_its_first_line(self):
+        self.rehearsed()
+        code, out = self.request(target='0.2.0')
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith(f'golive: this machine moves to t3 {fx.TARGET} (golive.targetVersion), not '
+                                       't3 0.2.0'), out)
+        with journal.lock(self.m.state, 'switch', exclusive=True):  # a switch is running
+            code, out = self.request()
+        self.assertEqual(code, 1)
+        self.assertIn('another golive run is active: switch', out.splitlines()[0])
+        os.remove(os.path.join(self.m.state, 'journal.jsonl'))  # no rehearsal
+        code, out = self.request()
+        self.assertEqual((code, out.splitlines()[0]), (1, 'golive: no rehearsal in the journal: run `t3-golive '
+                                                          'rehearse` first'))
+        self.assertEqual(self.detached(), [])
 
 
 class WayBack(SwitchBase):
