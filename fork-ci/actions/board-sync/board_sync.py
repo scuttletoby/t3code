@@ -350,8 +350,20 @@ class GitHub:
 LABELS = 'labels(first: 100) { nodes { name } }'
 CONTENT = ('__typename ... on Issue { id number state ' + LABELS + ' repository { nameWithOwner } } '
            '... on PullRequest { id number state ' + LABELS + ' repository { nameWithOwner } }')
-VALUES = ('fieldValues(first: 50) { nodes { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt field { '
-          '... on ProjectV2SingleSelectField { name } } } } }')
+# A card's values are read one field at a time by name (only the fields the config manages): `fieldValueByName` is no
+# connection, so a page of 100 cards costs 1 GraphQL point where a `fieldValues` list under each card cost 2. The names
+# go as variables, never into the query text.
+def values_query(n):
+    """The selection of the managed fields' values on a card, aliased v0..v{n-1}, and its variable declarations."""
+    return (' '.join(f'v{k}: fieldValueByName(name: $v{k}) {{ ... on ProjectV2ItemFieldSingleSelectValue {{ name '
+                     f'updatedAt }} }}' for k in range(n)),
+            ''.join(f', $v{k}: String!' for k in range(n)))
+
+
+# The project's id and single-select fields, asked of the login as a user and as an organization in one call (the one
+# that is not that kind answers NOT_FOUND, which is no error here).
+META = ('%s: %s(login: $login) { projectV2(number: $n) { id closed fields(first: 50) { nodes { ... on '
+        'ProjectV2SingleSelectField { id name options { id name } } } } } }')
 
 
 class Repo:
@@ -496,32 +508,38 @@ class Board:
         self.gh, self.owner, self.number = gh, owner, number
         self._meta = None
         self._meta_error = None
+        self.fields = []   # the managed single-select fields, Status first (from the config, set by each read)
 
     def meta(self, cfg):
         """{'id': project id, 'fields': {name: {'id', 'options': {name: id}}}}; every configured field and option must
         exist (a renamed option is a red run, never a silent skip). A failure is kept: the run's other cards get it at
         once instead of reading again (an outage would cost each card its own retries)."""
+        if not self._meta and not self._meta_error:
+            try:
+                self._read(cfg)
+            except (Unclear, ConfigError) as e:
+                self._meta_error = self._meta_error or e
         if self._meta_error:
             raise self._meta_error
-        if not self._meta:
-            try:
-                self._meta = self._read_meta(cfg)
-            except (Unclear, ConfigError) as e:
-                self._meta_error = e
-                raise
         return self._meta
 
-    def _read_meta(self, cfg):
-        q = ('query($login: String!, $n: Int!) { %s(login: $login) { projectV2(number: $n) { id closed fields(first: 50) '
-             '{ nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }')
-        data = None
-        for kind in ('user', 'organization'):
-            try:
-                data = (self.gh.graphql(q % kind, login=self.owner, n=self.number).get(kind) or {}).get('projectV2')
-            except Unclear:
-                data = None
-            if data:
-                break
+    def _read(self, cfg, extra='', decl='', **variables):
+        """One call: the project (meta) and `extra`, a selection beside it (a card, so an event's first card costs one
+        call, not two). Returns the call's data. A project that is not there or lacks a configured option is kept as
+        the run's meta failure; a failed call is not (it may be the card's part: Board.card reads the project alone)."""
+        self.fields = [cfg['status']['field'], *cfg['fields']]
+        q = ('query($login: String!, $n: Int!' + decl + ') { ' + META % ('u', 'user') + ' ' +
+             META % ('o', 'organization') + ' ' + extra + ' }')
+        data = self.gh.graphql(q, login=self.owner, n=self.number, **variables)
+        try:
+            self._meta = self._meta_of(cfg, data)
+        except (Unclear, ConfigError) as e:
+            self._meta_error = e
+            raise
+        return data
+
+    def _meta_of(self, cfg, data):
+        data = (data.get('u') or {}).get('projectV2') or (data.get('o') or {}).get('projectV2')
         if not data:
             raise Unclear(f'project {self.owner}#{self.number} is not readable with the board token (it needs a '
                           'personal token with the project scope, or one that can read this project)')
@@ -539,38 +557,56 @@ class Board:
                 raise ConfigError(f'the project field {name!r} has no option {missing[0]!r}')
         return {'id': data['id'], 'closed': data.get('closed', False), 'fields': fields}
 
-    @staticmethod
-    def _values(item):
-        return {v['field']['name']: v['name'] for v in item['fieldValues']['nodes'] if v and v.get('field')}
+    def _names(self):
+        return {f'v{k}': name for k, name in enumerate(self.fields)}
 
-    @staticmethod
-    def _updated(item):
+    def _values(self, item):
+        """{field: option} of a card's managed fields that have a value."""
+        return {name: item[k]['name'] for k, name in self._names().items() if (item.get(k) or {}).get('name')}
+
+    def _updated(self, item):
         """{field: when its value was last set}."""
-        return {v['field']['name']: v.get('updatedAt') for v in item['fieldValues']['nodes'] if v and v.get('field')}
+        return {name: item[k].get('updatedAt') for k, name in self._names().items() if (item.get(k) or {}).get('name')}
 
-    def card(self, content_id, project_id):
-        """(item id, {field: option}, archived, {field: updatedAt}) of the content's card on this board, or None."""
-        data = self.gh.graphql('query($id: ID!) { node(id: $id) { ... on Issue { projectItems(first: 50, '
-                               'includeArchived: true) { nodes { id isArchived project { id } ' + VALUES + ' } } } '
-                               '... on PullRequest { projectItems(first: 50, includeArchived: true) { nodes { id '
-                               'isArchived project { id } ' + VALUES + ' } } } } }', id=content_id)
+    def card(self, cfg, content_id):
+        """(meta, (item id, {field: option}, archived, {field: updatedAt}) of the content's card on this board, or
+        None). The first card of a run reads the project in the same call."""
+        self.fields = [cfg['status']['field'], *cfg['fields']]
+        values, decl = values_query(len(self.fields))
+        items = ('projectItems(first: 50, includeArchived: true) { nodes { id isArchived project { id } ' + values +
+                 ' } }')
+        extra = 'node(id: $id) { ... on Issue { ' + items + ' } ... on PullRequest { ' + items + ' } }'
+        names = self._names()
+        if self._meta or self._meta_error:
+            meta = self.meta(cfg)
+            data = self.gh.graphql('query($id: ID!' + decl + ') { ' + extra + ' }', id=content_id, **names)
+        else:
+            try:
+                data = self._read(cfg, extra, ', $id: ID!' + decl, id=content_id, **names)
+            except Unclear:
+                if self._meta_error:
+                    raise
+                self.meta(cfg)   # the project alone: its failure is the run's; if it reads, the card's part failed
+                raise
+            meta = self._meta
         node = data.get('node')
         if not node or 'projectItems' not in node:
             raise Unclear(f'{content_id}: its board cards are not readable with the board token')
         for x in node['projectItems']['nodes']:
-            if x and x['project']['id'] == project_id:
-                return x['id'], self._values(x), x['isArchived'], self._updated(x)
-        return None
+            if x and x['project']['id'] == meta['id']:
+                return meta, (x['id'], self._values(x), x['isArchived'], self._updated(x))
+        return meta, None
 
     def cards(self, project_id):
         """Every card of the board: [{id, archived, values, updated, content}] (content None for a draft). Refused
-        when the pages do not add up to the board's own count."""
+        when the pages do not add up to the board's own count. After meta (it knows the managed fields)."""
+        values, decl = values_query(len(self.fields))
         out, after = [], None
         while True:
-            data = self.gh.graphql('query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 { items(first: '
-                                   '100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { id '
-                                   'isArchived content { ' + CONTENT + ' } ' + VALUES + ' } } } } }',
-                                   id=project_id, after=after)
+            data = self.gh.graphql('query($id: ID!, $after: String' + decl + ') { node(id: $id) { ... on ProjectV2 { '
+                                   'items(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } '
+                                   'nodes { id isArchived content { ' + CONTENT + ' } ' + values + ' } } } } }',
+                                   id=project_id, after=after, **self._names())
             page = ((data.get('node') or {}).get('items')) if data else None
             if not page:
                 raise Unclear('the board items are not readable with the board token')
@@ -673,8 +709,7 @@ class Sync:
         """Bring the card of one issue or pull request ({kind, id, number, state, labels}) in step."""
         if not self.board:
             return
-        meta = self.board.meta(self.cfg)
-        found = self.board.card(item['id'], meta['id'])
+        meta, found = self.board.card(self.cfg, item['id'])
         if found and found[2]:
             self._say(f'#{item["number"]}: its card is archived; left alone')
             return
