@@ -1,6 +1,7 @@
 """What GitHub says now, as plain dicts. Every list is read whole or the read fails (GhError): a page missing, a
 count that does not add up or an answer with errors is never taken for "there is nothing" (README, "Safety")."""
 import re
+import urllib.parse
 
 from .gh import GhError
 
@@ -172,6 +173,23 @@ def one_pr(gh, repo, number):
     return pr_view(node)
 
 
+def pr_comments(gh, repo, number, since=None, pages=10):
+    """[{url, body, association}] of a pull request's comments (updated since `since`, an ISO time, when given), read whole or a
+    GhError."""
+    split(repo)
+    q = f'&since={urllib.parse.quote(since, safe="")}' if since else ''
+    out = []
+    for page in range(1, pages + 1):
+        data = gh.rest('GET', f'repos/{repo}/issues/{int(number)}/comments?per_page=100&page={page}{q}')
+        if not isinstance(data, list):
+            raise GhError(f'{repo}#{number}: comments not readable')
+        out += [{'url': c.get('html_url') or '', 'body': c.get('body') or '', 'association': c.get('author_association')}
+                for c in data if isinstance(c, dict)]
+        if len(data) < 100:
+            return out
+    raise GhError(f'{repo}#{number}: more than {pages * 100} comments: not read whole')
+
+
 def items(gh, repo, numbers):
     """{n: issue or pull request} for these numbers of one repository; a number GitHub does not have is left out.
     Asked 50 at a time by alias (one call per 50)."""
@@ -338,6 +356,31 @@ def head_runs(gh, repo, sha, cache=None):
             cache[sha] = {'etag': etag, 'runs': [dict(r) for r in views]}
         else:
             cache.pop(sha, None)
+    return views
+
+
+def branch_runs(gh, repo, workflow, branch, cache, page=20):
+    """The newest `page` runs of one workflow on one branch, newest first, each a run view with `event` and
+    `created`. Read with the ETag kept in `cache` ({workflow: {etag, runs}}): a 304 gives back the runs read last
+    time and costs no rate limit."""
+    split(repo)
+    path = (f'repos/{repo}/actions/workflows/{workflow}/runs?branch={urllib.parse.quote(branch, safe="")}'
+            f'&per_page={int(page)}'
+            '&exclude_pull_requests=true')
+    old = _cached(cache.get(workflow))
+    data, etag = gh.get_if_changed(path, old['etag'] if old else None)
+    if old and data is None and etag == old['etag']:
+        return [dict(r) for r in old['runs']]
+    runs = (data or {}).get('workflow_runs') if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        raise GhError(f'{repo}: runs of {workflow} on {branch}: not a list of runs, not used')
+    views = sorted((dict(_run_view(r), event=r.get('event') or '', created=r.get('created_at') or '')
+                    for r in runs if isinstance(r, dict) and isinstance(r.get('id'), int)),
+                   key=lambda v: v['id'], reverse=True)
+    if etag:
+        cache[workflow] = {'etag': etag, 'runs': [dict(v) for v in views]}
+    else:
+        cache.pop(workflow, None)
     return views
 
 

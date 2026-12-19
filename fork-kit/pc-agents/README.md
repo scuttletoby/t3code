@@ -6,16 +6,16 @@ T3 in it as `agent`, a user with no sudo, under a root-owned system unit. Everyt
 so the agent cannot undo it. The same kit sets up a plain Linux box too (the machine file's `platform`, see
 [Plain Linux box](#plain-linux-box-platform-linux)); the table is the WSL2 one:
 
-| Wall                    | What the kit does                                                                                                                                                                                                                                                                                                                                  |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No Windows files        | `/etc/wsl.conf`: `[automount] enabled=false`, `mountFsTab=false`; the unit also hides `/mnt` (an empty read-only folder in its place), `/run/WSL`, `/tmp/.X11-unix`, `/usr/lib/wsl` (but for its GPU folders, read-only, with `gpu`) and `/run/tailscale` (the Tailscale daemon's socket)                                                          |
-| No Windows programs     | `[interop] enabled=false`, `appendWindowsPath=false`; WSL's binfmt handler masked                                                                                                                                                                                                                                                                  |
-| No way out of the user  | one login user (`agent`), in no group but its own, no sudo rule, login shell `/usr/sbin/nologin`; the distro's default user is `root`, not `agent`; cron, at, ssh and the agent's systemd user manager (`user@<uid>.service`) masked, so no login, linger or user unit of the agent runs anything outside T3's unit                                |
-| A sandboxed unit        | `t3code-agents.service` (system unit, `User=agent`): `ProtectSystem=strict`, only `/home/agent` writable, no `AF_VSOCK` (Hyper-V sockets to Windows), io_uring off, no namespaces, `PrivateDevices`, `MemoryMax`, `CPUQuota`                                                                                                                       |
-| No LAN, no Windows host | twice, nftables for the agent's uid and the unit's `IPAddressDeny=`: private, link-local, CGNAT and multicast ranges blocked but for `allow` and the linking `peers`, so the private addresses of the Windows host, the home network and the tailnet are out of reach; public addresses go through (the home's own public address too: see Limits) |
-| Own localhost           | the unit (and `pc-agents as-agent`) runs in a network namespace of its own (`NetworkNamespacePath=/run/netns/pc-agents`), linked to the host by a veth pair: the agent's `localhost` is its own, any port (builds, test servers), so servers of other distros and of the host on `localhost` are out of reach; only T3's port is forwarded in      |
-| Locked T3 settings      | `/etc/t3code/policy.json` (managed policy): linked environments on, updates off (`limits.updates`), Connect, webhook tasks and browser cookie import off, `maxRuntimeMode` and your `lockedSettings` locked; T3 itself is root's (under `/opt/pc-agents/t3`)                                                                                       |
-| Checked, not trusted    | `pc-agents check` runs before every start of T3 (the unit refuses to start on a failed wall) and every 2 minutes (a failed wall stops T3; a check that cannot run or crashes stops it too)                                                                                                                                                         |
+| Wall                    | What the kit does                                                                                                                                                                                                                                                                                                                                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No Windows files        | `/etc/wsl.conf`: `[automount] enabled=false`, `mountFsTab=false`; the unit also hides `/mnt` (an empty read-only folder in its place), `/run/WSL`, `/tmp/.X11-unix`, `/usr/lib/wsl` (but for its GPU folders, read-only, with `gpu`) and `/run/tailscale` (the Tailscale daemon's socket)                                                                  |
+| No Windows programs     | `[interop] enabled=false`, `appendWindowsPath=false`; WSL's binfmt handler masked                                                                                                                                                                                                                                                                          |
+| No way out of the user  | one login user (`agent`), in no group but its own, no sudo rule, login shell `/usr/sbin/nologin`; the distro's default user is `root`, not `agent`; cron, at, ssh and the agent's systemd user manager (`user@<uid>.service`) masked, so no login, linger or user unit of the agent runs anything outside T3's unit                                        |
+| A sandboxed unit        | `t3code-agents.service` (system unit, `User=agent`): `ProtectSystem=strict`, only `/home/agent` writable, no `AF_VSOCK` (Hyper-V sockets to Windows), io_uring off, no namespaces, `PrivateDevices`, `MemoryMax`, `CPUQuota`                                                                                                                               |
+| No LAN, no Windows host | twice, nftables for the agent's uid and the unit's `IPAddressDeny=`: private, link-local, CGNAT and multicast ranges blocked but for `allow` and the linking `peers`, so the private addresses of the Windows host, the home network and the tailnet are out of reach; public addresses go through (the home's own public address too: see Limits)         |
+| Own localhost           | the unit (and `pc-agents as-agent`) runs in a network namespace of its own (`NetworkNamespacePath=/run/netns/pc-agents`), linked to the host by a veth pair: the agent's `localhost` is its own, any port (builds, test servers), so servers of other distros and of the host on `localhost` are out of reach; only T3's port is forwarded in from outside |
+| Locked T3 settings      | `/etc/t3code/policy.json` (managed policy): linked environments on, updates off (`limits.updates`), Connect, webhook tasks and browser cookie import off, `maxRuntimeMode` and your `lockedSettings` locked; T3 itself is root's (under `/opt/pc-agents/t3`)                                                                                               |
+| Checked, not trusted    | `pc-agents check` runs before every start of T3 (the unit refuses to start on a failed wall) and every 2 minutes (a failed wall stops T3; a check that cannot run or crashes stops it too)                                                                                                                                                                 |
 
 `pc-agents check` is the fleet's walls check for this machine's OS (`.github/scripts/fork-fleet-walls.py` with
 `fork-fleet-walls/wsl2` or `fork-fleet-walls/linux`, from the same release, not a copy; the check tells the OS itself,
@@ -497,7 +497,8 @@ The box runs T3 from its start (the unit is enabled): no logon task. Run step 2 
 machine file; T3 restarts only when something changed.
 
 **The way back** (as root): `systemctl disable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer`,
-`nft delete table inet pc_agents`, `nft delete table ip pc_agents_nat`, `ip netns delete pc-agents` (its veth pair goes with it), then remove the kit's
+`nft delete table inet pc_agents`, `nft delete table ip pc_agents_nat`, `ip netns delete pc-agents` (its veth pair goes with it),
+on a plain box that did not forward IPv4 before `sysctl -w net.ipv4.ip_forward=0` (Docker and the like need it on), then remove the kit's
 files (`/etc/systemd/system/t3code-agents.service`, `pc-agents-network.service`, the two timers and their services, the mask `/etc/systemd/system/user@<agentUid>.service`, `/etc/ssh/sshd_config.d/pc-agents.conf`, `/etc/t3code`, `/etc/pc-agents`,
 `/opt/pc-agents`, `/var/lib/pc-agents`), run `systemctl daemon-reload` and `systemctl try-reload-or-restart ssh.service`,
 and `userdel -r agent` (its home and everything the agents left in it). `/etc/fork-kit/machine.json` is shared with
@@ -521,12 +522,22 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   start or stay up`), and the marker stays. The record
   (`/etc/pc-agents/installed.tsv`) holds a file's old and new hash while it is replaced, so a run stopped right after
   a write, followed by an edit of the machine file, is not mistaken for a hand edit.
-- **The agent's network namespace:** `load-firewall` (setup, `pc-agents-network.service` before every T3 start, and
-  T3's own start) keeps what holds and fixes what is missing: a namespace that is gone (a distro restart) or not one
-  is made again, a veth pair whose agent end is gone is made again (a stale host end removed first), and addresses,
+- **The agent's network namespace:** `load-firewall` (setup, `pc-agents-network.service` before every T3 start and
+  restart, and T3's own start) keeps what holds and fixes what is missing: a namespace that is gone (a distro
+  restart), not one, or any it did not make itself (the host's own by `ip netns attach`, another's; it keeps the one
+  it made in `/run/pc-agents/netns.made`) is made again, a veth pair whose agent end is gone is made again (a stale host end removed first), and addresses,
   links, the default route and IPv4 forwarding are set (`replace`: the same every time). A new namespace marks a
-  restart pending, so a T3 still in the old one restarts; until then the `network` wall fails. Upgrading from a kit
-  without the namespace restarts T3 once (its unit changed); downgrading leaves the namespace and `pca-host` unused. A new T3 version is installed by
+  restart pending, so a T3 still in the old one restarts; until then the `network` wall fails. systemd joins the
+  namespace once, as a start of T3 begins, so the unit's last step before T3 compares T3's namespace with the one at
+  `/run/netns/pc-agents` and fails that start when they differ; `Restart=` then starts T3 in the new one. Upgrading from a kit
+  without the namespace restarts T3 once (its unit changed). A `pc-agents-network.service` that fails leaves T3 down
+  only where the namespace is missing; T3's `Restart=` then tries again, the network unit first. **Downgrading** to a
+  kit without the namespace: first `nft delete table ip pc_agents_nat`, `ip netns delete pc-agents`,
+  `rm /etc/systemd/system/pc-agents-network.service` and `systemctl daemon-reload` (as root). A kit of #2143 made
+  a host-bound `/run/netns/pc-agents` the agent's, and set the default route there: on such a host check
+  `ip route` and put the host's own default route back.
+  The older kit replaces only `table inet pc_agents`, so a DNAT left behind would send T3's port into the empty
+  namespace, and T3 could not be reached. A new T3 version is installed by
   root after the new firewall is loaded, so a slow or failed download never leaves the old firewall in place.
 - **Timeouts and signals:** every program setup runs has a time limit (30 minutes for T3's download, 15 for
   `apt-get`); past it the whole process group is stopped and setup says so. Run it again. Ctrl-C, `SIGTERM` or
@@ -599,7 +610,8 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   the other distros' users), and so are the kit's veth pair and IPv4 forwarding (`ip_forward=1`: the VM then routes
   between its interfaces for whoever sends it packets for elsewhere; on WSL2 that is only Windows itself). The
   agent's `localhost` is its own network namespace's, so other distros' localhost servers are out of its reach, and
-  WSL forwards nothing the agent serves to Windows' `localhost` (T3's port is reached at the distro's addresses).
+  WSL forwards nothing the agent serves to Windows' `localhost`, and Windows' own connections to the distro come
+  from a blocked range: T3 is reached over Tailscale and from `peers`.
   Global kernel switches (user namespaces, sysctls) are left alone: the unit closes them for T3 instead. Another
   distro's root can drop or change the global nft table: the check sees it within 2 minutes and stops T3, and the
   unit's own `IPAddressDeny=` (per cgroup, not global) holds meanwhile. Abstract unix sockets belong to the network
@@ -608,8 +620,15 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   machine file needs at least one IPv4 nameserver; T3 is reached on the host's IPv4 addresses (Tailscale's too).
   The DNAT that forwards T3's port in sits in a table of its own, `table ip pc_agents_nat`: `fib` in an `inet`
   table needs `nft_fib_inet`, which WSL2's kernel lacks.
-  On a plain box whose forward policy drops (rootful Docker, `ufw`), add accept rules for `pca-host` both ways, or
-  the agent has no network.
+  Where a forward chain drops by default (rootful Docker, `ufw`; on WSL2 also Docker in another distro, which
+  shares the network stack), add accept rules for `pca-host` both ways, or the agent has no network; `pc-agents
+  check` notes such a chain (nft's; iptables-legacy's are not seen). `peers` needs at least one IPv4 address: T3's
+  port is forwarded in over IPv4 only, and IPv6 `allow` entries now matter only to the agent's user manager
+  (`keepUserManager`).
+- **IPv4 forwarding is turned on for the whole host** (`ip_forward=1`): the agent's traffic is routed out through
+  it. On a plain box with more than one network (two NICs, a VPN) and a forward policy that accepts, the box then
+  routes between them for whoever sends it packets for elsewhere. Add a forward drop for traffic that is not
+  `pca-host`'s if that matters (Docker, libvirt and Tailscale subnet routes need forwarding; the kit leaves them be).
 - **The policy binds an honest T3:** it is T3 that applies the locks. The kit makes sure the T3 that runs is the one
   root installed (root-owned under `/opt/pc-agents/t3`, its hash recorded and checked), not one the agent could
   change. An agent can still start its own programs (even its own copy of T3) inside the unit: those ignore the
@@ -620,8 +639,8 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   serves it there, and every port-forwarded device of the home. Forward no ports to devices the agent must not
   reach, and keep the router's admin page off the public side.
 - **Shared with root's programs in this distro:** the system D-Bus (`/run/dbus`, its own access rules decide),
-  `/dev/shm` (mode 1777; others' files keep their modes), and `NETLINK_SOCK_DIAG`, which lists every distro's
-  sockets (addresses and ports, not their data).
+  `/dev/shm` (mode 1777; others' files keep their modes). `NETLINK_SOCK_DIAG` and abstract unix sockets are the
+  agent's own network namespace's, not the distro's.
 - **DNS** goes to the public `nameservers` only. A `systemd-resolved` stub (`127.0.0.53`), which may resolve LAN
   names through Windows, is out of reach: it listens on the host's localhost, not the agent's.
 - **Terminals:** what the agent prints in a terminal can use escape codes, such as OSC 52, which some terminals turn
@@ -652,7 +671,7 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   `/run/user`), `/mnt`, `/media` and `/run/media`, and keep the agent off your users and LAN. The rest of the
   system, `/srv`, `/opt`, `/var` and any other mount included, is only read-only (`ProtectSystem=strict`): files
   there that anyone may read, the agent may read too, so keep private files under a home or those mount folders. The
-  kernel, `/dev/shm`, the system D-Bus and abstract unix sockets are shared with your programs, as with other
+  kernel, `/dev/shm` and the system D-Bus are shared with your programs, as with other
   distros in WSL2. Not yet tried on a real plain box when this was written: the tests use a fake box.
 - **No code hash manifest yet:** the kit's code is checked for root ownership and its written files byte for byte,
   but the code files are not hashed (T3's `t3` is). The bootstrap duplicates the heavy kit's (a shared bootstrap is

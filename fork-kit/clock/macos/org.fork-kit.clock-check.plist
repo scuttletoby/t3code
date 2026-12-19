@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- clock kit: written by macos/install.sh. Do not edit: run it again. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.fork-kit.clock-check</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>-B</string>
+    <string>/usr/local/libexec/fork-clock/current/bin/clock-check</string>
+    <string>check</string>
+  </array>
+  <!-- every 10 minutes; launchd runs a check missed while asleep once at wake -->
+  <key>StartInterval</key>
+  <integer>600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>/var/log/fork-clock-check.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/fork-clock-check.log</string>
+</dict>
+</plist>
