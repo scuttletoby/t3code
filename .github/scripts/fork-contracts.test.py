@@ -6480,8 +6480,12 @@ def light_script_problems(module):
             got = f"crashed: {e!r}"
         if got is not want:
             problems.append(f"{label}: light {got}, not {want}")
-    if module.decide(OWNER, None, OWNER, "synchronize", OWNER, _never)[0] is not False:
-        problems.append("an unreadable bot list: light")
+    # An unreadable bot list trusts no bot, but still the owner: fork-checks.yml skips the owner's own push by its if:
+    # alone, so that push must be light here too, or fork_ci_result requires a check that never ran.
+    if module.decide(OWNER, None, BOT_ID, "opened", OWNER, lambda: BOT_ID)[0] is not False:
+        problems.append("an unreadable bot list: a bot's pull request light")
+    if module.decide(OWNER, None, OWNER, "synchronize", OWNER, _never)[0] is not True:
+        problems.append("an unreadable bot list: the owner's own push not light (fork-checks skipped it)")
     # main() through its entry point (fork-light-lane.sh) on a scratch repository: the bot list from the commit given,
     # the pusher through a stub gh, in fork-gh-guard.sh's test mode (fork-test-gh.sh's setup: the stub with its marker
     # line first on PATH, no token, a .invalid host).
@@ -6521,7 +6525,9 @@ def light_script_problems(module):
         ("the same, the bot list of ids as strings", bad, BOT_ID, "opened", OWNER, "", False),
         ("the same, the activity list unreadable", good, BOT_ID, "opened", OWNER, "1", False),
         ("the owner's synchronize, the activity list unreadable", good, OWNER, "synchronize", OWNER, "1", True),
-        ("no config at that commit", "HEAD~5", OWNER, "synchronize", OWNER, "", False),
+        ("no config at that commit (the pull request that adds it): the owner's own push", "HEAD~5", OWNER,
+         "synchronize", OWNER, "", True),
+        ("no config at that commit: a bot's pull request", "HEAD~5", BOT_ID, "opened", OWNER, "", False),
         ("a head run (no event, no sender), its head pushed last by an owner bot", good, OWNER, "", "", "", True),
     ]:
         out = tmp / "output"

@@ -14,7 +14,10 @@ Trusted: the repository owner's account (owner_id), or one of the owner's App bo
 the default branch's copy that pull_request_target checks out). Accounts are matched by their numeric ids, which no
 one else can take (a login can be renamed and re-registered).
 
-Never fails: anything it cannot read (the config, a pusher not found) means not light, so the run checks everything.
+Never fails: anything it cannot read means not light, so the run checks everything. A config it cannot read (missing
+at that commit, as on the pull request that adds it, or broken) trusts no bot, only the owner: the owner is always
+trusted, and fork-checks.yml's check job skips the owner's own push by its if: alone, so the owner's own push must be
+light here too (else fork_ci_result would require a check that never ran).
 Run through fork-light-lane.sh by fork-tests.yml (the changes job: the pull request run, and the resolve step of a
 head run) and fork-checks.yml (the check job, on events other than the owner's own push). Test:
 fork-contracts.test.py (light-owner).
@@ -41,26 +44,26 @@ def bot_ids(config_ref):
                               check=True, timeout=60).stdout
         ids = json.loads(text)['bot_ids']
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
-        print(f'::warning::fork-light-lane: cannot read {CONFIG} at {config_ref} ({e}): not light', file=sys.stderr)
+        print(f'::warning::fork-light-lane: cannot read {CONFIG} at {config_ref} ({e}): no bot is trusted', file=sys.stderr)
         return None
     if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
-        print(f'::warning::fork-light-lane: {CONFIG} bot_ids is not a list of account ids: not light', file=sys.stderr)
+        print(f'::warning::fork-light-lane: {CONFIG} bot_ids is not a list of account ids: no bot is trusted', file=sys.stderr)
         return None
     return set(ids)
 
 
 def decide(owner_id, bots, author_id, action, sender_id, pusher):
     """(light, why). pusher: a function returning the head commit's pusher id (or None), called only when needed."""
-    if bots is None:
-        return False, 'the config could not be read'
-    trusted = {owner_id, *bots}
+    trusted = {owner_id, *(bots or ())}
     if author_id not in trusted:
-        return False, f'author {author_id} is not the owner or an owner bot'
+        unread = ' (the bot list could not be read)' if bots is None else ''
+        return False, f'author {author_id} is not the owner or an owner bot{unread}'
     who = sender_id if action in SENDER_PUSHED else pusher()
     if who is None:
         return False, "the head commit's push was not found"
     if who not in trusted:
-        return False, f'the head commit was pushed by {who}, not the owner or an owner bot'
+        unread = ' (the bot list could not be read)' if bots is None else ''
+        return False, f'the head commit was pushed by {who}, not the owner or an owner bot{unread}'
     return True, 'the owner or an owner bot wrote and pushed it'
 
 
