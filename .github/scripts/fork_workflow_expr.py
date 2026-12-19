@@ -22,16 +22,19 @@ def gh_eval(text, ctx, raw=False):
                 "number" if isinstance(v, (int, float)) else "string" if isinstance(v, str) else "object")
 
     def number(v):
-        """GitHub's number coercion: null 0, a boolean 0 or 1, a string its number (blank 0, otherwise NaN)."""
+        """GitHub's number coercion: null 0, a boolean 0 or 1, a string its number (blank 0, otherwise NaN). A string
+        is read as JavaScript's Number() reads it: a decimal (sign, exponent, Infinity) or an unsigned 0x, 0o or 0b
+        literal, nothing else (Python's float() would also take 1_000, inf or nan)."""
         if kind(v) in ("null", "boolean", "number"):
             return float(v or 0)
         if kind(v) == "string":
-            if not v.strip():
+            t = v.strip()
+            if not t:
                 return 0.0
-            try:
-                return float(int(v.strip(), 0)) if v.strip().lower().startswith(("0x", "0o")) else float(v)
-            except ValueError:
-                return float("nan")
+            if re.fullmatch(r"0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+", t):
+                return float(int(t, 0))
+            if re.fullmatch(r"[+-]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)", t):
+                return float(t)
         return float("nan")
 
     def equal(a, b):

@@ -310,7 +310,9 @@ jobs:
 
       # The owner's light lane (see the header) on a pull request run: the script reads the bot ids from the base commit
       # (HEAD^1 of the merge commit this job checked out), and the pusher of the head from the event (synchronize) or
-      # the repository's activity list (any other event). Anything it cannot read: not light.
+      # the repository's activity list (any other event). Anything it cannot read: not light. The script itself is the
+      # pull request's own copy (the merge commit), so a pull request that edits it can make its own run light; the
+      # required "No database schema changes" check still comes from fork-checks.yml, which runs the base branch's copy.
       - name: The owner's light lane
         id: light
         if: inputs.ref == '' && github.event_name == 'pull_request'
@@ -2907,6 +2909,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           OUTSIDE_PR: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           HEAD_RUN: ${{ inputs.head == true }}
           GITHUB_TOKEN: ${{ github.token }}

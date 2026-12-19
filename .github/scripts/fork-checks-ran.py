@@ -4,7 +4,11 @@
 Owner 12-18: the owner's own pull requests skip it. A pull request on the owner's light lane (fork-light-lane.py: the
 owner or an owner's App bot wrote it and pushed its head) skips this step, and fork-checks.yml checks nothing on it
 (Fork tests daily checks main). Every other pull request, and its head runs, still requires it: fork-checks.yml runs
-its checks over that pull request's commits, and this step requires them to have passed.
+its checks over that pull request's commits, and this step requires them to have passed. One skip counts as passed:
+fork-checks.yml's check job skips by its if: alone on the owner's own push to the owner's own pull request, with no
+lookup. So a skipped check in a finished run whose actor (the event's sender) is the owner (OWNER_ID), of a pull
+request whose author is the owner (PR_AUTHOR_ID), passes: this run may have called the pull request not light only
+because its own lookup of the pusher failed (a labeled event or a head run), and no later event would check it.
 
 fork-checks.yml runs on pull_request_target, which GitHub blocks from 2026-12-02 unless a repository Actions policy
 allows it for that file (.github/fork-actions-policies.json). Its checks are not required, so a blocked, failed or
@@ -51,7 +55,8 @@ pull request whose head is this branch of this repository gives PR_NUMBER and BA
 cap), and fork-checks must have passed on GITHUB_SHA in a run of that pull request. No such pull request, or more
 than one: fail (#430). On the default branch a head run needs no check, like any direct run there.
 
-Environment: EVENT_NAME, HEAD_SHA, BASE_SHA, PR_NUMBER, OUTSIDE_PR (true/false), DEFAULT_BRANCH, GITHUB_REF,
+Environment: EVENT_NAME, HEAD_SHA, BASE_SHA, PR_NUMBER, OUTSIDE_PR (true/false), OWNER_ID, PR_AUTHOR_ID (a head
+run reads its pull request's author), DEFAULT_BRANCH, GITHUB_REF,
 GITHUB_WORKFLOW_REF, HEAD_RUN (true/false; a head run also reads GITHUB_SHA), GITHUB_TOKEN (actions: read), GITHUB_REPOSITORY, GITHUB_API_URL. Test: fork-checks-ran.test.py.
 """
 import http.client, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
@@ -186,10 +191,11 @@ def of_this_pull_request(run, repo, number):
     return any(isinstance(p, dict) and p.get('number') == number and from_this_run(p) for p in prs)
 
 
-def look(api, sha, name, workflow, repo, number):
+def look(api, sha, name, workflow, repo, number, owner_push=lambda run: False):
     """What the newest pull_request_target run of the workflow on sha for pull request `number` from `repo` says
     about its job `name`, latest attempt: None (no such run yet), ('going', url), ('blocked', run url: finished
-    without the job) or (conclusion, url). At most API_CALLS_PER_POLL calls."""
+    without the job), ('owner push', url: skipped in a finished run that owner_push(run) calls the owner's own push)
+    or (conclusion, url). At most API_CALLS_PER_POLL calls."""
     runs = api.get(f'actions/workflows/{urllib.parse.quote(os.path.basename(workflow))}/runs?'
                    + urllib.parse.urlencode({'head_sha': sha, 'per_page': 100}))['workflow_runs']
     mine = [r for r in runs if r['path'].split('@')[0] == workflow and r.get('event') == 'pull_request_target'
@@ -208,6 +214,8 @@ def look(api, sha, name, workflow, repo, number):
         # A skipped check in a run not yet finished: the run may still end "skipped" and be passed over, so wait.
         if j['status'] != 'completed' or (j['conclusion'] == 'skipped' and run.get('status') != 'completed'):
             return 'going', j.get('html_url', '')
+        if j['conclusion'] == 'skipped' and owner_push(run):
+            return 'owner push', j.get('html_url', '')
         return j['conclusion'] or 'without a conclusion', j.get('html_url', '')
     return None
 
@@ -272,8 +280,9 @@ def head_run_env(env, api, say):
         return 1
     p = mine[0]
     say(f'A head run of {sha} on {branch}: judged as pull request #{p["number"]}\'s run.')
+    author = p.get('user', {}).get('id') if isinstance(p.get('user'), dict) else None
     return {**env, 'EVENT_NAME': 'pull_request', 'HEAD_SHA': sha, 'BASE_SHA': p['base']['sha'],
-            'PR_NUMBER': str(p['number']), 'OUTSIDE_PR': 'false'}
+            'PR_NUMBER': str(p['number']), 'OUTSIDE_PR': 'false', 'PR_AUTHOR_ID': str(author or '')}
 
 
 def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
@@ -315,6 +324,12 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
     if problems:
         say(f'::error::{CONFIG_PATH} on the base commit {base}: ' + '; '.join(problems))
         return 1
+    owner, author = env.get('OWNER_ID', ''), env.get('PR_AUTHOR_ID', '')
+    owned = NUMBER.fullmatch(owner) is not None and owner == author
+
+    def owner_push(run):
+        actor = run.get('actor')
+        return owned and isinstance(actor, dict) and str(actor.get('id')) == owner
     name, workflow, poll = cfg['check'], cfg['workflow'], cfg['poll_seconds']
     cap = cfg['wait_seconds']
     say(f'Waiting for check run "{name}" of {workflow} on {sha} for pull request #{number} to pass (at most '
@@ -323,7 +338,7 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
     while True:
         wait, ended = poll, None
         try:
-            found = look(api, sha, name, workflow, repo, int(number))
+            found = look(api, sha, name, workflow, repo, int(number), owner_push)
             ended = closed_pull_request(api, int(number)) if found is None else None
             last_error = None
         except Fatal as e:
@@ -346,6 +361,10 @@ def check(env, api, config, now=time.time, sleep=time.sleep, say=print):
             return 1
         if state == 'success':
             say(f'ok: fork-checks passed on {sha} (check run "{name}" of {workflow}: {url})')
+            return 0
+        if state == 'owner push':
+            say(f'ok: fork-checks skipped {sha} as the owner\'s own push to the owner\'s pull request (the light lane; '
+                f'check run "{name}" of {workflow}: {url})')
             return 0
         if state == 'blocked':
             say(f'::error::{NOT_RAN}: its newest run on {sha} finished without a "{name}" job ({url}). {WAY_OUT}')

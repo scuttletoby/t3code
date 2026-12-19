@@ -3738,7 +3738,10 @@ check("secret-scan: the expression evaluator reads GitHub's rules (&& and || giv
       and gh_eval("format('refs/heads/{0}', a.b) == 'REFS/heads/main'", {"a": {"b": "main"}})
       and not gh_eval("(true || false) && !true", {})
       and gh_eval("a && format('pr-{0}', b) || 'c'", {"a": True, "b": 7}, raw=True) == "pr-7"
-      and gh_eval("x.y || 'c'", {}, raw=True) == "c")
+      and gh_eval("x.y || 'c'", {}, raw=True) == "c"
+      # a string compared with a number is read as JavaScript's Number() reads it (an id like 1_000 is NaN)
+      and gh_eval("16 == ' 0x10 '", {}) and gh_eval("1000 == '1e3'", {}) and gh_eval("0 == ''", {})
+      and not gh_eval("1000 == '1_000'", {}) and not gh_eval("0 == 'nan'", {}))
 
 # The scan job's token drop (#317 item 4): actions/checkout keeps the job's token in the repository's
 # git config (persist-credentials stays on: the checkout rule above), and every origin fetch of the
@@ -5476,6 +5479,9 @@ POLICY_ENV = {
     "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
     "PR_NUMBER": "${{ github.event.pull_request.number }}",
     "OUTSIDE_PR": "${{ " + OUTSIDE_IF + " }}",
+    # The owner's own push skips fork-checks by its if: (actor and author both the owner): passed, not missing.
+    "OWNER_ID": "${{ github.repository_owner_id }}",
+    "PR_AUTHOR_ID": "${{ github.event.pull_request.user.id }}",
     "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
     "HEAD_RUN": "${{ inputs.head == true }}",
     "GITHUB_TOKEN": "${{ github.token }}",
@@ -6493,7 +6499,9 @@ def light_script_problems(module):
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
     marker = re.search(r'^FORK_GH_STUB_MARKER="(.*)"$', (scripts_dir / "fork-test-gh.sh").read_text(), re.M)[1]
+    # GH_FAIL=1 fails every call; GH_FAIL=once finds nothing on the first call (a push not yet in the activity list).
     (bin_dir / "gh").write_text(f'#!/bin/sh\n{marker}\n[ "$GH_FAIL" = 1 ] && exit 1\n'
+                                '[ "$GH_FAIL" = once ] && [ ! -e "$GH_ONCE" ] && { : > "$GH_ONCE"; exit 0; }\n'
                                 '[ "$*" = "${GH_WANT_ARGS:-$*}" ] || exit 3\nshift $(($# - 1))\n'
                                 'exec jq -r "$1" "$GH_ACTIVITY"\n')
     (bin_dir / "gh").chmod(0o755)
@@ -6524,6 +6532,7 @@ def light_script_problems(module):
         ("a bot's pull request, opened, its head pushed last by the bot", good, BOT_ID, "opened", OWNER, "", True),
         ("the same, the bot list of ids as strings", bad, BOT_ID, "opened", OWNER, "", False),
         ("the same, the activity list unreadable", good, BOT_ID, "opened", OWNER, "1", False),
+        ("the same, the push not in the activity list on the first try", good, BOT_ID, "opened", OWNER, "once", True),
         ("the owner's synchronize, the activity list unreadable", good, OWNER, "synchronize", OWNER, "1", True),
         ("no config at that commit (the pull request that adds it): the owner's own push", "HEAD~5", OWNER,
          "synchronize", OWNER, "", True),
@@ -6532,11 +6541,13 @@ def light_script_problems(module):
     ]:
         out = tmp / "output"
         out.write_text("")
+        pathlib.Path(f"{out}.once").unlink(missing_ok=True)
         r = subprocess.run(["bash", str(root / LIGHT_ENTRY), "--config-ref", config_ref, "--repo", "o/r",
                             "--owner-id", str(OWNER), "--author-id", str(author), "--action", action, "--sender-id",
                             str(sender), "--head-sha", head, "--branch", "feature"], cwd=repo,
                            env={**env, "GITHUB_OUTPUT": str(out), "GH_FAIL": fail, "GH_WANT_ARGS": want_args,
-                                "GH_ACTIVITY": str(tmp / "activity.json")},
+                                "GH_ACTIVITY": str(tmp / "activity.json"), "GH_ONCE": f"{out}.once",
+                                "LIGHT_LOOKUP_WAITS": "0 0"},
                            capture_output=True, text=True, timeout=120)
         lines = out.read_text().splitlines()
         if r.returncode != 0 or lines != [f"light={'true' if want else 'false'}"]:
@@ -6551,8 +6562,8 @@ check("light-owner: only pull requests the light-lane script calls the owner's r
       "commit's bot list", not problems, "; ".join(problems))
 problems = light_script_problems(load_light()) if shutil.which("jq") else ["no jq here"]
 check("light-owner: fork-light-lane.py calls a pull request light only when the owner or an owner bot wrote it and "
-      "pushed its head (the event's sender on a synchronize, the activity list otherwise); anything unread is not "
-      "light", not problems, "; ".join(problems))
+      "pushed its head (the event's sender on a synchronize, the activity list otherwise, tried again while the push "
+      "is not in it); anything unread is not light", not problems, "; ".join(problems))
 for label, edit in {
     "vitest narrowing on every pull request": lambda t: next(
         st for st in t["jobs"]["changes"]["steps"] if st.get("id") == "vitest").__setitem__(
@@ -6872,9 +6883,9 @@ def range_problems():
     (bin_dir / "gh").chmod(0o755)
     runs_url = "repos/o/r/actions/workflows/fork-tests-daily.yml/runs?branch=main&status=completed&per_page=100"
     problems = []
-    # (label, head, finished runs newest first: (their schema check's conclusion, commit), FORK_CHECKS_FIRST_BASE,
-    # the base wanted (None: the step fails), the pull request's base and head)
-    for i, (label, head, runs, first, want, pr) in enumerate([(*case, None) for case in [
+    # (label, head, finished runs newest first: (their schema check's conclusion, commit), FORK_CHECKS_BASE (the main
+    # commit checked by hand), the base wanted (None: the step fails), the pull request's base and head)
+    for i, (label, head, runs, hand, want, pr) in enumerate([(*case, None) for case in [
         ("the newest run whose schema check passed, an ancestor (a failed and a cancelled check skipped)", f3,
          [("cancelled", f3), ("failure", f2), ("success", f1)], "", f1),
         ("a run whose tests passed but whose schema check failed does not count", f3,
@@ -6884,10 +6895,20 @@ def range_problems():
         ("a commit main never had: from the newest commit both share (a wider range)", f4, [("success", x)], "", u1),
         ("a re-run of an older run: nothing to check", f2, [("success", f3)], "", f2),
         ("no run whose schema check passed: fails", f3, [("failure", f2)], "", None),
-        ("no such run, FORK_CHECKS_FIRST_BASE set: from there", f3, [], f1, f1),
-        ("no such run, FORK_CHECKS_FIRST_BASE not on main: fails", f3, [], x, None),
+        ("no such run, FORK_CHECKS_BASE set: from there", f3, [], f1, f1),
+        ("no such run, FORK_CHECKS_BASE not on main: fails", f3, [], x, None),
         ("the run list unreadable: fails", f3, "runs", "", None),
         ("a job list unreadable: fails", f3, "jobs", "", None),
+        ("the run list unreadable, FORK_CHECKS_BASE set: from there", f3, "runs", f2, f2),
+        ("a job list unreadable, FORK_CHECKS_BASE set: from there", f3, "jobs", f1, f1),
+        ("FORK_CHECKS_BASE newer than the last passing run's commit: from it", f3, [("success", f1)], f2, f2),
+        ("FORK_CHECKS_BASE older than the last passing run's commit (left set): from the run's", f3,
+         [("success", f2)], f1, f2),
+        ("FORK_CHECKS_BASE not on main (main rewritten since): not used", f3, [("success", f1)], x, f1),
+        ("FORK_CHECKS_BASE not a commit id: not used", f3, [("success", f1)], "main", f1),
+        ("main rebased, the last pass's commit nowhere on it, FORK_CHECKS_BASE on it: the newer", f4,
+         [("success", x)], f1n, f1n),
+        ("a re-run of an older run, FORK_CHECKS_BASE set: still nothing to check", f2, [("success", f3)], f1, f2),
     ]] + [("another author's pull request: its own commits, no run list", f3, [], "", u1, (u1, x))]):
         ws = tmp / f"ws{i}"
         ws.mkdir()
@@ -6905,7 +6926,7 @@ def range_problems():
             "GITHUB_WORKFLOW_REF": "o/r/.github/workflows/fork-tests-daily.yml@refs/heads/main",
             "GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(ws), "HEAD_SHA": head, "BRANCH": "main", "GH_TOKEN": "x",
             "GH_ARGS": str(ws / "gh-args"), "GH_DIR": str(ws), "GH_FAIL": runs if isinstance(runs, str) else "",
-            "FIRST_BASE": first, "EVENT_NAME": "pull_request_target" if pr else "workflow_call",
+            "HAND_BASE": hand, "EVENT_NAME": "pull_request_target" if pr else "workflow_call",
             "PR_BASE_SHA": pr[0] if pr else "", "PR_HEAD_SHA": pr[1] if pr else ""},
             capture_output=True, text=True, timeout=120)
         outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
@@ -6924,8 +6945,8 @@ def range_problems():
 problems = range_problems()
 check("checks-daily: the range starts at the commit of the daily workflow's last run whose schema check passed, past "
       "red checks (or the rebased copy of it or of the newest commit before it; nothing when a newer run checked it; "
-      "FORK_CHECKS_FIRST_BASE when there is no such run) and fails when it cannot tell; on a pull request it is that "
-      "pull request's base..head", not problems, "; ".join(problems))
+      "FORK_CHECKS_BASE, the main commit checked by hand, when newer or when the runs give no start) and fails when it "
+      "cannot tell; on a pull request it is that pull request's base..head", not problems, "; ".join(problems))
 
 # --- review-kit (#957) ---------------------------------------------------------------------------
 # The fork keeps its kit settings under its own name, so the general kit's tests do not name them (#957 item 5).

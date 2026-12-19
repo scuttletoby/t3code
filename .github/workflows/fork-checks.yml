@@ -11,17 +11,20 @@ name: Fork checks
 # - The owner's own push (synchronize: the sender is the pusher, the owner both author and sender): the check job
 #   skips by its if:, no runner.
 # - Any other event of such a pull request (opened, reopened, edited, or an owner's App bot's push): the job runs and
-#   its light-lane step asks the script, from the default branch, who pushed the head; light skips every check.
+#   its light-lane step asks the script, from the base branch, who pushed the head; light skips every check.
 #   These events must not skip by the author alone: the queue reads a check's newest run, so a skipped run after a
 #   collaborator's push (a red check) would clear that red.
+# - Known gap (#2215): light asks only who pushed the HEAD commit. A collaborator's commit with the owner's or a bot's
+#   push on top is light too, and nothing checks it before the merge; Fork tests daily finds it on main afterwards.
 # Any other pull request is checked here on every event, over its own commits. "No database schema changes" is a
 # required check of the queue (.github/fork-pr-queue.json; a skip counts as passed), and fork-tests.yml's
 # fork_ci_result requires it too off the light lane (fork-checks-ran.py). A pull request from another fork gets
 # outside_pr. Test: fork-contracts.test.py (checks-daily, light-owner).
 #
 # pull_request_target stays for one job, outside_pr: a pull request from another fork gets it, and it fails. It
-# checks nothing out, runs nothing from the pull request, gets no token. pull_request_target runs this file from the
-# default branch, so a pull request cannot weaken it (its if: has no repository test, unchanged since #1858). Every
+# checks nothing out, runs nothing from the pull request, gets no token. pull_request_target runs this file as it is
+# on the pull request's base branch (main for every pull request into main), never the pull request's own copy, so a
+# pull request cannot weaken it (its if: has no repository test, unchanged since #1858). Every
 # other job starts with the pull request guard (this repository; on a pull request, only one whose branch is in this
 # repository) and skips on pull_request_target only on the owner's own push to the owner's own pull request. A
 # job skipped by its if: counts as passed, so a ruleset that requires a check of this file must also require
@@ -58,12 +61,13 @@ jobs:
       # parents or has a rebased copy there (same author, email, author time and subject; the oldest copy): the
       # rebase drops a commit upstream already holds (--empty=drop), so that commit itself may have no copy.
       # The tip an ancestor of that commit (a re-run of an older run): a newer run checked it, the range is empty.
-      # Fail closed, never a silent pass: the run or job list unreadable, the commit gone, nothing of it on the tip.
-      # No such run at all (the first one, or none of the last 100 runs passed): the step fails unless the
-      # repository variable FORK_CHECKS_FIRST_BASE names the main commit to start at (set it for that run only).
+      # Fail closed, never a silent pass: the run or job list unreadable, the commit gone, nothing of it on the tip,
+      # no such run at all (the first one, or none of the last 100 runs passed). The way out is the repository
+      # variable FORK_CHECKS_BASE: the newest main commit checked by hand. The range starts there when the runs give
+      # no start or an older one, and only while it is on main; it can stay set (a later passing run moves past it).
       # Test: fork-contracts.test.py (checks-daily) runs this script on a scratch repository.
-      # A pull request (not the owner's, see the top): pull_request_target runs this file from the default branch
-      # (HEAD_SHA, checked out), and the range is the pull request's base to its head, fetched as git objects only;
+      # A pull request (not the owner's, see the top): pull_request_target runs this file from the base branch
+      # (HEAD_SHA, its tip, checked out), and the range is the pull request's base to its head, fetched as git objects only;
       # nothing from them is checked out or run. A title or body edit checks again.
       - name: Check out the default branch and find the commits to check
         id: range
@@ -74,7 +78,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          FIRST_BASE: ${{ vars.FORK_CHECKS_FIRST_BASE }}
+          HAND_BASE: ${{ vars.FORK_CHECKS_BASE }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -125,60 +129,70 @@ jobs:
           git checkout -q --detach "$HEAD_SHA"
           caller=${GITHUB_WORKFLOW_REF%@*}
           caller=${caller##*/}
+          # FORK_CHECKS_BASE: the newest main commit checked by hand. It counts only while it is on main (an ancestor
+          # of the tip), and only where it is newer than what the runs give, or where they give nothing.
+          hand=
+          if [[ -n "${HAND_BASE:-}" ]]; then
+            if [[ "$HAND_BASE" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$HAND_BASE" HEAD 2>/dev/null; then
+              hand=$HAND_BASE
+            else
+              echo "::warning::The repository variable FORK_CHECKS_BASE ($HAND_BASE) names no commit of main up to $HEAD_SHA (main rewritten since?): it is not used."
+            fi
+          fi
+          why= prev= base=
           if ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$caller/runs?branch=$BRANCH&status=completed&per_page=100" \
               --jq '.workflow_runs[] | "\(.id) \(.head_sha)"'); then
-            echo "::error::Could not list the runs of $caller: nothing to start the range at."
-            exit 1
+            why="Could not list the runs of $caller"
+          else
+            while read -r id sha; do
+              [[ "$id" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
+              if ! passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?filter=latest&per_page=100" \
+                  --jq '.jobs[] | select(.conclusion == "success" and (.name | endswith(" / No database schema changes"))) | .id' --paginate); then
+                why="Could not list the jobs of run $id of $caller"
+                break
+              fi
+              if [[ -n "$passed" ]]; then
+                prev=$sha
+                break
+              fi
+            done <<< "$runs"
+            [[ -n "$why$prev" ]] || why="No run of $caller whose fork checks passed (of its last 100)"
           fi
-          prev=
-          while read -r id sha; do
-            [[ "$id" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
-            if ! passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?filter=latest&per_page=100" \
-                --jq '.jobs[] | select(.conclusion == "success" and (.name | endswith(" / No database schema changes"))) | .id' --paginate); then
-              echo "::error::Could not list the jobs of run $id of $caller: nothing to start the range at."
-              exit 1
-            fi
-            if [[ -n "$passed" ]]; then
-              prev=$sha
-              break
-            fi
-          done <<< "$runs"
           log="$RUNNER_TEMP/fork-checks-main.log"
           if [[ -z "$prev" ]]; then
-            if [[ ! "${FIRST_BASE:-}" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$FIRST_BASE" HEAD 2>/dev/null; then
-              echo "::error::No run of $caller whose fork checks passed, and FORK_CHECKS_FIRST_BASE names no main commit: set that repository variable to the commit to start at (for this first run only)."
-              exit 1
-            fi
-            base=$FIRST_BASE
-            echo "::notice::No run of $caller whose fork checks passed: starting at FORK_CHECKS_FIRST_BASE ($base)."
+            :
           elif git merge-base --is-ancestor "$prev" HEAD 2>/dev/null; then
             base=$prev
+          elif ! git_retry fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$prev"; then
+            why="The last run of $caller whose fork checks passed checked $prev, which can no longer be fetched"
+          elif git merge-base --is-ancestor HEAD "$prev"; then
+            base=$HEAD_SHA
+            echo "::notice::A newer run of $caller already checked $HEAD_SHA (it is an ancestor of $prev): nothing to check."
           else
-            if ! git_retry fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$prev"; then
-              echo "::error::The last run of $caller whose fork checks passed checked $prev, which can no longer be fetched: check the commits since then by hand."
-              exit 1
-            fi
-            if git merge-base --is-ancestor HEAD "$prev"; then
-              base=$HEAD_SHA
-              echo "::notice::A newer run of $caller already checked $HEAD_SHA (it is an ancestor of $prev): nothing to check."
-            else
-              git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' HEAD > "$log"
-              git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' "$prev" > "$log.prev"
-              base=$(awk -F '\037' '
-                NR == FNR { on[$1] = 1; copy[$2 FS $3 FS $4 FS $5] = $1; next }
-                $1 in on { print $1; exit }
-                ($2 FS $3 FS $4 FS $5) in copy { print copy[$2 FS $3 FS $4 FS $5]; exit }' "$log" "$log.prev")
-              if [[ -z "$base" ]]; then
-                echo "::error::The last run of $caller whose fork checks passed checked $prev; neither it nor a commit before it is on main or has a rebased copy there: check the commits since then by hand."
-                exit 1
-              fi
+            git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' HEAD > "$log"
+            git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' "$prev" > "$log.prev"
+            base=$(awk -F '\037' '
+              NR == FNR { on[$1] = 1; copy[$2 FS $3 FS $4 FS $5] = $1; next }
+              $1 in on { print $1; exit }
+              ($2 FS $3 FS $4 FS $5) in copy { print copy[$2 FS $3 FS $4 FS $5]; exit }' "$log" "$log.prev")
+            if [[ -n "$base" ]]; then
               echo "::notice::main was rewritten since $prev was checked: the range starts at $base."
+            else
+              why="The last run of $caller whose fork checks passed checked $prev; neither it nor a commit before it is on main or has a rebased copy there"
             fi
+          fi
+          if [[ -n "$hand" && "$base" != "$hand" ]] && { [[ -z "$base" ]] || git merge-base --is-ancestor "$base" "$hand"; }; then
+            echo "::notice::The range starts at FORK_CHECKS_BASE ($hand), the main commit checked by hand${base:+, newer than $base}${why:+ ($why)}."
+            base=$hand
+          fi
+          if [[ -z "$base" ]]; then
+            echo "::error::$why: nothing to start the range at. Check the main commits since the last check by hand (fork-schema-check.cjs) and set the repository variable FORK_CHECKS_BASE to the newest main commit checked."
+            exit 1
           fi
           echo "Checking $(git rev-list --count "$base..HEAD") main commit(s): $base..$HEAD_SHA"
           { echo "base=$base"; echo "head=$HEAD_SHA"; } >> "$GITHUB_OUTPUT"
 
-      # The owner's light lane on a pull request event (see the top): the default branch's script and its bot list
+      # The owner's light lane on a pull request event (see the top): the base branch's script and its bot list
       # (HEAD, which the range step checked out) say whether the owner or an owner's App bot wrote the pull request and
       # pushed its head. Light: every check below skips (the job passes); anything it cannot tell: they run.
       - name: The owner's light lane

@@ -11,7 +11,7 @@ the repository is public, so that lane is the owner's only. A pull request is li
   behind fork-gh-guard.sh).
 Trusted: the repository owner's account (owner_id), or one of the owner's App bots in bot_ids of
 .github/fork-light-lane.json, read from a commit the pull request cannot change (--config-ref: the base commit, or
-the default branch's copy that pull_request_target checks out). Accounts are matched by their numeric ids, which no
+the base branch's copy that pull_request_target checks out). Accounts are matched by their numeric ids, which no
 one else can take (a login can be renamed and re-registered).
 
 Never fails: anything it cannot read means not light, so the run checks everything. A config it cannot read (missing
