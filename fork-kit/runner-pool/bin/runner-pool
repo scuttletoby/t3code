@@ -1,0 +1,76 @@
+#!/usr/bin/python3 -IB
+"""runner-pool: a CI runner slot's Docker walls (root only). README.md says what each part is.
+
+  runner-pool slot-add SLOT        the slot's two users (rp-SLOT, rp-SLOT-d) and the -d user's subuid/subgid block
+  runner-pool slot-remove SLOT     wipe, then remove its users, subid lines and slice settings (not when quarantined)
+  runner-pool lease SLOT --job-unit UNIT --netns NS --class CLASS --memory-mb N --cpu-percent P [--tasks T]
+                     --job-paths FILE --resolv FILE
+                                   new folders and the per-job slice for one job; prints the slice's name. The
+                                   job paths are the launcher's JOB_PATHS list (the read-only view dockerd gets)
+  runner-pool docker-up SLOT       the slot's dockerd (runner-pool-docker@SLOT) and its gate (runner-pool-dockergate@
+                                   SLOT); prints the job's DOCKER_HOST socket
+  runner-pool wipe SLOT            kill, unmount, delete, clear keys, scan (the job unit's ExecStopPost=+); exit 1 and
+                                   quarantine on any finding
+  runner-pool scan SLOT            look only: what is left of the slot's uids (exit 1 when anything is)
+  runner-pool unquarantine SLOT    a full wipe and scan; the quarantine goes only when both pass
+  runner-pool status [SLOT...]     clean, dirty, leased, wiping or quarantined
+"""
+import argparse, os, sys
+
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+import pool  # noqa: E402
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog='runner-pool', description=__doc__.split('\n')[0])
+    sub = p.add_subparsers(dest='verb', required=True)
+    for verb in ('slot-add', 'slot-remove', 'docker-up', 'wipe', 'scan', 'unquarantine'):
+        sub.add_parser(verb).add_argument('slot')
+    le = sub.add_parser('lease')
+    le.add_argument('slot')
+    le.add_argument('--job-unit', required=True)
+    le.add_argument('--netns', required=True)
+    le.add_argument('--class', dest='cls', required=True)
+    le.add_argument('--memory-mb', type=int, required=True)
+    le.add_argument('--cpu-percent', type=int, required=True)
+    le.add_argument('--tasks', type=int, default=4096)
+    le.add_argument('--job-paths', required=True)
+    le.add_argument('--resolv', required=True)
+    st = sub.add_parser('status')
+    st.add_argument('slot', nargs='*')
+    a = p.parse_args(argv)
+    if os.geteuid() != 0:
+        pool.say('root only')
+        return 2
+    try:
+        pool.enter_host_mounts()
+        if a.verb == 'slot-add':
+            pool.slot_add(a.slot)
+        elif a.verb == 'slot-remove':
+            pool.slot_remove(a.slot)
+        elif a.verb == 'lease':
+            pool.lease(a.slot, a.job_unit, a.netns, a.cls, a.memory_mb, a.cpu_percent, a.tasks, a.job_paths, a.resolv,
+                       os.path.join(KIT, 'lib'))
+        elif a.verb == 'docker-up':
+            pool.docker_up(a.slot)
+        elif a.verb == 'wipe':
+            return 0 if pool.wipe(a.slot) else 1
+        elif a.verb == 'scan':
+            found = pool.scan(pool.Slot(a.slot))
+            for x in found:
+                print(x)
+            return 1 if found else 0
+        elif a.verb == 'unquarantine':
+            pool.unquarantine(a.slot)
+        elif a.verb == 'status':
+            for row in pool.status(a.slot or pool.all_slots()):
+                print(row)
+    except pool.PoolError as e:
+        pool.say(str(e))
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
