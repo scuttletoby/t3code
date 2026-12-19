@@ -401,7 +401,12 @@ ones of the first patch that stopped. Then:
    release published) and start fork-follow with it:
    `gh workflow run fork-follow.yml -f series_ref=<branch> -f series_sha=<branch head>`. Never push it
    to main: the run does that. A branch head other than series_sha, or one the file on main does not
-   name, stops the run with nothing moved; a new push to the branch needs a new approval. The run reads
+   approve, stops the run with nothing moved. Start the note with `branch=<branch>` to approve the
+   branch from that head on: when a run stops (a conflict with what main gained, a schema or seam
+   refusal), push the fix as plain commits on top of the branch and start the run again with the new
+   head, no new approval. That later head must descend from the approved one without a merge commit,
+   so the upstream code stays what the review read; the run's summary lists the commits on top for the
+   nightly reading. Without `branch=`, or after a rebase or merge, a new head needs a new line. The run reads
    the file at its own commit and at main's head when it plans, and both must name the head with the
    same main commit: removing the line from main withdraws the approval, also for a re-run or a run
    queued before the removal.
