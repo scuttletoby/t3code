@@ -1244,14 +1244,19 @@ class Reporter(Case):
         self.assertIn('FAIL  report', out)
         self.assertIn('FAIL  agent', out)
 
-    def test_an_older_kit_s_group_key_is_closed_and_reporter_changes_keep_t3_running(self):
+    def test_an_older_kit_s_group_key_is_replaced_and_reporter_changes_keep_t3_running(self):
         self.ready()
-        os.chmod(self.path(self.KEY), 0o640)   # as the kit before root sent the reports left it
+        os.chmod(self.path(self.KEY), 0o640)   # as the kit before root sent the reports left it: maybe out
         os.unlink(self.path('/log/systemctl'))
-        self.machine({**CONFIG, 'caretakerReport': {**self.REPORT, 'globs': ['~/projects/*']}})
+        self.machine({**CONFIG, 'caretakerReport': {**self.REPORT, 'globs': ['~/projects/*'], 'from': ['100.70.0.9']}})
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.log('ssh-keygen')), 2)   # a new key, not the old one with a new mode
+        self.assertIn('replace its pin', out)
+        self.assertIn('restrict,from="100.70.0.9" ssh-ed25519 ', out)
         self.assertEqual(stat.S_IMODE(os.stat(self.path(self.KEY)).st_mode), 0o600)
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertEqual(len(self.log('ssh-keygen')), 2)   # replaced once
         self.assertIn('caretaker report --gather-as agent:pc-agents-report', self.read(
             '/etc/systemd/system/pc-agents-report.service'))
         self.assertNotIn('restart t3code-agents.service', self.log())
@@ -1289,7 +1294,8 @@ class Reporter(Case):
     def test_a_machine_file_it_cannot_trust_is_refused(self):
         for bad, words in (({'gid': 1100}, 'not the agent\'s own'), ({'host': 'fd7a::1'}, 'an IPv4 address'),
                            ({'globs': ['~/x"; rm -rf /']}, 'path glob'), ({'globs': ['~/%h']}, 'path glob'),
-                           ({'hostKey': 'ssh-ed25519 short'}, 'host key'), ({'extra': 1}, 'unknown key')):
+                           ({'hostKey': 'ssh-ed25519 short'}, 'host key'), ({'extra': 1}, 'unknown key'),
+                           ({'from': ['1.2.3.4",x']}, 'IP networks')):
             with self.subTest(bad=bad):
                 self.machine({**CONFIG, 'caretakerReport': {**self.REPORT, **bad}})
                 code, out = self.setup_run()
