@@ -1554,3 +1554,39 @@ test("e2e: the workflow's checkout works on a tree with gitlinks and no .gitmodu
     for (const dir of [origin.dir, ...runners]) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("e2e: in a partial clone, a blob made here is not asked of the remote, which refuses it", () => {
+  // fork-follow's plan picks main's newer commits onto a prepared series before it runs this check: the blobs those
+  // picks make are on no remote, and asking for them in the batch with the missing ones made the remote refuse the
+  // whole batch ("not our ref"), which crashed the check.
+  const origin = scratchRepo();
+  origin.git("config", "uploadpack.allowFilter", "true");
+  origin.git("config", "uploadpack.allowAnySHA1InWant", "true");
+  let runner;
+  try {
+    const prev = origin.commit(BASE_TREE);
+    const tip = origin.commit({ "apps/server/src/feature/Store.ts": "export const x = 2;\n" });
+    const run = runCheckoutStep(origin, { HEAD_SHA: tip, PREV: prev });
+    runner = run.dir;
+    assert.equal(run.code, 0, run.output);
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: run.dir, env: origin.env, encoding: "utf8" }).trim();
+    const store = path.join(run.dir, "apps/server/src/feature/Store.ts");
+    fs.writeFileSync(store, "export const made = 3;\n");
+    git("add", "apps/server/src/feature/Store.ts");
+    git("commit", "-q", "-m", "made here");
+    const made = git("rev-parse", "HEAD:apps/server/src/feature/Store.ts");
+    assert.notEqual(git("rev-list", "--objects", "--missing=print", prev).match(/^\?/m), null);
+
+    const checked = spawnSync(process.execPath, [SCRIPT, prev, "HEAD"], {
+      cwd: run.dir,
+      env: origin.env,
+      encoding: "utf8",
+    });
+    assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+    assert.doesNotMatch(checked.stderr, new RegExp(`not our ref ${made}`));
+  } finally {
+    for (const dir of [origin.dir, runner].filter(Boolean))
+      fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
