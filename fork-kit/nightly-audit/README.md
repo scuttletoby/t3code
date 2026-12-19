@@ -65,18 +65,18 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
 
 Read at the target commit; no file means the project is off. See [project.example.json](project.example.json).
 
-| Key                                                                   | Meaning                                                                                                    |
-| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `version`                                                             | `1`                                                                                                        |
-| `window`                                                              | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done           |
-| `suites`                                                              | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` pins the target (step 2)  |
-| `deployed`                                                            | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                       |
-| `criticalFrom`                                                        | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                  |
-| `criticalPaths`, `ignorePaths`                                        | globs in the gate's dialect (`**` whole segments, `*` within one)                                          |
-| `areas`, `areaDepth`                                                  | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                   |
-| `lensPrompt`                                                          | a path in the project the lenses also apply                                                                |
-| `lens`, `writer`                                                      | `{"priority": n}`; writer also `capacityMb`                                                                |
-| `baselineSince`, `baselineDays`, `maxGroups`, `maxAttempts`, `branch` | see above                                                                                                  |
+| Key                                                                   | Meaning                                                                                                   |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `version`                                                             | `1`                                                                                                       |
+| `window`                                                              | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done          |
+| `suites`                                                              | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` pins the target (step 2) |
+| `deployed`                                                            | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                      |
+| `criticalFrom`                                                        | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                 |
+| `criticalPaths`, `ignorePaths`                                        | globs in the gate's dialect (`**` whole segments, `*` within one)                                         |
+| `areas`, `areaDepth`                                                  | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                  |
+| `lensPrompt`                                                          | a path in the project the lenses also apply                                                               |
+| `lens`, `writer`                                                      | `{"priority": n}`; writer also `capacityMb`                                                               |
+| `baselineSince`, `baselineDays`, `maxGroups`, `maxAttempts`, `branch` | see above                                                                                                 |
 
 ## Host config: `~/.config/nightly-audit/config.json`
 
