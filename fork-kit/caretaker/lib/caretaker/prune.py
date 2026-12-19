@@ -682,7 +682,7 @@ def _pushed(machines_dir, name, kind, since, now=None):
         raise OSError(f'{kind} report unreadable: wrong shape')
     if not isinstance(since, (int, float)):
         raise OSError('no earlier pass to compare its report with')
-    if r['received'] < since:
+    if r['received'] <= since:     # since: the newest stamp the previous pass allowed; a report counts in one pass
         raise OSError(f'its last {kind} report ({iso(r["received"])}) came before the previous pass ({iso(since)}): '
                       'it stopped reporting')
     limit = now() if callable(now) else time.time() if now is None else now     # the clock at read time
@@ -1113,7 +1113,13 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     machines = os.path.join(sd, 'machines')
     since = st.get('passAt') if isinstance(st.get('passAt'), (int, float)) else None
     st['passAt'] = now
-    latest = lambda: max(clock(), now)      # called at each report's read: reading the sources takes tens of seconds
+    # the newest report allowed: the clock when the report is read (reading the sources takes tens of seconds). The
+    # highest limit used becomes the next pass's `since`, so no report counts in two passes: a delete planned on one
+    # report needs a newer one (a machine that stopped reporting right after the plan is unknown, not still fresh)
+
+    def latest():
+        st['passAt'] = max(st['passAt'], clock(), now)
+        return st['passAt']
     trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd, machines, since,
                                                       latest)  # newest report allowed: the clock when it is read
     # T3 does not say which branch a child on a linked machine works on: only that machine's worktrees can
