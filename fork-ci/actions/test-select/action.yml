@@ -2,7 +2,8 @@ name: test-select
 description: >-
   Which test files can this pull request's change reach? Works out every test file's inputs from the
   checkout each run (imports, paths it names, scripts it runs) and lists the tests a changed path reaches.
-  Anything unclear, and every run that is not a pull request, means every test. Usage: README.md next to this file.
+  A push picks from the pushed range (the event's before .. HEAD). Anything unclear (a new branch, a force push), and
+  every run that is neither a pull request nor a push, means every test. Usage: README.md next to this file.
 inputs:
   config:
     description: >-
@@ -12,7 +13,7 @@ inputs:
     default: .github/test-select.json
 outputs:
   all:
-    description: "'false' only when a pull request's tests were picked; test != 'false' (empty means every test)."
+    description: "'false' only when a pull request's or push's tests were picked; test != 'false' (empty means every test)."
     value: ${{ steps.select.outputs.all }}
   count:
     description: How many test files the list holds.
@@ -33,6 +34,60 @@ runs:
     - name: Refuse a git config actions/checkout does not write (fork-ci git-clean)
       shell: bash
       run: exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require
+    # A push diffs from the event's `before`: fetch it when the checkout lacks it (a full checkout lacks only a commit
+    # that is not HEAD's ancestor, a force push: test_select.py then runs every test; a shallow one is left as it is,
+    # also every test). Never fails the step: an error or a refused fetch means every test, said by test_select.py.
+    - name: Fetch the push's before commit when the checkout lacks it
+      if: github.event_name == 'push'
+      shell: bash
+      env:
+        BEFORE: ${{ github.event.before }}
+      run: |
+        set -uo pipefail
+        # git_retry: a copy of .github/scripts/fork-git-retry.sh (this action runs no file of the checkout);
+        # fork-git-retry.test.py holds it to that file.
+        git_retry() {
+          local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+          net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
+          net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
+          net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
+          net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+          net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
+          real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
+          real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
+          read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
+          while :; do
+            limit=$((end - SECONDS))
+            ((limit < ${GIT_RETRY_TRY:-90})) || limit=${GIT_RETRY_TRY:-90}
+            ((limit > 0)) || limit=1
+            code=0
+            if [[ -n "${GIT_RETRY_STDIN:-}" ]]; then
+              { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&- < "$GIT_RETRY_STDIN")" || code=$?; } 3>&1
+            else
+              { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&-)" || code=$?; } 3>&1
+            fi
+            [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+            ((code)) || return 0
+            if ((code != 124 && code != 137)) && { ! grep -qE "$net" <<< "$err" || grep -qE "$real" <<< "$err"; }; then
+              return "$code"
+            fi
+            if ((try > ${#waits[@]})) || ((SECONDS + ${waits[try - 1]} + 5 > end)); then
+              echo "::error::git $1: a connection error on try $try, the last one (git_retry: no tries or time left)" >&2
+              return "$code"
+            fi
+            echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
+            sleep "${waits[try - 1]}"
+            try=$((try + 1))
+          done
+        }
+        [[ "$BEFORE" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ && ! "$BEFORE" =~ ^0+$ ]] || exit 0
+        git cat-file -e "$BEFORE^{commit}" 2> /dev/null && exit 0
+        if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+          echo "The push's before commit ${BEFORE:0:10} is not in this shallow checkout: every test runs."
+          exit 0
+        fi
+        git_retry fetch --no-tags --no-write-fetch-head origin "$BEFORE" ||
+          echo "::warning::could not fetch the push's before commit ${BEFORE:0:10}: every test runs"
     # Only code from this action's folder (the caller's pinned SHA) runs; the checkout is parsed, never run.
     # The script also reads the runner's GITHUB_SHA and GITHUB_EVENT_PATH (HEAD must be GitHub's merge commit).
     - id: select
