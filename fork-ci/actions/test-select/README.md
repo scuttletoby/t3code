@@ -240,10 +240,10 @@ commit the remote lacks) runs every test, and so does a `base` equal to HEAD (no
 ends with `(changed since the base input <sha>)`. A pull request ignores `base`: it always picks from its merge base.
 
 ```yaml
-      - id: select
-        uses: scuttletoby/t3code/fork-ci/actions/test-select@<release sha> # ci/vN
-        with:
-          base: ${{ steps.last-green.outputs.sha }} # empty: the push's before
+- id: select
+  uses: scuttletoby/t3code/fork-ci/actions/test-select@<release sha> # ci/vN
+  with:
+    base: ${{ steps.last-green.outputs.sha }} # empty: the push's before
 ```
 
 ## Every test runs when

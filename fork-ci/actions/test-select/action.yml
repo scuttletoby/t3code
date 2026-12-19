@@ -18,7 +18,7 @@ inputs:
       full SHA on HEAD's first-parent line; anything else runs every test). Empty: the event's before. A pull
       request always picks from its merge base.
     required: false
-    default: ''
+    default: ""
 outputs:
   all:
     description: "'false' only when a pull request's or push's tests were picked; test != 'false' (empty means every test)."
