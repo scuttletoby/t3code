@@ -13,6 +13,7 @@ import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import { serviceOnSql } from "./storeOnSql.ts";
 import { type FindThread, type LineageThread, makeStarterPickCheck } from "./claudeMcpProfile.ts";
 import {
   type StarterPickRecord,
@@ -248,9 +249,10 @@ export const makeDelegateMcpProfile = Effect.fnUntraced(function* (
   const store = yield* makeStarterPickStore;
   const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const receiptStore = Option.isSome(sql)
-    ? yield* CommandReceiptStore.CommandReceiptStoreV2.pipe(
-        Effect.provide(CommandReceiptStore.layer),
-        Effect.provideService(SqlClient.SqlClient, sql.value),
+    ? yield* serviceOnSql(
+        CommandReceiptStore.CommandReceiptStoreV2,
+        CommandReceiptStore.layer,
+        sql.value,
       )
     : undefined;
   const hasReceipt =
