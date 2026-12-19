@@ -33,6 +33,8 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import * as McpToolExposure from "../../McpToolExposure.ts";
 import { WaitsToolkit } from "./tools.ts";
+import { BackgroundPolicy } from "../../../background/BackgroundPolicy.ts";
+import { SessionStore } from "../../../auth/SessionStore.ts";
 
 const NOW = Date.parse("2026-11-14T12:00:00.000Z");
 const PROJECT = ProjectId.make("project:mcp-test");
@@ -111,6 +113,8 @@ const toolsLayer = (input: {
     Layer.mock(PeerForwarding.PeerForwarding)({}),
     Layer.mock(Playtest)({ filePath: "unused" }),
     Layer.mock(LaneStore)({}),
+    Layer.mock(BackgroundPolicy)({}),
+    Layer.mock(SessionStore)({ cookieName: "unused", legacyCookieName: undefined }),
   );
   const made = WaitService.make({
     filePath: input.filePath,
@@ -731,12 +735,13 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "lane_release",
               "handoff_now",
               "needs_you_step",
+              "owner_device",
               "host_read",
               "host_stat",
               "host_list",
             ],
           );
-          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools, handoff_now, needs_you_step and the host read tools share the toolkit; their budget is ForkAgentContextBudget's.
+          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools, handoff_now, needs_you_step, owner_device and the host read tools share the toolkit; their budget is ForkAgentContextBudget's.
           const listed = all.filter((tool) => tool.name.startsWith("wait_"));
           const total = listed.reduce((sum, tool) => sum + tool.description.length, 0);
           assert.isAtMost(total, 900);

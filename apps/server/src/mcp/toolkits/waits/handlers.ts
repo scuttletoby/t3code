@@ -20,6 +20,7 @@ import { lensStartCall } from "../../../fork/reviewRules/lensStartTool.ts";
 import { threadRolesCall } from "../../../fork/threadRolesTool.ts";
 import { rolePassCall } from "../../../fork/threadRolePassTool.ts";
 import { needsYouStepCall } from "../../../fork/needsYou/needsYouTool.ts";
+import { ownerDeviceCall } from "../../../fork/ownerDevice/ownerDeviceTool.ts";
 import {
   asListResult,
   asReadResult,
@@ -134,6 +135,7 @@ const handlers = {
   lane_release: McpToolAccess.actsAsCaller((input) => laneReleaseCall(input)),
   handoff_now: McpToolAccess.actsAsCaller(() => handoffNowCall()),
   needs_you_step: McpToolAccess.actsAsCaller((input) => needsYouStepCall(input)),
+  owner_device: McpToolAccess.reads(() => ownerDeviceCall()),
   // Fork (host tools): the agent machine checks its hostTools setting before it forwards
   // (launchMcpProfile.ts checkForwarded); the computer checks the rest (hostReadTools.ts).
   host_read: McpToolAccess.reads((input) =>

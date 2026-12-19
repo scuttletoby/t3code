@@ -30,6 +30,8 @@ import { Waits } from "../../waits/WaitWorker.ts";
 import * as LaneStore from "./LaneStore.ts";
 import { BOARD_NOTES_PER_LANE } from "./laneTools.ts";
 import { withAccessDenied } from "../../testUtils/forkFileAccess.ts";
+import { BackgroundPolicy } from "../../background/BackgroundPolicy.ts";
+import { SessionStore } from "../../auth/SessionStore.ts";
 
 const PROJECT = ProjectId.make("project:mcp-test");
 const OTHER_PROJECT = ProjectId.make("project:elsewhere");
@@ -112,6 +114,8 @@ const toolsLayerWith = <E>(directory: string, settings: Layer.Layer<ServerSettin
     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
     Layer.mock(PeerForwarding.PeerForwarding)({}),
     Layer.mock(Playtest)({ filePath: "unused" }),
+    Layer.mock(BackgroundPolicy)({}),
+    Layer.mock(SessionStore)({ cookieName: "unused", legacyCookieName: undefined }),
     Layer.mock(ProjectService)({}),
     Layer.mock(ProviderRegistry)({}),
   );

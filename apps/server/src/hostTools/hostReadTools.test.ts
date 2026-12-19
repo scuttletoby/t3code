@@ -38,6 +38,8 @@ import { HOST_READ_POLICY_FILE, hostReadSetup, type HostReadMachine } from "./ho
 import { nodeHostPathFs, resolveHostPath } from "./hostPath.ts";
 import { decide, isSecretPath } from "./hostPolicy.ts";
 import { makeNodeHostReadFs } from "./hostRead.ts";
+import { BackgroundPolicy } from "../background/BackgroundPolicy.ts";
+import { SessionStore } from "../auth/SessionStore.ts";
 
 const HERE = EnvironmentId.make("environment-agent-machine");
 const PC = EnvironmentId.make("environment-owners-pc");
@@ -105,6 +107,8 @@ const toolsLayer = (settings: object, forwarded: Array<unknown>) =>
         Layer.mock(ProjectService)({}),
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         Layer.mock(LaneStore)({}),
+        Layer.mock(BackgroundPolicy)({}),
+        Layer.mock(SessionStore)({ cookieName: "unused", legacyCookieName: undefined }),
         ServerSettingsService.layerTest(settings),
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-host-read-tools-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
