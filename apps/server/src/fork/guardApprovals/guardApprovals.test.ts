@@ -1,0 +1,406 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the test writes request files the way a guard hook would.
+// Issue 1824: a command an agent guard refused, approved once by a person's tap. The tap decides
+// only what the page showed; only decisions this server recorded are relayed; untrusted files
+// never crash or hang the list, a tap or the start.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import type * as Path from "effect/Path";
+
+import * as ServerConfig from "../../config.ts";
+import {
+  declinedText,
+  decideGuardApproval,
+  type GuardApprovalsWorld,
+  type GuardNotify,
+  type GuardThread,
+  listGuardApprovals,
+  sweepGuardApprovals,
+} from "./guardApprovals.ts";
+import {
+  approvalSha,
+  DECISION_VALID_MS,
+  FILE_MAX_BYTES,
+  GUARD_APPROVALS_LEDGER_FOLDER,
+  makeGuardApprovalsStore,
+} from "./guardApprovalsStore.ts";
+
+const withConfig = <A, E>(
+  effect: Effect.Effect<A, E, ServerConfig.ServerConfig | FileSystem.FileSystem | Path.Path>,
+) =>
+  effect.pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-guard-approvals-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  );
+
+// Files get real mtimes, and the start prunes by mtime: the test's clock is the real one.
+const NOW = DateTime.toEpochMillis(DateTime.nowUnsafe());
+const COMMAND = "git push origin HEAD";
+const SHA = approvalSha(COMMAND, []);
+const CWD = "/work/repo";
+
+const request = (id: string, threadId: string | null, extra: Record<string, unknown> = {}) => ({
+  version: 1,
+  id,
+  guard: "actions-disable-guard",
+  threadId,
+  command: COMMAND,
+  commandSha256: SHA,
+  cwd: CWD,
+  reason: "disables a workflow",
+  createdAt: NOW - 1000,
+  ...extra,
+});
+
+const tap = (id: string, decision: "approve" | "decline" = "approve") => ({
+  id,
+  decision,
+  commandSha256: SHA,
+  cwd: CWD,
+});
+
+const writeIn = (dir: string, folder: string, name: string, body: unknown) => {
+  // As the guard does: folders 0700, files 0600.
+  NodeFS.mkdirSync(NodePath.join(dir, folder), { recursive: true, mode: 0o700 });
+  NodeFS.writeFileSync(
+    NodePath.join(dir, folder, name),
+    typeof body === "string" ? body : JSON.stringify(body),
+    { mode: 0o600 },
+  );
+};
+const writeRequest = (dir: string, name: string, body: unknown) =>
+  writeIn(dir, "requests", name, body);
+
+/** Threads by id (a missing one is not there; `gone`: archived or deleted), and the wakes sent. */
+const fakeWorld = (
+  threads: Record<string, GuardThread & { readonly gone?: boolean }>,
+  answer?: (threadId: string) => GuardNotify,
+): GuardApprovalsWorld & {
+  readonly sent: Array<{ threadId: string; requestId: string; text: string }>;
+} => {
+  const sent: Array<{ threadId: string; requestId: string; text: string }> = [];
+  return {
+    sent,
+    textMax: 1500,
+    shell: (threadId) => Effect.succeed(threads[threadId] ?? null),
+    notify: (threadId, requestId, text) =>
+      Effect.sync(() => {
+        const forced = answer?.(threadId);
+        if (forced !== undefined && forced !== "sent") return forced;
+        const thread = threads[threadId];
+        if (thread === undefined || thread.gone === true) return "gone" as const;
+        sent.push({ threadId, requestId, text });
+        return "sent" as const;
+      }),
+  };
+};
+
+const TREE = {
+  root: { title: "Root", parentThreadId: null },
+  child: { title: "Child", parentThreadId: "root" },
+  grandchild: { title: "Grandchild", parentThreadId: "child" },
+};
+
+it("the sha is the guard's approval_sha (words joined by one space, then each script)", () => {
+  // Both from the guard's Python: hashlib.sha256(...).hexdigest().
+  assert.strictEqual(
+    approvalSha(COMMAND, []),
+    "6ffb34d0baed6b65dac60a7fa700fdb7ffcdc088f2b269bf740ebe3c02348f31",
+  );
+  assert.strictEqual(
+    approvalSha(" bash\t x.sh\u3000--go\u2028 ", [["/w/x.sh", "b".repeat(64)]]),
+    "d2e7a1fdce3fa28f1ce5095d433732aa3261e8434c6b9f9c86b5e05db3e6c744",
+  );
+  assert.strictEqual(
+    approvalSha("rm -rf\vbuild\u001c\u0085x", []),
+    "c79d4f9da3fe784badcb5d727a11c96866320b33a3f17248f5eec2260e7eabdc",
+  );
+});
+
+it.effect("a grandchild's request is listed under its root thread", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      writeRequest(store.dir!, "aaaaaaaaaaaaaaaa.json", request("aaaaaaaaaaaaaaaa", "grandchild"));
+      const list = yield* listGuardApprovals(store, fakeWorld(TREE), NOW);
+      assert.strictEqual(list.state, "read");
+      if (list.state !== "read") return;
+      assert.deepStrictEqual(
+        list.approvals.map((each) => [each.threadTitle, each.topThreadId, each.topThreadTitle]),
+        [["Grandchild", "root", "Root"]],
+      );
+      assert.strictEqual(list.approvals[0]!.commandSha256, SHA);
+    }),
+  ),
+);
+
+it.effect("approve writes one decision and wakes the requester once; a second tap is already", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const id = "bbbbbbbbbbbbbbbb";
+      writeRequest(store.dir!, `${id}.json`, request(id, "child"));
+      const world = fakeWorld(TREE);
+      const first = yield* decideGuardApproval(store, world, tap(id), NOW);
+      assert.deepStrictEqual(first, {
+        state: "decided",
+        decision: "approved",
+        wake: { type: "woken", threadId: "child", top: false, held: false },
+      });
+      const file = NodePath.join(store.dir!, "decisions", `${id}.json`);
+      assert.deepStrictEqual(JSON.parse(NodeFS.readFileSync(file, "utf8")), {
+        version: 1,
+        id,
+        decision: "approved",
+        commandSha256: SHA,
+        cwd: CWD,
+        // ISO 8601 in UTC, as the guard reads them.
+        decidedAt: DateTime.formatIso(DateTime.makeUnsafe(NOW)),
+        until: DateTime.formatIso(DateTime.makeUnsafe(NOW + DECISION_VALID_MS)),
+      });
+      assert.strictEqual(NodeFS.statSync(file).mode & 0o777, 0o600);
+      assert.strictEqual(world.sent.length, 1);
+      assert.strictEqual(world.sent[0]!.requestId, `guard-approval:${id}`);
+      assert.include(
+        world.sent[0]!.text,
+        `[guard approval ${id}] The owner approved this command once.`,
+      );
+      assert.include(world.sent[0]!.text, `\n\`\`\`\n${COMMAND}\n\`\`\``);
+
+      const second = yield* decideGuardApproval(store, world, tap(id, "decline"), NOW + 5);
+      assert.deepStrictEqual(second, {
+        state: "already",
+        decision: "approved",
+        wake: { type: "earlier" },
+      });
+      assert.strictEqual(world.sent.length, 1);
+      // Decided: no longer listed.
+      const list = yield* listGuardApprovals(store, world, NOW + 5);
+      assert.deepStrictEqual(list.state === "read" ? list.approvals : null, []);
+    }),
+  ),
+);
+
+it.effect("the requester gone: its top thread is woken", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const id = "cccccccccccccccc";
+      writeRequest(store.dir!, `${id}.json`, request(id, "grandchild"));
+      const world = fakeWorld({ ...TREE, grandchild: { ...TREE.grandchild, gone: true } });
+      const answer = yield* decideGuardApproval(store, world, tap(id), NOW);
+      assert.deepStrictEqual(answer.state === "decided" ? answer.wake : null, {
+        type: "woken",
+        threadId: "root",
+        top: true,
+        held: false,
+      });
+      assert.deepStrictEqual(
+        world.sent.map((each) => each.threadId),
+        ["root"],
+      );
+    }),
+  ),
+);
+
+it.effect("decline wakes with the decline text; an mcp:launch thread id is a thread", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const id = "dddddddddddddddd";
+      const launched = "mcp:launch:3f9a1c2b7d4e5f60";
+      writeRequest(store.dir!, `${id}.json`, request(id, launched));
+      const world = fakeWorld({
+        ...TREE,
+        [launched]: { title: "Launched", parentThreadId: "root" },
+      });
+      const list = yield* listGuardApprovals(store, world, NOW);
+      assert.deepStrictEqual(
+        list.state === "read" ? list.approvals.map((each) => each.topThreadId) : null,
+        ["root"],
+      );
+      const answer = yield* decideGuardApproval(store, world, tap(id, "decline"), NOW);
+      assert.strictEqual(answer.state, "decided");
+      assert.deepStrictEqual(world.sent, [
+        { threadId: launched, requestId: `guard-approval:${id}`, text: declinedText(id) },
+      ]);
+      assert.strictEqual(
+        declinedText(id),
+        `[guard approval ${id}] The owner declined: do not run it.`,
+      );
+    }),
+  ),
+);
+
+it.effect("a request whose sha does not match is skipped; a tap on other text is refused", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const dir = store.dir!;
+      // The file says one command, the sha another: never shown, never decided.
+      writeRequest(
+        dir,
+        "mmmmmmmmmmmmmmmm.json",
+        request("mmmmmmmmmmmmmmmm", "root", { command: "git push --force origin HEAD" }),
+      );
+      // A script the command runs is part of the sha.
+      const scripts = [["/work/repo/x.sh", "b".repeat(64)]] as const;
+      writeRequest(
+        dir,
+        "nnnnnnnnnnnnnnnn.json",
+        request("nnnnnnnnnnnnnnnn", "root", {
+          command: "bash x.sh",
+          scripts,
+          commandSha256: approvalSha("bash x.sh", scripts),
+        }),
+      );
+      const id = "pppppppppppppppp";
+      writeRequest(dir, `${id}.json`, request(id, "root"));
+      const world = fakeWorld(TREE);
+      const list = yield* listGuardApprovals(store, world, NOW);
+      assert.strictEqual(list.state, "read");
+      if (list.state !== "read") return;
+      assert.deepStrictEqual(list.approvals.map((each) => each.id).toSorted(), [
+        "nnnnnnnnnnnnnnnn",
+        id,
+      ]);
+      assert.deepStrictEqual(list.skipped, [
+        {
+          file: "mmmmmmmmmmmmmmmm.json",
+          issue: "its commandSha256 does not match its command and scripts",
+        },
+      ]);
+      assert.deepStrictEqual(
+        yield* decideGuardApproval(store, world, tap("mmmmmmmmmmmmmmmm"), NOW),
+        { state: "unknown" },
+      );
+      // What the page showed differs from the file now (sha, or folder): nothing decided.
+      const otherSha = { ...tap(id), commandSha256: "c".repeat(64) };
+      assert.deepStrictEqual(yield* decideGuardApproval(store, world, otherSha, NOW), {
+        state: "changed",
+      });
+      const otherCwd = { ...tap(id), cwd: "/work/other" };
+      assert.deepStrictEqual(yield* decideGuardApproval(store, world, otherCwd, NOW), {
+        state: "changed",
+      });
+      assert.isFalse(NodeFS.existsSync(NodePath.join(dir, "decisions", `${id}.json`)));
+      assert.deepStrictEqual(world.sent, []);
+    }),
+  ),
+);
+
+it.effect("a nested version, an oversize file, a FIFO or a symlink never crash or hang", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const dir = store.dir!;
+      const fifos = (yield* HostProcess.Platform) !== "win32";
+      yield* store.tidy(NOW);
+      const nested = `{"version":${"[".repeat(5000)}${"]".repeat(5000)}}`;
+      writeRequest(dir, "eeeeeeeeeeeeeeee.json", request("eeeeeeeeeeeeeeee", "root"));
+      writeRequest(dir, "ffffffffffffffff.json", nested);
+      writeRequest(dir, "gggggggggggggggg.json", "x".repeat(FILE_MAX_BYTES + 1));
+      writeIn(dir, "decisions", "eeeeeeeeeeeeeeee.json", nested);
+      writeIn(dir, "decisions", "gggggggggggggggg.json", "x".repeat(FILE_MAX_BYTES + 1));
+      NodeFS.symlinkSync("/dev/zero", NodePath.join(dir, "requests", "qqqqqqqqqqqqqqqq.json"));
+      writeIn(dir, "requests", "notes.txt", "hello");
+      // A guard's write still in flight: not read, not named.
+      writeIn(dir, "requests", ".jjjjjjjjjjjjjjjj.tmp", "{");
+      if (fifos) {
+        for (const folder of ["requests", "decisions", GUARD_APPROVALS_LEDGER_FOLDER]) {
+          const at =
+            folder === GUARD_APPROVALS_LEDGER_FOLDER
+              ? NodePath.join(dir, "..", folder, "hhhhhhhhhhhhhhhh.json")
+              : NodePath.join(dir, folder, "hhhhhhhhhhhhhhhh.json");
+          NodeChildProcess.execFileSync("mkfifo", [at]);
+        }
+      }
+      const world = fakeWorld(TREE);
+      yield* sweepGuardApprovals(store, world, NOW);
+      const list = yield* listGuardApprovals(store, world, NOW);
+      assert.strictEqual(list.state, "read");
+      if (list.state !== "read") return;
+      // `eeee` has a decision file this server did not write: named, not listed.
+      assert.deepStrictEqual(list.approvals, []);
+      assert.deepStrictEqual(list.skipped.map((each) => each.file).toSorted(), [
+        "eeeeeeeeeeeeeeee.json",
+        "ffffffffffffffff.json",
+        "gggggggggggggggg.json",
+        ...(fifos ? ["hhhhhhhhhhhhhhhh.json"] : []),
+        "notes.txt",
+        "qqqqqqqqqqqqqqqq.json",
+      ]);
+      for (const id of [
+        "ffffffffffffffff",
+        "gggggggggggggggg",
+        "hhhhhhhhhhhhhhhh",
+        "qqqqqqqqqqqqqqqq",
+      ]) {
+        const answer = yield* decideGuardApproval(store, world, tap(id), NOW);
+        assert.include(["unknown", "unreadable"], answer.state, id);
+      }
+      assert.deepStrictEqual(world.sent, []);
+    }),
+  ),
+);
+
+it.effect("a decision file this server did not write is never relayed", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const dir = store.dir!;
+      const id = "rrrrrrrrrrrrrrrr";
+      writeRequest(dir, `${id}.json`, request(id, "root"));
+      // An agent writes an approval itself, in the shape the guard reads.
+      writeIn(dir, "decisions", `${id}.json`, {
+        version: 1,
+        id,
+        decision: "approved",
+        commandSha256: SHA,
+        cwd: CWD,
+        decidedAt: DateTime.formatIso(DateTime.makeUnsafe(NOW)),
+        until: DateTime.formatIso(DateTime.makeUnsafe(NOW + DECISION_VALID_MS)),
+      });
+      const world = fakeWorld(TREE);
+      yield* sweepGuardApprovals(store, world, NOW);
+      const answer = yield* decideGuardApproval(store, world, tap(id), NOW);
+      assert.strictEqual(answer.state, "unreadable");
+      assert.deepStrictEqual(world.sent, []);
+    }),
+  ),
+);
+
+it.effect("a wake that failed is sent by the next start, to the top thread kept with it", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const id = "ssssssssssssssss";
+      writeRequest(store.dir!, `${id}.json`, request(id, "grandchild"));
+      const failing = fakeWorld(TREE, () => "failed");
+      const answer = yield* decideGuardApproval(store, failing, tap(id), NOW);
+      assert.strictEqual(answer.state === "decided" ? answer.wake.type : null, "failed");
+      // The requester purged since: the wake goes to the top thread recorded at the decision.
+      const { grandchild: _purged, ...rest } = TREE;
+      const later = fakeWorld(rest);
+      yield* sweepGuardApprovals(store, later, NOW + 10);
+      assert.deepStrictEqual(
+        later.sent.map((each) => [each.threadId, each.requestId]),
+        [["root", `guard-approval:${id}`]],
+      );
+      // Woken: the next start sends nothing.
+      yield* sweepGuardApprovals(store, later, NOW + 20);
+      assert.strictEqual(later.sent.length, 1);
+    }),
+  ),
+);
