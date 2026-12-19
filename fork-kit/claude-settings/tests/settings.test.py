@@ -293,6 +293,21 @@ class Apply(Case):
         self.assertIn('is missing', err)
 
 
+class HookLists(Case):
+    def test_hook_lists_merge_and_replace_only_our_old_entries(self):
+        theirs = {'hooks': [{'type': 'command', 'command': 'their-hook'}]}
+        ours_v1 = {'hooks': [{'type': 'command', 'command': 'our-hook'}]}
+        ours_v2 = {'hooks': [{'type': 'command', 'command': 'our-hook', 'timeout': 5}]}
+        self.write_json(self.settings, {'hooks': {'Stop': [theirs], 'PreToolUse': [theirs]}})
+        for ours in (ours_v1, ours_v1, ours_v2):
+            self.write_json(self.config, {'version': 1, 'settings': {'hooks': {'Stop': [ours]}}})
+            self.assertEqual(self.run_tool('apply')[0], 0)
+            self.assertEqual(self.run_tool('check')[0], 0)
+        hooks = self.read_json(self.settings)['hooks']
+        self.assertEqual(hooks, {'Stop': [theirs, ours_v2], 'PreToolUse': [theirs]})
+        self.assertEqual(len(self.backups()), 2)        # the repeat run wrote nothing
+
+
 class Check(Case):
     def test_drift_is_reported_and_nothing_written(self):
         self.write_json(self.settings, {'skillOverrides': {'loop': 'user-invocable-only'}})
