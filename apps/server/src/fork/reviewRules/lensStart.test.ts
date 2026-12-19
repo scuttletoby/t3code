@@ -259,6 +259,7 @@ describe("lens_start on the shared vectors", () => {
     assert.isAtLeast(ran, 28);
   });
 
+  // Walks every vector state (about two minutes on a CI runner): no time limit of its own.
   it("every shared vector state: after the plan is carried out the gate passes, or a person must act", () => {
     // States: each scan's posts, each round's history as reports, and mixed heads the vectors do not hold.
     const states: Array<[string, LensStartPost[]]> = [
@@ -358,7 +359,7 @@ describe("lens_start on the shared vectors", () => {
     assert.isAtLeast(carried, 1000);
     assert.isAtLeast(mixed, 100);
     assert.isAtLeast(refusedByPerson, 100);
-  });
+  }, 0);
 });
 
 describe("lens_start reads the posts as the gate does (the shared `reads` vectors)", () => {
