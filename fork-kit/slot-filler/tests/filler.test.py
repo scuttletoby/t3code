@@ -991,6 +991,35 @@ class Usage(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1'])
 
+    def test_reserve_mode_starts_only_important_items_and_ends_at_the_reset(self):
+        log = os.path.join(self.tmp, 'reserve.jsonl')
+        self.cfg['usage']['reserve'] = {'usedPercentByAccount': {'claudeAgent': 60}, 'log': log}
+        week = lambda used, resets: [{'id': 'seven_day', 'usedPercent': used, 'resetsAt': resets}]  # noqa: E731
+        self.meter('claudeAgent', 0, windows=week(62, '2026-11-21T12:10:00Z'))
+        self.item('plain', machines=['local'], priority=9)
+        self.item('red', machines=['local'], important={'kind': 'red-main', 'reason': 'main CI red since run 77'})
+        self.w.prs = {42: green()}
+        self.item('fix', kind='lens', machines=['local'], pr=42)    # a review of its open PR
+        self.item('nice', machines=['local'], important={'kind': 'nice', 'reason': 'would be nice to have'})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['fix', 'red'])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'plain.json')))     # kept, not dropped
+        line = [l for l in self.log_lines() if 'waiting plain' in l][0]
+        self.assertIn('reserve mode: claudeAgent at 38% left; only important items start', line)
+        self.assertTrue(any('waiting nice' in l and 'kind nice is not one of' in l for l in self.log_lines()))
+        with open(log) as f:
+            self.assertEqual(sorted(json.loads(x)['item'] for x in f), ['fix', 'red'])
+        self.run_filler()                                           # runs again: nothing new starts
+        self.assertEqual(self.started_ids(), ['fix', 'red'])
+        self.meter('claudeAgent', 0, windows=week(50, '2026-11-21T12:10:00Z'), age_min=200)
+        self.run_filler()                                           # an old reading under the line: unknown
+        self.assertEqual(self.started_ids(), ['fix', 'red'])
+        self.meter('claudeAgent', 0, windows=week(62, '2026-11-21T12:10:00Z'))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=20)  # the week reset: reserve ends by itself
+        self.run_filler()
+        self.assertIn('plain', self.started_ids())
+        self.assertNotIn('nice', self.started_ids())                # its slot went to plain (priority 9)
+
 
 class PerAccountCap(Base):
     """usage.maxUsedPercentByAccount {meterName: percent} sets a lower (or higher) cap for that meter; a meter not in

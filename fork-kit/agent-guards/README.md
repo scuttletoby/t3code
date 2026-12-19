@@ -10,9 +10,54 @@ Linux (the three speed hooks also on [macOS and Windows](#install-on-macos-and-w
 ## Usage guard
 
 The kit ships `/usr/local/bin/usage-guard`. Set the command on the Claude Code `PreToolUse` hook for
-`delegate_task`, `t3_thread_launch`, and `create_threads` MCP tools. Existing setups can point their
-usage-guard entry at the kit command. The hook reads `~/.config/usage-guard/config.json` or the file named
-by `USAGE_GUARD_CONFIG`.
+`delegate_task`, `t3_thread_launch`, and `create_threads` MCP tools, and for the native `Agent` tool (`Task`, its
+older name) so [reserve mode](#usage-reserve-mode) covers it: matcher
+`mcp__t3-code__delegate_task|mcp__t3-code__t3_thread_launch|mcp__t3-code__create_threads|Agent|Task`. Existing setups
+can point their usage-guard entry at the kit command. The hook reads `~/.config/usage-guard/config.json` or the file
+named by `USAGE_GUARD_CONFIG`.
+
+### Usage reserve mode
+
+When a configured account's weekly window is at or above its reserve line, only important work starts. Work that
+already runs goes on; nothing is stopped. Every new child start (the MCP tools above and the native `Agent` tool) that
+is not important is refused with: `reserve mode: <account> at X% left; only important work starts; queue it for after
+the weekly reset.` The [slot filler](../slot-filler/README.md#usage-reserve-mode) holds its queue the same way. The
+usage is read at the moment of the start ([`common/usage_reserve.py`](../common/usage_reserve.py)); there is no timer.
+
+```json
+{
+  "reserve": {
+    "usedPercentByAccount": { "<account>": 60 },
+    "windows": ["seven_day"],
+    "importantKinds": {
+      "open-pr": { "about": "finishes or reviews an open PR", "evidence": "(#|/pull/)\\d+" }
+    },
+    "readOnlyAgentTypes": ["Explore", "Plan", "claude-code-guide", "web-fetch"],
+    "minReasonChars": 10,
+    "log": "~/.local/state/usage-guard/reserve.jsonl"
+  }
+}
+```
+
+Only `usedPercentByAccount` is needed; the rest show the defaults (the built-in kinds are `red-main`, `deploy`,
+`security`, `data-loss`, `open-pr` and `read-only`). A start says it is important with one line in its prompt (any
+text field of the tool input): `[important:<kind>] <reason>`. The guard checks it: the kind must be configured, the
+reason long enough, and it must match the kind's `evidence` pattern (`open-pr` must name the PR). A native `Agent` of a
+read-only subagent type counts as `read-only` by its type. Each decision in reserve mode (allowed or refused) is one
+JSON line in `log`, so marked starts can be audited afterwards.
+
+The state question, safe side for each:
+
+- **Missing, empty or corrupt reading, no weekly window, a reading older than `maxAgeMinutes` that is below the
+  line, a bad `reserve` config:** reserve mode with the usage unknown. Important work still starts and the rest
+  waits, so the guard never blocks everything and never lets everything through. (The MCP tools keep refusing a
+  missing or old reading as before, important or not.)
+- **An old reading at or above the line:** still reserve mode, because usage only grows inside a window.
+- **The window resets:** a window whose `resetsAt` has passed no longer counts, so reserve mode ends by itself. With
+  no fresh reading after that, the usage is unknown, as above.
+- **Runs again or stops half-way:** the guard keeps no state. The same reading and input give the same answer, and
+  the log is one `O_APPEND` write that never changes the decision. With no guard config at all the native `Agent` tool
+  is not guarded, as before; a config that cannot be read counts as reserve mode with the usage unknown.
 
 Add these fields to the existing guard config when enabling Codex. The linked environment entry
 is needed only for a linked Codex target.

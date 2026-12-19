@@ -10,7 +10,7 @@ and one area's work is one unit: one pull request for its issues, one lens run f
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
-`common/t3_codex_usage.py` and `common/t3_api.py` (T3's route client, shared with
+`common/t3_codex_usage.py`, `common/usage_reserve.py` and `common/t3_api.py` (T3's route client, shared with
 [unit-watch](../unit-watch/README.md)) inside the kit next to `bin/` when copying it out.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
@@ -636,6 +636,23 @@ its limit, so the caps are a margin, not a guarantee: lower the hour cap when a 
 A count that fails (GitHub down, or a repository gh cannot read) holds the writers too, also one held for
 `maxHoldMinutes` (its clock runs on, so it goes once a count works). It is logged once for each held item, `status`
 prints the error, and the [idle alarm](#idle-alarm) tells the parent when the machines stand idle for it.
+
+## Usage reserve mode
+
+The usage guard's `reserve` config ([agent-guards](../agent-guards/README.md#usage-reserve-mode), read through
+`usage.guardConfig`, or `usage.reserve` here) applies to the queue as well. While a configured account's weekly window
+is at or above its reserve line, an item starts only when it is important:
+
+- `"important": {"kind": "red-main", "reason": "main CI red since run 123"}`, checked like the guard's
+  `[important:<kind>] <reason>` line (a configured kind, a long enough reason, the kind's evidence); or
+- it names its open pull request (`pr`: lenses, fix rounds, rebases) while `open-pr` is a kind.
+
+Every other item stays in the queue or backlog, logged once as `waiting <id>: reserve mode: <account> at X% left; ...;
+kept`. It counts as waiting work, so there is no idle alarm, and its issues are not claimed. It starts on the first run
+after the window resets. The reading is taken once per run. A missing or old reading counts as reserve mode with the
+usage unknown, as in the guard, and so does a guard config that cannot be read. An important item that starts in
+reserve mode is logged in the guard's reserve log (`"tool": "slot-filler"`). A start already in flight (its marker)
+is finished, not held.
 
 ## Idle alarm
 

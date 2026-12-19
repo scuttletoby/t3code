@@ -74,7 +74,7 @@ import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
-import t3_api, t3_codex_usage  # noqa: E402
+import t3_api, t3_codex_usage, usage_reserve  # noqa: E402
 
 KINDS = ('writer', 'lens', 'other')
 # The check before a lens or writer starts and before the ready label (fork issue #888, review and context): the
@@ -1764,6 +1764,8 @@ class Filler:
         self.run_cache = {}   # (repo, head, check name) -> the newest run, read once per run (newest_run)
         self.known_repos_cache = None   # known_repos(), read once per run
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
+        self.reserve = False    # usage reserve mode, read once per pass (reserve_state)
+        self.reserve_ok = {}    # item id -> (kind, reason): important in reserve mode, logged when it starts
         self.antigravity_usage = {}   # (machine, instance, model) -> usage answer, read once per pass
         self.ledger_path = os.path.join(self.state, LEDGER_FILE)
         self.model_tiers, self.tier_errors, self.model_tiers_error = parse_model_tiers(cfg.get('modelTiers'))
@@ -4827,7 +4829,7 @@ class Filler:
             try:
                 g = read_json(expand(u['guardConfig']))
                 for k in ('maxUsedPercent', 'maxUsedPercentByAccount', 'maxAgeMinutes', 'cacheDir', 'remoteAccounts',
-                          'localEnvironmentId', *t3_codex_usage.CONFIG_KEYS):
+                          'localEnvironmentId', 'reserve', *t3_codex_usage.CONFIG_KEYS):
                     u.setdefault(k, g.get(k))
             except (OSError, ValueError):
                 return None
@@ -5047,6 +5049,53 @@ class Filler:
                 self.wakes.append((until.timestamp(), f'the hold on {account} ends'))
                 return f'{account} out of usage until {iso(until)} (hold file)'
         return None
+
+    def reserve_state(self):
+        """Usage reserve mode for this pass (common/usage_reserve.py: the guard config's `reserve`), read once:
+        None when no reserve line is set up. A guard config that cannot be read counts as reserve with the usage
+        unknown: important items still start, the others wait."""
+        if self.reserve is False:
+            u = self.usage_cfg()
+            if u is None:
+                self.reserve = {'on': True, 'account': 'usage config', 'left': None,
+                                'why': f'{self.cfg["usage"].get("guardConfig")} unreadable'}
+            else:
+                self.reserve = usage_reserve.state(u, self.w.now())
+        return self.reserve
+
+    def reserve_why(self, it):
+        """None when the item may start as far as reserve mode goes, else why it waits (it stays queued). Important:
+        an `important` object {kind, reason} that passes the guard's checks, or an item that names its open pull
+        request (`pr`: lens, fix round, rebase) while `open-pr` is a kind. Each start in reserve mode is logged."""
+        st = self.reserve_state()
+        if not st or not st['on']:
+            return None
+        u = self.usage_cfg()
+        r = usage_reserve.config(u)[0] if u is not None else None
+        imp = it.get('important')
+        texts = []
+        if isinstance(imp, dict) and isinstance(imp.get('kind'), str) and isinstance(imp.get('reason'), str):
+            texts.append(f'[important:{imp["kind"]}] {imp["reason"]}')
+        pr = it.get('pr')
+        if type(pr) is int and pr > 0:
+            texts.append(f'[important:open-pr] works on its open PR #{pr}')
+        kind, reason = usage_reserve.declared(r, texts)
+        if kind:
+            self.reserve_ok[it['id']] = (kind, reason)
+            return None
+        return (f'{usage_reserve.headline(st)}; only important items start (an "important" {{kind, reason}}); it '
+                'starts after the weekly reset' + (f' ({reason})' if imp is not None else ''))
+
+    def reserve_started(self, it):
+        """Logs an important item that started in reserve mode (the guard's log, one line per start)."""
+        got = self.reserve_ok.get(it['id'])
+        st = self.reserve_state()
+        if got and st and st['on']:
+            u = self.usage_cfg()
+            usage_reserve.log(usage_reserve.config(u)[0] if u is not None else None,
+                              {'tool': 'slot-filler', 'account': st['account'], 'left': st['left'],
+                               'unknown': st['why'], 'started': True, 'kind': got[0], 'reason': got[1][:300],
+                               'title': str(it.get('title') or '')[:120], 'item': it['id']}, self.w.now())
 
     def usage(self, name, account, model, codex_target=None, provider=None, require_active=False):
         """None when the account has usage left on that machine, else why not (its hold file, then as usage-guard
@@ -6309,6 +6358,11 @@ class Filler:
                 if not it.get('backlog'):
                     self.record_blocked(src or os.path.join(self.q, it['id'] + '.json'), hold)
                 continue      # only this parent's items wait: the others start as before
+            held = self.reserve_why(it)     # before ready(): a held item claims no issues and asks nothing
+            if held:
+                self.note(key, f'waiting {it["id"]}: {held}; kept')
+                waits(it)       # work that waits: no idle alarm, and it starts after the reset
+                continue
             why = self.ready(it) or self.dispatch_problem(it)
             if not why and it.get('pick'):
                 why = self.take_issues(it)
@@ -6408,6 +6462,7 @@ class Filler:
                     continue
                 got = self.start(it, name, account, skipped, src, keep, asked=asked if asked is not it else None)
                 if got in ('started', 'unknown'):     # no clear answer: it may run there
+                    self.reserve_started(it)
                     self.take_slot(counts, name, it['kind'])
                     self.add_pending(name, it)
                     break
@@ -6515,6 +6570,7 @@ class Filler:
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
                     got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc)
                     if got in ('started', 'unknown'):     # no clear answer: it may run there
+                        self.reserve_started(it)
                         self.take_slot(counts, name, it['kind'])
                         self.add_pending(name, it)
                         return
@@ -6601,7 +6657,11 @@ class Filler:
         return free_a, max_a, free_w, max_w
 
     def startable(self, name):
-        """None when some account could start there now (usage), else why none can."""
+        """None when some account could start there now (usage), else why none can (reserve mode: only important
+        work starts, so free slots are no reason for an alarm)."""
+        st = self.reserve_state()
+        if st and st['on']:
+            return usage_reserve.headline(st)
         model = self.cfg['defaults'].get('model', 'claude-opus-5-5')
         why = []
         seen_claude = set()
