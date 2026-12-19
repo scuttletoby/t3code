@@ -2026,6 +2026,8 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
             f'{ROOM_TERMS[room["largest"]]}')
         if room is not None:
             out['memory']['roomMb'] = math.floor(room['roomMb'])
+        if own_room is not None:                     # inside its own heavy job: the room that job still holds
+            free_text += f'; own job holds {own_room} MB'
         out['reason'] = f'{kind or f"{need_mb} MB"}: {why}' + \
             f' ({free_text}, {need_mb if need_mb is not None else d["costMb"]} MB needed, level ' \
             f'{d["level"]}{", machine-wide numbers: no user manager" if readings["tier"] == "machine" else ""})'
