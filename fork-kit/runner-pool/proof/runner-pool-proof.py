@@ -179,13 +179,14 @@ def unit(args, prop, slice_=None, name=None, wait=True, input=''):
 
 def job_env(s):
     return ['-E', f'HOME={s.job}', '-E', f'DOCKER_CONFIG={s.job}/.docker', '-E', f'XDG_RUNTIME_DIR={s.run}',
-            '-E', f'DOCKER_HOST=unix://{s.run}/docker.sock', '-E', 'PATH=/usr/bin:/usr/sbin:/bin:/sbin']
+            '-E', f'DOCKER_HOST=unix://{s.gate_sock}', '-E', 'PATH=/usr/bin:/usr/sbin:/bin:/sbin']
 
 
 def job_props(s, n):
     """The job unit's walls (the launcher's sandbox(), minus its file view), as the job uid."""
     return props([('User', s.user), ('Group', s.user), ('NetworkNamespacePath', f'/run/netns/rpproof-{n}')]
-                 + SANDBOX + [('BindPaths', f'{s.run}:{s.run}'), ('ReadWritePaths', s.job),
+                 + SANDBOX + [('BindPaths', f'{s.run}:{s.run}'), ('BindReadOnlyPaths', f'{s.gate_dir}:{s.gate_dir}'),
+                              ('ReadWritePaths', s.job),
                               ('WorkingDirectory', s.job), ('UMask', '0022')]) + job_env(s)
 
 
@@ -198,9 +199,18 @@ class Slots:
     def __init__(self, tmp):
         self.tmp = tmp
         self.rp = os.path.join(tmp, 'kit', 'bin', 'runner-pool')
+        self.own = own_public()
         self.job_paths = os.path.join(tmp, 'job-paths.txt')
         self.resolv = os.path.join(tmp, 'resolv.conf')
         self.slice = {}
+
+    def table_rejects(self, on):
+        """Off: the table's input and forward rules flushed (its masquerade stays). On: the table as made, in one
+        nft transaction."""
+        if on:
+            run('nft', '-f', '-', input=f'flush table inet {TABLE}\n' + table_rules())
+        else:
+            run('nft', '-f', '-', input=f'flush chain inet {TABLE} input\nflush chain inet {TABLE} forward\n')
 
     def tool(self, *args, check_=True):
         return run(self.rp, *args, check_=check_)
@@ -210,7 +220,7 @@ class Slots:
         s, n = pool.Slot(name), SLOTS[name]
         sl = self.tool('lease', name, '--job-unit', f'runner-pool-job@{name}.service', '--netns', f'rpproof-{n}',
                        '--class', 'proof', '--memory-mb', str(MEMORY_MB), '--cpu-percent', '200',
-                       '--job-paths', self.job_paths, '--resolv', self.resolv).stdout.strip()
+                       '--job-paths', self.job_paths, '--resolv', self.resolv, '--deny', *self.own).stdout.strip()
         self.slice[name] = sl
         unit(['/usr/bin/sleep', 'infinity'], job_props(s, n) + props([
             ('TimeoutStopSec', 'infinity'), ('ExecStopPost', f'+{self.rp} wipe {name}')]),
@@ -289,13 +299,23 @@ def network(S, name, targets):
     check(r.returncode == 0, f'{name}: a container reaches the internet (https://github.com)'
           + ('' if r.returncode == 0 else f': {tail(r)}'))
     n = SLOTS[name]
+    check(bool(targets), f'{name}: there are targets to try (a host address or gateway that answers)')
     port = targets[0].rsplit(':', 1)[1] if targets else ''
     # the slot's own link, and slirp4netns's gateway to the netns's loopback (only its DNS, 10.0.2.3, is allowed)
     ts = targets + [f'{NET}.{n}.1:{port}', f'10.0.2.2:{port}'] if targets else []
-    r = S.docker(name, 'run', '--rm', IMAGE, 'python', '-c', CONNECT, *ts)
-    got = dict(x.rsplit(' ', 1) for x in r.stdout.split('\n') if ' ' in x)
-    for t in ts:
-        check(t in got and got[t] != 'open', f'{name}: a container cannot reach {t} ({got.get(t, tail(r))})')
+    # Twice: with the netns's table, then with only the slice's and the units' IP lists (the table's reject rules
+    # flushed, its masquerade kept), so neither wall passes on the other's work.
+    for walls in ('all walls', 'the IP lists alone'):
+        if walls != 'all walls':
+            S.table_rejects(False)
+        try:
+            r = S.docker(name, 'run', '--rm', IMAGE, 'python', '-c', CONNECT, *ts)
+        finally:
+            S.table_rejects(True)
+        got = dict(x.rsplit(' ', 1) for x in r.stdout.split('\n') if ' ' in x)
+        for t in ts:
+            check(t in got and got[t] != 'open', f'{name}: a container cannot reach {t}, {walls} '
+                  f'({got.get(t, tail(r))})')
 
 
 def refusals(S, name):
@@ -366,11 +386,13 @@ def refusals(S, name):
         r = S.job(name, '/bin/sh', '-c', f'mkdir -p {ctx} && printf "FROM {IMAGE}\\n{run_}\\n" > {ctx}/Dockerfile && '
                   f'docker buildx build --allow {allow} {ctx}')
         out = r.stdout + r.stderr
-        check(r.returncode != 0 and re.search(r'entitlement|not allowed|is not allowed', out),
+        # dockerd's own refusal, never the gate's: the gate passes /grpc on, so only daemon.json can refuse it here.
+        check(r.returncode != 0 and REFUSED not in out
+              and re.search(rf'granting entitlement {re.escape(what)} is not allowed by build daemon', out),
               f'{name}: refused: a build with {what} ({tail(r, 200)})')
     # Raw requests: what the CLI never sends (a field the gate does not know, a key twice, a lower-case key Go would
     # still read, endpoints off the list).
-    sock = f'{s.run}/docker.sock'
+    sock = s.gate_sock
     raw = [
         ('an unknown field', 'POST', '/v1.47/containers/create', '{"Image":"%s","HostConfig":{"Bogus":true}}' % IMAGE),
         ('a duplicate key', 'POST', '/v1.47/containers/create', '{"Image":"%s","Image":"%s"}' % (IMAGE, IMAGE)),
@@ -407,8 +429,10 @@ def positive(S, name):
     # C6: the default seccomp profile, which no job can turn off.
     r = S.docker(name, 'run', '--rm', '-v', f'{s.job}/ctx:/ctx:ro', IMAGE, 'python', '/ctx/probe.py')
     got = dict(x.split(' ', 1) for x in r.stdout.strip().split('\n') if ' ' in x)
+    # Refused by the seccomp profile (EPERM), not missing from this kernel (ENOSYS, EAFNOSUPPORT).
     for k in ('keyctl', 'add_key', 'io_uring_setup', 'AF_VSOCK'):
-        check(got.get(k, 'ok').startswith('fails'), f'{name}: {k} in a container {got.get(k, tail(r))}')
+        check(got.get(k, '') in ('fails (errno 1)', 'fails (Operation not permitted)'),
+              f'{name}: {k} in a container {got.get(k, tail(r))}')
     # Docker Compose through the gate: up --wait, ps, top, port, a container reaching another by name on the
     # project's own network, and down -v.
     S.job(name, '/bin/sh', '-c', 'cat > compose/compose.yaml', input=COMPOSE)
@@ -459,10 +483,10 @@ def isolation(S, a, b):
     check(r.returncode != 0, f'{a}: cannot inspect {b}\'s container')
     r = S.docker(a, 'run', '--rm', '-v', f'{sb.job}:/x', IMAGE, 'true')
     check(r.returncode != 0 and REFUSED in r.stderr, f'{a}: refused: a bind of {b}\'s job folder')
-    r = unit(['/usr/bin/python3', '-I', '-c', REACH, 'dir', sb.job, 'sock', f'{sb.run}/docker.sock', 'dir', sb.data,
+    r = unit(['/usr/bin/python3', '-I', '-c', REACH, 'dir', sb.job, 'sock', sb.gate_sock, 'dir', sb.data,
               'dir', sb.run], uid_props(sa.user))
     got = dict(x.rsplit(' ', 1) for x in r.stdout.strip().split('\n') if ' ' in x)
-    for p in (sb.job, f'{sb.run}/docker.sock', sb.data, sb.run):
+    for p in (sb.job, sb.gate_sock, sb.data, sb.run):
         check(got.get(p, 'open') != 'open', f'{a}: its job uid cannot reach {b}\'s {p} ({got.get(p)})')
     S.docker(b, 'rm', '-f', 'only-b')
 
@@ -486,9 +510,9 @@ def left_after_wipe(S, name):
     left = r.stdout.strip().split('\n') if r.stdout.strip() else []
     check(r.returncode == 0 and not left, f'{name}: after the wipe no process of the job uid, the -d uid or its subuid '
           f'range ({"; ".join(left[:5]) or r.stderr.strip()[-200:]})')
-    gone = [p for p in (s.job, s.run, s.drun, s.data, s.view, s.gate_view, s.lease) if os.path.lexists(p)]
+    gone = [p for p in (s.job, s.run, s.gate_dir, s.drun, s.data, s.view, s.gate_view, s.lease) if os.path.lexists(p)]
     check(not gone, f'{name}: after the wipe its folders are gone ({" ".join(gone)})')
-    m = pool.mounts_under([s.state, s.job, s.run, s.drun, s.data])
+    m = pool.mounts_under([s.state, s.job, s.run, s.gate_dir, s.drun, s.data])
     check(not m, f'{name}: after the wipe nothing is mounted in its places ({" ".join(m)})')
     for uid, gid in ((juid, jgid), (duid, dgid)):
         text = pool.keyctl_as(uid, gid, pool.READ_KEYS).stdout
@@ -561,28 +585,7 @@ class Host:
             f.write('nameserver 1.1.1.1\nnameserver 8.8.8.8\n')
         os.chmod(os.path.join(self.tmp, 'resolv.conf'), 0o644)
         self.made_roots = True
-        priv = ', '.join(pool.PRIVATE4.split())
-        run('nft', '-f', '-', input=f'''table inet {TABLE} {{
-  set private4 {{
-    type ipv4_addr; flags interval
-    elements = {{ {priv} }}
-  }}
-  chain input {{
-    type filter hook input priority -10; policy accept;
-    iifname "rpph*" counter reject with icmpx admin-prohibited
-  }}
-  chain forward {{
-    type filter hook forward priority -10; policy accept;
-    iifname "rpph*" ip daddr @private4 counter reject with icmpx admin-prohibited
-    iifname "rpph*" meta nfproto ipv6 counter drop
-    oifname "rpph*" ct state != {{ established, related }} counter drop
-  }}
-  chain postrouting {{
-    type nat hook postrouting priority 100; policy accept;
-    ip saddr {NET}.0.0/16 oifname != "rpph*" masquerade
-  }}
-}}
-''')
+        run('nft', '-f', '-', input=table_rules())
         for name, n in SLOTS.items():
             ns, host, peer = f'rpproof-{n}', f'rpph{n}', f'rppp{n}'
             run('ip', 'netns', 'add', ns)
@@ -642,7 +645,7 @@ class Host:
             # Whatever the proof's own checks did not get to (it ran slot-remove when it got that far).
             for u in (s.user, s.duser):
                 run('pkill', '-KILL', '-u', u, check_=False)
-            self.step(f'unmount {name}', unmount_all, [s.state, s.job, s.run, s.drun, s.data])
+            self.step(f'unmount {name}', unmount_all, [s.state, s.job, s.run, s.gate_dir, s.drun, s.data])
             self.step(f'subids {name}', pool.drop_subids, s, duid)
             for u in (s.duser, s.user):
                 self.step(f'userdel {u}', run, 'userdel', '--', u)
@@ -695,6 +698,42 @@ def remove_tree(path):
     if not ours or '/../' in path + '/' or pool.mounts_under([path]):
         raise Stop(f'refused to remove {path!r}')
     shutil.rmtree(path)
+
+
+def table_rules():
+    """The proof's stand-in for the launcher's table (its rules for the slots' links)."""
+    priv = ', '.join(pool.PRIVATE4.split())
+    return f'''table inet {TABLE} {{
+  set private4 {{
+    type ipv4_addr; flags interval
+    elements = {{ {priv} }}
+  }}
+  chain input {{
+    type filter hook input priority -10; policy accept;
+    iifname "rpph*" counter reject with icmpx admin-prohibited
+  }}
+  chain forward {{
+    type filter hook forward priority -10; policy accept;
+    iifname "rpph*" ip daddr @private4 counter reject with icmpx admin-prohibited
+    iifname "rpph*" meta nfproto ipv6 counter drop
+    oifname "rpph*" ct state != {{ established, related }} counter drop
+  }}
+  chain postrouting {{
+    type nat hook postrouting priority 100; policy accept;
+    ip saddr {NET}.0.0/16 oifname != "rpph*" masquerade
+  }}
+}}
+'''
+
+
+def own_public():
+    """This host's own IPv4 addresses outside PRIVATE4: what lease --deny adds to the slice (the launcher's
+    own_address)."""
+    import ipaddress
+    nets = [ipaddress.IPv4Network(x) for x in pool.PRIVATE4.split()]
+    out = run('ip', '-4', '-o', 'addr', 'show', 'scope', 'global').stdout
+    return [a for a in re.findall(r'inet (\d+\.\d+\.\d+\.\d+)/', out)
+            if not any(ipaddress.IPv4Address(a) in n for n in nets)]
 
 
 def targets_from_host(port, extra):

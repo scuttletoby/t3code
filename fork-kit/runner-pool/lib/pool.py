@@ -12,7 +12,7 @@ its processes; a member of the job's group, so dockerd can read the job folder).
   /var/lib/runner-pool/quarantine/<slot>  a quarantined slot's evidence (survives a reboot)
 
 Marks in /run are gone after a boot: every slot is then dirty and is wiped before its next lease."""
-import ctypes, json, os, pwd, grp, re, select, shutil, signal, stat, subprocess, sys, time
+import ctypes, ipaddress, json, os, pwd, grp, re, select, shutil, signal, stat, subprocess, sys, time
 
 RUN = '/run/runner-pool'
 LIB = '/var/lib/runner-pool'
@@ -78,6 +78,10 @@ class Slot:
         self.name, self.repo, self.n = name, m[1], m[2]
         self.user, self.duser = f'rp-{name}', f'rp-{name}-d'
         self.run, self.drun = f'{RUN}/{name}', f'{RUN}/{name}-d'
+        # The gate's socket, in a folder root owns (0750, the job's group): never in one the job can write, where
+        # systemd making and chowning the socket would meet whatever the job put at that path.
+        self.gate_dir = f'{RUN}/{name}.gate'
+        self.gate_sock = f'{self.gate_dir}/docker.sock'
         self.state = f'{RUN}/.state/{name}'
         self.job = f'{LIB}/job/{name}'
         self.data = f'{LIB}/docker/{name}'
@@ -92,7 +96,9 @@ class Slot:
     def slice(self, cls):
         if not CLASS.fullmatch(cls or ''):
             raise PoolError(f'{cls!r} is not a class name')
-        return f'runner-pool-{self.repo}-{cls}-{self.n}.slice'
+        # A dash is a level in a slice name: the repo's and the class's own dashes become _ (no slot name has one),
+        # so every slot's slice has the same depth and no slot's is another's, or another's parent.
+        return f'runner-pool-{self.repo.replace("-", "_")}-{cls.replace("-", "_")}-{self.n}.slice'
 
     def ids(self):
         """(job uid, job gid, -d uid, -d gid); the users must be there."""
@@ -139,6 +145,8 @@ def check_subids(entries, path, slot, juid, duid):
             continue
         if c and s < end and start < s + c:
             raise PoolError(f'{path}: {name}:{s}:{c} overlaps {slot.duser}:{start}:{SUBID_COUNT}: refused')
+        if c and any(s <= i < s + c for i in (juid, duid)):
+            raise PoolError(f'{path}: {name}:{s}:{c} holds uid or gid {juid} or {duid} of slot {slot.name}: refused')
     return not have
 
 
@@ -210,12 +218,19 @@ def add_subids(slot, juid, duid):
                 replace_file(p, t + ('' if t == '' or t.endswith('\n') else '\n') + line)
 
 
-def drop_subids(slot, duid):
-    line = f'{slot.duser}:{subid_start(duid)}:{SUBID_COUNT}'
+def user_exists(name):
+    try:
+        pwd.getpwnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+def drop_subids(slot):
     with SubidLock(SUBUID), SubidLock(SUBGID):
         for p in (SUBUID, SUBGID):
             t = read_text(p)
-            kept = [x for x in t.split('\n') if x != line]
+            kept = [x for x in t.split('\n') if x.split(':', 1)[0] != slot.duser]
             if len(kept) != len(t.split('\n')):
                 replace_file(p, '\n'.join(kept))
 
@@ -285,13 +300,16 @@ def slot_remove(name):
     slot = Slot(name)
     if os.path.exists(slot.quarantine):
         raise PoolError(f'slot {name} is quarantined: read {slot.quarantine}, then runner-pool unquarantine {name}')
-    juid, jgid, duid, dgid = slot.ids()
-    if not wipe(name):
-        raise PoolError(f'slot {name}: the wipe failed (quarantined): not removed')
-    revert_slice(slot)
-    drop_subids(slot, duid)
-    run('userdel', '--', slot.duser)
-    run('userdel', '--', slot.user)
+    users = [u for u in (slot.duser, slot.user) if user_exists(u)]
+    if len(users) == 2:
+        juid, jgid, duid, dgid = slot.ids()
+        if not wipe(name):
+            raise PoolError(f'slot {name}: the wipe failed (quarantined): not removed')
+        revert_slice(slot)
+    # A stop half-way leaves the -d user's line with or without users: a rerun drops it by name, then the users.
+    drop_subids(slot)
+    for u in users:
+        run('userdel', '--', u)
     for p in (slot.wiping, slot.clean):
         if os.path.lexists(p):
             os.unlink(p)
@@ -401,7 +419,7 @@ def build_views(slot, job_paths, resolv, code_dir):
     # The job folder, seen by dockerd through a nosymfollow mount: a link a job puts there leads nowhere, so a bind
     # the gate allowed by its path cannot reach dockerd's own files through it.
     os.makedirs(slot.view + slot.job, 0o755)
-    run('mount', '--bind', '-o', 'nosymfollow', slot.job, slot.view + slot.job)
+    run('mount', '--bind', '-o', 'nosymfollow,nosuid,nodev', slot.job, slot.view + slot.job)
     make_root(slot.gate_view, passwd, group, links)
     binds = ' '.join(f'{s}:{d}:norbind' for d, s in ro)
     return binds, f'{resolv}:/etc/resolv.conf', code_dir
@@ -419,14 +437,26 @@ LOCALHOST = '127.0.0.0/8 ::1/128'
 SLIRP_DNS = '10.0.2.3/32'
 
 
-def slice_props(memory_mb, cpu_percent, tasks):
-    """F1: one assignment per property (see LOCALHOST)."""
+def slice_props(memory_mb, cpu_percent, tasks, deny=()):
+    """F1: one assignment per property (see LOCALHOST). deny: the host's own public addresses (the launcher's
+    own_address), which PRIVATE4 does not hold."""
     return [f'MemoryMax={memory_mb}M', 'MemorySwapMax=0', f'CPUQuota={cpu_percent}%', f'TasksMax={tasks}',
-            f'IPAddressDeny={PRIVATE4} ::/0', f'IPAddressAllow={LOCALHOST} {DOCKER_POOL}']
+            f'IPAddressDeny={" ".join((PRIVATE4, *deny))} ::/0', f'IPAddressAllow={LOCALHOST}']
 
 
-def set_slice(slice_name, memory_mb, cpu_percent, tasks):
-    run('systemctl', 'set-property', '--runtime', slice_name, *slice_props(memory_mb, cpu_percent, tasks))
+def deny_list(values):
+    """--deny ADDR[/LEN]...: IPv4 only (all of IPv6 is denied already), each one an address or network."""
+    out = []
+    for v in values or ():
+        try:
+            out.append(str(ipaddress.IPv4Network(v, strict=False)))
+        except ValueError:
+            raise PoolError(f'--deny {v!r} is not an IPv4 address or network')
+    return tuple(out)
+
+
+def set_slice(slice_name, memory_mb, cpu_percent, tasks, deny=()):
+    run('systemctl', 'set-property', '--runtime', slice_name, *slice_props(memory_mb, cpu_percent, tasks, deny))
 
 
 def revert_slice(slot):
@@ -439,7 +469,7 @@ def revert_slice(slot):
 
 # ---- lease and docker-up -------------------------------------------------------------------------------------------
 
-def lease(name, job_unit, netns, cls, memory_mb, cpu_percent, tasks, job_paths, resolv, code_dir):
+def lease(name, job_unit, netns, cls, memory_mb, cpu_percent, tasks, job_paths, resolv, code_dir, deny=()):
     """Makes the slot's folders new and its slice, for one job. The slot must be clean (else it is wiped first) and
     not quarantined. The job unit itself is started by its launcher (J1) in the slice printed here."""
     slot = Slot(name)
@@ -450,6 +480,7 @@ def lease(name, job_unit, netns, cls, memory_mb, cpu_percent, tasks, job_paths, 
     if not (64 <= memory_mb and 1 <= cpu_percent and 64 <= tasks):
         raise PoolError('memory, CPU or task limits too small')
     code_dir = safe_code_dir(code_dir)
+    deny = deny_list(deny)
     slice_name = slot.slice(cls)
     for d, mode in ((RUN, 0o711), (RUN + '/.state', 0o700), (LIB, 0o711), (LIB + '/job', 0o711),
                     (LIB + '/docker', 0o711), (LIB + '/quarantine', 0o700), (slot.state, 0o700)):
@@ -462,21 +493,26 @@ def lease(name, job_unit, netns, cls, memory_mb, cpu_percent, tasks, job_paths, 
         raise PoolError(f'slot {name} was dirty and its wipe failed: quarantined')
     juid, jgid, duid, dgid = check_users(slot)
     os.unlink(slot.clean)
-    old = read_text(slot.slice_file).strip()
-    if old and old != slice_name:
-        run('systemctl', 'revert', old, check=False)
-    replace_file(slot.slice_file, slice_name + '\n')
-    replace_file(slot.lease, json.dumps({'slot': name, 'job_unit': job_unit, 'netns': netns, 'class': cls,
-                                         'slice': slice_name, 'code_dir': code_dir}) + '\n')
-    new_dir(slot.run, 0o700, juid, jgid)
-    new_dir(slot.drun, 0o700, duid, dgid)
-    new_dir(slot.job, 0o710, juid, jgid)
-    new_dir(slot.data, 0o700, duid, dgid)
-    binds, resolv, _ = build_views(slot, job_paths, resolv, code_dir)
-    replace_file(slot.lease, json.dumps({'slot': name, 'job_unit': job_unit, 'netns': netns, 'class': cls,
-                                         'slice': slice_name, 'code_dir': code_dir, 'binds': binds,
-                                         'resolv': resolv}) + '\n')
-    set_slice(slice_name, memory_mb, cpu_percent, tasks)
+    # From here the slot is dirty: a failure wipes it (clean again, or quarantined), and a kill leaves no clean mark,
+    # so the next lease wipes first. lease.json is written last: a slot is leased only when all of it is there.
+    try:
+        old = read_text(slot.slice_file).strip()
+        if old and old != slice_name:
+            run('systemctl', 'revert', old, check=False)
+        replace_file(slot.slice_file, slice_name + '\n')
+        new_dir(slot.run, 0o700, juid, jgid)
+        new_dir(slot.gate_dir, 0o750, 0, jgid)
+        new_dir(slot.drun, 0o700, duid, dgid)
+        new_dir(slot.job, 0o710, juid, jgid)
+        new_dir(slot.data, 0o700, duid, dgid)
+        binds, resolv, _ = build_views(slot, job_paths, resolv, code_dir)
+        set_slice(slice_name, memory_mb, cpu_percent, tasks, deny)
+        replace_file(slot.lease, json.dumps({'slot': name, 'job_unit': job_unit, 'netns': netns, 'class': cls,
+                                             'slice': slice_name, 'code_dir': code_dir, 'binds': binds,
+                                             'resolv': resolv}) + '\n')
+    except BaseException:
+        wipe(name, ignore_marker=True)
+        raise
     print(slice_name)
 
 
@@ -511,8 +547,9 @@ def helper_props(slot, lease_, juid, jgid, duid, dgid):
         '-E', 'DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--pidns --cgroupns --evacuate-cgroup2=dockerd',
         '-E', 'DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false',
         # A unit's IP lists join its slice's, and an allow wins: this one covers dockerd and the containers (child
-        # cgroups of this unit) and nothing else of the job's.
-        '-p', f'IPAddressAllow={SLIRP_DNS}',
+        # cgroups of this unit: Docker's own networks, the slirp DNS forwarder) and nothing of the job's.
+        '-p', f'IPAddressAllow={SLIRP_DNS} {DOCKER_POOL}',
+        '-p', 'ProtectProc=invisible',
     ]
 
 
@@ -557,13 +594,13 @@ def docker_up(name):
         '--exec-opt', 'native.cgroupdriver=cgroupfs', '--host', f'unix://{slot.drun}/docker.sock')
     job = lease_['job_unit']
     run('systemd-run', '--quiet', '--collect', f'--unit={slot.gate}', f'--slice={sl}',
-        f'--socket-property=ListenStream={slot.run}/docker.sock', f'--socket-property=SocketUser={slot.duser}',
+        f'--socket-property=ListenStream={slot.gate_sock}', f'--socket-property=SocketUser={slot.duser}',
         f'--socket-property=SocketGroup={slot.user}', '--socket-property=SocketMode=0660',
         '--socket-property=DirectoryMode=0700', f'--socket-property=BindsTo={job}',
         f'--socket-property=PartOf={job}', '--socket-property=RemoveOnStop=yes',
         *gate_props(slot, lease_, juid, jgid, duid, dgid), '--', '/usr/bin/python3', '-I', '-B',
         '/runner-pool/dockergate.py', '--upstream', f'{slot.drun}/docker.sock', '--job-dir', slot.job)
-    print(f'{slot.run}/docker.sock')
+    print(slot.gate_sock)
 
 
 # ---- wipe (W2) -----------------------------------------------------------------------------------------------------
@@ -637,15 +674,18 @@ def kill_slice(slice_name):
                 open(f'{e.path}/cgroup.kill', 'w').write('1')
                 killed.append(e.path)
         walk(path, cg)
-        fds = []
-        for line in read_text(CGROUP + own + '/cgroup.procs').split():
-            if int(line) != os.getpid():
-                fd = kill_pid(int(line))
-                if fd is not None:
-                    fds.append(fd)
-        for fd in fds:
-            select.select([fd], [], [])
-            os.close(fd)
+        while True:   # a process forked meanwhile is in the list on the next read
+            fds = []
+            for line in read_text(CGROUP + own + '/cgroup.procs').split():
+                if int(line) != os.getpid():
+                    fd = kill_pid(int(line))
+                    if fd is not None:
+                        fds.append(fd)
+            if not fds:
+                break
+            for fd in fds:
+                select.select([fd], [], [])
+                os.close(fd)
     for k in killed:
         wait_empty(k)
     return inside
@@ -683,11 +723,52 @@ def delete(paths, evidence):
             continue
         try:
             if os.path.isdir(p) and not os.path.islink(p):
-                shutil.rmtree(p)
+                remove_tree(p)
             else:
                 os.unlink(p)
         except OSError as e:
             evidence.append(f'delete {p}: {e}')
+
+
+def remove_tree(path):
+    """rmtree without recursion (a job can nest folders deeper than Python's stack, and rmtree recurses) and without
+    following a link: each folder found one level down is moved up into path itself, so no walk goes deeper than
+    two levels. Only for a tree no process writes to any more."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    top = os.open(path, flags)
+    try:
+        n = 0
+        while True:
+            os.lseek(top, 0, os.SEEK_SET)   # scandir on a kept fd goes on from where the last one stopped
+            with os.scandir(top) as it:
+                entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+            if not entries:
+                break
+            for name, is_dir in entries:
+                if not is_dir:
+                    os.unlink(name, dir_fd=top)
+                    continue
+                sub = os.open(name, flags, dir_fd=top)
+                try:
+                    with os.scandir(sub) as it:
+                        inner = [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+                    for iname, idir in inner:
+                        if not idir:
+                            os.unlink(iname, dir_fd=sub)
+                            continue
+                        while True:
+                            n += 1
+                            try:
+                                os.stat(f'.rp-up-{n}', dir_fd=top, follow_symlinks=False)
+                            except FileNotFoundError:
+                                break
+                        os.rename(iname, f'.rp-up-{n}', src_dir_fd=sub, dst_dir_fd=top)
+                finally:
+                    os.close(sub)
+                os.rmdir(name, dir_fd=top)
+    finally:
+        os.close(top)
+    os.rmdir(path)
 
 
 def keyctl_as(uid, gid, code):
@@ -701,9 +782,14 @@ def keyctl_as(uid, gid, code):
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd='/')
 
 
-CLEAR_KEYS = (f'k({KEYCTL_CLEAR}, -4)\nk({KEYCTL_CLEAR}, -5)\n'  # the user and user-session keyrings
-              f'p = k({KEYCTL_GET_PERSISTENT}, -1, -2)\n'          # the persistent one (made if missing) ...
-              f'p > 0 and k({KEYCTL_INVALIDATE}, p)\n')           # ... invalidated: the kernel collects it
+CLEAR_KEYS = ('def must(r, what):\n'
+              '    if r < 0:\n'
+              '        sys.exit(f"{what}: {__import__(\'os\').strerror(ctypes.get_errno())}")\n'
+              '    return r\n'
+              f'must(k({KEYCTL_CLEAR}, -4), "clear the user keyring")\n'
+              f'must(k({KEYCTL_CLEAR}, -5), "clear the user-session keyring")\n'
+              f'p = must(k({KEYCTL_GET_PERSISTENT}, -1, -2), "get the persistent keyring")\n'  # made if missing ...
+              f'must(k({KEYCTL_INVALIDATE}, p), "invalidate the persistent keyring")\n')   # ... the kernel collects it
 READ_KEYS = 'sys.stdout.write(open("/proc/keys").read())\n'
 
 
@@ -714,12 +800,14 @@ def clear_keys(uids, evidence):
             evidence.append(f'clearing uid {uid}\'s keyrings failed: {r.stderr.strip()[:300]}')
 
 
-def wait_keys_collected(slot, uids):
+def wait_keys_collected(slot, uids, evidence):
     """The processes are dead, but the keys their session keyrings held go only when the kernel's key garbage
     collector has run (after an RCU grace period, a few ms). Waits for that by looking again. It stops at once when a
     process of the slot's is alive: that one may hold them, and the scan reports it."""
     told = False
     for uid, gid in uids:
+        if any(e.startswith(f'clearing uid {uid}\'s') for e in evidence):
+            continue   # what it could not clear stays: no collecting to wait for, the scan reports it
         while True:
             r = keyctl_as(uid, gid, READ_KEYS)
             if r.returncode or not key_findings(r.stdout, uid) or slot_processes(slot):
@@ -747,28 +835,32 @@ def wipe(name, ignore_marker=False):
     slice_name = read_text(slot.slice_file).strip()
     if os.path.lexists(slot.lease) and not lease_:
         evidence.append(f'{slot.lease} does not parse')
-    inside = False
-    try:
-        if slice_name:
-            inside = kill_slice(slice_name)
-    except OSError as e:
-        evidence.append(f'cgroup.kill: {e}')
+
+    def step(what, fn, *args):
+        """Any failure of a step is evidence: a wipe ends clean or quarantined, never in a crash."""
+        try:
+            return fn(*args)
+        except Exception as e:
+            evidence.append(f'{what}: {type(e).__name__}: {e}'[:500])
+    inside = (step('cgroup.kill', kill_slice, slice_name) or False) if slice_name else False
     # Inside the job unit's ExecStopPost a blocking stop would wait for the stop that runs it.
-    run('systemctl', 'stop', *(('--no-block',) if inside else ()), slot.gate_socket, slot.gate, slot.helper,
-        check=False)
-    places = [slot.view, slot.gate_view, slot.job, slot.run, slot.drun, slot.data]
-    unmount(places, evidence)
-    delete(places, evidence)
-    clear_keys(((juid, jgid), (duid, dgid)), evidence)
-    wait_keys_collected(slot, ((juid, jgid), (duid, dgid)))
+    step('stop the units', run, 'systemctl', 'stop', *(('--no-block',) if inside else ()), slot.gate_socket,
+         slot.gate, slot.helper, check=False)
+    places = [slot.view, slot.gate_view, slot.job, slot.run, slot.gate_dir, slot.drun, slot.data]
+    step('unmount', unmount, places, evidence)
+    step('delete', delete, places, evidence)
+    uids = ((juid, jgid), (duid, dgid))
+    step('clear keys', clear_keys, uids, evidence)
+    step('wait for keys', wait_keys_collected, slot, uids, evidence)
     if os.path.lexists(slot.lease):
-        os.unlink(slot.lease)
-    evidence += scan(slot)
+        step('remove the lease', os.unlink, slot.lease)
+    found = step('scan', scan, slot)
+    evidence += found if found is not None else []
     if evidence:
         quarantine(slot, evidence)
         return False
+    os.unlink(slot.wiping)   # then clean: a stop between the two leaves neither mark, and the next lease wipes again
     replace_file(slot.clean, '')
-    os.unlink(slot.wiping)
     return True
 
 
@@ -887,10 +979,21 @@ def scan(slot):
         if r.returncode:
             out.append(f'cannot read uid {uid}\'s keys: {r.stderr.strip()[:300]}')
         out += key_findings(r.stdout, uid)
-    for line in read_text('/proc/key-users').split('\n')[0:]:
+    seen = {}
+    for uid, gid in ((juid, jgid), (duid, dgid)):
+        r = keyctl_as(uid, gid, READ_KEYS)
+        seen[uid] = sum(1 for x in r.stdout.split('\n') if len(x.split()) > 5 and x.split()[5] == str(uid))
+    # Read after /proc/keys: the kernel only takes keys away meanwhile, so more here than seen there is a key the uid
+    # cannot see (its view permission taken away) that the wipe could not clear.
+    for line in read_text('/proc/key-users').split('\n'):
         k, _, v = line.partition(':')
-        if k.strip().isdigit() and ur[0] <= int(k) < ur[1] and v.split() and v.split()[1].split('/')[0] != '0':
-            out.append(f'subuid {k.strip()} has keys ({v.strip()})')
+        if not k.strip().isdigit() or not v.split():
+            continue
+        uid, nkeys = int(k), int(v.split()[1].split('/')[0])
+        if ur[0] <= uid < ur[1] and nkeys:
+            out.append(f'subuid {uid} has keys ({v.strip()})')
+        if uid in seen and nkeys > seen[uid]:
+            out.append(f'uid {uid} owns {nkeys} keys, of which it sees only {seen[uid]}')
     return out
 
 

@@ -19,8 +19,9 @@ How a request is judged:
   could weaken a wall is checked (CONTAINER, HOST_CONFIG, ...). What dockerd gets is the parsed JSON written again,
   never the client's bytes, so both sides read the same thing.
 - A build or an image load body is a tar stream: passed on as it came (de-chunked and chunked again), unparsed.
-- attach, exec start, and BuildKit's /session and /grpc switch to a raw stream once dockerd answers: both ways are
-  then piped as they are. /grpc carries BuildKit's own API (HTTP/2), which this gate cannot read: dockerd's own
+- attach, exec start, and BuildKit's /session and /grpc switch to a raw stream only once dockerd has switched (101,
+  or a raw-stream 200); any other answer goes back with Connection: close and nothing after the request reaches
+  dockerd (switch_or_close). Both ways are then piped as they are. /grpc carries BuildKit's own API (HTTP/2), which this gate cannot read: dockerd's own
   builder settings (daemon.json builder.entitlements, set by runner-pool) refuse network.host and security.insecure.
 Only the headers in FORWARD_HEADERS go on. Standard library only."""
 import json, os, re, socket, sys, threading
@@ -143,13 +144,15 @@ def list_of(rule):
     return check
 
 
-def map_of(rule):
+def map_of(rule, key=None):
     def check(path, v):
         if v is None:
             return
         if not isinstance(v, dict):
             raise Refused(f'{path} must be an object')
         for k, x in v.items():
+            if key is not None:
+                key(f'{path} key', k)
             rule(f'{path}[{k}]', x)
     return check
 
@@ -253,12 +256,22 @@ def not_host(*more):
     return check
 
 
+# A network a container may join, by name. dockerd finds a network by its full ID, then its name, then an ID prefix,
+# so a hex value could name the host network by its ID: only names with a non-hex letter pass, never host.
+NET = r'(?![0-9A-Fa-f]+(?![A-Za-z0-9_.-]))(?![Hh][Oo][Ss][Tt](?![A-Za-z0-9_.-]))' + ID
+
+
+def network_name(path, v):
+    if not (isinstance(v, str) and re.fullmatch(NET, v)):
+        raise Refused(f'{path} {v!r} is not allowed (a network by name, never host or an ID)')
+
+
 def network_mode(path, v):
     if v is None or v in ('', 'default', 'bridge', 'none'):
         return
-    if isinstance(v, str) and (re.fullmatch('container:' + ID, v) or re.fullmatch(ID, v) and v.lower() != 'host'):
+    if isinstance(v, str) and re.fullmatch('container:' + ID, v):
         return
-    raise Refused(f'{path} {v!r} is not allowed')
+    network_name(path, v)
 
 
 def security_opt(path, v):
@@ -321,7 +334,7 @@ def container_create(job_dir):
         Env=strings, Cmd=strings, Healthcheck=health, ArgsEscaped=boolean, Image=string, Volumes=empty_object_map,
         WorkingDir=string, Entrypoint=strings, NetworkDisabled=boolean, MacAddress=string, OnBuild=strings,
         Labels=string_map, StopSignal=string, StopTimeout=number, Shell=strings, HostConfig=obj(host),
-        NetworkingConfig=obj(schema(EndpointsConfig=map_of(endpoint())))))
+        NetworkingConfig=obj(schema(EndpointsConfig=map_of(endpoint(), network_mode)))))
 
 
 EXEC_CREATE = obj(schema(AttachStdin=boolean, AttachStdout=boolean, AttachStderr=boolean, ConsoleSize=CONSOLE_SIZE,
@@ -398,7 +411,7 @@ def routes(job_dir):
         Route('GET', '/networks', ('filters',)),
         Route('GET', '/networks/(' + ID + ')', ('verbose', 'scope')),
         Route('DELETE', '/networks/(' + ID + ')'),
-        Route('POST', '/networks/(' + ID + ')/connect', body='json', rule=NETWORK_CONNECT),
+        Route('POST', '/networks/(' + NET + ')/connect', body='json', rule=NETWORK_CONNECT),
         Route('POST', '/networks/(' + ID + ')/disconnect', body='json', rule=NETWORK_DISCONNECT),
         Route('POST', '/volumes/create', body='json', rule=VOLUME_CREATE),
         Route('GET', '/volumes', ('filters',)),
@@ -597,10 +610,9 @@ class Reader:
                 if self.until(b'\r\n', 4096) != b'':
                     raise Refused('chunked trailers are not supported')
                 return
-            data = self.exactly(size)
+            yield from self.sized(size)   # as it comes: a chunk's size never sets what is held in memory
             if self.exactly(2) != b'\r\n':
                 raise Refused('a chunk without its CRLF')
-            yield data
 
     def sized(self, n):
         while n > 0:
@@ -673,6 +685,45 @@ def relay_ping(up, client):
     pipe(up, client)
 
 
+RAW_STREAMS = ('application/vnd.docker.raw-stream', 'application/vnd.docker.multiplexed-stream')
+
+
+def switch_or_close(up, client, reader):
+    """An upgrade route turns raw only once dockerd has switched: 101, or a 200 raw stream (attach and exec start
+    without an Upgrade header). No client byte after the request reaches dockerd before that. On any other answer
+    (an error, exec start with Detach) dockerd keeps the connection open, as the gate asked to upgrade, so such a
+    byte would be a request the gate never read: the answer is passed on with Connection: close and both sides
+    close."""
+    r = Reader(up)
+    head = r.until(b'\r\n\r\n', MAX_HEAD).decode('latin-1').split('\r\n')
+    fields = {}
+    for line in head[1:]:
+        name, _, value = line.partition(':')
+        fields.setdefault(name.strip().lower(), []).append(value.strip(' \t'))
+    status = (head[0].split(' ') + ['', ''])[1]
+    kind = (fields.get('content-type') or [''])[0].split(';')[0].strip().lower()
+    if status == '101' or status == '200' and kind in RAW_STREAMS:
+        client.sendall(('\r\n'.join(head) + '\r\n\r\n').encode('latin-1') + bytes(r.buf))
+        # Whatever the client sent after the request is the raw stream's first bytes.
+        if reader.buf:
+            up.sendall(bytes(reader.buf))
+        t = threading.Thread(target=pipe, args=(client, up), daemon=True)
+        t.start()
+        pipe(up, client)
+        t.join()
+        return
+    kept = [h for h in head[1:] if h.split(':', 1)[0].strip().lower() not in ('connection', 'upgrade')]
+    client.sendall(('\r\n'.join([head[0], *kept, 'Connection: close']) + '\r\n\r\n').encode('latin-1'))
+    length = (fields.get('content-length') or [None])[0]
+    if 'chunked' in ','.join(fields.get('transfer-encoding', [])).lower():
+        for piece in r.chunks():
+            client.sendall(b'%x\r\n' % len(piece) + piece + b'\r\n')
+        client.sendall(b'0\r\n\r\n')
+    elif length is not None and re.fullmatch(r'\d{1,15}', length):
+        for piece in r.sized(int(length)):
+            client.sendall(piece)
+
+
 def handle(client, upstream, table):
     up = None
     try:
@@ -708,13 +759,7 @@ def handle(client, upstream, table):
         if rest == '/_ping':
             relay_ping(up, client)
         elif route.upgrade:
-            # Whatever the client sent after the request is already the raw stream's first bytes.
-            if reader.buf:
-                up.sendall(bytes(reader.buf))
-            t = threading.Thread(target=pipe, args=(client, up), daemon=True)
-            t.start()
-            pipe(up, client)
-            t.join()
+            switch_or_close(up, client, reader)
         else:
             pipe(up, client)
     except (OSError, Refused):
