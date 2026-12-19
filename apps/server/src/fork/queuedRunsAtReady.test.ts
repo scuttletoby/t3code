@@ -378,7 +378,7 @@ describe("a held queue (threadQueueGate.ts)", () => {
         const gate = yield* ThreadQueueGate.ThreadQueueGate;
         const decided: Array<string> = [];
         yield* gate.setOwner({
-          decide: (_, runId) => Effect.sync(() => (decided.push(runId), true)),
+          decide: (_, runId) => Effect.sync(() => (decided.push(runId), runId)),
           passes: (_, { userMessageId }) => userMessageId.startsWith("owner:"),
         });
         yield* orchestrator.dispatch({
@@ -411,7 +411,7 @@ describe("a held queue (threadQueueGate.ts)", () => {
         yield* ends("owner:notes");
 
         // Let go: the queue starts in its order, and the owner's ended run is not decided again.
-        yield* gate.release(threadId);
+        yield* gate.release(threadId, { settles: run("owner:notes").id });
         yield* eventSink.stream({ threadId, afterSequence: 0 }).pipe(
           Stream.filter(
             ({ event }) =>

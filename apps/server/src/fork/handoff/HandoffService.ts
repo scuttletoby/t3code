@@ -1974,28 +1974,41 @@ export const make = Effect.gen(function* () {
    * before any queued run starts: does that end hand off? Yes: the loop that owns the hold is armed,
    * as the run's own end arms it (a write turn's carries it on; a press for the run keeps its own).
    */
+  /** The thread's latest ended run, which a release settles: the owner judged it last. */
+  const settledBy = (runs: ReadonlyArray<OrchestrationV2Run>) => {
+    const latest = latestStartedRun(runs.filter((run) => run.status !== "queued"));
+    return latest?.status === "completed" || latest?.status === "failed"
+      ? (latest.id as RunId)
+      : undefined;
+  };
+
   const dueAtTurnEnd = Effect.fn("HandoffService.dueAtTurnEnd")(function* (
     threadId: ThreadId,
     runId: RunId,
   ) {
     const thread = yield* readThread(threadId);
-    if (thread === null) return false;
+    if (thread === null) return undefined;
     // Read as the handoff would find it: what queued waits behind it, as once it holds.
     const read = { ...thread, records: withoutQueued(thread.records) };
     const latest = latestStartedRun(read.records.runs);
-    if (latest === undefined || latest.id !== runId) return false;
-    if (handoffWriteChain(threadId, latest, read.records.runs) !== null) {
-      yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, runId), {
+    if (latest === undefined || latest.id !== runId) return undefined;
+    // A write turn's end carries its source's handoff on, as the event handler's loop does.
+    const chain = handoffWriteChain(threadId, latest, read.records.runs);
+    if (chain !== null) {
+      const sourceRunId = chain.write.runId as RunId;
+      yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, sourceRunId), {
         onlyIfMissing: true,
       });
-      return true;
+      return sourceRunId;
     }
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (!holdsQueue(handoffAtTurnEnd(decisionFacts(read, threadId, runId, nowMs)))) return false;
+    if (!holdsQueue(handoffAtTurnEnd(decisionFacts(read, threadId, runId, nowMs)))) {
+      return undefined;
+    }
     if (pressed.get(threadId)?.runId !== runId) {
       yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, runId));
     }
-    return true;
+    return runId;
   });
 
   /**
@@ -2013,7 +2026,7 @@ export const make = Effect.gen(function* () {
         (run) =>
           (run.status === "queued" || isActiveRun(run)) && isHandoffSend(threadId, run, runs),
       );
-      if (!underWay) yield* queueGate.release(threadId);
+      if (!underWay) yield* queueGate.release(threadId, { settles: settledBy(runs) });
     },
     // Unread: let go, a held queue is worse than a handoff that loses its place.
     (effect, threadId) =>
@@ -2156,7 +2169,7 @@ export const make = Effect.gen(function* () {
         if (queueGate !== undefined) {
           yield* holdsQueue(decision)
             ? queueGate.hold(threadId, runId)
-            : queueGate.release(threadId);
+            : queueGate.release(threadId, { settles: settledBy(read.records.runs) });
         }
         // The turn's end does not hand off now: a hold of it would go unused. A `pause` hold's
         // thread waits instead, and that wait's resume is its next turn (no idle handoff first).
@@ -2866,13 +2879,15 @@ export const make = Effect.gen(function* () {
           const run = event.payload;
           const handoff = parseHandoffMessageId(run.threadId, run.userMessageId);
           if (handoff !== null) {
-            // The handoff run started (or went): the queue's hold ends, what waited follows it. A
-            // late end of an earlier handoff run lets go only of its own hold.
+            // The handoff run started (or went before it started): the queue's hold ends, what
+            // waited follows it. A late end of an earlier, started handoff run lets go only of its own.
             if (run.status !== "queued" && queueGate !== undefined) {
-              yield* queueGate.release(
-                run.threadId,
-                RUN_ENDED.has(run.status) ? (handoff.runId as RunId) : undefined,
-              );
+              yield* queueGate.release(run.threadId, {
+                heldFor:
+                  RUN_ENDED.has(run.status) && run.startedAt !== null
+                    ? (handoff.runId as RunId)
+                    : undefined,
+              });
             }
             if (
               run.status === "completed" ||

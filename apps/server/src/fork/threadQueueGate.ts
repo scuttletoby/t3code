@@ -5,7 +5,6 @@
  */
 import type { OrchestrationV2Run, RunId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -16,8 +15,11 @@ export interface ThreadQueueSend {
 }
 
 export interface ThreadQueueOwner<E> {
-  /** At the first ask after `runId` ended: does its end hold the queue? The owner arms its work. */
-  readonly decide: (threadId: ThreadId, runId: RunId) => Effect.Effect<boolean, E>;
+  /**
+   * At the first ask after `runId` ended: the run whose handoff holds the queue (a write turn's:
+   * its source), or undefined for none. The owner arms its work.
+   */
+  readonly decide: (threadId: ThreadId, runId: RunId) => Effect.Effect<RunId | undefined, E>;
   /** The owner's own sends: never held. `runs`: the thread's runs, for a continuation's source. */
   readonly passes: (
     threadId: ThreadId,
@@ -49,10 +51,13 @@ export interface ThreadQueueGateShape {
   /** The owner holds the thread's queue for `runId`'s end. */
   readonly hold: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
   /**
-   * Lets go of the thread's hold, if any (only `runId`'s, when given), and starts its next queued
-   * run. What ended before it is settled: a later ask does not decide those ends again.
+   * Lets go of the thread's hold, if any (only `heldFor`'s, when given), and starts its next queued
+   * run. `settles`: the ended run the owner judged last, which a later ask does not decide again.
    */
-  readonly release: (threadId: ThreadId, runId?: RunId) => Effect.Effect<void>;
+  readonly release: (
+    threadId: ThreadId,
+    options?: { readonly heldFor?: RunId | undefined; readonly settles?: RunId | undefined },
+  ) => Effect.Effect<void>;
   readonly isHeld: (threadId: ThreadId) => boolean;
 }
 
@@ -61,8 +66,6 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
   const held = new Map<ThreadId, RunId>();
   /** The run each thread's last decision was for: one decision per ended run. */
   const decided = new Map<ThreadId, RunId>();
-  /** When each thread's hold last ended: runs that ended by then were the owner's to judge. */
-  const releasedAtMs = new Map<ThreadId, number>();
   let owner: ThreadQueueOwner<never> | undefined;
   let startQueue: ((threadId: ThreadId) => Effect.Effect<void>) | undefined;
 
@@ -83,28 +86,20 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     }
     if (decided.get(threadId) === latest.id) return false;
     decided.set(threadId, latest.id);
-    // Ended before the last hold let go (the owner's own write turn, say): judged already.
-    const releasedAt = releasedAtMs.get(threadId);
-    if (
-      releasedAt !== undefined &&
-      latest.completedAt !== null &&
-      DateTime.toEpochMillis(latest.completedAt) <= releasedAt
-    ) {
-      return false;
-    }
-    const due = yield* current.decide(threadId, latest.id);
-    if (due) held.set(threadId, latest.id);
-    return due;
+    const heldFor = yield* current.decide(threadId, latest.id);
+    if (heldFor !== undefined) held.set(threadId, heldFor);
+    return heldFor !== undefined;
   });
 
   const release = Effect.fn("ThreadQueueGate.release")(function* (
     threadId: ThreadId,
-    runId?: RunId,
+    options?: { readonly heldFor?: RunId | undefined; readonly settles?: RunId | undefined },
   ) {
     const heldFor = held.get(threadId);
-    if (heldFor === undefined || (runId !== undefined && heldFor !== runId)) return;
+    if (heldFor === undefined) return;
+    if (options?.heldFor !== undefined && heldFor !== options.heldFor) return;
     held.delete(threadId);
-    releasedAtMs.set(threadId, DateTime.toEpochMillis(yield* DateTime.now));
+    if (options?.settles !== undefined) decided.set(threadId, options.settles);
     const start = startQueue;
     // Off the caller: the start takes the thread's lock, and the caller may be an event handler.
     if (start !== undefined) yield* Effect.forkDetach(start(threadId));
@@ -136,7 +131,7 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
                 Effect.logWarning("thread queue hold not decided; the queue goes on", {
                   threadId,
                   cause,
-                }).pipe(Effect.as(false)),
+                }).pipe(Effect.as(undefined)),
               ),
             ),
         };
