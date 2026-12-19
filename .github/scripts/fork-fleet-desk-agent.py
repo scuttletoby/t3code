@@ -35,9 +35,15 @@ Settings: FILE (default CONF), KEY=value lines, owned by this user and writable 
                  that pass a `start` are the walls of the launcher that runs it. One kit, never two
   LAUNCH         optional, only for old settings files: it must lead to that same launcher, or nothing runs (exit 2)
   RUN_DIR        /run/fork-fleet-desk-agent (its lock: one agent per desktop), SSH /usr/bin/ssh
-Standard library only. Linux (and WSL2) now; another OS is refused by the walls.
+On macOS (the release pool, .github/fork-fleet.md "The release pool") the agent is a LaunchAgent of the owner's user,
+not root: the files default to ~/.fork-fleet (desk.conf, desk-key, desk-known_hosts, run/, and the kit in kit/), and
+the launcher is KIT_LAUNCHER_MAC beside WALLS, which is that same file: its `check` is the walls check. Each verb runs
+as `python3 -I LAUNCH VERB ARGS`. Time counts a sleep through CLOCK_MONOTONIC (macOS's counts it; time.monotonic does not).
+Standard library only (macOS's own /usr/bin/python3, 3.9, runs it). Linux (and WSL2) or macOS; another OS is refused
+by the walls.
 """
-import argparse, fcntl, importlib.util, os, queue, random, re, select, signal, stat, subprocess, sys, threading, time
+import argparse, fcntl, importlib.util, os, pwd, queue, random, re, select, signal, stat, subprocess, sys, threading
+import time
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -45,18 +51,30 @@ _spec = importlib.util.spec_from_file_location('fork_fleet_desk_wire', os.path.j
 wire = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wire)
 
-CONF = '/etc/fork-fleet/desk.conf'
-DEFAULTS = {'PORT': '22', 'USER': 'fleet-desk', 'KEY': '/etc/fork-fleet/desk-key',
-            'KNOWN_HOSTS': '/etc/fork-fleet/desk-known_hosts', 'WALLS': '/opt/fork-fleet/fork-fleet-walls.py',
-            'RUN_DIR': '/run/fork-fleet-desk-agent',
-            'SSH': '/usr/bin/ssh'}
+DARWIN = sys.platform == 'darwin'
+KIT_LAUNCHER_MAC = 'fork-fleet-launch-mac.py'   # the Mac's launcher, its own walls (WALLS is this file there)
+if DARWIN:
+    _MINE = os.path.join(pwd.getpwuid(os.geteuid()).pw_dir, '.fork-fleet')   # launchd gives no HOME to rely on
+    CONF = os.path.join(_MINE, 'desk.conf')
+    DEFAULTS = {'PORT': '22', 'USER': 'fleet-desk', 'KEY': os.path.join(_MINE, 'desk-key'),
+                'KNOWN_HOSTS': os.path.join(_MINE, 'desk-known_hosts'),
+                'WALLS': os.path.join(_MINE, 'kit', KIT_LAUNCHER_MAC), 'RUN_DIR': os.path.join(_MINE, 'run'),
+                'SSH': '/usr/bin/ssh'}
+else:
+    CONF = '/etc/fork-fleet/desk.conf'
+    DEFAULTS = {'PORT': '22', 'USER': 'fleet-desk', 'KEY': '/etc/fork-fleet/desk-key',
+                'KNOWN_HOSTS': '/etc/fork-fleet/desk-known_hosts', 'WALLS': '/opt/fork-fleet/fork-fleet-walls.py',
+                'RUN_DIR': '/run/fork-fleet-desk-agent',
+                'SSH': '/usr/bin/ssh'}
 PATH_KEYS = ('KEY', 'KNOWN_HOSTS', 'LAUNCH', 'WALLS', 'RUN_DIR', 'SSH')
 SHAPES = {'POOL': wire.POOL, 'HOST': re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}'),
           'PORT': re.compile(r'[1-9][0-9]{0,4}'), 'USER': re.compile(r'[a-z_][a-z0-9_-]{0,31}'),
           **{k: re.compile(r'/[A-Za-z0-9._/-]{1,255}') for k in PATH_KEYS}}
-KIT_LAUNCHER = 'fork-fleet-launch.sh'   # beside WALLS: the launcher fork-fleet-walls.py reads (its LAUNCHER)
+# Beside WALLS: the launcher fork-fleet-walls.py reads (its LAUNCHER); on macOS the walls file itself.
+KIT_LAUNCHER = KIT_LAUNCHER_MAC if DARWIN else 'fork-fleet-launch.sh'
 PYTHON = '/usr/bin/python3'
-ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C.UTF-8'}   # all a verb, the walls and ssh get
+# All a verb, the walls and ssh get (macOS has no C.UTF-8 locale everywhere).
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'en_US.UTF-8' if DARWIN else 'C.UTF-8'}
 FIRST, BASE, MAX = (2, 10), 30, 900   # seconds: after a link that was up; then doubling from BASE to MAX
 CONNECT, DEAD = 15, 45   # ssh's connect time; no frame in DEAD s (serve pings every 15 s): the link is gone
 TERM_BEFORE, KILL_BEFORE = 3, 1   # seconds before a verb's limit: SIGTERM to its process group, then SIGKILL
@@ -68,7 +86,9 @@ SSH_EXIT = 2   # seconds ssh has to exit on its own after its stdout ends (it pa
 
 
 def boottime():
-    return time.clock_gettime(time.CLOCK_BOOTTIME)
+    """Seconds since boot, a sleep included: Linux's CLOCK_BOOTTIME; macOS's CLOCK_MONOTONIC counts a sleep (its
+    time.monotonic, mach_absolute_time, does not), and macOS has no CLOCK_BOOTTIME."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC if DARWIN else time.CLOCK_BOOTTIME)
 
 
 def slept_for():
@@ -154,6 +174,11 @@ def kit_launcher(path, conf):
         raise Bad(f'{path}: LAUNCH={conf["LAUNCH"]} is not {launch}, the launcher beside WALLS that its walls read: '
                   'the walls and the launcher are one kit; drop the LAUNCH line')
     return launch
+
+
+def launch_argv(conf, verb, args, darwin=DARWIN):
+    """The launcher's command line: the Linux kit's launcher runs itself; the Mac's is a Python file."""
+    return [PYTHON, '-I', conf['LAUNCH'], verb, *args] if darwin else [conf['LAUNCH'], verb, *args]
 
 
 def ssh_argv(conf):
@@ -260,7 +285,7 @@ class Session:
                 if code != 0:
                     return self.answer(v, 1, '', f'fork-fleet-desk-agent: the walls check exited {code}: no runner '
                                                  f'started\n{out}{err}')
-            code, out, err = self.child(v, [self.conf['LAUNCH'], v.verb, *v.args], v.stdin, 'LAUNCH')
+            code, out, err = self.child(v, launch_argv(self.conf, v.verb, v.args), v.stdin, 'LAUNCH')
             if code == wire.UNKNOWN:
                 code, err = 1, err + f'fork-fleet-desk-agent: the launcher itself exited {wire.UNKNOWN}\n'
             self.answer(v, code, out, err)

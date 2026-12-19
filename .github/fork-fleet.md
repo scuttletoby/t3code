@@ -8,18 +8,20 @@ No fleet runner waits for work. A dispatcher on each fleet host starts a
 one-job runner for one queued job of a trusted run, and that runner is gone
 after the job. A job that names a fleet label by itself finds no runner.
 
-| File                                       | What it does                                                                                                                                                                                                                                                                    |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.github/fork-fleet.json`                  | Every fact about the repository and its fleet: the setting's name, the trust rule (workflows, actors, branches), the pools (label, slots, heartbeat variable, launch command, which pool `fleet` mode queues on), the jobs (shards, change gates, memory), and the time limits. |
-| `.github/scripts/fork-fleet.py`            | `route`, `watch`, `sweep`, `dispatch` and `gate`. Standard library only. It holds no repository facts.                                                                                                                                                                          |
-| `.github/scripts/fork-fleet-launch.sh`     | Runs on a fleet host, as root, for `dispatch`: `start`, `ready`, `active`, `fits`, `stop`, `prune` and `refresh-net` of one-job runners. Its `refresh` keeps the runner template new (host step 7).                                                                             |
-| `.github/scripts/fork-fleet-refresh.*`     | The hourly timer and the sandboxed service of `refresh` (installed as `t3code-fleet-refresh`, host step 7). `fork-fleet-refresh.test.py` tests both, with a fake release server.                                                                                                |
-| `.github/scripts/fork-fleet-job-paths.txt` | The one mount rule: the host's system paths every fleet job sees (read-only). The launcher's `job_fs` reads it; the per-OS walls ask the launcher (`paths`).                                                                                                                    |
-| `.github/scripts/fork-fleet-hook.sh`       | Each fleet runner's job-started hook. It runs `gate` from the installed copy.                                                                                                                                                                                                   |
-| `.github/scripts/fork-fleet.test.py`       | The tests, and checks that the workflows match the config. Run by the `workflows` job.                                                                                                                                                                                          |
-| `.github/workflows/fork-tests.yml`         | The `Route` step of `changes` feeds each Linux job's `runs-on`. The `fleet_watch` job bounds the wait for a fleet runner.                                                                                                                                                       |
-| `.github/workflows/fork-fleet.yml`         | The sweep, every 10 minutes (GitHub-hosted).                                                                                                                                                                                                                                    |
-| `.github/workflows/fork-release.yml`       | Grants `actions: write` to the called Fork tests, because `fleet_watch` asks for it. A release run is always GitHub-hosted.                                                                                                                                                     |
+| File                                       | What it does                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.github/fork-fleet.json`                  | Every fact about the repository and its fleet: the setting's name, the trust rule (workflows, actors, branches), the pools (label, slots, heartbeat variable, launch command, which pool `fleet` mode queues on), the jobs (shards, change gates, memory), and the time limits.                         |
+| `.github/scripts/fork-fleet.py`            | `route`, `watch`, `sweep`, `dispatch` and `gate`. Standard library only. It holds no repository facts.                                                                                                                                                                                                  |
+| `.github/scripts/fork-fleet-launch.sh`     | Runs on a fleet host, as root, for `dispatch`: `start`, `ready`, `active`, `fits`, `stop`, `prune` and `refresh-net` of one-job runners. Its `refresh` keeps the runner template new (host step 7).                                                                                                     |
+| `.github/scripts/fork-fleet-refresh.*`     | The hourly timer and the sandboxed service of `refresh` (installed as `t3code-fleet-refresh`, host step 7). `fork-fleet-refresh.test.py` tests both, with a fake release server.                                                                                                                        |
+| `.github/scripts/fork-fleet-job-paths.txt` | The one mount rule: the host's system paths every fleet job sees (read-only). The launcher's `job_fs` reads it; the per-OS walls ask the launcher (`paths`).                                                                                                                                            |
+| `.github/scripts/fork-fleet-hook.sh`       | Each fleet runner's job-started hook. It runs `gate` from the installed copy.                                                                                                                                                                                                                           |
+| `.github/scripts/fork-fleet.test.py`       | The tests, and checks that the workflows match the config. Run by the `workflows` job.                                                                                                                                                                                                                  |
+| `.github/workflows/fork-tests.yml`         | The `Route` step of `changes` feeds each Linux job's `runs-on`. The `fleet_watch` job bounds the wait for a fleet runner.                                                                                                                                                                               |
+| `.github/workflows/fork-fleet.yml`         | The sweep, every 10 minutes, and the release rescue (`rescue_release`, after a Fork release run that did not succeed). Both GitHub-hosted.                                                                                                                                                              |
+| `.github/workflows/fork-release.yml`       | Grants `actions: write` to the called Fork tests, because `fleet_watch` asks for it; their jobs are always GitHub-hosted in a release run. Its own `route` and `release_watch` jobs send the two macOS jobs to the release pool (the owner's Mac) and fall back to GitHub-hosted: see The release pool. |
+| `.github/scripts/fork-fleet-launch-mac.py` | The release pool's launcher on the owner's Mac (its own walls): the same verbs as `fork-fleet-launch.sh`, plus `check` and `refresh`.                                                                                                                                                                   |
+| `.github/scripts/fork-fleet-*.plist`       | The Mac's two LaunchAgents: the desk agent and the hourly template refresh.                                                                                                                                                                                                                             |
 
 No upstream file changes. Upstream's `ci.yml` and `release.yml` are untouched, so
 the fork-follow sweep and the drift check behave as before.
@@ -1027,6 +1029,105 @@ the last 25 hours, and one being unpacked (`every_hours` 1 and `max_mb` 4096:
 up to about 108 GiB; `every_hours` 6: about 28 GiB). Size `max_mb` and `every_hours` to the
 desktop's free disk. The state table (a torn download, the host down,
 clocks that disagree, a run that stopped half-way) is in the script's header.
+
+## The release pool (the owner's Mac builds the release's macOS jobs)
+
+`fork-release.yml` builds its macOS arm64 app and checks its signatures on the
+owner's Mac when the Mac is free, and on GitHub-hosted `macos-26` otherwise. The
+Linux and Windows builds stay GitHub-hosted: they need `sudo apt` (Linux) or a
+Windows host (no Windows pool exists), and hosted minutes are free on a public
+repository. The macOS job is the one that waits: GitHub's macOS queue once held
+a release for good (run 50393773678: "The job was not acquired by Runner of
+type hosted even after multiple attempts").
+
+**Config.** `release` in `fork-fleet.json`: the workflow, the setting
+`FORK_RELEASE_RUNNERS` (`auto`, also unset, or `github`), `stuck_seconds` (180),
+its jobs with their memory, and its own pool `mac` (label `fleet-mac-t3code`,
+one slot, heartbeat `FLEET_BEACON_MAC`, a desk pool). The pool is not in
+`pools`: fork-tests' `route` never sees it, and the dispatcher starts a runner on
+it only for a job of the release workflow (and on fork-tests' pools never for
+one: `workflow_mismatch`).
+
+**Trust.** Only a `workflow_dispatch` of `fork-release.yml` on a trusted branch
+(`main`), whose workflow ref is that same file on that branch, in this
+repository, started and triggered by a trusted actor. Everything else is
+refused: the upstream sync's release (a `workflow_call`: the workflow ref is
+`fork-follow.yml`), a run of another branch or a tag, a stranger's run, a
+re-run by `github-actions`. All three lines of defence check it: `route-release`
+(no Mac labels), the dispatcher (GitHub's run record) and the gate hook in the
+job. No pull request ever runs the release workflow (it has no
+`pull_request` trigger; the contracts test keeps it so). There is no
+containment on the Mac: a job runs as the owner's user. That is the price of
+building and signing there, and why the rule is this narrow.
+
+**Flow.**
+
+1. `route` (hosted, beside `build_bundle`) runs `fork-fleet.py route-release`.
+   With the setting `auto`, a trusted run and a fresh heartbeat with a free
+   slot, it gives each macOS job the labels `[fleet-mac-t3code,
+   fleet-mac-t3code-JOB-NONCE-aATTEMPT]`; otherwise nothing, and the jobs use
+   `vars.FORK_MACOS_RUNNER || macos-26` as before. A `route` that fails gives
+   nothing either (`continue-on-error`).
+2. The jobs' `runs-on` uses the route only for the attempt it was made for: a
+   re-run is GitHub-hosted.
+3. `release_watch` (hosted, only when the Mac was chosen) watches both macOS
+   jobs. When one waits `stuck_seconds` with no runner (the Mac slept, lost its
+   link, was busy), it cancels the run. It stops early when a Mac job failed.
+4. `fork-fleet.yml`'s `rescue_release` (on `workflow_run` of Fork release,
+   completed and not a success) checks the run again (`run_refused`): when a Mac
+   job never got a runner, or failed or was cancelled on the Mac, it asks GitHub
+   to re-run the failed jobs. That re-run is GitHub-hosted (step 2) and
+   triggered by `github-actions`, so it is never rescued again. A run the
+   owner cancelled, or one that failed on GitHub-hosted runners only, is left
+   alone. Cost: the cancel also cancels the run's other unfinished jobs, which
+   the re-run runs again.
+
+**Signing.** Unchanged. `fork-codesign.cjs` makes a temporary keychain for the
+job and restores the search list afterwards; the job's `HOME` is inside its
+runner copy, so its keychain list and caches go with the copy. The owner's
+login keychain is not used. Notarization uses `xcrun notarytool` from Xcode
+(installed on the Mac).
+
+**Mac setup (once, as the owner, in Terminal).** The kit comes from a checkout
+of `main`; `REPO` below is that checkout.
+
+```sh
+# 1. The kit: the desk agent, the wire, the launcher, the gate hook and its config.
+mkdir -p ~/.fork-fleet/kit && chmod 700 ~/.fork-fleet
+cp REPO/.github/scripts/{fork-fleet-desk-agent.py,fork-fleet-desk-wire.py,fork-fleet-launch-mac.py,fork-fleet-hook.sh,fork-fleet.py} \
+   REPO/.github/fork-fleet.json ~/.fork-fleet/kit/
+chmod 755 ~/.fork-fleet/kit/fork-fleet-hook.sh && chmod -R go-w ~/.fork-fleet
+# 2. The desk key and the always-on host's key (HOST: its Tailscale name).
+ssh-keygen -t ed25519 -N '' -f ~/.fork-fleet/desk-key
+ssh-keyscan -t ed25519 HOST > ~/.fork-fleet/desk-known_hosts
+printf 'POOL=mac\nHOST=%s\n' HOST > ~/.fork-fleet/desk.conf && chmod 600 ~/.fork-fleet/desk.conf
+# 3. The runner template, then the checks.
+python3 -I ~/.fork-fleet/kit/fork-fleet-launch-mac.py refresh
+python3 -I ~/.fork-fleet/kit/fork-fleet-launch-mac.py check
+python3 -I ~/.fork-fleet/kit/fork-fleet-desk-agent.py check
+# 4. The two LaunchAgents.
+cp REPO/.github/scripts/fork-fleet-desk-agent.plist ~/Library/LaunchAgents/fork-fleet.desk-agent.plist
+cp REPO/.github/scripts/fork-fleet-refresh.plist ~/Library/LaunchAgents/fork-fleet.refresh.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fork-fleet.desk-agent.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fork-fleet.refresh.plist
+```
+
+On the always-on host: `desk-key add mac` with the content of
+`~/.fork-fleet/desk-key.pub` (The desk link), and the pool's dispatcher unit
+`t3code-fleet-dispatcher-mac` (`dispatch --pool mac`), as for any desk pool.
+Upgrade: copy the kit again from `main` and `launchctl kickstart -k
+gui/$(id -u)/fork-fleet.desk-agent`.
+
+**Free.** `fits` says no on battery, with less than the job's memory to spare
+(free, inactive and speculative pages, less 2 GB for the owner) or under 20 GB of
+free disk. A running job keeps the Mac awake on AC (`caffeinate -i -s`); a
+closed lid with no display still sleeps it, and the watch and the rescue then
+take the job to GitHub-hosted.
+
+**Off.** `gh variable set FORK_RELEASE_RUNNERS -R scuttletoby/t3code --body
+github`, or stop the Mac's agent: `launchctl bootout
+gui/$(id -u)/fork-fleet.desk-agent`. With no heartbeat, `route` keeps
+everything GitHub-hosted.
 
 ## Owner steps on the repository
 
