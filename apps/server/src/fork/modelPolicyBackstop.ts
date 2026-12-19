@@ -45,6 +45,8 @@ export const MODEL_COMMANDS: { readonly [K in ModelCommand["type"]]: "here" | "l
   "delegated_task.request": "here",
   "message.dispatch": "here",
   "queued-run.edit": "here",
+  // A message-mode answer on an idle thread starts a turn on this model.
+  "runtime-request.respond": "here",
   "delegated_task.remote.request": "linked machine",
 };
 

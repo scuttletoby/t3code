@@ -56,6 +56,7 @@ import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as PullRequestSyncReactor from "../orchestration-v2/PullRequestSyncReactor.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
@@ -233,7 +234,9 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
         Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
         Layer.mock(PullRequestService.PullRequestService)({
           servesProject: () => Effect.succeed(true),
+          pollsChecks: () => false,
         }),
+        Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
         Layer.mock(GitManager.GitManager)({}),
         Layer.mock(WorkspaceFolders.WorkspaceFolders)({}),
         Layer.mock(Orchestrator.OrchestratorV2)({}),
