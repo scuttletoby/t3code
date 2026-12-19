@@ -499,8 +499,9 @@ class CatchUp(Base):
         self.assertEqual(self.items(), [f'{item_id}.json'])
         with open(os.path.join(self.queue, f'{item_id}.json')) as f:
             item = json.load(f)
-        self.assertEqual((item['id'], item['kind'], item['priority'], item['machines'], item['parentThreadId']),
-                         (item_id, 'writer', 7, ['main'], 'thread-reviews'))
+        self.assertEqual((item['id'], item['kind'], item['priority'], item['machines'], item['parentThreadId'],
+                          item['pr'], item['head']),
+                         (item_id, 'writer', 7, ['main'], 'thread-reviews', 2, self.repo.pr_heads[2]))
         with open(item['brief']) as f:
             brief = f.read()
         with self.subTest('linear-old-series-pr2'):
