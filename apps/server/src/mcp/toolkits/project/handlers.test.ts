@@ -29,6 +29,7 @@ import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts"
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import { ServerSettingsService } from "../../../serverSettings.ts"; // Fork
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -1087,40 +1088,30 @@ it.effect("a project read reports the automatic pull that Settings applies", () 
 // as a project settings override.
 it.effect("a project update never writes waitChecks, agentSlots or settings overrides", () =>
   Effect.gen(function* () {
-    const harness = clientLaunchHarness({ runtimeModeCeiling: "full-access", launched: [] });
-    const updates: Array<unknown> = [];
-    const dependencies = Layer.merge(
-      harness.dependencies,
-      Layer.mock(Project.ProjectService)({
-        update: (input) =>
-          Effect.sync(() => void updates.push(input)).pipe(
-            Effect.andThen(
-              Effect.fail(
-                new Project.ProjectInvalidError({ projectId: input.projectId, detail: "stop" }),
-              ),
-            ),
-          ),
-      }),
-    );
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+    const { projectId, built, call } = yield* clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      launched: [],
+    });
 
-    const result = yield* toolkit
-      .handle("t3_project_update", {
-        projectId: harness.projectId,
-        title: "renamed",
-        waitFor: { enabled: true },
-        waitChecks: { pwn: { argv: ["/bin/sh", "-c", "id"] } },
-        agentSlots: { enabled: false },
-        projectSettingsOverrides: { [harness.projectId]: { waitChecks: {} } },
-        settings: { waitChecks: {} },
-      } as never)
-      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    yield* call("t3_project_update", {
+      projectId,
+      title: "renamed",
+      waitFor: { enabled: true },
+      waitChecks: { pwn: { argv: ["/bin/sh", "-c", "id"] } },
+      agentSlots: { enabled: false },
+      projectSettingsOverrides: { [projectId]: { waitChecks: {} } },
+      settings: { waitChecks: {} },
+    } as never);
 
-    const text = JSON.stringify(updates);
+    const settings = yield* Effect.flatMap(
+      ServerSettingsService,
+      (service) => service.getSettings,
+    ).pipe(Effect.provideContext(built));
+    const project = yield* call("t3_project_read", { projectId });
+    expect(settings.waitChecks).not.toHaveProperty("pwn");
+    expect(settings.projectSettingsOverrides[projectId] ?? {}).not.toHaveProperty("waitChecks");
+    expect(settings.projectSettingsOverrides[projectId] ?? {}).not.toHaveProperty("agentSlots");
+    const text = JSON.stringify(project.at(-1)?.result);
     for (const key of [
       "waitFor",
       "waitChecks",
@@ -1130,6 +1121,5 @@ it.effect("a project update never writes waitChecks, agentSlots or settings over
     ]) {
       expect(text).not.toContain(key);
     }
-    if (updates.length === 0) expect(result.at(-1)?.result).toHaveProperty("code");
   }),
 );

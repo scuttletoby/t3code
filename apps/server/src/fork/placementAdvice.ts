@@ -215,7 +215,11 @@ export const make = Effect.fnUntraced(function* () {
       Effect.orElseSucceed(() => undefined),
     );
     if (project === undefined) return undefined;
-    return (yield* identities.value.resolve(project.workspaceRoot))?.canonicalKey;
+    // Git not answering reads as no key, as a slow read does: each linked machine is then refused.
+    const identity = yield* identities.value
+      .resolve(project.workspaceRoot)
+      .pipe(Effect.orElseSucceed(() => null));
+    return identity?.canonicalKey;
   });
 
   /** The key within {@link LOCAL_READ_TIMEOUT}, or none: then H7 refuses each linked machine. */

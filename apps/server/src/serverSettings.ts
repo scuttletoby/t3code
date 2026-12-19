@@ -463,6 +463,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const merged = deepMerge(DEFAULT_SERVER_SETTINGS, overridesForMerge);
   const initialSettings = yield* normalizeServerSettings({
     ...merged,
+    ...ForkSettingsWrite.wholeDurations(overrides), // Fork: a Duration override stays whole
     ...(automaticGitFetchInterval !== undefined
       ? { automaticGitFetchInterval: automaticGitFetchInterval as Duration.Duration }
       : {}),

@@ -20,6 +20,7 @@ import {
   type ScheduledTask,
   ScheduledTaskId,
   type ScheduledTaskUpsertInput,
+  scheduledTaskEffectiveSendMode,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -1833,6 +1834,7 @@ it.effect("a change is checked on the service's own read, so a change in between
               projectId: saved.projectId,
               boundThreadId: saved.threadId,
               freshSession: false,
+              sendMode: scheduledTaskEffectiveSendMode(saved),
               schedule: saved.schedule,
               nextRunAt: saved.nextRunAt,
               lastRunStatus: saved.lastRunStatus,
@@ -1901,6 +1903,7 @@ it.effect(
                 projectId: stored.projectId,
                 boundThreadId: stored.threadId,
                 freshSession: false,
+                sendMode: scheduledTaskEffectiveSendMode(stored),
                 schedule: stored.schedule,
                 nextRunAt: stored.nextRunAt,
                 lastRunStatus: stored.lastRunStatus,
