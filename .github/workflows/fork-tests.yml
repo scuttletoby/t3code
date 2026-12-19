@@ -19,6 +19,14 @@ name: Fork tests
 # when upstream's ci.yml or release.yml test jobs change and this copy did not
 # follow (.github/scripts/fork-tests-drift.cjs). The fork's own script tests run
 # side by side in `workflows` and `tooling_tests`.
+# The owner's own pull requests block only on the build and typecheck, the tests of the changed code and the secret
+# scan (owner 12-18: a dev environment). So on such a pull request and its head runs (changes' `light` output) the
+# lints, the two upstream compares, the fork lines in upstream files and the fork-checks steps skip (their if:); they
+# run in every other run: Fork tests daily calls this file on main each day, and also runs fork-checks.yml (schema,
+# upstream files, fork lines in upstream files) over the main commits since its last green run. The repository is
+# public, so `light` is the owner's only: author_association OWNER, or one of the owner's App bots
+# (<owner>-...-agents[bot]). Any other author's pull request runs every check, every vitest file and every tooling
+# test, as before 12-18. Test: fork-contracts.test.py (pr-checks-nightly, light-owner).
 #
 # Require `fork-ci-result` and `fork-full-result` in a ruleset: fork-ci-result needs every other job, so jobs
 # can be added, split or resharded without touching the ruleset; fork-full-result (needs it) is posted only by a
@@ -66,9 +74,8 @@ name: Fork tests
 #   commit (github.sha, where its checks land). On a pull request's branch it is
 #   never weaker than that pull request's own run: it tests the pull request's
 #   merge commit (whose head parent must be github.sha), scans for secrets as
-#   that pull request's run does (fork-secret-scan.yml's head_ref), checks the
-#   fork lines in upstream files on that merge commit, and fork_ci_result's
-#   fork-checks step judges it as that pull request's run (fork-checks-ran.py).
+#   that pull request's run does (fork-secret-scan.yml's head_ref) and, like it, skips the
+#   checks that run only daily when the pull request is the owner's (`light`, from its author).
 #   Test: fork-contracts.test.py (head-run).
 # No push trigger since the fork CI cleanup (#1858, owner 12-12): a push to main runs nothing here; Fork tests daily
 # (fork-tests-daily.yml) runs the full suite on main once a day and saves the caches. The `already` step below and the
@@ -195,6 +202,9 @@ jobs:
       # 'true' only on a pull request whose every changed path is fork-owned (the `fork_only` step); its
       # gates also come first on a pull request with only some paths fork-owned (those are left out).
       fork_only: ${{ steps.fork_only.outputs.fork_only || 'false' }}
+      # 'true' on the owner's own pull request and its head runs (see the header): the daily-only checks skip there.
+      # 'false' on any other run, and on any other author's pull request.
+      light: ${{ github.event_name == 'pull_request' && (github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]'))) || steps.resolve.outputs.light == 'true' }}
       # Where each Linux job runs (the `route` step; empty in a release run, which is GitHub-hosted).
       runners: ${{ steps.route.outputs.runners }}
       fleet_mode: ${{ steps.route.outputs.mode }}
@@ -300,7 +310,7 @@ jobs:
       # request runs only the files its change can reach. Release runs skip this step: every file.
       - name: Vitest runs changed files only
         id: vitest
-        if: inputs.ref == '' && github.event_name == 'pull_request'
+        if: inputs.ref == '' && github.event_name == 'pull_request' && (github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]')))
         env:
           TEST: ${{ steps.fork_only.outputs.test || steps.detect.outputs.test }}
           PACKAGES: ${{ steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
@@ -325,7 +335,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          FORK_CI_TOOLING_SELECT: ${{ vars.FORK_CI_TOOLING_SELECT }}
+          # Off (every tooling test) on a pull request that is not the owner's (see the header).
+          FORK_CI_TOOLING_SELECT: ${{ github.event_name == 'pull_request' && !(github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]'))) && 'off' || vars.FORK_CI_TOOLING_SELECT }}
           FORK_CI_CHEAP_TIER: ${{ vars.FORK_CI_CHEAP_TIER }}
         run: python3 -I .github/scripts/fork-tooling-select.py
 
@@ -378,7 +389,7 @@ jobs:
             # A pull request's head: its merge commit, as the pull request's own run tests it.
             if [[ -z "$DEFAULT_BRANCH" || "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
               numbers=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
-                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | "\(.number)=\(.base.ref)"] | join(" ")')
+                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | "\(.number)=\(.user.login)=\(.author_association)=\(.base.ref)"] | join(" ")')
               read -r -a pairs <<< "$numbers"
               prs=("${pairs[@]%%=*}")
               if (( ${#prs[@]} != 1 )); then
@@ -397,8 +408,15 @@ jobs:
                 exit 1
               fi
               sha=$merge
+              IFS='=' read -r _ login assoc base <<< "${pairs[0]}"
               # The branch the pull request merges into: the `tested` step records a main commit only when it is main.
-              echo "pr_base=${pairs[0]#*=}" >> "$GITHUB_OUTPUT"
+              echo "pr_base=$base" >> "$GITHUB_OUTPUT"
+              # The owner's own pull request (the header; the same rule as `light` on a pull request run).
+              owner=${GITHUB_REPOSITORY_OWNER:-} login=${login,,}
+              owner=${owner,,}
+              if [[ "$assoc" == OWNER || ( "$login" == "$owner"-* && "$login" == *-agents\[bot\] ) ]]; then
+                echo "light=true" >> "$GITHUB_OUTPUT"
+              fi
               echo "Head run of pull request #${prs[0]}: every job tests its merge commit \`$sha\` (head \`$RUN_SHA\`)." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
@@ -637,7 +655,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.changes.outputs.sha }}
-          # Two commits: on a pull request, the merge commit and its base (the seam check).
+          # Two commits: on a pull request, the merge commit and its base (fork-ci-tests.cjs and the seam step
+          # read HEAD^1..HEAD).
           fetch-depth: 2
           sparse-checkout: |
             /.github/
@@ -709,7 +728,12 @@ jobs:
       # Pinned release, verified by checksum, downloaded with retries (as fork-secret-scan.yml's gitleaks,
       # fork-release-downloads.test.py). Upstream's own workflows use runner
       # labels this fork does not have, so only the fork's workflows are linted.
+      # This step, the shellcheck one and the two upstream compares skip on the owner's own pull request and its head
+      # runs (changes' `light`; owner 12-18: such a pull request blocks only on build, tests of the changed code and
+      # the secret scan); every other run, Fork tests daily's too, runs them. Test: fork-contracts.test.py
+      # (pr-checks-nightly).
       - name: Lint fork workflows (actionlint)
+        if: ${{ needs.changes.outputs.light != 'true' }}
         env:
           VERSION: 1.7.12
           SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -726,6 +750,7 @@ jobs:
       # disabled with its reason there (#667). Pinned release, verified by checksum (retries as above), as a fleet
       # runner need not have it; a few seconds.
       - name: Lint the fleet launcher (shellcheck)
+        if: ${{ needs.changes.outputs.light != 'true' }}
         env:
           VERSION: 0.10.0
           SHA256: 6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
@@ -792,11 +817,13 @@ jobs:
           retention-days: 7
 
       - name: Compare upstream's test jobs with the recorded copy
+        if: ${{ needs.changes.outputs.light != 'true' }}
         run: node .github/scripts/fork-tests-drift.cjs
 
       # The fork's copy of upstream's setup-ci-deps follows upstream's file (its recorded blob id), and
       # no fork workflow uses upstream's action instead of the copy.
       - name: Compare upstream's setup-ci-deps with the fork's copy
+        if: ${{ needs.changes.outputs.light != 'true' }}
         run: node .github/scripts/fork-setup-copy-check.cjs
 
       # Fork lines in upstream files stay the seam lines pinned in .github/fork-seams.json (a fork
@@ -806,8 +833,9 @@ jobs:
       # fork-checks (the pull request's head, full history), not here: --no-upstream. A head run on a
       # pull request's branch checks out that merge commit too (changes/resolve), so it checks the same
       # lines; on main a head run is a release run of main's tip, which has no base here (as on a push).
+      # Skips on the owner's own pull request (`light`): Fork tests daily's fork-checks covers it.
       - name: Fork lines in upstream files
-        if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
+        if: ${{ (github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch)) && needs.changes.outputs.light != 'true' }}
         run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD
 
   # Every other fork tooling test in one job: the composite actions' (fork-ci/), the fleet walls'
@@ -2349,7 +2377,7 @@ jobs:
               'test_web': ('test_web', {'test_web': 'true', 'vitest_changed': ''}),
               'test_server': ('test_server', {'test_server': 'true', 'vitest_changed': ''}),
               'mobile_native': ('mobile_native_static_analysis', {'mobile_native': 'true'}),
-              'workflows': ('workflows', {'tooling': 'all'}),
+              'workflows': ('workflows', {'tooling': 'all', 'light': 'false'}),
               'tooling_tests': ('tooling_tests', {'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}),
               'secrets': ('secrets', {}),
           }
@@ -2782,8 +2810,12 @@ jobs:
       # 5 min for the steps around them (today 3 + 10 + 1 + 1 + 5 = 20 min of 20, #449). The checkout's timeout makes
       # a slow fetch fail as a timed-out step, not as a job cancelled before the script's message.
       # The checkout and the base fetch use no token, so this works only in a public repository.
+      # Since owner 12-18 (the owner's own pull request blocks only on build, tests of the changed code and the secret
+      # scan) neither step runs on such a pull request or its head runs (their if:, the guard and not `light`):
+      # fork-checks.yml skips it; Fork tests daily runs it over main instead. Any other author's pull request still
+      # needs fork-checks green on its head here.
       - name: Checkout
-        if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+        if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.light != 'true') }}
         shell: bash
         timeout-minutes: 10
         env:
@@ -2843,7 +2875,7 @@ jobs:
           git checkout -q --detach FETCH_HEAD
 
       - name: Require fork-checks to pass on the head commit
-        if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
+        if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.light != 'true') }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -2940,10 +2972,10 @@ jobs:
                   'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '', 'vitest_changed': '',
                   'tooling': 'all', 'tooling_tests': 'true', 'tier': 'full'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result; the secret
-          # scan's own tests run for a scanner change and in the daily run only).
+          # scan's own tests run for a scanner change and in the daily run only; `light` skips no test job).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
-                       'secret_tests', 'shards', 'timings'}
+                       'secret_tests', 'shards', 'timings', 'light'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # secret scan, which a release run skips and a skipping push still runs, the check record, the timing
           # refresh), or judged apart (the macOS lint, which runs only for some changes).
