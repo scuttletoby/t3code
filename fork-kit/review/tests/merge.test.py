@@ -73,7 +73,7 @@ PULL = f'repos/{REPO}/pulls/7'
 RESULT = 'fork-ci-result'   # the fork's required check, which the conveyor reads itself (a bypass merges past GitHub's)
 
 
-FULL = 'fork-full-result'   # the config's label_run_checks: only the label's full run posts it (#1858, #2024)
+FULL = 'fork-full-result'   # the config's label_run_checks: only a full run posts it (#1858, #2024)
 
 
 def ci_run(n, conclusion='success', app='github-actions', name=RESULT):
@@ -81,7 +81,7 @@ def ci_run(n, conclusion='success', app='github-actions', name=RESULT):
             'app': {'slug': app}}
 
 
-# A full run's notices (fork-tests.yml's fork_ci_result posts the main commit it tested; a cheap run posts none).
+# A full run's notices (fork-tests.yml's fork_ci_result posts the main commit it tested; an old cheap run posts none).
 FULL_RUN = [{'annotation_level': 'notice', 'title': 'tooling tests', 'message': 'chosen'},
             {'annotation_level': 'notice', 'title': 'tested main', 'message': 'a' * 40}]
 
@@ -275,7 +275,7 @@ class Merge(unittest.TestCase):
         self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
     def test_a_green_check_that_is_no_full_run_holds(self):
-        # #1858: a push runs only the cheap tier, which posts no `tested main`; the label's full run posts it.
+        # #1858: a cheap-tier run (from before every push ran the full run) posts no `tested main`; a full run does.
         head = self.head(**{'apps/server/src/x.ts': 'changed\n'})
         rows = [
             ('a cheap run', [{'annotation_level': 'notice', 'title': 'tooling tests', 'message': 'chosen'}],
@@ -303,7 +303,7 @@ class Merge(unittest.TestCase):
         self.tip = self.w.commit(base_files(labelled))
         head = self.w.commit(base_files(labelled, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
         rows = [
-            ('none yet, or a full run from before the check', [], 'put it back'),
+            ('none yet, or a run from before the check', [], 'dispatch a head run'),
             ('still going', [ci_run(9, None, name=FULL)], 'is in_progress: wait'),
             ('cancelled', [ci_run(9, 'cancelled', name=FULL)], 'Re-run'),
             ('a red run after a green one', [ci_run(8, name=FULL), ci_run(9, 'failure', name=FULL)], 'is failure'),
