@@ -334,8 +334,7 @@ export const readRoundStep = Effect.fn("lensArm.readRoundStep")(function* (
   const poster = yield* world.poster;
   const read = yield* readArm(world, pr);
   const head = read.pull?.head.toLowerCase() ?? null;
-  // An empty name is no head check (the parser takes any string).
-  const check = read.config?.headCheck || null;
+  const check = read.config?.headCheck ?? null;
   // No head check in the config: CI is unknown, never pending forever (the orchestrator is told to arm).
   const ci =
     head === null
@@ -381,13 +380,15 @@ function posterProblem(config: QueueConfig, poster: string): string | null {
 /**
  * Why the base's rules would not hold a later head; null: they do. GitHub keeps auto-merge on after a push by anyone
  * with write access, also when it was armed with `--match-head-commit` (pr-queue README, issue 924), so once armed,
- * only the head check GitHub requires keeps a later head no lens read from merging.
+ * only the head check GitHub requires keeps a later head no lens read from merging. A config with no `head_check`
+ * has no head gate by choice (pr-queue README, Config: a later push to an up-to-date armed PR merges unread).
  */
 const gateProblem = Effect.fn("lensArm.gate")(function* (
   world: LensArmWorld,
   config: QueueConfig,
   base: string,
 ) {
+  if (config.headCheck === null) return null;
   const required = yield* world.requiredChecks(base);
   if (required.binding.includes(config.headCheck)) return null;
   const why = required.bypassable.includes(config.headCheck)
@@ -787,8 +788,10 @@ export const runLensArm = Effect.fn("lensArm.run")(function* (
       notes: plan.notes,
       next:
         `Auto-merge (${plan.mergeMethod}) is on for #${request.pr}, armed at ${short(plan.head)}: GitHub merges ` +
-        `it when the required checks pass. A later push leaves auto-merge on; the required ${config.headCheck} ` +
-        "holds that head until its lenses read it.",
+        "it when the required checks pass. A later push leaves auto-merge on; " +
+        (config.headCheck === null
+          ? `the config names no \`head_check\`, so nothing holds a later head no lens read.`
+          : `the required ${config.headCheck} holds that head until its lenses read it.`),
     });
   }).pipe(
     Effect.catchTags({
