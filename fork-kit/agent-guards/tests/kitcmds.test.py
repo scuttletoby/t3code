@@ -804,7 +804,7 @@ class Precheck(Base):
         r = self.precheck('--no-fork-checks')
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("effect-tsgo (package.json's check script runs `effect-tsgo vp check`) is not installed", r.stderr)
-        self.assertIn('FAILED: fmt and lint (no vp)', r.stdout)
+        self.assertIn("FAILED: fmt and lint (package.json's check script)", r.stdout)
         write(os.path.join(self.repo, 'node_modules', '.bin', 'effect-tsgo'), f'#!{sys.executable}\n{LOGGER}'
               'sys.exit(1 if sys.argv[2] == "lint" and os.environ.get("FAKE_LINT_FAIL") else 0)', 0o755)
         r = self.precheck('--no-fork-checks')
@@ -820,6 +820,12 @@ class Precheck(Base):
         r = self.precheck('--no-tests', '--no-fork-checks')
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('runs only plain words before `vp check`', r.stderr)
+        for script, launcher in (('a#b && effect-tsgo vp check # c', ['effect-tsgo']), ('x\neffect-tsgo vp check', ['effect-tsgo']),
+                                 ('x # effect-tsgo vp check', []), ('vp check', [])):
+            write(pkg, json.dumps({'scripts': {'check': script}}))
+            self.assertEqual(kitcmds.check_launcher(self.repo), (launcher, None), script)
+        write(pkg, json.dumps({'scripts': 'check'}))
+        self.assertEqual(kitcmds.check_launcher(self.repo), ([], None), 'odd scripts: plain vp, never a traceback')
 
     def test_a_project_that_is_not_a_vp_project_runs_its_own_commands_else_notes_there_are_none(self):
         """An npm project (no vite-plus, no vp anywhere): no index, an old index without precheck, or an empty list

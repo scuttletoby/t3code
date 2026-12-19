@@ -285,18 +285,22 @@ def check_launcher(top):
             pkg = json.load(f)
     except (OSError, ValueError):
         return [], None
-    script = (pkg.get('scripts') or {}).get('check') if isinstance(pkg, dict) else None
+    scripts = pkg.get('scripts') if isinstance(pkg, dict) else None
+    script = scripts.get('check') if isinstance(scripts, dict) else None
     if not isinstance(script, str):
         return [], None
-    lex = shlex.shlex(script, posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
+    # sh's rules: a line break ends a command, and `#` starts a comment only as a word's first character
+    lex = shlex.shlex(script.replace('\n', ';'), posix=True, punctuation_chars=True)
+    lex.whitespace_split, lex.commenters = True, ''
     try:
         words = list(lex)
     except ValueError:
         return None, f"package.json's check script cannot be read as a command: {script[:200]}"
-    segment = []
+    segment, comment = [], False
     for w in words + [';']:
+        comment = comment or w.startswith('#')     # a comment runs to the line's end (a `;` here)
         if w and all(c in '();<>|&' for c in w):     # a command ends: look at it
+            comment = False
             for i in range(len(segment) - 1):
                 if segment[i:i + 2] == ['vp', 'check']:
                     launcher = segment[:i]
@@ -305,7 +309,7 @@ def check_launcher(top):
                     return None, (f"package.json's check script runs `{shlex.join(segment[:i + 2])}`: fork-precheck "
                                   'runs only plain words before `vp check`')
             segment = []
-        else:
+        elif not comment:
             segment.append(w)
     return [], None
 
@@ -982,7 +986,7 @@ def precheck(argv):
     elif check_vp is None:
         done = ['fmt check, lint' if push else 'fmt, lint']
         _say(prog, check_why, err=True)
-        failed.append('fmt and lint (no vp)')
+        failed.append('fmt and lint (no vp)' if check_why == why else "fmt and lint (package.json's check script)")
     else:
         done = ['fmt check, lint' if push else 'fmt, lint']
         fmt = check_vp + (['fmt', '--check'] if push else ['fmt'])
