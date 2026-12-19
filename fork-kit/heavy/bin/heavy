@@ -775,15 +775,19 @@ class ScopeGuard:
             self.w = None
 
 
+def signal_waits():
+    """lib/heavy_signals.py, heavy's one wait for blocked signals (CPython 3.12 sigtimedwait can hand back a siginfo
+    of uninitialised memory after a stop and continue, skyrpg #2647); loaded once, before the probe forks."""
+    if not _SIGNALS:
+        _SIGNALS.append(kit_module('heavy_signals'))
+    return _SIGNALS[0]
+
+
+_SIGNALS = []
+
+
 def wait_signal(wanted, timeout=None):
-    """The siginfo of one of the blocked signals `wanted` that came within `timeout` seconds (None: no limit), else
-    None. CPython 3.12 sigtimedwait hands back a siginfo of uninitialised memory when an EINTR (the process stopped
-    and continued: SIGSTOP/SIGCONT, a cgroup freeze and thaw) ends the wait after its deadline; such a siginfo names
-    no wanted signal, and it is a timeout. One rule with lib/heavy_queue.py wait_signal (plain heavy loads no kit
-    module, so this copy stays); tests/queue.test.py WaitSignal stops and continues both."""
-    wanted = list(wanted)
-    info = signal.sigwaitinfo(wanted) if timeout is None else signal.sigtimedwait(wanted, max(0.0, timeout))
-    return info if info is not None and info.si_signo in wanted else None
+    return signal_waits().wait_signal(wanted, timeout)
 
 
 def load_prctl():
@@ -802,6 +806,7 @@ class GroupProbe:
     def __init__(self, signals):
         self.pid = None
         prctl = load_prctl()
+        signal_waits()                      # loaded now: the probe child only calls it
         try:
             r_cmd, self.w_cmd = os.pipe()
             self.r_ack, w_ack = os.pipe()

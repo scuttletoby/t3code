@@ -105,6 +105,8 @@ import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 
 # fork-kit/common/machine_file.py: in the version folder once installed, next to the kit in the repository
 machine_file = kit_load.load('fork_kit_machine_file', 'common/machine_file.py', __file__)
+# heavy's one wait for blocked signals (lib/heavy_signals.py: CPython 3.12 sigtimedwait can return garbage)
+wait_signal = kit_load.load('heavy_signals', 'lib/heavy_signals.py', __file__).wait_signal
 
 
 def _at_least(low, high=None):
@@ -204,17 +206,6 @@ class Stopped(Exception):
     def __init__(self, sig):
         super().__init__(sig)
         self.sig = sig
-
-
-def wait_signal(wanted, timeout=None):
-    """The siginfo of one of the blocked signals `wanted` that came within `timeout` seconds (None: no limit), else
-    None. CPython 3.12 sigtimedwait hands back a siginfo of uninitialised memory when an EINTR (the process stopped
-    and continued: SIGSTOP/SIGCONT, a cgroup freeze and thaw) ends the wait after its deadline; such a siginfo names
-    no wanted signal, and it is a timeout. One rule with bin/heavy wait_signal (plain heavy loads no kit module, so
-    that copy stays); tests/queue.test.py WaitSignal stops and continues both."""
-    wanted = list(wanted)
-    info = signal.sigwaitinfo(wanted) if timeout is None else signal.sigtimedwait(wanted, max(0.0, timeout))
-    return info if info is not None and info.si_signo in wanted else None
 
 
 def say(msg):

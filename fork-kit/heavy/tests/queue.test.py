@@ -1607,8 +1607,19 @@ class QueueTests(unittest.TestCase):
 class WaitSignal(unittest.TestCase):
     """skyrpg #2647: a heavy stopped past the end of a signal wait (a cgroup freeze and thaw, SIGSTOP and SIGCONT)
     got a siginfo of uninitialised memory from CPython 3.12 sigtimedwait (si_signo 2088548239), and its next wait
-    for that "signal" died with "signal number out of range". Both copies of wait_signal (bin/heavy, the queue) are
-    stopped past their deadline in a real child: a timeout (None), while a real signal still comes through."""
+    for that "signal" died with "signal number out of range". heavy's one wait_signal (lib/heavy_signals.py), as
+    bin/heavy and the queue call it, is stopped past its deadline in a real child: a timeout (None), while a real
+    signal still comes through with its own siginfo."""
+
+    @staticmethod
+    def reap(pid, timeout):
+        """True once the child is reaped, False after `timeout` seconds (never blocks)."""
+        end = time.monotonic() + timeout
+        while not os.waitpid(pid, os.WNOHANG)[0]:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return True
 
     def wait_in_child(self, fn, timeout, act):
         r, w = os.pipe()
@@ -1619,18 +1630,25 @@ class WaitSignal(unittest.TestCase):
                 signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
                 os.write(w, b'r')
                 info = fn([signal.SIGUSR1], timeout)
-                os.write(w, repr(None if info is None else info.si_signo).encode())
+                os.write(w, repr(None if info is None else (info.si_signo, info.si_code, info.si_pid)).encode())
             finally:
                 os._exit(0)
         os.close(w)
+        reaped = False
         try:
             self.assertEqual(os.read(r, 1), b'r')
             time.sleep(0.2)
             act(pid)
-            os.waitpid(pid, 0)
+            reaped = self.reap(pid, 30.0)
+            self.assertTrue(reaped, 'the waiting child did not end within 30 s')
             return os.read(r, 100).decode()
         finally:
             os.close(r)
+            if not reaped:              # a failed step: never leave the child stopped or running
+                for sig in (signal.SIGCONT, signal.SIGKILL):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, sig)
+                self.reap(pid, 10.0)
 
     def test_a_stop_past_the_deadline_is_a_timeout_and_a_signal_still_comes(self):
         def freeze(pid):
@@ -1641,8 +1659,9 @@ class WaitSignal(unittest.TestCase):
         for name, mod in copies:
             with self.subTest(copy=name):
                 self.assertEqual(self.wait_in_child(mod.wait_signal, 1.0, freeze), 'None')
+                # kill(2) from this process: SI_USER (0) and this pid, so heavy's pass-on rule reads the real siginfo
                 self.assertEqual(self.wait_in_child(mod.wait_signal, 10.0, lambda pid: os.kill(pid, signal.SIGUSR1)),
-                                 str(int(signal.SIGUSR1)))
+                                 repr((int(signal.SIGUSR1), 0, os.getpid())))
 
 
 class CommandLine(unittest.TestCase):
