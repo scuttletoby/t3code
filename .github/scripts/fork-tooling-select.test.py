@@ -135,9 +135,8 @@ class Fixture(unittest.TestCase):
         with open(self.event, 'w') as f:
             json.dump({'pull_request': {'labels': [{'name': n} for n in names], 'auto_merge': auto_merge}}, f)
 
-    # cheap='off' (FORK_CI_CHEAP_TIER): the full tier, whose tests the rules below choose; Tier sets it ''.
     def run_select(self, changed, event='pull_request', base='main', default='main', switch='', changed_file=True,
-                   cheap='off', extra=None):
+                   extra=None):
         out = os.path.join(self.tmp, 'out')
         open(out, 'w').close()
         cp = os.path.join(self.tmp, 'changed')
@@ -148,13 +147,13 @@ class Fixture(unittest.TestCase):
                 f.write(''.join(c + '\n' for c in changed))
         env = {**BASE_ENV, 'FORK_TOOLING_ROOT': self.root, 'EVENT_NAME': event, 'BASE_REF': base,
                'DEFAULT_BRANCH': default, 'FORK_CI_TOOLING_SELECT': switch, 'GITHUB_EVENT_PATH': self.event,
-               'CHANGED_PATHS': cp, 'GITHUB_OUTPUT': out, 'FORK_CI_CHEAP_TIER': cheap, **(extra or {})}
+               'CHANGED_PATHS': cp, 'GITHUB_OUTPUT': out, **(extra or {})}
         p = subprocess.run([sys.executable, '-I', str(SCRIPT)], capture_output=True, text=True, env=env,
                            cwd=self.root)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         with open(out) as f:
             got = dict(line.split('=', 1) for line in f.read().splitlines())
-        self.assertEqual(set(got), {'tier', 'tooling', *GATES}, got)
+        self.assertEqual(set(got), {'tooling', *GATES}, got)
         return got, p.stdout
 
     def runs_all(self, why, secret=None, **kw):
@@ -170,47 +169,6 @@ class Fixture(unittest.TestCase):
         self.assertNotEqual(got['tooling'], 'all', text)
         self.assertEqual(sorted(json.loads(got['tooling'])), sorted(tests), text)
         return got
-
-
-class Tier(Fixture):
-    """#1858: a pull request run is cheap until fork:merge-ready (or auto-merge); every other run is full."""
-
-    def test_a_pull_request_without_the_label_is_cheap(self):
-        # The chosen tests without the kit tests; every test (a CI file changed) becomes the list without the kit
-        # tests and the secret scan's, so the secret scan's gate is off and the tooling job runs only the rest.
-        self.labels(['docs', 'fork:merge-blocked'])
-        got = self.picks(['.github/scripts/fork-fleet-walls/linux'], ['.github/scripts/fork-fleet-walls.test.py'],
-                         cheap='')
-        self.assertEqual((got['tier'], got['tooling_tests'], got['secret_tests']), ('cheap', 'true', 'false'))
-        got = self.picks(['.github/fork-ci-tests.txt'], ['fork-ci/actions/gamma/g.test.py',
-                                                         '.github/scripts/fork-fleet-walls.test.py', GREP,
-                                                         '.github/scripts/fork-other.test.py'], cheap='')
-        self.assertEqual({g: got[g] for g in GATES}, {'tooling_tests': 'true', 'secret_tests': 'false'})
-
-    def test_the_label_or_auto_merge_is_full(self):
-        # Full, and still only the affected tests: the label no longer runs every one.
-        for labels, auto, tier_why in ((['fork:merge-ready'], None, 'has fork:merge-ready'),
-                                       ([], {'merge_method': 'squash'}, 'auto-merge is on')):
-            with self.subTest(tier_why):
-                self.labels(labels, auto_merge=auto)
-                got, text = self.run_select(['fork-kit/alpha/lib/a.py'], cheap='')
-                self.assertEqual(got['tier'], 'full', text)
-                self.assertIn('tier: full', text)
-                self.assertIn(tier_why, text)
-        self.labels(['fork:merge-ready'])
-        self.picks(['fork-kit/alpha/lib/a.py'], ['fork-kit/alpha/tests/a.test.py'], cheap='')
-
-    def test_other_runs_the_switch_and_an_unreadable_payload_are_full(self):
-        for kw, why in (({'event': 'push'}, 'a push run'), ({'cheap': ' OFF '}, 'FORK_CI_CHEAP_TIER is off')):
-            with self.subTest(why):
-                got, text = self.run_select(['fork-kit/alpha/lib/a.py'], **{'cheap': '', **kw})
-                self.assertEqual(got['tier'], 'full', text)
-                self.assertIn(why, text)
-        with open(self.event, 'w') as f:
-            f.write('{"pull_request": {"labels": [5]}}')
-        got, text = self.run_select(['fork-kit/alpha/lib/a.py'], cheap='')
-        self.assertEqual(got['tier'], 'full', text)
-        self.assertIn('cannot read the pull request\'s labels', text)
 
 
 class EveryTestRuns(Fixture):
@@ -434,14 +392,13 @@ class AppOnly(Fixture):
 
     def test_it_keeps_the_short_jobs_tests_and_shuts_the_tooling_job(self):
         got, text = self.run_select([], event='workflow_dispatch', changed_file=False, extra={'APP_ONLY': 'true'})
-        self.assertEqual(got['tier'], 'full', text)
         self.assertEqual(sorted(json.loads(got['tooling'])), sorted([GREP, '.github/scripts/fork-other.test.py']), text)
         self.assertEqual({g: got[g] for g in GATES}, {g: 'false' for g in GATES}, text)
 
     def test_a_list_it_cannot_read_runs_every_test(self):
         self.write('.github/fork-ci-tests.txt', '# nothing\n')
         got, text = self.run_select([], event='workflow_dispatch', changed_file=False, extra={'APP_ONLY': 'true'})
-        self.assertEqual(got, {'tier': 'full', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}, text)
+        self.assertEqual(got, {'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true'}, text)
 
 
 class SecretGate(Fixture):
