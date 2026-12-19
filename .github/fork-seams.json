@@ -31,7 +31,6 @@
     "apps/server/src/serverRuntimeStartup.ts": 54,
     "apps/server/src/serverRuntimeState.test.ts": 21,
     "apps/server/src/serverRuntimeState.ts": 4,
-    "apps/server/src/terminal/Manager.ts": 2,
     "apps/server/vite.config.ts": 2,
     "apps/web/src/cloud/linkEnvironment.test.ts": 34,
     "apps/web/src/components/ChatMarkdown.permissions.browser.test.tsx": 4,
@@ -133,6 +132,18 @@
       "lines": 1,
       "gone": 1
     },
+    "apps/server/src/provider/Drivers/CodexDriver.ts": {
+      "lines": 3,
+      "gone": 3
+    },
+    "apps/server/src/provider/Drivers/CodexHomeLayout.ts": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/server/src/provider/Drivers/CodexManagedProvider.ts": {
+      "lines": 2,
+      "gone": 2
+    },
     "apps/server/src/serverSettings.ts": {
       "lines": 7,
       "gone": 6
@@ -194,8 +205,8 @@
       "gone": 1
     },
     "apps/server/src/terminal/Manager.ts": {
-      "lines": 1,
-      "gone": 1
+      "lines": 2,
+      "gone": 2
     },
     "apps/web/src/components/ChatMarkdown.permissions.browser.test.tsx": {
       "lines": 2,

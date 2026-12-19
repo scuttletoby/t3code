@@ -1,0 +1,9 @@
+{
+  "why": "An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. The driver resolves its home layout through the fork module, reports the shadow home as runtime paths (as managed accounts do), and keeps the shadow's own files when it materializes the home.",
+  "added": [
+    "import * as ForkCodexHome from \"../../fork/codexInstanceHome.ts\";",
+    "const homeLayout = yield* ForkCodexHome.layout(homeConfig, { instanceId, config, environment });",
+    "...ForkCodexHome.runtimePaths(homeLayout),",
+    "yield* materializeCodexShadowHome(homeLayout, ForkCodexHome.keepsLocalEntries(homeLayout)).pipe("
+  ]
+}
