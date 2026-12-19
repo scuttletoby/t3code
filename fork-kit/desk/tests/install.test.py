@@ -1146,7 +1146,7 @@ class Desk(unittest.TestCase):
         for kb, desk, want in (
                 (16088648, {'slots': 1, 'reserveMb': 8192, 'jobMemoryMaxMb': 6144, 'jobMemoryHighMb': 5632},   # 15711 MB
                  'RESERVE_MB=8192\nJOB_MEMORY_MAX_MB=6144\nJOB_MEMORY_HIGH_MB=5632\nJOB_CPU_QUOTA=400\n'),
-                # rift at 24 GB: 2 slots, reserve 2 x 7168 + 2048 = 16384, and 16384 + 4096 <= 24576
+                # pc-a at 24 GB: 2 slots, reserve 2 x 7168 + 2048 = 16384, and 16384 + 4096 <= 24576
                 (25165824, {'slots': 2, 'reserveMb': 16384, 'jobMemoryMaxMb': 7168, 'jobMemoryHighMb': 6656},
                  'RESERVE_MB=16384\nJOB_MEMORY_MAX_MB=7168\nJOB_MEMORY_HIGH_MB=6656\nJOB_CPU_QUOTA=400\n')):
             with self.subTest(desk=desk):
