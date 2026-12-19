@@ -1,0 +1,8 @@
+{
+  "why": "An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. A failed managed Codex check names the real reason when it is a Codex home problem (for example Windows refusing a symbolic link); other errors keep upstream's plain text.",
+  "added": [
+    "import { codexCheckFailureMessage } from \"../../fork/codexInstanceHome.ts\";",
+    "Effect.catch((cause) =>",
+    "message: codexCheckFailureMessage(cause),"
+  ]
+}
