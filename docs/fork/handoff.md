@@ -370,8 +370,20 @@ checks twice more around the send:
   sleep, so a change of the wall clock does not cut it short. If the thread stops being quiet
   meanwhile, the settle starts over once it is quiet again; a late update that takes over a newer
   run settles afresh too.
-  A reply from the person inside those 10 s wins: it runs in the old session, on its full context,
-  and that turn's end decides again.
+  At the idle window, a reply from the person inside those 10 s wins: it runs in the old session,
+  on its full context, and that turn's end decides again. A size, account or limit handoff does
+  not lose its place (next point).
+- **First and alone.** When a turn's end hands off for size, account or a limit, the thread's queue
+  holds everything but the handoff's own sends until the fresh session has started: through the
+  settle, the write turn (the old session's notes) and up to the handoff run's start. The
+  orchestrator asks the handoff service (through `fork/threadQueueGate.ts`) under the thread's
+  lock, at the first start after the run ended, before any queued run can start. A child's result,
+  a PR watch's wake, a send or a person's message that lands meanwhile, also right after the write
+  turn ends, queues in order and reaches the fresh session. The hold ends when the handoff run
+  starts, or when the handoff is not sent (it decides anything else, such as waiting for the
+  session's own background work, is refused for good, or the mode is turned off). It lives in
+  memory only: after a restart, the first start decides again from the thread's records and arms
+  the handoff, so no queue stays held. The idle window's handoff never holds the queue.
 - **Right before.** The thread must still be quiet, and its latest run must still be the one the
   handoff was made from. Otherwise nothing is sent.
 - **Right after.** If something landed in between, the orchestrator has queued the handoff behind
