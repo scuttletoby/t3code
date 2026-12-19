@@ -558,7 +558,8 @@ def firewall(c):
     """firewall.nft: two tables, each replaced whole on every load. agent_out: the agent's own connections outside its
     namespace (its user manager's, keepUserManager), by uid: no localhost (but devPorts with keepUserManager), no
     blocked range but `allow`. agent_forward: what the agent's namespace sends out (IPv4: the same walls) and the only
-    connections into it, to T3's port (from `peers` and `allow`, or a public address). agent_in: nothing the
+    connections into it, to T3's port from `peers` and `allow` alone (T3 inside cannot tell who connects: a peer
+    masqueraded by Tailscale reaches it as HOST_IP, so this is the only check of the source). agent_in: nothing the
     namespace starts reaches the host itself (but devPorts at HOST_IP with keepUserManager). agent_dnat: T3's port
     on the host's own addresses goes to the namespace (in a table ip of its own, NAT_TABLE: `fib` there needs only
     nft_fib_ipv4, which WSL2's kernel has, not nft_fib_inet); agent_snat: the namespace's traffic leaves as the host's.
@@ -581,7 +582,6 @@ def firewall(c):
             f'iifname {h} ip daddr {nft_set(BLOCKED4)} drop', f'iifname {h} meta nfproto ipv4 accept', f'iifname {h} drop',
             f'oifname {h} ct state established,related accept',
             *([f'oifname {h} ct status dnat ip saddr {nft_set(from4)} tcp dport {port} accept'] if from4 else []),
-            f'oifname {h} ip saddr {nft_set(BLOCKED4)} drop', f'oifname {h} ct status dnat tcp dport {port} accept',
             f'oifname {h} drop']),
         'agent_in': ('filter hook input priority filter', [
             f'iifname {h} ct state established,related accept',
@@ -693,7 +693,9 @@ StartLimitBurst=5
 [Service]
 User={USER}
 Group={USER}
-Environment=HOME={HOME} T3CODE_HOME={HOME}/.t3 T3CODE_PORT={c["port"]} T3CODE_LAN=true
+# every address of the agent's namespace (its loopback and the veth), by name: T3CODE_LAN's private-network check would
+# close every connection, as it refuses a link-local end (AGENT_IP) and sees only HOST_IP; the firewall checks sources
+Environment=HOME={HOME} T3CODE_HOME={HOME}/.t3 T3CODE_PORT={c["port"]} T3CODE_HOST=0.0.0.0
 Environment=PATH={HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash
 # in the host's network namespace (where the firewall, the routes and the other units are), not the agent's
 ExecStartPre=+{HOST_NS}{CHECK} load-firewall
