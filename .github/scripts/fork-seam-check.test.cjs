@@ -523,13 +523,10 @@ test("a malformed config throws instead of guarding nothing", () => {
   );
 });
 
-// The real files: read from the working tree, or from HEAD in a sparse checkout that leaves them out.
-// That checkout (fork-tests' Workflow lint job) is also blob:none, so a file outside it has no blob
-// here: git would fetch each from GitHub on its first read, one request each. The seam list names
-// about 110 upstream files, so those reads took most of this file's time and, on a slow GitHub day,
-// over its 240 s limit. prefetchReal gets every missing blob in one fetch (about a second); reads
-// never fetch (GIT_NO_LAZY_FETCH), so a read prefetchReal missed fails here instead of going slow.
-const REAL_FETCH_MS = 60_000;
+// The real files: from the working tree, or from HEAD in a sparse blob:none checkout (Workflow
+// lint's), where each blob outside it was one GitHub request on first read (~110: over 240 s on a
+// slow day). prefetchReal gets them in one fetch; reads never fetch (GIT_NO_LAZY_FETCH), so a HEAD
+// read that skips readReal fails here instead of quietly going slow.
 const realFetched = new Set();
 const realGit = (args, options = {}) =>
   execFileSync("git", ["-C", REPO_ROOT, ...args], {
@@ -538,16 +535,19 @@ const realGit = (args, options = {}) =>
     ...options,
     env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
   });
-/** The promisor remote of a partial clone, or undefined: then every blob is here. */
-const realPromisor = () => {
-  let lines = "";
+const realGitConfig = (key) => {
   try {
-    lines = realGit(["config", "--get-regexp", "^remote\\..*\\.promisor$"]);
+    return realGit(["config", "--get-regexp", key]);
   } catch {
-    return undefined; // Exit 1: no such key.
+    return ""; // Exit 1: no such key.
   }
-  const line = lines.split("\n").find((entry) => / true$/i.test(entry));
-  return line?.match(/^remote\.(.+)\.promisor /i)?.[1];
+};
+/** The remote git's lazy read would fetch from (extensions.partialclone first, then the first
+ * remote marked promisor), or undefined: not a partial clone, every blob is here. */
+const realPromisor = () => {
+  const named = realGitConfig("^extensions\\.partialclone$").match(/^\S+ (.+)$/m)?.[1];
+  if (named) return named;
+  return realGitConfig("^remote\\..*\\.promisor$").match(/^remote\.(.+)\.promisor true$/im)?.[1];
 };
 /** Fetches, in one request, the HEAD blobs of `files` that are not on disk (a sparse checkout's). */
 function prefetchReal(files) {
@@ -562,7 +562,7 @@ function prefetchReal(files) {
       .map((record) => record.match(/^\d+ blob ([0-9a-f]+)\t/)?.[1])
       .filter(Boolean);
     if (ids.length > 0) {
-      // The fetch git's own lazy read runs, for all ids at once; bounded, never waited out.
+      // The fetch git's own lazy read runs, for all ids at once, without starting a background gc.
       realGit(
         [
           "-c",
@@ -572,11 +572,12 @@ function prefetchReal(files) {
           "--no-tags",
           "--no-write-fetch-head",
           "--recurse-submodules=no",
+          "--no-auto-maintenance",
           "--filter=blob:none",
           "--stdin",
           remote,
         ],
-        { input: `${ids.join("\n")}\n`, timeout: REAL_FETCH_MS },
+        { input: `${ids.join("\n")}\n` },
       );
     }
   }
