@@ -1016,6 +1016,16 @@ test("a range judged by its tip's list may take fork lines out with their entry,
       "one kept",
     );
     assert.match(run("--config-ref", oneKept, two, oneKept).stderr, /b\.ts: 1 upstream line/);
+    // An entry that listed no line, dropped with an upstream line: refused.
+    git("checkout", "-q", "-f", "-B", "empty", up);
+    const emptySeam = { "b.ts": { why: "test", added: [] } };
+    const empty = commit(
+      { ...seams({ files: { ...SEAM, ...emptySeam } }), ...SEAMED },
+      "empty entry",
+    );
+    git("checkout", "-q", "-f", "-B", "empty-lost", empty);
+    const emptyLost = commit({ ...seams({ files: keepImport }), ...takenOut, "b.ts": "" }, "lost");
+    assert.match(run("--config-ref", emptyLost, empty, emptyLost).stderr, /b\.ts: 1 upstream line/);
     // A pull request is judged by main's list alone: from an old main whose list had b.ts, it may
     // not drop upstream's line once main took the entry out.
     const pr = range("pr", { "b.ts": "forkB();\n" });

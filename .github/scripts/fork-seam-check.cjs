@@ -649,8 +649,8 @@ function findLostLines(
       for (const [line, count] of lineCounts(seam.added.join("\n"))) {
         if (count > (listed.get(line) ?? 0)) extra.set(line, count - (listed.get(line) ?? 0));
       }
+      listedIn.set(file, listed); // Judged even when its entry listed nothing.
       if (extra.size === 0) continue;
-      listedIn.set(file, listed);
       extraIn.set(file, extra);
     }
   }
