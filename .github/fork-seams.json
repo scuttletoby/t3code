@@ -133,8 +133,8 @@
       "gone": 1
     },
     "apps/server/src/provider/Drivers/CodexDriver.ts": {
-      "lines": 3,
-      "gone": 3
+      "lines": 1,
+      "gone": 1
     },
     "apps/server/src/provider/Drivers/CodexHomeLayout.ts": {
       "lines": 1,
@@ -263,6 +263,14 @@
     "apps/web/src/components/usage/UsageLimitsPooled.tsx": {
       "lines": 2,
       "gone": 2
+    },
+    "apps/server/src/orchestration-v2/Adapters/CodexAdapter.testkit.ts": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/server/src/policy/ManagedPolicy.test.ts": {
+      "lines": 1,
+      "gone": 1
     }
   }
 }
