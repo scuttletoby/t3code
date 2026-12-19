@@ -177,6 +177,7 @@ FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a w
 LEVELS = {'ok': 'none', 'elevated': 'elevated', 'severe': 'severe'}   # the capacity rule's level -> a reading's pressure
 AREA_TTL_S = 15 * 60    # how long the area GitHub's answer gives a PR or issue is kept
 RETIRE_AFTER_DAYS = 7   # retire.afterDays: a queue or parked item waiting longer than this moves to retired/
+PR_BATCH = 50   # pull requests per pick-time GraphQL read (prefetch_prs): one call for a usual queue
 RETIRE_PRS_TTL_S = 15 * 60   # how long one repository's list of closed pull requests is kept for parked items
 RETIRE_MARKS = ('retiredReason', 'retiredAt', 'retiredFrom')   # what retire() adds to an item it moves
 ISSUES_TTL_S = 5 * 60   # how long the list of open issues (and the issues open PRs name) is kept for picks
@@ -1761,6 +1762,8 @@ class Filler:
         self.stopped = {}        # item id -> (machine, stopped record, marker path), read each run
         self.notes_changed = False
         self.pr_cache = {}
+        self.fresh_prs = set()   # (repo, PR) the pick-time batch read (or tried to) this run (prefetch_prs)
+        self.owner_briefs = {}   # brief path -> its text, for pr_owners, read once per run
         self.run_cache = {}   # (repo, head, check name) -> the newest run, read once per run (newest_run)
         self.known_repos_cache = None   # known_repos(), read once per run
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
@@ -1916,6 +1919,9 @@ class Filler:
             return None, '"repo" must be owner/name (the repository its PRs live in), or left out (the config\'s)'
         if 'autostep' in it and not autostep_mark_ok(it['autostep']):
             return None, '"autostep" must give a positive PR number and a non-empty head and key'
+        if it.get('head') is not None and not (isinstance(it['head'], str) and HEAD_RE.match(it['head'])
+                                               and pr_number_ok(it.get('pr'))):
+            return None, '"head" must be the full 40-character sha of the head of the item\'s "pr" (both set)'
         if 'round' in it and not small_int(it['round'], ROUND_MAX):
             return None, f'"round" must be the lens round it is for, a whole number 1-{ROUND_MAX}'
         priority = it.get('priority', 0)
@@ -2669,6 +2675,102 @@ class Filler:
                                          'whatever a lens says. Fix the body\'s Issues part first; the lens waits '
                                          'and starts by itself once the check passes')
         return None
+
+    # --- pick time: an item made for one pull request at one head (`pr` + `head`) --------------------------------
+    def prefetch_prs(self, items):
+        """Reads the state and head of the pull request of every not yet read item in `items` that names `pr` and
+        `head`, in one GraphQL call per PR_BATCH pull requests (all repositories in one query), into the run's PR
+        cache. A head read earlier in the run keeps its CI answer; a new head drops it. Failing: logged once, each
+        item's PR is read alone instead (pr())."""
+        want = {}
+        for it in items:
+            if it.get('head') is None or it.get('backlog') or not pr_number_ok(it.get('pr')):
+                continue
+            repo = self.item_repo(it)
+            if isinstance(repo, str) and ITEM_REPO_RE.match(repo) and (repo.lower(), it['pr']) not in self.fresh_prs:
+                want[(repo.lower(), it['pr'])] = repo
+        keys = sorted(want)
+        self.fresh_prs |= set(keys)
+        for at in range(0, len(keys), PR_BATCH):
+            chunk, repos = keys[at:at + PR_BATCH], {}
+            for r, n in chunk:
+                repos.setdefault(r, []).append(n)
+            parts = []
+            for i, (r, nums) in enumerate(sorted(repos.items())):
+                owner, name = want[(r, nums[0])].split('/', 1)
+                prs = ' '.join(f'p{n}: pullRequest(number: {int(n)}) {{ state headRefOid isDraft labels(first: 100) '
+                               '{ nodes { name } } }' for n in nums)
+                parts.append(f'r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {prs} }}')
+            try:
+                d = self.w.gh(['api', 'graphql', '-f', 'query=query { ' + ' '.join(parts) + ' }'])
+                data = d['data']
+                got = {}
+                for i, (r, nums) in enumerate(sorted(repos.items())):
+                    for n in nums:
+                        node = data[f'r{i}'][f'p{n}']
+                        labels = (node.get('labels') or {}).get('nodes')
+                        got[(r, n)] = {
+                            'state': node.get('state'), 'head': node.get('headRefOid'), 'green': None,
+                            'draft': node.get('isDraft'), 'repo': want[(r, n)],
+                            'labels': [x.get('name') for x in labels if isinstance(x, dict)]
+                            if isinstance(labels, list) else None}
+            except Exception as e:  # noqa: BLE001 - GitHub down or an odd answer: each PR is read alone
+                self.note('prs/batch', f'pick-time PR read failed ({type(e).__name__}: {str(e)[:160]}); each PR is '
+                          'read alone')
+                continue
+            for key, p in got.items():
+                old = self.pr_cache.get(key)
+                if isinstance(old, dict) and old.get('head') == p['head'] and old.get('green') is not None:
+                    p.update(green=old['green'], newest=old.get('newest'))
+                self.pr_cache[key] = p
+
+    def live_pr_problem(self, it, batch=()):
+        """For an item made for one pull request at one head (its `pr` and `head`: the caretaker's and
+        catch-up-rebase's writers), read at pick time: (why, True) when the PR is merged or closed or its head is
+        another (the item is dropped), (why, False) when it cannot be read or another live agent works on it (it
+        waits), else (None, False). The first such item read the PRs of all of them in `batch` at once."""
+        n, repo, head = it['pr'], self.item_repo(it), it['head']
+        if (str(repo).lower(), n) not in self.fresh_prs:
+            self.prefetch_prs(list(batch) or [it])
+        pr = f'PR {self.pr_label(n, repo)}'
+        try:
+            p = self.pr(n, repo)
+        except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state, never drop on one
+            return f'{pr} unreadable ({str(e)[:120]})', False
+        if p.get('state') in ('MERGED', 'CLOSED'):
+            return f'{pr} is {p["state"].lower()}', True
+        if p.get('state') != 'OPEN' or not isinstance(p.get('head'), str):
+            return f'{pr}: GitHub gave no state or head', False
+        if p['head'] != head:
+            return f'{pr} head moved from {head[:7]} to {p["head"][:7]}', True
+        if it.get('kind') == 'writer':
+            who = self.pr_owners(repo, n, it)
+            if who:
+                return f'{pr} is in hand ({"; ".join(who[:3])})', False
+        return None, False
+
+    def pr_owners(self, repo, n, it):
+        """Who else works on PR n of repo now, by the rule that holds back a fix-red writer (fix_red_busy: a live
+        task the filler started for an item that names it, or a live child whose title names it, the caretaker's
+        "nobody works on it"). Queued items are no owners, and the item's own earlier runs are not others."""
+        own = base_item_id(it['id'], it)
+        started = self.raw_items(self.started_dir)
+        busy = self.fix_red_busy(repo, n, getattr(self, 'children_now', None) or [], [], started, self.owner_briefs)
+        mine = {f'started {iid}' for iid, rec, _ in started if base_item_id(iid, rec) == own}
+        return [b for b in busy if b not in mine]
+
+    def drop_stale(self, path, it, why):
+        """Moves a queue item that can only waste a run (its PR merged, closed or pushed since it was made) to the
+        cancelled folder, marked as the filler's (written first, then the queue file removed: a stop in between
+        leaves the queue file, and the next run drops it again), with one log line."""
+        iid = os.path.basename(path)[:-5]
+        d = self.cancelled_dir()
+        os.makedirs(d, exist_ok=True)
+        write_json(os.path.join(d, iid + '.json'),
+                   dict(it, id=iid, cancelled={'by': FIX_RED_BY, 'why': why, 'at': iso(self.w.now())}))
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        self.log(f'not starting {it["id"]}: {why}; dropped at pick time, moved to {d}')
 
     def refuse_start(self, it, key, why):
         """`why` the item does not start, told once per item and reason to its parent; returned for the log."""
@@ -6361,6 +6463,15 @@ class Filler:
                 for name in (it.get('machines') or list(self.cfg['machines'])):
                     wanted.setdefault(name, set()).add(it['kind'])
                 continue
+            if it.get('head') is not None and not it.get('backlog'):
+                why, drop = self.live_pr_problem(it, [x[0] for x in items[at:]])
+                if why and drop:
+                    self.drop_stale(src or os.path.join(self.q, (it.get('retryOf') or it['id']) + '.json'), it, why)
+                    continue
+                if why:
+                    self.note(key, f'waiting {it["id"]}: {why}')
+                    waits(it)
+                    continue
             hold = self.parent_hold(self.parent_of(it))
             if hold:
                 self.note(key, f'waiting {it["id"]}: {hold}; kept')
