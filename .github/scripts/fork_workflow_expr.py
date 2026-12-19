@@ -7,7 +7,8 @@ import re
 
 def gh_eval(text, ctx, raw=False):
     """A GitHub Actions expression, as GitHub evaluates it, for the few forms fork workflows use:
-    literals, contexts (a missing property is null), !, ==, != (strings ignore case), &&, || (each
+    literals, contexts (a missing property is null), !, ==, != (strings ignore case; operands of two
+    different types are both turned into numbers first, so 5 == '5'), &&, || (each
     gives one of its operands), parentheses, format(), startsWith(), endsWith(), contains(), fromJSON(), the object
     filter `.*` (needs.*.result) and the status functions success(), failure(), cancelled() and always()
     (ctx["status"]). Anything else raises ValueError. True or false, or with
@@ -17,6 +18,37 @@ def gh_eval(text, ctx, raw=False):
 
     def truthy(v):
         return v not in (None, False, 0, "")
+
+    def kind(v):
+        return ("null" if v is None else "boolean" if isinstance(v, bool) else
+                "number" if isinstance(v, (int, float)) else "string" if isinstance(v, str) else "object")
+
+    def number(v):
+        """GitHub's number coercion (the runner's ExpressionUtility.ParseNumber, .NET): null 0, a boolean 0 or 1, a
+        string trimmed: blank 0; a decimal with an optional sign, point and exponent; a lowercase 0x hex or 0o octal
+        integer within 32 bits (as a signed 32-bit int); Infinity or -Infinity; anything else NaN (so 1_000, 0b1,
+        0X1, inf and nan are NaN, though Python's float() or int(v, 0) would take some of them)."""
+        if kind(v) in ("null", "boolean", "number"):
+            return float(v or 0)
+        if kind(v) != "string":
+            return float("nan")
+        t = v.strip()
+        if not t:
+            return 0.0
+        if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", t):
+            return float(t)
+        m = re.fullmatch(r"0x([0-9a-fA-F]+)|0o([0-7]+)", t)
+        if m:
+            n = int(m.group(1), 16) if m.group(1) is not None else int(m.group(2), 8)
+            return float("nan") if n >= 2 ** 32 else float(n - 2 ** 32 if n >= 2 ** 31 else n)
+        return {"Infinity": float("inf"), "-Infinity": float("-inf")}.get(t, float("nan"))
+
+    def equal(a, b):
+        if kind(a) != kind(b):
+            return number(a) == number(b)
+        if kind(a) == "string":
+            return a.lower() == b.lower()
+        return a == b
 
     def peek():
         return tokens[pos] if pos < len(tokens) else None
@@ -87,8 +119,7 @@ def gh_eval(text, ctx, raw=False):
         while peek() in ("==", "!="):
             op = take()
             right = primary()
-            a, b = (x.lower() if isinstance(x, str) else x for x in (left, right))
-            left = (a == b) if op == "==" else (a != b)
+            left = equal(left, right) if op == "==" else not equal(left, right)
         return left
 
     def conjunction():

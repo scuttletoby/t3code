@@ -859,6 +859,74 @@ function git(args) {
   });
 }
 
+/**
+ * The remotes a partial clone (--filter=blob:none) lazily fetches missing blobs from, or none.
+ */
+function promisorRemotes() {
+  let config = "";
+  try {
+    config = git(["config", "--get-regexp", "^remote\\..*\\.promisor$"]);
+  } catch {
+    return []; // exit 1: no such key, so not a partial clone
+  }
+  return config
+    .split("\n")
+    .map((line) => line.match(/^remote\.(.+)\.promisor (.*)$/))
+    .filter((match) => match && match[2] === "true")
+    .map((match) => match[1]);
+}
+
+/**
+ * Partial clone: fetch the changed files' blobs in one batch, not one lazy fetch per blob (a
+ * whole-fork range is thousands of round trips). Each try may take a minute; failing every try
+ * fails the check (fail closed).
+ */
+function prefetchBlobs(entries) {
+  const [remote] = promisorRemotes();
+  const blobs = [...new Set(entries.flatMap((entry) => [entry.oldBlob, entry.newBlob]))].filter(
+    Boolean,
+  );
+  if (!remote || blobs.length === 0) return;
+  const args = [
+    "-c",
+    "fetch.negotiationAlgorithm=noop",
+    "-c",
+    "http.lowSpeedLimit=1000",
+    "-c",
+    "http.lowSpeedTime=60",
+    "fetch",
+    "-q",
+    "--no-tags",
+    "--no-write-fetch-head",
+    "--recurse-submodules=no",
+    "--filter=blob:none",
+    "--stdin",
+    remote,
+  ];
+  const waits = [0, 5000, 15000];
+  for (const [index, wait] of waits.entries()) {
+    if (wait > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    try {
+      execFileSync("git", args, {
+        input: `${blobs.join("\n")}\n`,
+        stdio: ["pipe", "inherit", "pipe"],
+        timeout: 60_000,
+      });
+      return;
+    } catch (error) {
+      const why = String(error.stderr ?? error.message)
+        .trim()
+        .split("\n")
+        .at(-1);
+      console.error(
+        `::warning::fetching the ${blobs.length} changed files' blobs from ${remote} failed (try ` +
+          `${index + 1} of ${waits.length}): ${why}`,
+      );
+    }
+  }
+  throw new Error(`could not fetch the changed files' blobs from ${remote}`);
+}
+
 /** The files of a commit (any import may name any file); texts are read only when the walk asks. */
 function readTree(rev) {
   const blobs = new Map();
@@ -974,6 +1042,7 @@ function main(argv) {
   const entries = parseRawDiff(
     git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", mergeBase, head]),
   );
+  prefetchBlobs(entries);
   // Only shipped source is searched for statements, so only its texts are read.
   const text = (entry, sha) => (sha && isShippedSource(entry.path) ? readBlob(sha) : undefined);
   const stale = staleCommits(mergeBase, base, head);
