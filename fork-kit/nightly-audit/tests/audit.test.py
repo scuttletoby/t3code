@@ -229,6 +229,58 @@ class Night(unittest.TestCase):
         self.assertIsNone(self.state()['markers']['lastPassed'])
         self.assertIn(f'na-red-demo-{head[:12]}', self.queued())
 
+    def unpinned(self):
+        self.gh.config['suites'] = [{'workflow': 'ci.yml'}]     # no {sha}: the run tests the branch head it gets
+
+    def test_an_unpinned_suite_reuses_a_run_of_the_target(self):
+        self.unpinned()
+        head = self.commit('app/a.py', 'Add app (#1)')
+        self.gh.run_for('ci.yml', head, 'success', event='schedule')
+        self.tick()
+        self.report('na-demo-20261219-pr1-a')
+        self.tick('2026-12-19T01:15:00Z')
+        self.assertEqual(len([r for r in self.gh.runs if r['wf'] == 'ci.yml']), 1, 'the schedule run is reused')
+        self.assertEqual(self.state()['markers']['lastPassed'], head)
+
+    def test_an_unpinned_dispatch_that_tests_a_newer_head_names_that_head(self):
+        self.unpinned()
+        old = self.commit('app/a.py', 'Add app (#1)')
+        self.gh.run_for('ci.yml', old, 'success', event='schedule')
+        self.tick()
+        self.report('na-demo-20261219-pr1-a')
+        self.tick('2026-12-19T01:15:00Z')
+        target = self.commit('app/b.py', 'More (#2)')
+        self.tick('2026-12-20T01:05:00Z')
+        self.report('na-demo-20261220-pr2-a')
+        newer = self.commit('app/c.py', 'Newer (#3)')       # main moved before the dispatched run checked out
+        self.gh.runs[-1]['head_sha'] = newer
+        self.gh.finish_runs('failure')
+        self.tick('2026-12-20T01:15:00Z')
+        with open(os.path.join(self.queue, f'na-red-demo-{target[:12]}.json')) as f:
+            with open(json.load(f)['brief']) as b:
+                brief = b.read()
+        self.assertIn(f'{old[:12]}..{newer[:12]}', brief)
+        self.assertNotIn(f'..{target[:12]}', brief)
+        # the next night passes on a run whose head is newer again: that head is the passed one
+        self.commit('app/d.py', 'Fix (#4)')
+        self.tick('2026-12-21T01:05:00Z')
+        self.report('na-demo-20261221-pr3-a')
+        self.report('na-demo-20261221-pr4-a')
+        newest = self.commit('app/e.py', 'Newest (#5)')
+        self.gh.runs[-1]['head_sha'] = newest
+        self.gh.finish_runs('success')
+        self.tick('2026-12-21T01:15:00Z')
+        self.assertEqual(self.state()['markers']['lastPassed'], newest)
+
+    def test_the_repository_config_parses_and_its_suites_can_be_dispatched(self):
+        root = os.path.dirname(os.path.dirname(KIT))
+        with open(os.path.join(root, '.github', 'nightly-audit.json')) as f:
+            cfg = na.check_project(json.load(f), '.github/nightly-audit.json')
+        flows = [s['workflow'] for s in cfg['suites']] + [cfg['deployed']['workflow']]
+        for wf in flows:
+            with open(os.path.join(root, '.github', 'workflows', wf)) as f:
+                self.assertRegex(f.read(), r'(?m)^  workflow_dispatch:', f'{wf}: the audit dispatches it')
+
     def test_a_stop_half_way_goes_on_without_doubles(self):
         self.commit('app/a.py', 'Add app (#1)')
         self.commit('db/s.sql', 'Change the schema (#2)')
