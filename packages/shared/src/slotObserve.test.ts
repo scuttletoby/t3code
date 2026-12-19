@@ -904,6 +904,25 @@ describe("enforce: one reading steps the level, the fallback and the unread time
     return { state, admitted };
   };
 
+  it("one swap drop is one sample; a steady fill confirms though asks fall between", () => {
+    const swapAt = (freeMb: number) => host({ swap: { totalMb: 4096, freeMb } });
+    const settled = fromRestart(swapAt(600)).state;
+    const confirmMs = CAPACITY_RULE.pressure.elevatedConfirmSeconds * 1000;
+    const first = enforceStep(CAPACITY_RULE, settled, reading(305_000, swapAt(500))).state;
+    expect(first.pressure).toMatchObject({ level: "ok", elevatedSeenMs: 305_000 });
+    const still = enforceStep(
+      CAPACITY_RULE,
+      first,
+      reading(305_000 + confirmMs, swapAt(500)),
+    ).state;
+    expect(still.pressure.level).toBe("ok");
+    // An ask between them sees too little fill to be elevated: the same sample, the row stays.
+    const ask = enforceStep(CAPACITY_RULE, first, reading(315_000, swapAt(470))).state;
+    expect(ask.pressure).toMatchObject({ level: "ok", elevatedSeenMs: 305_000 });
+    const fills = enforceStep(CAPACITY_RULE, ask, reading(305_000 + confirmMs, swapAt(400))).state;
+    expect(fills.pressure.level).toBe("elevated");
+  });
+
   it("a restart on a host with used but idle swap lifts to ok within about a minute", () => {
     const { state, admitted } = fromRestart(host());
     // Read 1 starts the calm (and learns the swap trend); 60 s later, on a known trend, it is ok.
