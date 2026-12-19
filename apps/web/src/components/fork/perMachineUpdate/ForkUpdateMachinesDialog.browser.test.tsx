@@ -265,7 +265,9 @@ vi.mock("~/state/server", async (importOriginal) => ({
 vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand: () => mocks.updateProvider,
 }));
-vi.mock("../../ProviderUpdatesAction", () => ({
+// The real module keeps upstream's providerUpdateCheckFailedAtom, which the pill reads.
+vi.mock("../../ProviderUpdatesAction", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ProviderUpdatesAction")>()),
   useProviderUpdates: () => ({
     machines: useAtomValue(mocks.atoms.providerMachinesAtom),
     updateAll: vi.fn(async () => []),

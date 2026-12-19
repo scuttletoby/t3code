@@ -5,6 +5,7 @@ import type { AnyRouter } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import { getMessages } from "gt-react";
 import { expect, it, vi } from "vite-plus/test";
 
 import { stubGlobal } from "../../../test/render";
@@ -186,6 +187,10 @@ it.each([
   async (status, latestRunStopRequested, titles) => {
     await using _app = setup();
     state.shells.set("one", live(threadShell(status, latestRunStopRequested)));
+    // Upstream presents after its message catalog loads (getMessages), so wait for a loud run's
+    // alert, and give a quiet run the same load before checking that nothing came.
+    await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(titles.length));
+    await getMessages();
     expect(TestNotification.sent.map(({ title }) => title)).toEqual(titles);
     expect(state.sound).toHaveBeenCalledTimes(titles.length);
   },
