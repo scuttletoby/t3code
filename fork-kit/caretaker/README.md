@@ -157,7 +157,9 @@ GitHub Release uses it (unless the family says `"releases": "delete"`, see below
 of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the newest N per folder, e.g. per
 module in `<module>/vX.Y.Z` or per `backup/<branch>/`), or a pinned file names it, by name or by sha (the tag's own
 sha or, for an annotated tag, its commit's: a workflow's `uses: ...@<sha>`, a `pin.json` `"sha"`, a kit's
-`versions/<sha>/` folder). A tag whose date or commit could not be read is kept. For families whose names carry a
+`versions/<sha>/` folder), or by the sha256 of a file of its GitHub Release (a jar that runs somewhere: a
+`command` source that prints the sha256 of every running file). A tag whose date or commit could not be read is
+kept, and so is a tag in a `"releases": "delete"` family whose Release has a file without a sha256 from GitHub. For families whose names carry a
 timestamp or a version, `"order": "name"` needs no date reads.
 
 `prune.pins` lists where pinned files are read:
@@ -194,8 +196,9 @@ How a delete happens:
    `caretaker run --dry-run` plans without saving anything.
 2. The next pass plans it again at the **same sha**, within three passes of the plan (an older plan does not
    count); only then is it "ready". A push or a new use in between drops it.
-3. More ready deletes than `maxPerPass` in one repository: none of them (the bulk guard); `caretaker prune --write
-   --max N` does a known backlog in one go.
+3. At most `maxPerPass` deletes per repository and pass (`caretaker prune --write --max N`: N this time); a
+   backlog goes over several passes, the oldest tags of each family first. The rest stay planned and are listed
+   as `skipped ... a later pass`.
 4. Each ready ref is first copied into a local bare archive (`<archiveDir>/<owner>__<name>.git`, ref
    `refs/caretaker/<heads|tags>/<sha>`, fetched from `gitUrl`, default `https://github.com/{repo}.git`); a ref
    that did not arrive is not deleted. The worktrees are read again after the archive.
