@@ -376,7 +376,7 @@ describe("the round step from lens_arm's reads (review rounds part 2)", () => {
     Effect.gen(function* () {
       const { fake: f, world } = fake({
         posts: [lens("code", A)],
-        config: configOf({ head_check: "" }),
+        config: configOf({ required_checks: ["test"], head_check: undefined }),
       });
       const step = yield* readRoundStep(world, 7);
       assert.deepStrictEqual(step, { kind: "arm", pr: 7, head: A, round: 1, ci: "unknown" });
@@ -778,6 +778,21 @@ describe("lens_arm's run (review rules T5 part 2)", () => {
         assert.deepStrictEqual([f.posted, f.merged], [[], []]);
       }
     }),
+  );
+
+  it.effect(
+    "a config without head_check has no head gate: armed, no head check read or re-run",
+    () =>
+      Effect.gen(function* () {
+        const config = configOf({ required_checks: ["test"], head_check: undefined });
+        const { fake: f, world } = fake({ config, posts: [lens("code", B)], required: ["test"] });
+        const result = yield* runLensArm(world, { pr: 7, why: "typo fix" });
+        assert.strictEqual(result.state, "armed", result.next);
+        assert.lengthOf(f.merged, 1);
+        assert.isNull(result.headChecks);
+        assert.include(result.next, "names no `head_check`, so nothing holds a later head");
+        assert.deepStrictEqual(f.reruns, []);
+      }),
   );
 
   it.effect(

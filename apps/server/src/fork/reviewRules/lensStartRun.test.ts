@@ -818,7 +818,7 @@ describe("lens_start: rounds.approach_at null is no approach lens", () => {
   );
 });
 
-describe("lens_start: the shared round_configs vectors", () => {
+describe("lens_start: the shared round_configs and queue_configs vectors", () => {
   const V = JSON.parse(
     NodeFS.readFileSync(
       new URL("../../../../../fork-ci/actions/pr-queue/review.vectors.json", import.meta.url),
@@ -837,6 +837,17 @@ describe("lens_start: the shared round_configs vectors", () => {
       } else {
         assert.isString(config, v.name);
         assert.include(config as string, "rounds", v.name);
+      }
+    }
+  });
+
+  it("parseQueueConfig refuses exactly the queue_configs config.py refuses; head_check is optional", () => {
+    assert.isAtLeast(V.queue_configs.length, 11);
+    for (const v of V.queue_configs) {
+      const config = parseQueueConfig(JSON.stringify(v.config));
+      assert.strictEqual(typeof config === "string", v.refused, `${v.name}: ${String(config)}`);
+      if (typeof config !== "string") {
+        assert.strictEqual(config.headCheck, v.config.head_check ?? null, v.name);
       }
     }
   });
