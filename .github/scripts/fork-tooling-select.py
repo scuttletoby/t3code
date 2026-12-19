@@ -182,6 +182,10 @@ TRACE_EXEMPT = {
         '.github/scripts/fork-temp-files.test.sh',
         '.github/scripts/fork-tooling-select.test.py',
         '.github/scripts/fork-workflow-triggers.test.cjs',
+        # They pin fork-checks.yml's call from Fork tests daily (owner 12-18), so they read or name
+        # fork-tests-daily.yml, which calls fork-tests.yml and through it the runner; they run neither.
+        '.github/scripts/fork-schema-check.test.cjs',
+        '.github/scripts/fork-upstream-files-check.test.cjs',
         'fork-kit/agent-guards/tests/kitcmds.test.py',
         # The launcher names the runner for its CI lane. These tests read the launcher's contract or exercise the
         # fleet's desk, refresh and isolation paths, without running the repository's tooling suite through it.
