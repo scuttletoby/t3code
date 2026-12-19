@@ -5,9 +5,9 @@
     "merged, in a pull request of its own (a gate file: its critical lenses check the entry). An entry lets only",
     "that pull request edit the named files (a content edit; a delete, rename or mode change stays refused). The",
     "seam check still holds each changed line to the announced seam list. decision: the link to the repository",
-    "owner's decision comment. The daily run (Fork tests daily) applies the entries of the pull requests merged in",
+    "owner's decision comment. The night run (Fork tests full) applies the entries of the pull requests merged in",
     "its range, by the \"(#N)\" of each commit's subject. Remove an entry once its pull request is closed unmerged,",
-    "or merged and a green daily run has covered it."
+    "or merged and a green night run has covered it."
   ],
   "approvals": [
     {

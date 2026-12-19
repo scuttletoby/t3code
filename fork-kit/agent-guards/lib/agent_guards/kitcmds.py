@@ -562,7 +562,7 @@ runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the sc
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
 check's lines are printed. Their lists are REF's, as on a pull request, unless that workflow skips its checks on this
 branch's pull request (the open one, else one the gh user opens, pushed by the gh user), by the check job's if: or its
-light-lane step (the owner's or an owner's App bot's): then HEAD's, as Fork tests daily judges it once merged. Then the test files the change touches (changed test files, and each changed source file's
+light-lane step (the owner's or an owner's App bot's): then HEAD's, as Fork tests full judges it once merged. Then the test files the change touches (changed test files, and each changed source file's
 own NAME.test.* beside it, else in the nearest tests/ folder: its own folder's, then each one above) run, once the
 machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK, each as a heavy job (heavy
 --kind test) where the machine file's ruleGuard.testJobs is on. *.test.py: python3 -B;
@@ -677,7 +677,7 @@ def has_fork_checks(top, ref):
 # the pull request's author and the push the gh user is about to make, then, where the check job has the light-lane
 # step (owner 12-18: fork-light-lane.sh, whose skip is in the check steps' if:, which are not read), REF's
 # fork-light-lane.py on the same ids with REF's bot list. Checks that run judge it by REF's lists; skipped ones leave it
-# to Fork tests daily, which judges main by its tip's lists, so HEAD's (a new seam entry with its line passes, #2203).
+# to Fork tests full, which judges main by its tip's lists, so HEAD's (a new seam entry with its line passes, #2203).
 # Anything unknown: REF's lists (a false red, never a false green).
 WORKFLOW_EXPR = '.github/scripts/fork_workflow_expr.py'
 LIGHT_LANE_SCRIPT, LIGHT_LANE_STEP = '.github/scripts/fork-light-lane.py', re.compile(r'fork-light-lane\.sh\b')
@@ -747,7 +747,7 @@ def light_lane(top, base, tmp, ctx, branch, head):
 
 def config_ref(prog, top, base, default, head, tmp):
     """$DEFAULT_SHA for the fork checks: HEAD when REF's fork-checks.yml skips its checks on this branch's pull
-    request (Fork tests daily judges it once merged, by its tip's lists), else REF's commit (default)."""
+    request (Fork tests full judges it once merged, by its tip's lists), else REF's commit (default)."""
     wf, expr = _show(top, base, FORK_CHECKS_WORKFLOW), _show(top, base, WORKFLOW_EXPR)
     try:
         if expr is None:
@@ -776,16 +776,18 @@ def config_ref(prog, top, base, default, head, tmp):
         runs = mod.gh_eval(cond, ctx)
         if runs and jobs <= light_jobs:   # every check job's light-lane step can skip its checks
             runs = not light_lane(top, base, tmp, ctx, branch, head)
-        # Fork tests daily calls the workflow from a schedule: no pull request (another repository's id skips both)
-        daily = mod.gh_eval(cond, {'github': {**ctx['github'], 'event_name': 'schedule', 'event': {}}})
+        # Fork tests full (the nightly audit's dispatch) calls the workflow: no pull request (another repository's id skips
+        # both)
+        daily = mod.gh_eval(cond, {'github': {**ctx['github'], 'event_name': 'workflow_dispatch', 'event': {}}})
     except Exception as e:     # REF's code and gh's answers: anything unknown keeps REF's lists
         _say(prog, f'note: cannot tell the rule CI applies to this branch\'s pull request ({e}): the lists at {base}')
         return default
     if runs or not daily:
         _say(prog, f'the pull request ({who}) is checked by fork-checks.yml: the lists at {base}' if runs else
-             f'note: fork-checks.yml runs neither on the pull request ({who}) nor daily here: the lists at {base}')
+             f'note: fork-checks.yml runs neither on the pull request ({who}) nor in Fork tests full here: '
+             f'the lists at {base}')
         return default
-    _say(prog, f'the pull request ({who}) skips fork-checks.yml; Fork tests daily judges it once merged: '
+    _say(prog, f'the pull request ({who}) skips fork-checks.yml; Fork tests full judges it once merged: '
                'the lists at HEAD')
     return head
 

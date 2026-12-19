@@ -3,10 +3,10 @@ name: Fork checks
 # Rules for this fork's own changes: no schema or migration change, no change to the upstream files the fork leaves
 # alone, fork lines in upstream files only where .github/fork-seams.json pins them. Since owner 12-18 (a dev
 # environment: a pull request blocks only on build and typecheck, the tests of the changed code and the secret scan)
-# they check none of the owner's own pull requests: Fork tests daily (fork-tests-daily.yml) calls this file on main
-# once a day, and the check job judges the main commits since that workflow's last run whose fork checks passed. A
-# finding fails the daily run, which opens its alert issue. The repository is public, so that light lane is the
-# owner's only (owner 12-18): a pull request whose author is the owner or one of the owner's App bots, and whose head
+# they check none of the owner's own pull requests: Fork tests full (fork-tests-full.yml) calls this file on main
+# when the nightly audit dispatches it, and the check job judges the main commits since that workflow's last run whose
+# fork checks passed. A finding fails that run, and the nightly audit queues its fix. The repository is public, so
+# that light lane is the owner's only (owner 12-18): a pull request whose author is the owner or one of the owner's App bots, and whose head
 # commit one of them pushed (by account id: .github/fork-light-lane.json, .github/scripts/fork-light-lane.py).
 # - The owner's own push (synchronize: the sender is the pusher, the owner both author and sender): the check job
 #   skips by its if:, no runner.
@@ -15,7 +15,7 @@ name: Fork checks
 #   These events must not skip by the author alone: the queue reads a check's newest run, so a skipped run after a
 #   collaborator's push (a red check) would clear that red.
 # - Known gap (#2215): light asks only who pushed the HEAD commit. A collaborator's commit with the owner's or a bot's
-#   push on top is light too, and nothing checks it before the merge; Fork tests daily finds it on main afterwards.
+#   push on top is light too, and nothing checks it before the merge; Fork tests full finds it on main afterwards.
 # Any other pull request is checked here on every event, over its own commits. "No database schema changes" is a
 # required check of the queue (.github/fork-pr-queue.json; a skip counts as passed), and fork-tests.yml's
 # fork_ci_result requires it too off the light lane (fork-checks-ran.py). A pull request from another fork gets
@@ -32,7 +32,7 @@ name: Fork checks
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
-  # Fork tests daily only. A called run's event (schedule, workflow_dispatch), sha and workflow ref are the caller's.
+  # Fork tests full only. A called run's event (workflow_dispatch), sha and workflow ref are the caller's.
   workflow_call:
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request_target' || !(github.event.action == 'synchronize' && github.event.pull_request.user.id == github.repository_owner_id && github.event.sender.id == github.repository_owner_id)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # actions: read for the caller's run list (the last green daily run). Nothing from a pull request is run.
+    # actions: read for the caller's run list (the last green Fork tests full run). Nothing from a pull request is run.
     permissions:
       actions: read
       contents: read

@@ -3,7 +3,7 @@
 
 Owner 12-18: the owner's own pull requests skip it. A pull request on the owner's light lane (fork-light-lane.py: the
 owner or an owner's App bot wrote it and pushed its head) skips this step, and fork-checks.yml checks nothing on it
-(Fork tests daily checks main). Every other pull request, and its head runs, still requires it: fork-checks.yml runs
+(Fork tests full checks main at night). Every other pull request, and its head runs, still requires it: fork-checks.yml runs
 its checks over that pull request's commits, and this step requires them to have passed. One skip counts as passed:
 fork-checks.yml's check job skips by its if: alone on the owner's own push to the owner's own pull request, with no
 lookup. So a skipped check in a finished run whose actor (the event's sender) is the owner (OWNER_ID), of a pull

@@ -648,7 +648,7 @@ function prCodeProblems(workflow) {
   }
   const banned = /actions\/checkout|\bref:|secrets\./.exec(code);
   expect(!banned, `uses ${banned?.[0]}`);
-  // The only checkout is of github.sha (the range step's HEAD_SHA): main's tip when Fork tests daily calls it, the
+  // The only checkout is of github.sha (the range step's HEAD_SHA): main's tip when Fork tests full calls it, the
   // default branch on a pull request (its scripts; the pull request's commits are only diffed).
   // Through git_retry: the checkout fetches the files it writes, and git's own fetch of them has no retry.
   const checkouts =
@@ -834,7 +834,7 @@ function scratchRepo() {
 }
 
 // The workflow's range step (it checks out the commit the run checks), run as CI runs it, against `origin` (a local
-// repository), with a gh on PATH that answers one finished daily run, of PREV, whose schema check passed.
+// repository), with a gh on PATH that answers one finished night run, of PREV, whose schema check passed.
 function runCheckoutStep(origin, env) {
   const workflow = fs.readFileSync(WORKFLOW, "utf8");
   const block = workflow.match(
@@ -859,7 +859,7 @@ function runCheckoutStep(origin, env) {
       PATH: `${bin}:${process.env.PATH}`,
       GITHUB_SERVER_URL: `file://${path.dirname(origin.dir)}`,
       GITHUB_REPOSITORY: path.basename(origin.dir),
-      GITHUB_WORKFLOW_REF: "o/r/.github/workflows/fork-tests-daily.yml@refs/heads/main",
+      GITHUB_WORKFLOW_REF: "o/r/.github/workflows/fork-tests-full.yml@refs/heads/main",
       GITHUB_OUTPUT: output,
       RUNNER_TEMP: dir,
       BRANCH: "main",

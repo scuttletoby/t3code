@@ -22,12 +22,13 @@ name: Fork tests
 # The owner's own pull requests block only on the build and typecheck, the tests of the changed code and the secret
 # scan (owner 12-18: a dev environment). So on such a pull request and its head runs (changes' `light` output) the
 # lints, the two upstream compares, the fork lines in upstream files and the fork-checks steps skip (their if:); they
-# run in every other run: Fork tests daily calls this file on main each day, and also runs fork-checks.yml (schema,
-# upstream files, fork lines in upstream files) over the main commits since its last run whose fork checks passed.
-# The repository is public, so `light` is the owner's only: the pull request's author is the owner or one of the
-# owner's App bots, and so is whoever pushed its head commit (by account id; .github/scripts/fork-light-lane.py, the
-# bots in .github/fork-light-lane.json of the base commit). Any other pull request runs every check, every vitest file
-# and every tooling test, as before 12-18. Test: fork-contracts.test.py (pr-checks-nightly, light-owner).
+# run in every other run: the nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on
+# main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
+# its last run whose fork checks passed. The repository is public, so `light` is the owner's only: the pull request's
+# author is the owner or one of the owner's App bots, and so is whoever pushed its head commit (by account id;
+# .github/scripts/fork-light-lane.py, the bots in .github/fork-light-lane.json of the base commit). Any other pull
+# request runs every check, every vitest file and every tooling test, as before 12-18. Test: fork-contracts.test.py
+# (pr-checks-nightly, light-owner).
 #
 # Require `fork-ci-result` and `fork-full-result` in a ruleset: fork-ci-result needs every other job, so jobs
 # can be added, split or resharded without touching the ruleset; fork-full-result (needs it) is posted only by a
@@ -71,15 +72,22 @@ name: Fork tests
 #   never weaker than that pull request's own run: it tests the pull request's
 #   merge commit (whose head parent must be github.sha), scans for secrets as
 #   that pull request's run does (fork-secret-scan.yml's head_ref) and, like it, skips the
-#   checks that run only daily when the pull request is the owner's (`light`: its author and its head's pusher).
+#   checks that run only at night when the pull request is the owner's (`light`: its author and its head's pusher).
 #   Test: fork-contracts.test.py (head-run).
-# No push trigger since the fork CI cleanup (#1858, owner 12-12): a push to main runs nothing here; Fork tests daily
-# (fork-tests-daily.yml) runs the full suite on main once a day and saves the caches. The `already` step below and the
-# push conditions stay for a push run started by hand or a later return of the trigger.
+# - push to main: keeps main's caches current (the `warm` step of `changes`, .github/scripts/fork-tested-tree.py). Pull
+#   requests restore node_modules, the pnpm store, the Vitest module caches and the Cargo cache from main, and only a
+#   run on main saves them there. When main's cache list already holds every key this push would save, every job but
+#   `changes`, the result jobs and nothing else runs; on a miss (a changed lockfile or other cache input, a new stable
+#   rustc, an entry GitHub evicted, no earlier push that ran every job) every job runs, GitHub-hosted, as in a release
+#   run, and saves what is missing. The push's secret scan is Fork secret scan's own push run (fork-secret-scan.yml).
+#   Main's full suite is the nightly audit's (fork-tests-full.yml, dispatched by fork-kit/nightly-audit), not this.
 on:
   # GitHub's default three, written out: no label starts a run (see above).
   pull_request:
     types: [opened, synchronize, reopened]
+  # Every push to main, for its caches (see above); a push that saves nothing runs only `changes` and the results.
+  push:
+    branches: [main]
   workflow_call:
     inputs:
       split_tests:
@@ -168,7 +176,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # pull-requests: read for a head run's pull request lookup (the resolve step); actions: read for the run and job
-    # lists of the `already` step (a push to main whose tree a green full-suite run tested).
+    # lists and main's cache list of the `warm` step (a push to main whose caches hold every key it would save).
     permissions:
       actions: read
       contents: read
@@ -193,7 +201,7 @@ jobs:
       # 'true' only on a pull request whose every changed path is fork-owned (the `fork_only` step); its
       # gates also come first on a pull request with only some paths fork-owned (those are left out).
       fork_only: ${{ steps.fork_only.outputs.fork_only || 'false' }}
-      # 'true' on the owner's own pull request and its head runs (see the header): the daily-only checks skip there.
+      # 'true' on the owner's own pull request and its head runs (see the header): the night-only checks skip there.
       # 'false' on any other run, and on any other author's pull request.
       light: ${{ steps.light.outputs.light == 'true' || steps.resolve.outputs.light == 'true' }}
       # Where each Linux job runs (the `route` step; empty in a release run, which is GitHub-hosted).
@@ -214,15 +222,16 @@ jobs:
       tooling_tests: ${{ steps.tooling.outputs.tooling_tests || steps.app_only.outputs.tooling_tests || 'true' }}
       # (a run without the `tooling` step, a head run among them, runs them: a pull request's own run may not have)
       secret_tests: ${{ steps.tooling.outputs.secret_tests || steps.app_only.outputs.secret_tests || 'true' }}
-      # The main commit this run tested (the `tested` step; empty when it tested none). fork_ci_result posts it.
-      tested_main: ${{ steps.tested.outputs.tested_main }}
+      # The main commit this run tested (the `tested` step; empty when it tested none, and on a push whose caches were
+      # warm, which tests nothing: no `tested main` notice and no fork-full-result). fork_ci_result posts it.
+      tested_main: ${{ !steps.warm.outputs.warmed_by && steps.tested.outputs.tested_main || '' }}
       # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
       # the run was a full suite (fork-tested-tree.py mark).
       tested_tree: ${{ steps.tree.outputs.tested_tree }}
-      # A push to main only: the green full-suite run that already tested this tree (the `already` step); set, every
-      # other job skips and fork_ci_result passes on that run's result. Empty: every job runs.
-      tested_by: ${{ steps.already.outputs.tested_by }}
-      tested_by_url: ${{ steps.already.outputs.tested_by_url }}
+      # A push to main only: the push run that saved every cache this push would save (the `warm` step); set, every
+      # other job skips and fork_ci_result passes. Empty: every job runs.
+      warmed_by: ${{ steps.warm.outputs.warmed_by }}
+      warmed_by_url: ${{ steps.warm.outputs.warmed_by_url }}
       # The memory pressure probe's time limit in seconds (fork-ci-pressure.py, the first and last step of each
       # app job), here only. fork-ci-rerun.py reads no note from a job whose end step took this long
       # (.github/fork-ci-rerun.json probe_limit_seconds is the same number: fork-ci-pressure.test.py).
@@ -240,6 +249,9 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             /pnpm-workspace.yaml
+            /pnpm-lock.yaml
+            /package.json
+            /native/*/Cargo.lock
             /.github/scripts/ci-changes.cjs
             /.github/actions/ci-changes/
             /.github/fork-owned-paths.txt
@@ -470,11 +482,41 @@ jobs:
           path: fork-test-timings/
           if-no-files-found: error
 
+      # A push to main: do main's caches already hold every key this push would save (#1390 tier 2)? Yes: every
+      # other job skips (`warmed_by` names the push run that saved them) and fork_ci_result passes. No, or anything
+      # unclear (no green push run that ran every job, a changed cache input since it, a key with no entry on main, an
+      # unknown rustc, "Re-run all jobs" of this run, an API, git or rustup error): `warm`, and the next step turns
+      # every gate on, so the jobs run and save what is missing. Read live on every push (the run list, the commits,
+      # main's cache list), so a push run that stopped half-way leaves a miss the next push fills. CACHE_KEYS: the key
+      # prefixes main must hold, built with the same expressions as the save steps' keys (fork-setup-ci-deps's
+      # node_modules and pnpm store, the Vitest module caches of each test job's first shard, which a pull request
+      # restores, and the Cargo cache, whose {rustc} the script fills); the node_modules key's toolchain parts are
+      # known only to its install step, so its inputs count through the changed files. "Re-run failed jobs" keeps
+      # this step's answer. Never fails the step. Test: fork-tested-tree.test.py.
+      - name: Main caches warm
+        id: warm
+        if: inputs.ref == '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CACHE_KEYS: |
+            fork-node-modules-
+            pnpm-full-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+            vitest-modules-test-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            vitest-modules-web-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            vitest-modules-server-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc{rustc}-${{ hashFiles('native/*/Cargo.lock') }}
+        run: |
+          python3 -I .github/scripts/fork-tested-tree.py find || echo "warm=true" >> "$GITHUB_OUTPUT"
+
       # Release runs test the whole commit. upstream's release.yml has no macOS lint.
-      # A head run also runs the macOS lint, as a pull request run may.
+      # A head run also runs the macOS lint, as a pull request run may. A push to main whose caches miss (`warm`)
+      # runs every job too, so each saves its caches (no macOS lint: it saves none of main's).
       - name: Release run checks everything
         id: release
-        if: inputs.ref != ''
+        if: inputs.ref != '' || steps.warm.outputs.warm == 'true'
         env:
           HEAD_RUN: ${{ inputs.head == true }}
         run: |
@@ -486,7 +528,7 @@ jobs:
 
       # An app-only release (fork-release.yml passes app_only): the T3 app ships, the host tools do not. The tooling
       # job (every kit, action, fleet walls and root test, and the secret scan's) tests host tools, which ship in Fork
-      # CI release (their pull requests ran them; Fork tests daily runs them all at night); so it skips here. The
+      # CI release (their pull requests ran them; Fork tests full runs them all at night); so it skips here. The
       # short jobs (workflows, lint) keep their tooling tests, as a pull request's selection does (`tooling` lists them, so the records check holds
       # every one). From the tested commit's own list. Fail closed: a list it cannot read runs every test. Not a full
       # suite (`tooling` is not `all`), so no tested-tree mark. A head run ignores it. Test: fork-tooling-select.test.py.
@@ -557,29 +599,6 @@ jobs:
           echo "Tested tree: ${tree:-unknown}."
           echo "tested_tree=$tree" >> "$GITHUB_OUTPUT"
 
-      # A push to main whose tree a green full-suite run of this workflow already tested (a merge train, a release-mode
-      # run, a pull request run that ran every job) skips every other job (#1390 tier 2): same files, same workflow
-      # files, same suite. The summary names that run. Fail closed: anything unclear (no such run among the newest
-      # green ones, not a full suite, another version of the workflow files, a macOS lint this push needs and that run
-      # did not have, "Re-run all jobs" of this run, an API or git error) runs every job, and this step never fails.
-      # A push that changes a cache input (a file a cache key hashes) since the newest push run that ran every job and
-      # passed (that run saved the caches; not `before`, whose run the merge conveyor may have cancelled) runs every
-      # job too, and so does a push with no such run among the newest green ones. "Re-run failed jobs" keeps this
-      # step's answer.
-      # Release runs, dispatches and pull requests never skip; Fork tests daily (fork-tests-daily.yml) runs the full
-      # suite on main once a day, so flakes and drift still show. Test: fork-tested-tree.test.py.
-      - name: Tree already tested
-        id: already
-        if: inputs.ref == '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          MACOS: ${{ steps.fork.outputs.mobile_native }}
-        run: |
-          python3 -I .github/scripts/fork-tested-tree.py find || echo "::warning::the tested-tree lookup failed: every job runs"
-
       # Where each Linux job below runs (.github/scripts/fork-fleet.py route). It
       # calls no API and never fails for the fleet: a pool counts only with a
       # fresh heartbeat (a repository variable its dispatcher writes), anything
@@ -587,9 +606,11 @@ jobs:
       # empty answer means GitHub-hosted. A re-run of failed jobs keeps this
       # answer only while the setting is still fleet; otherwise it is GitHub-hosted.
       # Each pool's heartbeat is passed by name: a toJSON of all variables would print the rest.
+      # A push to main runs GitHub-hosted (no route): its jobs run only to save main's caches, and only a
+      # GitHub-hosted job saves.
       - name: Route
         id: route
-        if: inputs.ref == '' && !steps.already.outputs.tested_by
+        if: inputs.ref == '' && github.event_name != 'push'
         env:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           FLEET_BEACON_PC: ${{ vars.FLEET_BEACON_PC }}
@@ -631,7 +652,7 @@ jobs:
   # upstream changed since the copy was last recorded.
   workflows:
     name: Workflow lint and upstream drift
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.warmed_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -735,7 +756,7 @@ jobs:
       # labels this fork does not have, so only the fork's workflows are linted.
       # This step, the shellcheck one and the two upstream compares skip on the owner's own pull request and its head
       # runs (changes' `light`; owner 12-18: such a pull request blocks only on build, tests of the changed code and
-      # the secret scan); every other run, Fork tests daily's too, runs them. Test: fork-contracts.test.py
+      # the secret scan); every other run, Fork tests full's too, runs them. Test: fork-contracts.test.py
       # (pr-checks-nightly).
       - name: Lint fork workflows (actionlint)
         if: ${{ needs.changes.outputs.light != 'true' }}
@@ -838,7 +859,7 @@ jobs:
       # fork-checks (the pull request's head, full history), not here: --no-upstream. A head run on a
       # pull request's branch checks out that merge commit too (changes/resolve), so it checks the same
       # lines; on main a head run is a release run of main's tip, which has no base here (as on a push).
-      # Skips on the owner's own pull request (`light`): Fork tests daily's fork-checks covers it.
+      # Skips on the owner's own pull request (`light`): Fork tests full's fork-checks covers it.
       - name: Fork lines in upstream files
         if: ${{ (github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch)) && needs.changes.outputs.light != 'true' }}
         run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD
@@ -851,7 +872,7 @@ jobs:
   # sudoers, linger) come after them.
   tooling_tests:
     name: Fork tooling tests
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.tooling_tests != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.tooling_tests != 'false' && !needs.changes.outputs.warmed_by) }}
     needs: changes
     runs-on: ubuntu-24.04
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out);
@@ -983,7 +1004,7 @@ jobs:
           retention-days: 7
 
       # The secret scan's own tests against the gitleaks the scan uses (the range rules, the sweep, the repository's
-      # .gitleaks.toml): on a pull request only when the scanner's own files change, else in the daily run. Pinned
+      # .gitleaks.toml): on a pull request only when the scanner's own files change, else in Fork tests full. Pinned
       # release, verified by checksum, as in fork-secret-scan.yml. No record: fork-contracts.test.py pins both steps.
       - name: Install gitleaks
         if: needs.changes.outputs.secret_tests != 'false'
@@ -1004,15 +1025,16 @@ jobs:
           GITLEAKS_BIN: ${{ runner.temp }}/gitleaks
         run: bash .github/scripts/fork-secret-scan.test.sh
 
-  # Every commit a pull request or a push to main adds, history included: a
-  # secret committed and then deleted is still public. Release runs test a
-  # commit that already passed this on its way to main, so they skip it; a head
-  # run on a pull request's branch scans as that pull request's run (head_ref).
+  # Every commit a pull request adds, history included: a secret committed and
+  # then deleted is still public. Release runs test a commit that already passed
+  # this on its way to main, so they skip it, and a push to main is scanned by
+  # Fork secret scan's own push run; a head run on a pull request's branch scans
+  # as that pull request's run (head_ref).
   # The job, the ranges and why: fork-secret-scan.yml. A newer push cancels
   # this run, and the newer head's scan reads every earlier head too.
   secrets:
     name: Secret scan
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && ((inputs.ref == '' && github.event_name != 'push') || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}
     needs: changes
     uses: ./.github/workflows/fork-secret-scan.yml
     with:
@@ -1021,7 +1043,7 @@ jobs:
   lint:
     name: Lint
     needs: changes
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.warmed_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['lint'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['lint'][0], fromJSON(needs.changes.outputs.runners || '{}')['lint'][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 120
@@ -1187,13 +1209,12 @@ jobs:
             cargo test --locked --manifest-path "native/$crate/Cargo.toml"
           done
 
-      # A push to main or Fork tests daily (a schedule, on main) saves on a miss. The key holds the runner's rustc
-      # and has no restore keys on purpose (a target dir built by another rustc is rebuilt anyway and only grows the
-      # entry), so after a runner-image rustc update the daily run saves the new key within a day, even when no
-      # push runs these steps. No `!cancelled()` here, unlike the steps above: a cache is saved only when every Lint
+      # A push to main saves on a miss. The key holds the installed stable rustc and has no restore keys on purpose
+      # (a target dir built by another rustc is rebuilt anyway and only grows the entry); after a new stable release
+      # the next push to main finds no entry for the new key (the `warm` step of `changes`) and runs these steps. No `!cancelled()` here, unlike the steps above: a cache is saved only when every Lint
       # step before it passed (fork-ci-cache-keys.cjs), so a red Lint saves nothing.
       - name: Save Cargo cache
-        if: ${{ steps.rust_test.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'schedule') && steps.cargo.outputs.cache-hit != 'true' && runner.environment == 'github-hosted' }}
+        if: ${{ steps.rust_test.outcome == 'success' && (github.event_name == 'push') && steps.cargo.outputs.cache-hit != 'true' && runner.environment == 'github-hosted' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -1221,7 +1242,7 @@ jobs:
   build:
     name: Build and Typecheck
     needs: changes
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') && !needs.changes.outputs.warmed_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')['build'][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')['build'][0], fromJSON(needs.changes.outputs.runners || '{}')['build'][1], github.run_attempt)) || 'ubuntu-24.04' }}
     timeout-minutes: 120
@@ -1452,7 +1473,7 @@ jobs:
   test:
     name: Test ${{ matrix.shard }}
     needs: changes
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test != 'false' && !needs.changes.outputs.warmed_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1650,11 +1671,12 @@ jobs:
           done
           exit "$status"
 
-      # Saved by a push to main and by Fork tests daily (a schedule, always on main, so pull requests read it too):
-      # a push whose tree was already tested skips this job, so the daily run keeps main's entry at most a day old.
+      # Saved by a push to main (pull requests read main's): a push whose caches already hold this lockfile's entry
+      # skips this job (the `warm` step of `changes`), so main keeps one entry per lockfile, saved by the first push
+      # that runs it.
       # A pull request saves its own too, for its next push: GitHub keeps it for that pull request alone.
       - name: Save Vitest module cache
-        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
+        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1703,7 +1725,7 @@ jobs:
   test_web:
     name: Test Web ${{ matrix.shard }}
     needs: changes
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test_web != 'false' && !needs.changes.outputs.warmed_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_web-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1828,9 +1850,9 @@ jobs:
             eval "$script $CHANGED $no_tests" '"${files[@]}"'
           fi
 
-      # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
+      # A push to main and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1853,7 +1875,7 @@ jobs:
   test_server:
     name: Test Server ${{ matrix.shard }}
     needs: changes
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.test_server != 'false' && !needs.changes.outputs.warmed_by) }}
     # Fleet or GitHub-hosted: the `route` step of `changes` (.github/fork-fleet.md).
     runs-on: ${{ vars.CI_RUNNERS != 'github' && (needs.changes.outputs.fleet_attempt == github.run_attempt || (needs.changes.outputs.fleet_mode == 'fleet' && vars.CI_RUNNERS == 'fleet')) && fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1] && fromJSON(format('["{0}","{1}-a{2}"]', fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][0], fromJSON(needs.changes.outputs.runners || '{}')[format('test_server-{0}', matrix.shard)][1], github.run_attempt)) || 'ubuntu-24.04' }}
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out). One job, no
@@ -1966,7 +1988,7 @@ jobs:
           T3CODE_WIRE_BENCHMARK_RESULT_PATH: ${{ runner.temp }}/wire-transfer-benchmark.json
           # As the Test job: a pull request runs only the files its change can reach (unless the detector runs every
           # package), maybe none: by imports, and by the files a test or its testkit opens by path (the script's scan).
-          # Every other run, and Fork tests daily, runs every file.
+          # Every other run, and Fork tests full, runs every file.
           CHANGED: ${{ needs.changes.outputs.vitest_changed }}
         # As upstream: one process per file spends ~2s starting before its tests run; one file per
         # vCPU overlaps that. Fork: this shard's files come from fork-server-shards.cjs, which cuts
@@ -1975,7 +1997,7 @@ jobs:
         run: |
           list=$(node .github/scripts/fork-server-shards.cjs --shard ${{ matrix.shard }}/${{ strategy.job-total }} ${CHANGED:+"$CHANGED"})
           if [[ -n "$CHANGED" && -z "$list" ]]; then
-            echo "::notice title=Test Server::No server test file imports or reads what this pull request changes: none runs here, all run in Fork tests daily."
+            echo "::notice title=Test Server::No server test file imports or reads what this pull request changes: none runs here, all run in Fork tests full."
             exit 0
           fi
           mapfile -t files <<< "$list"
@@ -1986,9 +2008,9 @@ jobs:
             --uncached apps/server/integration/wireTransferBenchmark.integration.test.ts \
             --verify-hits 1 "${files[@]}"
 
-      # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
+      # A push to main and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -2075,7 +2097,7 @@ jobs:
   mobile_native_static_analysis:
     name: Mobile Native Static Analysis
     needs: changes
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.tested_by) }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.result != 'skipped' && needs.changes.outputs.mobile_native != 'false' && !needs.changes.outputs.warmed_by) }}
     runs-on: macos-26
     timeout-minutes: 120
     steps:
@@ -2390,7 +2412,7 @@ jobs:
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
               'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
-              'tested_by', 'tested_by_url', 'probe_seconds', 'shards', 'timings'}
+              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
@@ -2519,6 +2541,8 @@ jobs:
           # A release run (the secret scan may skip: the commit was scanned on its way to main). Not a head
           # run on a pull request's branch: that is the pull request's run, and `secrets` runs there.
           RELEASE_RUN: ${{ inputs.ref != '' && !(inputs.head && github.ref_name != github.event.repository.default_branch) }}
+          # A push to main (the secret scan skips: Fork secret scan's own push run scans it).
+          PUSH_RUN: ${{ github.event_name == 'push' }}
           OUTSIDE_PR: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
@@ -2532,7 +2556,8 @@ jobs:
             mobile_native_static_analysis: (if $release == "true"
               then "release run: upstream release.yml has no macOS lint"
               else "no native mobile source, Brewfile or CI workflow changed" end),
-            secrets: "release run: the commit was scanned on its way to main",
+            secrets: (if $push == "true" then "push to main: Fork secret scan scans it on its own push run"
+              else "release run: the commit was scanned on its way to main" end),
             tooling_tests: "a pull request none of whose affected tooling tests is a kit, action, fleet walls, root or secret scan test",
             outside_pr: "not a pull request from another fork",
             fleet_watch: "no job of this run went to the fleet",
@@ -2543,18 +2568,18 @@ jobs:
             echo
             echo "| Job | Result | Why skipped |"
             echo "| --- | --- | --- |"
-            echo "$RESULTS" | jq -r --arg release "$RELEASE_RUN" "$why as \$why
-              | (.changes.outputs.tested_by // \"\") as \$by
+            echo "$RESULTS" | jq -r --arg release "$RELEASE_RUN" --arg push "$PUSH_RUN" "$why as \$why
+              | (.changes.outputs.warmed_by // \"\") as \$by
               | to_entries[]
-              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (if \$by != \"\" and (.key | IN(\"outside_pr\", \"fleet_watch\") | not) then \"tree already tested by run \(\$by)\" else (\$why[.key] // \"no reason: fails\") end) else \"\" end) |\""
+              | \"| \(.key) | \(.value.result) | \(if .value.result == \"skipped\" then (if \$by != \"\" and (.key | IN(\"outside_pr\", \"fleet_watch\") | not) then \"main's caches already saved by run \(\$by)\" else (\$why[.key] // \"no reason: fails\") end) else \"\" end) |\""
             if [[ "$(echo "$RESULTS" | jq -r '.changes.outputs.fork_only')" == true ]]; then
               echo
               echo "Fork-only pull request: every changed path is fork-owned (.github/fork-owned-paths.txt), so the app jobs were skipped."
             fi
-            by=$(echo "$RESULTS" | jq -r '.changes.outputs.tested_by // ""')
+            by=$(echo "$RESULTS" | jq -r '.changes.outputs.warmed_by // ""')
             if [[ -n "$by" ]]; then
               echo
-              echo "Tree already tested: [run $by]($(echo "$RESULTS" | jq -r '.changes.outputs.tested_by_url // ""')) tested this push's tree green in full, so its test jobs were skipped (the Changes job's summary says why; \"Re-run all jobs\" of this run tests again, \"Re-run failed jobs\" skips again)."
+              echo "Main caches warm: [run $by]($(echo "$RESULTS" | jq -r '.changes.outputs.warmed_by_url // ""')) saved every cache this push would save, so its jobs were skipped (the Changes job's summary says why; \"Re-run all jobs\" of this run runs them, \"Re-run failed jobs\" skips again)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           # An outside pull request fails here whatever the other jobs did.
@@ -2566,17 +2591,17 @@ jobs:
           # not needed (gates are keyed by job name, except merged Build and the
           # macOS lint), or, for the secret scan, in a release run. outside_pr
           # passes by being skipped (outside pull requests stopped above). A push
-          # whose tree a green full-suite run tested (`tested_by`, #1390) skips
-          # every test job; the secret scan (and this job's fork-checks steps) still run there.
-          echo "$RESULTS" | jq -e --arg release "$RELEASE_RUN" '.changes.outputs as $gates
+          # whose caches main already holds (`warmed_by`, #1390) skips every
+          # test job; the secret scan skips on every push (Fork secret scan's own push run).
+          echo "$RESULTS" | jq -e --arg release "$RELEASE_RUN" --arg push "$PUSH_RUN" '.changes.outputs as $gates
             | {build: ["build", "typecheck", "desktop_launch"], mobile_native_static_analysis: ["mobile_native"]} as $renamed
             | all(to_entries[];
                 if .key == "outside_pr" then .value.result == "skipped"
                 else .value.result == "success"
                   or (.value.result == "skipped"
-                    and (if .key == "secrets" then $release == "true"
+                    and (if .key == "secrets" then $release == "true" or $push == "true"
                          elif .key == "changes" then false
-                         elif ($gates.tested_by // "") != "" then true
+                         elif ($gates.warmed_by // "") != "" then true
                          else (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false")) end)) end)' > /dev/null
 
       # What every listed fork test ran (#664): each job that runs them uploads its runner's records
@@ -2586,15 +2611,15 @@ jobs:
       # Red: a job or leg with no records, a listed test with no record (or two), one that failed, showed no
       # test count, ran none, or skipped other tests than exactly those its `fork-ci: may skip <test>` lines
       # name (each skip by name; an own run: none).
-      # A push whose tree was already tested (`tested_by`) ran no listed test: nothing to check here.
+      # A push whose caches main already held (`warmed_by`) ran no listed test: nothing to check here.
       - name: Download the fork test records
-        if: ${{ !needs.changes.outputs.tested_by }}
+        if: ${{ !needs.changes.outputs.warmed_by }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: fork-test-records-*
           path: ${{ runner.temp }}/fork-test-records
       - name: Require a record of every listed fork test
-        if: ${{ !needs.changes.outputs.tested_by }}
+        if: ${{ !needs.changes.outputs.warmed_by }}
         env:
           RECORDS: ${{ runner.temp }}/fork-test-records
           RUN_ID: ${{ github.run_id }}
@@ -2765,7 +2790,7 @@ jobs:
       # A run whose server tests ran must have produced the transfer measurements (and, as upstream since
       # 5812, the wire benchmark's; a run whose tests ran client-runtime, the client wire benchmark's).
       # Fork: these two only when Test Server ran every file. A pull request runs the benchmarks only when its change
-      # reaches them (vitest_changed); Fork tests daily always does.
+      # reaches them (vitest_changed); Fork tests full always does.
       - name: Require transfer measurements
         if: needs.test_server.result == 'success' && needs.changes.outputs.test_server != 'false' && needs.changes.outputs.vitest_changed == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -2809,7 +2834,7 @@ jobs:
       # The checkout and the base fetch use no token, so this works only in a public repository.
       # Since owner 12-18 (the owner's own pull request blocks only on build, tests of the changed code and the secret
       # scan) neither step runs on such a pull request or its head runs (their if:, the guard and not `light`):
-      # fork-checks.yml skips it; Fork tests daily runs it over main instead. Any other author's pull request still
+      # fork-checks.yml skips it; Fork tests full runs it over main instead. Any other author's pull request still
       # needs fork-checks green on its head here.
       - name: Checkout
         if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.light != 'true') }}
@@ -2914,21 +2939,21 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Did this run have every tooling test of the commit its checks land on (`all`)? Else: only the ones chosen for a
-      # pull request's change (`chosen`), none because another run tested this push's tree (`none`), or a run with a
-      # `ref` that is no head run (a train, a release, the daily run, a dispatch by hand), which tests that ref and not
+      # pull request's change (`chosen`), none because main's caches were already warm (`none`), or a run with a
+      # `ref` that is no head run (a train, a release, Fork tests full, a dispatch by hand), which tests that ref and not
       # the run's own commit (`another commit`). For people reading the run: the merge path reads `tested main` (below)
       # and fork-full-result instead (#1858). No `if`, like the steps after it. Test: fork-ci-tested-main.test.py.
       - name: Tooling scope
         env:
           TOOLING: ${{ needs.changes.outputs.tooling }}
-          TESTED_BY: ${{ needs.changes.outputs.tested_by }}
+          WARMED_BY: ${{ needs.changes.outputs.warmed_by }}
           REF: ${{ inputs.ref }}
           HEAD_RUN: ${{ inputs.head == true }}
         run: |
           scope=chosen
           if [[ -n "$REF" && "$HEAD_RUN" != true ]]; then
             scope="another commit"
-          elif [[ -n "$TESTED_BY" ]]; then
+          elif [[ -n "$WARMED_BY" ]]; then
             scope=none
           elif [[ "$TOOLING" == all ]]; then
             scope=all
@@ -2953,10 +2978,10 @@ jobs:
           fi
 
       # Was this run a full suite (#1390 tier 2)? Every gate of `changes` on and every package, every test job green
-      # (all but those in NOT_SUITE), not itself a skip (`tested_by`). Yes: `mark` is `<tree> full suite`, plus
+      # (all but those in NOT_SUITE), not itself a skip (`warmed_by`). Yes: `mark` is `<tree> full suite`, plus
       # ` + macOS lint` when that job passed, and the next step, the job's last, is named `Tested tree <mark>`, so a
-      # push to main with this tree finds it in the jobs API (.github/scripts/fork-tested-tree.py) and skips its test
-      # jobs. A `changes` output this step does not know makes no run a full suite until it is named here (fail
+      # later push to main finds, in the jobs API, the newest push run that ran every job and saved its caches
+      # (.github/scripts/fork-tested-tree.py). A `changes` output this step does not know makes no run a full suite until it is named here (fail
       # closed: a new gate must say what a full suite is). Inline, as every step here but fork-checks'. With no `if`, like
       # `Tested main`: it runs only when every check above passed. Never fails the run.
       # Test: fork-tested-tree.test.py.
@@ -2973,12 +2998,12 @@ jobs:
                   'test_server': 'true', 'rust': 'true', 'release_smoke': 'true', 'test_packages': '', 'vitest_changed': '',
                   'tooling': 'all', 'tooling_tests': 'true', 'tier': 'full'}
           # `changes` outputs that do not narrow the suite (the macOS lint is judged by its job's result; the secret
-          # scan's own tests run for a scanner change and in the daily run only; `light` skips no test job).
+          # scan's own tests run for a scanner change and in Fork tests full only; `light` skips no test job).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
-                       'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
+                       'tested_main', 'probe_seconds', 'tested_tree', 'warmed_by', 'warmed_by_url',
                        'secret_tests', 'shards', 'timings', 'light'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
-          # secret scan, which a release run skips and a skipping push still runs, the check record, the timing
+          # secret scan, which a release run and a push skip (Fork secret scan scans a push), the check record, the timing
           # refresh), or judged apart (the macOS lint, which runs only for some changes).
           NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis', 'check_record',
                        'timings'}
@@ -2989,8 +3014,8 @@ jobs:
               gates = results['changes'].get('outputs')
               if results['changes'].get('result') != 'success' or not isinstance(gates, dict):
                   return '', 'the changes job did not pass'
-              if gates.get('tested_by'):
-                  return '', f'this run skipped its test jobs: run {gates["tested_by"]} had tested the tree'
+              if gates.get('warmed_by'):
+                  return '', f'this run skipped its test jobs: run {gates["warmed_by"]} had saved main\'s caches'
               tree = gates.get('tested_tree', '')
               if not re.fullmatch(r'[0-9a-f]{40}', tree):
                   return '', 'the tested tree is unknown'
@@ -3034,7 +3059,7 @@ jobs:
   # fork-full-result and sends it a head run), and it is red unless fork_ci_result passed; a `changes` that failed
   # (no `tested main` then) still runs it, red. In any other run (an outside pull request, `changes` skipped or
   # cancelled before it started, and a dispatch or call with `ref` that is no head run: it tests `ref`, not github.sha
-  # where its checks land, so a release, the daily run and a plain dispatch on a pull request's branch post none) it skips under a name
+  # where its checks land, so a release, Fork tests full and a plain dispatch on a pull request's branch post none) it skips under a name
   # that is an expression, so GitHub lists no `fork-full-result` at all: a skipped job counts as passed for a required
   # check, so it must never skip under this name. `always()` as in fork_ci_result: a full run cancelled after
   # `changes`, and a run whose `changes` failed, still end red here. What reads it:

@@ -134,13 +134,18 @@ without printing it).
   read (logged once, kept). Items without it are checked with the kind's rule as before.
 - `head` (optional, with `pr`): the full 40-character sha of the PR's head the item was made for (the caretaker's
   and catch-up-rebase's writers set it). Right before such an item starts, the filler reads its PR again: one
-  GraphQL call through `gh` (so the gh cache) reads the PRs of every such item waiting to start, at most 50 per call.
-  A merged or closed PR, or a head that moved since, drops the item to `cancelled/` marked `{"by": "slot-filler"}`
-  with one log line ("not starting `<id>`: PR #7 head moved from ...; dropped at pick time"): its run could only be
-  wasted, and whoever made it makes a new one for a new head. A writer whose PR another live agent works on (a live
-  started item naming it, or a live child whose title names it: the rule that holds back a fix-red writer) waits
-  instead, and so does one whose PR cannot be read. A failed batch read is logged once and each PR is read alone.
-  An item with `head` but no `pr`, or a short sha, is refused when it is read.
+  GraphQL call through `gh` (so the gh cache) reads the PRs of every such item waiting to start, at most 50 per call;
+  a PR missing from a partial answer is read alone. A merged or closed PR, or a head that moved since, is read once
+  more past the cache (`GH_CACHE=off`, so an old stored answer never drops an item) and then drops the item to
+  `cancelled/` marked `{"by": "slot-filler"}` with one log line ("not starting `<id>`: PR #7 head moved from ...;
+  dropped at pick time"): its run could only be wasted, and whoever made it makes a new one for a new head. A writer
+  whose PR another agent works on (a live started item naming it, a live child whose title names it: the rule that
+  holds back a fix-red writer, or an item started for it earlier in the same run) waits instead, and so does one
+  whose PR cannot be read; such waits retire like any other (see [Retired](#retired)). When that confirming read
+  fails, the PR counts as unreadable for the rest of the run (every item and check on it waits, none acts on the old
+  answer, and it is not asked again until the next run); an item started with no clear answer still holds its PR for
+  that run. An item with `head` but no
+  `pr`, or a short sha, is refused when it is read.
 - `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs`, `readyWhen` and
   `waitsFor` PRs).
   Default: the config's `repo`, so an item without it behaves exactly as before. Every PR read of the item asks
