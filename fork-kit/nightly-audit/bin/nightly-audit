@@ -9,8 +9,8 @@ Per project, once a night inside the project's window: the full suites on one ma
 the last pass), review lenses over everything merged since the last audited commit (queued through the slot filler),
 and the findings and red suites turned into work (fix writers through the slot filler, issues for decisions). Three
 markers per project: last audited, last passed and last deployed commit. A stopped or failed run never advances them.
-Exit 0 done (also: nothing due, another run holds the lock), 1 a project failed this tick (the others ran), 2 a bad
-config or command line.
+Exit 0 done (also: nothing due, another run holds the lock, GitHub's rate limit is used up: the tick waits for the
+next one), 1 a project failed this tick (the others ran), 2 a bad config or command line.
 """
 import argparse, base64, datetime, fcntl, hashlib, json, os, re, subprocess, sys, tempfile
 
@@ -29,6 +29,14 @@ DECISION_LABEL = 'status:needs-owner-decision'
 
 class Problem(Exception):
     """A bad config or state: the project (or the run) stops here."""
+
+
+class RateLimited(Problem):
+    """GitHub's rate limit for the account is used up: a wait, not a failure. The tick stops (the other projects
+    share the same limit) and the next tick goes on from here."""
+
+
+RATE_LIMITED = re.compile(r'rate limit exceeded|secondary rate limit|HTTP 429', re.IGNORECASE)
 
 
 def now_utc(text=None):
@@ -226,6 +234,8 @@ class GitHub:
             text = (done.stdout + done.stderr).strip()
             if ok404 and ('HTTP 404' in text or '"Not Found"' in text):
                 return None
+            if RATE_LIMITED.search(text):
+                raise RateLimited(f'gh api {method} {path}: GitHub\'s rate limit is used up: {text[:300]}')
             raise Problem(f'gh api {method} {path} failed: {text[:300]}')
         return json.loads(done.stdout) if done.stdout.strip() else {}
 
@@ -971,6 +981,9 @@ def main(argv, out=sys.stdout, err=sys.stderr, gh=None):
         for p in projects:
             try:
                 audit.tick(p)
+            except RateLimited as e:
+                audit.log(p['name'], f'waiting: {e} (nothing advanced; the next tick goes on from here)')
+                break                               # the other projects would only meet the same used-up limit
             except (Problem, subprocess.SubprocessError, OSError) as e:
                 bad = 1
                 audit.log(p['name'], f'stopped: {e} (nothing advanced; the next tick goes on from here)')
