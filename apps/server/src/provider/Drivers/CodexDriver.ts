@@ -79,7 +79,6 @@ import {
   codexHomeLaunchArgs,
   codexSharedConfigChanges,
   materializeCodexShadowHome,
-  resolveCodexHomeLayout,
   withCodexSqliteHome,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
@@ -87,7 +86,7 @@ import { makeCodexCliAuth } from "../CodexCliAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
 import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
-import { resolveCodexInstanceHomeConfig } from "../CodexManagedHome.ts";
+import * as ForkCodexHome from "../../fork/codexInstanceHome.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -237,51 +236,12 @@ export const CodexDriver: ProviderDriver<
     const instanceEnv = yield* withVendorCliInstallPath(
       yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
     );
-    const { inheritedHomeConfig, instanceShadowConfig } = yield* resolveCodexInstanceHomeConfig({
-      stateDir: (yield* ServerConfig.ServerConfig).stateDir,
-      instanceId,
-      config,
-      instanceEnvironment: environment,
-      codexHome: instanceEnv.CODEX_HOME,
-    });
-    const shadowLayout = yield* resolveCodexHomeLayout(instanceShadowConfig ?? inheritedHomeConfig);
-    const usePrivateHome = <E extends { readonly message: string }>(cause: E) =>
-      instanceShadowConfig !== undefined && shadowLayout.effectiveHomePath !== undefined
-        ? Effect.logWarning("Codex shared state is not linked; using a private Codex home.", {
-            instanceId,
-            cause: cause.message,
-          }).pipe(
-            Effect.as({
-              ...inheritedHomeConfig,
-              homePath: shadowLayout.effectiveHomePath,
-              shadowHomePath: "",
-            }),
-          )
-        : Effect.fail(cause);
-    // Fork: a file Codex wrote in the instance's own shadow home stays local instead of moving the
-    // whole provider to a private home; only a shared directory left by one (sessions) means that.
-    const homeConfig = yield* materializeCodexShadowHome(shadowLayout, {
-      keepLocalEntries: instanceShadowConfig !== undefined,
-    }).pipe(
-      Effect.as(instanceShadowConfig ?? inheritedHomeConfig),
-      Effect.catchTags({
-        // Windows denies symlinks without Developer Mode; the private folder alone still keeps the sign-in apart.
-        CodexShadowHomeFileSystemError: (cause) =>
-          cause.operation === "symlink" ? usePrivateHome(cause) : Effect.fail(cause),
-        // A private home used that way holds real entries (sessions) the overlay cannot replace.
-        CodexShadowHomeEntryConflictError: usePrivateHome,
-      }),
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: cause.message,
-            cause,
-          }),
-      ),
-    );
-    const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
+    const environmentHome = instanceEnv.CODEX_HOME;
+    const homeConfig =
+      !config.homePath.trim() && environmentHome?.trim()
+        ? { ...config, homePath: environmentHome }
+        : config;
+    const homeLayout = yield* ForkCodexHome.layout(homeConfig, { instanceId, config, environment });
     const processEnv = withCodexSqliteHome(homeLayout, instanceEnv);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
     const continuationIdentity = codexContinuationIdentity(homeLayout);
@@ -299,13 +259,19 @@ export const CodexDriver: ProviderDriver<
         canAuthenticate: true,
         canInstall: ["", "codex"].includes(config.binaryPath.trim()),
       },
-      // Fork: as managed accounts do, so settings can warn when two instances share one auth.json.
-      runtimePaths: {
-        homePath: homeLayout.sharedHomePath,
-        shadowHomePath:
-          homeLayout.mode === "authOverlay" ? (homeLayout.effectiveHomePath ?? null) : null,
-      },
+      ...ForkCodexHome.runtimePaths(homeLayout),
     });
+    yield* materializeCodexShadowHome(homeLayout, ForkCodexHome.keepsLocalEntries(homeLayout)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderDriverError({
+            driver: DRIVER_KIND,
+            instanceId,
+            detail: cause.message,
+            cause,
+          }),
+      ),
+    );
     const effectiveConfig = {
       ...config,
       enabled,
