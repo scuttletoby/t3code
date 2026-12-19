@@ -834,6 +834,8 @@ function missingRequiredChecks(
     }
   }
   for (const check of reported) {
+    // Another app can publish the same name without satisfying this rule.
+    if (check.isRequired === false) continue;
     const name = trimmed(check.name) ?? trimmed(check.context);
     if (name !== null) missing.delete(name);
   }
@@ -1244,6 +1246,7 @@ export function toPullRequestSummary(
 export interface GitHubPullRequestWatchFingerprint {
   readonly status: string;
   readonly remarks: string;
+  readonly coversDetail: boolean;
   readonly checksTruncated: boolean;
 }
 
@@ -1264,11 +1267,27 @@ const stateCounts = (counts: StateCounts) =>
     .toSorted()
     .join(",");
 
+const PENDING_STATES = new Set([
+  "QUEUED",
+  "IN_PROGRESS",
+  "PENDING",
+  "WAITING",
+  "REQUESTED",
+  "EXPECTED",
+]);
+const countsPending = (counts: StateCounts) =>
+  (counts ?? []).some(({ state, count }) => count > 0 && PENDING_STATES.has(state));
+
 export function toPullRequestWatchFingerprint(
   pr: WatchedPullRequest,
 ): GitHubPullRequestWatchFingerprint {
   const contexts = pr.commits.nodes?.[0]?.commit.statusCheckRollup?.contexts;
   return {
+    // While a counted check is pending, every check finishing moves the counts. With none counted,
+    // the watch may be waiting on runs that have no checks yet, which only the detail read sees.
+    coversDetail:
+      countsPending(contexts?.checkRunCountsByState ?? null) ||
+      countsPending(contexts?.statusContextCountsByState ?? null),
     checksTruncated: contexts?.pageInfo?.hasNextPage === true,
     status: [
       pr.state,
@@ -1413,7 +1432,9 @@ export function toPullRequestCore(
                 targetUrl: `${pr.url}/checks`,
               },
             ]
-          : [...reported, ...missing],
+          : pr.baseRef?.rules?.pageInfo.hasNextPage
+            ? [...reported, ...missing].map((check) => ({ ...check, isRequired: undefined }))
+            : [...reported, ...missing],
     }),
     headRepositoryNameWithOwner: trimmed(pr.headRepository?.nameWithOwner),
     maintainerCanModify: pr.maintainerCanModify,
