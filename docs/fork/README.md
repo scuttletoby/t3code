@@ -183,8 +183,9 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   printed, trimmed, lower-cased and without repeats), `available` and `reason`, and, from the
   agent slot gate's own status read (the one `wait_list` shows):
   `runningAgents` (running, starting or holding a slot), `slotsFree` (`null`: no machine limit),
-  `memoryFloorMb` (`agentSlots.minFreeMemoryMb`, `null`: none) and `freeMemoryMb`. `factsAt` is
-  when they were read. `available` is `false` when every machine slot is in use or free memory is
+  `memoryFloorMb` (`agentSlots.minFreeMemoryMb`, `null`: none) and `freeMemoryMb`. `hostKey` is
+  the same on every server of one host, so placement counts that host's room once
+  ([placement](placement.md#when-this-machine-is-full)). `factsAt` is when they were read. `available` is `false` when every machine slot is in use or free memory is
   below the floor, or when the machine's own word is no: its `factsCommand` said not available
   (row P4; a non-zero exit, no answer within 5 seconds, or no process runner on that server), or
   its `placement` setting is not valid there (then `labels` is empty too). Each "no" keeps its
