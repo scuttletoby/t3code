@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/agent-rules-sync/tests/agent_rules_sync.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/agent-rules-sync/**",
+      "reads": ["fork-kit/agent-rules-sync/**"],
+      "why": "its own folder only: the test runs the tool on a stand-in home in a temporary folder"
+    }
+  ]
+}

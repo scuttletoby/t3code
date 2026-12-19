@@ -965,6 +965,20 @@ class RealMap(unittest.TestCase):
                          ['fork-kit/new-kit/x.py'])
         self.assertEqual(fts.star_only(str(ROOT), ['apps/server/src/fork/agentSlotsCountFile.ts']), [])
 
+    def test_a_scanner_of_a_tooling_root_names_only_its_other_reads(self):
+        # #2152: provider-parity reads `fork-kit/**` (it scans every kit), which named every new kit path and so
+        # turned off the "unknown: every test" rule for fork-kit.
+        fts = load_script()
+        self.assertEqual(fts.names_of(['fork-kit/**', 'fork-kit/provider-parity/**']), {'fork-kit/provider-parity/**'})
+        self.assertEqual(fts.names_of(['fork-kit/**']), set())
+        self.assertEqual(fts.names_of(['.github/**', 'fork-ci/**']), set())
+        self.assertEqual(fts.names_of(['.github/**', 'fork-ci/**', 'fork-kit/**', 'apps/a.ts']), set())
+        self.assertEqual(fts.names_of(['**', 'fork-kit/a/**']), {'fork-kit/a/**'})
+        # A read outside the roots it reads whole: it is no scanner, so the root names its paths.
+        self.assertEqual(fts.names_of(['fork-kit/**', 'apps/a.ts']), {'fork-kit/**', 'apps/a.ts'})
+        self.assertEqual(fts.names_of(['.github/**', 'docs/fork/**']), {'.github/**', 'docs/fork/**'})
+        self.assertEqual(fts.names_of(['fork-kitx/a.py', 'fork-kit/**']), {'fork-kitx/a.py', 'fork-kit/**'})
+
     def test_the_part_prefixes_match_the_workflow(self):
         fts = load_script()
         text = (ROOT / '.github/workflows/fork-tests.yml').read_text()

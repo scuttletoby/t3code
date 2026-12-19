@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "machine": "build-server",
+  "source": {
+    "github": {
+      "repo": "example-owner/agent-config",
+      "path": "config/agent-rules.md",
+      "ref": "main"
+    },
+    "label": "agent-config config/agent-rules.md"
+  },
+  "targets": { "codex": ["~/.codex/AGENTS.md", "~/.codex-work/AGENTS.md"] },
+  "maxBytes": 8000
+}
