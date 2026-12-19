@@ -57,6 +57,7 @@
               }
             },
             "swapFillingMb": "uint",
+            "elevatedConfirmSeconds": "uint",
             "elevatedClearSeconds": "uint",
             "severeClearSeconds": "uint"
           }
@@ -105,7 +106,12 @@
       }
     },
     "pressureState": {
-      "object": { "level": "@level", "calmSinceMs": "number|null", "swapFreeMb?": "number|null" }
+      "object": {
+        "level": "@level",
+        "calmSinceMs": "number|null",
+        "swapFreeMb?": "number|null",
+        "elevatedSeenMs?": "number|null"
+      }
     },
     "learned": { "map": { "object": { "mb": "any", "centiCores?": "any" } } },
     "vector": {
@@ -129,6 +135,7 @@
             "reason?": "@reason",
             "level?": "@level",
             "calmSinceMs?": "number|null",
+            "elevatedSeenMs?": "number|null",
             "freeMb?": "number|null",
             "marginMb?": "number|null",
             "owedMb?": "number|null",
