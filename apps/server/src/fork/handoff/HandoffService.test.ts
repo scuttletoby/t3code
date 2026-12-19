@@ -57,6 +57,7 @@ import * as UsagePacer from "../../usage/UsagePacer.ts";
 import * as HandoffService from "./HandoffService.ts";
 import type { AccountMove } from "./handoffAccount.ts";
 import * as HandoffAccountMoves from "./handoffAccountMoves.ts";
+import * as ThreadQueueGate from "../threadQueueGate.ts";
 import * as CleanPauseWaits from "./cleanPauseWaits.ts";
 import type { CleanPauseHold } from "../cleanPause.ts";
 import * as HandoffCommand from "./handoffCommand.ts";
@@ -204,6 +205,8 @@ const harness = (state: {
   assistant?: ServerSettingsValue["assistant"];
   /** The server's agent slot gate (none: a server without one). */
   gate?: Layer.Layer<SlotGate.SlotGate>;
+  /** The orchestrator's queue gate (none: a server without one, nothing is held). */
+  queueGate?: ThreadQueueGate.ThreadQueueGateShape;
   /** The server's account order (none: no order, the default). */
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
   /** The owner's per-thread rules for the order (none: every thread follows it). */
@@ -546,6 +549,9 @@ const harness = (state: {
           }),
       }),
       state.gate ?? Layer.empty,
+      state.queueGate === undefined
+        ? Layer.empty
+        : Layer.succeed(ThreadQueueGate.ThreadQueueGate, state.queueGate),
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: DateTime.now.pipe(
           Effect.map((now) => {
@@ -5410,5 +5416,175 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
         expect(sent).toEqual([]);
       }),
     SHORT_TIMEOUT_MS,
+  );
+});
+
+describe("HandoffService: a due handoff runs first and alone", () => {
+  const turns = Effect.gen(function* () {
+    for (let i = 0; i < 300; i++) yield* Effect.yieldNow;
+  });
+  const pass = (ms: number) =>
+    Effect.gen(function* () {
+      for (let left = ms; left > 0; left -= MINUTE_MS) {
+        yield* TestClock.adjust(Math.min(left, MINUTE_MS));
+        yield* turns;
+      }
+    });
+  const childResult = "child-result:1";
+  const ended = run();
+  /** The orchestrator's ask, before it starts a run for `messageId` on the idle thread. */
+  const ask = (
+    gate: ThreadQueueGate.ThreadQueueGateShape,
+    messageId: string,
+    latest: OrchestrationV2Run | undefined,
+    runs: ReadonlyArray<OrchestrationV2Run> = [],
+    restartContinuationOfRunId?: RunId,
+  ) => gate.holds(threadId, { userMessageId: messageId, restartContinuationOfRunId }, runs, latest);
+  /**
+   * The thread's turn ended at 160K behind the queue gate. As upstream's orchestrator does, the
+   * handoff's send on the idle thread starts its run; the gate's release records the queue's start.
+   */
+  const gated = (extra: Partial<Parameters<typeof harness>[0]> = {}) =>
+    Effect.gen(function* () {
+      const queueGate = yield* ThreadQueueGate.make;
+      const starts: Array<string> = [];
+      /** A wake asks to start right as each write turn (the old session's notes) ends. */
+      const heldAfterWrite: Array<boolean> = [];
+      /** And upstream's continuation of that write turn, as after a provider restart. */
+      const continuationHeld: Array<boolean> = [];
+      yield* queueGate.setStartQueue((id) => Effect.sync(() => void starts.push(id)));
+      const state: Parameters<typeof harness>[0] = {
+        data: working(sized(160_000), null),
+        settings: { ...on, source: "none" },
+        queueGate,
+        onDispatch: (command) =>
+          Effect.gen(function* () {
+            if (command.type !== "message.dispatch") return;
+            if (command.messageId.startsWith("handoff-write:")) {
+              const write = state.data.runs.at(-1)!;
+              heldAfterWrite.push(yield* ask(queueGate, childResult, write));
+              continuationHeld.push(
+                yield* ask(
+                  queueGate,
+                  `message:restart-continuation:${write.id}`,
+                  write,
+                  state.data.runs,
+                  write.id,
+                ),
+              );
+              return;
+            }
+            if (!command.messageId.startsWith("handoff:")) return;
+            state.data = {
+              ...state.data,
+              runs: [
+                ...state.data.runs,
+                run({
+                  id: RunId.make("handoff-run"),
+                  ordinal: Math.max(...state.data.runs.map((one) => one.ordinal)) + 1,
+                  userMessageId: command.messageId,
+                  status: "starting",
+                  completedAt: null,
+                }),
+              ],
+            };
+          }),
+        ...extra,
+      };
+      const started = yield* harness(state);
+      /** The handoff run's start, as its event reaches the service. */
+      const handoffRunStarts = Effect.gen(function* () {
+        const handoffRun = state.data.runs.find((one) => one.id === "handoff-run")!;
+        yield* Queue.offer(started.events, runUpdated(handoffRun));
+        yield* turns;
+      });
+      return {
+        ...started,
+        state,
+        queueGate,
+        starts,
+        heldAfterWrite,
+        continuationHeld,
+        handoffRunStarts,
+      };
+    });
+
+  it.effect("a wake in the settle or after the notes turn waits for the size handoff", () =>
+    Effect.gen(function* () {
+      // The `agent` source: the old session writes its notes in a turn of its own first.
+      const {
+        state,
+        queueGate,
+        starts,
+        heldAfterWrite,
+        continuationHeld,
+        sent,
+        events,
+        handoffRunStarts,
+      } = yield* gated({ settings: on });
+      // The orchestrator asks at the turn's end, before the service hears of it: the handoff is due.
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+      yield* Queue.offer(events, runUpdated(ended));
+      yield* pass(HANDOFF_SETTLE_MS / 2);
+      // Inside the settle the child result lands: it queues behind the ended turn and waits.
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+      const queuedChild = run({
+        id: RunId.make("child-run"),
+        ordinal: 2,
+        userMessageId: MessageId.make(childResult),
+        status: "queued",
+        startedAt: null,
+        completedAt: null,
+      });
+      state.data = { ...state.data, runs: [...state.data.runs, queuedChild] };
+      yield* Queue.offer(events, runUpdated(queuedChild));
+      expect(sent).toEqual([]);
+      yield* pass(HANDOFF_SETTLE_MS);
+      // Sent (as one that alerts: the relay shows the queued result as more to come).
+      expect(messages(sent).map((message) => message.messageId)).toEqual([
+        `${handoffMessageId}${HANDOFF_LOUD_SUFFIX}`,
+      ]);
+      // Right after the notes turn ended it waited too; a restart's continuation of that turn did not.
+      expect(heldAfterWrite).toEqual([true]);
+      expect(continuationHeld).toEqual([false]);
+      // The handoff's own send is never held; what waits starts only once its run has started.
+      expect(yield* ask(queueGate, handoffMessageId, ended)).toBe(false);
+      expect(starts).toEqual([]);
+      yield* handoffRunStarts;
+      expect(queueGate.isHeld(threadId)).toBe(false);
+      expect(starts).toEqual([threadId]);
+    }),
+  );
+
+  it.effect("a handoff refused for good lets the queue go", () =>
+    Effect.gen(function* () {
+      const { queueGate, starts, sent, events } = yield* gated({
+        session: { busy: false, ended: 0, stuck: true },
+      });
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+      yield* Queue.offer(events, runUpdated(ended));
+      yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+      expect(queueGate.isHeld(threadId)).toBe(true);
+      yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
+      expect(sent).toEqual([]);
+      expect(queueGate.isHeld(threadId)).toBe(false);
+      expect(starts).toEqual([threadId]);
+      // Once let go, the same ended run is not decided again: the queue goes on.
+      expect(yield* ask(queueGate, childResult, ended)).toBe(false);
+    }),
+  );
+
+  it.effect("after a restart (no hold kept) the first ask decides again and hands off", () =>
+    Effect.gen(function* () {
+      // A new server: the gate and the service start empty, and no run's end is heard again.
+      const { queueGate, starts, sent, handoffRunStarts } = yield* gated();
+      expect(queueGate.isHeld(threadId)).toBe(false);
+      // Recovery resumes the queue: its first ask decides and arms the handoff, with no event.
+      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+      yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+      expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      yield* handoffRunStarts;
+      expect(starts).toEqual([threadId]);
+    }),
   );
 });

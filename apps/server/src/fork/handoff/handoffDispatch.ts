@@ -24,6 +24,7 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import { queuedRunsInDeliveryOrder } from "../../orchestration-v2/QueuedRunOrder.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
+import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { admitSend, leaveLine, reasonHere } from "../agentSlotRoutes.ts";
 import { handoffWriteStopped, handoffWriteTakenBack } from "./handoffAgent.ts";
 import type { HandoffBlocker } from "./handoffDecision.ts";
@@ -589,6 +590,12 @@ const dropTakenBack = Effect.fn("HandoffDispatch.dropTakenBack")(function* (
   return "dropped" as const;
 });
 
+/** Whether a due handoff holds the thread's queue (threadQueueGate.ts): what queued waits behind it. */
+const queueHeld = (threadId: ThreadId) =>
+  Effect.map(Effect.serviceOption(ThreadQueueGate.ThreadQueueGate), (queueGate) =>
+    Option.isSome(queueGate) ? queueGate.value.isHeld(threadId) : false,
+  );
+
 const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, R = never>(
   command: HandoffSend<E, R>,
   holds?: (blocker: HandoffBlocker) => boolean,
@@ -609,8 +616,10 @@ const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, 
       ? undefined
       : handoffBehindWrite(command.threadId, read.runs, handoff.runId);
   if (queued !== undefined) return yield* fillQueued(command, read, queued, holds, endWork);
-  // The retry starts at once, before the messages that wait behind the failed first send.
-  const records = handoff?.retry === true ? withoutQueued(read) : read;
+  // The retry starts at once, before the messages that wait behind the failed first send; so does
+  // a handoff that holds the queue, before what queued since its source run ended.
+  const records =
+    handoff?.retry === true || (yield* queueHeld(command.threadId)) ? withoutQueued(read) : read;
   const isThisSend = (run: OrchestrationV2Run) =>
     sameHandoffMessage(command.threadId, command.messageId, run.userMessageId);
   if (handoffDispatchDropped(command, records, holds)) {
@@ -821,9 +830,11 @@ const checkQueued = Effect.fn("HandoffDispatch.checkQueued")(function* (
     (run) => run.status === "queued" && run.userMessageId === command.messageId,
   );
   if (queued === undefined) return { type: "notQueued" } satisfies QueuedCheck;
-  // The projection keeps a source run awaiting its capture `completed`: it is not counted.
+  // The projection keeps a source run awaiting its capture `completed`: it is not counted. While the
+  // handoff holds the queue, what queued waits behind it: only a run under way counts.
+  const held = yield* queueHeld(command.threadId);
   const others = runs.filter(
-    (run) => run.id !== queued.id && (run.status === "queued" || isActiveRun(run)),
+    (run) => run.id !== queued.id && ((!held && run.status === "queued") || isActiveRun(run)),
   );
   return (
     others.length === 0 ? { type: "captureOnly", queued } : { type: "ahead", queued, others }
