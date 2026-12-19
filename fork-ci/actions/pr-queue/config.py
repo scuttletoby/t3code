@@ -31,7 +31,7 @@ class Config:
     ready_command: str
     push_command: str
     lens_format_doc: str
-    head_check: str
+    head_check: str = None        # optional: without it there is no head gate (README.md, "Config")
     wait_seconds: int = 60
     poll_seconds: int = 5
     list_limit: int = 50
@@ -107,8 +107,8 @@ KEYS = {
     'ready_command': (True, lambda v: _text(v) and '{pr}' in v, 'the re-arm command with {pr} for the PR number'),
     'push_command': (True, _text, 'the command that pushes a fixed branch'),
     'lens_format_doc': (True, _text, 'where the project documents its lens comments'),
-    'head_check': (True, _text, 'the required check that fails a head no lens read (without one, a push to an armed '
-                   'PR that is already up to date merges unread)'),
+    'head_check': (False, _text, 'the required check that fails a head no lens read (without one there is no head '
+                   'gate: a push to an armed PR that is already up to date merges unread)'),
     'wait_seconds': (False, _int(5, 600), 'whole seconds, 5-600'),
     'poll_seconds': (False, _int(1, 60), 'whole seconds, 1-60'),
     'list_limit': (False, _int(1, 100), 'how many open PRs the queue reads, 1-100'),
@@ -161,9 +161,11 @@ def parse(text, where='config'):
                 continue
             if not good:
                 problems.append(f'{key} is {json.dumps(raw[key])[:80]}: must be {what}')
-    if not problems and raw['head_check'] not in raw['required_checks']:
+    if not problems and 'head_check' in raw and raw['head_check'] not in raw['required_checks']:
         problems.append(f'head_check {raw["head_check"]!r} is not one of required_checks')
-    if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw['head_check']}):
+    if not problems and 'head_check_app' in raw and 'head_check' not in raw:
+        problems.append('head_check_app without head_check: there is no check for the App to post')
+    if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw.get('head_check')}):
         problems.append('label_run_checks names a check that is not one of required_checks, or head_check')
     if not problems and raw.get('poll_seconds', 5) > raw.get('wait_seconds', 60):
         problems.append('poll_seconds is longer than wait_seconds')
