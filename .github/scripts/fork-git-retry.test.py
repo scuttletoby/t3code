@@ -106,8 +106,8 @@ class Copies(unittest.TestCase):
                 n += 1
                 with self.subTest(label):
                     self.assertEqual(copy, FUNCTION, f"{label}: git_retry differs from fork-git-retry.sh")
-        # The shared checkout (17 jobs), the secret scan's step and its script, check_record's lookup.
-        self.assertEqual(n, 20)
+        # The shared checkout (19 jobs), the secret scan's step and its script, check_record's lookup.
+        self.assertEqual(n, 22)
 
     def test_every_caller_has_it(self):
         for _, label, text in run_texts():
