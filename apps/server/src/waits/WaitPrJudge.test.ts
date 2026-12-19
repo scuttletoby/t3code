@@ -476,10 +476,9 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         const service = yield* makeService(filePath, yield* makePrJudge());
 
         // Without a repository, or naming one no project of T3 has as its remote, the host is
-        // unknown. The refusal never says "pass url" or "pass host" (fields link_pull_request
-        // has, wait_for not), and says what to do instead.
+        // unknown. The refusal points to pr.url, never to "pass host" (a field wait_for has not).
         for (const [input, words] of [
-          [prWait({ number: 7 }), "Name its repository (owner/repo)"],
+          [prWait({ number: 7 }), "Name the pull request by its URL (pr.url)"],
           [
             prWait({ number: 7, repository: "other/gadgets" }),
             "no project in T3 has other/gadgets as its remote",
@@ -536,6 +535,45 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         host.prs.set("acme/widgets#7", { state: "merged", headSha: HEAD_A });
         yield* TestClock.adjust(SWEEP);
         assert.deepStrictEqual(yield* service.judgeDue(), { judged: 1, ended: 1 });
+        assert.strictEqual((yield* storedWaits(filePath))[0]?.result?.outcome, "merged");
+      }).pipe(Effect.provide(Layer.merge(host.layer, ServerSettingsService.layerTest(ON))));
+    },
+  );
+
+  it.effect(
+    "a project without a remote waits on a pull request named by its URL, also after a restart",
+    () => {
+      const host = fakeHost();
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        // No project of T3 has other/gadgets as its remote: only the URL gives the host.
+        host.prs.set("other/gadgets#9", { state: "open", headSha: HEAD_A });
+        const filePath = yield* storePath;
+        const before = yield* makeService(filePath, yield* makePrJudge());
+        const url = "https://github.com/Other/Gadgets/pull/9";
+        const mismatch = yield* refusal(before, prWait({ url, number: 8 }), BARE_PROJECT);
+        assert.strictEqual(mismatch.code, "invalid");
+        assert.include(mismatch.message, "names #9, not #8");
+        const made = yield* register(before, prWait({ url, until: "merged" }), BARE_PROJECT);
+        if (made.state !== "waiting")
+          return assert.fail(`expected a waiting wait, got ${made.state}`);
+        assert.deepStrictEqual(host.reads, ["detail github.com other/gadgets#9 stale:false"]);
+        const [stored] = yield* storedWaits(filePath);
+        assert.deepStrictEqual(stored?.spec, {
+          number: 9,
+          repository: "other/gadgets",
+          host: "github.com",
+          until: "merged",
+        });
+        // The same URL again is the same wait.
+        const again = yield* register(before, prWait({ url, until: "merged" }), BARE_PROJECT);
+        assert.deepStrictEqual(again, { ...made, deduped: true });
+
+        // Restart: the stored host is read again, still with no remote anywhere.
+        const after = yield* makeService(filePath, yield* makePrJudge());
+        host.prs.set("other/gadgets#9", { state: "merged", headSha: HEAD_A });
+        yield* TestClock.adjust(SWEEP);
+        assert.deepStrictEqual(yield* after.judgeDue(), { judged: 1, ended: 1 });
         assert.strictEqual((yield* storedWaits(filePath))[0]?.result?.outcome, "merged");
       }).pipe(Effect.provide(Layer.merge(host.layer, ServerSettingsService.layerTest(ON))));
     },
