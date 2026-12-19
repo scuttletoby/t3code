@@ -263,12 +263,12 @@ const sessionBackgroundWork = (records: Omit<HandoffRecords, "providerTurns">) =
     activeProviderThreadId: records.thread.activeProviderThreadId,
   });
 
-/** A command or monitor, as often a dev server as a wait: a size handoff past the line waits this long. */
+/** A command or monitor, as often a dev server as a wait: a due size handoff waits this long. */
 export const HANDOFF_COMMAND_WAIT_MS = 10 * 60_000;
 /** Work that ends by itself: an agent, or a command the agent said it waits for. */
 export const HANDOFF_AGENT_WAIT_MS = 30 * 60_000;
 
-/** The session's background work, each with how long a size handoff past the hard line waits for it. */
+/** The session's background work, each with how long a due size handoff waits for it. */
 export const backgroundWaits = (records: Omit<HandoffRecords, "providerTurns">) =>
   sessionBackgroundWork(records).map((task) => ({
     taskId: task.taskId,
