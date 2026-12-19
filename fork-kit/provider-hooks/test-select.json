@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/provider-hooks/tests/provider_hooks.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/provider-hooks/**",
+      "reads": ["fork-kit/provider-hooks/**"],
+      "why": "its own folder only: the test runs the tool on a stand-in root in a temporary folder"
+    }
+  ]
+}
