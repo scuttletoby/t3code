@@ -270,6 +270,68 @@ def vp_cmd(top):
                   (f'run `{shown(inst)} install` there' if inst else NO_INSTALLER))
 
 
+# The vp a project checks with (#2175): CI runs the checkout's package.json `check` script, so fork-precheck's fmt and
+# lint run its `vp check` the same way: with the words before it. In the fork that is `effect-tsgo vp check`, because
+# only the Effect build of Oxlint knows the lint config's `effecttsgo` plugin; a plain `vp lint` fails there before it
+# lints a file. Like a package script, the first word comes from the checkout's node_modules/.bin, else PATH.
+LAUNCHER_WORD = re.compile(r'[A-Za-z0-9@][A-Za-z0-9@._/+:-]*')
+
+
+def check_launcher(top):
+    """The words before `vp check` in the checkout's package.json `check` script ([] for none, no script, or a
+    script with no `vp check`), or (None, why) when they are not plain words fork-precheck can run."""
+    try:
+        with open(os.path.join(top, 'package.json'), encoding='utf-8-sig') as f:
+            pkg = json.load(f)
+    except (OSError, ValueError):
+        return [], None
+    scripts = pkg.get('scripts') if isinstance(pkg, dict) else None
+    script = scripts.get('check') if isinstance(scripts, dict) else None
+    if not isinstance(script, str):
+        return [], None
+    # sh's rules: a line break ends a command, and `#` starts a comment only as a word's first character
+    lex = shlex.shlex(script.replace('\n', ';'), posix=True, punctuation_chars=True)
+    lex.whitespace_split, lex.commenters = True, ''
+    try:
+        words = list(lex)
+    except ValueError:
+        return None, f"package.json's check script cannot be read as a command: {script[:200]}"
+    segment, comment = [], False
+    for w in words + [';']:
+        comment = comment or w.startswith('#')     # a comment runs to the line's end (a `;` here)
+        if w and all(c in '();<>|&' for c in w):     # a command ends: look at it
+            comment = False
+            for i in range(len(segment) - 1):
+                if segment[i:i + 2] == ['vp', 'check']:
+                    launcher = segment[:i]
+                    if all(LAUNCHER_WORD.fullmatch(x) for x in launcher):
+                        return launcher, None
+                    return None, (f"package.json's check script runs `{shlex.join(segment[:i + 2])}`: fork-precheck "
+                                  'runs only plain words before `vp check`')
+            segment = []
+        elif not comment:
+            segment.append(w)
+    return [], None
+
+
+def check_vp_cmd(top, vp, why):
+    """The vp fmt and lint run with: the `check` script's launcher (its first word from node_modules/.bin, else
+    PATH) followed by `vp`, else vp_cmd's answer (vp, why)."""
+    launcher, problem = check_launcher(top)
+    if launcher is None:
+        return None, problem
+    if not launcher:
+        return vp, why
+    own = os.path.join(top, 'node_modules', '.bin', launcher[0])
+    first = own if os.path.isfile(own) and os.access(own, os.X_OK) else shutil.which(launcher[0])
+    if first:
+        return [first, *launcher[1:], 'vp'], None
+    inst = installer()
+    return None, (f"{launcher[0]} (package.json's check script runs `{shlex.join(launcher)} vp check`) is not "
+                  f'installed in {top}/node_modules/.bin or on PATH: ' +
+                  (f'run `{shown(inst)} install` there' if inst else NO_INSTALLER))
+
+
 def shown(cmd):
     """A command as a person types it (corepack's without the env prefix)."""
     return ' '.join(cmd[2:] if cmd[:2] == COREPACK[:2] else cmd)
@@ -491,7 +553,8 @@ PRECHECK_USAGE = """usage: fork-precheck [--base REF] [--no-tests] [--no-fork-ch
 
 In a checkout: the files changed against REF (default the remote's default branch, fetched first; the base's commit
 and age are printed), from its merge-base: commits, staged, unstaged and new files; deleted ones skipped) are
-formatted (vp fmt), then linted (vp lint). Then the fork checks behind most "Fork checks" reds run as that workflow
+formatted (vp fmt), then linted (vp lint), with the vp of the checkout's package.json `check` script, which CI runs:
+the words before its `vp check` come first (`effect-tsgo vp lint` where it is `effect-tsgo vp check`). Then the fork checks behind most "Fork checks" reds run as that workflow
 runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the schema check, the upstream-files check
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
 check's lines are printed. Then the test files the change touches (changed test files, and each changed source file's
@@ -907,6 +970,7 @@ def precheck(argv):
         own = {}
     vp_proj = vp_project(top)
     vp, why = vp_cmd(top) if vp_proj else (None, None)
+    check_vp, check_why = check_vp_cmd(top, vp, why) if vp_proj and 'lint' not in own else (None, None)
     if 'lint' in own:
         done = [f'lint ({len(own["lint"])} project command(s))']
         if not own['lint']:
@@ -919,14 +983,14 @@ def precheck(argv):
     elif not vp_proj:
         done = ['no lint']
         _say(prog, f'note: no lint command configured (not a vp project; set precheck.lint in {PROJECT_INDEX})')
-    elif vp is None:
+    elif check_vp is None:
         done = ['fmt check, lint' if push else 'fmt, lint']
-        _say(prog, why, err=True)
-        failed.append('fmt and lint (no vp)')
+        _say(prog, check_why, err=True)
+        failed.append('fmt and lint (no vp)' if check_why == why else "fmt and lint (package.json's check script)")
     else:
         done = ['fmt check, lint' if push else 'fmt, lint']
-        fmt = vp + (['fmt', '--check'] if push else ['fmt'])
-        for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', vp + ['lint'])):
+        fmt = check_vp + (['fmt', '--check'] if push else ['fmt'])
+        for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', check_vp + ['lint'])):
             _say(prog, ' '.join(step))
             code, _, _ = _run(step + ['--no-error-on-unmatched-pattern'] + paths, cwd=top, capture=False)
             if code != 0:
