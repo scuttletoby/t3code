@@ -4,7 +4,8 @@ No ages: a ref goes as soon as nothing keeps it. Kept is the default branch, a p
 keeps, an open PR's head or base, a branch checked out in a live worktree, the branch of an active Actions run, a
 branch a live agent's task or a queued item names, a tag a GitHub Release uses (unless its family says
 "releases": "delete": then the Release goes with the tag), a tag in the newest N of its family, and a tag that a
-pinned file names by name or by sha (its own or its commit's). Pinned files are read from repositories, from files
+pinned file names by name, by sha (its own or its commit's) or by the sha256 of a file of its Release. Pinned
+files are read from repositories, from files
 on this machine and from commands (another machine's files over ssh): a repository one not read stops every
 delete, a machine one not read (or read only in part) stops every tag delete in the repositories it pins. A tag
 outside every configured family is never touched.
@@ -12,7 +13,8 @@ outside every configured family is never touched.
 Every ref is deleted only on the pass AFTER the one that planned it, at the same sha (so a dry run, or the first
 pass after an install, deletes nothing), only after its commits were fetched into a local archive repository, and
 only when a read right before the delete still sees the planned sha and no open PR. Each delete is one line in
-`<stateDir>/prune.jsonl` (sha and archive ref, so it can be pushed back).
+`<stateDir>/prune.jsonl` (append only, written before the delete: sha and archive ref, so it can be pushed back).
+At most maxPerPass (or --max) deletes go per repository and pass, each tag family's oldest first; the rest wait.
 
 Reads go through `CachedGet`: REST with ETags (a 304 costs no rate limit) and no GraphQL."""
 import base64, calendar, concurrent.futures, fnmatch, glob, json, os, re, signal, subprocess, time, urllib.parse
@@ -20,7 +22,7 @@ import base64, calendar, concurrent.futures, fnmatch, glob, json, os, re, signal
 from .gh import GhError
 
 ACTIVE_RUNS = ('in_progress', 'queued', 'waiting', 'requested', 'pending')
-CACHE_V = 'v3 '          # bump when a projection below changes: a 304 must never return an old shape
+CACHE_V = 'v4 '          # bump when a projection below changes: a 304 must never return an old shape
 MAX_PAGES = 30
 MAX_PIN_FILES = 500
 MAX_BLOB = 1_000_000
@@ -258,16 +260,27 @@ def read_repo(cg, repo, rp):
            'prRepos': pr_repos}
     if rp['tags']:
         out['tags'] = cg.get(f'repos/{repo}/git/matching-refs/tags/', lambda d: _refs(d, 'refs/tags/'))
-        out['released'] = set(releases(cg, repo))
+        out['files'] = {}
+        out['released'] = set(releases(cg, repo, out['files']))
     return out
 
 
-def releases(cg, repo):
-    """{tag name: [release id, ...]} of every Release, drafts too (one projection: CachedGet keys by path)."""
+def releases(cg, repo, files=None):
+    """{tag name: [release id, ...]} of every Release, drafts too (one projection: CachedGet keys by path). files
+    (a dict) gets {tag name: [each file's sha256, or None where GitHub gave none]}."""
     out = {}
-    for tag, rid in cg.pages(f'repos/{repo}/releases', lambda d: [[x['tag_name'], x['id']] for x in d]):
+    for tag, rid, digests in cg.pages(f'repos/{repo}/releases', lambda d: [[x['tag_name'], x['id'], [
+            _sha256(a.get('digest')) for a in x.get('assets') or []]] for x in d]):
         out.setdefault(tag, []).append(rid)
+        if files is not None:
+            files.setdefault(tag, []).extend(digests)
     return out
+
+
+def _sha256(digest):
+    """The hex of a Release file's "sha256:<hex>" digest, or None."""
+    m = re.fullmatch(r'sha256:([0-9a-f]{64})', (digest or '').lower())
+    return m.group(1) if m else None
 
 
 def open_elsewhere(cg, owner, pr_repos, branch, get=None):
@@ -801,6 +814,7 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
             fam.setdefault((i, key), []).append((name, sha, typ))
     out, kept = [], {}
     for (i, key), tags in fam.items():
+        gone = []                 # this family's deletes, newest first: they go out oldest first (see run_pass)
         f = rp['tags'][i]
         label = f'{key}/ in {f["match"]}' if key else f['match']
         vers = {t[0]: _version(t[0]) for t in tags}
@@ -851,11 +865,17 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
                 except (GhError, ValueError, TypeError) as e:     # its commit not known: a sha pin could hold it
                     kept[name] = f'commit not read ({e})'
                     continue
+                files = (seen.get('files') or {}).get(name) or []
                 if sha_named(pins, sha) or sha_named(pins, commit):
                     kept[name] = 'its sha is in a pinned file'
+                elif any(x and sha_named(pins, x) for x in files):
+                    kept[name] = "a file of its GitHub Release is in a pinned file (by sha256)"
+                elif released and not all(files):      # a file pin (what runs where) could hold it: not known
+                    kept[name] = 'a file of its GitHub Release has no sha256'
                 else:
-                    out.append((name, sha, f'older than the newest {f["keep"]} of {label}, not pinned' + (
+                    gone.append((name, sha, f'older than the newest {f["keep"]} of {label}, not pinned' + (
                         ', its GitHub Release goes too' if released else ', no release')))
+        out += reversed(gone)
     return out, kept
 
 
@@ -1032,9 +1052,12 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 held['failed'].pop(ref)
         if not write or not ready:
             continue
-        if len(ready) > limit:
-            s['errors'].append(f'bulk guard: {len(ready)} deletes ready, more than {limit}; none done')
-            continue
+        if len(ready) > limit:            # a backlog goes N per pass, each family's oldest first; the rest stay
+            s['skipped'] += [{'ref': f'{k}/{n}', 'why': f'more than {limit} ready: a later pass'}   # planned
+                             for k, n, _s, _w in ready[limit:]]
+            ready = ready[:limit]
+            if not ready:
+                continue
         try:
             arch = archive_fn(p['archiveDir'], repo, rp.get('archiveSeed'), [(k, n, sha) for k, n, sha, _w in ready],
                               p.get('gitUrl', 'https://github.com/{repo}.git').format(repo=repo))

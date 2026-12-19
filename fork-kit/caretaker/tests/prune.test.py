@@ -36,6 +36,7 @@ class Hub:
                      'v4': (sha('t4'), 'commit'), 'v5': (sha('t5'), 'commit'), 'odd-tag': (sha('odd'), 'commit')}
         self.dates = {sha('t1'): 1, sha('t2'): 2, sha('t3'): 3, sha('t4'): 4, sha('t5'): 5, sha('t0'): 0}
         self.released = ['v1']
+        self.assets = {}                    # tag: its Release's file digests ('sha256:<hex>' or None)
         self.prs = [  # n, head, sha, state, merged, base
             (1, 'merged', sha('m'), 'closed', True, 'main'), (2, 'closed', sha('c'), 'closed', False, 'main'),
             (3, 'open-head', sha('oh'), 'open', False, 'stack-base'), (4, 'stack-base', sha('sb'), 'open', False, 'main')]
@@ -68,7 +69,8 @@ class Hub:
         if base == f'repos/{REPO}/branches':
             return [{'name': 'protected-x'}] if page == 1 else []
         if base == f'repos/{REPO}/releases':
-            return [{'tag_name': t, 'id': rid(t)} for t in self.released] if page == 1 else []
+            return [{'tag_name': t, 'id': rid(t), 'assets': [{'name': 'a.jar', 'digest': d} for d in self.assets.get(
+                t, [])]} for t in self.released] if page == 1 else []
         if base == f'repos/{REPO}/actions/runs':
             return {'workflow_runs': [{'head_branch': b} for b in self.runs] if args['status'] == 'in_progress'
                     and page == 1 else []}
@@ -347,12 +349,25 @@ class Prune(unittest.TestCase):
             c = config(self.sd, worktrees=[{'name': '../x', 'report': True}])
             prune.check_config(c, c['repos'])
 
-    def test_dry_run_archive_and_bulk_guard(self):
+    def test_backlog_goes_n_per_pass_oldest_first(self):
+        self.hub.released = []                      # v1 and v2 (older than the newest 2; v3 is pinned) go too
+        self.run_pass()
+        # five ready, two per pass: the rest wait, still planned at their sha, and go in the next passes (a tag
+        # family oldest first); no pass refuses the backlog
+        s = self.run_pass(max_n=2)
+        self.assertEqual(self.hub.deletes, ['heads/closed', 'heads/lonely'])
+        self.assertEqual([x['ref'] for x in s['skipped'] if 'a later pass' in x['why']],
+                         ['heads/merged', 'tags/v1', 'tags/v2'])
+        self.assertEqual(s['errors'], [])
+        self.run_pass(max_n=2)
+        self.assertEqual(self.hub.deletes[2:], ['heads/merged', 'tags/v1'])
+        self.run_pass(max_n=2)
+        self.assertEqual(self.hub.deletes[4:], ['tags/v2'])
+        self.assertEqual(self.run_pass(max_n=2)['skipped'], [])
+
+    def test_dry_run_and_archive(self):
         self.run_pass(write=False)                                   # a dry run plans (arms) and writes nothing
         self.assertEqual(self.hub.deletes, [])
-        s = self.run_pass(max_n=3)
-        self.assertEqual(self.hub.deletes, [], 'four ready, more than the bulk guard allows: none')
-        self.assertTrue(any('bulk guard' in e for e in s['errors']))
         s = self.run_pass(archive_fn=lambda *a: {})
         self.assertEqual(self.hub.deletes, [])
         self.assertEqual({x['why'] for x in s['skipped']}, {'not in the archive'})
@@ -465,6 +480,18 @@ class Prune(unittest.TestCase):
         self.assertEqual([x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')], ['tags/v1'])
         self.assertIn('Release goes too', s['planned'][-1]['why'])
         self.assertEqual(self.run_pass(cfg=cfg(here, releases='keep'))['kept']['tag v1'], 'GitHub Release')
+        # a file of its Release runs somewhere (its sha256 is in pinned text): kept; a file without a sha256 could
+        # be the one that runs: kept; a Release whose files run nowhere still goes
+        with open(os.path.join(self.sd, 'live.txt'), 'w') as f:
+            f.write('node-a plugins/a.jar ' + 'ab' * 32 + '\n')
+        live = {'name': 'live jars', 'globs': [os.path.join(self.sd, 'live.txt')]}
+        self.hub.assets['v1'] = ['sha256:' + 'cd' * 32]
+        self.assertIn('tags/v1', [x['ref'] for x in self.run_pass(cfg=cfg(here, live))['planned']])
+        for digests, why in ((['sha256:' + 'cd' * 32, 'sha256:' + 'AB' * 32], 'is in a pinned file (by sha256)'),
+                             (['sha256:' + 'cd' * 32, None], 'has no sha256')):
+            self.hub.assets['v1'] = digests
+            self.assertIn(why, self.run_pass(cfg=cfg(here, live))['kept']['tag v1'])
+        self.hub.assets = {}
         # a required machine source not read, or read only in part: no tag of the repositories it pins goes
         # (branches still do). Matches nothing, one of its globs matches nothing, a "globs" match is a folder (only
         # its name would be read), a file older than maxAgeHours, its command fails
