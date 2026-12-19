@@ -6568,10 +6568,10 @@ def checks_daily_problems(wf, daily):
     needs = alert.get("needs") or []
     if caller not in ([needs] if isinstance(needs, str) else needs):
         problems.append(f"{DAILY_FILE}/alert: does not need {caller} (a finding would open no issue)")
-    for want, results in (("failure", {"tests": "success", "release": "success", caller: "failure"}),
-                          ("cancelled", {"tests": "success", "release": "success", caller: "cancelled"}),
-                          ("failure", {"tests": "failure", "release": "skipped", caller: "success"}),
-                          ("success", {"tests": "success", "release": "success", caller: "success"})):
+    for want, results in (("failure", {"tests": "success", caller: "failure"}),
+                          ("cancelled", {"tests": "success", caller: "cancelled"}),
+                          ("failure", {"tests": "failure", caller: "success"}),
+                          ("success", {"tests": "success", caller: "success"})):
         got = daily_alert_result(alert, results)
         if got != want:
             problems.append(f"{DAILY_FILE}/alert: RESULT is {got!r}, not {want!r}, for {results}")
@@ -6613,10 +6613,9 @@ for label, mutate in {
               "&& github.event.action != 'edited' }}"),
     "Fork tests daily without its fork_checks job": lambda wf, d: d["jobs"].pop("fork_checks"),
     "the daily alert not needing fork_checks": lambda wf, d: d["jobs"]["alert"].__setitem__(
-        "needs", ["tests", "release"]),
+        "needs", ["seen", "tests"]),
     "the daily alert's result without fork_checks": lambda wf, d: [
-        st["env"].__setitem__("RESULT", "${{ needs.tests.result == 'success' && needs.release.result || "
-                                        "needs.tests.result }}")
+        st["env"].__setitem__("RESULT", "${{ needs.tests.result }}")
         for st in d["jobs"]["alert"]["steps"] if "RESULT" in (st.get("env") or {})],
 }.items():
     wf, daily_wf = copy.deepcopy(real.get(CHECKS_FILE, {})), copy.deepcopy(real.get(DAILY_FILE, {}))
