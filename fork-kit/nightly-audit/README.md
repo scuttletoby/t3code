@@ -11,9 +11,11 @@ Per project, once a night, inside the project's window (UTC, from its config):
 1. **Target**: the head of the project's branch at the start of the night. Everything below is about that one commit.
 2. **Full suites**: the project's suite workflows on the target, only when the target is not the last passed commit.
    A run that already tests the target (the project's own scheduled nightly, a push run) is used instead of a new
-   one. A suite without `{sha}` in its inputs tests the branch head its run gets, which may be newer than the target:
-   that head is the one that passed, or the one the red brief names. A stopped (cancelled) run is started again, up to
-   `maxAttempts`; it never counts as a pass. A red suite queues one fix writer (`na-red-<project>-<sha12>`).
+   one. A stopped (cancelled) run is started again, up to `maxAttempts`; it never counts as a pass. A suite without
+   `{sha}` in its inputs tests the branch head its run gets, which may be newer than the target: that head is the
+   one that passed, or the one the red brief names. A red suite queues one fix writer (`na-red-<project>-<sha12>` of
+   the commit it tested); when the suite's own alert opened an issue (`alertIssue`), the writer fixes through that
+   issue.
 3. **Review lenses**: over every first-parent commit since the last audited commit, one unit per merged pull request
    (`(#N)` or `Merge pull request #N`). Units whose files are all in `ignorePaths` are skipped. One lens group per
    unit while that stays within `maxGroups` (default 10). Past that, the units of one area (`areas`, else the folder
@@ -73,18 +75,19 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
 
 Read at the target commit; no file means the project is off. See [project.example.json](project.example.json).
 
-| Key                                                                                 | Meaning                                                                                                   |
-| ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `version`                                                                           | `1`                                                                                                       |
-| `window`                                                                            | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done          |
-| `suites`                                                                            | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` pins the target (step 2) |
-| `deployed`                                                                          | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                      |
-| `criticalFrom`                                                                      | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                 |
-| `criticalPaths`, `ignorePaths`                                                      | globs in the gate's dialect (`**` whole segments, `*` within one)                                         |
-| `areas`, `areaDepth`                                                                | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                  |
-| `lensPrompt`                                                                        | a path in the project the lenses also apply                                                               |
-| `lens`, `writer`                                                                    | `{"priority": n}`; writer also `capacityMb`                                                               |
-| `baselineSince`, `baselineDays`, `maxGroups`, `groupLines`, `maxAttempts`, `branch` | see above                                                                                                 |
+| Key                                                                                 | Meaning                                                                                                    |
+| ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `version`                                                                           | `1`                                                                                                        |
+| `window`                                                                            | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done           |
+| `suites`                                                                            | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` in an input is the target |
+| `suites[].alertIssue`                                                               | the exact title of the issue the suite's own workflow opens on a red run (by GitHub Actions)               |
+| `deployed`                                                                          | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                       |
+| `criticalFrom`                                                                      | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                  |
+| `criticalPaths`, `ignorePaths`                                                      | globs in the gate's dialect (`**` whole segments, `*` within one)                                          |
+| `areas`, `areaDepth`                                                                | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                   |
+| `lensPrompt`                                                                        | a path in the project the lenses also apply                                                                |
+| `lens`, `writer`                                                                    | `{"priority": n}`; writer also `capacityMb`                                                                |
+| `baselineSince`, `baselineDays`, `maxGroups`, `groupLines`, `maxAttempts`, `branch` | see above                                                                                                  |
 
 ## Host config: `~/.config/nightly-audit/config.json`
 

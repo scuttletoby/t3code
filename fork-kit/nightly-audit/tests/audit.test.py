@@ -8,6 +8,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(KIT))
 
 
 def load(name, file):
@@ -75,9 +76,9 @@ class FakeGitHub:
             got = self.config if '/'.join(parts[1:]) == '.github/nightly-audit.json' else self.files.get('/'.join(parts[1:]))
             return None if got is None else {'content': base64.b64encode(json.dumps(got).encode()).decode()}
         if parts == ['issues'] and method == 'GET':
-            want = q.get('state', 'open')
+            want, creator = q.get('state', 'open'), q.get('creator', '').replace('%5B', '[').replace('%5D', ']')
             return [dict(i) for i in reversed(self.issues) if q.get('labels', '') in i['labels'] or not q.get('labels')
-                    if want == 'all' or i['state'] == want]
+                    if want == 'all' or i['state'] == want if not creator or i.get('user', {}).get('login') == creator]
         if parts == ['issues']:
             i = dict(body, number=len(self.issues) + 1, state='open')
             self.issues.append(i)
@@ -243,7 +244,85 @@ class Night(unittest.TestCase):
         self.assertIn(f'na-red-demo-{head[:12]}', self.queued())
 
     def unpinned(self):
-        self.gh.config['suites'] = [{'workflow': 'ci.yml'}]     # no {sha}: the run tests the branch head it gets
+        """The suite as the fork runs it: no inputs, so a run tests the branch head it starts on; its own alert opens an
+        issue on a red run."""
+        self.gh.config['suites'] = [{'workflow': 'ci.yml', 'alertIssue': 'CI daily failed'}]
+
+    def alert_issue(self):
+        self.gh.issues.append({'number': len(self.gh.issues) + 1, 'title': 'CI daily failed', 'labels': [], 'body': '',
+                               'state': 'open', 'user': {'login': 'github-actions[bot]'}})
+        return len(self.gh.issues)
+
+    def brief(self, wid):
+        with open(os.path.join(self.queue, wid + '.json')) as f:
+            with open(json.load(f)['brief']) as g:
+                return g.read()
+
+    def test_an_unpinned_suite_uses_the_targets_own_run_and_never_a_cancelled_one(self):
+        for conclusion in ('success', 'failure', 'cancelled'):
+            with self.subTest(conclusion):
+                self.setUp()
+                self.unpinned()
+                head = self.commit('app/a.py', 'Add app (#1)')
+                self.gh.run_for('ci.yml', head, conclusion, event='schedule')     # the suite's own nightly
+                issue = self.alert_issue() if conclusion == 'failure' else None
+                self.tick()
+                self.report('na-demo-20261219-pr1-a')
+                self.tick('2026-12-19T01:15:00Z')
+                dispatched = [r for r in self.gh.runs if 'inputs' in r]
+                st = self.state()
+                if conclusion == 'cancelled':
+                    self.assertEqual([r['inputs'] for r in dispatched], [{}], 'a cancelled run is no result: start one')
+                    continue
+                self.assertEqual(dispatched, [], 'a run of the target already: nothing is started')
+                self.assertEqual(st['markers']['lastPassed'], head if conclusion == 'success' else None)
+                if conclusion == 'failure':
+                    brief = self.brief(f'na-red-demo-{head[:12]}')
+                    self.assertIn(f'issue #{issue}', brief)
+                    self.assertIn(f'Fixes #{issue}', brief)
+
+    def test_an_unpinned_suite_started_after_main_moved_counts_for_the_commit_it_tested(self):
+        for conclusion in ('success', 'failure'):
+            with self.subTest(conclusion):
+                self.setUp()
+                self.unpinned()
+                target = self.commit('app/a.py', 'Add app (#1)')
+                self.tick()
+                self.report('na-demo-20261219-pr1-a')
+                later = self.commit('app/b.py', 'More (#2)')        # main moves; the first run is cancelled
+                self.gh.finish_runs('cancelled')
+                self.tick('2026-12-19T01:15:00Z')                  # started again: it tests main's new head
+                self.assertEqual([r['head_sha'] for r in self.gh.runs], [target, later])
+                self.gh.finish_runs(conclusion)
+                self.tick('2026-12-19T01:25:00Z')
+                st = self.state()
+                self.assertEqual(st['markers']['lastAudited'], target)
+                if conclusion == 'success':
+                    self.assertEqual(st['markers']['lastPassed'], later)
+                    continue
+                self.assertEqual(self.queued(), ['na-demo-20261219-pr1-a', f'na-red-demo-{later[:12]}'])
+                brief = self.brief(f'na-red-demo-{later[:12]}')
+                self.assertIn(f'failed on {later} (night target {target}', brief)
+                self.assertIn(f'in {later[:12]} on `main`', brief)
+                self.assertNotIn(f'in {target[:12]}', brief)
+
+    def test_the_projects_own_config_loads(self):
+        def read(path):
+            with open(os.path.join(ROOT, path)) as f:
+                return f.read()
+        raw = json.loads(read('.github/nightly-audit.json'))
+        self.gh.config = raw
+        self.gh.files[raw['criticalFrom']] = json.loads(read(raw['criticalFrom']))
+        head = self.commit('app/a.py', 'Add app (#1)')
+        with open(self.host) as f:
+            app = na.Audit(json.load(f), self.gh)
+        cfg = app.project_config({'name': 'demo', 'repo': REPO}, head)
+        self.assertTrue(cfg['suites'] and cfg['rules'])
+        for s in cfg['suites']:
+            wf = read(os.path.join('.github', 'workflows', s['workflow']))
+            if s.get('alertIssue'):         # the title the suite's own alert opens its issue with
+                self.assertIn(f'--title "{s["alertIssue"]}"', wf)
+        read(os.path.join('.github', 'workflows', cfg['deployed']['workflow']))
 
     def test_an_unpinned_suite_reuses_a_run_of_the_target(self):
         self.unpinned()
@@ -269,9 +348,7 @@ class Night(unittest.TestCase):
         self.gh.runs[-1]['head_sha'] = newer
         self.gh.finish_runs('failure')
         self.tick('2026-12-20T01:15:00Z')
-        with open(os.path.join(self.queue, f'na-red-demo-{target[:12]}.json')) as f:
-            with open(json.load(f)['brief']) as b:
-                brief = b.read()
+        brief = self.brief(f'na-red-demo-{newer[:12]}')     # keyed on the commit the run tested
         self.assertIn(f'{old[:12]}..{newer[:12]}', brief)
         self.assertNotIn(f'..{target[:12]}', brief)
         # the next night passes on a run whose head is newer again: that head is the passed one
