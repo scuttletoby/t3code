@@ -2,8 +2,9 @@ name: test-select
 description: >-
   Which test files can this pull request's change reach? Works out every test file's inputs from the
   checkout each run (imports, paths it names, scripts it runs) and lists the tests a changed path reaches.
-  A push picks from the pushed range (the event's before .. HEAD). Anything unclear (a new branch, a force push), and
-  every run that is neither a pull request nor a push, means every test. Usage: README.md next to this file.
+  A push picks from the pushed range (the event's before, or the base input, .. HEAD). Anything unclear (a new
+  branch, a force push), and every run that is neither a pull request nor a push, means every test. Usage:
+  README.md next to this file.
 inputs:
   config:
     description: >-
@@ -11,6 +12,13 @@ inputs:
       test, tests that always run, declared test inputs, extra import folders. A change to it runs every test.
     required: false
     default: .github/test-select.json
+  base:
+    description: >-
+      A push only: pick from this commit instead of the event's before, e.g. the last commit whose tests passed (a
+      full SHA on HEAD's first-parent line; anything else runs every test). Empty: the event's before. A pull
+      request always picks from its merge base.
+    required: false
+    default: ""
 outputs:
   all:
     description: "'false' only when a pull request's or push's tests were picked; test != 'false' (empty means every test)."
@@ -34,14 +42,14 @@ runs:
     - name: Refuse a git config actions/checkout does not write (fork-ci git-clean)
       shell: bash
       run: exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require
-    # A push diffs from the event's `before`: fetch it when the checkout lacks it (a full checkout lacks only a commit
+    # A push diffs from the event's `before` (or the base input): fetch it when the checkout lacks it (a full checkout lacks only a commit
     # that is not HEAD's ancestor, a force push: test_select.py then runs every test; a shallow one is left as it is,
     # also every test). Never fails the step: an error or a refused fetch means every test, said by test_select.py.
     - name: Fetch the push's before commit when the checkout lacks it
       if: github.event_name == 'push'
       shell: bash
       env:
-        BEFORE: ${{ github.event.before }}
+        BEFORE: ${{ inputs.base || github.event.before }}
       run: |
         set -uo pipefail
         # git_retry from the helper in this action's own repository (the caller's pinned SHA, which every fork-ci
@@ -62,4 +70,5 @@ runs:
       env:
         CONFIG: ${{ inputs.config }}
         EVENT: ${{ github.event_name }}
-      run: python3 -I "$GITHUB_ACTION_PATH/test_select.py" --config "$CONFIG" --event "$EVENT"
+        BASE: ${{ inputs.base }}
+      run: python3 -I "$GITHUB_ACTION_PATH/test_select.py" --config "$CONFIG" --event "$EVENT" --base "$BASE"
