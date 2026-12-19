@@ -1,0 +1,87 @@
+<#
+.SYNOPSIS
+  clock kit, Windows host: keep this PC's clock synced by the Windows Time service (w32time) with real NTP peers
+  (fork-kit/clock/README.md, Install: Windows). Run in an elevated PowerShell (5.1 or later); safe to run again.
+
+.DESCRIPTION
+  w32time starts automatically (no trigger start, which leaves it stopped on a PC outside a domain), polls the
+  given peers every 1024 s (SpecialPollInterval; the 0x9 flag on each peer), and resyncs once now. A WSL2 or
+  Hyper-V guest takes its clock from this host, so this host must be right.
+
+.PARAMETER Peers
+  NTP peers with their w32time flags. Default: time.cloudflare.com,0x9 time.windows.com,0x9.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File set-w32time.ps1
+#>
+[CmdletBinding()]
+param(
+  [string[]]$Peers = @('time.cloudflare.com,0x9', 'time.windows.com,0x9')
+)
+$ErrorActionPreference = 'Stop'
+
+function Test-Elevated {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
+      [Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {
+    return $false     # not Windows, or no Windows identity: never elevated
+  }
+}
+
+function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
+  $out = & $Exe @Arguments 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    throw "$Exe $($Arguments -join ' ') failed (exit $LASTEXITCODE): $($out.Trim())"
+  }
+  return $out.Trim()
+}
+
+if (-not (Test-Elevated)) {
+  [Console]::Error.WriteLine('set-w32time: run this in an elevated PowerShell (Run as administrator); nothing changed')
+  exit 1
+}
+foreach ($peer in $Peers) {
+  if ($peer -notmatch '^[A-Za-z0-9.:-]+(,0x[0-9A-Fa-f]+)?$') {
+    [Console]::Error.WriteLine("set-w32time: '$peer' is not a peer (host,0x9); nothing changed")
+    exit 1
+  }
+}
+$peerList = $Peers -join ' '
+
+try {
+  # Automatic start, and no trigger start: with a trigger w32time starts only on domain join or network events and
+  # then stops again, so a home PC drifts
+  Invoke-Checked 'sc.exe' @('config', 'w32time', 'start=', 'auto') | Out-Null
+  Invoke-Checked 'sc.exe' @('triggerinfo', 'w32time', 'delete') | Out-Null
+  Write-Output 'w32time: start Automatic, trigger start removed'
+
+  $client = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient'
+  $config = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Config'
+  Set-ItemProperty -Path $client -Name 'SpecialPollInterval' -Value 1024 -Type DWord
+  Set-ItemProperty -Path $config -Name 'MinPollInterval' -Value 6 -Type DWord
+  Set-ItemProperty -Path $config -Name 'MaxPollInterval' -Value 10 -Type DWord
+  Write-Output 'w32time: SpecialPollInterval 1024 s, MinPollInterval 6, MaxPollInterval 10'
+
+  if ((Get-Service w32time).Status -ne 'Running') {
+    Start-Service w32time
+    Write-Output 'w32time: started'
+  }
+  Invoke-Checked 'w32tm' @('/config', "/manualpeerlist:$peerList", '/syncfromflags:manual', '/update') | Out-Null
+  Write-Output "w32time: peers $peerList (manual)"
+  Invoke-Checked 'w32tm' @('/config', '/update') | Out-Null
+  Invoke-Checked 'w32tm' @('/resync', '/force') | Out-Null
+  Write-Output 'w32time: resynced'
+} catch {
+  [Console]::Error.WriteLine("set-w32time: $($_.Exception.Message) (each step is safe to run again)")
+  exit 1
+}
+
+Write-Output ''
+Invoke-Checked 'w32tm' @('/query', '/status') | Write-Output
+$first = ($Peers[0] -split ',')[0]
+Write-Output ''
+Write-Output "Offset from ${first} (one sample; it should be well under 1 s):"
+& w32tm /stripchart "/computer:$first" /dataonly /samples:1 2>&1 | Write-Output
+exit 0

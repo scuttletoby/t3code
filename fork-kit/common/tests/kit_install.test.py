@@ -17,6 +17,7 @@ KITS = {
     'ci-lane': os.path.join(fx.FORK_KIT, 'ci-lane', 'sbin', 'ci-lane-install'),
     'claude-login': os.path.join(fx.FORK_KIT, 'claude-login', 'sbin', 'claude-login-install'),
     'cleaner': os.path.join(fx.FORK_KIT, 'cleaner', 'sbin', 'fork-cleaner-install'),
+    'clock': os.path.join(fx.FORK_KIT, 'clock', 'sbin', 'clock-install'),
     'gardener': os.path.join(fx.FORK_KIT, 'gardener', 'sbin', 'gardener-install'),
     'golive': os.path.join(fx.FORK_KIT, 'golive', 'sbin', 't3-golive-install'),
     'heartbeat': os.path.join(fx.FORK_KIT, 'heartbeat', 'sbin', 't3-heartbeat-install'),
@@ -640,6 +641,10 @@ class Cleaner(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'cleaner'), KITS['cleaner']
 
 
+class Clock(Contract, fx.FakeHost):
+    KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'clock'), KITS['clock']
+
+
 class Gardener(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'gardener'), KITS['gardener']
 
@@ -687,8 +692,8 @@ class Bootstrap(fx.FakeHost):
 
     def test_the_kit_is_one_it_knows(self):
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1), 'fork-kit-bootstrap: --kit must be one of: '
-                         'agent-guards ci-lane claude-login cleaner gardener golive heartbeat playtest-web schedule-kick '
-                         'turn-end-guard unit-watch update-policy')
+                         'agent-guards ci-lane claude-login cleaner clock gardener golive heartbeat playtest-web '
+                         'schedule-kick turn-end-guard unit-watch update-policy')
         self.assertIn('--kit must be one of', self.refused('--kit', '../heavy', '--repo', 'a/b', '--sha', SHA1))
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1, '--kit'),
                          'fork-kit-bootstrap: --kit needs a value')
@@ -696,7 +701,7 @@ class Bootstrap(fx.FakeHost):
     def test_only_the_kit_options_are_passed_on(self):
         """Nothing reaches the installer unchecked: a second --source would install a folder the release check
         never saw."""
-        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'gardener', 'golive', 'heartbeat',
+        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'gardener', 'golive', 'heartbeat',
                     'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch', 'update-policy'):
             for extra in (['--source', '/elsewhere'], ['--x']):
                 with self.subTest(kit=kit, extra=extra):
@@ -713,12 +718,13 @@ class Bootstrap(fx.FakeHost):
         for kit, opt in (('agent-guards', '--timer'), ('agent-guards', '--no-timer'), ('cleaner', '--settings'),
                          ('schedule-kick', '--no-settings'), ('ci-lane', '--settings'), ('golive', '--settings'),
                          ('update-policy', '--settings'), ('gardener', '--settings'), ('claude-login', '--settings'),
-                         ('heartbeat', '--settings'), ('turn-end-guard', '--timer'), ('unit-watch', '--settings')):
+                         ('heartbeat', '--settings'), ('turn-end-guard', '--timer'), ('unit-watch', '--settings'),
+                         ('clock', '--settings')):
             with self.subTest(kit=kit, opt=opt):
                 self.assertEqual(self.refused('--kit', kit, opt, '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: {opt} is not an option of --kit {kit}')
         # --force: update-policy's only
-        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'gardener', 'golive', 'heartbeat',
+        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'gardener', 'golive', 'heartbeat',
                     'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch'):
             with self.subTest(kit=kit, opt='--force'):
                 self.assertEqual(self.refused('--kit', kit, '--force', '--repo', 'a/b', '--sha', SHA1),
@@ -733,6 +739,7 @@ class Bootstrap(fx.FakeHost):
                          ['--kit', 'update-policy', '--timer'],
                          ['--kit', 'gardener', '--timer'], ['--kit', 'claude-login', '--timer'],
                          ['--kit', 'heartbeat', '--timer'], ['--kit', 'unit-watch', '--timer'],
+                         ['--kit', 'clock', '--no-timer'],
                          ['--kit', 'agent-guards', '--settings'],
                          ['--no-settings', '--kit', 'agent-guards'], ['--kit', 'turn-end-guard', '--settings']):
                 with self.subTest(args=args):
@@ -913,7 +920,7 @@ MUTATIONS = {
         'bootstrap', ' [ -z "$opt" ] || die "$opt is not an option of --kit playtest-web" ;;', ' ;;',
         'test_only_the_kit_options_are_passed_on'),
     'bootstrap: an unknown kit is refused': (
-        'bootstrap', '  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner gardener golive heartbeat playtest-web schedule-kick turn-end-guard unit-watch update-policy" ;;', '  *) installer=x ;;',
+        'bootstrap', '  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner clock gardener golive heartbeat playtest-web schedule-kick turn-end-guard unit-watch update-policy" ;;', '  *) installer=x ;;',
         'test_the_kit_is_one_it_knows'),
     'bootstrap: --settings is kept, nothing after it passed on': (
         'bootstrap', '    --settings|--no-settings) opt="$1"; shift ;;', '    --settings|--no-settings) break ;;',

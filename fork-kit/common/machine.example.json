@@ -95,6 +95,12 @@
     "rehearsalMaxAgeHours": 72,
     "keepCopies": 2
   },
+  "clock": {
+    "role": "system",
+    "limitSeconds": 1.0,
+    "servers": ["time.cloudflare.com", "time.google.com", "pool.ntp.org"],
+    "unknownRuns": 3
+  },
   "heartbeat": {
     "home": "/srv/example/t3-home",
     "reads": 3,

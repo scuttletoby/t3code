@@ -1,0 +1,15 @@
+# clock kit: written by clock-install. Do not edit: run the installer again.
+[Unit]
+Description=clock-check: is the clock within the limit of real time, and does one daemon own it (fork-kit/clock)
+# runs the release in use; without one (an uninstall half-way) it does nothing
+ConditionPathExists=/usr/local/libexec/fork-clock/current/bin/clock-check
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/fork-clock/current/bin/clock-check check
+StateDirectory=fork-clock
+StateDirectoryMode=0700
+# the servers' 3 s plus a name lookup, the role commands and the alert command (at most 120 s), with room
+TimeoutStartSec=5min
+UMask=0077
