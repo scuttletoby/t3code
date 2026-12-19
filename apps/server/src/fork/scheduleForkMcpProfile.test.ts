@@ -177,6 +177,7 @@ const summary = (id: string): OrchestratorMcpScheduledTask => ({
   projectId: PROJECT,
   boundThreadId: null,
   freshSession: false,
+  sendMode: "queue",
   schedule: { type: "interval", everyMs: 3_600_000 },
   nextRunAt: null,
   lastRunStatus: "never",

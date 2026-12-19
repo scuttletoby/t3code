@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import {
   makeFileUpdateHoldStore,
@@ -18,6 +19,12 @@ import {
   WORK_ADMISSION_CONSUMERS,
   WorkAdmission,
 } from "./workAdmission.ts";
+
+// Two slots in each of the daemon's effect lanes; a held gate keeps one waiting claim per slot.
+const lanes = Object.fromEntries(
+  EffectOutbox.EFFECT_LANES.map((lane) => [lane, { concurrency: 2 }]),
+);
+const SLOTS = 2 * EffectOutbox.EFFECT_LANES.length;
 
 const settle = Effect.gen(function* () {
   for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
@@ -58,7 +65,7 @@ describe("WorkAdmission", () => {
       const gate = yield* makeWorkAdmissionGate();
       const claims = yield* Ref.make(0);
       const worker = EffectWorker.OrchestrationEffectWorkerV2.of({
-        awaitWork: Effect.never,
+        awaitWork: () => Effect.never,
         runOnce: () => Ref.update(claims, (count) => count + 1).pipe(Effect.as(false)),
         runRecoveryOnce: Effect.succeed(false),
         nextClaimableAt: () => Effect.succeedNone,
@@ -67,7 +74,7 @@ describe("WorkAdmission", () => {
       yield* gate.hold;
       expect(yield* gate.missingConsumers).toContain("outbox");
       const daemon = yield* Effect.forkChild(
-        EffectWorker.runDaemonWithOptions({ concurrency: 2 }).pipe(
+        EffectWorker.runDaemonWithOptions({ lanes }).pipe(
           Effect.provideService(EffectWorker.OrchestrationEffectWorkerV2, worker),
           Effect.provideService(WorkAdmission, gate),
         ),
@@ -78,7 +85,7 @@ describe("WorkAdmission", () => {
       expect(yield* gate.missingConsumers).not.toContain("outbox");
       yield* gate.release;
       yield* settle;
-      expect(yield* Ref.get(claims)).toBe(2);
+      expect(yield* Ref.get(claims)).toBe(SLOTS);
       yield* Fiber.interrupt(daemon);
     }),
   );
@@ -88,7 +95,7 @@ describe("WorkAdmission", () => {
       const gate = yield* makeWorkAdmissionGate();
       const claims = yield* Ref.make(0);
       const worker = EffectWorker.OrchestrationEffectWorkerV2.of({
-        awaitWork: Effect.never,
+        awaitWork: () => Effect.never,
         runOnce: () => Ref.update(claims, (count) => count + 1).pipe(Effect.as(false)),
         runRecoveryOnce: Effect.succeed(false),
         nextClaimableAt: () => Effect.succeedNone,
@@ -97,7 +104,7 @@ describe("WorkAdmission", () => {
       yield* gate.hold;
       const daemon = yield* Effect.forkChild(
         EffectWorker.runDaemonWithOptions({
-          concurrency: 2,
+          lanes,
           livenessPollIntervalMs: 3_600_000,
         }).pipe(
           Effect.provideService(EffectWorker.OrchestrationEffectWorkerV2, worker),
@@ -114,7 +121,7 @@ describe("WorkAdmission", () => {
       yield* gate.release;
       yield* settle;
       // One claim per slot, not one more for every wait that passed.
-      expect(yield* Ref.get(claims)).toBe(2);
+      expect(yield* Ref.get(claims)).toBe(SLOTS);
       yield* Fiber.interrupt(daemon);
     }),
   );

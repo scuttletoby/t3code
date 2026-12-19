@@ -74,6 +74,7 @@ import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.t
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
+import { layerIdleHost } from "./slots/idleHost.testkit.ts"; // Fork
 import { ServerActivation } from "./serverActivation.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
@@ -227,6 +228,7 @@ const layerStartupDependencies = (options: {
   const layerPlatform = Layer.mergeAll(
     NodeServices.layer,
     NodeCrypto.layer,
+    layerIdleHost, // Fork: the agent slot gate reads host memory
     Layer.succeed(
       HttpClient.HttpClient,
       HttpClient.make((request) =>

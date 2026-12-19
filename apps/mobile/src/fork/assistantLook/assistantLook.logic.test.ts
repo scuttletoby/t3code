@@ -10,6 +10,7 @@ import {
   RunId,
   type ScopedThreadRef,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
@@ -39,6 +40,7 @@ const sentRow: ThreadFeedRow = {
   id: "sent-message:local:thread-assistant:item-1",
   createdAt: "2026-11-29T10:00:00.000Z",
   runId: RunId.make("run-1"),
+  itemId: TurnItemId.make("item-1"),
   text: "Your build is green.",
 };
 

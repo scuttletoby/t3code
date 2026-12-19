@@ -15,7 +15,6 @@ function copyHandler(input: Partial<Input>): (relativePath: string) => void {
       activeThreadRef: null,
       activeProject: null,
       activeRightPanelSurface: null,
-      activePreviewState: { sessions: {} } as unknown as Input["activePreviewState"],
       serverSettings: null,
       pullRequestPanelTarget: null,
       threadPanelPresentation: "inline" as Input["threadPanelPresentation"],

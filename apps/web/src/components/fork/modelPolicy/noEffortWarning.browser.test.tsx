@@ -34,11 +34,6 @@ vi.mock(
   },
 );
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 // The fake server sends no settings, so the policy's mode is set where the app reads it.
 vi.mock(import("~/hooks/useSettings"), async (original) => {
   const actual = await original();

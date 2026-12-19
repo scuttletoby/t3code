@@ -2,9 +2,6 @@
 // serves an absolute file without looking up the thread, so the fork's fixed placeholder thread id
 // works on any environment. The RPC layer is no longer exported (upstream split the ws layers), so
 // the handler's branch is pinned in its source and the URL it issues runs for real.
-import * as NodeFS from "node:fs";
-import * as NodePath from "node:path";
-
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -24,8 +21,10 @@ import * as ServerConfigModule from "../config.ts";
 import * as Keybindings from "../keybindings.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 
 const layerRealAssetServices = Layer.mergeAll(
@@ -43,18 +42,24 @@ const layerRealAssetServices = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
 );
 
-it("assets.createUrl hands an absolute, non-network media file to issueAssetUrl with no thread lookup", () => {
-  const source = NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", "ws.ts"), "utf8");
-  const handler = source.slice(source.indexOf("[WS_METHODS.assetsCreateUrl]"));
-  assert.isAbove(source.indexOf("[WS_METHODS.assetsCreateUrl]"), -1);
-  const branch =
-    /\(input\.resource\._tag === "media-file" &&\s*path\.isAbsolute\(input\.resource\.path\) &&\s*!isNetworkPath\(input\.resource\.path\)\)\s*\)\s*\{\s*return yield\* issueAssetUrl\(\{ resource: input\.resource \}\);/;
-  const match = branch.exec(handler);
-  assert.isNotNull(match);
-  // The branch comes before anything in the handler that reads the thread.
-  const threadLookup = handler.search(/input\.resource\.threadId/);
-  assert.isTrue(threadLookup === -1 || threadLookup > (match?.index ?? Infinity));
-});
+it.effect(
+  "assets.createUrl hands an absolute, non-network media file to issueAssetUrl with no thread lookup",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const source = yield* fs.readFileString(path.join(import.meta.dirname, "..", "ws.ts"));
+      const handler = source.slice(source.indexOf("[WS_METHODS.assetsCreateUrl]"));
+      assert.isAbove(source.indexOf("[WS_METHODS.assetsCreateUrl]"), -1);
+      const branch =
+        /\(input\.resource\._tag === "media-file" &&\s*path\.isAbsolute\(input\.resource\.path\) &&\s*!isNetworkPath\(input\.resource\.path\)\)\s*\)\s*\{\s*return yield\* issueAssetUrl\(\{ resource: input\.resource \}\);/;
+      const match = branch.exec(handler);
+      assert.isNotNull(match);
+      // The branch comes before anything in the handler that reads the thread.
+      const threadLookup = handler.search(/input\.resource\.threadId/);
+      assert.isTrue(threadLookup === -1 || threadLookup > (match?.index ?? Infinity));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect("an absolute file under the placeholder thread id gets a URL that serves the file", () =>
   Effect.gen(function* () {
@@ -85,6 +90,8 @@ it.effect("an absolute file under the placeholder thread id gets a URL that serv
         Layer.mock(NativeAppIconResolver.NativeAppIconResolver)({}),
         Layer.mock(Orchestrator.OrchestratorV2)({}),
         Layer.mock(WorkspacePaths.WorkspacePaths)({}),
+        Layer.mock(ProjectFaviconResolver.ProjectFaviconResolver)({}),
+        Layer.succeed(BuiltInDrivers.SourceControlDrivers, BuiltInDrivers.fromInstances([])),
         layerRealAssetServices,
       ),
     ),
