@@ -223,20 +223,20 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None, failing=None, running=N
     return actions, findings, keys
 
 
-# only a reason in brackets, "(parked for upstream #17588)", or a title that starts with "parked:" / "[parked]":
-# a title that only mentions parking ("Show parked PRs") is not parked
-PARKED_TITLE = re.compile(r'[(\[]\s*(parked\b[^)\]]*)|^\s*(parked\s*:.*)', re.I)
+# only "(parked for ...)", "(parked until ...)", "[parked]" or a title that starts with "parked:": a title that only
+# mentions parking ("Show parked PRs", "(parked PRs listed apart)") or a commit scope ("feat(parked): ...") is not
+PARKED_TITLE = re.compile(r'\(\s*(parked\s+(?:for|until)\b[^)]*)|\[\s*(parked)\s*\]|^\s*(parked\s*:.*)', re.I)
 
 
 def parked(pr, labels):
     """Why a PR is parked on purpose (red or idle by design, e.g. waiting for an upstream change), or None: a
-    parked label, or "(parked ...)" / "[parked ...]" in its title or a title that starts with "parked:" (those words
-    are the reason). No writer then."""
+    parked label, or "(parked for|until ...)" / "[parked]" in its title or a title that starts with "parked:" (those
+    words are the reason). No writer then."""
     hit = next((x for x in pr['labels'] if x in labels), None)
     if hit:
         return f'label {hit}'
     m = PARKED_TITLE.search(pr.get('title') or '')
-    return (m.group(1) or m.group(2)).strip() if m else None
+    return next(g for g in m.groups() if g).strip() if m else None
 
 
 def covered(q, checks):
