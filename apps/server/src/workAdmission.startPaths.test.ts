@@ -34,6 +34,16 @@ const sources: ReadonlyArray<{ readonly file: string; readonly text: string }> =
   .map((file) => ({ file, text: NodeFS.readFileSync(NodePath.join(SRC, file), "utf8") }))
   .toSorted((a, b) => a.file.localeCompare(b.file));
 
+/** The text after the call whose opening "(" is the first one at or after `from`: arguments of any depth. */
+const afterCall = (text: string, from: number) => {
+  let depth = 0;
+  for (let index = text.indexOf("(", from); index < text.length; index++) {
+    if (text[index] === "(") depth++;
+    else if (text[index] === ")" && --depth === 0) return text.slice(index + 1);
+  }
+  throw new Error("unclosed call");
+};
+
 const filesMatching = (pattern: RegExp, options: { readonly skipAdapters?: boolean } = {}) =>
   sources
     .filter(({ file }) => !(options.skipAdapters && file.startsWith("orchestration-v2/Adapters/")))
@@ -171,8 +181,8 @@ describe("agent turn start paths stay behind the work gate", () => {
     const calls = [...worker.matchAll(/\bworker\s*\.(runOnce|runRecoveryOnce|drain)\b/g)];
     expect(calls.map((call) => call[1])).toEqual(["runOnce"]);
     // The claim's first step hands it to the gate, so nothing runs it outside.
-    expect(worker.slice(calls[0]!.index)).toMatch(
-      /^worker\s*\.runOnce\([^()]*(?:\([^()]*\)[^()]*)*\)\s*\.pipe\(\s*\(run\) => admission\.admit\(Effect\.andThen\(Deferred\.succeed\(admitted, undefined\), run\)\),/,
+    expect(afterCall(worker, calls[0]!.index)).toMatch(
+      /^\s*\.pipe\(\s*\(run\) =>\s*admission\.admit\(Effect\.andThen\(Deferred\.succeed\(admitted, undefined\), run\)\),/,
     );
     expect(worker).toMatch(/admission\.register\("outbox"\)/);
   });
