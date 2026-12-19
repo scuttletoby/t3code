@@ -695,8 +695,14 @@ const harness = (state: {
       cleanPause: (tool: { readonly id: string; readonly name: string }) =>
         service.cleanPause(threadId, tool).pipe(Effect.withTracer(tracer)),
       /** The size guard's answer for a Claude call of the thread (issue 877). */
-      sizeGuard: (tool: { readonly id: string; readonly name: string }, readPath?: string) =>
-        service.sizeGuard(threadId, tool, readPath).pipe(Effect.withTracer(tracer)),
+      sizeGuard: (
+        tool: { readonly id: string; readonly name: string },
+        readPath?: string,
+        startsBackground?: boolean,
+      ) =>
+        service
+          .sizeGuard(threadId, tool, readPath, startsBackground)
+          .pipe(Effect.withTracer(tracer)),
     };
   });
 
@@ -1604,6 +1610,27 @@ describe("HandoffService", () => {
             settings: on,
           });
           expect((yield* sizeGuard(bash)).kind).toBe("hold");
+        }),
+      );
+
+      it.effect("under the hard line with background work: new background work is refused", () =>
+        Effect.gen(function* () {
+          const state: Parameters<typeof harness>[0] = {
+            data: working(sized(151_000), "subagent"),
+            settings: on,
+            runsUnread: false,
+          };
+          const { sizeGuard } = yield* harness(state);
+          const agent = { id: "toolu_3", name: "Agent" };
+          const refused = yield* sizeGuard(agent, undefined, true);
+          expect(refused.kind === "hold" ? refused.refusal : refused.kind).toMatch(
+            /^Refused: context 151K is past the handoff size/u,
+          );
+          expect((yield* sizeGuard(bash)).kind).toBe("note");
+          // A failed read refuses it too, as the last read said the turn end hands off.
+          state.runsUnread = true;
+          expect((yield* sizeGuard(agent, undefined, true)).kind).toBe("hold");
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
         }),
       );
 
@@ -4743,7 +4770,7 @@ describe("HandoffService, agent source", () => {
   });
 });
 
-describe("HandoffService: background work past the hard line (#877)", () => {
+describe("HandoffService: background work at the size backstop (#877)", () => {
   const turns = Effect.gen(function* () {
     for (let i = 0; i < 300; i++) yield* Effect.yieldNow;
   });
@@ -4793,14 +4820,16 @@ describe("HandoffService: background work past the hard line (#877)", () => {
   );
 
   it.effect.each([
-    { kind: "command", source: "none", waitMs: HANDOFF_COMMAND_WAIT_MS },
-    { kind: "subagent", source: "none", waitMs: HANDOFF_AGENT_WAIT_MS },
-    { kind: "command", source: "agent", waitMs: HANDOFF_COMMAND_WAIT_MS },
+    { kind: "command", source: "none", waitMs: HANDOFF_COMMAND_WAIT_MS, usedTokens: 160_000 },
+    { kind: "subagent", source: "none", waitMs: HANDOFF_AGENT_WAIT_MS, usedTokens: 160_000 },
+    { kind: "command", source: "agent", waitMs: HANDOFF_COMMAND_WAIT_MS, usedTokens: 160_000 },
+    // Under the hard line too: an orchestrator always has some, so no limit meant no handoff.
+    { kind: "subagent", source: "none", waitMs: HANDOFF_AGENT_WAIT_MS, usedTokens: 151_000 },
   ] as const)(
-    "a $kind that does not end is ended with the old session after its limit (source $source)",
-    ({ kind, source, waitMs }) =>
+    "a $kind that does not end is ended with the old session after its limit (source $source, $usedTokens)",
+    ({ kind, source, waitMs, usedTokens }) =>
       Effect.gen(function* () {
-        const { state, sent, refused } = yield* endedTurn(kind);
+        const { state, sent, refused } = yield* endedTurn(kind, usedTokens);
         state.settings = { ...on, source };
         yield* pass(waitMs - MINUTE_MS);
         expect([sent.length, state.session.ended]).toEqual([0, 0]);
