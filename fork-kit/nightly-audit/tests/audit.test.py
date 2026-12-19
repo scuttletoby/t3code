@@ -232,6 +232,15 @@ class Night(unittest.TestCase):
     def test_a_stop_half_way_goes_on_without_doubles(self):
         self.commit('app/a.py', 'Add app (#1)')
         self.commit('db/s.sql', 'Change the schema (#2)')
+        limited = os.path.join(self.tmp, 'limited-gh')   # the account's rate limit used up: a wait, not a failure
+        with open(limited, 'w') as f:
+            f.write('#!/bin/sh\necho \'{"message": "API rate limit exceeded for user ID 1."}\'\n'
+                    'echo "gh: API rate limit exceeded for user ID 1. (HTTP 403)" >&2\nexit 1\n')
+        os.chmod(limited, 0o755)
+        real, self.gh = self.gh, na.GitHub(limited)
+        self.assertIn('waiting:', self.tick(want=0))
+        self.gh = real
+        self.assertFalse(os.path.exists(self.state_file) and self.state()['markers']['lastAudited'])
         self.gh.run_details = False                 # the dispatch answer is lost
         with open(os.path.join(self.queue, '..', 'refuse'), 'w') as f:
             f.write('na-demo-20261219-pr2-a')

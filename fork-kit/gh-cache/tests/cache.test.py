@@ -163,6 +163,48 @@ class Cache(unittest.TestCase):
         self.assertEqual((stale.returncode, stale.stdout), (0, b'{"data":{"title":"first"}}\n'))
         self.assertIn(b'served a stored answer', stale.stderr)
 
+    def test_a_used_up_rate_limit_says_when_it_resets_and_stats_show_the_real_budget(self):
+        self.config(stale_on_error_seconds=0)
+        reset = int(time.time()) + 3600
+        self.put('reset', str(reset))
+        first = self.run_gh(['api', 'repos/o/r/x'])
+        self.assertEqual(first.returncode, 0)
+        self.put('rest', '{"name":"changed","items":[]}')
+        self.put('fail', '403')
+        failed = self.run_gh(['api', 'repos/o/r/x'])
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn(time.strftime('used up until %H:%M:%SZ', time.gmtime(reset)).encode(), failed.stderr)
+        done = subprocess.run([sys.executable, '-I', '-B', WRAPPER, 'stats', '--json', '--by-caller'], env=self.env,
+                              capture_output=True, check=True)
+        summary = json.loads(done.stdout)
+        self.assertEqual([(q['resource'], q['remaining'], q['reset']) for q in summary['quota']], [('core', 0, reset)])
+        self.assertEqual(sum(c.get('rest/fail', 0) for c in summary['callers_per_hour'].values()) > 0, True)
+        # Even with nothing left a GET is asked (a 304 is free): a change is never hidden.
+        self.put('fail', '')
+        self.assertEqual(self.run_gh(['api', 'repos/o/r/x']).stdout, b'{"name":"changed","items":[]}')
+
+    def test_watchers_poll_no_faster_than_the_floor(self):
+        cases = [(['run', 'watch', '5'], ['run', 'watch', '5', '--interval=60']),
+                 (['run', 'watch', '5', '-i', '3', '--exit-status'], ['run', 'watch', '5', '--exit-status', '--interval=60']),
+                 (['run', 'watch', '-i2', '5', '--interval=9'], ['run', 'watch', '5', '--interval=60']),
+                 (['run', 'watch', '5', '--interval', '120'], ['run', 'watch', '5', '--interval', '120']),
+                 (['pr', 'checks', '7', '--watch', '-i=5', '-R', 'o/r'], ['pr', 'checks', '7', '--watch', '-R', 'o/r',
+                                                                           '--interval=60']),
+                 (['pr', 'checks', '7', '--watch=1', '--', 'x'], ['pr', 'checks', '7', '--watch=1', '--interval=60',
+                                                                  '--', 'x']),
+                 (['pr', 'checks', '7', '-i', '3'], ['pr', 'checks', '7', '-i', '3'])]       # no --watch: one read
+        for argv, sent in cases:
+            self.run_gh(argv)
+            self.assertEqual(self.calls()[-1]['argv'], sent, argv)
+        self.config(watch_min_interval_seconds=5.5)     # never faster than gh's own 10 s; a part second rounds up
+        for argv, sent in ((['pr', 'checks', '7', '--watch'], ['pr', 'checks', '7', '--watch']),
+                           (['run', 'watch', '5'], ['run', 'watch', '5', '--interval=6'])):
+            self.run_gh(argv)
+            self.assertEqual(self.calls()[-1]['argv'], sent, argv)
+        self.config(watch_min_interval_seconds=0)
+        self.run_gh(['run', 'watch', '5'])
+        self.assertEqual(self.calls()[-1]['argv'], ['run', 'watch', '5'])
+
     def test_a_cache_error_falls_back_to_the_real_gh(self):
         with open(os.path.join(self.tmp, 'not-a-folder'), 'w') as f:
             f.write('x')
