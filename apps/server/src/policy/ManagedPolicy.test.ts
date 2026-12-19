@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 
 import {
   DEFAULT_SERVER_SETTINGS,
+  FORK_SERVER_SETTING_KEYS,
   ManagedPolicyLimits,
   ManagedProviderInstance,
   ManagedProviderLimits,
@@ -580,7 +581,9 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
             }),
           ),
         ].toSorted();
-        const missingSettings = manageableTopLevelKeys.filter((key) => !(key in settings));
+        const missingSettings = manageableTopLevelKeys
+          .filter((key) => !FORK_SERVER_SETTING_KEYS.includes(key)) // Fork: forkKeys.test.ts covers these
+          .filter((key) => !(key in settings));
         assert.deepEqual(
           missingSettings,
           [],

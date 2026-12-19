@@ -221,6 +221,7 @@ const followTask = (answer: unknown, options: { readonly betaOff?: boolean } = {
         Effect.sync(() => ({
           thread: { id: parentThreadId, providerInstanceId: instanceId },
           subagents: [structuredClone(task)],
+          runs: [],
         }))) as never,
       streamStoredEventsFrom: () => Stream.never,
       streamDomainEvents: Stream.never,

@@ -145,6 +145,7 @@ import {
 } from "../../attachmentStore.ts";
 import * as CodexMcpProfile from "../../fork/codexMcpProfile.ts"; // Fork: MCP profiles
 import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
+import * as ForkCodexHome from "../../fork/codexInstanceHome.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
@@ -2406,7 +2407,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
   const serverConfig = yield* ServerConfig;
   const homeLayout = yield* resolveCodexHomeLayout(config);
 
-  yield* materializeCodexShadowHome(homeLayout).pipe(
+  yield* materializeCodexShadowHome(homeLayout, ForkCodexHome.keepsLocalEntries(homeLayout)).pipe(
     Effect.mapError(
       (cause) =>
         new ProviderAdapterDriverCreateError({
