@@ -3,8 +3,8 @@
   "inputs": [
     {
       "test": "fork-kit/provider-parity/**",
-      "reads": ["fork-kit/**"],
-      "why": "it scans every fork-kit folder for tools that guide or guard only Claude agents"
+      "reads": ["fork-kit/**", "fork-kit/provider-parity/**"],
+      "why": "its own folder, and it scans every fork-kit folder for tools that guide or guard only Claude agents"
     }
   ]
 }

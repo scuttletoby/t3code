@@ -392,6 +392,20 @@ def checked_out(pats, path):
     return got
 
 
+def names_of(reads):
+    """The globs of a test's reads that tell who reads a path. A test that reads the whole tree, or the whole tooling
+    tree, says nothing about who else reads a path in it; nor does a scanner of a tooling root (a test whose every
+    read lies inside a root of TOOLING_TREE it reads whole, such as one that reads `fork-kit/**`): its other reads
+    still name their paths."""
+    if set(TOOLING_TREE) <= set(reads):
+        return set()
+    roots = {g for g in reads if g in TOOLING_TREE}
+    rest = {g for g in reads if g != '**' and g not in roots}
+    if roots and all(any(g.startswith(r[:-2]) for r in roots) for g in rest):
+        return rest
+    return rest | roots
+
+
 def star_only(root, changed):
     """The changed paths that are not a map test, that no read of the map but `**` names (nor its no_test_reads), and
     that a NARROW_JOBS job checks out."""
@@ -399,9 +413,7 @@ def star_only(root, changed):
     loaded = ts.load_config(root, CONFIG)
     every = ts.universe(loaded[0], ts.tracked_files(root))
     declared = ts.declared_of(loaded[4], every, CONFIG)
-    # A test that reads the whole tree, or the whole tooling tree, says nothing about who else reads a path in it.
-    reads = [declared.get(t, ((), ''))[0] for t in every]
-    named = {g for r in reads if not set(TOOLING_TREE) <= set(r) for g in r if g != '**'}
+    named = {g for t in every for g in names_of(declared.get(t, ((), ''))[0])}
     named |= {g for g, _ in loaded[6]['no_test_reads']}   # the map's word that no test reads it: named too
     rxs = [ts.docs_scope.glob_re(g) for g in sorted(named)]
     narrow = checkouts(root)

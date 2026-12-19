@@ -25,7 +25,7 @@ format). Every line goes to every machine and provider, except:
   (nestable; either key may be left out). Machine-specific rules (one host's capacity limits) live here, not in a
   per-machine copy.
 - Other HTML comments on lines of their own (one line or several) are notes for whoever edits the source: left out.
-- Inside a code block (```` ``` ```` or `~~~`) every line is text, comments and markers too.
+- Inside a code block (` ``` ` or `~~~`) every line is text, comments and markers too.
 - A `providers=` name that is not one of this machine's targets is reported (exit 1) and its part left out; the run
   goes on, since another machine may have that provider.
 
@@ -54,11 +54,11 @@ set and its file is not in `targets`, `install` and `check` print a note: add it
 
 ## Where each agent looks (the default targets)
 
-| key | file | evidence |
-| --- | --- | --- |
-| `claude` | `~/.claude/CLAUDE.md` | Claude Code memory docs: user memory `~/.claude/CLAUDE.md`, read in every project |
-| `codex` | `~/.codex/AGENTS.md` | Codex docs (AGENTS.md): global guidance in the Codex home, before the project's files; an `AGENTS.override.md` there would be read instead, so keep none. T3's Codex shadow homes link every entry of `~/.codex` but `auth.json`, `auth.lock` and the models cache ([`CodexHomeLayout.ts`](../../apps/server/src/provider/Drivers/CodexHomeLayout.ts)), so they see the same file; a separate Codex home of an extra instance is one more file in `targets.codex` |
-| `gemini` | `~/.gemini/GEMINI.md` | Gemini CLI docs: global context file `~/.gemini/GEMINI.md`. Antigravity (`agy`) reads the same global rules; T3 starts it with a private profile and links (Windows: copies, at every start) `~/.gemini/GEMINI.md` and `AGENTS.md` into it ([`antigravityAuthSupport.ts`](../../apps/server/src/provider/antigravityAuthSupport.ts) `linkAntigravityUserConfig`). Only `GEMINI.md` is written, so agy never reads the rules twice |
+| key      | file                  | evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| -------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `claude` | `~/.claude/CLAUDE.md` | Claude Code memory docs: user memory `~/.claude/CLAUDE.md`, read in every project                                                                                                                                                                                                                                                                                                                                                                                 |
+| `codex`  | `~/.codex/AGENTS.md`  | Codex docs (AGENTS.md): global guidance in the Codex home, before the project's files; an `AGENTS.override.md` there would be read instead, so keep none. T3's Codex shadow homes link every entry of `~/.codex` but `auth.json`, `auth.lock` and the models cache ([`CodexHomeLayout.ts`](../../apps/server/src/provider/Drivers/CodexHomeLayout.ts)), so they see the same file; a separate Codex home of an extra instance is one more file in `targets.codex` |
+| `gemini` | `~/.gemini/GEMINI.md` | Gemini CLI docs: global context file `~/.gemini/GEMINI.md`. Antigravity (`agy`) reads the same global rules; T3 starts it with a private profile and links (Windows: copies, at every start) `~/.gemini/GEMINI.md` and `AGENTS.md` into it ([`antigravityAuthSupport.ts`](../../apps/server/src/provider/antigravityAuthSupport.ts) `linkAntigravityUserConfig`). Only `GEMINI.md` is written, so agy never reads the rules twice                                 |
 
 A target that is a link is written through: the link stays, its target gets the block.
 
