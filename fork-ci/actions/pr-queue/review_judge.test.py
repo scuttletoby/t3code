@@ -984,8 +984,9 @@ class Rounds(unittest.TestCase):
 # Every section of review.vectors.json, replayed whole: the TypeScript side (apps/server/src/reviewRules) runs the same
 # sections, and each side fails on a section or a vector field it does not run, so neither can skip one quietly.
 SECTIONS = {'about', 'config_path', 'override_prefix', 'globs', 'configs', 'cases', 'findings', 'scans', 'rounds',
-            'reads', 'linear', 'py_unicode', 'unicode', 'written', 'review_configs', 'round_configs'}
+            'reads', 'linear', 'py_unicode', 'unicode', 'written', 'review_configs', 'round_configs', 'queue_configs'}
 FIELDS = {'review_configs': {'name', 'review', 'refused'},
+          'queue_configs': {'name', 'config', 'refused'},
           'written': {'name', 'lens', 'reviewer', 'head', 'body', 'comment', 'refused', 'expect'},
           'linear': {'name', 'fn', 'parts', 'expect', 'ms'},
           'unicode': {'name', 'body', 'findings', 'section', 'unassigned', 'refused'},
@@ -1200,6 +1201,19 @@ class SharedVectors(unittest.TestCase):
                 except rc.ConfigError:
                     refused = True
                 self.assertEqual(refused, v['refused'])
+
+    def test_every_queue_configs_vector(self):   # T3's parseQueueConfig refuses exactly the configs this parser does
+        self.assertGreaterEqual(len(VECTORS['queue_configs']), 11)
+        for v in VECTORS['queue_configs']:
+            with self.subTest(v['name']):
+                try:
+                    c = config.parse(json.dumps(v['config']))
+                    refused = False
+                except config.ConfigError:
+                    refused = True
+                self.assertEqual(refused, v['refused'])
+                if not refused:
+                    self.assertEqual(c.head_check, v['config'].get('head_check'))
 
     def test_every_reads_vector(self):   # lens_start's copy of lens_reads, review_rounds' UNREAD and verdict
         self.assertGreaterEqual(len(VECTORS['reads']), 10)

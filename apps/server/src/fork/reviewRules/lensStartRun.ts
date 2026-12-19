@@ -222,7 +222,8 @@ export interface QueueConfig {
   readonly requiredChecks: ReadonlyArray<string>;
   /** `label_run_checks`: required checks only the ready label's run posts, so no "CI before lenses" waits for them. */
   readonly labelRunChecks: ReadonlyArray<string>;
-  readonly headCheck: string;
+  /** `head_check`: the check that fails a head no lens read; null: the config names none, so there is no head gate. */
+  readonly headCheck: string | null;
   readonly botLogins: ReadonlyArray<string>;
   readonly lensAssociations: ReadonlyArray<string>;
   readonly overridePrefix: string;
@@ -236,6 +237,9 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isStrings = (value: unknown): value is ReadonlyArray<string> =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
+/** config.py `_text`: a check name the queue takes (not empty, no edge space, one line). */
+const isName = (value: unknown): value is string =>
+  typeof value === "string" && value !== "" && value.trim() === value && !value.includes("\n");
 
 /**
  * The keys lens_start uses: a missing or wrong key is a refusal text. The `review` block is read by the gate's own
@@ -254,9 +258,25 @@ export function parseQueueConfig(text: string): QueueConfig | string {
   if (!isStrings(raw.required_checks) || raw.required_checks.length === 0) {
     return "`required_checks` is not a list of check names";
   }
-  if (typeof raw.head_check !== "string") return "`head_check` is not a check name";
+  // Optional, as config.py takes it: without it there is no head gate. The shared `queue_configs` vectors hold the
+  // refusals below to config.parse's.
+  const required = raw.required_checks;
+  if (raw.head_check !== undefined && !isName(raw.head_check)) {
+    return "`head_check` is not a check name";
+  }
+  const headCheck = isName(raw.head_check) ? raw.head_check : null;
+  if (headCheck !== null && !required.includes(headCheck)) {
+    return "`head_check` is not one of `required_checks`";
+  }
+  if (raw.head_check_app !== undefined && headCheck === null) {
+    return "`head_check_app` without `head_check`: there is no check for the App to post";
+  }
   if (raw.label_run_checks !== undefined && !isStrings(raw.label_run_checks)) {
     return "`label_run_checks` is not a list of check names";
+  }
+  const labelRunChecks = raw.label_run_checks ?? [];
+  if (labelRunChecks.some((name) => name === headCheck || !required.includes(name))) {
+    return "`label_run_checks` names a check that is not one of `required_checks`, or `head_check`";
   }
   if (!isStrings(raw.bot_logins)) return "`bot_logins` is not a list of logins";
   if (!isStrings(raw.lens_author_associations)) {
@@ -284,8 +304,8 @@ export function parseQueueConfig(text: string): QueueConfig | string {
   }
   return {
     requiredChecks: raw.required_checks,
-    labelRunChecks: raw.label_run_checks ?? [],
-    headCheck: raw.head_check,
+    labelRunChecks,
+    headCheck,
     botLogins: raw.bot_logins,
     lensAssociations: raw.lens_author_associations,
     overridePrefix: override.prefix,
@@ -526,7 +546,7 @@ const readRedHead = Effect.fn("lensStart.readRedHead")(
     world: LensStartWorld,
     base: string,
     head: string,
-    headCheck: string,
+    headCheck: string | null,
     changes: ReadonlyArray<ReadonlyArray<string>>,
   ) {
     if (world.readRedChecks === undefined || world.readIssue === undefined) {
@@ -754,7 +774,7 @@ export const runLensStart = Effect.fn("lensStart.run")(function* (
   if (request.afterCi === true && checks.length === 0) {
     // The gate requires no check but its own: no CI to wait for, so the head is as ready as a green one.
     notes.push(
-      `${rules.configPath} at ${pull.base} requires no check but ${config.headCheck}, so there is no CI to wait for: the lenses start now`,
+      `${rules.configPath} at ${pull.base} requires no check ${config.headCheck === null ? "before the ready label" : `but ${config.headCheck}`}, so there is no CI to wait for: the lenses start now`,
     );
   } else if (request.afterCi === true) {
     if (world.waitForCi === undefined) {
