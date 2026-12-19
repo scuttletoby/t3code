@@ -155,9 +155,12 @@ cards. Running it again changes nothing. Without `BOARD_TOKEN` in the environmen
 | `currentState`   | the heading of the section a merged pull request adds its line to (the first heading that starts with it); `create` adds the section on top when missing. `null` or absent: no lines                           |
 | `ownerLabel`     | issues with it are never closed by a merge (default `status:needs-owner-decision`)                                                                                                                             |
 
-Status, item by item: a status label sets its option. Without one, an empty status, a label-only option whose label is
-gone, or `done` on an open item becomes `working` (an open pull request names the issue) or `new`; `new` becomes
-`working` when a pull request names it; anything else (set by a person) stays. Unknown keys, field or option names the
+Status, item by item: a status label sets its option. Without one, an empty status, `done` on an open item, or a label
+option whose label was taken off (the item's label history says so: one more read, only in that case) becomes `working`
+(an open pull request names the issue) or `new`; `new` becomes `working` when a pull request names it; anything else,
+also a label option set by hand without that label ever, stays. `issue_comment` events are read too: a tool that
+changes labels with the workflow token starts no `issues` event, so a step after it in the same job brings the card in
+step. Unknown keys, field or option names the
 project lacks, and fields that are not single select are config errors (a red run, never a silent skip).
 
 Run the tests: `python3 fork-ci/actions/board-sync/board_sync.test.py`.

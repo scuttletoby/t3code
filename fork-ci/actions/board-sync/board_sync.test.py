@@ -101,6 +101,10 @@ class Fake:
     def graphql(self, q, v, token):
         board = 'projectV2' in q or 'projectItems' in q or 'ProjectV2' in q
         assert token == ('board' if board else 'repo'), f'{q[:60]} used the {token} token'
+        if 'UNLABELED_EVENT' in q:
+            names = self.items[v['n']].get('unlabeled', [])
+            return {'repository': {'issueOrPullRequest': {'timelineItems': {'nodes': [{'label': {'name': n}}
+                                                                                        for n in names] + [{}]}}}}
         if 'issueOrPullRequest' in q:
             x = self.items.get(v['n'])
             return {'repository': {'issueOrPullRequest': self.node(x) if x else None}}
@@ -216,8 +220,10 @@ class Rules(unittest.TestCase):
             (issue(), None, ('add', {'Status': 'Todo', 'Area': 'Other'})),
             (issue(working=True), {'Status': 'Todo', 'Area': 'Other'}, (None, {'Status': 'In progress'})),
             (issue('status:blocked'), {'Status': 'In progress', 'Area': 'Other'}, (None, {'Status': 'Blocked'})),
-            # the label went: back to new; a person's status (not a label one) stays
-            (issue(), {'Status': 'Blocked', 'Area': 'Other'}, (None, {'Status': 'Todo'})),
+            # the label was taken off: back to new; the same status without such a label ever (set by hand) stays
+            ({**issue(), 'unlabeled': {'status:blocked'}}, {'Status': 'Blocked', 'Area': 'Other'},
+             (None, {'Status': 'Todo'})),
+            ({**issue(), 'unlabeled': {'prio:low'}}, {'Status': 'Blocked', 'Area': 'Other'}, (None, {})),
             (issue(), {'Status': 'In progress', 'Area': 'Other'}, (None, {})),
             (issue(), {'Status': 'Done', 'Area': 'Other'}, (None, {'Status': 'Todo'})),
             # follow moves Priority; keep holds a hand-set one; Area only fills an empty field
@@ -231,6 +237,9 @@ class Rules(unittest.TestCase):
         ]
         for item, current, want in cases:
             self.assertEqual(bs.plan(c, item, current), want, (item, current))
+        self.assertTrue(bs.history_needed(c, issue(), {'Status': 'Blocked'}))
+        self.assertFalse(bs.history_needed(c, issue('status:blocked'), {'Status': 'Blocked'}))
+        self.assertFalse(bs.history_needed(c, issue(), {'Status': 'In progress'}))
         done = cfg(issues={'onClose': 'done'})
         self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Todo'}), (None, {'Status': 'Done'}))
         self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Done'}), (None, {}))
@@ -274,6 +283,12 @@ class Runs(unittest.TestCase):
         self.gh.items[3]['labels'] = ['status:blocked', 'prio:low']
         self.run('event', event=event)
         self.assertEqual(self.card('I3'), {'Status': 'Blocked', 'Priority': 'P3 low', 'Area': 'Chat'})
+        self.gh.items[3].update(labels=['prio:low'], unlabeled=['status:blocked'])
+        self.run('event', event=('issue_comment', {'issue': {'number': 3}}))
+        self.assertEqual(self.card('I3')['Status'], 'Todo')
+        self.gh.cards[next(iter(self.gh.cards))]['values']['Status'] = 'Blocked'   # a person, no label
+        self.gh.items[3]['unlabeled'] = []
+        self.assertEqual(self.run('event', event=event), (0, 0))
         self.gh.items[3]['state'] = 'CLOSED'
         self.assertEqual(self.run('event', event=event), (0, 1))
         self.assertIsNone(self.gh.card_of('I3'))

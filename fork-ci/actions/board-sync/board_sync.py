@@ -141,7 +141,8 @@ def plan(cfg, item, current):
     """What the card of one issue or pull request should get: ('add' | 'remove' | None, {field: option}).
 
     item: {'kind': 'Issue' | 'PullRequest', 'state': 'OPEN' | 'CLOSED' | 'MERGED', 'labels': [...],
-           'working': an open pull request names this issue}
+           'working': an open pull request names this issue,
+           'unlabeled': the labels ever taken off it (history_needed says when it is read), None when not read}
     current: {field: option} of its card, None when it has no card.
     Only fields that differ are in the result, so an item already in step plans nothing (a rerun writes nothing)."""
     st, on = cfg['status'], current is not None
@@ -162,9 +163,12 @@ def plan(cfg, item, current):
     want = {}
     cur = values.get(st['field'])
     labelled = first_match(st['labels'], item['labels'])
-    # A status a label stands for goes when the label goes; "done" goes when the item is open again. The working and
-    # new statuses stay: a person or a pull request event set them, and no label says otherwise.
-    resettable = ({v for v in st['labels'].values()} | {st['done']}) - {st['working'], st['new']}
+    # "done" goes when the item is open again. A status a label stands for goes when that label was taken off (its
+    # history says so): one a person set by hand, with no such label ever, stays. So do working and new: a person or a
+    # pull request event set them, and no label says otherwise.
+    gone = {v for k, v in st['labels'].items()
+            if any(fnmatch.fnmatchcase(lab, k) for lab in item.get('unlabeled') or ())}
+    resettable = (gone | {st['done']}) - {st['working'], st['new']}
     if labelled:
         want[st['field']] = labelled
     elif not cur or cur in resettable:
@@ -181,6 +185,15 @@ def plan(cfg, item, current):
         elif not cur_f and not labelled and f['default']:
             want[name] = f['default']
     return ('add' if not on else None), {k: v for k, v in want.items() if values.get(k) != v}
+
+
+def history_needed(cfg, item, current):
+    """Only an open item whose status is one a label stands for, with no such label on it now, needs its label history
+    (one more read) to know whether that status is stale."""
+    st = cfg['status']
+    cur = (current or {}).get(st['field'])
+    label_only = set(st['labels'].values()) - {st['working'], st['new'], st['done']}
+    return item['state'] == 'OPEN' and cur in label_only and not first_match(st['labels'], item['labels'])
 
 
 def touched(pr, repo):
@@ -354,6 +367,15 @@ class Repo:
         if len(out) != page['totalCount']:
             raise Unclear(f'{connection}: read {len(out)} of {page["totalCount"]}; nothing is backfilled from a part')
         return out
+
+    def unlabeled(self, number):
+        """The names of the labels ever taken off issue or pull request `number` (its last 100 such events)."""
+        events = ('timelineItems(itemTypes: [UNLABELED_EVENT], last: 100) { nodes { ... on UnlabeledEvent { label { '
+                  'name } } } }')
+        found = self._repository('issueOrPullRequest(number: $n) { ... on Issue { ' + events + ' } '
+                                 '... on PullRequest { ' + events + ' } }', n=number).get('issueOrPullRequest') or {}
+        return {(x.get('label') or {}).get('name') for x in (found.get('timelineItems') or {}).get('nodes') or []
+                if x} - {None}
 
     def pulls_of_commit(self, sha):
         """The numbers of this repository's pull requests whose head is `sha`."""
@@ -553,7 +575,10 @@ class Sync:
         if found and found[2]:
             self._say(f'#{item["number"]}: its card is archived; left alone')
             return
-        p = plan(self.cfg, {**item, 'working': working}, found[1] if found else None)
+        item = {**item, 'working': working}
+        if history_needed(self.cfg, item, found[1] if found else None):
+            item['unlabeled'] = self.repo.unlabeled(item['number'])
+        p = plan(self.cfg, item, found[1] if found else None)
         if p[0] or p[1]:
             self._apply(meta, [(f'#{item["number"]}', item['id'], found, p)])
 
@@ -638,7 +663,10 @@ class Sync:
         for c in ours.values():   # open cards too: labels that changed while no event ran
             if c['archived']:
                 continue
-            p = plan(self.cfg, c['content'], c['values'])
+            item = c['content']
+            if history_needed(self.cfg, item, c['values']):
+                item = {**item, 'unlabeled': self.repo.unlabeled(item['number'])}
+            p = plan(self.cfg, item, c['values'])
             if p[0] or p[1]:
                 todo.append((f'#{c["content"]["number"]}', c['content']['id'], (c['id'], c['values'], False), p))
         self._say(f'backfill: {len(cards)} cards read, {len(wanted)} open items, {len(todo)} to change')
@@ -647,9 +675,10 @@ class Sync:
 
 
 def from_event(sync, name, payload, repo):
-    """The items of one Actions event: issues (the issue), pull_request (the pull request), workflow_run of a
-    pull_request run in this repository (the pull requests whose head the run had)."""
-    if name == 'issues':
+    """The items of one Actions event: issues and issue_comment (the issue; a pull request's comment is skipped),
+    pull_request (the pull request), workflow_run of a pull_request run in this repository (the pull requests whose head
+    the run had)."""
+    if name in ('issues', 'issue_comment'):
         issue = payload.get('issue') or {}
         if issue.get('pull_request') or not isinstance(issue.get('number'), int):
             return sync._say('not an issue event; nothing to do')
