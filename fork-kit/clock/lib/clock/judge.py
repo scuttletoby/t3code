@@ -36,14 +36,20 @@ def step(state, verdict, offset, limit, unknown_runs, role_problems):
     else:
         state['unknowns'] = 0
         if verdict == 'drift':
-            problems.append(('drift', f'clock is {offset:+.3f} s off real time (limit {limit:g} s)'))
-    problems += [('role', text) for text in role_problems]
+            problems.append(('drift', drift_text(offset, limit)))
+    problems += [(f'role:{reason}', text) for reason, text in role_problems]
     return state, problems, informative
 
 
+def drift_text(offset, limit):
+    """The offset is the servers' time minus ours: positive means this clock is behind."""
+    return f'clock is {abs(offset):.2f} s {"behind" if offset > 0 else "ahead of"} real time (limit {limit:g} s)'
+
+
 def episode(problems):
-    """The key of an alert: the same problems keep one alert (a drift that changes size is the same drift)."""
-    return '|'.join(kind if kind != 'role' else f'role:{text}' for kind, text in problems) or None
+    """The key of an alert: the same problems keep one alert. Keys are fixed ids, never texts: a drift that changes
+    size, or a role problem naming other addresses, is the same episode."""
+    return '|'.join(kind for kind, _ in problems) or None
 
 
 def decide(state, problems, informative):

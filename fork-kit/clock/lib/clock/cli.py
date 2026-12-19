@@ -8,7 +8,7 @@ Tells the owner once per episode through the machine's alert channel (fork-kit/c
 Settings: the machine file's "clock" section (none: role system). One line per run. Exit codes: 0 fine (or the
 offset unknown fewer than unknownRuns checks in a row), 1 a problem (drift, unknown, role), 2 the check cannot run
 (the machine file, the state folder or file); that one alerts once per cause too (event check-failed)."""
-import fcntl, json, os, sys, tempfile
+import fcntl, json, os, sys, tempfile, time
 
 import machine_file
 from . import judge, roles, settings, sntp
@@ -17,6 +17,7 @@ KIT, EVENT, BROKEN_EVENT = 'clock', 'clock-wrong', 'check-failed'
 STATE_DIR = '/var/db/fork-clock' if sys.platform == 'darwin' else '/var/lib/fork-clock'
 MACHINE_FILE = None     # tests only: read this file instead of the fixed path
 MACHINE_OWNER = 0       # tests only: the uid that must own it (root)
+RECHECK_SECONDS = 15    # a first reading over the limit is read again this much later (a resume settles)
 
 
 def channel_alert(text, event=EVENT):
@@ -50,7 +51,9 @@ def load(path):
     version = state.get('version') if isinstance(state, dict) else None
     if type(version) is int and version > judge.STATE_VERSION:
         raise StateError(f'{path}: version {version} is newer than this kit knows; update the kit')
-    if version != judge.STATE_VERSION or set(state) != set(judge.new_state()):
+    if version != judge.STATE_VERSION or set(state) != set(judge.new_state()) \
+            or type(state['unknowns']) is not int or state['unknowns'] < 0 \
+            or not (state['alerted'] is None or isinstance(state['alerted'], str)):
         return judge.new_state(), f'state file {path} is not one this kit knows: starting again'
     return state, ''
 
@@ -73,10 +76,17 @@ def save(path, state):
         raise
 
 
-def look(cfg, ask=sntp.ask_all, run=roles.run, platform=sys.platform):
-    """One look now: (verdict, offset, answered, role seen, role problems)."""
+def look(cfg, ask=sntp.ask_all, run=roles.run, platform=sys.platform, pause=None, say=print):
+    """One look now: (verdict, offset, answered, role seen, role problems, answers). With `pause`, a first reading
+    over the limit is read again RECHECK_SECONDS later and the second one decides: a clock that a resume left
+    behind is stepped within seconds, and alerting on that would alert after every sleep."""
     answers = ask(cfg['servers'])
     verdict, offset, answered = judge.reading([o for _, o, _ in answers], cfg['limitSeconds'])
+    if verdict == 'drift' and pause:
+        say(f'clock-check: offset {offset:+.3f} s is over the limit: reading again in {RECHECK_SECONDS} s')
+        pause(RECHECK_SECONDS)
+        answers = ask(cfg['servers'])
+        verdict, offset, answered = judge.reading([o for _, o, _ in answers], cfg['limitSeconds'])
     seen, problems = roles.check(cfg['role'], platform, run)
     return verdict, offset, answered, seen, problems, answers
 
@@ -91,7 +101,7 @@ def line(cfg, verdict, offset, answered, seen, problems, unknowns=None):
 
 
 def check(cfg, say=print, send=channel_alert, ask=sntp.ask_all, run=roles.run, platform=sys.platform,
-          state_dir=None):
+          state_dir=None, pause=time.sleep):
     state_dir = state_dir or STATE_DIR
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     lock = os.open(os.path.join(state_dir, 'lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
@@ -105,7 +115,7 @@ def check(cfg, say=print, send=channel_alert, ask=sntp.ask_all, run=roles.run, p
         state, why = load(path)
         if why:
             say(f'clock-check: {why}')
-        verdict, offset, answered, seen, role_problems, answers = look(cfg, ask, run, platform)
+        verdict, offset, answered, seen, role_problems, answers = look(cfg, ask, run, platform, pause, say)
         state, problems, informative = judge.step(state, verdict, offset, cfg['limitSeconds'], cfg['unknownRuns'],
                                                   role_problems)
         say(line(cfg, verdict, offset, answered, seen, problems, state['unknowns']))
@@ -136,6 +146,10 @@ def broken(why, say, send, state_dir):
     say(f'clock-check: cannot check: {why}')
     marker = os.path.join(state_dir or STATE_DIR, 'broken')
     try:
+        os.makedirs(state_dir or STATE_DIR, mode=0o700, exist_ok=True)
+    except OSError:
+        pass
+    try:
         with open(marker, encoding='utf-8') as f:
             if f.read() == why:
                 return 2
@@ -164,8 +178,8 @@ def main(argv, say=print, send=channel_alert, state_dir=None, **kw):
         return broken(str(ex), say, send, state_dir) if argv[0] == 'check' else (say(f'clock-check: {ex}') or 2)
     if argv[0] == 'status':
         verdict, offset, answered, seen, role_problems, answers = look(cfg, **kw)
-        problems = ([('drift', f'clock is {offset:+.3f} s off')] if verdict == 'drift' else []) + \
-            [('role', t) for t in role_problems]
+        problems = ([('drift', judge.drift_text(offset, cfg['limitSeconds']))] if verdict == 'drift' else []) + \
+            [(f'role:{reason}', t) for reason, t in role_problems]
         say(line(cfg, verdict, offset, answered, seen, problems))
         for name, off, why in answers:
             say(f'  {name}: ' + (f'{off:+.4f} s' if off is not None else why))
