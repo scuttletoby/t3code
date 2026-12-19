@@ -75,6 +75,10 @@ def _journal(cfg, add, info, own_id):
         return add('journal', False, f'{journal.describe(last)}; {journal.SETTLE_HINT}')
     if last is not None and last.get('scratch') and (last['end'] or {}).get('result') != 'ok':
         info.append(f'last run: {journal.describe(last)}; it changed only its own clone: nothing to settle')
+    elif (last is not None and journal.only_throwaway(last) and (last['end'] or {}).get('result') != 'ok'
+          and not last['settled']):
+        info.append(f'last run: {journal.describe(last)}; it changed only its own pre-copy folder (no manifest, never '
+                    'used; status names it if it is still there): nothing to settle')
     elif last is not None and last['end'] is not None and last['end']['result'] != 'ok' and not last['settled']:
         info.append(f'last run: {last["command"]} ended {last["end"]["result"]} before its first step: '
                     f'{last["end"]["detail"]}')
