@@ -234,9 +234,9 @@ export function handoffAtTurnEnd(facts: Omit<HandoffFacts, "trigger">): HandoffD
 }
 
 /**
- * Claude's auto-compact point less the margin: past it a turn's tool calls are refused and the
- * session's own background work holds a size handoff only for a time. Absent when Claude reports no
- * compact point or the margin is 0 (never refuse). A margin not set is the default one.
+ * Claude's auto-compact point less the margin: past it a turn's tool calls are refused, but for the
+ * agent writing its own state. Absent when Claude reports no compact point or the margin is 0 (never
+ * refuse). A margin not set is the default one.
  */
 export function handoffHardLine(
   compactAtTokens: number | undefined,
@@ -269,21 +269,22 @@ export function sizeHandoffHolds(blocker: HandoffBlocker, hold: SizeHandoffHold)
 }
 
 /**
- * Claude tools whose call leaves work running in the session after it returns: an agent (they run
- * in the background unless `run_in_background: false`), a message that wakes one, a monitor, a
- * workflow, and a shell command sent to the background. Its own work holds a due size handoff, so
- * from the size backstop on the size guard refuses these: the work drains and the handoff runs.
+ * Claude tools whose call leaves work running in the session after it returns: an agent (in the
+ * background unless `run_in_background: false`; a remote one always), a monitor, a workflow, and a
+ * shell command sent to the background. `SendMessage` stays: a running agent may wait for a reply.
  */
-const BACKGROUND_TOOLS = new Set(["Agent", "Task", "SendMessage", "Monitor", "Workflow"]);
+const BACKGROUND_TOOLS = new Set(["Agent", "Task", "Monitor", "Workflow"]);
 const BACKGROUND_FLAG_TOOLS = new Set(["Bash", "PowerShell"]);
 
 /** Whether a Claude tool call starts or wakes background work of the session (`BACKGROUND_TOOLS`). */
 export function startsSessionBackgroundWork(name: string, input: unknown): boolean {
-  const flag =
+  const fields =
     typeof input === "object" && input !== null
-      ? (input as { readonly run_in_background?: unknown }).run_in_background
-      : undefined;
-  if (BACKGROUND_TOOLS.has(name)) return !((name === "Agent" || name === "Task") && flag === false);
+      ? (input as { readonly run_in_background?: unknown; readonly isolation?: unknown })
+      : {};
+  const flag = fields.run_in_background;
+  if (name === "Agent" || name === "Task") return flag !== false || fields.isolation === "remote";
+  if (BACKGROUND_TOOLS.has(name)) return true;
   return BACKGROUND_FLAG_TOOLS.has(name) && flag === true;
 }
 

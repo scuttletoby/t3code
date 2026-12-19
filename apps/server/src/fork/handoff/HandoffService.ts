@@ -855,6 +855,7 @@ export const make = Effect.gen(function* () {
     if (refusedTooLong(threadId, run.id, nowMs)) {
       refusedSince.delete(threadId);
       endedWork.delete(threadId);
+      waitedSince.delete(threadId);
       yield* withStores(
         noticeHandoffNotSent({
           threadId,
@@ -1055,6 +1056,8 @@ export const make = Effect.gen(function* () {
     const resolved = threadHandoffSettings(current, thread.projectId, threadId);
     if (resolved.mode !== "handoff") return;
     const reading = yield* sizeReading(threadId);
+    // The compacted session carries on: a later size handoff waits for its work afresh.
+    waitedSince.delete(threadId);
     const fields = {
       threadId,
       trigger,

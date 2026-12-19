@@ -1615,16 +1615,22 @@ describe("HandoffService", () => {
 
       it.effect("under the hard line with background work: new background work is refused", () =>
         Effect.gen(function* () {
-          const { sizeGuard } = yield* harness({
+          const state: Parameters<typeof harness>[0] = {
             data: working(sized(151_000), "subagent"),
             settings: on,
-          });
+            runsUnread: false,
+          };
+          const { sizeGuard } = yield* harness(state);
           const agent = { id: "toolu_3", name: "Agent" };
           const refused = yield* sizeGuard(agent, undefined, true);
           expect(refused.kind === "hold" ? refused.refusal : refused.kind).toMatch(
             /^Refused: context 151K is past the handoff size/u,
           );
           expect((yield* sizeGuard(bash)).kind).toBe("note");
+          // A failed read refuses it too, as the last read said the turn end hands off.
+          state.runsUnread = true;
+          expect((yield* sizeGuard(agent, undefined, true)).kind).toBe("hold");
+          expect((yield* sizeGuard(bash)).kind).toBe("run");
         }),
       );
 

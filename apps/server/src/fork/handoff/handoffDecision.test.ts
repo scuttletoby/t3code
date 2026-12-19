@@ -248,7 +248,9 @@ describe("handoffSizeGuard: a tool call in a turn past the size backstop", () =>
     expect(starts("Agent", { prompt: "x" })).toBe(true);
     expect(starts("Agent", { prompt: "x", run_in_background: false })).toBe(false);
     expect(starts("Monitor", {})).toBe(true);
-    expect(starts("SendMessage", { to: "a" })).toBe(true);
+    expect(starts("Agent", { run_in_background: false, isolation: "remote" })).toBe(true);
+    // A running agent may wait for its lead's reply.
+    expect(starts("SendMessage", { to: "a" })).toBe(false);
     expect(starts("Bash", { command: "x", run_in_background: true })).toBe(true);
     expect(starts("Bash", { command: "x" })).toBe(false);
     expect(starts("mcp__t3-code__delegate_task", {})).toBe(false);

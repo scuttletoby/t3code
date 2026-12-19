@@ -467,8 +467,9 @@ before any handoff:
 - Then T3 ends the old session with the work that is left and sends the handoff, which names that
   work. A provider whose one process serves several threads keeps its process.
 - While the handoff waits for background work, from the size backstop on, a call that starts more
-  is refused: an `Agent` (unless `run_in_background` is false), `SendMessage`, `Monitor`, `Workflow`,
-  and a `Bash` or `PowerShell` command with `run_in_background`. The refusal says to start new work
+  is refused: an `Agent` (unless `run_in_background` is false and it is not remote), `Monitor`,
+  `Workflow`, and a `Bash` or `PowerShell` command with `run_in_background`. `SendMessage` still
+  runs, as a running agent may be waiting for a reply. The refusal says to start new work
   as a T3 child (`delegate_task`, `t3_thread_launch`), which runs on across the handoff. Other calls
   get the wrap-up note below the hard line.
 - A Claude sub-agent compacting its own context is not reported as the thread compacting.
