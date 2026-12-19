@@ -34,6 +34,8 @@ import { Waits } from "../../../waits/WaitWorker.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
+import { BackgroundPolicy } from "../../../background/BackgroundPolicy.ts";
+import { SessionStore } from "../../../auth/SessionStore.ts";
 
 const MINE = ThreadId.make("thread:mine");
 const OTHER = ThreadId.make("thread:other");
@@ -90,6 +92,8 @@ const toolsLayer = McpHttpServer.layerForkTools.pipe(
       Layer.mock(ProjectService)({}),
       Layer.mock(ProviderRegistry.ProviderRegistry)({}),
       Layer.mock(LaneStore)({}),
+      Layer.mock(BackgroundPolicy)({}),
+      Layer.mock(SessionStore)({ cookieName: "unused", legacyCookieName: undefined }),
       ServerSettingsService.layerTest({}),
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-needs-you-tool-" }).pipe(
         Layer.provideMerge(NodeServices.layer),

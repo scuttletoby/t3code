@@ -30,6 +30,8 @@ import { Waits } from "../../../waits/WaitWorker.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
+import { BackgroundPolicy } from "../../../background/BackgroundPolicy.ts";
+import { SessionStore } from "../../../auth/SessionStore.ts";
 
 const PROJECT = ProjectId.make("project:mcp-test");
 const ORCH = ThreadId.make("thread:orch");
@@ -167,6 +169,8 @@ const toolsLayer = (
         // The other fork tools' services; these tests never call them.
         Layer.mock(Waits)({}),
         Layer.mock(LaneStore)({}),
+        Layer.mock(BackgroundPolicy)({}),
+        Layer.mock(SessionStore)({ cookieName: "unused", legacyCookieName: undefined }),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
         Layer.mock(Playtest)({ filePath: "unused" }),
