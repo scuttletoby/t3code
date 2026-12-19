@@ -6,7 +6,7 @@ which the next run throws away and redoes, so a stop needs no settling. The old 
 _guard_old (in R0 and again right before the removal), its mark last, so a run killed half-way leaves a folder the
 next run still knows as its own.
 """
-import contextlib, ctypes, json, os, random, shutil, signal, socket, stat, subprocess, sys, tempfile, time
+import contextlib, ctypes, errno, json, os, random, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 
 from golive import coldcopy, journal, live, osadapter
 
@@ -143,35 +143,71 @@ def _overlap(path, other):
             or (mine is not None and (mine.st_dev, mine.st_ino) in _ids(other)))
 
 
+GONE = (errno.ENOENT, errno.ENOTDIR)  # a live path T3 removed, or replaced with a file, while it was looked at
+
+
 def _live_links(home, done='nothing was changed'):
     """[(link, where it leads: its real path)] of every link in the live userdata, at any depth, also in the folders
     the copy skips (links are not followed into). The live T3 reads and writes where they lead, so that is live data
-    too. Links inside a folder a link leads to are not walked (the copy does not follow them either). The live T3 runs
-    meanwhile and makes and removes folders all the time (its atomic write's t3-write-* temp folder, provider temp
-    and usage homes, agents' scratch): a folder below userdata that is gone, or a file now, when the walk comes to
-    list it is left out, as the copy's live walk does (coldcopy.plan, LIVE_GONE). Its links went with it, or were
-    moved: a folder moved to a part already walked goes unseen whether or not the walk sees it go (moved before its
-    parent is listed, nothing fails), so refusing on a gone folder held nothing and refused every rehearsal of a busy
-    home (home-server 12-19). A gone or replaced userdata itself still refuses: "run again"."""
+    too. Links inside a folder a link leads to are not walked (the copy does not follow them either).
+
+    The live T3 runs meanwhile and makes and removes folders and links all the time (its atomic write's t3-write-*
+    temp folders, provider temp and usage homes, agents' scratch with node_modules links), so each walk is a snapshot,
+    as the copy's live walk is: a folder that is gone, or a file now, when the walk comes to list it is left out (its
+    links went with it), and so is a link gone or no longer a link when it is resolved. A folder that became a link
+    (after its parent's listing) is taken as that link and not walked into. A folder moved during the walk to a part
+    already walked is missed whether or not the walk sees it go (moved before its parent is listed, nothing fails),
+    so refusing on a gone folder caught it only by timing, never as a guarantee, and it refused every rehearsal of a
+    busy home (home-server 12-19); a link made after a walk is not seen either. userdata itself gone or replaced
+    (another file id after the walk) refuses: "run again"; any other error refuses, naming the path."""
     userdata = os.path.normpath(os.path.join(home, 'userdata'))
     if not os.path.isdir(userdata):
         return []
+    found = []
+
+    def resolve(path):
+        """Appends (path, real path) for a link; leaves out one T3 removed or made a non-link meanwhile."""
+        for _ in range(2):  # once more if still a link: the change was further along its chain
+            try:
+                found.append((path, os.path.realpath(path)))
+                return
+            except OSError as e:
+                if e.errno not in GONE + (errno.EINVAL,):
+                    raise
+                if not os.path.islink(path):
+                    return
+        raise journal.Refused(f'the live link {path} changed twice while the kit resolved it: run again, as the kit '
+                              f'cannot tell where it leads; {done}')
 
     def onerror(error):
-        if error.errno in coldcopy.LIVE_GONE and os.path.normpath(error.filename or userdata) != userdata:
-            return  # removed, or made a file, by the live T3 between its parent's listing and its own
-        raise error
-    found = []
+        path = os.path.normpath(error.filename or userdata)
+        if error.errno not in GONE or path == userdata:
+            raise error
+        if os.path.islink(path):  # a folder replaced with a link after its parent's listing: still a live link
+            resolve(path)
+        # else removed, or made a file, by the live T3 between its parent's listing and its own: left out
     try:
+        before = os.stat(userdata)
         for d, dirs, names in os.walk(userdata, onerror=onerror):
-            found += [(os.path.join(d, n), os.path.realpath(os.path.join(d, n))) for n in sorted(dirs + names)
-                      if os.path.islink(os.path.join(d, n))]
-    except (FileNotFoundError, NotADirectoryError) as e:  # userdata itself is gone or a file now
-        raise journal.Refused(f'the live userdata {userdata} was removed or replaced during the walk ({e}): run '
-                              f'again, as the kit cannot tell where its links lead; {done}') from None
+            if os.path.normpath(d) != userdata and os.path.islink(d):  # a folder replaced with a link after its
+                resolve(d)  # parent's listing: walk lists through it by path; it is that link, not walked into
+                dirs.clear()
+                continue
+            for n in sorted(dirs + names):
+                if os.path.islink(os.path.join(d, n)):
+                    resolve(os.path.join(d, n))
+        after = os.stat(userdata)
+    except (FileNotFoundError, NotADirectoryError) as e:
+        if os.path.normpath(e.filename or userdata) != userdata:
+            raise journal.Refused(f'the kit cannot look at the live path {e.filename} ({e.strerror}): it cannot tell '
+                                  f'where the links of the live userdata {userdata} lead; {done}') from None
+        after = None
     except OSError as e:
         raise journal.Refused(f'the live userdata {userdata} cannot be read ({e}): the kit cannot tell where its links '
                               f'lead; {done}') from None
+    if after is None or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+        raise journal.Refused(f'the live userdata {userdata} was removed or replaced during the walk: run again, as '
+                              f'the kit cannot tell where its links lead; {done}')
     return found
 
 
