@@ -208,7 +208,8 @@ def own_cgroup():
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup), else None. One rule with
     lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneScopeRule checks they agree (the
-    same body, and the same answers); plain heavy loads no kit module, so this copy stays."""
+    same body, and the same answers); plain heavy loads only the small lib/heavy_signals.py, not lib/heavy_facts.py,
+    so this copy stays."""
     if not cgroup or not slice_cg:
         return None
     parent, _, leaf = cgroup.rpartition('/')
@@ -517,7 +518,7 @@ def others_can_swap(path):
     """True when a folder above `path` (links resolved) is not root's or this user's, or a group or others can write it
     and it is not sticky: someone else could swap a part of the path after it was checked (#951; lib/heavy_sweep.py
     others_can_swap and lib/heavy_facts.py swappable, the same rule: tests/facts.test.py OneRule checks they agree;
-    plain heavy loads no kit module, so this copy stays)."""
+    plain heavy loads only the small lib/heavy_signals.py, not those modules, so this copy stays)."""
     uid, at = os.geteuid(), path
     while at != '/':
         at = os.path.dirname(at)
@@ -1128,7 +1129,7 @@ def run(argv, cfg, job=None):
 
 
 def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None):
-
+    signal_waits()      # a kit that cannot load it fails here, before any signal is blocked or a guard exists
     ignored = [s for s in WATCH + FORWARD if signal.getsignal(s) == signal.SIG_IGN]
     watch = [s for s in WATCH if s not in ignored]
     forward = [s for s in FORWARD if s not in ignored]
@@ -1345,8 +1346,8 @@ def self_check():
 
 
 def kit_module(name):
-    """lib/<name>.py of this kit, loaded only when a verb or option needs it (plain heavy never does), by the kit's
-    one loader (lib/kit_load.py, #800 item 5)."""
+    """lib/<name>.py of this kit, loaded only when it is needed (plain heavy loads only lib/heavy_signals.py), by the
+    kit's one loader (lib/kit_load.py, #800 item 5)."""
     lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib')
     sys.path[:] = [lib] + [p for p in sys.path if p != lib]
     if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != lib:
