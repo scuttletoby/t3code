@@ -1,6 +1,0 @@
-{
-  "why": "Regression test for #2278: the shorter-question test starts a smooth end follow itself just before the question shrinks, so an inset settle whose pins queue behind a running animated scroll fails it every time, not only on a busy machine. One line before upstream's rerender.",
-  "added": [
-    "void props.listRef.current!.scrollToEnd({ animated: true }); // Fork: a smooth follow still runs"
-  ]
-}
