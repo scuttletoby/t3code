@@ -217,6 +217,11 @@ class Gate(unittest.TestCase):
         self.passes('POST', '/containers/create', self.create({'NetworkMode': 'proj_default'},
                                                               NetworkingConfig={'EndpointsConfig': {'proj_default': {}}}))
         self.passes('POST', '/networks/proj_default/connect', {'Container': 'a'})
+        # NetworkID names the network ahead of its key: never set by a client.
+        nid = {'proj_default': {'NetworkID': 'host'}}
+        self.refused('POST', '/containers/create', self.create({'NetworkMode': 'proj_default'},
+                                                               NetworkingConfig={'EndpointsConfig': nid}))
+        self.refused('POST', '/networks/proj_default/connect', {'Container': 'a', 'EndpointConfig': nid['proj_default']})
 
     def upgrade(self, answer, then):
         """An upgrade request with `then` sent right behind it; dockerd answers `answer` and keeps the connection.
