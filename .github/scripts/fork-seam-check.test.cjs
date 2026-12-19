@@ -524,10 +524,71 @@ test("a malformed config throws instead of guarding nothing", () => {
 });
 
 // The real files: read from the working tree, or from HEAD in a sparse checkout that leaves them out.
-const readReal = (file) =>
-  fs.existsSync(path.join(REPO_ROOT, file))
-    ? fs.readFileSync(path.join(REPO_ROOT, file), "utf8")
-    : execFileSync("git", ["-C", REPO_ROOT, "show", `HEAD:${file}`], { encoding: "utf8" });
+// That checkout (fork-tests' Workflow lint job) is also blob:none, so a file outside it has no blob
+// here: git would fetch each from GitHub on its first read, one request each. The seam list names
+// about 110 upstream files, so those reads took most of this file's time and, on a slow GitHub day,
+// over its 240 s limit. prefetchReal gets every missing blob in one fetch (about a second); reads
+// never fetch (GIT_NO_LAZY_FETCH), so a read prefetchReal missed fails here instead of going slow.
+const REAL_FETCH_MS = 60_000;
+const realFetched = new Set();
+const realGit = (args, options = {}) =>
+  execFileSync("git", ["-C", REPO_ROOT, ...args], {
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+    ...options,
+    env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
+  });
+/** The promisor remote of a partial clone, or undefined: then every blob is here. */
+const realPromisor = () => {
+  let lines = "";
+  try {
+    lines = realGit(["config", "--get-regexp", "^remote\\..*\\.promisor$"]);
+  } catch {
+    return undefined; // Exit 1: no such key.
+  }
+  const line = lines.split("\n").find((entry) => / true$/i.test(entry));
+  return line?.match(/^remote\.(.+)\.promisor /i)?.[1];
+};
+/** Fetches, in one request, the HEAD blobs of `files` that are not on disk (a sparse checkout's). */
+function prefetchReal(files) {
+  const absent = [...new Set(files)].filter(
+    (file) => !realFetched.has(file) && !fs.existsSync(path.join(REPO_ROOT, file)),
+  );
+  if (absent.length === 0) return;
+  const remote = realPromisor();
+  if (remote !== undefined) {
+    const ids = realGit(["ls-tree", "-z", "--full-tree", "HEAD", "--", ...absent])
+      .split("\0")
+      .map((record) => record.match(/^\d+ blob ([0-9a-f]+)\t/)?.[1])
+      .filter(Boolean);
+    if (ids.length > 0) {
+      // The fetch git's own lazy read runs, for all ids at once; bounded, never waited out.
+      realGit(
+        [
+          "-c",
+          "fetch.negotiationAlgorithm=noop",
+          "fetch",
+          "--quiet",
+          "--no-tags",
+          "--no-write-fetch-head",
+          "--recurse-submodules=no",
+          "--filter=blob:none",
+          "--stdin",
+          remote,
+        ],
+        { input: `${ids.join("\n")}\n`, timeout: REAL_FETCH_MS },
+      );
+    }
+  }
+  for (const file of absent) realFetched.add(file);
+}
+const readReal = (file) => {
+  if (fs.existsSync(path.join(REPO_ROOT, file))) {
+    return fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+  }
+  prefetchReal([file]);
+  return realGit(["show", `HEAD:${file}`]);
+};
 // The real list as the check reads it: CONFIG and its entry files (from HEAD in a sparse checkout).
 const realList = () => {
   const dir = path.join(REPO_ROOT, ENTRIES);
@@ -627,7 +688,9 @@ test("every listed seam line is in its file and no announced one is yet, so the 
       return undefined;
     }
   };
-  assert.deepEqual(findStaleSeamLines(realConfig().files, read), []);
+  const files = realConfig().files;
+  prefetchReal(Object.keys(files));
+  assert.deepEqual(findStaleSeamLines(files, read), []);
 });
 
 test("the stale-list check: a listed line must be in its file, an announced one not yet", () => {
