@@ -172,16 +172,22 @@ jobs:
             base=$HEAD_SHA
             echo "::notice::A newer run of $caller already checked $HEAD_SHA (it is an ancestor of $prev): nothing to check."
           else
+            # main rewritten (fork-follow's rebase): the newest of prev's first parents that is on main's first-parent
+            # line or has a copy there (by author, time and subject; the newest copy). fork-follow drops a patch that
+            # became empty and a side branch's commit has no copy of its own, so prev itself may have none.
             git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' HEAD > "$log"
             git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' "$prev" > "$log.prev"
-            base=$(awk -F '\037' '
-              NR == FNR { on[$1] = 1; copy[$2 FS $3 FS $4 FS $5] = $1; next }
-              $1 in on { print $1; exit }
-              ($2 FS $3 FS $4 FS $5) in copy { print copy[$2 FS $3 FS $4 FS $5]; exit }' "$log" "$log.prev")
-            if [[ -n "$base" ]]; then
-              echo "::notice::main was rewritten since $prev was checked: the range starts at $base."
-            else
+            found=$(awk -F '\037' '
+              NR == FNR { on[$1] = 1; k = $2 FS $3 FS $4 FS $5; if (!(k in copy)) copy[k] = $1; next }
+              $1 in on { print $1, $1; exit }
+              ($2 FS $3 FS $4 FS $5) in copy { print copy[$2 FS $3 FS $4 FS $5], $1; exit }' "$log" "$log.prev")
+            base=${found%% *}
+            if [[ -z "$base" ]]; then
               why="The last run of $caller whose fork checks passed checked $prev; neither it nor a commit before it is on main or has a rebased copy there"
+            elif [[ "${found#* }" == "$prev" ]]; then
+              echo "::notice::main was rewritten since $prev was checked: it is now $base, where the range starts."
+            else
+              echo "::warning::The last run of $caller whose fork checks passed checked $prev, which has no copy on main (fork-follow drops a patch that became empty; a side branch's commit has none): the range starts at ${found#* }, the newest of its first parents on main or with a copy there, now $base."
             fi
           fi
           if [[ -n "$hand" && "$base" != "$hand" ]] && { [[ -z "$base" ]] || git merge-base --is-ancestor "$base" "$hand"; }; then

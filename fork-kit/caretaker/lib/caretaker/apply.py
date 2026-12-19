@@ -5,7 +5,7 @@ what it set itself).
 
 In shadow mode nothing is written: each action is recorded as `would` and the run's plan is kept for a look
 (`caretaker run --dry-run` does the same once)."""
-import fcntl, hashlib, json, os, re, subprocess, time
+import fcntl, hashlib, json, os, re, subprocess, time, urllib.parse
 
 from . import rules, snapshot
 from .gh import GhError
@@ -159,16 +159,17 @@ class Applier:
         if sha != a['sha']:
             return 'skip', 'it has new commits', None
         owner = repo.split('/')[0]
-        users = self.gh.rest('GET', f'repos/{repo}/pulls?state=open&head={owner}:{b}&per_page=5')
+        qh, qb = (urllib.parse.quote(x, safe='/') for x in (f'{owner}:{b}', b))
+        users = self.gh.rest('GET', f'repos/{repo}/pulls?state=open&head={qh}&per_page=5')
         if not isinstance(users, list) or users:
             return 'skip', 'an open pull request uses it (or GitHub did not say)', None
-        bases = self.gh.rest('GET', f'repos/{repo}/pulls?state=open&base={b}&per_page=5')
+        bases = self.gh.rest('GET', f'repos/{repo}/pulls?state=open&base={qb}&per_page=5')
         if not isinstance(bases, list) or bases:
             return 'skip', 'an open pull request merges into it (or GitHub did not say)', None
         rec = {'branch': b, 'sha': sha, 'pr': a['pr']}
         if not self.write:
             return 'would', f'delete branch of #{a["pr"]}', rec
-        self.gh.rest('DELETE', f'repos/{repo}/git/refs/heads/{b}')
+        self.gh.rest('DELETE', f'repos/{repo}/git/refs/heads/{qb}')
         return 'done', f'deleted the branch of #{a["pr"]} (merged)', rec
 
     # ---------------------------------------------------------------------------------------------- queue
@@ -203,7 +204,7 @@ class Applier:
                 return 'skip', f'its cause is already in a PR comment at this head ({url})', None
         brief = self._brief(iid, w, self._task(a, repo, words, cfg['ownerLabel']))
         item = {'id': iid, 'title': f'{a["kind"]} #{a["pr"]}: {a["title"]}'[:120], 'kind': 'writer',
-                'brief': brief, 'repo': repo, 'pr': a['pr'],
+                'brief': brief, 'repo': repo, 'pr': a['pr'], 'head': a['head'],
                 'priority': w.get('priority', 5), 'parentThreadId': w['parentThreadId']}
         for k in ('model', 'effort', 'machines', 'account', 'capacityMb'):
             if w.get(k) is not None:

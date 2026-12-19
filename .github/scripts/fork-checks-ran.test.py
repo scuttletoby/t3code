@@ -775,8 +775,54 @@ class BaseConfig(unittest.TestCase):
         calls, real = [], subprocess.run
         with mock.patch.object(fcr.subprocess, 'run', lambda a, **k: calls.append((a, k.get('env') or {})) or real(a, **k)):
             self.assertEqual(self.load(work, base)['check'], CFG['check'])
-        # The presence check never fetches by itself (a lazy fetch: unbounded, never tried again; #2050): the fetch does.
-        self.assertEqual([(a[1], e.get('GIT_NO_LAZY_FETCH')) for a, e in calls][:2], [('cat-file', '1'), ('fetch', None)])
+        # No read fetches by itself (a lazy fetch: unbounded, never tried again; #2050): the fetches do, the commit's,
+        # then the config's blob (outside the sparse checkout, so not here either; nightly audit #2220).
+        self.assertEqual([(a[1], e.get('GIT_NO_LAZY_FETCH')) for a, e in calls],
+                         [('cat-file', '1'), ('fetch', '1'), ('rev-parse', '1'), ('cat-file', '1'), ('fetch', '1'),
+                          ('cat-file', '1')])
+
+    def partial(self, faults=()):
+        """A partial checkout (blob:none) holding the base commit but not its config's blob, and load()'s git calls with
+        `faults` (stderr per failed try of a fetch, in order) put in front of the real ones."""
+        top = tempfile.mkdtemp(dir=self.tmp)
+        origin = os.path.join(top, 'origin')
+        base, = make_repo(origin, [{fcr.CONFIG_PATH: policies(), 'README': 'x'}])
+        git(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        git(origin, 'config', 'uploadpack.allowFilter', 'true')
+        work = os.path.join(top, 'work')
+        os.makedirs(work)
+        git(work, 'init', '-q')
+        git(work, 'remote', 'add', 'origin', 'file://' + origin)
+        git(work, 'fetch', '-q', '--depth=1', '--filter=blob:none', 'origin', base)
+        calls, waits, faults, real = [], [], list(faults), subprocess.run
+
+        def run(a, **k):
+            calls.append(a[1])
+            if a[1] == 'fetch' and faults:
+                return subprocess.CompletedProcess(a, 128, b'', faults.pop(0).encode())
+            return real(a, **k)
+        with mock.patch.object(fcr.subprocess, 'run', run):
+            try:
+                return fcr.base_config(base, cwd=work, env={**os.environ, **GIT_ENV}, sleep=waits.append), calls, waits
+            except fcr.ConfigError as e:
+                return e, calls, waits
+
+    @unittest.skipUnless(GIT_LAZY_FETCH_SWITCH, 'git < 2.44 has no GIT_NO_LAZY_FETCH (the hosted runners have it)')
+    def test_the_config_blob_is_fetched_and_tried_again_after_a_connection_error(self):
+        """Nightly audit #2220: the config's blob is outside the sparse checkout, so reading it fetched it lazily, once,
+        with no retry; a git blip then failed an outside author's fork-ci-result closed (#2050)."""
+        cfg, calls, waits = self.partial()
+        self.assertEqual((cfg['check'], calls), (CFG['check'], ['cat-file', 'rev-parse', 'cat-file', 'fetch', 'cat-file']))
+        blip = 'fatal: unable to access \'https://github.com/o/r/\': Failed to connect to github.com port 443'
+        cfg, calls, waits = self.partial([blip, 'error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly'])
+        self.assertEqual((cfg['check'], calls.count('fetch'), waits), (CFG['check'], 3, [5, 10]))
+        got, calls, waits = self.partial([blip] * 4)
+        self.assertIsInstance(got, fcr.ConfigError)
+        self.assertEqual((calls.count('fetch'), waits), (4, [5, 10, 20]))
+        got, calls, waits = self.partial(['fatal: remote error: upload-pack: not our ref ' + 'f' * 40])
+        self.assertIsInstance(got, fcr.ConfigError)   # not a connection error: no second try
+        self.assertEqual((calls.count('fetch'), waits), (1, []))
+        self.assertLessEqual(len(calls), fcr.GIT_CALLS)
 
     def test_git_calls_stay_within_the_budget(self):
         # The contract's timeout budget counts GIT_CALLS calls of GIT_TIMEOUT s each (fork-contracts.test.py).
@@ -799,7 +845,8 @@ class BaseConfig(unittest.TestCase):
             self.assertEqual(self.load(work, base)['check'], CFG['check'])
         finally:
             fcr.subprocess.run = real
-        self.assertEqual(timeouts, [fcr.GIT_TIMEOUT] * fcr.GIT_CALLS)
+        self.assertEqual(set(timeouts), {fcr.GIT_TIMEOUT})
+        self.assertLessEqual(len(timeouts), fcr.GIT_CALLS)
 
     def test_base_commit_that_cannot_be_fetched_fails(self):
         repo = os.path.join(self.tmp, 'r')

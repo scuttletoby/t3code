@@ -227,12 +227,13 @@ jobs:
 
   # Where the macOS build and its signature check run (.github/fork-fleet.md, "The release pool"): the
   # owner's Mac when this is a manual run on main by the owner (the upstream sync's release, a
-  # workflow_call, never is) and the Mac's dispatcher reported a free slot (awake, on power, lid
-  # open, memory free) within 3 minutes; GitHub-hosted otherwise, and always with the repository
-  # variable FORK_RELEASE_RUNNERS=github. The script comes from this workflow's own commit. Each
-  # label ends with -a<this attempt>, so a re-run of failed jobs (route does not run again) takes
-  # the hosted runner. A job that waits 3 minutes for the Mac's runner cancels the run
-  # (release_watch), and fork-fleet.yml's rescue then re-runs the failed jobs GitHub-hosted.
+  # workflow_call, never is) that builds a commit on main (not another branch or a pull request's
+  # head: the ref input), and the Mac's dispatcher reported a free slot (awake, on power, lid open,
+  # memory free) within 3 minutes; GitHub-hosted otherwise, and always with the repository variable
+  # FORK_RELEASE_RUNNERS=github. The script comes from this workflow's own commit. Each label ends
+  # with -a<this attempt>, so a re-run of failed jobs (route does not run again) takes the hosted
+  # runner. A job that waits 3 minutes for the Mac's runner cancels the run (release_watch), and
+  # fork-fleet.yml's rescue then re-runs the Mac's jobs GitHub-hosted.
   route:
     name: Route macOS jobs
     needs: [preflight]
@@ -314,6 +315,8 @@ jobs:
         env:
           FLEET_MODE: ${{ vars.FORK_RELEASE_RUNNERS }}
           FLEET_BEACON_MAC: ${{ vars.FLEET_BEACON_MAC }}
+          # The commit the release builds: the Mac takes it only when it is on main (release_commit_refused).
+          RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
         run: python3 -I .github/scripts/fork-fleet.py route-release
 
   release_watch:

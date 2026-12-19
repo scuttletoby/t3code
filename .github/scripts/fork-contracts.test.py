@@ -6926,7 +6926,8 @@ def range_problems():
         calls_ok = calls == [] if pr else bool(calls) and calls[0].startswith(f"api {runs_url} ") and all(
             re.match(r"api repos/o/r/actions/runs/1\d\d/jobs\?filter=latest&per_page=100 ", c) for c in calls[1:])
         if (r.returncode == 0) != (want is not None) or got != want or got_head != want_head or not calls_ok \
-                or (want is None and "::error::" not in r.stdout + r.stderr and isinstance(runs, list)):
+                or (want is None and "::error::" not in r.stdout + r.stderr and isinstance(runs, list)) \
+                or (runs == [("success", d)] and not re.search(f"::warning::.*{d}.*{f3}", r.stdout + r.stderr)):
             problems.append(f"{label}: exit {r.returncode}, base {got}, head {got_head}, want {want}..{want_head}, "
                             f"gh {calls[:3]}: {(r.stdout + r.stderr).strip()[-300:]}")
     return problems
