@@ -54,6 +54,15 @@ touched. A local copy is in `<stateDir>/report-NAME.md`. Listed:
   name;
 - what could not be read this run, and runs held by the bulk guard.
 
+**Red main (`mainRed`, opt-in per repository).** The newest finished run of each listed workflow on the default
+branch is read every run (with the ETag of the last answer: unchanged is a free 304). When it failed, timed out or
+could not start, a **Fix first** line goes above everything else in the report: how many runs in a row are red,
+since which commit, the failed jobs and steps (read once per run). With `threadId` and the T3 `server`, the
+caretaker also tells that thread at once, in write mode only, through T3's notify (no model call), and again every
+`remindMinutes` (120; 0 = once) while it stays red. A green run ends the line; nothing is sent for that. Unfinished,
+cancelled and skipped runs and runs of pull requests say nothing. `fixLabel` names the label that makes the fix PR
+merge before anything else (the message asks for it).
+
 The daily gardener report stays the safety net. Daytime fast lane (every kind `"queue"`): an open PR that does not
 wait on the owner and that no live writer has is caretaker work, so the only open work left is the owner's. The
 nightly audit keeps its own to-do list; the caretaker never holds a PR open for it.
@@ -93,6 +102,11 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
   from now (no writer at once); `--dry-run` and `mode: "shadow"` write nothing and keep the plan in
   `<stateDir>/plan.json`; the first run in a new mode reads everything again (full scan, boards, files), so the
   switch from shadow to write does at once what the shadow run planned.
+- _Red main:_ the message's request id is made from the streak (the repository's short name, the workflow, the
+  oldest red run back to the last green one, and the reminder number), so a run again or a run that stopped after
+  the message and before the state is saved sends the same message, which T3 sends once; T3 down or refusing: in
+  the report, and asked again (down) or not (refused) on the next run. Empty state: the streak is found again from
+  the runs; only a streak longer than the 20 runs read keeps its id from the state.
 
 ## Branch and tag pruning (`prune` in the config)
 
@@ -220,6 +234,12 @@ details stay in the local `prune-plan.json`.
         "flakyTests": ["<a known flaky test's name in the log>"],
         "maxReruns": 5
       },
+      "mainRed": {
+        "workflows": ["<daily full run on main>.yml"],
+        "threadId": "<thread that fixes main>",
+        "remindMinutes": 120,
+        "fixLabel": "<label that merges a PR first>"
+      },
       "writer": {
         "parentThreadId": "<thread>",
         "model": "<model>",
@@ -271,5 +291,6 @@ use, bulk guard, old state, bad config) against a fake GitHub, and the archive a
 
 General (this kit): the rules, the safety, the report and the installer, for any repositories, boards and files.
 Project (private config only): which repositories, boards, report issues, handoff files, parent threads, model,
+the red-main workflows, thread and fix label,
 writer brief headers and machine names; for pruning, the worktree folders and commands, pinned files, keep lists
 and tag families.
