@@ -576,6 +576,7 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
           NodeCrypto.layer,
           Layer.mock(PullRequestService.PullRequestService)({
             pollsChecks: () => false,
+            withSharedProjectReads: (effect) => effect,
             watchFingerprint: () => Effect.succeed(null),
             detail: () => Effect.succeed(pullRequestDetail({ projectId, number: 31, passed })),
             activity: noActivity,
@@ -619,6 +620,7 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
             NodeCrypto.layer,
             Layer.mock(PullRequestService.PullRequestService)({
               pollsChecks: () => false,
+              withSharedProjectReads: (effect) => effect,
               watchFingerprint: () => Effect.succeed(null),
               detail: () =>
                 Effect.fail(
