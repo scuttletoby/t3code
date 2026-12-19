@@ -536,11 +536,26 @@ check("workflow: Lint saves the Cargo cache only after the Rust tests passed, on
 
 # Files an app job names (or the routing every app job uses) must never be fork-owned: a fork-only pull request
 # changing one would skip the only jobs that use it.
+# A `uses:` of this repository's action pinned to a full commit id runs that commit's files, never the pull request's:
+# the pull request that moves the pin changes this workflow, which runs every job. Any other ref (a branch, a tag)
+# reads files that can move, so it names them.
+PINNED_USE = re.compile(rf"(?<![\w.-])(uses:\s*){re.escape(REPO)}/[\w./-]+@[0-9a-f]{{40}}(?![\w.-])")
+NAMED = re.compile(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./*-]*)")
+
+
+def names(text):
+    return {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in NAMED.findall(PINNED_USE.sub(r"\1", text))}
+
+
+check("workflow: an app job's use of this repo's action pinned by commit names no file; by a branch or tag it does",
+      names(f"uses: {REPO}/fork-ci/actions/checkout@{'a' * 40}") == set()
+      and names(f"uses: {REPO}/fork-ci/actions/checkout@main") == {"fork-ci/actions/checkout"}
+      and names(f"uses: {REPO}/fork-ci/actions/checkout@{'a' * 40}\nrun: fork-ci/actions/checkout/x.sh")
+      == {"fork-ci/actions/checkout/x.sh"})
 named = set()
 for name in app_jobs + ["changes", "merged steps"]:
     part = [st for st in lint_steps if st.get("name") in every] if name == "merged steps" else jobs[name]
-    text = yaml.safe_dump(part, width=10_000)
-    named |= {m.rstrip("/") + ("/x" if m.endswith("/") else "") for m in re.findall(r"(?<![\w.-])/?(\.github/[\w./-]+|fork-(?:ci|kit)/[\w./*-]*)", text)}
+    named |= names(yaml.safe_dump(part, width=10_000))
 # A folder named without its `/` (a GIT_TEMPLATE_DIR) stands for the files in it: a pull request changes files.
 named = {f for n in named for f in ([t for t in tracked if t.startswith(n.lstrip("/") + "/")] or [n.lstrip("/")])}
 check("workflow: a folder an app job names counts as the files in it",

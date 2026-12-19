@@ -632,7 +632,8 @@ class WorkflowShape(unittest.TestCase):
             for step in job.get("steps", []):
                 uses = step.get("uses")
                 if uses and not uses.startswith("./"):
-                    self.assertRegex(uses, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$", name)
+                    # owner/repo or an action's folder in it (fork-ci/actions/checkout), at a full commit id.
+                    self.assertRegex(uses, r"^[\w-][\w.-]*/[\w.-]+(?:/[\w-][\w.-]*)*@[0-9a-f]{40}$", name)
 
 
 if __name__ == "__main__":

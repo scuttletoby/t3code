@@ -323,7 +323,8 @@ def checkouts(root):
         if job not in NARROW_JOBS:
             continue
         j = jobs.setdefault(job, {'checkouts': 0, 'lists': []})
-        if re.match(r'^\s+(?:-\s+)?uses:\s+actions/checkout@', line):
+        # actions/checkout, or the fork's retried one (fork-ci/actions/checkout, #2191): the same sparse-checkout input.
+        if re.match(r'^\s+(?:-\s+)?uses:\s+(?:actions|scuttletoby/t3code/fork-ci/actions)/checkout@', line):
             j['checkouts'] += 1
         m = re.match(r'^(\s+)sparse-checkout:\s*\|\s*$', line)
         if m:

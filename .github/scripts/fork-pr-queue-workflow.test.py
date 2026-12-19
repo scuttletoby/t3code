@@ -168,11 +168,14 @@ with tempfile.TemporaryDirectory(prefix="fork-pr-queue-ws-") as top:
         check(f"removal: {label} fails and removes nothing",
               r.returncode != 0 and os.path.isdir(os.path.join(ws, "caller")), f"{r.returncode} {r.stderr}")
         shutil.rmtree(os.path.join(ws, "caller"), ignore_errors=True)
-pinned = all(re.fullmatch(r"actions/checkout@[0-9a-f]{40}", str(s.get("uses"))) for s in (caller, toolkit))
-check("both checkouts are actions/checkout pinned by commit", pinned)
+# fork-ci/actions/checkout: actions/checkout's inputs, its fetches tried again after a connection error (#2191).
+pinned = all(re.fullmatch(r"scuttletoby/t3code/fork-ci/actions/checkout@[0-9a-f]{40}", str(s.get("uses")))
+             for s in (caller, toolkit))
+check("both checkouts are fork-ci/actions/checkout pinned by commit", pinned)
 cw, tw = caller.get("with") or {}, toolkit.get("with") or {}
+# The job's token, as actions/checkout took it by default: a caller may be private. The action keeps it nowhere.
 check("the caller's checkout holds only the default branch's config, in its own folder (never a pull request's)",
-      cw == {"path": "caller", "ref": "${{ github.event.repository.default_branch }}",
+      cw == {"token": "${{ github.token }}", "path": "caller", "ref": "${{ github.event.repository.default_branch }}",
              "sparse-checkout": "${{ inputs.config }}", "sparse-checkout-cone-mode": False}, str(cw))
 check("the toolkit is checked out at this workflow's own repository and commit, not the caller's",
       tw.get("repository") == "${{ steps.toolkit.outputs.repo }}" and tw.get("ref") == "${{ steps.toolkit.outputs.sha }}"

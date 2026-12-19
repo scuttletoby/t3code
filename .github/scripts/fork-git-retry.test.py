@@ -299,6 +299,59 @@ class Helper(unittest.TestCase):
         self.assertEqual(p.stdout, "out 1\nout 2\n")
         self.assertEqual(stdins, ["a\nb\n", "a\nb\n"])
 
+    def test_a_checkout_cut_off_leaves_no_lock_for_the_next_try(self):
+        """A checkout cut off half-way leaves index.lock: the next try removes it when no process has it open, and
+        checks out; one a process holds stays (that try fails on it, at once)."""
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-git-retry-lock."))
+        try:
+            subprocess.run([REAL_GIT, "init", "-q", str(tmp / "repo")], check=True)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            # The first checkout takes the lock and hangs (cut at 1 s); later ones fail on a lock as git does.
+            (bin_dir / "git").write_text(f"""#!/bin/bash
+if [[ "$1" == checkout ]]; then
+  n=$(( $(cat "{tmp}/tries" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{tmp}/tries"
+  if (( n == 1 )); then : > .git/index.lock; exec sleep 30; fi
+  [[ ! -e .git/index.lock ]] || {{ echo "fatal: Unable to create '.git/index.lock': File exists." >&2; exit 128; }}
+  exit 0
+fi
+exec {REAL_GIT} "$@"
+""")
+            (bin_dir / "git").chmod(0o755)
+            # A holder named git (for the pgrep fallback) that keeps the lock open (for lsof).
+            shutil.copy(shutil.which("sleep"), tmp / "git")
+
+            def run(hold):
+                (tmp / "tries").unlink(missing_ok=True)
+                holder = None
+                if hold:
+                    (tmp / "repo/.git/index.lock").touch()
+                    with open(tmp / "repo/.git/index.lock") as lock:
+                        holder = subprocess.Popen([str(tmp / "git"), "30"], stdin=lock)
+                try:
+                    p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                                        f'. "{HELPER}"; git_retry checkout -q -f x'], cwd=tmp / "repo",
+                                       capture_output=True, text=True, timeout=60,
+                                       env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "GIT_RETRY_WAITS": "0 0 0",
+                                            "GIT_RETRY_TRY": "1"})
+                finally:
+                    if holder:
+                        holder.kill()
+                        holder.wait()
+                return p, int((tmp / "tries").read_text())
+
+            p, tries = run(False)
+            self.assertEqual((p.returncode, tries), (0, 2), p.stderr)
+            self.assertIn("(exit 124)", p.stderr)
+            self.assertIn("::warning::git_retry: removing .git/index.lock", p.stderr)
+            self.assertFalse((tmp / "repo/.git/index.lock").exists())
+            p, tries = run(True)
+            self.assertEqual((p.returncode, tries), (128, 2), p.stderr)
+            self.assertNotIn("removing", p.stderr)
+            self.assertTrue((tmp / "repo/.git/index.lock").exists())
+        finally:
+            shutil.rmtree(tmp)
+
     def test_default_bounds_fit_every_checkout(self):
         """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. With the 5 s kill grace, the checkout's worst case
         stays inside a bounded checkout step and leaves at least 2 minutes of every job's timeout to its other steps."""

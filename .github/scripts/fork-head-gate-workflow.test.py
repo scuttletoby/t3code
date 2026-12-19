@@ -180,7 +180,7 @@ for job_name, steps in (("guard", gsteps), ("gate", tsteps)):
     co = steps[1] if len(steps) > 1 else {}
     cw = co.get("with") or {}
     check(f"{job_name}: the gate is checked out at this workflow's own repository and commit, pinned, and nothing else",
-          re.fullmatch(r"actions/checkout@[0-9a-f]{40}", str(co.get("uses"))) is not None
+          re.fullmatch(r"scuttletoby/t3code/fork-ci/actions/checkout@[0-9a-f]{40}", str(co.get("uses"))) is not None
           and cw.get("repository") == "${{ steps.toolkit.outputs.repo }}"
           and cw.get("ref") == "${{ steps.toolkit.outputs.sha }}" and cw.get("path") == "toolkit"
           and set(cw) == {"repository", "ref", "path", "sparse-checkout"}
