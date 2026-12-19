@@ -8,6 +8,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -15,6 +16,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -39,6 +41,7 @@ import {
 import { CHILD_BACKGROUND_AGENT_REFUSAL } from "./claudeBackgroundAgents.ts";
 import { type McpProfileCarried } from "./mcpProfile.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
+import { serviceOnSql } from "./storeOnSql.ts";
 
 const fromFile = Schema.decodeSync(ServerSettings);
 const policyDocument = Schema.decodeUnknownSync(ManagedPolicyDocument);
@@ -1495,5 +1498,31 @@ describe("a task another machine delegated here (#532)", () => {
         const all = remoteTask("task", { name: "all", servers: "all", t3Tools: "all" });
         assert.strictEqual((yield* planned(REFUSE, all)).servers, "all");
       }),
+  );
+});
+
+describe("serviceOnSql: the profile's thread store reads the SqlClient it is handed", () => {
+  class Seen extends Context.Service<Seen, { readonly sql: SqlClient.SqlClient }>()(
+    "t3/fork/claudeMcpProfile.test/Seen",
+  ) {}
+  const seenLayer = Layer.effect(
+    Seen,
+    Effect.map(SqlClient.SqlClient, (sql) => ({ sql })),
+  );
+
+  it.effect("never the copy an enclosing layer build memoized on another SqlClient", () =>
+    Effect.gen(function* () {
+      const earlier = {} as SqlClient.SqlClient;
+      const handed = {} as SqlClient.SqlClient;
+      // The server's layer build: it already holds the store, built on its own client.
+      const memoMap = yield* Layer.makeMemoMap;
+      yield* Layer.buildWithMemoMap(seenLayer, memoMap, yield* Effect.scope).pipe(
+        Effect.provideService(SqlClient.SqlClient, earlier),
+      );
+      const seen = yield* serviceOnSql(Seen, seenLayer, handed).pipe(
+        Effect.provideService(Layer.CurrentMemoMap, memoMap),
+      );
+      assert.strictEqual(seen.sql, handed);
+    }).pipe(Effect.scoped),
   );
 });
