@@ -159,7 +159,9 @@ class Census(unittest.TestCase):
         steps = yaml.safe_load((WORKFLOWS / "fork-checks.yml").read_text())["jobs"]["no_schema_changes"]["steps"]
         runs = [str(step.get("run", "")) for step in steps]
         fetch = [i for i, run in enumerate(runs) if "git_fetch_blobs" in run]
-        checks = [i for i, run in enumerate(runs) if re.search(r"fork-(schema|upstream-files|seam)-check\.cjs", run)]
+        # The steps that run a check (a step may only name one, like the range step's error message).
+        checks = [i for i, run in enumerate(runs)
+                  if re.search(r"^\s*node \.github/scripts/fork-(schema|upstream-files|seam)-check\.cjs\b", run, re.M)]
         self.assertEqual(len(checks), 3)
         self.assertTrue(fetch and fetch[0] < min(checks), "no fetch of the blobs before the checks")
 

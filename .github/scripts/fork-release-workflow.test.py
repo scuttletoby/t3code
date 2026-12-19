@@ -279,6 +279,30 @@ check("publish checks out only its guard scripts, at github.workflow_sha",
       len(guard) == 1 and guard[0].get("env") == {"REF": "${{ github.workflow_sha }}", "HISTORY": "tip",
                                                   "SPARSE": "/.github/scripts/"})
 
+# The release checks the whole fork for schema and migration changes (pull requests no longer do, owner 12-18):
+# preflight, which every build and the publish job need, runs it over every commit since the upstream release it
+# is built on, with nothing that could let it pass silently (no if:, no continue-on-error, no narrower range).
+pre = steps(jobs["preflight"])
+schema = [i for i, s in enumerate(pre) if "fork-schema-check.cjs" in str(s.get("run", ""))]
+step = pre[schema[0]] if len(schema) == 1 else {}
+meta = next((i for i, s in enumerate(pre) if s.get("id") == "meta"), None)
+# fork-release.sh resolve fetches the upstream tags (refs/upstream-tags/*) the step's range starts at
+resolve = next((i for i, s in enumerate(pre) if "fork-release.sh resolve" in str(s.get("run", ""))), None)
+check("preflight's schema step: the whole fork since its upstream release, no if: or continue-on-error on the step, "
+      "none on the job but the repository guard, after the resolve step that fetches the upstream tags, full history, and the build and publish "
+      "jobs need preflight",
+      len(schema) == 1 and meta is not None and meta < schema[0] and resolve is not None and resolve < schema[0]
+      and "if" not in step
+      and "continue-on-error" not in step and "continue-on-error" not in jobs["preflight"]
+      and jobs["preflight"].get("if") in (None, "github.repository_id == '1455037189'")
+      and {"build_bundle", "publish"} <= set(jobs)
+      and step.get("run") == 'node .github/scripts/fork-schema-check.cjs "refs/upstream-tags/$BASE_TAG^{commit}" HEAD'
+      and step.get("env") == {"BASE_TAG": "${{ steps.meta.outputs.base_tag }}"}
+      and pre[0].get("env", {}).get("HISTORY") == "full"
+      and all("preflight" in ([j.get("needs")] if isinstance(j.get("needs"), str) else j.get("needs") or [])
+              for name, j in jobs.items() if name in ("build_bundle", "publish")),
+      f"schema steps {schema}, meta {meta}: {step}")
+
 if failures:
     print(f"{len(failures)} failed")
     sys.exit(1)

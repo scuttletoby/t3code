@@ -113,8 +113,11 @@ function workflowProblems(workflow, daily, audit = fs.readFileSync(AUDIT, "utf8"
   );
   expect(CONFIG_LINE.test(body), "the list is not the step's UPSTREAM_FILES line");
   expect(
-    // Runs when the schema step refused too; only a missing range (the range step failed) skips it.
-    /^ {8}if: \$\{\{ !cancelled\(\) && steps\.range\.outputs\.base != '' \}\}$/m.test(body),
+    // Runs when the schema step refused too; only a missing range (the range step failed) or the owner's light lane
+    // (fork-contracts.test.py, light-owner) skips it.
+    /^ {8}if: \$\{\{ !cancelled\(\) && steps\.range\.outputs\.base != '' && steps\.light\.outputs\.light != 'true' \}\}$/m.test(
+      body,
+    ),
     "the step is skipped when the schema step refuses, or runs without a range",
   );
   expect(
@@ -131,10 +134,10 @@ function workflowProblems(workflow, daily, audit = fs.readFileSync(AUDIT, "utf8"
   const job = jobs.find((part) => part.includes('fork-upstream-files-check.cjs --config-ref "'));
   expect(job?.startsWith("no_schema_changes:"), "the step is not in the no_schema_changes job");
   expect(
-    /^ {4}if: \$\{\{ .*&& \(github\.event_name != 'pull_request_target' \|\| !\(github\.event\.pull_request\.author_association == 'OWNER' \|\| .*\)\)\) \}\}$/m.test(
+    /^ {4}if: \$\{\{ .*&& \(github\.event_name != 'pull_request_target' \|\| !\(github\.event\.action == 'synchronize' && github\.event\.pull_request\.user\.id == github\.repository_owner_id && github\.event\.sender\.id == github\.repository_owner_id\)\) \}\}$/m.test(
       job ?? "",
     ),
-    "the check job does not skip on the owner's pull requests",
+    "the check job does not skip on the owner's own pushes to the owner's pull requests",
   );
   expect(/^ {2}workflow_call:$/m.test(workflow), "Fork tests full cannot call the workflow");
   // Fork tests full calls it on main.
@@ -172,7 +175,7 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
     "no list": [workflow.replace(CONFIG_LINE, ""), daily],
     "no if": [
       workflow.replace(
-        /^ {8}if: \$\{\{ !cancelled\(\) && steps\.range\.outputs\.base != '' \}\}\n/m,
+        /^ {8}if: \$\{\{ !cancelled\(\) && steps\.range\.outputs\.base != '' && steps\.light\.outputs\.light != 'true' \}\}\n/m,
         "",
       ),
       daily,
@@ -216,7 +219,7 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
     ],
     "runs on the owner's pull requests": [
       workflow.replace(
-        / && \(github\.event_name != 'pull_request_target' \|\| .*\)\)\) \}\}$/m,
+        / && \(github\.event_name != 'pull_request_target' \|\| .*\)\) \}\}$/m,
         " }}",
       ),
       daily,

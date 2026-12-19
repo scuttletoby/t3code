@@ -112,16 +112,19 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                the fork lines in upstream files and the fork-checks steps skip on it and its head runs and
                run in every other run (a push to main and Fork tests full's call too); the nightly audit
                runs Fork tests full.
-  light-owner  the light lane is the owner's only (owner 12-18, a public repository): author_association
-               OWNER or an App bot <owner>-...-agents[bot]; another author's pull request (a collaborator,
-               a look-alike bot) gets every check, every vitest file, every tooling test and fork-checks.yml
-               on its own commits; a head run applies the same rule to its pull request's author.
-  checks-daily fork-checks.yml's check job skips on the owner's pull_request_target events, runs on every other
-               author's over that pull request's commits, and runs every step when Fork tests full calls it
-               on main, over the main commits since that workflow's last green run, so a red run's commits
-               are checked again (its range step, run here on a scratch repository: an ancestor, past a red
-               run, a rebased copy, none, no green run, a pull request); its finding fails that run, which
-               the nightly audit runs; outside_pr still fails an outside pull request on every event (#1090).
+  light-owner  the light lane is the owner's only (owner 12-18, a public repository): fork-light-lane.py says
+               light only when the author and the head's pusher are the owner or a bot of
+               .github/fork-light-lane.json (by account id, the list read from a commit the pull request
+               cannot change); any other pull request gets every check, every vitest file, every tooling test
+               and fork-checks.yml on its own commits; a head run asks the same script.
+  checks-daily fork-checks.yml's check job skips only on the owner's own push to the owner's own pull request;
+               on any other pull_request_target event it runs and its light step decides (the owner's: every
+               check skips; any other: they run over that pull request's commits). Called by Fork tests full
+               on main it runs every step over the main commits since that workflow's last run whose fork
+               checks passed, so a red run's commits are checked again (its range step, run here on a scratch
+               repository: an ancestor, past a red run, a rebased copy, a dropped commit, an older commit, no
+               such run, a pull request); its finding fails that run, which the nightly audit runs;
+               outside_pr still fails an outside pull request on every event (#1090).
   windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
                reads only, cancels an older run, hides no red result, keeps the recorded steps of
                upstream's windows-tests.yml and a 120-minute limit on hosted Windows, has a leg for every part
@@ -216,11 +219,9 @@ PR_GUARD = f"({HOME} && {OWN_BRANCH})"
 # pull request's run and its head runs (#1157). The lints, upstream compares, the seam step and the fork-checks steps
 # of fork-tests.yml run only when it is not (pr-checks-nightly, light-owner below).
 NOT_LIGHT = "needs.changes.outputs.light != 'true'"
-# The owner's own pull request (owner 12-18, a public repository): its author is the owner, or one of the owner's App
-# bots. The same text in every if: that reads the pull request's author (light-owner below).
-OWNER_PR = ("(github.event.pull_request.author_association == 'OWNER' || "
-            "(startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && "
-            "endsWith(github.event.pull_request.user.login, '-agents[bot]')))")
+# The owner's own pull request (owner 12-18, a public repository): fork-light-lane.py (light-owner below) said its author
+# and its head's pusher are the owner or one of the owner's App bots.
+OWNER_PR_LIGHT = "steps.light.outputs.light == 'true'"
 PR_EVENTS = {"pull_request", "pull_request_target"}
 # Events whose payload has no pull_request for the guard to read, although a pull request from
 # another fork can cause them (issue_comment, workflow_run, pull_request_review ...), are refused.
@@ -3728,12 +3729,17 @@ check("secret-scan e2e: run again over an earlier or stopped run's files: only t
       r.returncode == 0 and old_words == sorted(small) and gone_words == [] and deleted_words == [],
       f"exit {r.returncode}: {r.stderr.strip()[-300:]} old={old_words} gone={gone_words} deleted={deleted_words}")
 
-check("secret-scan: the expression evaluator reads GitHub's rules (&& and || give an operand, == ignores case)",
+check("secret-scan: the expression evaluator reads GitHub's rules (&& and || give an operand, == ignores case, a "
+      "string compared with a number is read as the runner's ParseNumber reads it)",
       gh_eval("'a' && 'B' == 'b'", {}) and not gh_eval("'' || null", {}) and gh_eval("!x.y", {})
       and gh_eval("format('refs/heads/{0}', a.b) == 'REFS/heads/main'", {"a": {"b": "main"}})
       and not gh_eval("(true || false) && !true", {})
       and gh_eval("a && format('pr-{0}', b) || 'c'", {"a": True, "b": 7}, raw=True) == "pr-7"
-      and gh_eval("x.y || 'c'", {}, raw=True) == "c")
+      and gh_eval("x.y || 'c'", {}, raw=True) == "c"
+      # a string compared with a number is read as the runner's ParseNumber (.NET) reads it: 1_000 and 0b1 are NaN
+      and gh_eval("16 == ' 0x10 '", {}) and gh_eval("8 == '0o10'", {}) and gh_eval("1000 == '1e3'", {})
+      and gh_eval("0 == ''", {}) and not gh_eval("16 == '0X10'", {}) and not gh_eval("1 == '0b1'", {})
+      and not gh_eval("1000 == '1_000'", {}) and not gh_eval("0 == 'nan'", {}))
 
 # The scan job's token drop (#317 item 4): actions/checkout keeps the job's token in the repository's
 # git config (persist-credentials stays on: the checkout rule above), and every origin fetch of the
@@ -5469,6 +5475,9 @@ POLICY_ENV = {
     "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
     "PR_NUMBER": "${{ github.event.pull_request.number }}",
     "OUTSIDE_PR": "${{ " + OUTSIDE_IF + " }}",
+    # The owner's own push skips fork-checks by its if: (actor and author both the owner): passed, not missing.
+    "OWNER_ID": "${{ github.repository_owner_id }}",
+    "PR_AUTHOR_ID": "${{ github.event.pull_request.user.id }}",
     "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
     "HEAD_RUN": "${{ inputs.head == true }}",
     "GITHUB_TOKEN": "${{ github.token }}",
@@ -6248,15 +6257,14 @@ AUDIT_FILE = root / ".github/nightly-audit.json"
 OWNER_LOGIN = HOME_REPO.split("/")[0]
 
 
-def tests_ctx(event, head=None, ref_name="main", pr=False, login=OWNER_LOGIN, assoc="OWNER", resolve_light=""):
-    """A fork-tests.yml run; pr: a pull_request run of login (its author_association assoc); resolve_light: what a
-    head run's resolve step says of its pull request's author."""
-    pull = {"number": 1, "author_association": assoc, "user": {"login": login}}
-    payload = {"repository": {"default_branch": "main"}, **({"pull_request": pull} if pr else {})}
+def tests_ctx(event, head=None, ref_name="main", pr=False, light_step="", resolve_light=""):
+    """A fork-tests.yml run; pr: a pull_request run; light_step: what its light-lane step (fork-light-lane.py) wrote
+    ('' when it did not run or failed); resolve_light: what a head run's resolve step (the same script) wrote."""
+    payload = {"repository": {"default_branch": "main"}, **({"pull_request": {"number": 1}} if pr else {})}
     return {"github": {"event_name": event, "ref_name": ref_name, "event": payload, "repository": HOME_REPO,
                        "repository_owner": OWNER_LOGIN},
             "inputs": {} if head is None else {"head": head, "ref": "f" * 40},
-            "steps": {"resolve": {"outputs": {"light": resolve_light}}}}
+            "steps": {"light": {"outputs": {"light": light_step}}, "resolve": {"outputs": {"light": resolve_light}}}}
 
 
 def with_light(tests, ctx):
@@ -6267,20 +6275,16 @@ def with_light(tests, ctx):
 
 # (label, context, a pull request's run, the owner's (light))
 NIGHTLY_RUNS = [
-    ("the owner's pull request", tests_ctx("pull_request", ref_name="1/merge", pr=True), True, True),
-    ("an owner's App bot's pull request", tests_ctx("pull_request", ref_name="1/merge", pr=True,
-                                                   login=f"{OWNER_LOGIN}-review-agents[bot]", assoc="NONE"), True, True),
+    ("the owner's pull request (the light-lane script says light)",
+     tests_ctx("pull_request", ref_name="1/merge", pr=True, light_step="true"), True, True),
     ("a head run on the owner's pull request's branch",
      tests_ctx("workflow_dispatch", head=True, ref_name="feature", resolve_light="true"), True, True),
-    ("a collaborator's pull request", tests_ctx("pull_request", ref_name="1/merge", pr=True, login="someone",
-                                                 assoc="COLLABORATOR"), True, False),
-    ("a look-alike bot's pull request (someone-agents[bot])",
-     tests_ctx("pull_request", ref_name="1/merge", pr=True, login="someone-agents[bot]", assoc="CONTRIBUTOR"),
-     True, False),
-    ("a look-alike bot's pull request (<owner>-x[bot])",
-     tests_ctx("pull_request", ref_name="1/merge", pr=True, login=f"{OWNER_LOGIN}-x[bot]", assoc="NONE"), True, False),
+    ("another author's or pusher's pull request (the script says not light)",
+     tests_ctx("pull_request", ref_name="1/merge", pr=True, light_step="false"), True, False),
+    ("a pull request whose light-lane step wrote nothing",
+     tests_ctx("pull_request", ref_name="1/merge", pr=True), True, False),
     ("a head run on another author's pull request's branch",
-     tests_ctx("workflow_dispatch", head=True, ref_name="feature"), True, False),
+     tests_ctx("workflow_dispatch", head=True, ref_name="feature", resolve_light="false"), True, False),
     ("Fork tests full's call (a dispatch)", tests_ctx("workflow_dispatch", head=False), False, False),
     ("a push to main", tests_ctx("push"), False, False),
     ("a dispatch with ref", tests_ctx("workflow_dispatch", head=False, ref_name="feature"), False, False),
@@ -6349,10 +6353,10 @@ for label, edit in {
         "if", "${{ " + NOT_LIGHT + " }}"),
     "the seam step skipped on another author's pull request": lambda t, d: _nightly_step(t, SEAM_STEP).__setitem__(
         "if", "${{ github.event_name == 'pull_request' && github.event_name != 'pull_request' }}"),
-    "light on every pull request (no author test)": lambda t, d: _light_expr(
+    "light on every pull request (no light-lane script)": lambda t, d: _light_expr(
         t, "${{ github.event_name == 'pull_request' || steps.resolve.outputs.light == 'true' }}"),
-    "light on every bot ([bot] alone)": lambda t, d: _light_expr(
-        t, t["jobs"]["changes"]["outputs"]["light"].replace("format('{0}-', github.repository_owner)", "''")),
+    "light when the light-lane step wrote nothing": lambda t, d: _light_expr(
+        t, "${{ steps.light.outputs.light != 'false' || steps.resolve.outputs.light == 'true' }}"),
     "a head run never light": lambda t, d: _light_expr(
         t, t["jobs"]["changes"]["outputs"]["light"].replace(" || steps.resolve.outputs.light == 'true'", "")),
     "Fork tests full not calling fork-tests.yml": lambda t, d: d["jobs"].pop("tests"),
@@ -6370,10 +6374,41 @@ for label, edit in {
 
 # --- light-owner (owner 12-18) -------------------------------------------------------------------
 # The repository is public, so only the owner's own pull requests get the light lane above: the vitest narrowing
-# (--changed) and the tooling test map apply only to them; another author's pull request runs every vitest file and
-# every tooling test (FORK_CI_TOOLING_SELECT off). A head run reads its pull request's author in the resolve step
-# (run here as bash with the same cases the expressions get).
+# (--changed) and the tooling test map apply only to them; any other pull request runs every vitest file and every
+# tooling test (FORK_CI_TOOLING_SELECT off). Who is the owner: fork-light-lane.py, by account id, in every caller
+# (fork-tests.yml's light step and its head runs' resolve step, fork-checks.yml's light step): the author and the
+# head's pusher must both be the owner or one of the bots of .github/fork-light-lane.json, read from a commit the pull
+# request cannot change. Run here: its decision on each case, and main() on a scratch repository with a stub gh.
 VITEST_STEP = "Vitest runs changed files only"
+LIGHT_SCRIPT = ".github/scripts/fork-light-lane.py"
+# Its entry point: looks up the head's pusher (gh, behind fork-gh-guard.sh) and runs the script.
+LIGHT_ENTRY = ".github/scripts/fork-light-lane.sh"
+LIGHT_ENV = {"OWNER_ID": "${{ github.repository_owner_id }}", "AUTHOR_ID": "${{ github.event.pull_request.user.id }}",
+             "ACTION": "${{ github.event.action }}", "SENDER_ID": "${{ github.event.sender.id }}",
+             "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+             "PR_HEAD_BRANCH": "${{ github.event.pull_request.head.ref }}"}
+
+
+def light_call(config_ref):
+    """The one-line light-lane call of a pull request event, reading the bot list at config_ref."""
+    return (f'bash {LIGHT_ENTRY} --config-ref {config_ref} --repo "$GITHUB_REPOSITORY" --owner-id "$OWNER_ID" '
+            '--author-id "$AUTHOR_ID" --action "$ACTION" --sender-id "$SENDER_ID" --head-sha "$PR_HEAD_SHA" '
+            '--branch "$PR_HEAD_BRANCH"')
+
+
+def light_step_problems(where, step, config_ref, step_if):
+    """A light-lane step: on pull request events only, the event's ids through env, the bot list at config_ref."""
+    problems = []
+    if not step:
+        return [f"{where}: no step with id light"]
+    if str(step.get("if", "")) != step_if:
+        problems.append(f"{where}: light runs on `{step.get('if')}`, not `{step_if}`")
+    env = step.get("env") or {}
+    if any(env.get(k) != v for k, v in LIGHT_ENV.items()):
+        problems.append(f"{where}: light's env is not {LIGHT_ENV}")
+    if " ".join(str(step.get("run", "")).split()) != light_call(config_ref):
+        problems.append(f"{where}: light does not run `{light_call(config_ref)}`")
+    return problems
 
 
 def light_owner_problems(tests):
@@ -6398,28 +6433,158 @@ def light_owner_problems(tests):
             problems.append(f"fork-tests.yml: {label}: vitest {'runs changed files only' if narrow else 'runs every file'}")
         if (select == "off") is light:
             problems.append(f"fork-tests.yml: {label}: FORK_CI_TOOLING_SELECT is {select!r}")
-    run = (steps.get("resolve") or {}).get("run") or ""
-    m = re.search(r"\n(\s*)owner=\$\{GITHUB_REPOSITORY_OWNER.*?\n\1fi\n", run, re.S)
-    if not m:
-        return problems + ["fork-tests.yml: changes/resolve: no owner test of the pull request's author"]
-    for login, assoc, want in ((OWNER_LOGIN, "OWNER", True), (f"{OWNER_LOGIN}-review-agents[bot]", "NONE", True),
-                               ("someone", "COLLABORATOR", False), ("someone-agents[bot]", "CONTRIBUTOR", False),
-                               (f"{OWNER_LOGIN}-x[bot]", "NONE", False), (f"x{OWNER_LOGIN}-agents[bot]", "NONE", False)):
-        out = work / "light-owner-output"
+    # A pull request run reads the bot list of the base commit (the merge commit's first parent), never its own.
+    problems += light_step_problems("fork-tests.yml: changes", steps.get("light"), "HEAD^1",
+                                    "inputs.ref == '' && github.event_name == 'pull_request'")
+    names = [st.get("id") or st.get("name") for st in (jobs.get("changes") or {}).get("steps") or []]
+    if "light" in names and "vitest" in names and names.index("light") > names.index("vitest"):
+        problems.append("fork-tests.yml: changes: the light step runs after the vitest step that reads it")
+    resolve = steps.get("resolve") or {}
+    call = " ".join(str(resolve.get("run", "")).replace("\\\n", " ").split())
+    if (resolve.get("env") or {}).get("OWNER_ID") != LIGHT_ENV["OWNER_ID"] or (
+            f'bash {LIGHT_ENTRY} --config-ref "$merge^1" --repo "$GITHUB_REPOSITORY" --owner-id "$OWNER_ID" '
+            '--author-id "$author_id" --head-sha "$RUN_SHA" --branch "$BRANCH"') not in call \
+            or '"\\(.number)=\\(.user.id)=\\(.base.ref)"' not in call:
+        problems.append("fork-tests.yml: changes/resolve: a head run does not ask the light-lane script about its pull "
+                        "request's author (by id) and head, with the base commit's bot list")
+    return problems
+
+
+def load_light(source=None):
+    """fork-light-lane.py as a module (source: a mutated copy of its text)."""
+    path = root / LIGHT_SCRIPT
+    module = types.ModuleType("fork_light_lane")
+    module.__file__ = str(path)
+    exec(compile(source if source is not None else path.read_text(), str(path), "exec"), module.__dict__)
+    return module
+
+
+OWNER, BOT_ID, OTHER = 1000, 2000, 3000
+
+
+def _never():
+    raise AssertionError("the activity list was read on a synchronize")
+
+
+# (label, author, action, sender, pusher, light)
+LIGHT_CASES = [
+    ("the owner's push to the owner's pull request", OWNER, "synchronize", OWNER, _never, True),
+    ("an owner bot's push to its own pull request", BOT_ID, "synchronize", BOT_ID, _never, True),
+    ("the owner's push to an owner bot's pull request", BOT_ID, "synchronize", OWNER, _never, True),
+    ("a collaborator's push to the owner's pull request", OWNER, "synchronize", OTHER, _never, False),
+    ("the owner's push to a collaborator's pull request", OTHER, "synchronize", OWNER, _never, False),
+    ("the owner labels a pull request whose head a collaborator pushed", OWNER, "labeled", OWNER, lambda: OTHER, False),
+    ("a collaborator labels the owner's own pull request", OWNER, "labeled", OTHER, lambda: OWNER, True),
+    ("opened, the head pushed by an owner bot", OWNER, "opened", OWNER, lambda: BOT_ID, True),
+    ("the head's push not in the activity list", OWNER, "reopened", OWNER, lambda: None, False),
+    ("a head run (no event), the owner's head", OWNER, "", None, lambda: OWNER, True),
+    ("no author id", None, "synchronize", OWNER, _never, False),
+]
+
+
+def light_script_problems(module):
+    problems = []
+    for label, author, action, sender, pusher, want in LIGHT_CASES:
+        try:
+            got = module.decide(OWNER, {BOT_ID}, author, action, sender, pusher)[0]
+        except Exception as e:
+            got = f"crashed: {e!r}"
+        if got is not want:
+            problems.append(f"{label}: light {got}, not {want}")
+    # An unreadable bot list trusts no bot, but still the owner: fork-checks.yml skips the owner's own push by its if:
+    # alone, so that push must be light here too, or fork_ci_result requires a check that never ran.
+    if module.decide(OWNER, None, BOT_ID, "opened", OWNER, lambda: BOT_ID)[0] is not False:
+        problems.append("an unreadable bot list: a bot's pull request light")
+    if module.decide(OWNER, None, OWNER, "synchronize", OWNER, _never)[0] is not True:
+        problems.append("an unreadable bot list: the owner's own push not light (fork-checks skipped it)")
+    # main() through its entry point (fork-light-lane.sh) on a scratch repository: the bot list from the commit given,
+    # the pusher through a stub gh, in fork-gh-guard.sh's test mode (fork-test-gh.sh's setup: the stub with its marker
+    # line first on PATH, no token, a .invalid host).
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-light-lane-", dir=work))
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir()
+    marker = re.search(r'^FORK_GH_STUB_MARKER="(.*)"$', (scripts_dir / "fork-test-gh.sh").read_text(), re.M)[1]
+    # Each call adds a line to GH_CALLS. GH_FAIL=1 fails every call; 404 fails it as a refusal; once finds nothing on
+    # the first call (a push not yet in the activity list); erronce fails the first call (a server error).
+    (bin_dir / "gh").write_text(f'#!/bin/sh\n{marker}\necho call >> "$GH_CALLS"\n[ "$GH_FAIL" = 1 ] && exit 1\n'
+                                '[ "$GH_FAIL" = 404 ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }\n'
+                                '[ "$GH_FAIL" = once ] && [ ! -e "$GH_ONCE" ] && { : > "$GH_ONCE"; exit 0; }\n'
+                                '[ "$GH_FAIL" = erronce ] && [ ! -e "$GH_ONCE" ] && '
+                                '{ : > "$GH_ONCE"; echo "gh: HTTP 502" >&2; exit 1; }\n'
+                                '[ "$*" = "${GH_WANT_ARGS:-$*}" ] || exit 3\nshift $(($# - 1))\n'
+                                'exec jq -r "$1" "$GH_ACTIVITY"\n')
+    (bin_dir / "gh").chmod(0o755)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "GIT_CONFIG_NOSYSTEM": "1",
+           "FORK_TEST_MODE": "1", "FORK_GH_STUB": str(bin_dir / "gh"), "GH_HOST": "gh-stub.invalid",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    repo = tmp / "repo"
+    (repo / ".github").mkdir(parents=True)
+
+    def commit(config):
+        (repo / module.CONFIG).write_text(config)
+        for args in (["add", "-A"], ["commit", "-q", "-m", "c"]):
+            subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=env, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+    good, bad = commit(json.dumps({"bot_ids": [BOT_ID]})), commit(json.dumps({"bot_ids": [str(BOT_ID)]}))
+    head = "c" * 40
+    (tmp / "activity.json").write_text(json.dumps([
+        {"after": head, "actor": {"id": BOT_ID}}, {"after": head, "actor": {"id": OTHER}},
+        {"after": "d" * 40, "actor": {"id": OTHER}}]))
+    # The one lookup the entry point makes (the stub fails any other call): the newest push of the head to its branch.
+    want_args = ("api -X GET repos/o/r/activity -f ref=refs/heads/feature -f per_page=100 --jq "
+                 f'[.[] | select(.after == "{head}")][0].actor.id // empty')
+    # (label, config commit, author, action, sender, GH_FAIL, light wanted, activity calls wanted)
+    for label, config_ref, author, action, sender, fail, want, calls in [
+        ("a bot's pull request, opened, its head pushed last by the bot", good, BOT_ID, "opened", OWNER, "", True, 1),
+        ("the same, the bot list of ids as strings: no lookup", bad, BOT_ID, "opened", OWNER, "", False, 0),
+        ("another author's pull request: no lookup", good, OTHER, "opened", OWNER, "", False, 0),
+        ("the same, the activity list unreadable: tried after each wait", good, BOT_ID, "opened", OWNER, "1", False,
+         3),
+        ("the same, the push not in the activity list on the first try", good, BOT_ID, "opened", OWNER, "once", True,
+         2),
+        ("the same, the first lookup failing (HTTP 502), the second reading it", good, BOT_ID, "opened", OWNER,
+         "erronce", True, 2),
+        ("the same, the lookup refused (HTTP 404): not tried again", good, BOT_ID, "opened", OWNER, "404", False, 1),
+        ("the owner's synchronize, the activity list unreadable: no lookup", good, OWNER, "synchronize", OWNER, "1",
+         True, 0),
+        ("no config at that commit (the pull request that adds it): the owner's own push", "HEAD~5", OWNER,
+         "synchronize", OWNER, "", True, 0),
+        ("no config at that commit: a bot's pull request", "HEAD~5", BOT_ID, "opened", OWNER, "", False, 0),
+        ("a head run (no event, no sender), its head pushed last by an owner bot", good, OWNER, "", "", "", True, 1),
+    ]:
+        out = tmp / "output"
         out.write_text("")
-        r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", m.group(0)], env={
-            "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(out), "GITHUB_REPOSITORY_OWNER": OWNER_LOGIN.upper(),
-            "login": login, "assoc": assoc}, capture_output=True, text=True, timeout=60)
-        got = "light=true" in out.read_text().splitlines()
-        if r.returncode or got is not want:
-            problems.append(f"fork-tests.yml: changes/resolve: {login} ({assoc}) is {'light' if got else 'full'} "
-                            f"(exit {r.returncode}): {r.stderr.strip()[-200:]}")
+        pathlib.Path(f"{out}.once").unlink(missing_ok=True)
+        pathlib.Path(f"{out}.calls").unlink(missing_ok=True)
+        r = subprocess.run(["bash", str(root / LIGHT_ENTRY), "--config-ref", config_ref, "--repo", "o/r",
+                            "--owner-id", str(OWNER), "--author-id", str(author), "--action", action, "--sender-id",
+                            str(sender), "--head-sha", head, "--branch", "feature"], cwd=repo,
+                           env={**env, "GITHUB_OUTPUT": str(out), "GH_FAIL": fail, "GH_WANT_ARGS": want_args,
+                                "GH_ACTIVITY": str(tmp / "activity.json"), "GH_ONCE": f"{out}.once", "GH_CALLS": f"{out}.calls",
+                                "LIGHT_LOOKUP_WAITS": "0 0"},
+                           capture_output=True, text=True, timeout=120)
+        lines = out.read_text().splitlines()
+        made = len(pathlib.Path(f"{out}.calls").read_text().splitlines()) if pathlib.Path(f"{out}.calls").exists() else 0
+        if r.returncode != 0 or lines != [f"light={'true' if want else 'false'}"] or made != calls:
+            problems.append(f"main(): {label}: exit {r.returncode}, output {lines}, {made} lookups (want {calls}), "
+                            f"want light={want}: "
+                            f"{(r.stdout + r.stderr).strip()[-200:]}")
     return problems
 
 
 problems = light_owner_problems(real.get("fork-tests.yml", {}))
-check("light-owner: only the owner's and its App bots' pull requests run changed vitest files and the tooling map; "
-      "a collaborator's or a look-alike bot's runs every file and every tooling test", not problems, "; ".join(problems))
+check("light-owner: only pull requests the light-lane script calls the owner's run changed vitest files and the "
+      "tooling map; any other runs every file and every tooling test; every run asks the script with the base "
+      "commit's bot list", not problems, "; ".join(problems))
+problems = light_script_problems(load_light()) if shutil.which("jq") else ["no jq here"]
+check("light-owner: fork-light-lane.py calls a pull request light only when the owner or an owner bot wrote it and "
+      "pushed its head (the event's sender on a synchronize, the activity list otherwise: looked up only for a trusted "
+      "author, tried again while it fails or the push is not in it, not after a refusal); anything unread is not "
+      "light", not problems, "; ".join(problems))
 for label, edit in {
     "vitest narrowing on every pull request": lambda t: next(
         st for st in t["jobs"]["changes"]["steps"] if st.get("id") == "vitest").__setitem__(
@@ -6428,10 +6593,16 @@ for label, edit in {
         st["env"].__setitem__("FORK_CI_TOOLING_SELECT", "${{ vars.FORK_CI_TOOLING_SELECT }}")
         for job in t["jobs"].values() for st in job.get("steps") or []
         if "FORK_CI_TOOLING_SELECT" in (st.get("env") or {})],
-    "a head run light for any bot": lambda t: next(
+    "the bot list read from the pull request's own commit": lambda t: next(
+        st for st in t["jobs"]["changes"]["steps"] if st.get("id") == "light").__setitem__(
+        "run", light_call("HEAD")),
+    "the author named by login": lambda t: next(
+        st for st in t["jobs"]["changes"]["steps"] if st.get("id") == "light")["env"].__setitem__(
+        "AUTHOR_ID", "${{ github.event.pull_request.user.login }}"),
+    "a head run reading the bot list from its head": lambda t: next(
         st for st in t["jobs"]["changes"]["steps"] if st.get("id") == "resolve").__setitem__(
         "run", next(st for st in t["jobs"]["changes"]["steps"] if st.get("id") == "resolve")["run"].replace(
-            '"$login" == "$owner"-* && ', "")),
+            '"$merge^1"', '"$RUN_SHA"')),
 }.items():
     tests_wf = copy.deepcopy(real.get("fork-tests.yml", {}))
     try:
@@ -6440,6 +6611,19 @@ for label, edit in {
     except Exception as e:
         caught, label = False, label + f" (crashed: {e!r})"
     check(f"light-owner: {label} fails", caught)
+light_text = (root / LIGHT_SCRIPT).read_text()
+for label, old, new in [
+    ("a synchronize trusting any sender", "who = sender_id if action in SENDER_PUSHED else pusher()",
+     "who = owner_id if action in SENDER_PUSHED else pusher()"),
+    ("the sender taken as the pusher on every event", "who = sender_id if action in SENDER_PUSHED else pusher()",
+     "who = sender_id"),
+    ("any author", "    if author_id not in trusted:\n", "    if False:\n"),
+]:
+    try:
+        caught = old in light_text and bool(light_script_problems(load_light(light_text.replace(old, new, 1))))
+    except Exception as e:
+        caught, label = False, label + f" (crashed: {e!r})"
+    check(f"light-owner: fork-light-lane.py with {label} fails", caught)
 
 # --- checks-daily (owner 12-18; was checks-edited, #1090, #1134) ---------------------------------------------
 # fork-checks.yml checks none of the owner's own pull requests: its check job skips on their pull_request_target
@@ -6462,13 +6646,16 @@ CHECK_STEPS = {
 }
 
 
-def checks_run(action, outside=False, changes=None, login=OWNER_LOGIN, assoc="OWNER"):
-    pr = {"head": {"repo": {"full_name": "other/repo" if outside else HOME_REPO}}, "author_association": assoc,
-          "user": {"login": login}}
-    event = {"action": action, "pull_request": pr, **({"changes": changes} if changes is not None else {})}
+def checks_run(action, outside=False, changes=None, author=OWNER, sender=OWNER, light="true"):
+    """A pull_request_target event of a pull request by account id author, sent by account id sender; light: what the
+    check job's light step (fork-light-lane.py) would write for it."""
+    pr = {"head": {"repo": {"full_name": "other/repo" if outside else HOME_REPO}}, "user": {"id": author}}
+    event = {"action": action, "pull_request": pr, "sender": {"id": sender},
+             **({"changes": changes} if changes is not None else {})}
+    # GitHub gives repository_owner_id as a string and the event's ids as numbers (== turns both into numbers).
     return {"github": {"event_name": "pull_request_target", "repository": HOME_REPO, "repository_id": HOME_ID,
-                       "repository_owner": OWNER_LOGIN, "event": event},
-            "steps": {"range": {"outputs": {"base": "a" * 40, "head": "b" * 40}}}}
+                       "repository_owner": OWNER_LOGIN, "repository_owner_id": str(OWNER), "event": event},
+            "steps": {"range": {"outputs": {"base": "a" * 40, "head": "b" * 40}}, "light": {"outputs": {"light": light}}}}
 
 
 def called_run(event):
@@ -6478,19 +6665,23 @@ def called_run(event):
 
 
 BASE_CHANGE = {"base": {"ref": {"from": "side"}, "sha": {"from": "c" * 40}}}
-BOT = f"{OWNER_LOGIN}-review-agents[bot]"
-# (label, context, outside pull request, checked by the check job: another author's own-branch pull request)
-PR_TARGET_RUNS = [(f"the owner's pull request, {a}", checks_run(a), False, False)
-                  for a in ("opened", "synchronize", "reopened")] + [
-    ("the owner's base change (edited)", checks_run("edited", changes=BASE_CHANGE), False, False),
-    ("the owner's title edit", checks_run("edited", changes={"title": {"from": "x"}}), False, False),
-    ("an owner's App bot's pull request", checks_run("synchronize", login=BOT, assoc="NONE"), False, False),
-] + [(f"a collaborator's pull request, {a}", checks_run(a, login="someone", assoc="COLLABORATOR"), False, True)
-     for a in ("opened", "synchronize", "reopened", "edited")] + [
-    ("a look-alike bot's pull request", checks_run("synchronize", login="someone-agents[bot]", assoc="CONTRIBUTOR"),
-     False, True),
-] + [(f"an outside pull request, {a}", checks_run(a, outside=True, login="someone", assoc="NONE"), True, False)
-     for a in ("opened", "synchronize", "reopened", "edited")]
+# (label, context, outside pull request, the check job runs, its checks run: not the owner's light lane)
+PR_TARGET_RUNS = [
+    ("the owner's own push to the owner's pull request", checks_run("synchronize"), False, False, False),
+] + [(f"the owner's pull request, {a}", checks_run(a), False, True, False) for a in ("opened", "reopened")] + [
+    ("the owner's base change (edited)", checks_run("edited", changes=BASE_CHANGE), False, True, False),
+    ("the owner's title edit", checks_run("edited", changes={"title": {"from": "x"}}), False, True, False),
+    ("an owner bot's push to its pull request", checks_run("synchronize", author=BOT_ID, sender=BOT_ID), False, True,
+     False),
+    ("a collaborator's push to the owner's pull request",
+     checks_run("synchronize", sender=OTHER, light="false"), False, True, True),
+    ("the owner's pull request whose light step wrote nothing", checks_run("opened", light=""), False, True, True),
+] + [(f"a collaborator's pull request, {a}", checks_run(a, author=OTHER, sender=OTHER, light="false"), False, True,
+      True) for a in ("opened", "synchronize", "reopened", "edited")] + [
+    ("the owner's push to a collaborator's pull request",
+     checks_run("synchronize", author=OTHER, light="false"), False, True, True),
+] + [(f"an outside pull request, {a}", checks_run(a, outside=True, author=OTHER, sender=OTHER, light="false"), True,
+      False, False) for a in ("opened", "synchronize", "reopened", "edited")]
 
 
 def check_job_of(wf):
@@ -6521,12 +6712,15 @@ def checks_daily_problems(wf, full, audit):
         return problems + [f"{CHECKS_FILE}: no job named {CHECK_NAME}, or no outside_pr"]
     job = jobs[check_job]
     try:
-        for label, ctx, outside, checked in PR_TARGET_RUNS:
-            if bool(gh_eval(expression(job.get("if", "true")), ctx)) is not checked:
-                problems.append(f"{CHECKS_FILE}/{check_job}: {'skips' if checked else 'runs'} on {label} (only the "
-                                "owner's pull request blocks only on build, tests and the secret scan)")
-            elif checked and steps_that_run(job, ctx) != [st.get("name", "") for st in job.get("steps") or []]:
-                problems.append(f"{CHECKS_FILE}/{check_job}: {label} runs only {steps_that_run(job, ctx)}")
+        every = [st.get("name", "") for st in job.get("steps") or []]
+        lane = [st.get("name", "") for st in job.get("steps") or [] if st.get("id") in ("range", "light")]
+        for label, ctx, outside, runs, checked in PR_TARGET_RUNS:
+            if bool(gh_eval(expression(job.get("if", "true")), ctx)) is not runs:
+                problems.append(f"{CHECKS_FILE}/{check_job}: {'skips' if runs else 'runs'} on {label} (it skips only "
+                                "on the owner's own push to the owner's own pull request)")
+            elif runs and steps_that_run(job, ctx) != (every if checked else lane):
+                problems.append(f"{CHECKS_FILE}/{check_job}: {label} runs {steps_that_run(job, ctx)}, not "
+                                f"{every if checked else lane}")
             if bool(gh_eval(expression(jobs["outside_pr"].get("if", "true")), ctx)) is not outside:
                 problems.append(f"{CHECKS_FILE}/outside_pr: {'does not run' if outside else 'runs'} on {label}")
         for event in ("workflow_dispatch",):
@@ -6535,7 +6729,7 @@ def checks_daily_problems(wf, full, audit):
                     expression(jobs["outside_pr"].get("if", "true")), ctx):
                 problems.append(f"{CHECKS_FILE}: a call from a {event} run does not run the check job alone")
             ran = steps_that_run(job, ctx)
-            if ran != [st.get("name", "") for st in job.get("steps") or []]:
+            if ran != [st.get("name", "") for st in job.get("steps") or [] if st.get("id") != "light"]:
                 problems.append(f"{CHECKS_FILE}/{check_job}: a call from a {event} run runs only {ran}")
     except ValueError as e:
         problems.append(f"{CHECKS_FILE}: an if: cannot be evaluated ({e})")
@@ -6546,6 +6740,9 @@ def checks_daily_problems(wf, full, audit):
         problems.append(f"{CHECKS_FILE}/{check_job}: continue-on-error (a finding would pass)")
     if not job_steps or job_steps[0].get("id") != "range":
         problems.append(f"{CHECKS_FILE}/{check_job}: the first step is not the range step (id range)")
+    # The default branch's script and bot list (HEAD: the range step checked out the default branch).
+    problems += light_step_problems(f"{CHECKS_FILE}/{check_job}", next(
+        (st for st in job_steps if st.get("id") == "light"), None), "HEAD", "github.event_name == 'pull_request_target'")
     by_name = {st.get("name"): st for st in job_steps}
     for name, run in CHECK_STEPS.items():
         st = by_name.get(name) or {}
@@ -6605,6 +6802,13 @@ for label, mutate in {
     "fork_checks skipped on main": lambda wf, d: d["jobs"]["fork_checks"].__setitem__(
         "if", "${{ github.ref != 'refs/heads/main' }}"),
     "the nightly audit not running Fork tests full": lambda wf, d: d.__setitem__("audit", '{"suites": []}'),
+    "the check job skipped on any event of the owner's pull request (the author alone)": lambda wf, d: wf["jobs"][
+        "no_schema_changes"].__setitem__("if", "${{ " + PR_GUARD + " && (github.event_name != 'pull_request_target' "
+                                         "|| github.event.pull_request.user.id != github.repository_owner_id) }}"),
+    "the light step reading the bot list from the pull request's head": lambda wf, d: next(
+        st for st in check_steps(wf) if st.get("id") == "light").__setitem__("run", light_call('"$PR_HEAD_SHA"')),
+    "the schema step skipped on a light verdict nobody wrote": lambda wf, d: _check_step(
+        wf, "Refuse schema and migration changes").__setitem__("if", "steps.light.outputs.light == 'false'"),
 }.items():
     wf, full_wf = copy.deepcopy(real.get(CHECKS_FILE, {})), copy.deepcopy(real.get(FULL_FILE, {}))
     try:
@@ -6616,9 +6820,10 @@ for label, mutate in {
 
 
 # The range step's script, run as Actions runs it, on a scratch repository served over file:// with a stub gh that
-# answers the run list through jq with the real --jq filter. main: u1 <- f1 <- f2 <- f3 <- f5 (f2 30 h old, f3 1 h);
-# `new` is main rebased by fork-follow: u1 <- u2 <- f1' <- f2' <- f3' <- f4 (same author, author time and subject),
-# which dropped f5 (an empty patch); `side` holds a commit main never had.
+# answers the run list and each run's job list through jq with the real --jq filters. main: u1 <- f1 <- f2 <- f3;
+# `new` is main rebased by fork-follow: u1 <- u2 <- f1' <- f2' <- f3' <- f4 (same author, author time and subject);
+# `old` is main with one more commit, d, that the rebase dropped (--empty=drop: no copy on `new`); `side` holds a
+# commit main never had.
 def range_problems():
     job = (real.get(CHECKS_FILE, {}).get("jobs") or {}).get("no_schema_changes") or {}
     run = next((st.get("run") for st in job.get("steps") or [] if st.get("id") == "range"), None)
@@ -6648,63 +6853,94 @@ def range_problems():
     git("init", "-q")
     u1 = commit("upstream one", 72)
     f1, f2, f3 = commit("fork one", 48), commit("fork two", 30), commit("fork three", 1)
-    f5 = commit("fork five", 0)
+    git("checkout", "-q", "-b", "old", f3)
+    d = commit("fork dropped", 1)
     git("checkout", "-q", "-b", "new", u1)
     commit("upstream two", 2)
-    f1n, f2n = commit("fork one", 48), commit("fork two", 30)
+    f1n = commit("fork one", 48)
+    commit("fork two", 30)
     f3n = commit("fork three", 1)
     f4 = commit("fork four", 0)
     git("checkout", "-q", "-b", "side", u1)
     x = commit("side only", 40)
-    (bin_dir / "gh").write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$GH_ARGS"\n[ "$GH_FAIL" = 1 ] && exit 1\n'
-                                'exec jq -r "$4" "$GH_RUNS"\n')
+    git("checkout", "-q", "-b", "merged", f3)
+    git("merge", "-q", "--no-ff", "-m", "merge side", x)
+    m = git("rev-parse", "HEAD")
+    # One line of arguments per call; GH_FAIL=runs or jobs fails that call.
+    (bin_dir / "gh").write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GH_ARGS"\ncase "$2" in\n'
+                                '  */runs/*/jobs*) [ "$GH_FAIL" = jobs ] && exit 1; id=${2#*/runs/}; id=${id%%/*}\n'
+                                '    exec jq -r "$4" "$GH_DIR/jobs-$id.json" ;;\n'
+                                '  *) [ "$GH_FAIL" = runs ] && exit 1; exec jq -r "$4" "$GH_DIR/runs.json" ;;\nesac\n')
     (bin_dir / "gh").chmod(0o755)
-    runs_url = "repos/o/r/actions/workflows/fork-tests-full.yml/runs?branch=main&status=success&per_page=1"
+    runs_url = "repos/o/r/actions/workflows/fork-tests-full.yml/runs?branch=main&status=completed&per_page=100"
     problems = []
-    for i, (label, head, runs, want, pr) in enumerate([(*case, None) for case in [
-        ("the newest green run's commit, an ancestor (a cancelled run skipped)", f3,
-         [("cancelled", f3), ("success", f1)], f1),
-        ("a red run, then the next run still covers those commits", f3, [("failure", f2), ("success", f1)], f1),
-        ("main rebased since: the commit's copy", f4, [("success", f2)], f2n),
-        ("main rebased and the commit has no copy: fails", f4, [("success", x)], None),
-        ("main rebased and the commit dropped: its newest first parent with a copy", f4, [("success", f5)], f3n),
-        ("an older run re-run, a newer green run checked its commit: an empty range", f2, [("success", f3)], f2),
-        ("no green run: the last 24 hours", f3, [], f2),
-        ("the run list unreadable: fails", f3, "fail", None),
-    ]] + [("another author's pull request: its own commits, no run list", f3, "fail", u1, (u1, x))]):
+    # (label, head, finished runs newest first: (their schema check's conclusion, commit), FORK_CHECKS_BASE (the main
+    # commit checked by hand), the base wanted (None: the step fails), the pull request's base and head)
+    for i, (label, head, runs, hand, want, pr) in enumerate([(*case, None) for case in [
+        ("the newest run whose schema check passed, an ancestor (a failed and a cancelled check skipped)", f3,
+         [("cancelled", f3), ("failure", f2), ("success", f1)], "", f1),
+        ("a run whose tests passed but whose schema check failed does not count", f3,
+         [("failure", f3), ("success", f2)], "", f2),
+        ("main rebased since: the commit's copy", f4, [("success", f3)], "", f3n),
+        ("main rebased and the commit dropped: the copy of the newest commit before it", f4, [("success", d)], "", f3n),
+        ("a commit main never had: from the newest commit both share (a wider range)", f4, [("success", x)], "", u1),
+        ("a re-run of an older run: nothing to check", f2, [("success", f3)], "", f2),
+        ("no run whose schema check passed: fails", f3, [("failure", f2)], "", None),
+        ("no such run, FORK_CHECKS_BASE set: from there", f3, [], f1, f1),
+        ("no such run, FORK_CHECKS_BASE not on main: fails", f3, [], x, None),
+        ("the run list unreadable: fails", f3, "runs", "", None),
+        ("a job list unreadable: fails", f3, "jobs", "", None),
+        ("the run list unreadable, FORK_CHECKS_BASE set: from there", f3, "runs", f2, f2),
+        ("a job list unreadable, FORK_CHECKS_BASE set: from there", f3, "jobs", f1, f1),
+        ("FORK_CHECKS_BASE newer than the last passing run's commit: from it", f3, [("success", f1)], f2, f2),
+        ("FORK_CHECKS_BASE older than the last passing run's commit (left set): from the run's", f3,
+         [("success", f2)], f1, f2),
+        ("FORK_CHECKS_BASE not on main (main rewritten since): not used", f3, [("success", f1)], x, f1),
+        ("FORK_CHECKS_BASE not a commit id: not used", f3, [("success", f1)], "main", f1),
+        ("FORK_CHECKS_BASE a merged side branch's commit (an ancestor, not on main's first parents): not used", m,
+         [("success", f2)], x, f2),
+        ("main rebased, the last pass's commit nowhere on it, FORK_CHECKS_BASE on it: the newer", f4,
+         [("success", x)], f1n, f1n),
+        ("a re-run of an older run, FORK_CHECKS_BASE set: still nothing to check", f2, [("success", f3)], f1, f2),
+    ]] + [("another author's pull request: its own commits, no run list", f3, [], "", u1, (u1, x))]):
         ws = tmp / f"ws{i}"
         ws.mkdir()
+        listed = runs if isinstance(runs, list) else [("success", f1)]
         (ws / "runs.json").write_text(json.dumps({"workflow_runs": [
-            {"conclusion": c, "head_sha": s} for c, s in (runs if runs != "fail" else [])]}))
+            {"id": 100 + n, "head_sha": sha} for n, (_, sha) in enumerate(listed)]}))
+        for n, (conclusion, _) in enumerate(listed):
+            (ws / f"jobs-{100 + n}.json").write_text(json.dumps({"jobs": [
+                {"name": "Tests / fork-ci-result", "conclusion": "success"},
+                {"name": "Fork checks / No database schema changes", "conclusion": conclusion}]}))
         out = ws / "output"
         out.touch()
         r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run], cwd=ws / ".", env={
             **base_env, "GITHUB_SERVER_URL": f"file://{tmp / 'srv'}", "GITHUB_REPOSITORY": "o/r",
             "GITHUB_WORKFLOW_REF": "o/r/.github/workflows/fork-tests-full.yml@refs/heads/main",
             "GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(ws), "HEAD_SHA": head, "BRANCH": "main", "GH_TOKEN": "x",
-            "GH_ARGS": str(ws / "gh-args"), "GH_RUNS": str(ws / "runs.json"), "GH_FAIL": "1" if runs == "fail" else "",
-            "EVENT_NAME": "pull_request_target" if pr else "workflow_call", "PR_BASE_SHA": pr[0] if pr else "",
-            "PR_HEAD_SHA": pr[1] if pr else ""},
+            "GH_ARGS": str(ws / "gh-args"), "GH_DIR": str(ws), "GH_FAIL": runs if isinstance(runs, str) else "",
+            "HAND_BASE": hand, "EVENT_NAME": "pull_request_target" if pr else "workflow_call",
+            "PR_BASE_SHA": pr[0] if pr else "", "PR_HEAD_SHA": pr[1] if pr else ""},
             capture_output=True, text=True, timeout=120)
         outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
         got, got_head = outputs.get("base"), outputs.get("head")
         want_head = (pr[1] if pr else head) if want is not None else None
-        args = (ws / "gh-args").read_text().splitlines() if (ws / "gh-args").exists() else []
-        said = r.stdout + r.stderr
-        if (r.returncode == 0) != (want is not None) or got != want or got_head != want_head \
-                or args[:2] != ([] if pr else ["api", runs_url]) \
-                or (want is None and "::error::" not in said and runs != "fail") \
-                or (("::warning::" in said and f5 in said and f3 in said) != (runs == [("success", f5)])):
+        calls = (ws / "gh-args").read_text().splitlines() if (ws / "gh-args").exists() else []
+        calls_ok = calls == [] if pr else bool(calls) and calls[0].startswith(f"api {runs_url} ") and all(
+            re.match(r"api repos/o/r/actions/runs/1\d\d/jobs\?filter=latest&per_page=100 ", c) for c in calls[1:])
+        if (r.returncode == 0) != (want is not None) or got != want or got_head != want_head or not calls_ok \
+                or (want is None and "::error::" not in r.stdout + r.stderr and isinstance(runs, list)) \
+                or (runs == [("success", d)] and not re.search(f"::warning::.*{d}.*{f3}", r.stdout + r.stderr)):
             problems.append(f"{label}: exit {r.returncode}, base {got}, head {got_head}, want {want}..{want_head}, "
-                            f"gh {args[:2]}: {(r.stdout + r.stderr).strip()[-300:]}")
+                            f"gh {calls[:3]}: {(r.stdout + r.stderr).strip()[-300:]}")
     return problems
 
 
 problems = range_problems()
-check("checks-daily: the range starts at the last green night run's commit, past red runs (or its rebased copy, or "
-      "its newest first parent's when it was dropped, with a warning; empty when a newer run checked this commit; "
-      "the last 24 hours when there is none) and fails when it cannot tell; on a pull request it is that pull "
-      "request's base..head", not problems, "; ".join(problems))
+check("checks-daily: the range starts at the commit of the night workflow's last run whose schema check passed, past "
+      "red checks (or the rebased copy of it or of the newest commit before it; nothing when a newer run checked it; "
+      "FORK_CHECKS_BASE, the main commit checked by hand, when newer or when the runs give no start) and fails when it "
+      "cannot tell; on a pull request it is that pull request's base..head", not problems, "; ".join(problems))
 
 # --- review-kit (#957) ---------------------------------------------------------------------------
 # The fork keeps its kit settings under its own name, so the general kit's tests do not name them (#957 item 5).
@@ -6778,7 +7014,7 @@ def vitest_changed(test, packages):
 vitest_step = next((st for st in fork_tests["jobs"]["changes"]["steps"] if st.get("id") == "vitest"), {})
 check("changed tests: the vitest step runs on the owner's pull requests only (light-owner), and its answer is the changes "
       "job's vitest_changed",
-      vitest_step.get("if") == "inputs.ref == '' && github.event_name == 'pull_request' && " + OWNER_PR
+      vitest_step.get("if") == "inputs.ref == '' && github.event_name == 'pull_request' && " + OWNER_PR_LIGHT
       and fork_tests["jobs"]["changes"]["outputs"].get("vitest_changed") == "${{ steps.vitest.outputs.changed }}",
       json.dumps(vitest_step))
 check("changed tests: a change the detector runs every package for (a lockfile, catalog or patch) runs every file",
