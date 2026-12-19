@@ -54,7 +54,12 @@ import {
 } from "./claudeAgentModelPolicy.ts";
 import { withBackgroundAgentGuidance } from "./claudeBackgroundAgents.ts";
 import { cleanPauseHook, compactReportHook } from "./cleanPauseGate.ts";
-import { keepOpenedRole, withOverseerThreads } from "./overseerThreads.ts";
+import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
+import {
+  keepOpenedRole,
+  threadRoleEnv as overseerThreadRoleEnv,
+  withOverseerThreads,
+} from "./overseerThreads.ts";
 import type { RoleQuestionRole } from "./roleQuestion.ts";
 import {
   assistantThreadMarksUnreadable,
@@ -1032,11 +1037,22 @@ const fixedWhenOpened = (
   }) as ClaudeMcpProfilePlan;
 };
 
-/** The env marker for the thread's opening Claude process (ClaudeAdapter's `openQuery`). */
-export { threadRoleEnv } from "./overseerThreads.ts";
+/** This server's guard approvals folder, set as the Claude adapter builds its profiles. */
+let guardApprovalsEnvDir: string | undefined;
+
+/**
+ * The env for the thread's opening Claude process (ClaudeAdapter's `openQuery`): its role marker
+ * and, beside T3CODE_THREAD_ID, where an agent guard writes a refused command for a person to
+ * approve (issue 1824).
+ */
+export const threadRoleEnv = (threadId: ThreadId): Record<string, string | undefined> => ({
+  ...overseerThreadRoleEnv(threadId),
+  [GUARD_APPROVALS_ENV]: guardApprovalsEnvDir,
+});
 
 /** The thread's Claude plan, or a refusal, from {@link makeThreadMcpProfiles}. */
 export const makeClaudeMcpProfiles = Effect.gen(function* () {
+  guardApprovalsEnvDir = (yield* guardApprovalsDir) ?? undefined;
   const profileFor = yield* makeThreadMcpProfiles;
   // Every query also gets the model policy's check of Claude's own Agent and Skill tools.
   const agentPolicy = yield* makeClaudeAgentModelPolicyHook;

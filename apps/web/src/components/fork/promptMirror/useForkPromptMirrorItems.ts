@@ -14,6 +14,7 @@ import { useChildThreadInputs, useQuietThreadShell } from "../../../state/entiti
 import { useConnectedEnvironmentIds } from "../../../state/environments";
 import { environmentThreadDetails } from "../../../state/threads";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
+import { useGuardApprovalItems } from "../guardApprovals/useGuardApprovalItems";
 import { useRoleQuestionItems } from "../roleQuestions/useRoleQuestionItems";
 import { PromptMirrorAnswer, PromptMirrorMachineName } from "./PromptMirrorAnswer";
 import { answerHere } from "./promptMirrorAnswer.logic";
@@ -101,6 +102,12 @@ export function useForkPromptMirrorItems(
   const shell = useQuietThreadShell(threadRef);
   // A role thread's own kept questions (issue 808), shown first: this thread holds them.
   const roleQuestionItems = useRoleQuestionItems(threadRef);
+  // Commands a guard refused in this top thread's tree, to approve once (issue 1824).
+  const guardApprovalItems = useGuardApprovalItems(threadRef);
+  const ownItems =
+    guardApprovalItems.length === 0
+      ? roleQuestionItems
+      : [...roleQuestionItems, ...guardApprovalItems];
   // Upstream's children asking this parent, from every machine's last thread list (one this app is
   // not connected to now included); only those on connected machines are answerable here.
   const shownHere = useChildThreadInputs(threadRef);
@@ -156,11 +163,11 @@ export function useForkPromptMirrorItems(
     connected: connectedSet,
     childQuestionsHidden,
   });
-  if (kept.length === 0) return roleQuestionItems;
+  if (kept.length === 0) return ownItems;
   const items = promptMirrorItems(
     kept,
     connectedSet,
     promptMirrorAnswerCard({ environmentId, threadId }, connected),
   );
-  return roleQuestionItems.length === 0 ? items : [...roleQuestionItems, ...items];
+  return ownItems.length === 0 ? items : [...ownItems, ...items];
 }

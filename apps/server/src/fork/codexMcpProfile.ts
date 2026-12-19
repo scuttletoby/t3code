@@ -30,6 +30,7 @@ import {
   refusedT3ToolSet,
   t3ToolSetOf,
 } from "./mcpT3ToolSets.ts";
+import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
 
 type Client = CodexClient.CodexAppServerClient["Service"];
@@ -53,6 +54,8 @@ const CODEX_APPS_MCP_SERVER = "codex_apps";
 const CODEX_APPS_OFF = "features.apps";
 /** The per-thread config key CodexAdapter puts the T3 thread id in. */
 const THREAD_ID_KEY = `shell_environment_policy.set.${AGENT_THREAD_ENV}`;
+/** Where an agent guard writes a refused command for a person to approve (issue 1824). */
+const GUARD_APPROVALS_KEY = `shell_environment_policy.set.${GUARD_APPROVALS_ENV}`;
 /** Names Codex accepts for an MCP server; any other could not be written as a dotted key. */
 const SERVER_NAME = /^[A-Za-z0-9_-]+$/;
 /** How long config/read, thread/read or mcpServerStatus/list may take before the turn refuses. */
@@ -182,6 +185,8 @@ const parentOf = (response: unknown): string | undefined => {
 export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* (
   client: Client,
   profileFor: ProfileById,
+  /** Set beside the thread id in each thread T3 loads; `null`: not set. */
+  guardApprovalsDir: string | null = null,
 ) {
   const scope = yield* Effect.scope;
   /**
@@ -318,9 +323,14 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
           : Effect.void,
       ),
     );
+    // Beside the thread id T3 put in the env: the guard approvals folder (issue 1824).
+    const set =
+      fromConfig === undefined || guardApprovalsDir === null
+        ? off
+        : { ...off, [GUARD_APPROVALS_KEY]: guardApprovalsDir };
     const response = yield* send(
       method,
-      Object.keys(off).length === 0 ? params : { ...request, config: { ...config, ...off } },
+      Object.keys(set).length === 0 ? params : { ...request, config: { ...config, ...set } },
     );
     refusedResumes.delete(threadId);
     const loaded = stringField(isRecord(response) ? response.thread : undefined, "id");
@@ -723,11 +733,12 @@ export const profiledClientFactory = Effect.fn("CodexMcpProfile.clientFactory")(
   factory: CodexAppServerClientFactoryShape,
 ) {
   const profileFor = afterStoreLag(yield* makeThreadMcpProfilesById);
+  const guardDir = yield* guardApprovalsDir;
   const clientFactory: CodexAppServerClientFactoryShape = {
     open: (input) =>
       factory
         .open(input)
-        .pipe(Effect.flatMap((client) => withCodexMcpProfiles(client, profileFor))),
+        .pipe(Effect.flatMap((client) => withCodexMcpProfiles(client, profileFor, guardDir))),
   };
   const options: { readonly clientFactory?: CodexAppServerClientFactoryShape } = { clientFactory };
   return options;

@@ -312,6 +312,19 @@ describe("a slot filler message to its parent", () => {
       expect(empty.wakes).toEqual([]);
     }),
   );
+
+  it.effect("a guard approval's wake: sent, held, gone or failed", () =>
+    Effect.gen(function* () {
+      const send = (w: ReturnType<typeof world>) =>
+        FillerDelegate.guardApprovalsNotify(w.value)(parentId, "guard-approval:x", "approved");
+      const sent = world([started]);
+      expect(yield* send(sent)).toBe("sent");
+      expect(sent.wakes).toEqual(["guard-approval:x: approved"]);
+      expect(yield* send(world([started], { wake: "held" }))).toBe("held");
+      expect(yield* send(world([started], { parentGone: true }))).toBe("gone");
+      expect(yield* send(world([started], { wake: "failed" }))).toBe("failed");
+    }),
+  );
 });
 
 describe("the children list", () => {
