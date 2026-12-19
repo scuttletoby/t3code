@@ -88,8 +88,8 @@ export interface HandoffFacts {
   /** Empty when the thread is quiet. Running T3 children never block, so they are not listed. */
   readonly blockers: ReadonlyArray<HandoffBlocker>;
   /**
-   * Until when a size handoff past the hard line waits for the session's background work
-   * (`backgroundWaits`); absent: for as long as it runs.
+   * Until when a due size handoff waits for the session's background work (`backgroundWaits`);
+   * absent: for as long as it runs.
    */
   readonly backgroundUntilMs?: number | undefined;
   /**
@@ -205,7 +205,6 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
     const decision = handoff("size", holding);
     return decision.kind === "wait" &&
       facts.backgroundUntilMs !== undefined &&
-      pastHardLine(hold) &&
       holding.every((blocker) => blocker.kind === "background-work")
       ? { ...decision, untilMs: facts.backgroundUntilMs }
       : decision;
@@ -235,9 +234,9 @@ export function handoffAtTurnEnd(facts: Omit<HandoffFacts, "trigger">): HandoffD
 }
 
 /**
- * Claude's auto-compact point less the margin: past it a turn's tool calls are refused and the
- * session's own background work holds a size handoff only for a time. Absent when Claude reports no
- * compact point or the margin is 0 (never refuse). A margin not set is the default one.
+ * Claude's auto-compact point less the margin: past it a turn's tool calls are refused, but for the
+ * agent writing its own state. Absent when Claude reports no compact point or the margin is 0 (never
+ * refuse). A margin not set is the default one.
  */
 export function handoffHardLine(
   compactAtTokens: number | undefined,
@@ -257,23 +256,36 @@ export interface SizeHandoffHold {
   readonly backgroundUntilMs: number | undefined;
 }
 
-/** No line known counts as past it: nothing else would end a wait for work that never ends. */
-const pastHardLine = ({ usedTokens, hardLine }: SizeHandoffHold) =>
-  hardLine === undefined || usedTokens >= hardLine;
-
 /**
  * Whether `blocker` still holds a due size handoff (issue 877). A landing child result never does
  * (it arrives in the same thread). The session's own background work ends with the session, so it
- * holds: below the hard line for as long as it runs, past it until `backgroundUntilMs`.
+ * holds, but only until `backgroundUntilMs`, from the size backstop on: an orchestrator always has
+ * some, and a wait without end up to the hard line left Claude's compaction to act first.
  */
 export function sizeHandoffHolds(blocker: HandoffBlocker, hold: SizeHandoffHold): boolean {
   if (blocker.kind === "child-result-waiting") return false;
   if (blocker.kind !== "background-work") return true;
-  return (
-    !pastHardLine(hold) ||
-    hold.backgroundUntilMs === undefined ||
-    hold.nowMs < hold.backgroundUntilMs
-  );
+  return hold.backgroundUntilMs === undefined || hold.nowMs < hold.backgroundUntilMs;
+}
+
+/**
+ * Claude tools whose call leaves work running in the session after it returns: an agent (in the
+ * background unless `run_in_background: false`; a remote one always), a monitor, a workflow, and a
+ * shell command sent to the background. `SendMessage` stays: a running agent may wait for a reply.
+ */
+const BACKGROUND_TOOLS = new Set(["Agent", "Task", "Monitor", "Workflow"]);
+const BACKGROUND_FLAG_TOOLS = new Set(["Bash", "PowerShell"]);
+
+/** Whether a Claude tool call starts or wakes background work of the session (`BACKGROUND_TOOLS`). */
+export function startsSessionBackgroundWork(name: string, input: unknown): boolean {
+  const fields =
+    typeof input === "object" && input !== null
+      ? (input as { readonly run_in_background?: unknown; readonly isolation?: unknown })
+      : {};
+  const flag = fields.run_in_background;
+  if (name === "Agent" || name === "Task") return flag !== false || fields.isolation === "remote";
+  if (BACKGROUND_TOOLS.has(name)) return true;
+  return BACKGROUND_FLAG_TOOLS.has(name) && flag === true;
 }
 
 /** What a tool call gets in a turn whose end hands off for size (`handoffSizeGuard`). */
@@ -289,18 +301,28 @@ export const HANDOFF_WRAP_UP_READ_BYTES = 16 * 1024;
 const kilo = (tokens: number) => `${Math.round(tokens / 1000)}K`;
 
 /**
- * One tool call in a turn past the size backstop: a wrap-up note, and past the hard line a refusal
- * unless it writes the agent's own state. The caller asks only when the turn's end hands off for
- * size, at once or after a limited wait for background work (`handoffAtTurnEnd`). Pure:
- * the hook running twice for one call gets the same answer.
+ * One tool call in a turn whose end hands off for size (`handoffAtTurnEnd`): a wrap-up note; past
+ * the hard line a refusal unless it writes the agent's own state; and a refusal of new background
+ * work at any size, as the handoff waits for it. Pure: the hook running twice answers the same.
  */
 export function handoffSizeGuard(input: {
   readonly usedTokens: number;
   readonly hardLine: number | undefined;
-  readonly tool: { readonly name: string; readonly readBytes?: number | undefined };
+  readonly tool: {
+    readonly name: string;
+    readonly readBytes?: number | undefined;
+    /** It starts or wakes the session's background work (`startsSessionBackgroundWork`). */
+    readonly startsBackground?: boolean | undefined;
+  };
 }): HandoffSizeGuard {
   const { usedTokens, hardLine, tool } = input;
   const size = kilo(usedTokens);
+  if (tool.startsBackground === true) {
+    return {
+      kind: "refuse",
+      text: `Refused: context ${size} is past the handoff size, and the handoff waits for this session's background work, so none is started now. Start new work as a T3 child (delegate_task or t3_thread_launch): it keeps running across the handoff. Then end the turn; the handoff runs once your background work is done.`,
+    };
+  }
   if (hardLine === undefined || usedTokens < hardLine) {
     return {
       kind: "note",

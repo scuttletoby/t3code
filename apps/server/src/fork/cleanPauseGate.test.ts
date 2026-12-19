@@ -70,7 +70,7 @@ describe("cleanPauseGate", () => {
   );
 
   it.effect(
-    "a note runs the call and tells the agent; a read's file and a sub-agent are named",
+    "a note runs the call and tells the agent; a read's file, a sub-agent and background work are named",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -89,25 +89,28 @@ describe("cleanPauseGate", () => {
             },
           );
           yield* hookAnswer("Bash", { agent_id: "agent-1" });
+          yield* hookAnswer("Bash", { tool_input: { command: "x", run_in_background: true } });
           assert.deepEqual(asks, [
             { threadId, tool: { id: "toolu_1", name: "Read" }, readPath: "/w/state.md" },
             { threadId, tool: { id: "toolu_1", name: "Bash" }, subagent: true },
+            { threadId, tool: { id: "toolu_1", name: "Bash" }, startsBackground: true },
           ]);
         }),
       ),
   );
 
   it.effect(
-    "PreCompact reports the thread and trigger, never blocks, and is quiet unregistered",
+    "PreCompact reports the thread and trigger, never blocks, and is quiet unregistered or for a sub-agent",
     () =>
       Effect.gen(function* () {
-        const compact = (trigger: string) =>
+        const compact = (trigger: string, agentId?: string) =>
           Effect.promise(() =>
             compactReportHook(threadId).hooks[0]!(
               {
                 hook_event_name: "PreCompact",
                 trigger,
                 custom_instructions: null,
+                ...(agentId === undefined ? {} : { agent_id: agentId }),
               } as unknown as HookInput,
               undefined,
               { signal: new AbortController().signal },
@@ -121,6 +124,8 @@ describe("cleanPauseGate", () => {
               (report) => reports.push(report),
             );
             assert.deepEqual(yield* compact("auto"), {});
+            // A sub-agent compacting its own context is not the thread's session.
+            assert.deepEqual(yield* compact("auto", "agent-1"), {});
           }),
         );
         assert.deepEqual(yield* compact("auto"), {});

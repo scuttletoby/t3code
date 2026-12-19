@@ -777,12 +777,12 @@ export const make = Effect.gen(function* () {
     yield* FiberMap.run(pausedWaits, hold.threadId, resumeWhenRoom(hold));
   });
 
-  // When a size handoff past the hard line first waited for each background task of a thread. Kept
+  // When a due size handoff first waited for each background task of a thread. Kept
   // over later turns, so a monitor that wakes the agent again and again does not restart its wait.
   // In memory: the work itself ends with the server.
   const waitedSince = new Map<ThreadId, ReadonlyMap<string, number>>();
 
-  /** Until when a size handoff past the hard line waits for the thread's background work. */
+  /** Until when a due size handoff waits for the thread's background work. */
   const backgroundWait = (records: HandoffRecords, nowMs: number) => {
     const known = waitedSince.get(records.thread.id);
     const tasks = backgroundWaits(records);
@@ -855,6 +855,7 @@ export const make = Effect.gen(function* () {
     if (refusedTooLong(threadId, run.id, nowMs)) {
       refusedSince.delete(threadId);
       endedWork.delete(threadId);
+      waitedSince.delete(threadId);
       yield* withStores(
         noticeHandoffNotSent({
           threadId,
@@ -929,6 +930,7 @@ export const make = Effect.gen(function* () {
     reading: NonNullable<Effect.Success<ReturnType<typeof sizeReading>>>,
     tool: CleanPauseToolCall,
     readPath: string | undefined,
+    startsBackground: boolean,
   ) {
     const { blocked } = yield* threadHandoff(reading.current, reading.thread).pipe(
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
@@ -970,20 +972,21 @@ export const make = Effect.gen(function* () {
     return handoffSizeGuard({
       usedTokens: facts.usedTokens,
       hardLine,
-      tool: { name: tool.name, readBytes },
+      tool: { name: tool.name, readBytes, startsBackground },
     });
   });
 
   /**
-   * A Claude tool call of a thread past its size backstop (issue 877): a wrap-up note, and past the
-   * hard line a refusal, so the turn ends and hands off before Claude compacts it. Reads only, so
-   * the hook running twice for one call answers the same. An unread size runs the call (logged). So
-   * does a failed read past the hard line, unless this session's last read said it hands off.
+   * A Claude tool call of a thread past its size backstop (issue 877): a wrap-up note, or a refusal
+   * (past the hard line, or new background work) so the turn ends and hands off before Claude
+   * compacts it. Reads only. An unread size runs the call (logged); so does a failed read where it
+   * would refuse, unless this session's last read said it hands off.
    */
   const sizeGuard = Effect.fn("HandoffService.sizeGuard")(function* (
     threadId: ThreadId,
     tool: CleanPauseToolCall,
     readPath: string | undefined,
+    startsBackground = false,
   ) {
     const unread = <E>(cause: Cause.Cause<E>) =>
       Effect.logWarning("handoff size guard unread; the tool call runs", {
@@ -999,7 +1002,7 @@ export const make = Effect.gen(function* () {
       return CLEAN_PAUSE_RUN;
     }
     const session = reading.thread.activeProviderThreadId;
-    const guard = yield* sizeGuardDecide(threadId, reading, tool, readPath).pipe(
+    const guard = yield* sizeGuardDecide(threadId, reading, tool, readPath, startsBackground).pipe(
       Effect.timeout(CLEAN_PAUSE_CHECK_TIMEOUT),
       Effect.tap((decided) =>
         Effect.sync(() =>
@@ -1009,22 +1012,19 @@ export const make = Effect.gen(function* () {
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
         (cause) =>
-          reading.hardLine !== undefined &&
-          reading.usedTokens >= reading.hardLine &&
+          (startsBackground ||
+            (reading.hardLine !== undefined && reading.usedTokens >= reading.hardLine)) &&
           handsOffAtEnd.has(threadId) &&
           handsOffAtEnd.get(threadId) === session
-            ? Effect.logWarning(
-                "handoff size guard unread past the hard line; the call is refused",
-                {
-                  threadId,
-                  cause: Cause.pretty(cause),
-                },
-              ).pipe(
+            ? Effect.logWarning("handoff size guard unread where it refuses; the call is refused", {
+                threadId,
+                cause: Cause.pretty(cause),
+              }).pipe(
                 Effect.as(
                   handoffSizeGuard({
                     usedTokens: reading.usedTokens,
                     hardLine: reading.hardLine,
-                    tool: { name: tool.name },
+                    tool: { name: tool.name, startsBackground },
                   }),
                 ),
               )
@@ -1033,9 +1033,10 @@ export const make = Effect.gen(function* () {
     );
     if (guard === null) return CLEAN_PAUSE_RUN;
     if (guard.kind === "note") return { kind: "note", note: guard.text } as const;
-    yield* Effect.logInfo("handoff size guard refuses a tool call past the hard line", {
+    yield* Effect.logInfo("handoff size guard refuses a tool call", {
       threadId,
       tool: tool.name,
+      startsBackground,
       usedTokens: reading.usedTokens,
     });
     return { kind: "hold", refusal: guard.text } as const;
@@ -1055,6 +1056,8 @@ export const make = Effect.gen(function* () {
     const resolved = threadHandoffSettings(current, thread.projectId, threadId);
     if (resolved.mode !== "handoff") return;
     const reading = yield* sizeReading(threadId);
+    // The compacted session carries on: a later size handoff waits for its work afresh.
+    waitedSince.delete(threadId);
     const fields = {
       threadId,
       trigger,
@@ -2081,8 +2084,8 @@ export const make = Effect.gen(function* () {
           waitingOn.set(threadId, { loop: waiting, blockers: decision.blockers });
           yield* Effect.logInfo("handoff waiting", { threadId, blockers: decision.blockers });
           // Read again when the thread changes: the work ending decides, not only the next turn.
-          // Past the hard line the turn was cut short, so work that never ends is waited for only
-          // until its limit.
+          // Work that never ends (an orchestrator always has some) is waited for only until its
+          // limit, and the size guard refuses new background work meanwhile.
           yield* workUntilMs === undefined
             ? Deferred.await(wake)
             : Deferred.await(wake).pipe(
@@ -2692,13 +2695,13 @@ export const make = Effect.gen(function* () {
       );
     };
     yield* registerCleanPauseCheck(
-      ({ threadId, tool, readPath, subagent }) =>
+      ({ threadId, tool, readPath, subagent, startsBackground }) =>
         runCleanPause(
           Effect.gen(function* () {
             const pause = yield* cleanPause(threadId, tool);
             // A sub-agent's calls grow its own context, not the thread's.
             if (pause.kind !== "run" || subagent === true) return pause;
-            return yield* sizeGuard(threadId, tool, readPath);
+            return yield* sizeGuard(threadId, tool, readPath, startsBackground === true);
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("clean pause unread; the tool call runs", {
