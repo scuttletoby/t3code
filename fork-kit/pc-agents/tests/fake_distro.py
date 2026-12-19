@@ -177,17 +177,18 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
     'usr/sbin/nft': 'R="${0%/usr/sbin/nft}"\ncase "$1" in -f) cp "$R$2" "$R/log/nft-loaded";;\n'
                     'list) cat "$R/log/nft-loaded" 2>/dev/null || exit 1;; esac\n',
     # ip (iproute2), what the kit runs of it: a namespace is a file /run/netns/NAME (`netns add` refuses one that is
-    # there), the veth pair is /log/ip-veth (gone with its namespace); the rest succeeds. /log/ip-fail: it fails.
+    # there), the veth pair is /log/ip-veth and /sys/class/net/pca-host (gone with its namespace); the rest succeeds.
+    # /log/ip-fail: it fails.
     'usr/bin/ip': 'R="${0%/usr/bin/ip}"; echo "$*" >>"$R/log/ip"\n'
                   '[ -e "$R/log/ip-fail" ] && { echo "ip: failed (test)" >&2; exit 1; }\n'
                   'n=; [ "$1" = -n ] && { n=$2; shift 2; }\n'
                   'case "$n $1 $2" in\n'
                   '" netns add") [ -e "$R/run/netns/$3" ] && { echo "Cannot create namespace file: File exists" >&2; '
                   'exit 1; }; mkdir -p "$R/run/netns"; : >"$R/run/netns/$3";;\n'
-                  '" netns delete") rm -f "$R/run/netns/$3" "$R/log/ip-veth";;\n'
-                  '" link add") : >"$R/log/ip-veth";;\n'
+                  '" netns delete") rm -f "$R/run/netns/$3" "$R/log/ip-veth" "$R/sys/class/net/pca-host";;\n'
+                  '" link add") : >"$R/log/ip-veth"; mkdir -p "$R/sys/class/net"; : >"$R/sys/class/net/pca-host";;\n'
                   '" link delete") [ -e "$R/log/ip-veth" ] || { echo "Cannot find device" >&2; exit 1; }; '
-                  'rm -f "$R/log/ip-veth";;\n'
+                  'rm -f "$R/log/ip-veth" "$R/sys/class/net/pca-host";;\n'
                   '*) [ -z "$n" ] || [ -e "$R/run/netns/$n" ] || { echo "Cannot open network namespace" >&2; exit 1; }\n'
                   '   [ "$1 $2 $3" != "link show pca-agent" ] || [ -e "$R/log/ip-veth" ] || '
                   '{ echo "Device does not exist" >&2; exit 1; };;\n'
@@ -198,11 +199,18 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
 }
 # T3's unit lines #2132 changed (T3 in the agent's own network namespace), as (now, before) for CONFIG and LINUX_CONFIG
 OWN_NETNS = (  # (#2132's line, the line before it)
-    ('# the agent\'s network namespace (NetworkNamespacePath= below) must be there before systemd starts the unit\n'
-     'Requires=pc-agents-network.service\nAfter=network-online.target pc-agents-network.service\n',
+    ('# the agent\'s network namespace (NetworkNamespacePath= below) must be there before systemd starts the unit: NETWORK\n'
+     '# makes it before every start, restarts too. Wants=, not Requires=: a NETWORK that failed fails this start only where\n'
+     '# the namespace is missing (systemd cannot join it), and Restart= below tries again, NETWORK first\n'
+     'Wants=pc-agents-network.service\nAfter=network-online.target pc-agents-network.service\n',
      'After=network-online.target\n'),
     ('# in the host\'s network namespace (where the firewall, the routes and the other units are), not the agent\'s\n', ''),
     ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''), ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''),
+    ('# last: systemd joined /run/netns/pc-agents as it was when this start began, so a namespace load-firewall made '
+     'again above is\n# not the one T3 would run in (an old one, or the host\'s): fail this start, Restart= then starts '
+     'T3 in the new one\nExecStartPre=/bin/sh -c \'[ "$$(/usr/bin/stat -Lc %%d:%%i /proc/self/ns/net)" = '
+     '"$$(/usr/bin/stat -Lc %%d:%%i /run/netns/pc-agents)" ] || { echo "T3 would not run in /run/netns/pc-agents as it '
+     'is now: starting again" >&2; exit 1; }\'\n', ''),
     ('IPAddressAllow=100.101.102.103/32 169.254.211.1/32\nNetworkNamespacePath=/run/netns/pc-agents\n',
      'IPAddressAllow=100.101.102.103/32\nSocketBindDeny=any\nSocketBindAllow=tcp:3800\nSocketBindAllow=tcp:4100-4199\n'))
 
@@ -277,9 +285,12 @@ class Case(unittest.TestCase):
         files['proc/sys/kernel/random/boot_id'] = '0f8e4f9c-1b6a-4d2e-9a57-3c1d2e4f5a6b\n'
         files['log/'] = files['opt/'] = files['etc/systemd/system/'] = ''   # as in a fresh Ubuntu
         files['log/packages/nftables'] = 'install ok installed'   # and no libatomic1 or unzip, as in a fresh Ubuntu
+        files['log/packages/iproute2'] = 'install ok installed'
         files.update({rel: {'text': '#!/bin/sh\n' + text, 'mode': '755'} for rel, text in TOOLS.items()})
         for rel, value in files.items():
             self.write('/' + rel, value)
+        os.unlink(self.path('/proc/self/ns/net'))   # the fleet walls' fixture's: here the host's, where setup runs
+        os.link(self.path('/proc/1/ns/net'), self.path('/proc/self/ns/net'))
         os.symlink('../run/systemd/resolve/stub-resolv.conf' if linux else '/mnt/wsl/resolv.conf',
                    self.path('/etc/resolv.conf'))
         os.symlink(shutil.which('openssl'), self.path('/usr/bin/openssl'))   # the attestation check's
@@ -318,12 +329,17 @@ class Case(unittest.TestCase):
         copy = tempfile.mkdtemp(prefix='pc-agents-kept-')
         self.addCleanup(shutil.rmtree, copy, ignore_errors=True)
         subprocess.run(['cp', '-a', self.root + '/.', copy + '/'], check=True)   # -a keeps hard links (T3's netns)
+        self.kept_made = getattr(self, 'kept_made', {})
+        self.kept_made[copy] = k.made_netns() is not None and k.made_netns() == k.netns_id(k.NETNS_PATH)
         return copy
 
     def restore(self, copy):
         """The fake root as keep() copied it, at the same path (the fake tools find the root from their own path)."""
         shutil.rmtree(self.root)
         subprocess.run(['cp', '-a', copy, self.root], check=True)
+        if getattr(self, 'kept_made', {}).get(copy):   # new inodes: the made namespace is the copy's
+            ns = k.netns_id(k.NETNS_PATH)
+            self.write(k.NETNS_MADE, f'{ns[0]} {ns[1]}\n')
 
     def path(self, p):
         return self.root + p
@@ -429,7 +445,9 @@ class Case(unittest.TestCase):
 
     def same_files(self, skip=()):
         """snapshot() as two runs that end the same must leave it: each path's kind and mode, owner, group and content
-        (not its mtime or inode), but the paths in skip."""
-        return {p: (v[0], v[1], v[2], v[5]) for p, v in self.snapshot().items() if p not in skip}
+        (not its mtime or inode), but the paths in skip. k.NETNS_MADE holds an inode: whether it is the namespace's."""
+        made = k.made_netns() == k.netns_id(k.NETNS_PATH)
+        return {p: (v[0], v[1], v[2], made if p == k.NETNS_MADE else v[5])
+                for p, v in self.snapshot().items() if p not in skip}
 
 
