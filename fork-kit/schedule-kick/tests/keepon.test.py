@@ -10,7 +10,7 @@ unchanged (30 s, 60 s, ... maxBackoffSeconds) and every pass again after any cha
 `--accept`. The state question: runs again (on: no call; two passes at once: the second does nothing), stops half-way
 (turned on, state not written: the next pass finds it on), old, broken or empty state (read as empty; a broken or
 missing `lists` record is a full call without an ETag), a target that is gone or in a state it does not know (error,
-alert at most once an hour), and API errors (error and alert; a rate limit pauses). `every` entries (class Every):
+alert at most once an hour), and API errors (error and alert; a rate limit pauses: exit 0, one budget message). `every` entries (class Every):
 each workflow but the ones `off` names (without case; a stale name is a warning), a first pass that only reports,
 `--accept`, at most maxPerPass a pass (the rest wait 10 minutes, one cap alert an hour, a failed one goes last), the
 owner told of a first re-enable (a failed send or a stop half-way tells
@@ -323,7 +323,8 @@ class KeepOn(unittest.TestCase):
 
     def test_a_list_error_is_an_error_and_a_rate_limit_pauses(self):
         self.api.fail['workflows'] = github.ApiError('rate limited', rate_limited=True, retry_after=120)
-        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual(self.keep_on()[0], 0)                  # a pause, not an error
+        self.assertEqual(self.events, ['api-budget'])
         del self.api.fail['workflows']
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'active', 'fork-follow': 'active'})}
         self.keep_on(NOW + datetime.timedelta(seconds=15))
@@ -380,12 +381,40 @@ class KeepOn(unittest.TestCase):
     def test_a_rate_limit_on_turning_on_pauses_and_stops_the_pass(self):
         self.api.workflow_rows = {REPO: rows(**{'fork-tests': 'disabled_manually', 'fork-follow': 'disabled_manually'})}
         self.api.fail['enable'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, retry_after=300, status=403)
-        self.assertEqual(self.keep_on()[0], 1)
+        self.assertEqual(self.keep_on()[0], 0)                  # a pause, not an error: exit 0
         self.assertEqual(len(self.enables()), 1)                # no second call after the limit
-        with open(os.path.join(self.folder, 'keep-on.json')) as f:
+        path = os.path.join(self.folder, 'keep-on.json')
+        with open(path) as f:
             self.assertIn('pauseUntil', json.load(f))
-        self.keep_on(NOW + datetime.timedelta(seconds=15))
-        self.assertEqual([c[0] for c in self.api.calls], ['workflows', 'enable'])   # paused: no call
+        self.assertEqual([t['result'] for k, t in self.status()['targets'].items() if k.endswith('.yml')],
+                         ['paused', 'paused'])
+        self.assertEqual(self.events, ['api-budget'])           # one budget message, no target alert
+        self.assertIn('used up until 2026-', self.alerts[0])
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=15))[0], 0)
+        self.assertEqual([c[0] for c in self.api.calls], ['workflows', 'enable'])   # paused: no call, no message
+        self.assertEqual(self.events, ['api-budget'])
+        del self.api.fail['enable']
+        self.assertEqual(self.keep_on(NOW + datetime.timedelta(seconds=301))[0], 0)  # over: both turned back on
+        self.assertEqual(len(self.enables()), 3)
+        # state an older version wrote at its refusal: a hard pause and a target error. Paused: no call, no alert;
+        # the next good pass clears the error without a message about it
+        with open(path) as f:
+            state = json.load(f)
+        until = NOW + datetime.timedelta(minutes=10)
+        state.update(pauseUntil=github.iso(until), pauseHard=True)
+        state['targets'][f'{REPO} fork-tests.yml'].update(
+            error='was disabled_manually, and turning it back on failed: HTTP 403 rate limit',
+            alertedAt=github.iso(NOW), alertedAtWhat='was disabled_manually, and turning it back on failed')
+        kick.write_json(path, state)
+        self.api.calls.clear()
+        self.alerts.clear()
+        self.assertEqual(self.keep_on(until - datetime.timedelta(minutes=1))[0], 0)
+        self.assertEqual((self.api.calls, self.alerts), ([], []))
+        self.assertEqual(self.keep_on(until + datetime.timedelta(seconds=1))[0], 0)
+        with open(path) as f:
+            self.assertNotIn('error', json.load(f)['targets'][f'{REPO} fork-tests.yml'])
+        self.assertEqual(self.alerts, [])
+        self.assertTrue(self.status()['ok'])
 
     def test_a_low_budget_never_shortens_a_rate_limit_pause(self):
         # retry-after 600 s, then the same answer's low budget with a reset in 60 s: the pause stays 600 s
@@ -692,7 +721,7 @@ class Every(unittest.TestCase):
         self.api.fail['enable'] = github.ApiError('HTTP 429', retry_after=600, rate_limited=True)
         self.assertEqual(self.keep_on()[0], 1)
         self.assertEqual(self.enables(), [1])
-        self.assertIn('allows in a pass: could not turn on a.yml; not tried yet b.yml, c.yml (GitHub API budget); '
+        self.assertIn('allows in a pass: not turned on yet a.yml, b.yml, c.yml (GitHub API budget used up); '
                       'd.yml, e.yml wait', self.cap_alerts()[0])
 
     def test_a_mass_switch_off_goes_on_after_a_stop_or_from_older_or_broken_state(self):
@@ -1052,7 +1081,7 @@ class ActionsSwitch(unittest.TestCase):
         self.assertEqual([self.later(seconds=15 * n)[0] for n in range(3)], [0, 0, 1])
         self.api.fail['actions_enabled'] = github.ApiError('HTTP 403', rate_limited=True, retry_after=120, status=403)
         self.api.calls.clear()
-        self.assertEqual(self.later(seconds=45)[0], 1)
+        self.assertEqual(self.later(seconds=45)[0], 0)                  # a pause, not an error
         self.assertEqual(self.later(seconds=60)[0], 0)
         self.assertEqual((self.kinds(), self.target()['result']), (['actions_enabled'], 'paused'))
 
@@ -1535,7 +1564,8 @@ class RedCheck(unittest.TestCase):
                          'KeepOn.test_two_passes_at_once_the_second_does_nothing'),
             'the pause': ('keepon', '        if hard:                                # by an', '        if False:  #',
                           'KeepOn.test_a_list_error_is_an_error_and_a_rate_limit_pauses'),
-            'pause stops the pass': ('keepon', '                if e.rate_limited:\n                    limited(e)\n', '',
+            'pause stops the pass': ('keepon', '                    limited(e, [key])\n                    continue\n',
+                                     '                    continue\n',
                                      'KeepOn.test_a_rate_limit_on_turning_on_pauses_and_stops_the_pass'),
             'a passing fault waits for three passes': (
                 'keepon', 'if count >= SHAKY_PASSES:', 'if True:',
@@ -1558,7 +1588,7 @@ class RedCheck(unittest.TestCase):
                 'Clients.test_a_passing_fault_is_tried_again_for_twenty_seconds_but_a_dispatch_never'),
             'the alert line': ('keepon', 'ALERT {label}', '{label}',
                                'KeepOn.test_a_switched_off_target_is_turned_back_on_with_an_alert_line'),
-            'a pause is never shortened': ('kick', '    if current is not None and current > until:\n        return\n',
+            'a pause is never shortened': ('kick', '    if current is not None and current > until:\n        return current\n',
                                            '',
                                            'KeepOn.test_a_low_budget_never_shortens_a_rate_limit_pause'),
             'every: the off list': ('keepon', 'if name.lower() not in off and', 'if',
@@ -1657,8 +1687,9 @@ class RedCheck(unittest.TestCase):
                 'keepon', "                t['holdUntil'] = iso(now + HOLD)\n", '                pass\n',
                 'ActionsSwitch.test_a_token_without_administration_is_told_once_an_hour_and_asked_every_five_minutes'),
             'switch: a rate limit stops the pass': (
-                'keepon', '            if e.rate_limited:\n                limited(e)\n            elif',
-                '            if False:\n                pass\n            elif',
+                'keepon', '            if e.rate_limited:\n                limited(e, [key])\n'
+                '                return True\n            need',
+                '            need',
                 'ActionsSwitch.test_a_passing_fault_waits_for_three_passes_and_a_rate_limit_stops_the_pass'),
             'switch: broken state is asked in full': (
                 'keepon', "if type(t.get('enabled')) is not bool or not", 'if not',
