@@ -16,6 +16,7 @@
     "fork-kit/agent-guards/tests/memory-index.test.py",
     "fork-kit/agent-guards/tests/poll-loop.test.py",
     "fork-kit/agent-guards/tests/read-size.test.py",
+    "fork-kit/agent-guards/tests/review-guard.test.py",
     "fork-kit/agent-guards/tests/rule-guard.test.py",
     "fork-kit/agent-guards/tests/usage-guard.test.py",
     "fork-kit/agent-guards/tests/user-install.test.py",

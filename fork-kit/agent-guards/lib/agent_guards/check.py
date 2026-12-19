@@ -179,6 +179,13 @@ def speed_cases(tmp, sid, bash):
         out.append(('read-size-guard', 'PreToolUse', 'a whole-file Read of a big file', read, 'refused', None))
     out.append(('read-size-guard', 'PreToolUse', 'the same with a limit',
                 dict(read, tool_input={'file_path': big, 'limit': 50}), 'passed', None))
+    review, problem = config.load('reviewGuard')
+    agent = {'hook_event_name': 'PreToolUse', 'tool_name': 'Agent', 'session_id': sid, 'cwd': tmp,
+             'tool_input': {'description': 'Review PR #1', 'prompt': 'Read-only review of PR #1.'}}
+    if review['enabled'] and not problem:
+        out.append(('review-guard', 'PreToolUse', 'a daytime review agent', agent, 'refused', None))
+    out.append(('review-guard', 'PreToolUse', 'an agent that is no review',
+                dict(agent, tool_input={'description': 'Fix the build', 'prompt': 'Fix the build.'}), 'passed', None))
     nudge, problem = config.load('batchNudge')
     turns = max(1, nudge['afterTurns'])
     transcript = os.path.join(tmp, 'batch.jsonl')

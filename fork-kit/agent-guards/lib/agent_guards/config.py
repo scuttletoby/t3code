@@ -27,6 +27,9 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "harnessEnv":     [{"name": "API_TIMEOUT_MS", "value": "400000"}, {"name": "DISABLE_AUTOUPDATER", "value": "1"}],
     "pollLoop":       {"enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5},
     "readSize":       {"enabled": true, "maxChars": 20000},
+    "reviewGuard":    {"enabled": true, "nightlyStateDir": "~/.local/state/nightly-audit",
+                       "reviewSkills": ["skyrpg-review", "code-review", "review", "security-review"],
+                       "ownerAskedMaxDays": 3},
     "batchNudge":     {"enabled": true, "afterTurns": 3, "tailBytes": 1048576,
                        "readOnlyTools": ["Read", "Grep", "Glob", "LS", "NotebookRead"],
                        "readOnlyCommands": ["cat", "head", "tail", "sed", "grep", "ls", ...]},
@@ -422,6 +425,12 @@ SPEC = {
     'readSize': {
         'enabled': (bool, True, None),
         'maxChars': (int, 20000, _positive),
+    },
+    'reviewGuard': {
+        'enabled': (bool, True, None),
+        'nightlyStateDir': (str, '~/.local/state/nightly-audit', _path),
+        'reviewSkills': (list, ['skyrpg-review', 'code-review', 'review', 'security-review'], _words),
+        'ownerAskedMaxDays': (int, 3, _positive),
     },
     'ruleGuard': {
         'off': (list, [], _rules),
