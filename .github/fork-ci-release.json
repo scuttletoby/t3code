@@ -15,6 +15,7 @@
     ".github/scripts/fork-ci-pressure.py",
     ".github/scripts/fork-fleet.py",
     ".github/scripts/fork-secret-scan.sh",
+    ".github/scripts/fork-git-retry.sh",
     ".github/scripts/fork-fleet-walls.py",
     ".github/scripts/fork-fleet-walls",
     ".github/scripts/fork-fleet-launch.sh",

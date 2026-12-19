@@ -4851,9 +4851,9 @@ const real = cp.execFileSync;
 let calls = 0;
 cp.execFileSync = (...args) => { calls += 1; return real(...args); };
 const { prefetchTexts, textAt, withReads } = require(process.argv[1]);
-const { revs, files, prefetch } = JSON.parse(process.argv[2]);
+const { revs, files, prefetch, batchOnly } = JSON.parse(process.argv[2]);
 const readAll = () => revs.map((rev) => files.map((file) => textAt(rev, file) ?? null));
-const one = readAll();
+const one = batchOnly ? null : readAll();
 const before = calls;
 const batched = withReads(() => {
   if (prefetch) prefetchTexts(prefetch.revs, prefetch.files);
@@ -4971,7 +4971,7 @@ process.exitCode = r.status ?? 1;
   });
 });
 
-test("in a partial clone the batch takes only blobs already here; others are fetched when read", () => {
+test("in a partial clone a prefetch fetches the blobs it names in one go, and reads need no fetch", () => {
   withReadRepo(({ dir, git, revs, expected }) => {
     git("config", "uploadpack.allowFilter", "true");
     const clone = `${dir}-partial`;
@@ -4993,18 +4993,19 @@ test("in a partial clone the batch takes only blobs already here; others are fet
         }).status === 0;
       const firstOnly = idAt(revs[0], "only-first.ts");
       assert.equal(here(firstOnly), false, "the clone has not fetched it yet");
-      // Prefetching every path at both commits fetches nothing: only the checkout's blobs batch.
-      const lazy = probeReads(clone, {
-        revs: [revs[1]],
-        files: ["a.ts"],
-        prefetch: { revs, files: QUERIES },
-      });
-      assert.deepEqual(lazy.texts, [[expected[1][0]]]);
-      assert.equal(here(firstOnly), false, "a prefetch must not fetch a blob no check reads");
-      // Read, it is fetched and right; every text matches the full repository's.
-      const got = probeReads(clone, { revs, files: QUERIES, prefetch: { revs, files: QUERIES } });
-      assert.deepEqual(got.texts, expected);
+      // A prefetch of other files leaves it out.
+      probeReads(clone, { revs: [revs[1]], files: ["a.ts"], prefetch: { revs, files: ["a.ts"] } });
+      assert.equal(here(firstOnly), false, "a prefetch must not fetch a blob it does not name");
+      // Prefetching every path at both commits fetches it, by one fetch: git's own fetch on a read
+      // is off here. Then every read comes from the batch.
+      const got = probeReads(
+        clone,
+        { revs, files: QUERIES, prefetch: { revs, files: QUERIES }, batchOnly: true },
+        { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+      );
       assert.equal(here(firstOnly), true);
+      assert.deepEqual(got.texts, expected);
+      assert.equal(got.readCalls, 0, "a read after the prefetch ran git");
     } finally {
       fs.rmSync(clone, { recursive: true, force: true });
     }

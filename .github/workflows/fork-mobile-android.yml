@@ -75,7 +75,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -116,8 +117,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       # main's tip is read now, not taken from the run: a re-run of an old dispatch is refused.
       - name: Plan the build
@@ -166,7 +168,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -207,8 +210,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       # No node_modules cache: what this job builds is signed, so it installs from the lockfile.
       - name: Setup dependencies
@@ -281,7 +285,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -322,8 +327,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Download the unsigned APK
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -393,7 +399,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -434,8 +441,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Download the unsigned APK
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

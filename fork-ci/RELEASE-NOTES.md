@@ -13,6 +13,15 @@ nothing.
 
 ## After ci/v14
 
+### checkout: a new action, actions/checkout with a retried fetch and checkout (#2191)
+
+A sparse or filtered actions/checkout is a partial clone, and git fetches the files its checkout writes once, with no
+retry, so a moment's network trouble failed jobs. `checkout` takes actions/checkout's input names (`repository`, `ref`,
+`token`, `path`, `fetch-depth`, `filter`, `sparse-checkout`, `sparse-checkout-cone-mode`) and runs the fetch and the
+checkout through `git_retry`. It checks out only into an empty path and keeps no credentials
+([README](actions/checkout/README.md)). The release now holds `.github/scripts/fork-git-retry.sh`, which the action
+sources.
+
 ### test-select and test-select/trace: `include`, a config split into fragment files; duplicate entries refused (#2068)
 
 The config may name JSON fragment files in the optional `include` (a list of repository globs, for example
