@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import {
   defaultInstanceIdForDriver,
+  isRemovedBuiltInProviderInstance,
   providerInstanceConfigEnabledFlag,
   type ProviderInstanceConfig,
   ProviderInstanceId,
@@ -690,6 +691,7 @@ export const make = Effect.gen(function* () {
     const defaultId = defaultInstanceIdForDriver(driver.driverKind);
     if (
       driver.metadata.hasDefaultInstance !== false &&
+      !isRemovedBuiltInProviderInstance(settings, defaultId) && // Fork
       !Object.hasOwn(settings.providerInstances, defaultId)
     ) {
       entries.push([defaultId, { driver: driver.driverKind }]);

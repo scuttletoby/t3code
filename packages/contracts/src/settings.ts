@@ -2039,6 +2039,7 @@ export const resolveProjectProviderInstanceEnabled = (
   projectId: ProjectId | null,
   instanceId: ProviderInstanceId,
 ): boolean => {
+  if (ForkSettings.isRemovedBuiltInProviderInstance(settings, instanceId)) return false; // Fork
   const instanceConfig = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
@@ -2447,6 +2448,7 @@ export function requiredScopesForServerSettingsPatch(
       key === "usageLimitSources" ||
       key === "textGenerators" ||
       key === "secretProviders" ||
+      key === "removedBuiltInProviderInstances" || // Fork: removing a provider is provider authority
       // A server is a command T3 runs for every agent, like a provider binary.
       key === "mcpServers"
     ) {
