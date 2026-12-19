@@ -61,11 +61,12 @@ def pr(number, ref='feature', repo_id=REPO_ID):
 
 
 def wr(rid, jobs, path=WF, event='pull_request_target', status='completed', prs=(7,), head_repo='o/r', branch='feature',
-       conclusion=None):
+       conclusion=None, title='Fork checks #7: Add a feature'):
     """A run of fork-checks.yml on SHA; by default one of pull request #7 (PR_ENV) from this repository's branch
-    `feature`. prs: numbers (entries from that branch) or whole entries. conclusion: the run's own."""
+    `feature`. prs: numbers (entries from that branch) or whole entries. conclusion: the run's own. title: its
+    display_title (fork-checks.yml's run-name)."""
     return {'id': rid, 'path': path, 'event': event, 'status': status, 'conclusion': conclusion, 'jobs': jobs,
-            'head_branch': branch,
+            'head_branch': branch, 'display_title': title,
             'pull_requests': [p if isinstance(p, dict) else pr(p, branch) for p in prs],
             'head_repository': {'full_name': head_repo, 'id': REPO_ID if head_repo == 'o/r' else OTHER_ID}}
 
@@ -87,11 +88,12 @@ class Fake:
     """GitHub's runs of fork-checks.yml on SHA (one list per poll, the last one repeats) and each run's jobs (the
     latest attempt only: the script must ask for filter=latest)."""
 
-    def __init__(self, polls, errors=(), pulls=None, pr_states=('open',)):
+    def __init__(self, polls, errors=(), pulls=None, pr_states=('open',), pr_head='full'):
         self.polls, self.errors, self.paths = list(polls), list(errors), []
         self.current = []
         self.pulls = pulls          # the open pull requests a head run looks up (pulls?head=OWNER:BRANCH)
         self.pr_states = list(pr_states)   # pull request #7 at each read (the last one repeats): open, merged, closed
+        self.pr_head = pr_head      # 'full', or 'no repo' (its head repository deleted)
 
     def get(self, path):
         self.paths.append(path)
@@ -105,7 +107,8 @@ class Fake:
             st = self.pr_states.pop(0) if len(self.pr_states) > 1 else self.pr_states[0]
             return {'number': 7, 'state': 'open' if st == 'open' else 'closed', 'closed_at': None if st == 'open'
                     else '2026-01-01T00:00:00Z', 'merged_at': '2026-01-01T00:00:00Z' if st == 'merged' else None,
-                    'head': {'ref': 'feature', 'sha': SHA, 'repo': {'id': REPO_ID, 'name': 'r'}}}
+                    'head': {'ref': 'feature', 'sha': SHA,
+                             'repo': {'id': REPO_ID, 'name': 'r'} if self.pr_head == 'full' else None}}
         if url.path == 'pulls' and self.pulls is not None:
             assert q['state'] == ['open'] and q['head'] == ['o:feature'], path
             return self.pulls
@@ -762,14 +765,34 @@ class Copy(unittest.TestCase):
                 older = {**older, 'pull_requests': []}
                 code, out, _, _ = copy_check(Fake([[older]], pr_states=(ended,)))
                 self.assertEqual(code, want, out)
-            # another branch's run, or one that names another pull request, is still not this one's
+            # A copy is passed over. Not this one's: another branch's run, one that names another pull request, one
+            # of another closed pull request from the same branch (its title), one from before the run-name.
+            code, out, _, _ = copy_check(Fake([[{**copied(5), 'pull_requests': []},
+                                                {**real(3), 'pull_requests': []}]], pr_states=(ended,)))
+            self.assertEqual(code, 0, out)
             for other in ({**real(3), 'pull_requests': [], 'head_branch': 'other'},
-                          {**real(4), 'pull_requests': [pr(8)]}):
+                          {**real(4), 'pull_requests': [pr(8)]},
+                          {**real(3), 'pull_requests': [], 'display_title': 'Fork checks #8: Fork checks #7: x'},
+                          {**real(3), 'pull_requests': [], 'display_title': 'Add a feature'}):
                 code, out, _, _ = copy_check(Fake([[other]], pr_states=(ended,)))
                 self.assertEqual(code, 1, out)
                 self.assertIn(f'it was {ended} at', out)
         code, out, _, _ = copy_check(Fake([[{**real(3), 'pull_requests': []}]], pr_states=('open',)))
         self.assertEqual(code, 1, out)   # an open pull request's run must name it
+        code, out, _, _ = copy_check(Fake([[{**real(3), 'pull_requests': []}]], pr_states=('merged',),
+                                          pr_head='no repo'))
+        self.assertEqual(code, 1, out)
+        self.assertIn('no longer gives its head', out)
+        # A failed read of the pull request is retried.
+        code, out, _, _ = copy_check(Fake([[{**real(3), 'pull_requests': []}]], pr_states=('merged',),
+                                          errors=[None, fcr.Transient('HTTP 502 on pulls/7')]))
+        self.assertEqual(code, 0, out)
+        # fork-checks.yml's run-name gives the title the match reads.
+        with open(os.path.join(HERE, '..', 'workflows', 'fork-checks.yml')) as f:
+            name = next(line for line in f if line.startswith('run-name:'))
+        self.assertEqual(name.strip(), "run-name: 'Fork checks #${{ github.event.pull_request.number }}: "
+                                       "${{ github.event.pull_request.title }}'")
+        self.assertEqual(fcr.run_title_number({'display_title': 'Fork checks #12: Fork checks #7: x'}), 12)
 
     def test_a_finished_run_without_the_check_fails(self):
         code, out, _, _ = copy_check(Fake([[wr(9, [], conclusion='failure'), real(3)]]))

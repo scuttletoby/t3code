@@ -166,6 +166,18 @@ def config_problems(cfg):
     return problems
 
 
+RUN_TITLE = re.compile(r'Fork checks #([0-9]+): ')
+
+
+def run_title_number(run):
+    """The pull request number in a run's title (fork-checks.yml's run-name 'Fork checks #N: <title>'), else None.
+    The number comes first, so neither a pull request title nor a cut-off title can change it. Runs from before
+    the run-name have none (fail closed)."""
+    t = run.get('display_title')
+    m = RUN_TITLE.match(t) if isinstance(t, str) else None
+    return int(m.group(1)) if m else None
+
+
 def of_this_pull_request(run, repo, number, closed_head=None):
     """A run from this repository whose pull_requests list holds this pull request from the run's own head branch
     and head repository. GitHub lists the open pull requests whose head SHA or head branch matches the run, so a
@@ -175,7 +187,9 @@ def of_this_pull_request(run, repo, number, closed_head=None):
     pull request from another repository), or a missing field on either side, is never counted.
     closed_head: (head.ref, head.repo.id) of pull request `number` once it is merged or closed. GitHub then lists it
     on none of its runs, so a run with an empty list counts when its own head branch and head repository are those
-    (the same match an entry gets above); a list that names other pull requests still does not count."""
+    (the same match an entry gets above) and its title (fork-checks.yml's run-name, kept for good) names this pull
+    request: another closed pull request from the same branch at the same commit, maybe against a base whose
+    fork-checks.yml is a no-op, also has empty lists. A list that names other pull requests still does not count."""
     head, prs, branch = run.get('head_repository'), run.get('pull_requests'), run.get('head_branch')
     if not (isinstance(head, dict) and head.get('full_name') == repo and isinstance(prs, list)):
         return False
@@ -183,7 +197,7 @@ def of_this_pull_request(run, repo, number, closed_head=None):
     if not (isinstance(branch, str) and branch and type(repo_id) is int):   # not bool, not None
         return False
     if not prs and closed_head is not None:
-        return closed_head == (branch, repo_id)
+        return closed_head == (branch, repo_id) and run_title_number(run) == number
 
     def from_this_run(p):
         h = p.get('head') if isinstance(p, dict) else None
@@ -265,10 +279,8 @@ def closed_pull_request(api, number):
     only open pull requests on a run, so once this one is merged or closed while its tests run, its fork-checks run
     no longer names it and look() finds nothing: without this the wait ran out MISSING_SECONDS later with the policy
     message, though fork-checks had run."""
-    p = api.get(f'pulls/{number}')
-    if p['state'] == 'open':
-        return None
-    return f'merged at {p["merged_at"]}' if p.get('merged_at') else f'closed at {p.get("closed_at") or "an unknown time"}'
+    ended = merged_or_closed_head(api, number)
+    return ended and ended[0]
 
 
 def not_a_pull_request(env, say):
@@ -425,7 +437,8 @@ def copy(env, api, config, now=time.time, sleep=time.sleep, say=print):
     """--copy: fork-checks.yml's check job on a title or body edit (base unchanged). The head is unchanged, so instead
     of checking the same thing again this job ends as the newest earlier run of this pull request on the head that
     really checked (not a copy, look's real_only) ended: success passes, anything else fails, and so does no such
-    run (missing) or a job that cannot be told apart (unknown). It waits while that check runs, at most
+    run (missing) or a job that cannot be told apart (unknown). A merged or closed pull request's runs no longer name
+    it, so its runs are then matched by head branch, head repository and run title (of_this_pull_request, #2149). It waits while that check runs, at most
     COPY_WAIT_SECONDS. A skipped check job would count as passed next to a red one from a base change (#1134), so the
     job always runs. config(sha) reads fork_checks from the default branch's commit (DEFAULT_SHA), whose
     fork-checks.yml runs this.
@@ -482,8 +495,11 @@ def copy(env, api, config, now=time.time, sleep=time.sleep, say=print):
             say(f'::error::nothing to copy (failing closed): unexpected GitHub reply ({e!r})')
             return 1
         if found is None:
-            gone = (f' (it was {ended[0]}; GitHub lists only open pull requests on a run, and none of its branch\'s '
-                    'runs matched)') if ended else ''
+            gone = '' if not ended else (
+                f' (it was {ended[0]}; GitHub lists only open pull requests on a run, and none of its branch\'s runs '
+                'matched)' if ended[1] else
+                f' (it was {ended[0]}; GitHub lists only open pull requests on a run, and no longer gives its head '
+                'branch and repository)')
             say(f'::error::no earlier run of {workflow} for pull request #{number} checked {sha}{gone}: nothing to '
                 f'copy, so this fails. {way_out}')
             return 1

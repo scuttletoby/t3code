@@ -1,4 +1,7 @@
 name: Fork checks
+# The pull request's number stays in each run's title for good; the copy step finds a merged or closed
+# pull request's runs by it (GitHub lists only open pull requests on a run). fork-checks-ran.py RUN_TITLE.
+run-name: 'Fork checks #${{ github.event.pull_request.number }}: ${{ github.event.pull_request.title }}'
 
 # Rules for this fork's own changes, run on every pull request. Upstream's CI needs runners a fork
 # does not have; fork-tests.yml runs upstream's tests on hosted runners instead.
@@ -26,7 +29,8 @@ permissions:
 # `edited` (a title, body or base change): a base change checks again. A title or body edit leaves the
 # head unchanged and no job reads the title or the body, so the check job runs only its first step: it
 # waits for and copies the result of the newest earlier run of this pull request on the head that
-# really checked (fork-checks-ran.py --copy, about 15 s; no such run, or one it cannot read, fails).
+# really checked (fork-checks-ran.py --copy, about 15 s; no such run, or one it cannot read, fails;
+# a merged or closed pull request's runs are matched by head branch and run title, #2149).
 # The job must not be skipped: a skipped check counts as passed, and would stand next to a red check
 # from a base change (#1134). outside_pr runs on every edit too. Test: fork-contracts.test.py
 # (checks-edited).
