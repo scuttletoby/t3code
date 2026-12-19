@@ -19,7 +19,7 @@
     "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": 95,
     "apps/server/src/orchestration-v2/ThreadLaunchService.ts": 12,
     "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 261,
-    "apps/server/src/orchestration-v2/runtimeLayer.ts": 28,
+    "apps/server/src/orchestration-v2/runtimeLayer.ts": 31,
     "apps/server/src/processRunner.ts": 8,
     "apps/server/src/provider/ProviderRegistry.test.ts": 14,
     "apps/server/src/provider/ProviderRegistry.ts": 11,
@@ -270,6 +270,10 @@
     },
     "apps/server/src/policy/ManagedPolicy.test.ts": {
       "lines": 1,
+      "gone": 1
+    },
+    "apps/server/src/orchestration-v2/Orchestrator.ts": {
+      "lines": 2,
       "gone": 1
     }
   }
