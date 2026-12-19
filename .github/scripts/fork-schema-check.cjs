@@ -884,12 +884,9 @@ function localObjects() {
 }
 
 /**
- * Partial clone: fetch the changed files' blobs in one batch, not one lazy fetch per blob (a
- * whole-fork range is thousands of round trips). Only the blobs not here yet are asked for, as
- * git_fetch_blobs (fork-git-retry.sh) does: one made here (fork-follow picks commits onto a
- * prepared series first) or fetched from elsewhere (upstream) is on no promisor remote, which
- * refuses the whole batch for it ("not our ref"). Each try may take a minute; failing every try
- * fails the check (fail closed).
+ * Partial clone: fetch the changed blobs not here yet in one batch (as git_fetch_blobs does). A
+ * blob made here or fetched from upstream is on no promisor, which refuses the whole batch for it.
+ * Each try may take a minute; failing every try fails the check (fail closed).
  */
 function prefetchBlobs(entries) {
   const [remote] = promisorRemotes();
