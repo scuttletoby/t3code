@@ -133,7 +133,7 @@ const recordSent = (
     .pipe(orUnreadable("an answer sent before cannot be recorded"));
 
 /** A thread's open kept questions, or `unreadable` (never shown as "none"). */
-export const listQuestions = Effect.fn("fork.roleQuestions.listQuestions")(function* (
+const listQuestions = Effect.fn("fork.roleQuestions.listQuestions")(function* (
   store: Pick<Store, "listOpen">,
   threadId: string,
 ) {
@@ -167,7 +167,7 @@ export const handleList = Effect.fn("fork.roleQuestions.list")(function* (
 });
 
 /** One answer at a time in this process, so two presses cannot each send their own message. */
-export const answerQuestion = Effect.fn("fork.roleQuestions.answerQuestion")(function* (
+const answerQuestion = Effect.fn("fork.roleQuestions.answerQuestion")(function* (
   store: Pick<Store, "get" | "answer">,
   threads: Threads,
   lock: Semaphore.Semaphore,
@@ -236,7 +236,7 @@ export const handleAnswer = Effect.fn("fork.roleQuestions.answer")(function* (
 });
 
 /** A person's Dismiss; one at a time with the answers (the same lock). */
-export const dismissQuestion = Effect.fn("fork.roleQuestions.dismissQuestion")(function* (
+const dismissQuestion = Effect.fn("fork.roleQuestions.dismissQuestion")(function* (
   store: Pick<Store, "get" | "answer" | "withdraw">,
   lock: Semaphore.Semaphore,
   engine: Engine,
