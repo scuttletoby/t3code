@@ -280,13 +280,15 @@ class Rules(unittest.TestCase):
               view(pr(41, mergeable='CONFLICTING', labels=['parked'])), view(pr(42, title='Un-parked: go')),
               view(pr(43, title='Caretaker: parked PRs get none; show parked PRs')),
               view(pr(44, checks='FAILURE', title='[parked] waits for the new API')),
-              view(pr(45, title='feat(parked): report (parked PRs listed apart)'))]
+              view(pr(45, title='feat(parked): report (parked PRs listed apart)')),
+              view(pr(46, checks='FAILURE', title='Mobile push (Parked until 2027)'))]
         sk = {f'{k}:{n}:{pk[i]["head"][:12]}': NOW - 3600 for i, (k, n) in enumerate(
-            [('red', 40), ('conflict', 41), ('green', 42), ('green', 43), ('red', 44), ('green', 45)])}
+            [('red', 40), ('conflict', 41), ('green', 42), ('green', 43), ('red', 44), ('green', 45), ('red', 46)])}
         pa, pf, _ = rules.plan_prs(dict(day, parkedLabels=['parked']), pk, Nobody(), sk, {}, NOW)
         self.assertEqual([x['pr'] for x in pa], [42, 43, 45])
         text = report.render('r', 'write', pf, [], [], NOW, 5)[0]
-        self.assertIn('**Parked (3)**: #40 (parked for upstream #17588); #41 (label parked); #44 (parked)', text)
+        self.assertIn('**Parked (4)**: #40 (parked for upstream #17588); #41 (label parked); #44 (parked); '
+                      '#46 (Parked until 2027)', text)
         self.assertEqual(rules.plan_prs(rcfg(), prs[:2], Nobody(), seen, {}, NOW)[0], [], 'report mode: idleHours')
 
     def test_ci_cause_rerun_once_then_the_bypass_writer(self):
