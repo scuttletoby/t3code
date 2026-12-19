@@ -141,6 +141,14 @@ export const checkPushed = Effect.fn("PlacedWorktree.checkPushed")(function* (
   } satisfies PushedCheck;
 });
 
+/**
+ * A call placement sends on (P8, or a full machine's spill): pinned whatever `placement.mode`
+ * says, since a placed child must start from the parent's commit. A symbol, as {@link PINNED}.
+ */
+const PLACED: unique symbol = Symbol("fork placement: a call placement sent to a linked machine");
+
+export const asPlaced = <T extends object>(input: T): T => ({ ...input, [PLACED]: true });
+
 /** The spread that sends the call on as shared, with `commitSha` pinned for the launch there. */
 const pinnedSpread = (commitSha: string): RemoteWorktreeSpread => {
   const pinned: RemoteWorktreeSpread & Pinned = { isolation: "shared", [PINNED]: { commitSha } };
@@ -149,7 +157,7 @@ const pinnedSpread = (commitSha: string): RemoteWorktreeSpread => {
 
 /**
  * `delegate_task`'s check before a task goes to a linked machine. Nothing unless the task asks for
- * a worktree and placement is on; then the pinned child, or `parent_not_pushed`. A retry (the same
+ * a worktree and placement is on or placed it; then the pinned child, or `parent_not_pushed`. A retry (the same
  * clientRequestId) gets the first call's pin before anything is checked, so the launch sent again
  * is the first one: the machine there replays the thread it started, or starts it at that commit.
  */
@@ -193,9 +201,10 @@ export const makeRemoteWorktree = Effect.fnUntraced(function* () {
       }
     }
     const settings = yield* serverSettings.getSettings.pipe(Effect.option);
-    // Placement off (or unreadable settings): upstream's refusal stands, as before.
+    // Placement off and not placed (or unreadable settings): upstream's refusal stands, as before.
     if (Option.isNone(settings)) return none;
-    if ((yield* readPlacementForThisOs(settings.value)).mode === "off") return none;
+    const placed = (input as { readonly [PLACED]?: true })[PLACED] === true;
+    if (!placed && (yield* readPlacementForThisOs(settings.value)).mode === "off") return none;
     if (Option.isNone(git) || Option.isNone(projects)) {
       return yield* refuse("This server cannot read Git checkouts, so the commit is not checked.");
     }
