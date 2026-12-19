@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Fork only: the release pool's desk agent on the owner's Mac, a LaunchAgent of the owner's user
+     (.github/fork-fleet.md, "The release pool"). Copy to ~/Library/LaunchAgents/; launchd sets HOME. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>fork-fleet.desk-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec /usr/bin/python3 -I "$HOME/.fork-fleet/kit/fork-fleet-desk-agent.py" run</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/fork-fleet-desk-agent.log</string>
+</dict>
+</plist>
