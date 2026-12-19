@@ -309,6 +309,44 @@ class Prune(unittest.TestCase):
         self.run_pass()
         self.assertNotIn('heads/lonely', self.hub.deletes)
 
+    def test_machine_reports(self):
+        """Another machine pushes its worktree list (`caretaker report` -> `caretaker receive NAME`); a list counts
+        only when it arrived after the previous pass started: a machine that stopped reporting is unknown."""
+        trees = [{'name': 'here', 'command': ['tree-list']}, {'name': 'mac', 'report': True, 'environments': ['env-m']}]
+        machines = os.path.join(self.sd, 'machines')
+        srcs = trees
+        mac_list = prune.REPORT_HEAD + 'worktree /m/a\nbranch refs/heads/lonely\n\n'
+
+        def passes(t, at=None):     # a pass at time t (reports arrive at `at`, None: none)
+            if at is not None:
+                prune.receive(machines, srcs, 'mac', mac_list.encode(), at)
+            return prune.run_pass(self.cfg(worktrees=trees), self.hub, Work(), t, True, run_cmd=tree_cmd(),
+                                  archive_fn=fake_archive, fetch=self.hub.fetch)['r']
+        s = passes(NOW, NOW - 1)        # no earlier pass (also old state): its report cannot be dated, unknown
+        self.assertTrue(any('mac' in e and 'no earlier pass' in e for e in s['errors']))
+        passes(NOW + 300, NOW + 290)    # fresh report: lonely is checked out on the mac
+        s = passes(NOW + 600, NOW + 590)
+        self.assertNotIn('heads/lonely', self.hub.deletes)
+        self.assertIn('heads/closed', self.hub.deletes)
+        self.assertEqual(s['kept'].get('lonely'), 'live worktree')
+        # it stopped reporting: its last list came before the previous pass, so no branch goes
+        self.hub.heads['late'] = sha('late')
+        passes(NOW + 900)
+        s = passes(NOW + 1200)
+        self.assertNotIn('heads/late', self.hub.deletes)
+        self.assertTrue(any('stopped reporting' in e for e in s['errors']))
+        # receive refuses what is not a report from a configured machine, and keeps the last good list
+        for name, data, why in (('pc', mac_list, 'not a "report"'), ('mac', 'hello', 'first line'),
+                                ('mac', prune.REPORT_HEAD, 'no worktree'),
+                                ('mac', prune.REPORT_HEAD + 'x' * prune.MAX_REPORT, 'bytes')):
+            with self.assertRaisesRegex(ValueError, why):
+                prune.receive(machines, srcs, name, data.encode(), NOW + 1300)
+        with open(os.path.join(machines, 'mac', 'worktrees.json')) as f:
+            self.assertEqual(json.load(f)['received'], NOW + 590)
+        with self.assertRaises(prune.PruneConfigError):
+            c = config(self.sd, worktrees=[{'name': '../x', 'report': True}])
+            prune.check_config(c, c['repos'])
+
     def test_dry_run_archive_and_bulk_guard(self):
         self.run_pass(write=False)                                   # a dry run plans (arms) and writes nothing
         self.assertEqual(self.hub.deletes, [])
@@ -535,6 +573,20 @@ class RealGit(unittest.TestCase):
         self.assertEqual((errs2, names2), ([], names))
         bad = subprocess.run(cmd[:-1] + [os.path.join(self.d, 'nothing-*')], capture_output=True, text=True)
         self.assertEqual((bad.returncode, bad.stdout), (1, ''), 'no checkout found: an error, not "none"')
+        # the same pushed through `caretaker report` to `caretaker receive NAME` (ssh stands in for a shell here)
+        cfgp = os.path.join(self.d, 'cfg.json')
+        with open(cfgp, 'w') as f:
+            json.dump({'mode': 'shadow', 'stateDir': os.path.join(self.d, 'state'), 'repos': [{'name': 'r', 'repo': 'o/r'}],
+                       'prune': {'worktrees': [{'name': 'mac', 'report': True}]}}, f)
+        recv = ' '.join([sys.executable, '-I', '-B', cmd[3], '--config', cfgp, 'receive', 'mac', '#'])
+        rep = subprocess.run(cmd[:4] + ['report', '--ssh', f'sh -c "{recv}"', os.path.join(self.d, '*')],
+                             capture_output=True, text=True)
+        self.assertEqual(rep.returncode, 0, rep.stderr)
+        self.assertEqual(prune.report_branches(os.path.join(self.d, 'state', 'machines'), 'mac', 0), names)
+        # a stuck git on Windows: no process groups there (taskkill), never an AttributeError from os.killpg
+        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        prune._kill_tree(p, True)
+        self.assertIsNotNone(p.wait(10))
         self.assertTrue(prune.names_in('see origin/feature-x', 'feature-x'))
         self.assertFalse(prune.names_in('feature-x-2', 'feature-x'))
 
