@@ -139,19 +139,42 @@ const overloadText = {
   error: "overloaded",
 };
 
-/** A Claude adapter on fake processes. `seen` gets each prompt as Claude is sent it. */
+/**
+ * A Claude adapter on fake processes. `seen` gets each prompt as Claude is sent it. With
+ * `claudeHome`, each prompt is saved to that Claude home's transcript, as the CLI saves it, so a
+ * later server can resume the session.
+ */
 const makeClaude = Effect.fn("test.makeClaude")(function* (
   seen: Queue.Queue<string>,
   processes: Array<ClaudeProcess>,
   continuationRequests?: ClaudeAdapter.ClaudeAdapterOptions["continuationRequests"],
+  claudeHome?: string,
 ) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const saveToTranscript = (sessionId: string, text: string) => {
+    if (claudeHome === undefined) return Effect.void;
+    const projectDir = path.join(claudeHome, "projects", "workspace");
+    return fileSystem
+      .makeDirectory(projectDir, { recursive: true })
+      .pipe(
+        Effect.andThen(
+          fileSystem.writeFileString(
+            path.join(projectDir, `${sessionId}.jsonl`),
+            `${JSON.stringify({ type: "user", message: { role: "user", content: text }, sessionId })}\n`,
+            { flag: "a" },
+          ),
+        ),
+        Effect.orDie,
+      );
+  };
   return yield* ClaudeAdapter.makeClaudeAdapter({
     instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
     settings: CLAUDE_SETTINGS,
-    environment: {},
-    attachmentsDir: yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
-    fileSystem: yield* FileSystem.FileSystem,
-    path: yield* Path.Path,
+    environment: claudeHome === undefined ? {} : { CLAUDE_CONFIG_DIR: claudeHome },
+    attachmentsDir: yield* fileSystem.makeTempDirectoryScoped(),
+    fileSystem,
+    path,
     random: yield* SecureRandom.SecureRandom,
     idAllocator: yield* IdAllocator.IdAllocatorV2,
     ...(continuationRequests === undefined ? {} : { continuationRequests }),
@@ -185,7 +208,9 @@ const makeClaude = Effect.fn("test.makeClaude")(function* (
                 const text = typeof content === "string" ? content : JSON.stringify(content);
                 process.prompts.push(text);
                 process.promptUuids.push(message.uuid);
-                return Queue.offer(seen, `prompt: ${text}`);
+                return saveToTranscript(process.nativeThreadId, text).pipe(
+                  Effect.andThen(Queue.offer(seen, `prompt: ${text}`)),
+                );
               }),
             setModel: () => Effect.void,
             applyFlagSettings: () => Effect.void,
@@ -521,6 +546,7 @@ const withOrchestrator = <A, E, R>(
   }) => Effect.Effect<A, E, R>,
   options: Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2] = {},
   workspace = checkpointWorkspace(name),
+  claudeHome?: string,
 ) =>
   Effect.gen(function* () {
     const cwd = yield* workspace;
@@ -530,7 +556,9 @@ const withOrchestrator = <A, E, R>(
     const registry = Layer.unwrap(
       Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-        return ProviderAdapterRegistry.layerSingle(yield* makeClaude(seen, processes, requests));
+        return ProviderAdapterRegistry.layerSingle(
+          yield* makeClaude(seen, processes, requests, claudeHome),
+        );
       }),
     ).pipe(
       Layer.provide(
@@ -731,6 +759,8 @@ describe("Claude overload (529) on the orchestrator", () => {
           );
         const databaseLayer = database("state.sqlite");
         const workspace = Effect.succeed(yield* checkpointWorkspace("claude-overload-restart"));
+        // Both servers share one Claude home, as a restarted server does.
+        const claudeHome = path.join(directory, "claude-home");
         const threadId = ThreadId.make("thread:claude-overload-restart");
         yield* withOrchestrator(
           "claude-overload-before-restart",
@@ -771,6 +801,7 @@ describe("Claude overload (529) on the orchestrator", () => {
             }),
           { databaseLayer, runEffectWorker: false },
           workspace,
+          claudeHome,
         );
         yield* withOrchestrator(
           "claude-overload-after-restart",
@@ -819,6 +850,7 @@ describe("Claude overload (529) on the orchestrator", () => {
             continueThreadsAfterServerUpdate: true,
           },
           workspace,
+          claudeHome,
         );
       }).pipe(Effect.scoped, Effect.provide(layerAdapter)),
   );
