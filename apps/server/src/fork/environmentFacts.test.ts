@@ -161,12 +161,15 @@ const readFacts = (world: World) =>
       .pipe(Stream.unwrap, Stream.runCollect);
     const last = results.at(-1)!;
     expect(last.isFailure).toBe(false);
-    return last.encodedResult as {
+    const result = last.encodedResult as {
       readonly hostResources?: unknown;
       readonly placement?: Record<string, unknown>;
       readonly fileLinks?: unknown;
       readonly agentCostMb?: unknown;
     };
+    // The host's own key is checked once, below; the other facts are compared without it.
+    const { hostKey, ...placement } = result.placement ?? {};
+    return { ...result, ...(result.placement === undefined ? {} : { placement }), hostKey };
   }).pipe(
     Effect.provide(
       McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
@@ -183,6 +186,8 @@ it.effect("this machine's read carries hostResources, placement and its kit's ag
     // No kit, or none read yet: left out, never an empty object.
     expect((yield* readFacts({})).agentCostMb).toBeUndefined();
     expect(result.hostResources).toEqual(host);
+    // The same on every server of this host, and no host name in it.
+    expect(result.hostKey).toMatch(/^[0-9a-f]{16}$/u);
     expect(result.placement).toEqual({
       labels: [],
       available: true,
