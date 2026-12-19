@@ -175,7 +175,10 @@ has a file without a sha256 from GitHub. For families whose names carry a timest
   refuses a file older than that (pins another machine copies here and stopped updating);
 - `{"name": "other machine", "command": ["ssh", "<host>", "caretaker", "pins", "<globs>", "--names", "<globs>"]}`:
   another machine's pins (`caretaker pins` prints what a `globs`/`names` source reads and fails the same way); the
-  command must exit 0 and print something, so it must fail when any part of it is not read (no `|| true`).
+  command must exit 0 and print something, so it must fail when any part of it is not read (no `|| true`);
+- `{"name": "mac", "report": true, "repos": ["OWNER/REPO"]}`: what that machine pushed (its reporter's `--pins` /
+  `--pin-names`, below), from `<stateDir>/machines/<name>/pins.json`. It counts only when it arrived after the
+  previous pass started; missing, older, refused (empty: not read there; over 1 MB) or no earlier pass: not read.
 
 A repository source that is not read (a GitHub error, a file over 1 MB) means nothing is deleted that pass. A
 machine source that is not read, or read only in part, means no tag is deleted that pass in the repositories it
@@ -242,7 +245,8 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   "pins": [
     { "repo": "OWNER/REPO", "paths": [".github"] },
     { "name": "this machine", "globs": ["~/.config/*/pin.json*", "/usr/local/libexec/*/versions/*"] },
-    { "name": "other machine", "command": ["ssh", "<host>", "<prints its pin files>"] }
+    { "name": "other machine", "command": ["ssh", "<host>", "<prints its pin files>"] },
+    { "name": "mac", "report": true, "repos": ["OWNER/REPO"] }
   ]
 }
 ```
@@ -254,7 +258,8 @@ machine, from a fork checkout:
 ```sh
 fork-kit/caretaker/bin/caretaker-user-install --report mac \
   --ssh 'ssh -p <port> -i ~/.ssh/caretaker-report -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 <user>@<caretaker host>' \
-  '~/.t3/worktrees/*/*' '~/.t3/projects/*'
+  '~/.t3/worktrees/*/*' '~/.t3/projects/*' \
+  --pins '~/.config/<kit>/pin.json' --pin-names '<libexec>/<kit>/versions/*'
 ```
 
 copies `caretaker` there, writes `~/.config/caretaker/report.json` (ssh command, globs), makes the key
@@ -266,8 +271,15 @@ Windows: scheduled task, `pythonw`, no window). On the caretaker's machine pin t
 command="/usr/bin/python3 -I -B <home>/.local/share/fork-kit/caretaker/bin/caretaker receive mac --config <home>/.config/caretaker/config.json",restrict ssh-ed25519 AAAA... caretaker-report:mac
 ```
 
-`caretaker receive mac` takes only a configured `report` source, one payload under 1 MB that lists a worktree,
-and replaces the file in one rename with this machine's clock as `received`. A list counts when it arrived after
+`--pins` / `--pin-names` (each repeatable; optional) send the machine's pins too, as a second payload on the same
+ssh command: what `caretaker pins <--pins globs> --names <--pin-names globs>` prints there (every glob must match;
+a pin read that fails sends an empty pins payload, so its pins are unknown at once). Without them no pins go, and
+a `"report": true` pin source for that machine holds its tags.
+
+`caretaker receive mac` takes only a configured `report` source, one payload under 1 MB that lists a worktree
+(`worktrees.json`) or pinned text that is not empty (`pins.json`; a refused pins payload replaces the file with
+the reason, so the last good pins stop counting), and replaces the file in one rename with this machine's clock as
+`received`. A list counts when it arrived after
 the previous pass started: a machine that is off, asleep or cut off is unknown after one pass, and no branch is
 deleted until it reports again (a checkout made after its last report and before the delete is the one gap; the
 archive and the other live checks cover it). The first pass after an install, or with old state, has no previous
