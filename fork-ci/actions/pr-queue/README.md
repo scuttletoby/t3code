@@ -47,7 +47,7 @@ does not match itself as a pattern, and the queue then refuses to start.
 | `ready_command`            | yes      | The command people run to re-arm a pull request after a lens read; `{pr}` is the number. Only quoted in the queue's comments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `push_command`             | yes      | The command people run to push a fixed branch. Only quoted in comments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `lens_format_doc`          | yes      | Where the project documents its lens comments. Only quoted in comments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `head_check`               | yes      | The required check that fails a head no lens read; it must be one of `required_checks`. The queue acts only on pull requests that are behind: without this check, a push to an armed pull request that is already up to date merges unread.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `head_check`               | yes*     | (*Optional with `fast`.) The required check that fails a head no lens read; it must be one of `required_checks`. The queue acts only on pull requests that are behind: without this check, a push to an armed pull request that is already up to date merges unread.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `wait_seconds`             | no       | How long to wait for GitHub to show the updated head, and how long to keep trying to turn auto-merge back on while GitHub says a required check of that head is still queued (default 60).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `poll_seconds`             | no       | How often to look meanwhile (default 5).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `list_limit`               | no       | How many open pull requests to read (default 50).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -58,6 +58,7 @@ does not match itself as a pattern, and the queue then refuses to start.
 | `notify_timeout_seconds`   | no       | How long `notify_command` may run before it is stopped (default 30, 1-300). Only with `notify_command`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `priority_labels`          | no       | Label names, earliest first, such as `["speed"]`: an armed pull request carrying an earlier one is updated before one without, ties stay oldest first (section "Priority"). Matched as GitHub compares label names (ignoring case); at most 50 characters each. Unset or `[]`: today's order and list call exactly. Add it only after every queue that reads this config runs a release that knows it: an older release refuses an unknown key (exit 2, it touches no pull request).                                                                                                                                                                                                                                                                               |
 | `label_run_checks`         | no       | Required checks that only the run the ready label starts posts, such as `["fork-full-result"]` when only a labelled full run posts that check: each one of `required_checks`, never `head_check`. T3's lens steps and `lens_start` do not wait for them before the lenses (a head gets them only after the label, and the label only after the lenses), and `review_kit.py merge` holds until the newest run of each on the head is green, by GitHub Actions, saying to re-label when none comes. The queue itself reads them as any required check. Unset or `[]`: every required check but `head_check` must pass before the lenses. Add it only after every queue that reads this config runs a release that knows it: an older release refuses an unknown key. |
+| `fast`                     | no       | The fast lane (section "Fast lane"): every ready pull request whose required checks pass merges at once, with no branch update, no re-run and no train; a red required check shown not to be caused by the change merges with the owner bypass and a follow-up issue.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 ## Review rules
 
@@ -1238,14 +1239,14 @@ section "The queue"), with six arguments after the ones in the config:
 <command> [config arguments...] <repo> <pr> <head> <kind> <reason> <link>
 ```
 
-| Argument | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `repo`   | `owner/name`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `pr`     | The pull request number; `0` for `bad-plan` (which pull request the lost plan named is not known).                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `head`   | The full 40-hex head sha the notice is for; empty for `bad-plan`.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `kind`   | `conflict` (merge state `DIRTY`), `red` (a required check failed), `stuck` (one ended without passing, or never reported, or an older failed run keeps it blocked), `base-red` (it failed as on its base, and the queue updates it by itself once the base is green), `unicode` (its lens comments hold code points the runner's Python reads otherwise than the review rules) or `bad-plan` (an unreadable plan was kept beside `STATE`: a pull request may still have auto-merge off).           |
-| `reason` | The notice's own words, such as `required check build is red`.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `link`   | The repository's pull request list (`https://github.com/<repo>/pulls`) for `bad-plan`. Otherwise the page of the check's newest run, or the pull request's page when there is none (a conflict, a check that never reported) or it is not plainly a page of the repository on `https://github.com/` (a status can link any host): printable ASCII only, and no backslash, `.` or `..` path segment (also percent-encoded) or encoded `/` or `\` that a browser would follow to another repository. |
+| Argument | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `repo`   | `owner/name`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `pr`     | The pull request number; `0` for `bad-plan` (which pull request the lost plan named is not known).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `head`   | The full 40-hex head sha the notice is for; empty for `bad-plan`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `kind`   | `conflict` (merge state `DIRTY`), `red` (a required check failed), `stuck` (one ended without passing, or never reported, or an older failed run keeps it blocked), `base-red` (it failed as on its base, and the queue updates it by itself once the base is green), `bypass-refused` (the fast lane found every red unrelated but GitHub refused the admin merge), `unicode` (its lens comments hold code points the runner's Python reads otherwise than the review rules) or `bad-plan` (an unreadable plan was kept beside `STATE`: a pull request may still have auto-merge off). |
+| `reason` | The notice's own words, such as `required check build is red`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `link`   | The repository's pull request list (`https://github.com/<repo>/pulls`) for `bad-plan`. Otherwise the page of the check's newest run, or the pull request's page when there is none (a conflict, a check that never reported) or it is not plainly a page of the repository on `https://github.com/` (a status can link any host): printable ASCII only, and no backslash, `.` or `..` path segment (also percent-encoded) or encoded `/` or `\` that a browser would follow to another repository.                                                                                      |
 
 What the command does is the project's: wake the agent thread that armed the
 pull request, send a message, write a file. The fork holds no such command;
@@ -1365,6 +1366,67 @@ could write such a note too. A forged note can only get a red pull request
 updated, or told that its base is the reason; it never re-arms one, because
 the re-arm still needs exactly the change the lenses read.
 
+## Fast lane
+
+With the `fast` block the queue is a fast lane, not a train. One run, on every event that can make a pull request
+ready, goes through every open ready pull request (oldest first) and:
+
+- merges each one whose required checks' newest runs all passed, now, at the head they ran on
+  (`gh pr merge --match-head-commit`). Nothing is brought up to date and nothing is re-run: the pull request's own
+  checks are the proof, and the project's nightly suites on the base branch check how the merges go together (a red
+  base is fixed first);
+- leaves one with a required check running or never reported for the next event;
+- tells one with a merge conflict once per head (and runs `notify_command`): only its author can resolve it;
+- for a red required check, looks for evidence that the change did not cause it. With evidence for every red check,
+  and every other required check passed, it files one follow-up issue per check and pull request (label
+  `issue_label`, naming the check, its run and the pull request), comments once on the pull request, and merges it
+  with the owner bypass (`--admin`). Without evidence it tells the pull request once per head and waits for a fix.
+
+```json
+"fast": {
+  "ready": "auto-merge",
+  "hold_labels": ["hold"],
+  "authors": [],
+  "unrelated": {
+    "issue_label": "ci:unrelated-failure",
+    "known": ["infra-smoke"],
+    "paths": {"plugins": ["plugins/**"]},
+    "base_red": true,
+    "never": ["secrets"]
+  }
+}
+```
+
+| Key           | Default        | Meaning                                                                                                       |
+| ------------- | -------------- | ------------------------------------------------------------------------------------------------------------- |
+| `ready`       | `"auto-merge"` | Which pull requests are ready: auto-merge armed, `"label:<name>"` (that label), or `"open"` (every open one). |
+| `hold_labels` | `[]`           | A pull request with one of these labels is left alone.                                                        |
+| `authors`     | `[]` (all)     | Only these authors' pull requests (an App as its slug): a public repository's owner-only lane.                |
+| `unrelated`   | none           | The bypass rules below. Without them a red required check always waits for a fix.                             |
+
+The evidence, each enough on its own; anything unsure (a read that failed, a file list GitHub cut at 3,000 files)
+counts as caused by the change:
+
+- `known`: the check is a known flaky or infrastructure check;
+- `paths`: the check tests only these paths (the same globs as "Review rules"), and the pull request changes none of
+  them (both names of a renamed file count);
+- `base_red`: the check's newest finished result on the base branch, at most 5 commits back, failed too.
+
+`never` lists checks that are never bypassed, such as a secret scan (a public repository's). `issue_label` is made if
+it is missing. The queue's token must be the repository owner's (an admin), and the branch rules must let admins
+bypass them (classic protection: "Do not allow bypassing" off; a ruleset: the owner on the bypass list), or GitHub
+refuses the admin merge and the pull request is told (`bypass-refused`).
+
+What happens when it runs again: every pull request is judged anew from GitHub; a merged one is no longer listed, an
+issue with the same title (open or closed) is reused, and the comment is said once per head. Stopped half-way: issues
+filed but not merged, the next run finds them and merges; merged but not commented, only the comment is lost (the
+issue names the pull request). Old or empty state: the fast lane keeps nothing between runs; a plan an older train run
+left in `--state-file` is finished first. `head_check` is optional with `fast` (the lens gate, when a project keeps
+one, is a required check like any other).
+
+Run it on events, never on a timer (see "Use it"): after the CI workflow completes, when a pull request is armed,
+labelled or marked ready, on a commit status, and on a push to the base branch.
+
 ## Use it
 
 The queue needs:
@@ -1381,7 +1443,9 @@ The queue needs:
   [head-check](../head-check/README.md) action is that check, with the
   queue's own rules;
 - a run after each push to the base branch and on a timer, so a pull request
-  armed while the base is quiet is still picked up;
+  armed while the base is quiet is still picked up (the train); with `fast`, a
+  run on each event that can make a pull request ready instead, and no timer
+  (section "Fast lane");
 - a token that can update branches, comment and merge (a fine-grained personal
   access token or a GitHub App token with contents, pull requests and issues
   write, plus workflows write so a branch update can bring in the base's
@@ -1426,9 +1490,27 @@ jobs:
       token: ${{ secrets.PR_QUEUE_TOKEN }}
 ```
 
-It runs only on `push`, `schedule` and `workflow_dispatch`, so the code that
-merges pull requests never runs for a pull request. It checks out only the
-config file from the caller, and the queue from the workflow's own repository
+With `fast`, trigger it on events instead of the `schedule`:
+
+```yaml
+on:
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  pull_request_target:
+    types: [auto_merge_enabled, labeled, ready_for_review]
+  status:
+  workflow_dispatch:
+```
+
+It runs only on events that run the base's code (`push`, `schedule`,
+`workflow_dispatch`, `workflow_run`, `check_suite`, `status`,
+`pull_request_target`), never on `pull_request`, so the code that merges pull
+requests never runs a pull request's code. Many events at once start one run
+and keep one waiting (the concurrency group), which then sees them all. It
+checks out only the config file of the caller's default branch, and the queue from the workflow's own repository
 and commit (`job.workflow_repository`, `job.workflow_sha`, runner 2.334.0 or
 newer): the queue that runs is the one the caller pinned. `<40-hex sha>` here and
 below is a release commit (`@<sha> # ci/vN`), never a commit of main: see

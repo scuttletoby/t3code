@@ -58,6 +58,7 @@ sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config  # noqa: E402
 import lens  # noqa: E402
+import fast_lane  # noqa: E402
 
 SHA = re.compile(r'[0-9a-f]{40}')
 REPO_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+')
@@ -2617,6 +2618,8 @@ class Queue:
             if code:
                 print('a stopped run is not finished yet: no other PR this run')
                 return code
+            if self.cfg.fast:   # README.md, "Fast lane": every green PR merges now, nothing is updated or re-run
+                return fast_lane.FastLane(self).sweep()
             return self.run(False)
 
     def dry_run(self):
@@ -2630,6 +2633,8 @@ class Queue:
             pass
         except OSError as e:
             print(f'STATE {self.state} could not be read: {e}')
+        if self.cfg.fast:
+            return fast_lane.FastLane(self).sweep(dry=True)
         return self.run(True)
 
     def run(self, dry):

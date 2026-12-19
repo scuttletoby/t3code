@@ -13,6 +13,20 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue: the fast lane, `fast`; event triggers; owner bypass for an unrelated red
+
+With the new optional `fast` block (actions/pr-queue/README.md, "Fast lane") a run merges every ready pull request
+whose required checks passed, at once, at the head they ran on: no branch update, no re-run, no train. A red required
+check that evidence shows the change did not cause (`unrelated`: a known check, a check whose paths the pull request
+does not touch, or the same check red on the base) merges with the owner bypass (`--admin`) after one follow-up issue
+per check and pull request (`issue_label`). Anything unsure waits. `head_check` is optional with `fast`. The reusable
+workflow now also runs on `workflow_run`, `check_suite`, `status` and `pull_request_target` (never `pull_request`),
+and reads the config from the caller's default branch.
+
+**Upgrade**: move the pin first (an older release refuses the `fast` key), adding `fast_lane.py` to a pinned file list.
+For the bypass, the queue's token must be an admin's and the branch rules must let admins bypass them. Swap the
+caller's `schedule` for the event triggers in the README's example.
+
 ### test-select and test-select/trace: `include`, a config split into fragment files; duplicate entries refused (#2068)
 
 The config may name JSON fragment files in the optional `include` (a list of repository globs, for example

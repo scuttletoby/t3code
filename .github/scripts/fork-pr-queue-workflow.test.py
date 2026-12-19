@@ -82,11 +82,11 @@ def refusal(event="push", config=".github/pr-queue.json", job_context=GOOD_JOB):
         return r, out.read()
 
 
-for event in ("push", "schedule", "workflow_dispatch"):
+for event in ("push", "schedule", "workflow_dispatch", "workflow_run", "check_suite", "status", "pull_request_target"):
     r, out = refusal(event)
     check(f"refusal: a {event} run goes on and names the toolkit's repository and commit",
           r.returncode == 0 and out == f"repo=owner/toolkit\nsha={SHA}\n", f"{r.returncode} {r.stdout} {out!r}")
-for event in ("pull_request", "pull_request_target", "issue_comment", "workflow_run", "merge_group", ""):
+for event in ("pull_request", "issue_comment", "merge_group", "check_run", ""):
     r, out = refusal(event)
     check(f"refusal: a {event or 'unnamed'} event fails and writes no output",
           r.returncode == 1 and out == "" and "refused on a" in r.stdout, f"{r.returncode} {r.stdout}")
@@ -158,8 +158,9 @@ with tempfile.TemporaryDirectory(prefix="fork-pr-queue-ws-") as top:
 pinned = all(re.fullmatch(r"actions/checkout@[0-9a-f]{40}", str(s.get("uses"))) for s in (caller, toolkit))
 check("both checkouts are actions/checkout pinned by commit", pinned)
 cw, tw = caller.get("with") or {}, toolkit.get("with") or {}
-check("the caller's checkout holds only the config, in its own folder",
-      cw == {"path": "caller", "sparse-checkout": "${{ inputs.config }}", "sparse-checkout-cone-mode": False}, str(cw))
+check("the caller's checkout holds only the default branch's config, in its own folder (never a pull request's)",
+      cw == {"path": "caller", "ref": "${{ github.event.repository.default_branch }}",
+             "sparse-checkout": "${{ inputs.config }}", "sparse-checkout-cone-mode": False}, str(cw))
 check("the toolkit is checked out at this workflow's own repository and commit, not the caller's",
       tw.get("repository") == "${{ steps.toolkit.outputs.repo }}" and tw.get("ref") == "${{ steps.toolkit.outputs.sha }}"
       and set(tw) == {"repository", "ref", "path", "sparse-checkout"}, str(tw))

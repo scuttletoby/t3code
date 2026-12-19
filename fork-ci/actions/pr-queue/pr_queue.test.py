@@ -6648,5 +6648,198 @@ class PriorityLabels(unittest.TestCase):
                 config.parse(json.dumps({**CFG_RAW, 'priority_labels': bad}))
 
 
+# --- the fast lane (config `fast`, fast_lane.py, README.md "Fast lane") ------------------------------------------------
+FAST_RAW = {k: v for k, v in CFG_RAW.items() if k != 'head_check'}
+FAST_RAW['fast'] = {'ready': 'auto-merge', 'hold_labels': ['hold'], 'authors': ['owner', 'owner-agents'],
+                    'unrelated': {'issue_label': 'ci:unrelated-failure', 'known': ['test'], 'never': ['build'],
+                                  'paths': {'review-check': ['docs/**']}, 'base_red': True}}
+
+
+def fast_check(name, conclusion, url=None):
+    return {'__typename': 'CheckRun', 'name': name, 'workflowName': 'CI', 'status': 'COMPLETED' if conclusion else
+            'IN_PROGRESS', 'conclusion': conclusion, 'startedAt': '2026-12-19T01:00:00Z',
+            'detailsUrl': url or f'https://github.com/{REPO}/actions/runs/1/job/{len(name)}'}
+
+
+class FastGh:
+    """`gh` for the fast lane: the open PRs, their views, their files, the base's checks and the issues; every write
+    is recorded, and a merge takes the PR off the list (GitHub's state, the only state the fast lane keeps)."""
+    def __init__(self, prs, files=None, base=None, issues=(), refuse_admin=False, fail=()):
+        self.prs = {p['number']: p for p in prs}
+        self.files, self.base, self.issues = files or {}, base or {}, list(issues)
+        self.refuse_admin, self.fail, self.writes, self.comments = refuse_admin, set(fail), [], {}
+
+    def __call__(self, *a):
+        a = list(a)
+        if a[:2] == ['pr', 'list']:
+            return ok(json.dumps(list(self.prs.values())))
+        if a[:2] == ['pr', 'view']:
+            n = int(a[2])
+            p = self.prs.get(n)
+            state = 'OPEN' if p else 'MERGED'
+            return ok(json.dumps({'number': n, 'state': state, 'headRefOid': (p or {}).get('headRefOid', ''),
+                                  'mergeStateStatus': (p or {}).get('mergeStateStatus'),
+                                  'autoMergeRequest': (p or {}).get('autoMergeRequest'),
+                                  'comments': [{'body': b, 'viewerDidAuthor': True} for b in self.comments.get(n, [])]}))
+        url = next((x for x in a if x.startswith('repos/')), '')
+        if a[0] == 'api' and '/files' in url:
+            if 'files' in self.fail:
+                return failed()
+            n = int(url.split('/pulls/')[1].split('/')[0])
+            return ok('\n'.join(self.files.get(n, [])) + '\n')
+        if a[0] == 'api' and '/commits?sha=' in a[1]:
+            return failed() if 'base' in self.fail else ok('\n'.join(['d4' * 20, 'e5' * 20]) + '\n')
+        if a[0] == 'api' and '/check-runs?' in a[1]:
+            sha = a[1].split('/commits/')[1].split('/')[0]
+            name = urllib.parse.parse_qs(a[1].split('?', 1)[1])['check_name'][0]
+            got = self.base.get((sha, name))
+            runs = [{'name': name, 'status': 'completed', 'conclusion': got, 'completed_at': '2026-12-19T00:00:00Z',
+                     'html_url': f'https://github.com/{REPO}/runs/9'}] if got else []
+            return ok(json.dumps({'check_runs': runs}))
+        if a[0] == 'api' and a[1].endswith('/status'):
+            return ok(json.dumps({'statuses': []}))
+        if a[:2] == ['issue', 'list']:
+            return failed() if 'issues' in self.fail else ok(json.dumps(self.issues))
+        self.writes.append(a)
+        if a[:2] == ['label', 'create']:
+            return failed('label already exists')
+        if a[:2] == ['issue', 'create']:
+            num = 900 + len(self.issues)
+            self.issues.append({'number': num, 'title': a[a.index('--title') + 1]})
+            return ok(f'https://github.com/{REPO}/issues/{num}\n')
+        if a[:2] == ['pr', 'comment']:
+            self.comments.setdefault(int(a[2]), []).append(a[a.index('--body') + 1])
+            return ok()
+        if a[:2] == ['pr', 'merge']:
+            n = int(a[2])
+            if '--admin' in a and self.refuse_admin:
+                return failed('GraphQL: Repository rule violations found')
+            if a[a.index('--match-head-commit') + 1] != self.prs[n]['headRefOid']:
+                return failed('Head branch was modified')
+            del self.prs[n]
+            return ok()
+        return failed(f'FastGh: unexpected {a[:3]}')
+
+    def kinds(self):
+        return [(w[0], w[1], w[2] if w[0] == 'pr' else '', '--admin' in w) for w in self.writes]
+
+
+class FastLane(unittest.TestCase):
+    CFG = config.parse(json.dumps(FAST_RAW))
+
+    def pr(self, n, checks=None, **kw):
+        checks = {'build': 'SUCCESS', 'test': 'SUCCESS', 'review-check': 'SUCCESS', **(checks or {})}
+        return {'number': n, 'title': f'pr {n}', 'isDraft': False, 'autoMergeRequest': {'enabledAt': 'x'},
+                'mergeStateStatus': 'CLEAN', 'createdAt': f'2026-12-19T00:00:{n:02}Z', 'headRefOid': f'{n:02}' * 20,
+                'baseRefName': 'main', 'labels': [], 'author': {'login': 'owner'},
+                'statusCheckRollup': [fast_check(c, v) for c, v in checks.items() if v != 'none'], **kw}
+
+    def sweep(self, gh, cfg=None, dry=False):
+        with tempfile.TemporaryDirectory() as d:
+            q = make_queue(d, cfg=cfg or self.CFG)
+            q.gh = q.gh_write = gh
+            code, out = run_quiet(lambda: Q.fast_lane.FastLane(q).sweep(dry))
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_every_green_ready_pr_merges_in_one_sweep_at_its_head(self):
+        gh = FastGh([self.pr(1), self.pr(2), self.pr(3, {'test': None}), self.pr(4, isDraft=True),
+                     self.pr(5, autoMergeRequest=None), self.pr(6, labels=[{'name': 'Hold'}]),
+                     self.pr(7, author={'login': 'app/stranger'}), self.pr(8, author={'login': 'app/owner-agents'}),
+                     self.pr(9, {'test': 'none'})])
+        out = self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'merge', '1', False), ('pr', 'merge', '2', False),
+                                      ('pr', 'merge', '8', False)], out)
+        self.assertTrue(all(w[w.index('--match-head-commit') + 1] == f'{w[2]:0>2}' * 20 for w in gh.writes))
+        self.assertNotIn('update-branch', out + repr(gh.writes))
+
+    def test_a_conflict_is_told_once_per_head_and_never_merged(self):
+        gh = FastGh([self.pr(1, mergeStateStatus='DIRTY')])
+        self.sweep(gh)
+        self.sweep(gh)   # runs again: the comment of the same head is there
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+        self.assertIn('merge conflict with main', gh.comments[1][0])
+
+    def test_a_red_shown_unrelated_files_one_issue_comments_and_merges_with_the_bypass(self):
+        gh = FastGh([self.pr(1, {'test': 'FAILURE'})])
+        out = self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('label', 'create', '', False), ('issue', 'create', '', False),
+                                      ('pr', 'comment', '1', False), ('pr', 'merge', '1', True)], out)
+        body = gh.writes[1][gh.writes[1].index('--body') + 1]
+        self.assertIn('/actions/runs/1/job/4', body)
+        self.assertIn('known flaky', body)
+        self.assertIn('ci:unrelated-failure', gh.writes[1])
+        self.assertIn('#900', gh.comments[1][0])
+
+    def test_stopped_after_the_issue_the_next_run_reuses_it_and_merges(self):
+        gh = FastGh([self.pr(1, {'test': 'FAILURE'})], refuse_admin=True)
+        self.sweep(gh)   # issue and comment, then GitHub refuses the admin merge: told once
+        self.assertIn('owner bypass refused', gh.comments[1][-1])
+        gh.refuse_admin, gh.writes = False, []
+        self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('label', 'create', '', False), ('pr', 'merge', '1', True)])
+        self.assertEqual(len(gh.issues), 1)
+
+    def test_a_red_with_no_evidence_is_told_and_waits(self):
+        gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: ['docs/x.md']},
+                    base={('d4' * 20, 'review-check'): 'SUCCESS'})
+        self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+        self.assertIn('required check review-check is red', gh.comments[1][0])
+
+    def test_a_check_listed_never_is_never_bypassed_even_when_red_on_the_base(self):
+        gh = FastGh([self.pr(1, {'build': 'FAILURE'})], base={('d4' * 20, 'build'): 'FAILURE'})
+        self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+
+    def test_paths_evidence_needs_the_complete_file_list_touching_none_of_the_checks_paths(self):
+        for files, fail, want in ((['src/a.py'], (), True), (['docs/x.md'], (), False), (['src/a.py'], ('files',), False)):
+            with self.subTest(files=files, fail=fail):
+                gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: files}, fail=fail)
+                self.sweep(gh)
+                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want)
+
+    def test_base_red_evidence_is_the_newest_finished_result_on_the_base(self):
+        # the newest base commit has no result; the one before it decides
+        for got, fail, want in (('FAILURE', (), True), ('SUCCESS', (), False), ('FAILURE', ('base',), False)):
+            with self.subTest(got=got, fail=fail):
+                gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: ['docs/x.md']},
+                            base={('e5' * 20, 'review-check'): got}, fail=fail)
+                self.sweep(gh)
+                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want)
+
+    def test_no_bypass_while_another_required_check_runs_or_the_issues_cannot_be_read(self):
+        gh = FastGh([self.pr(1, {'test': 'FAILURE', 'build': None}), self.pr(2, {'test': 'FAILURE'})], fail=('issues',))
+        self.sweep(gh)
+        self.assertEqual([k for k in gh.kinds() if k[0] != 'label'], [])
+
+    def test_a_dry_run_writes_nothing(self):
+        gh = FastGh([self.pr(1), self.pr(2, {'test': 'FAILURE'}), self.pr(3, mergeStateStatus='DIRTY')])
+        out = self.sweep(gh, dry=True)
+        self.assertEqual(gh.writes, [])
+        self.assertIn('bypass #2', out)
+
+    def test_main_runs_the_fast_lane_after_finishing_an_old_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = make_queue(d, cfg=self.CFG)
+            gh = q.gh = q.gh_write = FastGh([self.pr(1)])
+            with unittest.mock.patch.object(Q.Queue, 'recover', return_value=0) as rec:
+                code, out = run_quiet(q.main)
+        self.assertEqual((code, rec.call_count, gh.kinds()), (0, 1, [('pr', 'merge', '1', False)]), out)
+
+    def test_the_fast_block_is_checked_and_head_check_is_optional_only_with_it(self):
+        self.assertIsNone(self.CFG.head_check)
+        self.assertEqual(self.CFG.fast.unrelated.paths, {'review-check': ('docs/**',)})
+        self.assertIsNone(CFG.fast)
+        with self.assertRaisesRegex(config.ConfigError, 'head_check is missing'):
+            config.parse(json.dumps({k: v for k, v in FAST_RAW.items() if k != 'fast'}))
+        for bad, says in (({'ready': 'sometimes'}, 'fast.ready'), ({'speed': 1}, 'unknown key'),
+                          ({'unrelated': {'known': ['test']}}, 'issue_label is missing'),
+                          ({'unrelated': {'issue_label': 'x', 'known': ['a'], 'never': ['a']}}, 'both known and never'),
+                          ({'unrelated': {'issue_label': 'x', 'paths': {'a': []}}}, 'fast.unrelated.paths')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, says):
+                config.parse(json.dumps({**FAST_RAW, 'fast': bad}))
+
+
 if __name__ == '__main__':
     unittest.main()
