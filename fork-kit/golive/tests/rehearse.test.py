@@ -1637,6 +1637,31 @@ class Links(Base):
                         os.unlink(goes)
                     self.rehearse()  # the run again passes
 
+    def test_a_t3_write_temp_folder_that_goes_away_during_the_walks_never_refuses(self):
+        """T3's atomic write makes a t3-write-<6> folder beside the file and removes it after the rename, many times a
+        second on a busy home: the walks of the live userdata never go into one, so one that goes away while they run
+        (home-server 12-19: every rehearsal refused 'run again') lets the rehearsal pass. Real folders still refuse
+        (the test above)."""
+        userdata = os.path.join(self.m.home, 'userdata')
+        temps = [os.path.join(userdata, 't3-write-Ab12Cd'), os.path.join(userdata, 'providers', 't3-write-Zz9Yy8')]
+        walk, removed = os.walk, []
+
+        def walk_and_remove(top, *a, **kw):
+            for step in walk(top, *a, **kw):
+                yield step
+                for t in temps:  # listed by the walk, gone before it would be read
+                    if os.path.dirname(t) == os.path.normpath(step[0]) and os.path.isdir(t):
+                        os.remove(os.path.join(t, 'settings.json'))
+                        os.rmdir(t)
+                        removed.append(t)
+        for t in temps:
+            os.makedirs(t)
+            with open(os.path.join(t, 'settings.json'), 'w') as f:
+                f.write('{}')
+        with mock.patch.object(os, 'walk', walk_and_remove):
+            self.rehearse()
+        self.assertEqual(sorted(removed), sorted(temps), 'each temp folder went away during a walk')
+
     def test_a_live_link_to_the_backups_folder_under_another_name_is_caught_by_file_id(self):
         """A bind mount gives a folder a second name that real paths cannot see through; the mount list does not
         show it here either, so only the file id of where the link leads catches it (simulated: no root to mount)."""

@@ -148,7 +148,10 @@ def _live_links(home, done='nothing was changed'):
     the copy skips (links are not followed into). The live T3 reads and writes where they lead, so that is live data
     too. Links inside a folder a link leads to are not walked (the copy does not follow them either). The live T3 runs
     meanwhile: a folder it removes, or replaces with a file, during the walk refuses the run with "run again" (the
-    walk cannot tell whether it was moved, links and all, to a part already walked)."""
+    walk cannot tell whether it was moved, links and all, to a part already walked). T3's write temp folders
+    (coldcopy.T3_WRITE_TEMP: made and removed by every atomic write, never holding the home's data) are not walked
+    into, as the copy never takes them: one that went away during the walk refused every rehearsal of a busy home
+    (home-server 12-19)."""
     userdata = os.path.join(home, 'userdata')
     if not os.path.isdir(userdata):
         return []
@@ -157,6 +160,7 @@ def _live_links(home, done='nothing was changed'):
         for d, dirs, names in os.walk(userdata, onerror=coldcopy._raise):
             found += [(os.path.join(d, n), os.path.realpath(os.path.join(d, n))) for n in sorted(dirs + names)
                       if os.path.islink(os.path.join(d, n))]
+            dirs[:] = [n for n in dirs if not coldcopy.T3_WRITE_TEMP.fullmatch(n)]
     except (FileNotFoundError, NotADirectoryError) as e:  # the walk lists only folders: one is gone or a file now
         raise journal.Refused(f'a folder of the live userdata {userdata} was removed or replaced during the walk '
                               f'({e}), by the live T3 most likely: run again, as the kit cannot tell where its links '
