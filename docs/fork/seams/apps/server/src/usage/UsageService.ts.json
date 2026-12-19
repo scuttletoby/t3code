@@ -1,0 +1,11 @@
+{
+  "why": "Upstream's usage views add each built-in driver's default instance when the settings do not name it. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists defaults the owner removed; the import and one condition keep a listed id out of the usage views. An empty list, the default, leaves upstream's behaviour.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-19",
+    "added": [
+      "isRemovedBuiltInProviderInstance,",
+      "!isRemovedBuiltInProviderInstance(settings, defaultId) && // Fork"
+    ]
+  }
+}
