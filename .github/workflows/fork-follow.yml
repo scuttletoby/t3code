@@ -63,7 +63,9 @@ name: Fork follow upstream
 # has the commands). A review approves that head first: a pull request adds the line "<head> <series
 # commit the branch is up to date with> <note>" to .github/fork-follow-approved.txt, and the plan
 # reads that file at this run's commit; a branch whose head is not series_sha, or not approved there,
-# stops the plan, nothing moved. The plan
+# stops the plan, nothing moved. A line with "branch=<branch>" as its note's first word also approves
+# later heads of that branch that descend from it without a merge: fixes after a stopped plan are
+# pushed on top and the run started again, with no new approval. The plan
 # takes that branch as the candidate, adds the commits the series gained meanwhile (a conflict there
 # stops it, nothing moved), and the run goes on as after a rebase: test, build, publish, keep the old
 # series as a tag, move the series branch with a lease. A commit merged while it ran makes the move

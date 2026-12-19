@@ -1681,7 +1681,47 @@ note_state
 land
 check "land: an approval whose series commit main no longer has (main rewritten) is refused, nothing moved" \
   eval 'not_planned && has "which the series (at [0-9a-f]*) does not contain" "$root/report.md"'
+# A branch= line approves the branch from its head on: a fix pushed on top rides on it, no new line.
+prepared_series
+approved_at="$(series prepared)"
+ride_line="$approved_at $(series) branch=prepared catch-up"
+gain "fork: approve the branch" 'echo "$ride_line" >> .github/fork-follow-approved.txt'
+on_prepared 'echo fixed > fix.txt && git add fix.txt && git commit -q -m "fork: fix after a stopped plan"'
+note_state
+RUN_SHA="$(series)" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: a fix pushed on a branch= approved head rides on that approval, and the summary lists it" \
+  eval 'action_is rebase && [[ "$(git -C "$root/work" show "$(out candidate):fix.txt")" == fixed ]] \
+    && has "ride on the approval of ${approved_at:0:12} (branch=prepared)" "$root/summary.md" && has "fork: fix after a stopped plan" "$root/summary.md"'
+work git checkout -q main
+RUN_SHA="$(series)" SERIES_REF=other SERIES_SHA="$prepared_was" plan
+check "land: a branch= line approves only the branch it names" eval '[[ -z "$(out action)" ]] && has "Could not fetch the prepared series, the branch other" "$root/report.md"'
+(cd "$root/work" && git push -q origin "prepared:refs/heads/other") > /dev/null 2>&1
+RUN_SHA="$(series)" SERIES_REF=other SERIES_SHA="$prepared_was" plan
+check "land: ... also when another branch holds the same commits" eval 'not_planned && has "No review approved the prepared series other" "$root/report.md"'
+work git checkout -q main
+on_prepared 'git checkout -q -b side HEAD~1 && echo side > side.txt && git add side.txt && git commit -q -m "fork: side" && git checkout -q prepared && git merge -q --no-edit side'
+note_state
+RUN_SHA="$(series)" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: a merge on top of a branch= approved head is refused, nothing moved" \
+  eval 'not_planned && has "adds merge commits on top of it" "$root/report.md"'
+on_prepared 'git reset -q --hard HEAD~1'
+note_state
+gain "fork: approve without branch=" 'echo "$approved_at $(git rev-parse HEAD~1) test" > .github/fork-follow-approved.txt'
+note_state
+RUN_SHA="$(series)" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: without branch= a fix on top needs its own line, nothing moved" \
+  eval 'not_planned && has "No review approved the prepared series prepared" "$root/report.md"'
+# A landed approved head approves nothing more: every branch made from main descends from it.
+gain "fork: approve a landed head" 'echo "$(git rev-parse HEAD) $(git rev-parse HEAD) branch=prepared old" > .github/fork-follow-approved.txt'
+(cd "$root/work" && git checkout -q -B prepared main && echo late > late.txt && git add late.txt && git commit -q -m "fork: late" && git push -q --force origin prepared; git checkout -q main) > /dev/null 2>&1
+note_state
+RUN_SHA="$(series)" SERIES_REF=prepared SERIES_SHA="$prepared_was" plan
+check "land: a branch= line whose head has landed approves nothing more, nothing moved" \
+  eval 'not_planned && has "No review approved the prepared series prepared" "$root/report.md"'
+
 # series_sha alone names no branch; an ordinary run in its place could release.
+prepared_series
+note_state
 SERIES_SHA="$prepared_was" plan
 check "plan: series_sha without series_ref is refused, nothing planned" \
   eval 'not_planned && has "series_sha is given without series_ref" "$root/report.md"'
