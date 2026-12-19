@@ -279,11 +279,12 @@ class Rules(unittest.TestCase):
         pk = [view(pr(40, checks='FAILURE', title='Desktop updates (parked for upstream #17588)')),
               view(pr(41, mergeable='CONFLICTING', labels=['parked'])), view(pr(42, title='Un-parked: go')),
               view(pr(43, title='Caretaker: parked PRs get none; show parked PRs')),
-              view(pr(44, checks='FAILURE', title='[parked] waits for the new API'))]
+              view(pr(44, checks='FAILURE', title='[parked] waits for the new API')),
+              view(pr(45, title='feat(parked): report (parked PRs listed apart)'))]
         sk = {f'{k}:{n}:{pk[i]["head"][:12]}': NOW - 3600 for i, (k, n) in enumerate(
-            [('red', 40), ('conflict', 41), ('green', 42), ('green', 43), ('red', 44)])}
+            [('red', 40), ('conflict', 41), ('green', 42), ('green', 43), ('red', 44), ('green', 45)])}
         pa, pf, _ = rules.plan_prs(dict(day, parkedLabels=['parked']), pk, Nobody(), sk, {}, NOW)
-        self.assertEqual([x['pr'] for x in pa], [42, 43])
+        self.assertEqual([x['pr'] for x in pa], [42, 43, 45])
         text = report.render('r', 'write', pf, [], [], NOW, 5)[0]
         self.assertIn('**Parked (3)**: #40 (parked for upstream #17588); #41 (label parked); #44 (parked)', text)
         self.assertEqual(rules.plan_prs(rcfg(), prs[:2], Nobody(), seen, {}, NOW)[0], [], 'report mode: idleHours')
@@ -532,8 +533,15 @@ class Cycle(unittest.TestCase):
         w.runs[601] = {'id': 601, 'name': 'Lint', 'workflow_id': 1, 'status': 'completed', 'conclusion': 'failure',
                        'attempt': 1, 'head': head, 'jobs': []}
         lint = f'care-r-red-30-{head[:7]}-' + apply.digest('Lint')[:6]
+        reads, rest = [], w.rest
+        w.rest = lambda m, path, body=None: (reads.append(path), rest(m, path, body))[1]
+        self.cfg['mode'] = 'shadow'                        # shadow: no writer, and no comment read for one
         self.cycle(NOW)
-        self.cycle(NOW + 3600)                             # quiet past the grace: one writer for (#30, head, Lint)
+        self.cycle(NOW + 3600)
+        self.assertEqual([i for i in self.added if '-red-' in i], [])
+        self.assertEqual([p for p in reads if '/comments' in p], [])
+        self.cfg['mode'] = 'write'
+        self.cycle(NOW + 3650)                             # quiet past the grace: one writer for (#30, head, Lint)
         self.cycle(NOW + 3700)                             # runs again: no second one
         self.assertEqual([i for i in self.added if '-red-' in i], [lint])
         with open(os.path.join(self.tmp, 'items', lint + '.json')) as f:
