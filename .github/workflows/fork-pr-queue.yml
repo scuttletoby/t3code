@@ -64,6 +64,8 @@ jobs:
         shell: bash
         env:
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           CONFIG: ${{ inputs.config }}
           JOB_CONTEXT: ${{ toJSON(job) }}
         run: |
@@ -74,6 +76,16 @@ jobs:
             *) echo "::error::pr-queue: refused on a ${EVENT:-unnamed} event: it runs only on push, schedule, workflow_dispatch, workflow_run, check_suite, status or pull_request_target"
                exit 1 ;;
           esac
+          # The queue reads its config from this checkout: only the default branch's is the one the head check reads
+          # (a dispatch or push on another branch would judge, and re-run head checks, by that branch's config).
+          # A schedule always runs on the default branch, and its event names no repository. workflow_run, check_suite
+          # and status always run the default branch's workflow file (a status names no ref): nothing to choose there.
+          # pull_request_target runs the pull request's base: a caller lists only its default branch (README).
+          if [[ "$EVENT" != @(schedule|workflow_run|check_suite|status) &&
+                ( -z "$DEFAULT_BRANCH" || "$REF" != "refs/heads/$DEFAULT_BRANCH" ) ]]; then
+            echo "::error::pr-queue: refused on ${REF:-no ref}: it runs only on the default branch (${DEFAULT_BRANCH:-unknown}), whose config the head check reads"
+            exit 1
+          fi
           if [[ -z "$CONFIG" || "$CONFIG" == /* || "/$CONFIG/" == */../* ]]; then
             echo "::error::pr-queue: config '$CONFIG' is not a path inside the caller's repository"
             exit 1
