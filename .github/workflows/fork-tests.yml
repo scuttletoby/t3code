@@ -123,6 +123,7 @@ permissions:
 # on pull_request is never put in the pull request's group. A called run's run id is its caller's.
 # The secret scan does not depend on this: the newest head's scan reads every earlier head of the branch too, and the
 # daily sweep every tip any branch had.
+# (`!inputs.ref` last in cancel-in-progress: actionlint types the expression as a string otherwise.)
 # Test: fork-contracts.test.py (tests-concurrency).
 concurrency:
   group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -2998,10 +2999,13 @@ jobs:
 
   # The second required check (#1858): green only when a full run of this head is green. GitHub's merge button and
   # auto-merge read only required checks. This job reports `fork-full-result` only in a full run of this run's own
-  # commit (`changes` ran, so it says tier `full`: every pull request push's run, and a head run), and it is red unless
-  # fork_ci_result passed. In any other run (an outside pull request, `changes` skipped or cancelled before it
-  # started, and a dispatch or call with `ref` that is no head run: it tests `ref`, not github.sha where its checks
-  # land, so a release, the daily run and a plain dispatch on a pull request's branch post none) it skips under a name
+  # commit (`changes` ran, so it says tier `full`: every pull request push's run, and a head run) that tested a main
+  # commit (`tested main`: a stacked pull request's run tested its parent branch, and GitHub's retarget to main once
+  # the parent merges is an `edited` event that starts no run; the conveyor then sees it green without
+  # fork-full-result and sends it a head run), and it is red unless fork_ci_result passed; a `changes` that failed
+  # (no `tested main` then) still runs it, red. In any other run (an outside pull request, `changes` skipped or
+  # cancelled before it started, and a dispatch or call with `ref` that is no head run: it tests `ref`, not github.sha
+  # where its checks land, so a release, the daily run and a plain dispatch on a pull request's branch post none) it skips under a name
   # that is an expression, so GitHub lists no `fork-full-result` at all: a skipped job counts as passed for a required
   # check, so it must never skip under this name. `always()` as in fork_ci_result: a full run cancelled after
   # `changes`, and a run whose `changes` failed, still end red here. What reads it:
@@ -3009,8 +3013,8 @@ jobs:
   # keep their stricter proof (the `tested main` notice of the newest fork-ci-result). Test: fork-contracts.test.py
   # (full-result).
   fork_full_result:
-    name: fork-full-result${{ (needs.changes.outputs.tier != 'full' || (inputs.ref && !inputs.head)) && ' (no full run)' || '' }}
-    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.changes.outputs.tier == 'full' && (!inputs.ref || inputs.head)) }}
+    name: fork-full-result${{ (needs.changes.outputs.tier != 'full' || (inputs.ref && !inputs.head) || (needs.changes.outputs.tested_main == '' && needs.changes.result == 'success')) && ' (no full run on main)' || '' }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.changes.outputs.tier == 'full' && (!inputs.ref || inputs.head) && (needs.changes.outputs.tested_main != '' || needs.changes.result != 'success')) }}
     needs: [changes, fork_ci_result]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

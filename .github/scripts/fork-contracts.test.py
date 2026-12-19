@@ -3994,10 +3994,10 @@ queue_config = json.loads((root / ".github/fork-pr-queue.json").read_text())
 
 
 # A job name with ${{ }} (fork_full_result's, #1858) counts by what a pull request push's run renders it to: the full
-# run, whose `changes` says tier `full`. A name rendered with no `needs` context (`fork-full-result (no full run)`)
-# would not count.
+# run, whose `changes` says tier `full` and names the main commit it tested. A name rendered with no `needs` context
+# (`fork-full-result (no full run on main)`) would not count.
 PUSH_CTX = {"github": {"event_name": "pull_request", "event": {"action": "synchronize", "pull_request": {"number": 1}}}}
-PR_RUN_CTXS = [{**PUSH_CTX, "needs": {"changes": {"outputs": {"tier": "full"}}}}]
+PR_RUN_CTXS = [{**PUSH_CTX, "needs": {"changes": {"result": "success", "outputs": {"tier": "full", "tested_main": "m1"}}}}]
 
 
 def required_problems(wfs, config):
@@ -4023,7 +4023,7 @@ for label, mutate in {
     "the Issues named job renamed": lambda wfs: wfs["fork-issue-check.yml"]["jobs"]["issues"].update(name="Issues"),
     "the issue check on push only": lambda wfs: wfs["fork-issue-check.yml"].update({True: {"push": None}}),
     "fork_full_result never named plainly": lambda wfs: wfs["fork-tests.yml"]["jobs"]["fork_full_result"].update(
-        name="fork-full-result (no full run)"),
+        name="fork-full-result (no full run on main)"),
 }.items():
     check(f"required: {label} fails", bool(required_mutant(mutate)))
 
@@ -5956,6 +5956,14 @@ def one_run_problems(wf):
         return problems + [f"fork-tests.yml: cannot be evaluated ({e})"]
     if {"changes", "fork_ci_result"} - ran or name != "fork-ci-result":
         problems.append("fork-tests.yml: a push does not start changes and fork_ci_result named fork-ci-result")
+    # The real `tier` a push's run says (FULL_RESULT_CASES below assume `full`): anything else and no pull request run
+    # ever posts fork-full-result, which shows as a pending check, not a red one.
+    try:
+        tier = rendered(str(((wf.get("jobs") or {}).get("changes") or {}).get("outputs", {}).get("tier", "")), push_ctx())
+    except ValueError as e:
+        tier = f"cannot be evaluated ({e})"
+    if tier != "full":
+        problems.append(f"fork-tests.yml: a push's changes says tier {tier!r}, not 'full'")
     return problems
 
 
@@ -5974,6 +5982,9 @@ for label, mutate in {
     "changes skipped on a push": _set_if("changes", "${{ false }}"),
     "fork_ci_result under another name": lambda wf: wf["jobs"]["fork_ci_result"].__setitem__(
         "name", "fork-ci-result${{ ' (label run, nothing ran)' }}"),
+    "changes saying tier cheap": lambda wf: wf["jobs"]["changes"]["outputs"].__setitem__("tier", "cheap"),
+    "changes' tier from a step that no longer writes it": lambda wf: wf["jobs"]["changes"]["outputs"].__setitem__(
+        "tier", "${{ steps.tooling.outputs.tier }}"),
 }.items():
     wf = copy.deepcopy(real.get("fork-tests.yml", {}))
     try:
@@ -5985,8 +5996,9 @@ for label, mutate in {
 
 # --- full-result (#1858) ------------------------------------------------------------------------
 # GitHub's merge button and auto-merge read only the ruleset's required checks. So fork_full_result, required next to
-# fork-ci-result, reports `fork-full-result` only in a full run of the run's own commit (`changes` ran: tier `full`),
-# red unless fork_ci_result passed, and in every other run skips under a name that is an expression rendering as
+# fork-ci-result, reports `fork-full-result` only in a full run of the run's own commit (`changes` ran: tier `full`)
+# that tested a main commit (`tested main`; a `changes` that failed runs it too, red), red unless fork_ci_result
+# passed, and in every other run (a stacked pull request's among them) skips under a name that is an expression rendering as
 # another name: a skipped job counts as passed for a required check. A dispatch or
 # call with `ref` that is no head run tests `ref`, not github.sha where its checks land, so it is no full run of that
 # head. Each case is evaluated as GitHub would: the job's if: (with GitHub's implicit success() when it names no status
@@ -5994,12 +6006,13 @@ for label, mutate in {
 FULL_RESULT_NAME = "fork-full-result"
 
 
-def full_result_ctx(event, action=None, tier=None, changes="success", result="success", outside=False, inputs=None):
+def full_result_ctx(event, action=None, tier=None, changes="success", result="success", outside=False, inputs=None,
+                    tested_main="m1"):
     payload = {}
     if event == "pull_request":
         payload = {"action": action, "pull_request": {"number": 7, "head": {"repo": {
             "full_name": "x/fork" if outside else "o/r"}}}}
-    outputs = {} if tier is None else {"tier": tier}
+    outputs = {} if tier is None else {"tier": tier, "tested_main": tested_main}
     return {"github": {"event_name": event, "repository": "o/r", "repository_id": HOME_ID, "event": payload},
             "inputs": inputs or {}, "status": "success" if changes == result == "success" else "failure",
             "needs": {"changes": {"result": changes, "outputs": outputs}, "fork_ci_result": {"result": result}}}
@@ -6018,11 +6031,17 @@ FULL_RESULT_CASES = [
     ("a push (full)", full_result_ctx("pull_request", "synchronize", "full"), True),
     ("a new pull request (full)", full_result_ctx("pull_request", "opened", "full"), True),
     ("a head run (full)", full_result_ctx("workflow_dispatch", tier="full", inputs={"ref": "abc", "head": True}), True),
+    ("a stacked pull request (tested its parent branch, no main commit)", full_result_ctx(
+        "pull_request", "synchronize", "full", tested_main=""), False),
+    ("a head run of a stacked pull request", full_result_ctx(
+        "workflow_dispatch", tier="full", inputs={"ref": "abc", "head": True}, tested_main=""), False),
     # Runs (red: its step) although a job before it failed: without always() it would skip, and an older green
     # fork-full-result of the head would stand.
     ("a full run, fork-ci-result red", full_result_ctx("pull_request", "synchronize", "full", result="failure"), True),
     ("changes failed (its tier is still full)", full_result_ctx(
         "pull_request", "synchronize", "full", changes="failure", result="failure"), True),
+    ("changes failed before `tested main`", full_result_ctx(
+        "pull_request", "synchronize", "full", changes="failure", result="failure", tested_main=""), True),
 ]
 
 
@@ -6100,6 +6119,12 @@ for label, mutate in {
         "if", wf["jobs"][FULL_RESULT_JOB]["if"].replace(" && (!inputs.ref || inputs.head)", "")),
     "fork_full_result named fork-full-result in a plain dispatch of another ref": lambda wf: wf["jobs"][FULL_RESULT_JOB]
         .__setitem__("name", wf["jobs"][FULL_RESULT_JOB]["name"].replace(" || (inputs.ref && !inputs.head)", "")),
+    "fork_full_result running when no main commit was tested": lambda wf: wf["jobs"][FULL_RESULT_JOB].__setitem__(
+        "if", wf["jobs"][FULL_RESULT_JOB]["if"].replace(
+            " && (needs.changes.outputs.tested_main != '' || needs.changes.result != 'success')", "")),
+    "fork_full_result named fork-full-result when no main commit was tested": lambda wf: wf["jobs"][FULL_RESULT_JOB]
+        .__setitem__("name", wf["jobs"][FULL_RESULT_JOB]["name"].replace(
+            " || (needs.changes.outputs.tested_main == '' && needs.changes.result == 'success')", "")),
 }.items():
     wf = copy.deepcopy(real.get("fork-tests.yml", {}))
     try:

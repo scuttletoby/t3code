@@ -753,8 +753,8 @@ def quoted(text):
 def rerun(gh, run, record, newer=lambda: None):
     """GitHub's own re-run of failed jobs (and the jobs after them), once: (True, how) when this pass asked for it.
     record() writes the durable notice first, so a reply lost after GitHub took the request still leaves the why.
-    newer() is asked again right before the request: a run started since the decision (fork:merge-ready added
-    meanwhile, #1858) would be cancelled by the re-run, so the run is left (its notice says a missing attempt means the
+    newer() is asked again right before the request: a run started since the decision (a head run, or a close and
+    reopen, meanwhile) would be cancelled by the re-run, so the run is left (its notice says a missing attempt means the
     request did not go through)."""
     rid, attempt = int(run['id']), int(run.get('run_attempt') or 1)
     fresh = gh.call(f'actions/runs/{rid}')

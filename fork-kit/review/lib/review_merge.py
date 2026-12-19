@@ -195,8 +195,9 @@ def ci_problem(repo, sha, cfg, gh):
     only a full run posts, such as fork-full-result) is green and by GitHub Actions too; else why the pull request is
     held. Only the newest counts: a newer red or unfinished run holds, whatever an older one said, a green re-run after
     a red one merges, and a newer cheap run (from before every push ran the full run, #1858) holds after a full one."""
-    fresh = ('push, close and reopen the pull request, or dispatch a head run (Fork tests, ref=<the head>, head=true); '
-             'a re-run of a run from before every push ran the full run (#1858) keeps that run\'s workflow file')
+    fresh = ('push, close and reopen the pull request, or dispatch a head run on its branch (gh workflow run '
+             'fork-tests.yml --ref <the pull request\'s branch> -f ref=<the head> -f head=true); a re-run keeps the '
+             'old run\'s workflow file and base')
     if CI_CHECK in cfg.required_checks:
         run, why = newest_run(repo, sha, CI_CHECK, gh)
         if why:
@@ -213,9 +214,10 @@ def ci_problem(repo, sha, cfg, gh):
             return f'could not read the notices of {CI_CHECK} on {sha[:12]}: {why or "not a list"}'
         if not any(isinstance(n, dict) and n.get('annotation_level') == 'notice' and n.get('title') == TESTED_MAIN
                    and pr_queue.SHA.fullmatch(str(n.get('message') or '').strip()) for n in notes):
-            return (f'{CI_CHECK} on {sha[:12]} is green but no full run (no `{TESTED_MAIN}` notice): a run from '
-                    f'before every push ran the full run (#1858). Wait while a Fork tests run is queued or running on '
-                    f'this head; else {fresh}')
+            return (f'{CI_CHECK} on {sha[:12]} is green but no full run on main (no `{TESTED_MAIN}` notice): a '
+                    f'run from before every push ran the full run (#1858), or a stacked pull request\'s run of its '
+                    f'parent branch (retargeted to main since, which starts no run). Wait while a Fork tests run is '
+                    f'queued or running on this head; else {fresh}')
     # GitHub's ruleset holds a head without them too, but the conveyor would call a merge GitHub refuses on every pass.
     for name in cfg.label_run_checks:
         run, why = newest_run(repo, sha, name, gh)
