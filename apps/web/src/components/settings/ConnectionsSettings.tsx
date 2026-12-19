@@ -55,6 +55,7 @@ import { useSearchableSetting, useSettingsSubsection } from "./settingsSearch";
 import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { RenameEnvironmentDialog } from "./RenameEnvironmentDialog";
+import { useAddThroughLink } from "./fork/AddLinkedEnvironment"; // Fork: one-step add through a link
 import { EnvironmentsMap } from "./EnvironmentsMap";
 import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
 import { type AddEnvironmentPrefill, addEnvironmentPrefillAtom } from "~/state/linkedThreadView";
@@ -420,6 +421,7 @@ function ConnectionsSettingsContent({
     setSavedBackendError(null);
     setAddPrefill(target);
   };
+  const addThroughLink = useAddThroughLink(openAddEnvironment, setSavedBackendError); // Fork
   // The map is the page's main view where there is room; the list is its equivalent everywhere.
   const roomForMap = useMediaQuery("md");
   const [pickedEnvironmentsView, setPickedEnvironmentsView] = useState<"map" | "list" | null>(null);
@@ -1702,7 +1704,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
         {environmentsView === "map" ? (
           <EnvironmentsMap
             footerId={searchableSetting("linked-environments").id}
-            onAddEnvironment={openAddEnvironment}
+            onAddEnvironment={addThroughLink}
             renderSavedEnvironment={(environment) =>
               listedEnvironments.some(
                 (listed) => listed.environmentId === environment.environmentId,
