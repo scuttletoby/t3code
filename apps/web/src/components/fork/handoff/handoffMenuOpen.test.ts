@@ -46,7 +46,12 @@ vi.mock("../../ThreadGroupDialog", () => ({
   ungrouped: vi.fn(),
   useSetThreadGroups: () => vi.fn(),
 }));
-vi.mock("../../CustomSnoozeDialog", () => ({ requestCustomSnooze: vi.fn() }));
+vi.mock("../../customSnoozeDialogStore", () => ({ requestCustomSnooze: vi.fn() }));
+// As upstream's useThreadActionMenu.test.ts: the hook reads its messages outside a GT provider here.
+vi.mock("gt-react", async (importOriginal) => {
+  const gt = await importOriginal<typeof import("gt-react")>();
+  return { ...gt, useMessages: () => gt.mSource };
+});
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
   useCallback: (callback: unknown) => callback,
