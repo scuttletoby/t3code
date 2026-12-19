@@ -73,19 +73,16 @@ git_raw_blobs() { awk '/^:/ { if ($1 ~ /^:(100|120)/) print $3; if ($2 ~ /^(100|
 # git_fetch_blobs IDS [ASKED]: fetches in one batch, through git_retry, the blobs file IDS names (one id a line; an
 # all-zero id, the side a change does not have, is left out) that are not here yet, so reading them later fetches
 # nothing. ASKED, if given, gets the ids it asked for. A blob already here is not asked for (listing the objects here
-# never fetches); in a full clone, which has every blob, it does nothing.
+# never fetches); in a full clone, which has every blob, it does nothing. The list it asks for is kept in the git
+# directory (each call writes it anew), not in TMPDIR: a sourced helper sets no EXIT trap of its callers'.
 git_fetch_blobs() {
-  local promisor dir status=0
+  local promisor ids
   promisor="$(git_promisor)" || { [[ -z "${2:-}" ]] || : > "$2"; return 0; }
-  dir="$(mktemp -d)"
-  awk '$0 !~ /^0+$/' "$1" | sort -u > "$dir/wanted"
-  git cat-file --batch-all-objects --batch-check='%(objectname)' | sort -u > "$dir/here"
-  comm -23 "$dir/wanted" "$dir/here" > "$dir/ids"
-  [[ -z "${2:-}" ]] || cp "$dir/ids" "$2"
-  if [[ -s "$dir/ids" ]]; then
-    GIT_RETRY_STDIN="$dir/ids" git_retry -c fetch.negotiationAlgorithm=noop fetch --quiet "$promisor" --no-tags \
-      --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin || status=$?
-  fi
-  rm -rf "${dir:?}"
-  return "$status"
+  ids="$(git rev-parse --absolute-git-dir)/fork-fetch-blobs.ids"
+  LC_ALL=C comm -23 <(awk '$0 !~ /^0+$/' "$1" | LC_ALL=C sort -u) \
+    <(git cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort -u) > "$ids"
+  [[ -z "${2:-}" ]] || cp "$ids" "$2"
+  [[ -s "$ids" ]] || return 0
+  GIT_RETRY_STDIN="$ids" git_retry -c fetch.negotiationAlgorithm=noop fetch --quiet "$promisor" --no-tags \
+    --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin
 }
