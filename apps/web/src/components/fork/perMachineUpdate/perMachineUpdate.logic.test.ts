@@ -411,7 +411,7 @@ describe("perMachineUpdate.logic", () => {
       targetVersion: "0.1.14-nightly.2",
     };
 
-    // 1) Provider-only success advances phase out of providers and closes the run to null.
+    // 1) Provider-only success closes the run to null.
     const providerRun = registerForkUpdateRunMachines(
       null,
       [
@@ -427,10 +427,9 @@ describe("perMachineUpdate.logic", () => {
           providerFailure: null,
         },
       ],
-      "providers",
       null,
     );
-    expect(providerRun?.phase).toBe("providers");
+    expect(providerRun?.phase).toBe("updating");
     expect(
       settleForkUpdateRunMachine(providerRun, { environmentId: ENV_REMOTE, failure: null }),
     ).toBeNull();
@@ -462,11 +461,10 @@ describe("perMachineUpdate.logic", () => {
           providerFailure: null,
         },
       ],
-      "providers",
       null,
     );
     const afterProviders = finishForkRunMachineProviders(webBatch, ENV_REMOTE);
-    expect(afterProviders?.phase).toBe("servers");
+    expect(afterProviders?.machines[0]?.updatesProviders).toBe(false);
     const afterRemoteFail = settleForkUpdateRunMachine(afterProviders, {
       environmentId: ENV_REMOTE,
       failure: "remote failed",
@@ -497,7 +495,6 @@ describe("perMachineUpdate.logic", () => {
           providerFailure: null,
         },
       ],
-      "servers",
       "0.1.14-nightly.2",
     );
     expect(desktopRun?.localVersion).toBe("0.1.14-nightly.2");
