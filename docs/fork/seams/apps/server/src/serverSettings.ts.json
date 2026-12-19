@@ -50,13 +50,8 @@
     "(v) => managed.withDefaults(readInstanceBinaryPaths(readMcpServerSnippets(v))),",
     "decodePersistedSettings,",
     "yield* ForkPolicy.warnAfterLoadFailure(settings.modelPolicy); // Fork: model policy",
-    "yield* ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings);"
-  ],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "isRemovedBuiltInProviderInstance,",
-      "!isRemovedBuiltInProviderInstance(settings, instanceId) && // Fork"
-    ]
-  }
+    "yield* ForkSettingsWrite.keepSparse(stripped, settings, managed, readStoredSettings);",
+    "isRemovedBuiltInProviderInstance,",
+    "!isRemovedBuiltInProviderInstance(settings, instanceId) && // Fork"
+  ]
 }

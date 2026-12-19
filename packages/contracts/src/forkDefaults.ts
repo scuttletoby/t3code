@@ -339,6 +339,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#808",
   },
   {
+    scope: "server",
+    key: "removedBuiltInProviderInstances",
+    default: [],
+    off: true,
+    reason:
+      "No built-in provider instance is removed: each driver's default instance comes back on start, as upstream's does.",
+    decidedIn: "#2264",
+  },
+  {
     scope: "projectOverride",
     key: "mcpProfile",
     default: undefined,

@@ -25,13 +25,8 @@
     "sharedSignInWith={sharedSignInByInstance.get(row.instanceId) ?? NO_SHARED_SIGN_IN}",
     "sharedSignInWith,",
     "readonly sharedSignInWith: ReadonlyArray<string>;",
-    "sharedSignInWith={sharedSignInWith}"
-  ],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "isRemovedBuiltInProviderInstance,",
-      "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork"
-    ]
-  }
+    "sharedSignInWith={sharedSignInWith}",
+    "isRemovedBuiltInProviderInstance,",
+    "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork"
+  ]
 }
