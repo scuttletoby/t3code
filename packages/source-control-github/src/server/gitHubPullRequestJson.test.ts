@@ -1260,5 +1260,8 @@ describe("pull request watch fingerprints", () => {
     // GitHub's totalCount counts every timeline item, whatever itemTypes asks for.
     const queued = fingerprint({ ...base, timelineItems: 4 });
     expect(queued.status).toBe(before.status);
+    // Counted pending checks stand in for the detail read; with none, unstarted runs need it.
+    expect(before.coversDetail).toBe(true);
+    expect(fingerprint({ ...base, running: 0, failed: 1 }).coversDetail).toBe(false);
   });
 });

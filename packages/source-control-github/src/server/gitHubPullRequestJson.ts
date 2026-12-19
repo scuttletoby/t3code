@@ -1098,6 +1098,7 @@ export function toPullRequestSummary(
 export interface GitHubPullRequestWatchFingerprint {
   readonly status: string;
   readonly remarks: string;
+  readonly coversDetail: boolean;
 }
 
 type EditedConnection = WatchedPullRequest["comments"] | WatchedPullRequest["reviews"];
@@ -1116,6 +1117,17 @@ const stateCounts = (counts: StateCounts) =>
     .map(({ state, count }) => `${state}:${count}`)
     .toSorted()
     .join(",");
+
+const PENDING_STATES = new Set([
+  "QUEUED",
+  "IN_PROGRESS",
+  "PENDING",
+  "WAITING",
+  "REQUESTED",
+  "EXPECTED",
+]);
+const countsPending = (counts: StateCounts) =>
+  (counts ?? []).some(({ state, count }) => count > 0 && PENDING_STATES.has(state));
 
 export function toPullRequestWatchFingerprint(
   pr: WatchedPullRequest,
@@ -1137,6 +1149,11 @@ export function toPullRequestWatchFingerprint(
       newestEdit(pr.reviews),
       pr.reviewThreads.totalCount,
     ].join(" "),
+    // While a counted check is pending, every check finishing moves the counts. With none counted,
+    // the watch may be waiting on runs that have no checks yet, which only the detail read sees.
+    coversDetail:
+      countsPending(contexts?.checkRunCountsByState ?? null) ||
+      countsPending(contexts?.statusContextCountsByState ?? null),
   };
 }
 
