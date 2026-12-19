@@ -37,6 +37,8 @@ TASK = 'fork-kit caretaker-report'
 LABEL = 'com.fork-kit.caretaker-report'
 PC_AGENTS = ('/etc/pc-agents', '/opt/pc-agents')   # what `pc-agents setup` makes
 STEP = 2   # seconds between looks at a scheduled run that is still running
+NOTE = 30  # seconds between "still running" lines: a run that hangs is told, never cut off (no deadline)
+RUNNING = 267009  # 0x41301: Task Scheduler's "the task is running" result
 
 
 def pc_agents_machine():
@@ -138,22 +140,37 @@ def _xml(t):
     return t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
 
-def tcc_prompt(py, since):
-    """Whether macOS's privacy service (TCC) put up a prompt for this python since `since` (its own log: a
-    subject line, then a prompting line with the same msgID). A launchd run waiting on one is stuck until someone
-    answers it at the screen: a launchd job has no terminal app's grant."""
-    p = call(['log', 'show', '--style', 'compact', '--start', since, '--predicate',
-              'subsystem == "com.apple.TCC" AND (eventMessage CONTAINS "AUTHREQ_SUBJECT" '
-              'OR eventMessage CONTAINS "AUTHREQ_PROMPTING")'], must=False)
-    out = p.stdout or ''
-    ours = set(re.findall(rf'AUTHREQ_SUBJECT: msgID=([\d.]+), subject={re.escape(py)}\s*$', out, re.M))
-    return any(m in ours for m in re.findall(r'AUTHREQ_PROMPTING: msgID=([\d.]+)', out))
+def tcc_prompt(pid, since):
+    """Whether macOS's privacy service (TCC) put up a prompt for the run with this pid since `since`. Its log line
+    (default level, readable by the user) names the process that asked as `Resp:{TCCDProcess: ..., pid=N, ...}`;
+    the subject is a path or a bundle id with a trailing comma, so the pid is what is matched. A launchd run waiting
+    on a prompt is stuck until someone answers it at the screen: a launchd job has no terminal app's grant."""
+    p = call(['/usr/bin/log', 'show', '--style', 'compact', '--start', since, '--predicate',
+              'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ_PROMPTING"'], must=False)
+    return re.search(rf'AUTHREQ_PROMPTING: .*\bpid={pid}\b', p.stdout or '') is not None
+
+
+def ticker(log):
+    """Called on each look at a run that is still going: every NOTE seconds one line that says so, with the run's
+    pid and where its log is, so a run that hangs is seen at once and nothing is cut off."""
+    start = last = time.monotonic()
+
+    def tick(pid=None):
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= NOTE:
+            last = now
+            print(f'  still running after {int(now - start)}s{f" (pid {pid})" if pid else ""}; its log: {log}',
+                  flush=True)
+        time.sleep(STEP)
+    return tick
 
 
 def first_run_launchd(py, since):
     """(exit status, None) of launchd's first run of the job (RunAtLoad), or (None, why) when it died on a signal
     or waits on a privacy prompt."""
     target, real = f'gui/{os.getuid()}/{LABEL}', os.path.realpath(py)
+    tick = ticker(os.path.join(HOME, 'Library', 'Logs', 'caretaker-report.log'))
     while True:
         out = call(['launchctl', 'print', target], must=False).stdout or ''
         code = re.search(r'last exit code = (-?\d+)', out)
@@ -162,35 +179,66 @@ def first_run_launchd(py, since):
         sig = re.search(r'last terminating signal = (.+)', out)
         if sig:
             return None, f'killed by {sig[1].strip()}'
-        if tcc_prompt(real, since):
+        pid = re.search(r'^\s*pid = (\d+)', out, re.M)
+        if pid and tcc_prompt(pid[1], since):
             return None, (f'its run waits on a macOS privacy prompt for {real}. Answer it with Allow at the screen, '
                           f'or add {real} in System Settings > Privacy & Security > Full Disk Access (+, then '
                           'Cmd-Shift-G and paste the path); or drop globs under ~/Documents, ~/Desktop and '
                           '~/Downloads')
-        time.sleep(STEP)
+        tick(pid and pid[1])
 
 
 def first_run_task():
-    """(exit status, None) of a run of the scheduled task that Task Scheduler started now."""
+    """(exit status, None) of a run of the scheduled task that Task Scheduler started now: done when its last run
+    time moved, it is no longer Running and its result is not "running" (State and result are read apart)."""
     ps = ['powershell', '-NoProfile', '-NonInteractive', '-Command']
     q = (f"$t = Get-ScheduledTask -TaskName '{TASK}'; $i = $t | Get-ScheduledTaskInfo; "
          "'{0}|{1}|{2}' -f $t.State, $i.LastTaskResult, $i.LastRunTime.ToUniversalTime().ToString('o')")
     before = call(ps + [q]).stdout.strip().split('|')[-1]
     call(['schtasks', '/Run', '/TN', TASK])
+    tick = ticker('Task Scheduler history of "' + TASK + '"')
     while True:
         state, result, ran = call(ps + [q]).stdout.strip().split('|')
-        if state != 'Running' and ran != before:
+        if state != 'Running' and ran != before and int(result) != RUNNING:
             return int(result), None
-        time.sleep(STEP)
+        tick()
 
 
 def first_run_systemd():
-    """(exit status, None) of a run of the user unit that systemd ran now (a oneshot's start ends with its run)."""
-    p = call(['systemctl', '--user', 'start', REPORT_UNITS[0]], must=False)
-    if p.returncode == 0:
-        return 0, None
-    status = call(['systemctl', '--user', 'show', '-p', 'ExecMainStatus', '--value', REPORT_UNITS[0]], must=False)
-    return int(status.stdout.strip() or 1) or 1, None
+    """(exit status, None) of a run of the user unit that systemd ran now, with the config just written, or
+    (None, why) when it died on a signal or systemd did not run it. A run already going is waited out first (a start
+    while it runs joins it, and it read the old config); started without blocking so a run that hangs is told."""
+    unit = REPORT_UNITS[0]
+
+    def show():
+        out = call(['systemctl', '--user', 'show', '-p', 'ActiveState,Result,ExecMainStatus,ExecMainPID,InvocationID,'
+                    'ConditionResult,ConditionTimestampMonotonic', unit], must=False).stdout or ''
+        return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+
+    def pid(u):
+        return u.get('ExecMainPID') if u.get('ExecMainPID') not in (None, '0') else None
+    tick = ticker(f'journalctl --user -u {unit}')
+    call(['systemctl', '--user', 'reset-failed', unit], must=False)   # no earlier start-limit-hit or failed run
+    before = show()
+    while before.get('ActiveState') in ('activating', 'active', 'deactivating', 'reloading'):
+        tick(pid(before))
+        before = show()
+    call(['systemctl', '--user', 'start', '--no-block', unit])
+    while True:
+        now = show()
+        if now.get('InvocationID') and now['InvocationID'] != before.get('InvocationID'):
+            if now.get('ActiveState') in ('inactive', 'failed'):
+                if now.get('Result') == 'success':
+                    return 0, None
+                if now.get('Result') in ('signal', 'core-dump'):
+                    return None, f'killed by signal {now.get("ExecMainStatus")} ({now["Result"]})'
+                return int(now.get('ExecMainStatus') or 1) or 1, None
+        elif now.get('Result') == 'start-limit-hit':
+            return None, 'systemd did not start it: start-limit-hit (it was started too often)'
+        elif now.get('ConditionResult') == 'no' and now.get('ConditionTimestampMonotonic') != before.get(
+                'ConditionTimestampMonotonic'):
+            return None, 'systemd did not start it: a condition of the unit failed'
+        tick(pid(now))
 
 
 def report_install(name, ssh, globs, pins=(), pin_names=()):
