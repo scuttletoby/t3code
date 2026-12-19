@@ -1,10 +1,6 @@
 {
   "why": "Fork issue 2269: every ask of the person reaches the top orchestrator; a child reports a need to its parent instead of asking the person in a thread they do not read.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "- As a subagent or child, never ask the person directly: a step only they can take goes to \\`needs_you_step\\`, a secret to \\`request_secret\\`, anything else to your parent as \\`NEED: ...\\` in your result."
-    ]
-  }
+  "added": [
+    "- As a subagent or child, never ask the person directly: a step only they can take goes to \\`needs_you_step\\`, a secret to \\`request_secret\\`, anything else to your parent as \\`NEED: ...\\` in your result."
+  ]
 }
