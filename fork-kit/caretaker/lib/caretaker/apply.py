@@ -5,7 +5,11 @@ what it set itself).
 
 In shadow mode nothing is written: each action is recorded as `would` and the run's plan is kept for a look
 (`caretaker run --dry-run` does the same once)."""
-import fcntl, hashlib, json, os, re, subprocess, time, urllib.parse
+import hashlib, json, os, re, subprocess, time, urllib.parse
+try:
+    import fcntl
+except ImportError:      # Windows runs only `caretaker worktrees` / `report`, which never lock
+    fcntl = None
 
 from . import rules, snapshot
 from .gh import GhError
