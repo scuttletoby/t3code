@@ -197,7 +197,6 @@ function isDesktopRuntime(): boolean {
 
 function registerTrackedRunMachines(
   machines: ReadonlyArray<Omit<UpdateRunMachine, "startedAt">>,
-  phase: "providers" | "servers",
   localGuardVersion: string | null,
 ): void {
   if (machines.length === 0) return;
@@ -205,7 +204,7 @@ function registerTrackedRunMachines(
   const startedAt = Date.now();
   const stamped: UpdateRunMachine[] = machines.map((machine) => ({ ...machine, startedAt }));
   setUpdateEverythingRun((current) =>
-    registerForkUpdateRunMachines(current, stamped, phase, localGuardVersion),
+    registerForkUpdateRunMachines(current, stamped, localGuardVersion),
   );
 }
 
@@ -772,7 +771,6 @@ function ForkUpdateMachinesDialogContent({
             providerFailure: null,
           },
         ],
-        providerRunTarget !== null ? "providers" : "servers",
         localGuardVersion,
       );
     }
@@ -988,8 +986,7 @@ function ForkUpdateMachinesDialogContent({
         providerFailure: null,
       },
     ];
-    const hasProviders = batchMachines.some((machine) => machine.updatesProviders);
-    registerTrackedRunMachines(batchMachines, hasProviders ? "providers" : "servers", null);
+    registerTrackedRunMachines(batchMachines, null);
 
     const fallbackRemoteIds = [
       ...new Set([
@@ -1088,14 +1085,9 @@ function ForkUpdateMachinesDialogContent({
         providerFailure: null,
       })),
     ];
-    const hasProviders = batchMachines.some((machine) => machine.updatesProviders);
     const batchLocalGuard =
       thisAppEntry !== null ? (localUpdateVersion ?? localGuardVersion) : localGuardVersion;
-    registerTrackedRunMachines(
-      batchMachines,
-      hasProviders ? "providers" : "servers",
-      batchLocalGuard,
-    );
+    registerTrackedRunMachines(batchMachines, batchLocalGuard);
 
     const fallbackRemoteIds = [
       ...new Set([
