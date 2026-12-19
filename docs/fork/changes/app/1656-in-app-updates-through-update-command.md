@@ -1,0 +1,5 @@
+- Change: a server that names a program in `updateCommand` hands every update to it (the Update button, clients and automatic updates); the go-live kit's `bin/t3-golive-update` runs them as a `t3-golive switch`.
+- Why: an in-app update moved a golive-managed machine past the kit's hooks, checks and records, and left the service's main process on the old build.
+- Setting: `server.updateCommand`
+- Default: off (empty)
+- PR: [#2324](https://github.com/scuttletoby/t3code/pull/2324)

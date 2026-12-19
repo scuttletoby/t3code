@@ -13,7 +13,8 @@ step started: either can leave a half-applied state. Every later run reports it,
 start until the owner puts the home right and runs `t3-golive settle` (settle()). A run that failed or was
 killed before its first step changed nothing (every change is made inside a step) and needs no settling; so does
 one whose every step was started with throwaway=True: such a step changes only a new folder of the run's own that
-nothing uses (a copy's pre-copy, which has no manifest), never the home.
+nothing uses (a copy's pre-copy, which has no manifest), or nothing at all (a switch's verify of a target that was
+already live, which only reads and records), never the home.
 
 The rule every changing command keeps (fork #186): every change is made inside `r.step()`, and pre-checks run
 before the first step. Kit code that changes something calls `r.require_step()` first, so a change outside a step

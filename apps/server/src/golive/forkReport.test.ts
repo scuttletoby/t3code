@@ -1204,6 +1204,7 @@ describe("__fork-report settings", () => {
   // is either a counted feature or here, with why it switches nothing on by itself.
   const NOT_A_SWITCH: Readonly<Record<string, string>> = {
     automaticUpdatesQuietCommand: "a step of automaticUpdates, which is counted",
+    updateCommand: "names who installs updates (the go-live kit reads it as updateCommandSet)",
     usagePacing: "numbers per account; only usagePacingGate (counted) acts on them",
     usagePacingLowerEffort: "how usagePacingGate (counted) holds a task",
     usagePacingExempt: "which starts usagePacingGate (counted) lets through while ahead of pace",
@@ -1744,6 +1745,7 @@ describe("__fork-report contract", () => {
         "automaticUpdatesQuietCommandSet",
         "headlessUsageRefreshIntervalMs",
         "stopFinishedChildren",
+        "updateCommandSet",
         "usagePacing",
         "usagePacingBurnFirstWindows",
         "usagePacingExempt",

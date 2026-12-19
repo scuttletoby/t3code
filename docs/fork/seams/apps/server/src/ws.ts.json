@@ -9,13 +9,8 @@
     "Layer.provide(AccountThreadRulesPrune.layerPruningSettings), // Fork: settings saves",
     "import * as ForkOwnerViews from \"./fork/ownerViews/ownerViewsRpc.ts\"; // Fork (owner views)",
     "\"fork.ownerRead\": (input) => ForkOwnerViews.read(input), // Fork (owner views)",
-    "\"fork.ownerAct\": (input) => ForkOwnerViews.act(input), // Fork (owner views)"
-  ],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "import * as ForkUpdateCommand from \"./golive/updateCommand.ts\"; // Fork",
-      "Layer.provide(ForkUpdateCommand.layer), // Fork: updates go to updateCommand"
-    ]
-  }
+    "\"fork.ownerAct\": (input) => ForkOwnerViews.act(input), // Fork (owner views)",
+    "import * as ForkUpdateCommand from \"./golive/updateCommand.ts\"; // Fork",
+    "Layer.provide(ForkUpdateCommand.layer), // Fork: updates go to updateCommand"
+  ]
 }
