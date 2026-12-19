@@ -269,7 +269,8 @@ copies `caretaker` there, writes `~/.config/caretaker/report.json` (ssh command,
 `~/.ssh/caretaker-report` and runs `caretaker report` every minute (Linux: systemd user timer; macOS: launchd;
 Windows: scheduled task, `pythonw`, no window). It is done only when the scheduler's own first run finished well
 (its exit status); otherwise it exits 2 and says why (key not pinned yet, a macOS privacy prompt for its python
-with that python's path, or the run's exit status). On a pc-agents machine it writes nothing and points to the kit's
+with that python's path, or the run's exit status). While the run goes on it prints a "still running" line
+with its pid and log every 30 s; nothing cuts it off. On a pc-agents machine it writes nothing and points to the kit's
 own reporter (`caretakerReport`, fork-kit/pc-agents/README.md "Caretaker reporter"): user units there fail its
 walls, and its agent cannot reach the caretaker. On the caretaker's machine pin that key to one command in
 `~/.ssh/authorized_keys` (OpenSSH, not Tailscale SSH: it ignores this file):
