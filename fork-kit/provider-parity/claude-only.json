@@ -1,0 +1,9 @@
+{
+  "why": "Kits that guide or guard only Claude agents. The list only shrinks: provider-parity fails on a new Claude-only kit and on a line whose kit is no longer Claude-only.",
+  "kits": {
+    "claude-login": "Signs in the Claude CLI itself: a Claude account login has no counterpart in other providers.",
+    "claude-settings": "Claude Code settings keys; the cross-provider audit (12-18) brings the matching Codex and Antigravity settings.",
+    "gardener": "Provider-neutral checks, except tool-turns, which reads only Claude Code transcripts (it measures agent-guards' batch-nudge hook); the cross-provider audit (12-18) brings Codex and Antigravity transcripts.",
+    "turn-end-guard": "A Claude Code Stop hook; the cross-provider audit (12-18) brings it to Codex and Antigravity turns."
+  }
+}
