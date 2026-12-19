@@ -16,16 +16,21 @@ Per project, once a night, inside the project's window (UTC, from its config):
    `maxAttempts`; it never counts as a pass. A red suite queues one fix writer (`na-red-<project>-<sha12>`).
 3. **Review lenses**: over every first-parent commit since the last audited commit, one unit per merged pull request
    (`(#N)` or `Merge pull request #N`). Units whose files are all in `ignorePaths` are skipped. One lens group per
-   unit while that stays within `maxGroups` (default 10), else one per area (`areas`, else the folder most of its
-   files are in, `areaDepth` levels deep, default 1), the
-   smallest folded together; critical and normal changes are never in one group.
+   unit while that stays within `maxGroups` (default 10). Past that, the units of one area (`areas`, else the folder
+   most of its files are in, `areaDepth` levels deep, default 1) and one weight are packed in merge order up to
+   `groupLines` changed lines (default 1500, what one review pass reads; a bigger PR is a group alone). Areas never
+   mix, and critical and normal changes are never in one group. `maxGroups` is the night's cost limit: the groups
+   past it (the newest) are deferred to the next night, listed on the report issue.
    - every group: one Opus 5.5 high lens (`na-<project>-<yyyymmdd>-<group>-a`);
    - a critical group (a path in `criticalPaths`, or one the merge gate's own review rules weigh critical, read from
      `criticalFrom`): a second, independent lens (`...-b`) on the slot filler's `audit-second` job kind: Neon high
      when it has usage, else Opus high. It never waits for Neon (see the host setup below).
 
    Lenses are queued through the [slot filler](../slot-filler/README.md) (`slot-filler --json add`, idempotent by id)
-   and report as one comment each on the night's report issue (label `nightly-audit`).
+   and report as one comment each on the night's report issue (label `nightly-audit`). A report counts only from
+   the lenses' login (`reportAuthors`, else the login this machine's `gh` runs as) and with a header naming its own
+   seat (`lens: nightly-a|b`) and the night's target (`read at:`): the item ids can be read off the issue, and a
+   report's findings become a writer's brief.
 
 4. **Findings become work**, as each lens reports:
    - a blocker or major: a fix writer for that report (`<lens item>-fix`), through the slot filler; it lands through
@@ -40,7 +45,8 @@ Per project, once a night, inside the project's window (UTC, from its config):
 `<stateDir>/<project>/state.json` (default `~/.local/state/nightly-audit/`), written whole and atomically after every
 step:
 
-- `lastAudited`: every merge up to here was reviewed (all lens reports in). Moves at the end of a night only.
+- `lastAudited`: every merge up to here was reviewed (all lens reports in). Moves at the end of a night only, and
+  not when the night deferred units (the ledger of reported units carries on until one does not).
 - `lastPassed`: the full suites passed on this commit. Moves only on a pass of every suite on the same commit.
 - `lastDeployed`: the head of the newest successful run of the project's `deployed.workflow`.
 
@@ -54,7 +60,9 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
 - **Stops half-way**: the markers move only at the end of a night, so a stopped run, a red or cancelled suite or a
   missing report never advances them. The next step goes on from the saved state.
 - **A missed night**: the next night supersedes the open one (a comment on its issue) and covers what is left: units
-  already reported are kept in a ledger and never reviewed twice, the markers still point where they were.
+  already reported are kept in a ledger and never reviewed twice, the markers still point where they were. Lenses it
+  already queued still run: the next night keeps those groups with their item ids and reads their reports on the old
+  issue. A group superseded a second time is queued afresh (its lens may never report).
 - **Old or empty state**: no state, no last audited commit, a marker the branch no longer contains (history
   rewritten) or a state file that cannot be read (set aside as `state.json.unreadable-<time>`): a full baseline over
   the commits since `baselineSince` (default: the last `baselineDays`, 2), never less review.
@@ -65,25 +73,26 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
 
 Read at the target commit; no file means the project is off. See [project.example.json](project.example.json).
 
-| Key                                                                   | Meaning                                                                                                   |
-| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `version`                                                             | `1`                                                                                                       |
-| `window`                                                              | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done          |
-| `suites`                                                              | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` pins the target (step 2) |
-| `deployed`                                                            | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                      |
-| `criticalFrom`                                                        | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                 |
-| `criticalPaths`, `ignorePaths`                                        | globs in the gate's dialect (`**` whole segments, `*` within one)                                         |
-| `areas`, `areaDepth`                                                  | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                  |
-| `lensPrompt`                                                          | a path in the project the lenses also apply                                                               |
-| `lens`, `writer`                                                      | `{"priority": n}`; writer also `capacityMb`                                                               |
-| `baselineSince`, `baselineDays`, `maxGroups`, `maxAttempts`, `branch` | see above                                                                                                 |
+| Key                                                                                 | Meaning                                                                                                   |
+| ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `version`                                                                           | `1`                                                                                                       |
+| `window`                                                                            | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done          |
+| `suites`                                                                            | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` pins the target (step 2) |
+| `deployed`                                                                          | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                      |
+| `criticalFrom`                                                                      | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                 |
+| `criticalPaths`, `ignorePaths`                                                      | globs in the gate's dialect (`**` whole segments, `*` within one)                                         |
+| `areas`, `areaDepth`                                                                | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                  |
+| `lensPrompt`                                                                        | a path in the project the lenses also apply                                                               |
+| `lens`, `writer`                                                                    | `{"priority": n}`; writer also `capacityMb`                                                               |
+| `baselineSince`, `baselineDays`, `maxGroups`, `groupLines`, `maxAttempts`, `branch` | see above                                                                                                 |
 
 ## Host config: `~/.config/nightly-audit/config.json`
 
 See [nightly-audit.example.json](nightly-audit.example.json). `projects[]`: `name`, `repo`, optional `checkout` (a
 path the briefs name), `item` (fields added to every queued item, such as the slot filler's `repo` or
 `parentThreadId`), `config` (another path of the project config). `slotFiller`: the filler command (argv, without
-`add`).
+`add`). `reportAuthors` (optional): the GitHub logins the lenses post as, when that is not the login `gh api user`
+names (an App's `name[bot]`).
 
 The slot filler needs the `audit-second` job kind in its `modelTiers` (Neon high first, then Opus high; not
 `requiresDifferentFamily`, which would make the second reviewer wait for Neon):
