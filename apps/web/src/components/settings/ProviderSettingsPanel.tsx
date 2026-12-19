@@ -564,6 +564,7 @@ function AccessGatedProviderSettings({
 
 const NO_PROJECT_IDS: readonly ProjectId[] = [];
 const NO_FAVORITES: UnifiedSettings["favorites"] = [];
+const NO_SHARED_SIGN_IN: ReadonlyArray<string> = [];
 
 export function EnvironmentProviderSettings({
   environmentId,
@@ -1008,9 +1009,13 @@ export function EnvironmentProviderSettings({
       readCodexSetupMode(settings.providerInstances?.[provider.instanceId]?.config),
     ),
   }));
+  const sharedSignInByInstance = new Map(
+    codexSignInHomes.map((entry) => [
+      entry.instanceId,
+      codexSignInSharedWith(entry.home, entry.instanceId, codexSignInHomes),
+    ]),
+  );
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
-    const ownSignInHome =
-      codexSignInHomes.find((entry) => entry.instanceId === row.instanceId)?.home ?? null;
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
     return (
@@ -1049,7 +1054,7 @@ export function EnvironmentProviderSettings({
         modelPreferences={settings.providerModelPreferences?.[row.instanceId]}
         favorites={favorites}
         actions={actions}
-        sharedSignInWith={codexSignInSharedWith(ownSignInHome, row.instanceId, codexSignInHomes)}
+        sharedSignInWith={sharedSignInByInstance.get(row.instanceId) ?? NO_SHARED_SIGN_IN}
       />
     );
   };

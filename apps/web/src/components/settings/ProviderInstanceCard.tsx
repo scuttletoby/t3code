@@ -1233,10 +1233,10 @@ export function ProviderInstanceCard({
   const sharedSignInNotice =
     sharedSignInWith.length > 0 ? (
       <span
-        role="alert"
+        role="status"
         className="mt-1 block text-xs leading-snug text-warning [overflow-wrap:anywhere]"
       >
-        {gt`Shares its Codex sign-in with ${{ providers: sharedSignInWith.join(", ") }}. Signing in here switches the account for those too. Give each account its own shadow home path.`}
+        {gt`Shares its Codex sign-in with ${{ providers: sharedSignInWith.join(", ") }}. Signing in here switches the account for those too. Give the added provider its own shadow home path, or leave its home empty.`}
       </span>
     ) : null;
 

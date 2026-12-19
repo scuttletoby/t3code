@@ -42,14 +42,25 @@ import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIden
 import { HttpClient } from "effect/http";
 
 /**
- * Fork: name the real reason a managed Codex check failed (for example a shadow home that
- * Windows refused to link), instead of a bare "could not check".
+ * Fork: name the real reason a managed Codex check failed when it is a Codex home problem (for
+ * example a shadow home Windows refused to link). Other errors keep the plain text, so received
+ * data in an error message never reaches clients.
  */
 export function codexCheckFailureMessage(cause: unknown): string {
-  const reason = cause instanceof Error ? cause.message.trim() : "";
-  if (!reason) return "Could not check Codex right now. Retry, or reconnect in provider settings.";
-  const shown = reason.length > 300 ? `${reason.slice(0, 297)}...` : reason;
-  return `Could not check Codex right now: ${shown} Retry, or reconnect in provider settings.`;
+  const plain = "Could not check Codex right now. Retry, or reconnect in provider settings.";
+  let current: unknown = cause;
+  for (let depth = 0; depth < 3 && current instanceof Error; depth += 1) {
+    const tag = "_tag" in current ? String(current._tag) : "";
+    if (tag.startsWith("CodexShadowHome")) {
+      const reason = current.message.trim();
+      if (!reason) return plain;
+      const shown = reason.length > 300 ? `${reason.slice(0, 297)}...` : reason;
+      const sentence = /[.!?]$/.test(shown) ? shown : `${shown}.`;
+      return `Could not check Codex right now: ${sentence} Retry, or reconnect in provider settings.`;
+    }
+    current = current.cause;
+  }
+  return plain;
 }
 
 const DRIVER = ProviderDriverKind.make("codex");

@@ -25090,5 +25090,14 @@
   "f706aecb14cff5d5": ["Wejście: ", ["tokens"], ", ", ["cached"], " z pamięci podręcznej"],
   "4dfea773d58f15a8": ["Wejście: ", ["tokens"]],
   "a9de1f058a7e1f55": ["Wyjście: ", ["tokens"]],
-  "eaf3beb8101eccd9": "Nic nie wybrano"
+  "eaf3beb8101eccd9": "Nic nie wybrano",
+  "170b2b69dc0026b7": [
+    "Dzieli logowanie Codex z ",
+    ["providers"],
+    ". Zalogowanie tutaj zmienia konto również tam. Nadaj dodanemu dostawcy własną ścieżkę katalogu cienia albo zostaw jego katalog domowy pusty."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " już loguje się do tego katalogu Codex. Oba używałyby jednego konta, a zalogowanie w jednym zmienia oba. Zostaw katalog domowy pusty, aby ten dostawca miał własne logowanie."
+  ]
 }

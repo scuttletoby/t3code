@@ -16,8 +16,11 @@ describe("codexCheckFailureMessage", () => {
     expect(codexCheckFailureMessage(cause)).toContain(
       "Could not check Codex right now: Codex shadow home filesystem operation 'symlink' failed",
     );
-    expect(codexCheckFailureMessage(undefined)).toBe(
-      "Could not check Codex right now. Retry, or reconnect in provider settings.",
-    );
+    // Other errors may carry received data, so they keep the plain text.
+    for (const other of [undefined, new Error('decode failed: {"access_token":"x"}')]) {
+      expect(codexCheckFailureMessage(other)).toBe(
+        "Could not check Codex right now. Retry, or reconnect in provider settings.",
+      );
+    }
   });
 });
