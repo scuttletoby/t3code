@@ -17,7 +17,7 @@ only when a read right before the delete still sees the planned sha and no open 
 At most maxPerPass (or --max) deletes go per repository and pass, each tag family's oldest first; the rest wait.
 
 Reads go through `CachedGet`: REST with ETags (a 304 costs no rate limit) and no GraphQL."""
-import base64, calendar, concurrent.futures, fnmatch, glob, json, os, re, signal, subprocess, tempfile, time
+import base64, calendar, concurrent.futures, fnmatch, glob, json, math, os, re, signal, subprocess, tempfile, time
 import urllib.parse
 
 from .gh import GhError
@@ -78,6 +78,8 @@ def check_config(cfg, repos):
         if not isinstance(s, dict):
             raise PruneConfigError('each prune.pins entry must be an object')
         if 'repo' in s:
+            if 'report' in s:
+                raise PruneConfigError('a prune.pins entry is a repository ("repo") or a machine ("report"), not both')
             if not re.fullmatch(r'[\w.-]+/[\w.-]+', s.get('repo') or '') or not isinstance(
                     s.get('paths'), list) or not s['paths']:
                 raise PruneConfigError('a prune.pins repository entry needs "repo" (OWNER/NAME) and "paths" (a list)')
@@ -377,11 +379,11 @@ def local_pin_text(globs, names=(), max_age_s=None, now=None):
     return '\n'.join(texts)
 
 
-def _machine_pins(s, run_cmd, machines_dir=None, since=None):
+def _machine_pins(s, run_cmd, machines_dir=None, since=None, now=None):
     if s.get('report') is True:
         if not machines_dir:
             raise OSError('no machines folder')
-        return report_pins(machines_dir, s['name'], since)
+        return report_pins(machines_dir, s['name'], since, now)
     if s.get('command'):
         p = run_cmd(s['command'], capture_output=True, text=True, timeout=s.get('timeoutSeconds', 60))
         if p.returncode != 0:
@@ -395,7 +397,7 @@ def _machine_pins(s, run_cmd, machines_dir=None, since=None):
     return local_pin_text(s.get('globs') or [], s.get('names') or [], None if age is None else age * 3600)
 
 
-def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run, machines_dir=None, since=None):
+def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run, machines_dir=None, since=None, now=None):
     """(text, notes, unread): the text of every file under each repository pin source's paths (blobs kept by sha
     on disk: a blob never changes), and of each machine source (files here, a command's output, or what a machine
     pushed: a "report" source, fresh only when it arrived after `since`, the previous pass's start). A repository
@@ -407,7 +409,7 @@ def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run, machines_dir=None,
     for s in pins:
         if 'repo' not in s:
             try:
-                texts.append(_machine_pins(s, run_cmd, machines_dir, since))
+                texts.append(_machine_pins(s, run_cmd, machines_dir, since, now))
             except (OSError, subprocess.TimeoutExpired) as e:
                 if s.get('required', True):
                     for x in s.get('repos') or ['*']:
@@ -659,18 +661,19 @@ def receive(machines_dir, sources, name, data, now, pin_sources=()):
     return f'{len(_porcelain(text))} branches'
 
 
-def _pushed(machines_dir, name, kind, since):
+def _pushed(machines_dir, name, kind, since, now=None):
     """A machine's last pushed `kind` (worktrees, pins) if it arrived after `since` (the start of the previous pass:
-    a machine that stopped reporting is unknown, not "nothing there")."""
+    a machine that stopped reporting is unknown, not "nothing there"), and not after the clock now (a report stamped
+    while this host's clock ran ahead would otherwise stay "fresh" after the clock is put right)."""
     path = os.path.join(machines_dir, name, f'{kind}.json')
     try:
         with open(path, encoding='utf-8') as f:
             r = json.load(f)
     except FileNotFoundError:
         raise OSError(f'no {kind} report from that machine yet') from None
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise OSError(f'{kind} report unreadable: {e}') from None
-    if not isinstance(r, dict) or not isinstance(r.get('received'), (int, float)):
+    if not isinstance(r, dict) or not isinstance(r.get('received'), (int, float)) or not math.isfinite(r['received']):
         raise OSError(f'{kind} report unreadable: wrong shape')
     if r.get('error'):
         raise OSError(f'its last {kind} report was refused: {r["error"]}')
@@ -681,26 +684,28 @@ def _pushed(machines_dir, name, kind, since):
     if r['received'] < since:
         raise OSError(f'its last {kind} report ({iso(r["received"])}) came before the previous pass ({iso(since)}): '
                       'it stopped reporting')
+    if r['received'] > max(time.time(), now or 0):     # the clock now (a report may land during the pass)
+        raise OSError(f'its last {kind} report is stamped {iso(r["received"])}, after now: a clock ran ahead')
     return r[kind]
 
 
-def report_pins(machines_dir, name, since):
+def report_pins(machines_dir, name, since, now=None):
     """A "report" pin source: the pinned text the machine last pushed, if fresh (see _pushed) and not empty."""
-    text = _pushed(machines_dir, name, 'pins', since)
+    text = _pushed(machines_dir, name, 'pins', since, now)
     if not text.strip():
         raise OSError('the pins report is empty')
     return text
 
 
-def report_branches(machines_dir, name, since):
+def report_branches(machines_dir, name, since, now=None):
     """A "report" source: the branches in the machine's last pushed list, if fresh (see _pushed)."""
-    text = _pushed(machines_dir, name, 'worktrees', since)
+    text = _pushed(machines_dir, name, 'worktrees', since, now)
     if 'worktree ' not in text:
         raise OSError('the report listed no worktree')
     return _porcelain(text)
 
 
-def worktree_branches(sources, cached, run_cmd=subprocess.run, machines_dir=None, since=None):
+def worktree_branches(sources, cached, run_cmd=subprocess.run, machines_dir=None, since=None, now=None):
     """(branch names, errors, new cache). A required source that fails, or that finds no worktree at all (a moved
     folder, a typo, a command that printed nothing, a machine whose report did not arrive since the previous pass),
     leaves the set unknown (None): no branch is deleted. No source at all is unknown too. The cache only shows the
@@ -721,7 +726,7 @@ def worktree_branches(sources, cached, run_cmd=subprocess.run, machines_dir=None
             if s.get('report') is True:
                 if not machines_dir:
                     raise OSError('no machines folder')
-                got |= report_branches(machines_dir, s['name'], since)
+                got |= report_branches(machines_dir, s['name'], since, now)
             if s.get('globs'):
                 got |= glob_branches(s['globs'])
             cache[s['name']] = sorted(got)
@@ -1105,7 +1110,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     machines = os.path.join(sd, 'machines')
     since = st.get('passAt') if isinstance(st.get('passAt'), (int, float)) else None
     st['passAt'] = now
-    trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd, machines, since)
+    trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd, machines, since, now)
     # T3 does not say which branch a child on a linked machine works on: only that machine's worktrees can
     unseen = set(getattr(work, 'live_envs', None) or ()) - {e for s in p['worktrees'] for e in s['environments']}
     if unseen and trees is not None:
@@ -1114,7 +1119,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                      'it ("environments"); no branch is deleted this pass')
     pins, perr, pnotes, unread = None, None, [], {}
     try:
-        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines, since)
+        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines, since, now)
     except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         perr = f'pinned files: {e}; nothing is deleted'
     live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
@@ -1199,7 +1204,8 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             s['errors'].append(f'archive: {e}; nothing deleted')
             continue
         if any(c[0] == 'heads' for c in ready):     # the archive can take minutes: look at the worktrees again
-            again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd, machines, since)
+            again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd, machines, since,
+                                              now)
             for c in [c for c in ready if c[0] == 'heads' and (again is None or c[1] in again)]:
                 ready.remove(c)
                 s['skipped'].append({'ref': f'heads/{c[1]}',

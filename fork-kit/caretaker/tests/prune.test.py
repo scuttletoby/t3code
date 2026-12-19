@@ -395,6 +395,10 @@ class Prune(unittest.TestCase):
             s = passes(NOW + t, *payloads)
             self.assertEqual(tags(s), [], why)
             self.assertTrue(any('mac' in e and why in e for e in s['errors']), (why, s['errors']))
+        recv(pins, NOW + 86400)             # stamped while this host's clock ran a day ahead, then put right
+        s = passes(NOW + 1650)
+        self.assertEqual(tags(s), [])
+        self.assertTrue(any('ran ahead' in e for e in s['errors']), s['errors'])
         os.remove(os.path.join(machines, 'mac', 'pins.json'))
         s = passes(NOW + 1800)
         self.assertTrue(any('no pins report' in e for e in s['errors']))
@@ -406,10 +410,12 @@ class Prune(unittest.TestCase):
         # receive takes pins only for a configured "report" pin source; such a source names no globs or command
         with self.assertRaisesRegex(ValueError, 'not a "report" pin source'):
             prune.receive(machines, trees, 'pc', pins, NOW)
-        with self.assertRaises(prune.PruneConfigError):
+        for bad in ({'name': 'mac', 'report': True, 'globs': ['x']}, {'name': '../x', 'report': True},
+                    {'repo': REPO, 'paths': ['a'], 'report': True}):
             c2 = config(self.sd)
-            c2['prune']['pins'].append({'name': 'mac', 'report': True, 'globs': ['x']})
-            prune.check_config(c2, c2['repos'])
+            c2['prune']['pins'].append(bad)
+            with self.assertRaises(prune.PruneConfigError, msg=bad):
+                prune.check_config(c2, c2['repos'])
 
     def test_backlog_goes_n_per_pass_oldest_first(self):
         self.hub.released = []                      # v1 and v2 (older than the newest 2; v3 is pinned) go too
@@ -717,6 +723,12 @@ class RealGit(unittest.TestCase):
         self.assertEqual(prune.report_branches(os.path.join(self.d, 'state', 'machines'), 'mac', 0), names)
         self.assertEqual(prune.report_pins(os.path.join(self.d, 'state', 'machines'), 'mac', 0),
                          '{"sha": "abc"}\n' + src + '\n')
+        # pins it cannot read (a moved kit): sent as an empty report, so the last good pins stop counting at once
+        rep = subprocess.run(cmd[:4] + ['report', '--ssh', f'sh -c "{recv}"', os.path.join(self.d, '*'),
+                                        '--pins', os.path.join(self.d, 'moved-*.json')], capture_output=True, text=True)
+        self.assertEqual(rep.returncode, 1, rep.stderr)
+        with self.assertRaisesRegex(OSError, 'refused'):
+            prune.report_pins(os.path.join(self.d, 'state', 'machines'), 'mac', 0)
         # a stuck git on Windows: no process groups there (taskkill), never an AttributeError from os.killpg
         p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
         prune._kill_tree(p, True)

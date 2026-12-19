@@ -12,7 +12,7 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
   caretaker pins GLOB... [--names GLOB...]      the pinned text here: each file a GLOB matches, each path a --names
                                                 GLOB matches; fails if any glob matches nothing (for a
                                                 "command" pin source on another machine)
-  caretaker report [--ssh 'SSH COMMAND' GLOB... [--pins GLOB...] [--pin-names GLOB...]]
+  caretaker report [--ssh 'SSH COMMAND' GLOB... [--pins GLOB]... [--pin-names GLOB]...]
                                                 send that list (and with --pins/--pin-names what `caretaker pins`
                                                 prints for them) to the caretaker's machine (an agent machine's
                                                 reporter; the ssh key there is pinned to `caretaker receive NAME`);
@@ -536,8 +536,9 @@ def main(argv=None):
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--names', nargs='+', default=[], help='pins: globs whose matching paths are the pin')
-    ap.add_argument('--pins', nargs='+', default=[], help='report: pin file globs to send too')
-    ap.add_argument('--pin-names', nargs='+', default=[], help='report: globs whose matching paths are pins, sent too')
+    ap.add_argument('--pins', action='append', default=[], metavar='GLOB', help='report: pin file globs to send too')
+    ap.add_argument('--pin-names', action='append', default=[], metavar='GLOB',
+                    help='report: globs whose matching paths are pins, sent too')
     a = ap.parse_intermixed_args(argv)
     if a.command in ('worktrees', 'pins'):     # for a "command" source on another machine: no config, no lock
         if not a.globs and not (a.command == 'pins' and a.names):
@@ -551,7 +552,7 @@ def main(argv=None):
             return 1
         return 0
     if a.command == 'report':        # an agent machine's reporter: nothing is sent when the list cannot be read
-        if not a.globs and not a.ssh:
+        if not (a.globs or a.ssh or a.pins or a.pin_names):    # any argument: all of them come from the command
             try:
                 with open(expand(REPORT_CONFIG)) as f:
                     rc = json.load(f)
