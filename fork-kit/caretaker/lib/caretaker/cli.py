@@ -12,11 +12,13 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
   caretaker pins GLOB... [--names GLOB...]      the pinned text here: each file a GLOB matches, each path a --names
                                                 GLOB matches; fails if any glob matches nothing (for a
                                                 "command" pin source on another machine)
-  caretaker report [--ssh 'SSH COMMAND' GLOB...]
-                                                send that list to the caretaker's machine (an agent machine's
+  caretaker report [--ssh 'SSH COMMAND' GLOB... [--pins GLOB...] [--pin-names GLOB...]]
+                                                send that list (and with --pins/--pin-names what `caretaker pins`
+                                                prints for them) to the caretaker's machine (an agent machine's
                                                 reporter; the ssh key there is pinned to `caretaker receive NAME`);
-                                                no arguments: "ssh" and "globs" from ~/.config/caretaker/report.json
-  caretaker receive NAME [--config FILE]        store the list arriving on stdin for "report" source NAME
+                                                no arguments: "ssh", "globs", "pins" and "pinNames" from
+                                                ~/.config/caretaker/report.json
+  caretaker receive NAME [--config FILE]        store the list or pins arriving on stdin for "report" source NAME
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
 import argparse, json, os, re, shlex, subprocess, sys, time, urllib.parse
@@ -534,6 +536,8 @@ def main(argv=None):
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--names', nargs='+', default=[], help='pins: globs whose matching paths are the pin')
+    ap.add_argument('--pins', nargs='+', default=[], help='report: pin file globs to send too')
+    ap.add_argument('--pin-names', nargs='+', default=[], help='report: globs whose matching paths are pins, sent too')
     a = ap.parse_intermixed_args(argv)
     if a.command in ('worktrees', 'pins'):     # for a "command" source on another machine: no config, no lock
         if not a.globs and not (a.command == 'pins' and a.names):
@@ -552,26 +556,44 @@ def main(argv=None):
                 with open(expand(REPORT_CONFIG)) as f:
                     rc = json.load(f)
                 a.ssh, a.globs = rc['ssh'], rc['globs']
-            except (OSError, ValueError, KeyError, TypeError) as e:
+                a.pins, a.pin_names = rc.get('pins') or [], rc.get('pinNames') or []
+                if not isinstance(a.pins, list) or not isinstance(a.pin_names, list):
+                    raise TypeError('"pins" and "pinNames" must be lists of globs')
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 print(f'caretaker report: {REPORT_CONFIG}: {e}', file=sys.stderr)
                 return 2
-        if not a.globs or not isinstance(a.ssh, str) or not a.ssh:
+        if not a.globs or not isinstance(a.ssh, str) or not a.ssh or not all(
+                isinstance(g, str) for g in list(a.pins) + list(a.pin_names)):
             print('caretaker report: give --ssh and one or more checkout folder globs', file=sys.stderr)
             return 2
+        cmd = [os.path.expanduser(w) for w in shlex.split(a.ssh)] + ['receive']
+
+        def send(payload, what):
+            # bytes: a text pipe on Windows would turn each newline into CRLF
+            p = subprocess.run(cmd, input=payload.encode(), capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))  # Windows: no console flash
+            if p.returncode != 0:
+                why = (p.stderr or p.stdout).decode(errors='replace').strip()[-300:]
+                print(f'caretaker report: {what}: {why} (exit {p.returncode})', file=sys.stderr)
+            return p.returncode == 0
+        ok = True
         try:
             text = prune.worktrees_text(a.globs)
         except (OSError, subprocess.TimeoutExpired) as e:
-            print(f'caretaker report: {e}; nothing sent', file=sys.stderr)
-            return 1
-        cmd = [os.path.expanduser(w) for w in shlex.split(a.ssh)] + ['receive']
-        # bytes: a text pipe on Windows would turn each newline into CRLF
-        p = subprocess.run(cmd, input=(prune.REPORT_HEAD + text).encode(), capture_output=True,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))  # Windows: no console flash
-        if p.returncode != 0:
-            why = (p.stderr or p.stdout).decode(errors='replace').strip()[-300:]
-            print(f'caretaker report: {why} (exit {p.returncode})', file=sys.stderr)
-            return 1
-        return 0
+            print(f'caretaker report: {e}; no worktree list sent', file=sys.stderr)
+            ok = False
+        else:
+            ok = send(prune.REPORT_HEAD + text, 'worktrees')
+        if a.pins or a.pin_names:    # pins not read here: an empty pins report, so they are unknown there at once
+            try:
+                pins = prune.local_pin_text(a.pins, a.pin_names) + '\n'
+                if len((prune.PINS_HEAD + pins).encode()) > prune.MAX_REPORT:
+                    raise OSError(f'more than {prune.MAX_REPORT} bytes of pins')
+            except OSError as e:
+                print(f'caretaker report: pins: {e}; sent as unreadable', file=sys.stderr)
+                pins, ok = '', False
+            ok = send(prune.PINS_HEAD + pins, 'pins') and ok
+        return 0 if ok else 1
     if a.command == 'receive':
         if len(a.globs) != 1:
             print('caretaker receive: give the machine name', file=sys.stderr)
@@ -580,6 +602,8 @@ def main(argv=None):
         ap.error('globs only go with "worktrees", "pins", "report" or "receive"')
     if a.names:
         ap.error('--names only goes with "pins"')
+    if a.pins or a.pin_names:
+        ap.error('--pins and --pin-names only go with "report"')
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
@@ -590,11 +614,12 @@ def main(argv=None):
     if a.command == 'receive':       # another machine's pinned ssh command: no lock (one rename, read whole)
         try:
             n = prune.receive(os.path.join(sd, 'machines'), (cfg.get('prune') or {}).get('worktrees') or [],
-                              a.globs[0], sys.stdin.buffer.read(prune.MAX_REPORT + 1), time.time())
+                              a.globs[0], sys.stdin.buffer.read(prune.MAX_REPORT + 1), time.time(),
+                              (cfg.get('prune') or {}).get('pins') or [])
         except (OSError, ValueError) as e:
             print(f'caretaker receive: {e}', file=sys.stderr)
             return 2
-        print(f'caretaker receive: {a.globs[0]}: {n} branches')
+        print(f'caretaker receive: {a.globs[0]}: {n}')
         return 0
     if a.command == 'status':
         for f in ('last-run.json', 'plan.json'):
