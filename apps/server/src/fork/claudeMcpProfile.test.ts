@@ -371,7 +371,8 @@ describe("makeClaudeMcpProfiles", () => {
           const overrides = {};
           // The adapter reads the options only as it opens the query's process.
           void (yield* plan(self, overrides)).options;
-          keys.push(planKeyFor(overrides));
+          // Upstream's key line gets a spread copy with the environment key, not the same object.
+          keys.push(planKeyFor({ ...overrides, environmentKey: "[]" }));
           const set = T3ToolSets.t3ToolSetFor(self.id);
           sets.push(set?._tag === "Groups" && set.groups !== "all" ? [...set.groups] : set);
         }
