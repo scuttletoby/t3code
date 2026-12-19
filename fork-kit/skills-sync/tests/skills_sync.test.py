@@ -124,6 +124,18 @@ class SkillsSync(unittest.TestCase):
         self.tool('apply')
         self.assertEqual(self.links('agents'), {'beta': os.path.join(moved, 'beta')})
         self.assertEqual(self.links('claude'), {'alpha': worktree})  # the foreign link still stays
+        # what went wrong reaches the exit code (the timer unit's state): a missing source, a link it could not make
+        self.write_config(sources=[{'dir': '~/other/Skills'}, {'dir': '~/gone/Skills'}])
+        rc, out = self.tool('apply', '--quiet')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('source missing, skipped', out)
+        skill(os.path.join(moved, 'gamma'), 'gamma')
+        self.write_config(sources=[{'dir': '~/other/Skills'}])
+        os.chmod(self.roots['agents'], 0o555)
+        self.addCleanup(os.chmod, self.roots['agents'], 0o755)
+        rc, out = self.tool('apply', '--quiet')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('make gamma failed', out)
 
     def test_skill_checks(self):
         skill(os.path.join(self.src, 'long'), 'long', description='x' * 1025)
@@ -132,7 +144,7 @@ class SkillsSync(unittest.TestCase):
         with open(os.path.join(self.src, 'bare', 'SKILL.md'), 'w') as fh:
             fh.write('# no front matter\n')
         skill(os.path.join(self.src, 'big'), 'big', description='>\n  folded\n  text', body='y' * 25000)
-        self.tool('apply')
+        self.assertEqual(self.tool('apply')[0], 1)
         rc, out = self.tool('check')
         self.assertEqual(rc, 1)
         self.assertIn('skill long: ERROR description is 1025 characters', out)
