@@ -31,7 +31,10 @@ function Test-Elevated {
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
-  $out = & $Exe @Arguments 2>&1 | Out-String
+  # Windows PowerShell 5.1 turns each stderr line of a native command into an error record; with 'Stop' that throws
+  # even at exit 0. Here the exit code alone decides.
+  $ErrorActionPreference = 'Continue'
+  $out = & $Exe @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
   if ($LASTEXITCODE -ne 0) {
     throw "$Exe $($Arguments -join ' ') failed (exit $LASTEXITCODE): $($out.Trim())"
   }
@@ -71,17 +74,33 @@ try {
   Invoke-Checked 'w32tm' @('/config', "/manualpeerlist:$peerList", '/syncfromflags:manual', '/update') | Out-Null
   Write-Output "w32time: peers $peerList (manual)"
   Invoke-Checked 'w32tm' @('/config', '/update') | Out-Null
-  Invoke-Checked 'w32tm' @('/resync', '/force') | Out-Null
-  Write-Output 'w32time: resynced'
 } catch {
   [Console]::Error.WriteLine("set-w32time: $($_.Exception.Message) (each step is safe to run again)")
   exit 1
 }
 
+# The settings are in: a resync that fails now (no network yet, a peer not answering) is a report line, and
+# w32time syncs by itself at its next poll
+try {
+  Invoke-Checked 'w32tm' @('/resync', '/force') | Out-Null
+  Write-Output 'w32time: resynced'
+} catch {
+  Write-Output "w32time: no resync now ($($_.Exception.Message)); it syncs at its next poll"
+}
+
+# What it shows now: a report only, never a reason to fail after the settings are in
 Write-Output ''
-Invoke-Checked 'w32tm' @('/query', '/status') | Write-Output
+try {
+  Invoke-Checked 'w32tm' @('/query', '/status') | Write-Output
+} catch {
+  Write-Output "w32time status: $($_.Exception.Message)"
+}
 $first = ($Peers[0] -split ',')[0]
 Write-Output ''
 Write-Output "Offset from ${first} (one sample; it should be well under 1 s):"
-& w32tm /stripchart "/computer:$first" /dataonly /samples:1 2>&1 | Write-Output
+try {
+  Invoke-Checked 'w32tm' @('/stripchart', "/computer:$first", '/dataonly', '/samples:1') | Write-Output
+} catch {
+  Write-Output "no sample: $($_.Exception.Message)"
+}
 exit 0
