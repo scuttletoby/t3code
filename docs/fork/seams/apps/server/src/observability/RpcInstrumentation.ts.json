@@ -1,7 +1,14 @@
 {
-  "why": "Every RPC in the group names its span category: the fleet usage read `fork.fleetUsage` (fork issue 1146) is a server read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a server read.",
+  "why": "Every RPC in the group names its span category: the fleet usage read `fork.fleetUsage` (fork issue 1146) is a server read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a server read. The owner views `fork.ownerRead` and `fork.ownerAct` are server calls.",
   "added": [
     "\"fork.fleetUsage\": \"server\", // Fork (fleet usage)",
     "\"fork.mcpProfileFacts\": \"server\", // Fork (MCP profile facts)"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-19",
+    "added": [
+      "\"fork.ownerRead\": \"server\", // Fork (owner views)",
+      "\"fork.ownerAct\": \"server\", // Fork (owner views)"
+    ]
+  }
 }
