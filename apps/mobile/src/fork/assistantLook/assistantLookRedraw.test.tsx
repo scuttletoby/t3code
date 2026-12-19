@@ -194,7 +194,12 @@ vi.mock("../../state/projects", () => ({
     fileMetadata: (input: unknown) => input,
   },
 }));
-vi.mock("../../state/server", () => ({ serverEnvironment: {} }));
+// Upstream's markdown rows read the server config (Windows drive paths); none is loaded here.
+vi.mock("../../state/server", async () => {
+  const { Atom } = await import("effect/reactivity");
+  const noConfig = Atom.make(null);
+  return { serverEnvironment: { configValueAtom: () => noConfig } };
+});
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => true,
   usePreparedConnection: () => ({ _tag: "Some", value: { httpBaseUrl: "https://example.com" } }),
@@ -212,6 +217,14 @@ vi.mock("../../state/linkedThread", () => ({
   useLinkedThreadReach: () => ({ ownConnection: () => undefined, isLinked: () => false }),
 }));
 vi.mock("../../features/threads/useOpenThreadLink", () => ({ useOpenThreadLink: () => vi.fn() }));
+// Upstream's rows now fork a run and draw thread chip icons through these hooks; their native
+// imports (haptics, dialogs, chip images) do not load in this test, and neither is under test.
+vi.mock("../../features/threads/useForkFromRun", () => ({
+  useForkFromRun: () => ({ fork: vi.fn(), busy: false }),
+}));
+vi.mock("../../features/threads/useThreadChipIcons", () => ({
+  useThreadChipIcons: () => new Map(),
+}));
 vi.mock("../../state/use-thread-selection", () => ({
   useThreadSelection: () => ({ selectedThread: null }),
 }));
