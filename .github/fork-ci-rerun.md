@@ -102,16 +102,17 @@ start sample, a reboot in between, a file the runner cannot see.
 6. The branch must still be at the run's commit (a newer push tests it anyway).
    A pull request run is also left red when a newer run of the workflow on the
    same commit is queued, running, or ran a job (#1858): its re-run would join
-   the pull request's concurrency group and cancel that run (the
-   `fork:merge-ready` label's full run), or put a cheap-tier result over it. A
-   newer run whose jobs all skipped (a `labeled` run for another label) does
-   not count, nor does a cheap run that has ended after a full one (a run with
-   a `full_run_job` job): re-running the red full run cancels nothing and
-   reports the stronger result. The newer runs are read again right before the
-   re-run request, after the tracking comment, so a run started meanwhile
-   (the label added) is left too; only the moment between that read and
-   GitHub taking the request is left, and a full run cancelled there fails
-   closed (the head stays held until a re-label).
+   the pull request's concurrency group and cancel that run, or put an older
+   kind of result over it. Every push now runs the full run; cheap-tier and
+   `labeled` runs are from before that, and still read. A newer run whose jobs
+   all skipped (a `labeled` run for another label) does not count, nor does a
+   cheap run that has ended after a full one (a run with a `full_run_job`
+   job): re-running the red full run cancels nothing and reports the stronger
+   result. The newer runs are read again right before the re-run request,
+   after the tracking comment, so a run started meanwhile (a push, a head run)
+   is left too; only the moment between that read and GitHub taking the
+   request is left, and a full run cancelled there fails closed (the head
+   stays held until a push or a head run).
 7. With `CI_RUNNERS=fleet` (`skip_when`), a run that qualifies is reported, once
    (one comment, one error annotation), and not re-run: a re-run of failed jobs
    keeps its fleet labels and would wait for fleet runners that refuse the
