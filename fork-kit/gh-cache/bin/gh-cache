@@ -11,7 +11,12 @@ Installed as `gh` (a link named gh, first on PATH) it stands in for GitHub's gh:
   `gh api graphql` with no mutation)
   `gh project item-list N` and     a cheap probe (1 point a page) reads the board's update times first; an unchanged
   `gh project field-list N`        board serves the stored output (younger than project_max_age_seconds, 600)
+  `gh run watch`, `gh pr checks    the real gh, polling no faster than watch_min_interval_seconds (60; gh's own
+  --watch`                         defaults, 3 s and 10 s, cost about 2400 and 360 requests an hour per watcher)
   everything else                  the real gh; a write drops the cached GraphQL reads of its repository
+
+Every REST answer's X-RateLimit-* headers are kept in the cache folder (`gh-cache stats` shows them): the account's
+real hourly REST budget, which `gh api rate_limit` may not show (it can report another counter).
 
 GH_CACHE=off (one call) or "enabled": false (config) is the real gh. Any cache error is the real gh. Only what the
 real gh printed with exit 0 is stored, byte for byte, keyed by the whole command line, the folder, the GH_/GITHUB_
@@ -19,15 +24,17 @@ variables and the login file. Never a token or a header.
 
 Run under any other name (gh-cache):
 
-  gh-cache stats [--minutes N]     hits, 304s and misses per hour from the stats file
+  gh-cache stats [--minutes N] [--by-caller]
+                                   hits, 304s and misses per hour from the stats file (per systemd unit or scope),
+                                   and the last rate-limit headers GitHub sent
   gh-cache prune                   delete entries older than a day
   gh-cache where                   the real gh, the config, the cache folder
 """
-import base64, errno, fcntl, hashlib, json, os, random, re, signal, subprocess, sys, tempfile, time
+import base64, errno, fcntl, hashlib, json, math, os, random, re, signal, subprocess, sys, tempfile, time
 
 MARKER = b'GH_CACHE_WRAPPER_MARKER'
 DEFAULTS = {'enabled': True, 'real_gh': '', 'ttl_seconds': 20, 'stale_on_error_seconds': 120,
-            'lock_wait_seconds': 30, 'project_max_age_seconds': 600, 'stats': True}
+            'lock_wait_seconds': 30, 'project_max_age_seconds': 600, 'stats': True, 'watch_min_interval_seconds': 60}
 PRUNE_AGE = 86400
 STATS_MAX = 20 * 1024 * 1024
 
@@ -247,6 +254,119 @@ def classify(argv, env):
     return 'write', scope or repo_scope(env.get('GH_REPO'))
 
 
+GH_WATCH_DEFAULT = {'watch': 3, 'checks': 10}     # gh's own intervals (seconds) without -i
+
+
+def watch_floor(argv, floor):
+    """`gh run watch` / `gh pr checks --watch` argv polling every `floor` seconds at the fastest; None: unchanged.
+    Each tick of `run watch` is two REST calls (the run and its jobs), inside one process: nothing else sees them."""
+    if floor <= 0 or len(argv) < 2 or (argv[0], argv[1]) not in (('run', 'watch'), ('pr', 'checks')):
+        return None
+    end = argv.index('--') if '--' in argv else len(argv)
+    head, tail = argv[2:end], argv[end:]
+    if argv[1] == 'checks' and not any(t == '--watch' or (t.startswith('--watch=') and t[8:].lower() in
+                                                          ('1', 't', 'true')) for t in head):
+        return None
+    kept, interval, i = [], None, 0
+    while i < len(head):
+        t = head[i]
+        if t in ('-i', '--interval'):
+            if i + 1 >= len(head):
+                return None                 # gh says what is wrong
+            value, i = head[i + 1], i + 2
+        elif t.startswith('--interval='):
+            value, i = t[11:], i + 1
+        elif t.startswith('-i') and not t.startswith('--'):
+            value, i = t[2:].lstrip('='), i + 1
+        else:
+            kept.append(t)
+            i += 1
+            continue
+        try:
+            interval = int(value)
+        except ValueError:
+            return None
+    floor = math.ceil(floor)
+    if (interval if interval is not None else GH_WATCH_DEFAULT[argv[1]]) >= floor:
+        return None                         # never faster than gh's own interval
+    return argv[:2] + kept + ['--interval=%d' % floor] + tail
+
+
+def caller():
+    """The systemd unit or scope this call runs in ('' when unknown): who spends the quota."""
+    try:
+        with open('/proc/self/cgroup') as f:
+            for line in f:
+                if line.startswith('0::'):
+                    return line.strip().rsplit('/', 1)[-1][:80]
+    except OSError:
+        pass
+    return ''
+
+
+CALLER_IDS = r'[0-9]{3,}|(?<![0-9a-z])[0-9a-f]*[0-9][0-9a-f]*(?![0-9a-z])'   # run-u123, 6ee473ed; not t3code
+QUOTA_HEADERS = ('limit', 'remaining', 'used', 'reset')
+
+
+LOGIN_VARS = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_HOST')
+
+
+def login_id(env):
+    """A short name of the login a call spends: a hash of its token variables, host and gh login file (never the
+    token); the same token gives the same name whatever else the call sets."""
+    parts, conf_dir, hosts = identity(env)
+    return hashlib.sha256(json.dumps([[k, v] for k, v in parts if k in LOGIN_VARS] + [conf_dir, hosts])
+                          .encode()).hexdigest()[:12]
+
+
+def note_quota(root, headers, who):
+    """Keep the X-RateLimit-* headers of a REST answer, one file per login and resource (the newest answer wins):
+    another token (an app's, another host's) has a budget of its own."""
+    tmp = None
+    try:
+        doc = {k: int(headers['x-ratelimit-' + k]) for k in QUOTA_HEADERS}
+        resource = re.sub(r'[^a-z_]', '', headers.get('x-ratelimit-resource', 'core'))[:32] or 'core'
+        doc.update(resource=resource, login=who, at=round(time.time(), 3))
+        fd, tmp = tempfile.mkstemp(dir=root, prefix='.quota-')
+        with os.fdopen(fd, 'w') as f:
+            f.write(json.dumps(doc))
+        os.replace(tmp, os.path.join(root, 'quota-%s-%s.json' % (who, resource)))
+        tmp = None
+    except (KeyError, ValueError, OSError):
+        pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def read_quota(root):
+    found = []
+    try:
+        names = sorted(n for n in os.listdir(root) if n.startswith('quota-') and n.endswith('.json'))
+    except OSError:
+        return found
+    for name in names:
+        try:
+            with open(os.path.join(root, name)) as f:
+                found.append(json.load(f))
+        except (OSError, ValueError):
+            pass
+    return found
+
+
+def limit_note(headers):
+    """The line a used-up rate limit adds to gh's error: when it resets."""
+    try:
+        reset = time.strftime('%H:%M:%SZ', time.gmtime(int(headers['x-ratelimit-reset'])))
+    except (KeyError, ValueError):
+        return b''
+    return ('gh-cache: GitHub\'s %s rate limit for this account is used up until %s (X-RateLimit-Reset)\n' % (
+        headers.get('x-ratelimit-resource', 'core'), reset)).encode()
+
+
 # ---------------------------------------------------------------- the store
 
 class Store:
@@ -339,6 +459,15 @@ class Store:
                         gone += 1
                 except OSError:
                     pass
+        for name in os.listdir(self.root):     # a quota record of a login unused for a day, or a stopped write's temp
+            if name.startswith(('quota-', '.quota-')):
+                p = os.path.join(self.root, name)
+                try:
+                    if os.lstat(p).st_mtime < cutoff:
+                        os.unlink(p)
+                        gone += 1
+                except OSError:
+                    pass
         return gone
 
 
@@ -352,7 +481,7 @@ def stat(root, conf, kind, result, cmd):
                 os.replace(path, path + '.1')
         except FileNotFoundError:
             pass
-        line = json.dumps({'t': round(time.time(), 3), 'k': kind, 'r': result, 'c': cmd}) + '\n'
+        line = json.dumps({'t': round(time.time(), 3), 'k': kind, 'r': result, 'c': cmd, 'u': caller()}) + '\n'
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.write(fd, line.encode())
@@ -433,8 +562,9 @@ def rest_shape(argv):
             raise Skip('jq reads more than the response')
 
 
-def answer_rest(store, conf, gh, argv, key):
-    """(code, out, err, result) of a REST GET: If-None-Match with the stored ETag; a 304 serves the stored output."""
+def answer_rest(store, conf, gh, argv, key, who):
+    """(code, out, err, result) of a REST GET: If-None-Match with the stored ETag; a 304 serves the stored output.
+    Always asked: a 304 costs no budget, so serving without asking would only save calls whose answer changed."""
     entry = store.get(key)
     started = time.time()
     extra = ['--include'] + (['-H', 'If-None-Match: ' + entry['etag']] if entry and entry.get('etag') else [])
@@ -443,6 +573,7 @@ def answer_rest(store, conf, gh, argv, key):
         status, headers, body = split_include(out)
     except ValueError:
         return code or 1, out, err, 'fail'       # no answer from GitHub (no network): what gh said
+    note_quota(store.root, headers, who)
     if status == 304 and entry:
         entry['at'] = started
         safe_put(store, key, entry)              # renews its age for stale_on_error and the pruner
@@ -455,6 +586,8 @@ def answer_rest(store, conf, gh, argv, key):
     limited = status in (429, 500, 502, 503, 504) or (status == 403 and headers.get('x-ratelimit-remaining') == '0')
     if limited and entry and started - entry['at'] < float(conf['stale_on_error_seconds']):
         return 0, entry['out'], entry['err'] + b'gh-cache: GitHub answered %d: served a stored answer\n' % status, 'stale'
+    if status in (403, 429) and headers.get('x-ratelimit-remaining') == '0':
+        err += limit_note(headers)
     return code or 1, body, err, 'fail'
 
 
@@ -704,6 +837,13 @@ def main(argv):
     cmd = 'api graphql' if argv[:2] == ['api', 'graphql'] else 'api' if argv[:1] == ['api'] else ' '.join(argv[:2])
     root, data, extra, store = cache_dir(), None, b'', None
     try:
+        slowed = watch_floor(argv, float(conf.get('watch_min_interval_seconds', 60)))
+    except Exception:
+        slowed = None
+    if slowed:
+        stat(root, conf, 'watch', 'slowed', cmd)
+        exec_real(gh, slowed)
+    try:
         kind, scope = classify(argv, env)
         if kind == 'graphql':
             kind, data, extra = classify_graphql(argv)
@@ -731,7 +871,7 @@ def main(argv):
         if kind == 'rest':
             rest_shape(argv)
             key = make_key('rest', argv, env, b'', placeholders)
-            code, out, err, result = answer_rest(store, conf, gh, argv, key)
+            code, out, err, result = answer_rest(store, conf, gh, argv, key, login_id(env))
         elif kind == 'project':
             shape = project_shape(argv)
             key = make_key('project', argv, env, b'', False)
@@ -767,6 +907,7 @@ def manage(argv):
     p = sub.add_parser('stats', help='hits, 304s and misses per hour')
     p.add_argument('--minutes', type=float, default=60)
     p.add_argument('--json', action='store_true')
+    p.add_argument('--by-caller', action='store_true', help='counts per systemd unit or scope')
     sub.add_parser('prune', help='delete entries older than a day')
     sub.add_parser('where', help='the real gh, the config and the cache folder')
     args = parser.parse_args(argv)
@@ -780,7 +921,7 @@ def manage(argv):
         print('pruned', Store(root, conf).prune())
         return 0
     since = time.time() - args.minutes * 60
-    counts, first = {}, None
+    counts, callers, first = {}, {}, None
     for name in ('stats.jsonl.1', 'stats.jsonl'):
         try:
             with open(os.path.join(root, name), 'rb') as f:
@@ -794,16 +935,23 @@ def manage(argv):
                     first = row['t'] if first is None else min(first, row['t'])
                     k = '%s/%s' % (row.get('k'), row.get('r'))
                     counts[k] = counts.get(k, 0) + 1
+                    who = re.sub(CALLER_IDS, '*', row.get('u') or '?')     # one line per kind of scope
+                    callers.setdefault(who, {})[k] = callers.setdefault(who, {}).get(k, 0) + 1
         except FileNotFoundError:
             pass
     span_h = max((time.time() - first) / 3600 if first else 0, 1 / 60)
     gql_saved = counts.get('ttl/hit', 0) + counts.get('ttl/stale', 0) + counts.get('project/hit', 0)
-    served = counts.get('rest/304', 0) + counts.get('rest/stale', 0) + gql_saved
+    rest_saved = counts.get('rest/304', 0) + counts.get('rest/stale', 0)
+    served = rest_saved + gql_saved
     summary = {'minutes': round(span_h * 60, 1), 'counts': counts,
                'per_hour': {k: round(v / span_h) for k, v in sorted(counts.items())},
                'saved_per_hour': round(served / span_h),
                'graphql_saved_per_hour': round(gql_saved / span_h),
-               'rest_saved_per_hour': round((counts.get('rest/304', 0) + counts.get('rest/stale', 0)) / span_h)}
+               'rest_saved_per_hour': round(rest_saved / span_h),
+               'quota': read_quota(root)}
+    if args.by_caller:
+        summary['callers_per_hour'] = {who: {k: round(v / span_h) for k, v in sorted(c.items())}
+                                       for who, c in sorted(callers.items(), key=lambda x: -sum(x[1].values()))}
     if args.json:
         print(json.dumps(summary, indent=1))
     else:
@@ -812,6 +960,12 @@ def manage(argv):
             print('  %-22s %6d' % (k, v))
         print('  saved: %d/h (GraphQL %d/h, REST %d/h)' % (
             summary['saved_per_hour'], summary['graphql_saved_per_hour'], summary['rest_saved_per_hour']))
+        for who, c in summary.get('callers_per_hour', {}).items():
+            print('  %-40s %s' % (who, ' '.join('%s=%d' % kv for kv in c.items())))
+        for q in summary['quota']:
+            print('  GitHub %s (login %s): %d of %d left, resets %s (seen %ds ago)' % (
+                q.get('resource'), q.get('login', '?'), q.get('remaining', 0), q.get('limit', 0),
+                time.strftime('%H:%M:%SZ', time.gmtime(q.get('reset', 0))), time.time() - q.get('at', 0)))
     return 0
 
 
