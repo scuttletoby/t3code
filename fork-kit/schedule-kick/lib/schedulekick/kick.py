@@ -17,7 +17,9 @@ while the host was off end in one run for the latest slot only. A rate limit (or
 stops the tick and pauses all entries until GitHub's reset (at most an hour). GitHub's rate-limit refusal is that pause,
 not an error: every token of one GitHub user shares one budget, and something else can use it up (this kit's own calls
 are mostly free 304s), so the entry reports `paused`, keeps no backoff of its own and the tick exits 0; the first
-tick after the reset calls again. GitHub's late `schedule` run for a slot
+tick after the reset calls again. A pause is never silent: status.json says `ok: false` with `pausedUntil`, and the
+owner gets one `api-budget` message through the alert channel, at most one an hour (`budgetTriedAt` in the state
+file, saved before the send). GitHub's late `schedule` run for a slot
 already started here ends early with `schedule-kick late-check` (late.py) as the workflow's first job.
 
 Two more parts share the config, the GitHub login and the API budget: `heads` (heads.py, in the same tick) sends
@@ -768,9 +770,9 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
     status, failed, run_counts = {}, False, {}      # run_counts: the heads' run cap, one count a repository a tick
     paused = waiting_until(state.get('pauseUntil'), now)
 
-    def heads_alert(text):
+    def heads_alert(text, **event):
         from .keepon import channel_alert
-        sent, why = (alert or channel_alert)(text)
+        sent, why = (alert or channel_alert)(text, **event)
         if not sent:
             print(f'schedule-kick: alert not sent ({why}): {text}', file=err)
         return sent
@@ -816,9 +818,30 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
     else:
         state.pop('pauseUntil', None)           # over, or a time the clock jumped back from
     write_json(state_path, state)
-    write_json(os.path.join(folder, 'status.json'),
-               {'version': VERSION, 'at': iso(now), 'ok': not failed, 'config': cfg.path, 'entries': status})
+    tick_status = {'version': VERSION, 'at': iso(now), 'ok': not failed and paused is None, 'config': cfg.path,
+                   'entries': status}
+    if paused is not None:
+        tick_status['pausedUntil'] = iso(paused)
+    write_json(os.path.join(folder, 'status.json'), tick_status)
+    if paused is not None:
+        _tell_pause(state, state_path, now, paused, heads_alert)
     return 1 if failed else 0
+
+
+def _tell_pause(state, state_path, now, paused, send):
+    """The owner hears of a pause once (keep-on's api-budget message, keep-on's hourly limit): any tick in a pause
+    sends it unless one was tried within the hour, so a tick stopped before the send leaves it to the next one. The
+    try is saved first: a send that hangs and is stopped waits its hour too."""
+    from .keepon import ALERT_EVERY, BUDGET_EVENT
+    last = state.get('budgetTriedAt')
+    if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):
+        return
+    state['budgetTriedAt'] = iso(now)
+    write_json(state_path, state)
+    send(f'schedule-kick: the GitHub API budget of its token is used up or nearly (GitHub refused a call, or few '
+         f'calls are left): no scheduled run or heads dispatch goes out until {iso(paused)}. Every token of one '
+         'GitHub user shares that budget, so something else is using it up. The tick goes on by itself after it.',
+         event=BUDGET_EVENT)
 
 
 # -- command line ---------------------------------------------------------------------------------------------------

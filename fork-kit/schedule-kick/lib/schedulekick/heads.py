@@ -402,8 +402,9 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         b.pop('blocked', None)
         notes.append(f'GitHub no longer blocks Actions on {entry.repo} (since {was["since"]})' if answered
                      else f'no head waits for a run: the block noted since {was["since"]} is let go')
+    # a refusal of this pass: no quiet check (one more call into the used-up budget; the pass after the pause checks)
     quiet_alert = _quiet(entry, api, b, now, parse_time, waits, save, lambda e: refused(e, 'the quiet check'), alert,
-                         notes) if blocked(b) is None else None
+                         notes) if blocked(b) is None and not refusals else None
     if not entry_error:
         # a pass with no error about the whole entry ends its wait; one with an error kept counting (fail)
         for k in ('failures', 'retryAfter', 'error'):

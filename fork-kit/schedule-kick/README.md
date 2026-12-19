@@ -160,7 +160,8 @@ do not read them.
 
 `~/.local/state/schedule-kick/` (`$XDG_STATE_HOME` if set; `--state-dir` for another folder), mode 700:
 `state.json` (the last slot handled per entry, errors and waits), `status.json` (the last tick: `ok` and one line
-per entry) and `lock`. `schedule-kick status` prints the status and exits 1 unless the last tick was fine. Every
+per entry; in a pause `ok: false` and `pausedUntil`) and `lock`. `schedule-kick status` prints the status and exits
+1 unless the last tick was fine. Every
 tick also logs one line per entry to the journal (`journalctl --user -u schedule-kick`); an error exits 1, so
 `systemctl --user --failed` shows it.
 
@@ -186,7 +187,10 @@ tick also logs one line per entry to the journal (`journalctl --user -u schedule
   no count of calls left, so with `ghAs` only a rate-limit error pauses. No retries inside a tick. A rate-limit
   refusal is that pause, not an error: the budget is shared by every token of the user, and something else can use
   it up (this tool's own calls are few), so the entry reads `paused`, takes no wait of its own and the tick exits 0;
-  the first tick after the reset calls again.
+  the first tick after the reset calls again. A pause is never silent: `status.json` says `ok: false` with
+  `pausedUntil`, and the owner gets one `api-budget` message through the alert channel, at most one an hour
+  (`budgetTriedAt` in `state.json`; a tick in the pause sends it when none was tried within the hour). A heads pass
+  that was refused makes no quiet check either.
 - **Many other runs:** one runs-list call reads up to 100 runs of the ref since the slot. If more than 100 push runs
   come first, the slot's run is not seen and one dispatch is sent: the tool errs towards running, never towards
   being held off.
