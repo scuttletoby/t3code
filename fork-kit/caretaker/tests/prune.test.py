@@ -119,6 +119,7 @@ class Work:
         self.live = set() if live else None
         self.parents = ['p']
         self.live_titles = [text]
+        self.live_envs = set()
         self.items, self.started = [], []
 
     def _brief(self, p):
@@ -261,6 +262,16 @@ class Prune(unittest.TestCase):
             self.run_pass()
             self.run_pass(cfg=self.cfg(worktrees=trees), run_cmd=run_cmd)
             self.assertEqual(self.hub.deletes, ['tags/v2'])
+        # a live agent on a linked machine no worktree source lists: its branch is not known, so no branch goes
+        elsewhere = Work(text='working on agent-branch now')
+        elsewhere.live_envs = {'env-b'}
+        for envs, gone in (([], ['tags/v2']), (['env-b'], ['heads/closed', 'heads/lonely', 'heads/merged', 'tags/v2'])):
+            self.tearDown(); self.setUp()
+            trees = [{'name': 'here', 'command': ['tree-list'], 'environments': envs}]
+            self.run_pass(cfg=self.cfg(worktrees=trees), work=elsewhere)
+            s = self.run_pass(cfg=self.cfg(worktrees=trees), work=elsewhere)
+            self.assertEqual(sorted(self.hub.deletes), gone)
+        self.assertTrue(any('env-b' in e for e in self.run_pass(work=elsewhere)['errors']))
         # a list GitHub did not give: nothing planned for that repository
         self.tearDown(); self.setUp()
         self.run_pass()

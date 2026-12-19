@@ -143,9 +143,9 @@ checked out (local name or upstream name, or mid-rebase or bisect while detached
 waiting or in progress; a pinned file names it; a live T3 agent's title, or a queued or started slot-filler item's
 title, prompt or brief, names it. When live use is not known, no branch is deleted that pass: no worktree source
 configured, a required source that fails or lists no worktree (globs that match no checkout count as failing),
-a `filler.queueDir` that is not there,
-no `parents` to ask T3 about, T3 not answering, or pinned files not read. A branch put back by hand at the commit
-it was deleted at is kept.
+a `filler.queueDir` that is not there, no `parents` to ask T3 about, T3 not answering, a live T3 agent on a linked
+machine that no worktree source lists in `environments` (T3 does not say which branch such an agent works on), or
+pinned files not read. A branch put back by hand at the commit it was deleted at is kept.
 
 A **tag** is only looked at when it matches a `prune.tags` family. It is kept while a GitHub Release uses it, it
 is in `keepTags`, it is one of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the
@@ -189,7 +189,8 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   "archiveDir": "~/.local/state/caretaker/archive",
   "worktrees": [
     { "name": "this machine", "globs": ["<checkout dirs>/*"] },
-    { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"] }
+    { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"],
+      "environments": ["<its T3 environment id>"] }
   ],
   "pins": [{ "repo": "OWNER/REPO", "paths": [".github"] }]
 }

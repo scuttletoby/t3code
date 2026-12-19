@@ -51,6 +51,9 @@ def check_config(cfg, repos):
                 not isinstance(s.get('globs'), list) and not isinstance(s.get('command'), list)):
             raise PruneConfigError('each prune.worktrees entry needs "name" and "globs" (a list) or "command" (a list)')
         s.setdefault('required', True)
+        s.setdefault('environments', [])
+        if not isinstance(s['environments'], list) or not all(isinstance(x, str) and x for x in s['environments']):
+            raise PruneConfigError(f'prune.worktrees {s["name"]}: "environments" must list T3 environment ids')
     for s in p['pins']:
         if not isinstance(s, dict) or not re.fullmatch(r'[\w.-]+/[\w.-]+', s.get('repo') or '') or not isinstance(
                 s.get('paths'), list) or not s['paths']:
@@ -702,6 +705,12 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     log_path = os.path.join(sd, 'prune.jsonl')
     limit = p['maxPerPass'] if max_n is None else max_n
     trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd)
+    # T3 does not say which branch a child on a linked machine works on: only that machine's worktrees can
+    unseen = set(getattr(work, 'live_envs', None) or ()) - {e for s in p['worktrees'] for e in s['environments']}
+    if unseen and trees is not None:
+        trees = None
+        terrs.append(f'a live agent runs on linked machine {", ".join(sorted(unseen))} and no worktree source lists '
+                     'it ("environments"); no branch is deleted this pass')
     pins, perr = None, None
     try:
         pins = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'))
