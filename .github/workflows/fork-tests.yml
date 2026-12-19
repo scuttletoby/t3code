@@ -244,7 +244,7 @@ jobs:
     steps:
       - name: Checkout
         if: inputs.ref == ''
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           fetch-depth: 2
           sparse-checkout: |
@@ -372,7 +372,7 @@ jobs:
       # branch that moves in between would otherwise test two commits in one run.
       - name: Checkout the commit to test
         if: inputs.ref != ''
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ inputs.head && github.sha || inputs.ref }}
           sparse-checkout: |
@@ -633,7 +633,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           sparse-checkout: |
             /.github/fork-fleet.json
@@ -678,7 +678,7 @@ jobs:
       # The workspace files (pnpm-workspace.yaml, the package.json files) are what fork-owned-paths.cjs narrows a
       # partly fork-owned change with, as in `changes`; fork-owned-paths.test.py runs it here.
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           # Two commits: on a pull request, the merge commit and its base (fork-ci-tests.cjs and the seam step
@@ -883,7 +883,7 @@ jobs:
     steps:
       # The same files as in `workflows` (its comment says why each).
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           # Two commits: on a pull request, the merge commit and its base, so fork-ci-tests.cjs can see which files
@@ -1053,7 +1053,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           sparse-checkout: |
@@ -1256,7 +1256,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           sparse-checkout: |
@@ -1500,7 +1500,7 @@ jobs:
         shard: ${{ fromJSON(needs.changes.outputs.shards).test }}
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           # The merge commit's first parent, for --changed on a pull request (the Test step).
@@ -1752,7 +1752,7 @@ jobs:
         shard: ${{ fromJSON(needs.changes.outputs.shards).test_web }}
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           # The merge commit's first parent, for --changed on a pull request (the Test step).
@@ -1905,7 +1905,7 @@ jobs:
         shard: ${{ fromJSON(needs.changes.outputs.shards).test_server }}
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           fetch-depth: 2
@@ -2155,7 +2155,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           # The whole tree, as the shards have it: Test's --refresh lists the workspace's packages and test files.
@@ -2264,10 +2264,11 @@ jobs:
       actions: read
       contents: read
     steps:
-      # Every commit's trees (no blobs: the action reads blob ids from trees and fetches the config's blob), so the
-      # base, the candidate and where a pull request left the base are all here. The work tree holds only the config.
+      # The trees of every commit in the tested commit's history (no blobs: the action reads blob ids from trees and
+      # fetches the config's blob), so the base, the candidate and where a pull request left the base are all here.
+      # The work tree holds only the config. A record's commit outside that history is fetched by the next step.
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
           fetch-depth: 0
@@ -2285,12 +2286,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           RUN_ID: ${{ github.run_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -uo pipefail
           # git_retry: a copy of .github/scripts/fork-git-retry.sh (this job runs no script of the checkout);
           # fork-git-retry.test.py holds it to that file.
           git_retry() {
-            local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+            local net real waits err lock held code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
@@ -2321,8 +2323,26 @@ jobs:
               echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
+              # A checkout cut off half-way leaves index.lock behind, and every later try would fail on it. It goes only when no
+              # process has it open (lsof; without lsof, when no git process of this user runs); else the next try fails on it.
+              lock=""
+              [[ "$1" != checkout ]] || lock="$(git rev-parse --git-path index.lock 2> /dev/null)" || lock=""
+              if [[ -n "$lock" && -e "$lock" ]]; then
+                if command -v lsof > /dev/null; then held="$(lsof -t -- "$lock" 2> /dev/null || true)"
+                elif command -v pgrep > /dev/null; then held="$(pgrep -u "$(id -u)" -x git || true)"
+                else held="no lsof or pgrep"; fi
+                if [[ -z "$held" ]]; then
+                  echo "::warning::git_retry: removing $lock, left by the try that was cut off (no process has it open)" >&2
+                  rm -f -- "$lock"
+                fi
+              fi
             done
           }
+          # The plan's base, origin/<default branch> (it reads the config there), with its history's trees: the checkout
+          # fetched only the tested commit's history (#2191). Without it the plan is unsure, and every part runs.
+          git_retry fetch -q --no-tags --filter=blob:none origin \
+            "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" \
+            || echo "::warning title=check-record::the default branch could not be fetched: every part runs"
           dir="$RUNNER_TEMP/check-record-earlier"
           mkdir -p "$dir"
           api() { local path=$1; shift; gh api -X GET "repos/$GITHUB_REPOSITORY/$path" "$@"; }
@@ -2860,7 +2880,7 @@ jobs:
           set -euo pipefail
           # git_retry: a copy of .github/scripts/fork-git-retry.sh (the checkout has no files yet); fork-git-retry.test.py holds it to that file.
           git_retry() {
-            local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+            local net real waits err lock held code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
@@ -2891,6 +2911,19 @@ jobs:
               echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
               sleep "${waits[try - 1]}"
               try=$((try + 1))
+              # A checkout cut off half-way leaves index.lock behind, and every later try would fail on it. It goes only when no
+              # process has it open (lsof; without lsof, when no git process of this user runs); else the next try fails on it.
+              lock=""
+              [[ "$1" != checkout ]] || lock="$(git rev-parse --git-path index.lock 2> /dev/null)" || lock=""
+              if [[ -n "$lock" && -e "$lock" ]]; then
+                if command -v lsof > /dev/null; then held="$(lsof -t -- "$lock" 2> /dev/null || true)"
+                elif command -v pgrep > /dev/null; then held="$(pgrep -u "$(id -u)" -x git || true)"
+                else held="no lsof or pgrep"; fi
+                if [[ -z "$held" ]]; then
+                  echo "::warning::git_retry: removing $lock, left by the try that was cut off (no process has it open)" >&2
+                  rm -f -- "$lock"
+                fi
+              fi
             done
           }
           [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
