@@ -331,11 +331,11 @@ class Coverage(unittest.TestCase):
                 self.assertLessEqual(read - not_narrowing, set(full))
         self.assertLessEqual(not_narrowing, set(WF['jobs']['changes']['outputs']))
 
-    def test_a_cheap_tier_run_records_its_app_parts_selected(self):
-        cheap = {'typecheck': 'false', 'build': 'false', 'desktop_launch': 'false', 'test': 'false',
-                 'test_web': 'false', 'test_server': 'false', 'mobile_native': 'false', 'tier': 'cheap',
-                 'tooling': '["a.test.py"]'}
-        _, selected, _ = self.run_step(cheap)
+    def test_a_run_whose_app_gates_are_off_records_its_app_parts_selected(self):
+        narrowed = {'typecheck': 'false', 'build': 'false', 'desktop_launch': 'false', 'test': 'false',
+                    'test_web': 'false', 'test_server': 'false', 'mobile_native': 'false', 'tier': 'full',
+                    'tooling': '["a.test.py"]'}
+        _, selected, _ = self.run_step(narrowed)
         self.assertEqual(selected, set(CFG['parts']) - {'secrets', 'tooling_map'})
 
     def test_an_unknown_changes_output_or_a_failed_changes_job_makes_every_part_selected(self):
