@@ -29,7 +29,7 @@ import {
   type LensStartPost,
   type LensStartPullRequest,
 } from "./lensStart.ts";
-import { type ReviewBlock } from "./plan.ts";
+import { planReview, type PlanChanges, type ReviewBlock } from "./plan.ts";
 import { judgeRounds, roundMarker, type HistoryRead } from "./rounds.ts";
 
 const V = JSON.parse(
@@ -261,7 +261,7 @@ describe("lens_start on the shared vectors", () => {
 
   it("every shared vector state: after the plan is carried out the gate passes, or a person must act", () => {
     // States: each scan's posts, each round's history as reports, and mixed heads the vectors do not hold.
-    const states: Array<[string, LensStartPost[]]> = [
+    const all: Array<[string, LensStartPost[]]> = [
       ...V.scans.map((v: { name: string; posts: VectorPost[] }) => [
         `scan ${v.name}`,
         vectorPosts(v.posts),
@@ -285,6 +285,21 @@ describe("lens_start on the shared vectors", () => {
       ],
       ["an override covers a short read", [report("code", A.slice(0, 7)), override(A)]],
     ];
+    // Many rounds share one history: each distinct list of posts runs once.
+    const states = [...new Map(all.map((s) => [JSON.stringify(s[1]), s])).values()];
+    // lens_start reads a change only through its plan (weight, lenses), and the gate through the case's lenses:
+    // cases that agree on these and the config are one state, so each runs once.
+    const cases: Array<{ name: string; config: string; changes: PlanChanges; lenses: string[] }> =
+      V.cases;
+    const groups = [
+      ...new Map(
+        cases.map((c) => {
+          const review = configs[c.config]!;
+          const { weight, lenses } = planReview(review, c.changes, ON.configPath);
+          return [JSON.stringify([c.config, c.lenses, weight, lenses]), c] as const;
+        }),
+      ).values(),
+    ];
     // How a read relates to the head: the commit itself only; the same own diff but another commit (an amended
     // message, a rebase, a force-push: the gate fails it); the same diff and the head merges it with the base.
     const ways: Array<
@@ -298,7 +313,7 @@ describe("lens_start on the shared vectors", () => {
     let carried = 0;
     let mixed = 0;
     let refusedByPerson = 0;
-    for (const c of V.cases) {
+    for (const c of groups) {
       const review = configs[c.config]!;
       const enforce = review.mode === "enforce";
       for (const required of enforce ? [[], ["code"]] : [["code"], ["code", "data-1"]]) {
@@ -354,7 +369,9 @@ describe("lens_start on the shared vectors", () => {
         }
       }
     }
-    assert.isAtLeast(plans, V.cases.length * (V.scans.length + V.rounds.length) * 12);
+    assert.strictEqual(plans, groups.length * states.length * 12);
+    assert.isAtLeast(groups.length, 20);
+    assert.isAtLeast(states.length, 100);
     assert.isAtLeast(carried, 1000);
     assert.isAtLeast(mixed, 100);
     assert.isAtLeast(refusedByPerson, 100);
