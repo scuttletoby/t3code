@@ -451,8 +451,8 @@ was switched from (it took no copy): the switch before it still counts.
 
 ### In-app updates go through the switch (`updateCommand`, `bin/t3-golive-update`, #1656)
 
-On a golive-managed home every update is a switch. The fork server setting `updateCommand` (Settings, Updates,
-Advanced; person-only) names the program T3 hands its updates to, instead of installing them itself: the Update
+On a golive-managed home every update is a switch. The fork server setting `updateCommand` (Settings → Fork,
+Automatic updates, Advanced; person-only) names the program T3 hands its updates to, instead of installing them itself: the Update
 button, a client's request and automatic updates alike. Set it to
 `/usr/local/libexec/t3-golive/current/bin/t3-golive-update` (`t3-golive update-request` with no arguments). T3 runs
 it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `T3CODE_UPDATE_CURRENT_VERSION` and
