@@ -3,7 +3,7 @@
 it meets old or empty state or a partial answer). A fake GitHub (World) answers the same queries the kit sends.
 
   python3 -I -B fork-kit/caretaker/tests/caretaker.test.py"""
-import json, os, re, sys, tempfile, time, unittest
+import json, os, re, sys, tempfile, time, unittest, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
@@ -174,12 +174,12 @@ class World:
                 return None
         m = re.match(r'repos/o/r/git/ref/heads/(.+)$', path)
         if method == 'GET' and m:
-            b = m.group(1)
+            b = urllib.parse.unquote(m.group(1))
             if b not in self.branches:
                 raise GhError('404', missing=True)
             return {'ref': f'refs/heads/{b}', 'object': {'sha': self.branches[b]}}
         if method == 'GET' and path.startswith('repos/o/r/pulls?'):
-            q = dict(x.split('=', 1) for x in path.split('?', 1)[1].split('&'))
+            q = {k: urllib.parse.unquote(v) for k, v in (x.split('=', 1) for x in path.split('?', 1)[1].split('&'))}
             return [p for p in self.prs.values() if p['state'] == 'OPEN' and (
                 ('head' in q and f'o:{p["headRefName"]}' == q['head']) or q.get('base') == p['baseRefName'])]
         m = re.match(r'repos/o/r/issues/(\d+)/timeline', path)
@@ -192,7 +192,7 @@ class World:
             self.writes.append(('close', int(m.group(1))))
             return {}
         if method == 'DELETE' and path.startswith('repos/o/r/git/refs/heads/'):
-            b = path.rsplit('/heads/', 1)[1]
+            b = urllib.parse.unquote(path.rsplit('/heads/', 1)[1])
             self.branches.pop(b)
             self.writes.append(('delete', b))
             return None
@@ -425,11 +425,15 @@ class Apply(unittest.TestCase):
         self.assertEqual(self.w.writes[0], ('close', 3))
         self.assertEqual(len(self.j.since(0)), 1)
 
-    def test_branch_with_new_commits_is_kept(self):
+    def test_branch_with_new_commits_is_kept_and_an_odd_name_is_quoted(self):
         self.w.branches['b9'] = 'f' * 40
         a = {'type': 'branch.delete', 'key': 'k', 'branch': 'b9', 'sha': '9' * 40, 'pr': 9}
         self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, self.ctx())[0], 'skip')
         self.assertEqual(self.w.writes, [])
+        self.w.branches['fix#2?x'] = '9' * 40
+        a = dict(a, key='k2', branch='fix#2?x')
+        self.assertEqual(apply.Applier(self.w, self.j, True, now=lambda: NOW).apply(a, self.ctx())[0], 'done')
+        self.assertEqual(self.w.writes, [('delete', 'fix#2?x')])
 
     def test_filler_call_matches_the_slot_filler_cli(self):
         # the real slot filler of this repository reads the call; a missing config is its answer, not a usage error
