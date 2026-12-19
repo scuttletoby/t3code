@@ -1,0 +1,14 @@
+{
+  "tests": ["fork-kit/runner-pool/tests/gate.test.py", "fork-kit/runner-pool/tests/pool.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/runner-pool/**",
+      "reads": [
+        ".github/scripts/fork-fleet-job-paths.txt",
+        ".github/scripts/fork-fleet-launch.sh",
+        "fork-kit/runner-pool/**"
+      ],
+      "why": "its own folder, the launcher whose NAME rule, PRIVATE4 and sandbox() walls the pool and its proof keep in step with, and the fleet's job paths list the slot views are built from"
+    }
+  ]
+}
