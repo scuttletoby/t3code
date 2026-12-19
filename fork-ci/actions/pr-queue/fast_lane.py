@@ -16,7 +16,7 @@ One sweep (FastLane.sweep), oldest pull request first:
     pull request is told once per head and waits for a fix.
 The evidence for "not caused by this change" (config `unrelated`), each enough on its own:
   - `paths`: the check is mapped to paths and the pull request changes none of them (the complete file list) and
-    none of the `shared` paths (default .github/**: workflows, which can break any check);
+    none of the `shared` paths (required with `paths`: the workflow files at least, which can break any check);
   - `base_red`: on the newest base commit (at most BASE_DEPTH back) that has a run of the check from the same
     workflow, that run finished red. A run still going there decides nothing.
   `never` lists checks that are never bypassed (a secret scan); head_check (the lens gate) never is either. A read
@@ -243,7 +243,7 @@ class FastLane:
         if globs and files is not None and not any(review_glob.matches_any(globs, f) for f in files) \
                 and not any(review_glob.matches_any(u.shared, f) for f in files):
             return True, (f'{check} tests only {", ".join(globs)} (fast.unrelated.paths), and this pull request '
-                          f'changes none of them, nor {", ".join(u.shared)} ({len(files)} files)')
+                          f'changes none of them, nor {", ".join(u.shared) or "a shared path"} ({len(files)} files)')
         item = self.q.red_checks(p).get(check) or {}
         if u.base_red and item.get('__typename') == 'CheckRun':
             base = p.get('baseRefName') or ''

@@ -18,7 +18,7 @@ nothing.
 With the new optional `fast` block (actions/pr-queue/README.md, "Fast lane") a run merges every ready pull request
 whose required checks passed, at once, at the head they ran on: no branch update, no re-run, no train. A red required
 check that evidence shows the change did not cause (`unrelated`: a check whose paths the pull request does not touch,
-nor the `shared` ones, or the same check from the same workflow red on the base) merges with the owner bypass
+nor the `shared` ones (required with `paths`), or the same check from the same workflow red on the base) merges with the owner bypass
 (`--admin`) after one follow-up issue per check and pull request (`issue_label`). The bypass first reads the base
 branch's rules and refuses when they need anything the queue does not judge (another required check, a review,
 signatures and more), never takes a pull request from another repository, and reads the pull request again right

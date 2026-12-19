@@ -6652,7 +6652,8 @@ class PriorityLabels(unittest.TestCase):
 FAST_RAW = {k: v for k, v in CFG_RAW.items() if k != 'head_check'}
 FAST_RAW['fast'] = {'ready': 'auto-merge', 'hold_labels': ['hold'], 'authors': ['owner', 'owner-agents'],
                     'unrelated': {'issue_label': 'ci:unrelated-failure', 'never': ['build'],
-                                  'paths': {'review-check': ['docs/**'], 'test': ['tests/**']}, 'base_red': True}}
+                                  'paths': {'review-check': ['docs/**'], 'test': ['tests/**']}, 'shared': ['ci/**'],
+                                  'base_red': True}}
 REQUIRED_RULE = {'type': 'required_status_checks', 'parameters': {'required_status_checks': [
     {'context': c} for c in ('build', 'test', 'review-check')]}}
 
@@ -6825,9 +6826,9 @@ class FastLane(unittest.TestCase):
         self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
 
     def test_paths_evidence_needs_the_complete_file_list_touching_none_of_the_checks_paths(self):
-        # a workflow change (shared, default .github/**) can break every check: no paths evidence then
+        # a change to a shared path (the project's workflows) can break every check: no paths evidence then
         for files, fail, want in ((['src/a.py'], (), True), (['docs/x.md'], (), False), (['src/a.py'], ('files',), False),
-                                  (['src/a.py', '.github/workflows/ci.yml'], (), False)):
+                                  (['src/a.py', 'ci/build.yml'], (), False)):
             with self.subTest(files=files, fail=fail):
                 gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: files}, fail=fail)
                 self.sweep(gh)
@@ -6925,23 +6926,24 @@ class FastLane(unittest.TestCase):
     def test_the_fast_block_is_checked_and_head_check_is_optional_only_with_it(self):
         self.assertIsNone(self.CFG.head_check)
         self.assertEqual(self.CFG.fast.unrelated.paths, {'review-check': ('docs/**',), 'test': ('tests/**',)})
-        self.assertEqual(self.CFG.fast.unrelated.shared, ('.github/**',))
+        self.assertEqual(self.CFG.fast.unrelated.shared, ('ci/**',))
         self.assertIsNone(CFG.fast)
         with self.assertRaisesRegex(config.ConfigError, 'head_check is missing'):
             config.parse(json.dumps({k: v for k, v in FAST_RAW.items() if k != 'fast'}))
         for bad, says in (({'ready': 'sometimes'}, 'fast.ready'), ({'speed': 1}, 'unknown key'),
                           ({'unrelated': {'never': ['build']}}, 'issue_label is missing'),
                           ({'unrelated': {'issue_label': 'x', 'known': ['test']}}, 'unknown key'),
-                          ({'unrelated': {'issue_label': 'x', 'paths': {'test': []}}}, 'fast.unrelated.paths'),
-                          ({'unrelated': {'issue_label': 'x', 'paths': {'test': ['src**']}}}, 'whole segment'),
-                          ({'unrelated': {'issue_label': 'x', 'paths': {'test': ['src/']}}}, 'empty, . or .. segment'),
-                          ({'unrelated': {'issue_label': 'x', 'shared': '.github/**'}}, 'shared must be'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': [], 'paths': {'test': []}}}, 'fast.unrelated.paths'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': [], 'paths': {'test': ['src**']}}}, 'whole segment'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': [], 'paths': {'test': ['src/']}}}, 'empty, . or .. segment'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': 'ci/**'}}, 'shared must be'),
+                          ({'unrelated': {'issue_label': 'x', 'paths': {'test': ['src/**']}}}, 'shared is missing'),
                           ({'unrelated': {'issue_label': 'x', 'never': ['biuld']}}, 'not one of required_checks'),
                           ({'ready': 'open', 'unrelated': {'issue_label': 'x'}}, 'no authors')):
             with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, says):
                 config.parse(json.dumps({**FAST_RAW, 'fast': bad}))
         with self.assertRaisesRegex(config.ConfigError, 'maps head_check'):
-            config.parse(json.dumps({**CFG_RAW, 'fast': {'unrelated': {'issue_label': 'x',
+            config.parse(json.dumps({**CFG_RAW, 'fast': {'unrelated': {'issue_label': 'x', 'shared': [],
                                                                      'paths': {'review-check': ['docs/**']}}}}))
 
 

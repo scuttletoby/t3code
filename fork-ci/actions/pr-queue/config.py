@@ -96,7 +96,7 @@ class Unrelated:
     """fast.unrelated: the evidence that a red required check was not caused by the pull request (fast_lane.py)."""
     issue_label: str
     paths: dict = None            # {check: (glob, ...)}
-    shared: tuple = ('.github/**',)   # a change to any of these can break every check: no `paths` evidence then
+    shared: tuple = ()            # a change to any of these can break every check: no `paths` evidence then
     base_red: bool = False
     never: frozenset = frozenset()
 
@@ -144,6 +144,9 @@ def _fast(v):
                 bad.append('fast.unrelated.never must be a list of distinct check names')
             if 'shared' in u and not _names(u['shared']):
                 bad.append('fast.unrelated.shared must be a list of distinct globs')
+            if u.get('paths') and 'shared' not in u:   # the project says what can break every check (its workflows)
+                bad.append('fast.unrelated.shared is missing: with paths, the globs a change to which can break every '
+                           'check (the workflow files at least; [] only when nothing can)')
             if 'base_red' in u and not isinstance(u['base_red'], bool):
                 bad.append('fast.unrelated.base_red must be true or false')
             paths = u.get('paths', {})
@@ -167,7 +170,7 @@ def _fast_rules(v):
     u = v.get('unrelated')
     if u is not None:
         u = Unrelated(issue_label=u['issue_label'], paths={k: tuple(g) for k, g in u.get('paths', {}).items()},
-                      shared=tuple(u.get('shared', ('.github/**',))),
+                      shared=tuple(u.get('shared', ())),
                       base_red=u.get('base_red', False), never=frozenset(u.get('never', ())))
     return FastRules(ready=v.get('ready', 'auto-merge'), hold_labels=tuple(v.get('hold_labels', ())),
                      authors=tuple(v.get('authors', ())), unrelated=u)

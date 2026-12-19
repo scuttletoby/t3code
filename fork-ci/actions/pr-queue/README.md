@@ -1408,8 +1408,9 @@ The evidence, each enough on its own; anything unsure (a read that failed, a fil
 counts as caused by the change:
 
 - `paths`: the check tests only these paths (the same globs as "Review rules"), and the pull request changes none of
-  them and none of the `shared` paths (default `[".github/**"]`: a workflow change can break any check). Both names
-  of a renamed file count;
+  them and none of the `shared` paths. `shared` is required with `paths`: the globs a change to which can break
+  every check, the workflow files at least (`[".github/**"]`), plus build files every check uses. Both names of a
+  renamed file count;
 - `base_red`: on the newest base commit (at most 5 back) that has a run of the check from the same workflow as the
   red one, that run failed too. Only check runs count (anyone with write access can post a commit status), and a run
   still going there decides nothing.
