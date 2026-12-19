@@ -54,6 +54,7 @@ import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
+import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as SteerIn from "./steerIn.ts";
 import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
@@ -119,6 +120,9 @@ export const layerRuntimeServices = Layer.mergeAll(
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   FleetUsage.layer,
+  // fork.ownerRead / fork.ownerAct: each owner view's route layer registers its read and act here,
+  // so /ws answers them with the same stores and locks (fork issue 2269).
+  OwnerViews.layer,
   // model-guard leaves the routes this marker names to this server (modelPolicyRoutesMarker.ts).
   ModelPolicyRoutesMarker.layer,
   // An orchestrator turn that names no effort: one notice in its thread (fork issue 876).

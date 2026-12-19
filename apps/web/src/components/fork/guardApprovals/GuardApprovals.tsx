@@ -5,6 +5,7 @@
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
+  type EnvironmentId,
   type GuardApproval,
   type GuardApprovalDecision,
   type GuardApprovals as GuardApprovalsRead,
@@ -15,7 +16,7 @@ import { ShieldAlertIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
-import { usePrimaryEnvironmentId } from "~/state/environments";
+import { useEnvironments } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { decideGuardApproval, readGuardApprovals } from "./guardApprovalsApi";
@@ -29,9 +30,11 @@ import {
 /** How often the list is read again while it shows. */
 const READ_EVERY_MS = 30_000;
 
-/** A request, and what a tap here did with it (kept after the server stops listing it). */
+/** A request, and what a tap here did with it (kept after its machine stops listing it). */
 export interface GuardApprovalRow {
   readonly approval: GuardApproval;
+  /** The machine that keeps it: a tap is sent there. */
+  readonly environmentId: EnvironmentId;
   readonly result: {
     readonly decision: GuardApprovalDecision;
     readonly text: string;
@@ -39,48 +42,68 @@ export interface GuardApprovalRow {
   } | null;
 }
 
+/** A row's key: request ids are only unique on their own machine. */
+export const guardApprovalRowKey = (row: Pick<GuardApprovalRow, "approval" | "environmentId">) =>
+  `${row.environmentId}\u0000${row.approval.id}`;
+
 export interface GuardApprovalsState {
   readonly rows: ReadonlyArray<GuardApprovalRow>;
   readonly problem: string | null;
+  /** Rows a tap is being sent for, by `guardApprovalRowKey`. */
   readonly pressing: ReadonlySet<string>;
-  readonly decide: (approval: GuardApproval, decision: GuardApprovalDecision) => Promise<void>;
+  readonly decide: (
+    row: Pick<GuardApprovalRow, "approval" | "environmentId">,
+    decision: GuardApprovalDecision,
+  ) => Promise<void>;
   readonly refresh: () => void;
 }
 
-/** The primary machine's pending requests, read now and every 30 s while `enabled`. */
-export function useGuardApprovals(enabled = true): GuardApprovalsState {
-  const primaryId = usePrimaryEnvironmentId();
-  const [read, setRead] = useState<GuardApprovalsRead | null | undefined>(undefined);
+type MachineRead = GuardApprovalsRead | "not_run" | null;
+
+/**
+ * The pending requests of each machine in `environmentIds` (fork issue 2269: every connected one,
+ * each over its own RPC), read now and every 30 s while any is given. A machine that keeps none
+ * shows nothing; one not read says so.
+ */
+export function useGuardApprovals(
+  environmentIds: ReadonlyArray<EnvironmentId>,
+): GuardApprovalsState {
+  const { environments } = useEnvironments();
+  const [reads, setReads] = useState<ReadonlyMap<EnvironmentId, MachineRead>>(() => new Map());
   const [decided, setDecided] = useState<ReadonlyMap<string, GuardApprovalRow>>(() => new Map());
   const [pressing, setPressing] = useState<ReadonlySet<string>>(() => new Set());
-  const reads = useRef<AbortController | null>(null);
+  const controller = useRef<AbortController | null>(null);
+  const machines = environmentIds.join("\u0000");
 
-  const readOnce = () => {
-    const signal = reads.current?.signal;
+  const readOnce = (only?: EnvironmentId) => {
+    const signal = controller.current?.signal;
     if (signal === undefined || signal.aborted) return;
-    void readGuardApprovals({ signal }).then((answer) => {
-      if (!signal.aborted) setRead(answer);
-    });
+    for (const environmentId of only === undefined ? environmentIds : [only]) {
+      void readGuardApprovals(environmentId, { signal }).then((answer) => {
+        if (!signal.aborted) setReads((current) => new Map(current).set(environmentId, answer));
+      });
+    }
   };
-  const readNow = useEffectEvent(readOnce);
+  const readNow = useEffectEvent(() => readOnce());
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's pending guard approvals when shown and every 30 s while shown
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads each machine's pending guard approvals when shown and every 30 s while shown
   useEffect(() => {
-    if (!enabled || primaryId === null) return;
-    const controller = new AbortController();
-    reads.current = controller;
+    if (machines === "") return;
+    const reading = new AbortController();
+    controller.current = reading;
     readNow();
     const timer = window.setInterval(readNow, READ_EVERY_MS);
     return () => {
-      controller.abort();
-      reads.current = null;
+      reading.abort();
+      controller.current = null;
       window.clearInterval(timer);
     };
-  }, [enabled, primaryId]);
+  }, [machines]);
 
-  const decide = async (approval: GuardApproval, decision: GuardApprovalDecision) => {
-    setPressing((current) => new Set(current).add(approval.id));
-    const result = await decideGuardApproval(approval, decision).then(
+  const decide: GuardApprovalsState["decide"] = async ({ approval, environmentId }, decision) => {
+    const key = guardApprovalRowKey({ approval, environmentId });
+    setPressing((current) => new Set(current).add(key));
+    const result = await decideGuardApproval(environmentId, approval, decision).then(
       decideAnswerText,
       (error) => ({
         text: `Not sent: ${error instanceof Error ? error.message : String(error)}`,
@@ -88,37 +111,62 @@ export function useGuardApprovals(enabled = true): GuardApprovalsState {
       }),
     );
     setDecided((current) =>
-      new Map(current).set(approval.id, { approval, result: { decision, ...result } }),
+      new Map(current).set(key, { approval, environmentId, result: { decision, ...result } }),
     );
     setPressing((current) => {
       const next = new Set(current);
-      next.delete(approval.id);
+      next.delete(key);
       return next;
     });
-    readOnce();
+    readOnce(environmentId);
   };
 
-  const pending = read?.state === "read" ? read.approvals : [];
+  const labelOf = (environmentId: EnvironmentId) =>
+    environments.find((environment) => environment.environmentId === environmentId)?.label ??
+    "a machine";
+  const pending: GuardApprovalRow[] = [];
+  const problems: string[] = [];
+  for (const environmentId of environmentIds) {
+    const read = reads.get(environmentId);
+    if (read === "not_run") continue;
+    if (read?.state === "read") {
+      for (const approval of read.approvals)
+        pending.push({ approval, environmentId, result: null });
+    }
+    const problem = guardApprovalsProblem(read);
+    if (problem !== null) {
+      problems.push(environmentIds.length > 1 ? `${labelOf(environmentId)}: ${problem}` : problem);
+    }
+  }
+  const pendingKeys = new Set(pending.map(guardApprovalRowKey));
   const rows: ReadonlyArray<GuardApprovalRow> = [
-    ...pending.map((approval) => decided.get(approval.id) ?? { approval, result: null }),
+    ...pending.map((row) => decided.get(guardApprovalRowKey(row)) ?? row),
     ...Array.from(decided.values()).filter(
-      (row) => !pending.some((approval) => approval.id === row.approval.id),
+      (row) =>
+        environmentIds.includes(row.environmentId) && !pendingKeys.has(guardApprovalRowKey(row)),
     ),
   ];
-  return { rows, problem: guardApprovalsProblem(read), pressing, decide, refresh: readOnce };
+  return {
+    rows,
+    problem: problems.length === 0 ? null : problems.join("\n"),
+    pressing,
+    decide,
+    refresh: () => readOnce(),
+  };
 }
 
 function ThreadLink({
+  environmentId,
   threadId,
   title,
 }: {
+  readonly environmentId: EnvironmentId;
   readonly threadId: string | null;
   readonly title: string | null;
 }) {
   const navigate = useNavigate();
-  const primaryId = usePrimaryEnvironmentId();
   if (threadId === null) return <span>none (not a T3 thread)</span>;
-  if (primaryId === null || title === null) {
+  if (title === null) {
     return <span className="font-mono">{`${threadId} (gone or not here)`}</span>;
   }
   return (
@@ -128,10 +176,7 @@ function ThreadLink({
       onClick={() =>
         void navigate({
           to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams({
-            environmentId: primaryId,
-            threadId: ThreadId.make(threadId),
-          }),
+          params: buildThreadRouteParams({ environmentId, threadId: ThreadId.make(threadId) }),
         })
       }
     >
@@ -212,12 +257,21 @@ export function GuardApprovalCard({
         </p>
       )}
       <p className="text-xs text-muted-foreground">
-        Thread <ThreadLink threadId={approval.threadId} title={approval.threadTitle} />
+        Thread{" "}
+        <ThreadLink
+          environmentId={row.environmentId}
+          threadId={approval.threadId}
+          title={approval.threadTitle}
+        />
         {approval.topThreadId === null || approval.topThreadId === approval.threadId ? null : (
           <>
             {" "}
             · top thread{" "}
-            <ThreadLink threadId={approval.topThreadId} title={approval.topThreadTitle} />
+            <ThreadLink
+              environmentId={row.environmentId}
+              threadId={approval.topThreadId}
+              title={approval.topThreadTitle}
+            />
           </>
         )}
       </p>
@@ -226,7 +280,7 @@ export function GuardApprovalCard({
           <Button
             size="sm"
             disabled={pressing || !whole}
-            onClick={() => void decide(approval, "approve")}
+            onClick={() => void decide(row, "approve")}
           >
             Approve once
           </Button>
@@ -234,7 +288,7 @@ export function GuardApprovalCard({
             size="sm"
             variant="outline"
             disabled={pressing}
-            onClick={() => void decide(approval, "decline")}
+            onClick={() => void decide(row, "decline")}
           >
             Decline
           </Button>
@@ -249,7 +303,7 @@ export function GuardApprovalCard({
               size="sm"
               variant="outline"
               disabled={pressing}
-              onClick={() => void decide(approval, result.decision)}
+              onClick={() => void decide(row, result.decision)}
             >
               Try again
             </Button>
@@ -271,17 +325,18 @@ export function GuardApprovalsSection({ approvals }: { readonly approvals: Guard
           Commands a guard refused: approve once or decline
         </h2>
       ) : null}
-      <p className="px-3 text-xs text-muted-foreground">
-        Approvals from other machines show on that machine&apos;s T3 page.
-      </p>
       {rows.map((row) => (
         <div
-          key={row.approval.id}
+          key={guardApprovalRowKey(row)}
           className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
         >
           <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
           <div className="min-w-0 flex-1">
-            <GuardApprovalCard row={row} pressing={pressing.has(row.approval.id)} decide={decide} />
+            <GuardApprovalCard
+              row={row}
+              pressing={pressing.has(guardApprovalRowKey(row))}
+              decide={decide}
+            />
           </div>
         </div>
       ))}

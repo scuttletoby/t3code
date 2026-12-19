@@ -29,6 +29,7 @@ import {
   sweepGuardApprovals,
 } from "./guardApprovals.ts";
 import { type GuardApprovalsStore, makeGuardApprovalsStore } from "./guardApprovalsStore.ts";
+import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
 
 const noStore = { headers: { "cache-control": "no-store" } };
 const decodeDecideBody = Schema.decodeUnknownOption(GuardApprovalDecideInput);
@@ -78,6 +79,24 @@ const handleList = Effect.fn("fork.guardApprovals.list.route")(function* (
   return HttpServerResponse.jsonUnsafe(answer, noStore);
 });
 
+/** A person's tap, logged when it decided (or found decided) the request. */
+const decide = Effect.fn("fork.guardApprovals.decide")(function* (
+  store: GuardApprovalsStore,
+  world: GuardApprovalsWorld,
+  input: GuardApprovalDecideInput,
+) {
+  const answer = yield* decideGuardApproval(store, world, input, yield* Clock.currentTimeMillis);
+  if (answer.state === "decided" || answer.state === "already") {
+    yield* Effect.logInfo("guard approval decided", {
+      id: input.id,
+      state: answer.state,
+      decision: answer.decision,
+      wake: answer.wake.type,
+    });
+  }
+  return answer;
+});
+
 const handleDecide = Effect.fn("fork.guardApprovals.decide.route")(function* (
   auth: Auth,
   store: GuardApprovalsStore,
@@ -88,21 +107,7 @@ const handleDecide = Effect.fn("fork.guardApprovals.decide.route")(function* (
   const request = yield* HttpServerRequest.HttpServerRequest;
   const body = decodeDecideBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
-  const answer = yield* decideGuardApproval(
-    store,
-    world,
-    body.value,
-    yield* Clock.currentTimeMillis,
-  );
-  if (answer.state === "decided" || answer.state === "already") {
-    yield* Effect.logInfo("guard approval decided", {
-      id: body.value.id,
-      state: answer.state,
-      decision: answer.decision,
-      wake: answer.wake.type,
-    });
-  }
-  return HttpServerResponse.jsonUnsafe(answer, noStore);
+  return HttpServerResponse.jsonUnsafe(yield* decide(store, world, body.value), noStore);
 });
 
 /**
@@ -140,6 +145,14 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
       ),
     );
   }
+  // The same list and tap for fork.ownerRead / fork.ownerAct (fork issue 2269), with this store
+  // and the filler's wake.
+  yield* OwnerViews.register({
+    guardApprovals: Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      listGuardApprovals(store, world, now),
+    ),
+    guardDecide: (decided) => decide(store, world, decided),
+  });
   return Layer.mergeAll(
     HttpRouter.add("GET", GUARD_APPROVALS_PATH, handleList(input.auth, store, world)),
     HttpRouter.add("POST", GUARD_APPROVAL_DECIDE_PATH, handleDecide(input.auth, store, world)),

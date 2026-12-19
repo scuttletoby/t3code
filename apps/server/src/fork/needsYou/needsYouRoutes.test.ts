@@ -1,6 +1,7 @@
 // The needs-you step routes in a real router and HTTP server, with a fake auth, store and threads:
 // who may list and press Done, what a bad request gets, that an unreadable file is never listed as
-// empty, and that Done settles a step once.
+// empty, that Done settles a step once, and that `fork.ownerRead` / `fork.ownerAct` (fork issue 2269)
+// read and press the same store.
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
@@ -23,7 +24,8 @@ import {
 } from "effect/http";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
-import { handleDone, handleList } from "./needsYouRoutes.ts";
+import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
+import { handleDone, handleList, listSteps, markDone } from "./needsYouRoutes.ts";
 import type { NeedsYouStore, StepsRead } from "./needsYouStore.ts";
 import type { StepRecord } from "./needsYouSteps.ts";
 
@@ -86,7 +88,11 @@ const serve = (initial: StepsRead) =>
         Layer.provideMerge(NodeHttpServer.layerTest),
       ),
     );
-    return { client: Context.get(services, HttpClient.HttpClient), records: () => current };
+    return {
+      client: Context.get(services, HttpClient.HttpClient),
+      records: () => current,
+      store,
+    };
   });
 
 describe("needs-you step routes (#808 row 7)", () => {
@@ -181,5 +187,41 @@ describe("needs-you step routes (#808 row 7)", () => {
       const after = records();
       expect(after.ok && after.records.map((r) => r.state)).toEqual(["done"]);
     }),
+  );
+
+  it.effect("over the RPC: the same steps, one Done for both ways, a press again already", () =>
+    Effect.gen(function* () {
+      const { client, store } = yield* serve({
+        ok: true,
+        records: [step("s1", "thread:a", 1), step("s2", "thread:a", 2)],
+      });
+      // As the layer registers them: the route's own store.
+      yield* OwnerViews.register({
+        steps: listSteps(store, threads),
+        stepDone: (id) => markDone(store, id),
+      });
+      const read = yield* OwnerViews.read({ view: "steps" });
+      expect(read.view === "steps" && read.steps.state === "read" && read.steps.steps.length).toBe(
+        2,
+      );
+      expect(yield* OwnerViews.act({ act: "stepDone", id: "s1" })).toEqual({
+        act: "stepDone",
+        answer: { state: "done" },
+      });
+      // A second press, from another device over HTTP, finds it settled.
+      const again = yield* client.execute(
+        HttpClientRequest.post(NEEDS_YOU_STEP_DONE_PATH).pipe(
+          HttpClientRequest.setHeaders(OPERATE),
+          HttpClientRequest.bodyJsonUnsafe({ id: "s1" }),
+        ),
+      );
+      expect(yield* again.json).toEqual({ state: "already" });
+      const after = yield* OwnerViews.read({ view: "steps" });
+      expect(
+        after.view === "steps" &&
+          after.steps.state === "read" &&
+          after.steps.steps.map((s) => s.id),
+      ).toEqual(["s2"]);
+    }).pipe(Effect.provide(OwnerViews.layer)),
   );
 });

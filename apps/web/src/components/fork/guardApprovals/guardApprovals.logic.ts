@@ -16,7 +16,8 @@ export function approvalsForThread(
 /** What a read shows besides the rows; `null` when nothing is wrong. */
 export function guardApprovalsProblem(read: GuardApprovals | null | undefined): string | null {
   if (read === undefined) return null;
-  if (read === null) return "The guard approvals could not be read from this app's server.";
+  if (read === null)
+    return "The guard approvals could not be read (the machine is offline, or runs an older T3).";
   if (read.state === "unreadable")
     return `The guard approvals folder cannot be read: ${read.issue}`;
   const notes = [

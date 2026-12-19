@@ -1,7 +1,7 @@
 /**
  * Fork (issue 808): a role thread's open kept questions as answer cards in the composer's banners
  * (through the prompt mirror's hook, which ChatView already shows), read on each thread change and
- * polled. Primary environment only; a failed read keeps the cards of the last one (with the text
+ * polled, from the thread's own machine (fork issue 2269); a failed read keeps the cards of the last one (with the text
  * typed in them), or shows none when there was none.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
@@ -44,7 +44,7 @@ export function useRoleQuestionItems(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const readOnce = async () => {
       const result = await readRoleQuestions({ environmentId, threadId }, controller.signal);
-      if (controller.signal.aborted || result.type === "elsewhere") return;
+      if (controller.signal.aborted) return;
       if (result.type === "read") setRead({ key, cards: result.questions });
       timer = setTimeout(() => void readOnce(), ROLE_QUESTIONS_POLL_MS);
     };
@@ -55,7 +55,7 @@ export function useRoleQuestionItems(
     };
   }, [key, environmentId, threadId, changed]);
 
-  if (key === null) return NONE;
+  if (key === null || environmentId === null) return NONE;
   const overHere = over.filter((each) => each.key === key);
   const open = read?.key === key ? read.cards : [];
   const shown = [
@@ -74,6 +74,7 @@ export function useRoleQuestionItems(
     description:
       "It carries on without waiting. Your answer reaches this thread as a message once it is free.",
     children: createElement(RoleQuestionAnswerCard, {
+      environmentId,
       card,
       over: overHere.find((each) => each.card.id === card.id)?.why ?? null,
       onOver,
