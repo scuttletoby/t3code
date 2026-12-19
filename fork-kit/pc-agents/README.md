@@ -13,7 +13,7 @@ so the agent cannot undo it. The same kit sets up a plain Linux box too (the mac
 | No way out of the user  | one login user (`agent`), in no group but its own, no sudo rule, login shell `/usr/sbin/nologin`; the distro's default user is `root`, not `agent`; cron, at, ssh and the agent's systemd user manager (`user@<uid>.service`) masked, so no login, linger or user unit of the agent runs anything outside T3's unit                                |
 | A sandboxed unit        | `t3code-agents.service` (system unit, `User=agent`): `ProtectSystem=strict`, only `/home/agent` writable, no `AF_VSOCK` (Hyper-V sockets to Windows), io_uring off, no namespaces, `PrivateDevices`, `MemoryMax`, `CPUQuota`                                                                                                                       |
 | No LAN, no Windows host | twice, nftables for the agent's uid and the unit's `IPAddressDeny=`: private, link-local, CGNAT and multicast ranges blocked but for `allow` and the linking `peers`, so the private addresses of the Windows host, the home network and the tailnet are out of reach; public addresses go through (the home's own public address too: see Limits) |
-| Localhost only for T3   | the unit's `SocketBindDeny=any` with `SocketBindAllow=` T3's port and `devPorts`, and nftables dropping the agent's other localhost traffic: the agent listens on, and reaches on `localhost`, only T3's port and `devPorts`, so servers of other distros on `localhost` are out of reach                                                          |
+| Own localhost           | the unit (and `pc-agents as-agent`) runs in a network namespace of its own (`NetworkNamespacePath=/run/netns/pc-agents`), linked to the host by a veth pair: the agent's `localhost` is its own, any port (builds, test servers), so servers of other distros and of the host on `localhost` are out of reach; only T3's port is forwarded in      |
 | Locked T3 settings      | `/etc/t3code/policy.json` (managed policy): linked environments on, updates off (`limits.updates`), Connect, webhook tasks and browser cookie import off, `maxRuntimeMode` and your `lockedSettings` locked; T3 itself is root's (under `/opt/pc-agents/t3`)                                                                                       |
 | Checked, not trusted    | `pc-agents check` runs before every start of T3 (the unit refuses to start on a failed wall) and every 2 minutes (a failed wall stops T3; a check that cannot run or crashes stops it too)                                                                                                                                                         |
 
@@ -39,8 +39,11 @@ and its `platform` wall fails when that is not the machine file's `platform`) pl
 - GPU access is what the machine file's `gpu` says (`check` names it, on or off), T3's unit says the same, and the
   running T3 sees no GPU device node the setting does not give; on a plain box with `gpu` on and no NVIDIA driver
   loaded, `check` only notes it (T3 still runs; see "GPU access");
-- the loaded firewall table is the one from the kit's `firewall.nft`: `pc-agents load-firewall` saves the file's hash
+- the loaded firewall tables (`inet pc_agents`, `ip pc_agents_nat`) are the ones from the kit's `firewall.nft`: `pc-agents load-firewall` saves the file's hash
   and what the kernel then lists, and any later change, or an older file left loaded, differs;
+- T3 runs in the agent's own network namespace (`/run/netns/pc-agents`, a namespace that is not the host's), which
+  `pc-agents load-firewall` makes with its veth link (`pca-host` 169.254.211.1, `pca-agent` 169.254.211.2) and the
+  host's IPv4 forwarding; a T3 left in another namespace (the host's, after an upgrade, or an old one) fails it;
 - the default gateway (the Windows host, or a plain box's router) is in a blocked range, and no `allow` or `peers` entry lets it through;
 - no T3 runs that started before setup's last change: while setup's marker `/etc/pc-agents/restart-pending` is there
   (see "Runs again" below), a T3 process started before the time in it fails this wall, and so does a marker or a
@@ -77,28 +80,28 @@ The kit reads the `pc-agents` section of the machine file `/etc/fork-kit/machine
 }
 ```
 
-| Key                      | What                                                                                                                                                                                                                                                          |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `organization`           | the name the managed policy shows in T3's settings                                                                                                                                                                                                            |
-| `t3Version`              | the exact T3 version (the linking T3's), 0.1.7 or newer (see below); its release files, as `scripts/install.sh`'s                                                                                                                                             |
-| `t3ReleaseBaseUrl`       | where that version's release files are (`T3CODE_RELEASE_BASE_URL` of `scripts/install.sh`)                                                                                                                                                                    |
-| `port`                   | T3's port (`T3CODE_PORT`); the Tailscale ACL opens it to the linking T3 only                                                                                                                                                                                  |
-| `agentUid`               | the `agent` user's uid (default 1100; not 1000, the first user of every other distro, see Limits)                                                                                                                                                             |
-| `maxRuntimeMode`         | the highest runtime mode T3 allows (`full-access` for a linked PC)                                                                                                                                                                                            |
-| `lockedSettings`         | more T3 settings to lock, `{path: value}`, only ones `t3Version` knows (`agentSlots.…`: a fork build), see below                                                                                                                                              |
-| `memoryMax`, `cpuQuota`  | the unit's `MemoryMax` and `CPUQuota`                                                                                                                                                                                                                         |
-| `nameservers`            | 1 to 3 public DNS servers for `/etc/resolv.conf` (WSL's own one is on the blocked Windows host)                                                                                                                                                               |
-| `allow`                  | optional: private networks the agent may still reach (CIDR list); empty by default; never the Windows host                                                                                                                                                    |
-| `devPorts`               | optional: the TCP ports the agent's dev servers may listen on and be reached on, `LOW-HIGH` (default `4100-4199`)                                                                                                                                             |
-| `peers`                  | the linking T3's Tailscale address(es) (CIDR list, 1 to 16): the only private addresses the unit talks to                                                                                                                                                     |
-| `tailscaleTag`           | the tag this PC's Tailscale node gets (`tag:name`)                                                                                                                                                                                                            |
-| `autoUpdate`             | optional: `{"enabled": true, "follow": "OWNER/NAME"}` installs that fork's new releases by itself (see "Automatic updates"); off by default                                                                                                                   |
-| `gpu`                    | optional: `true` lets the agents use the PC's GPU (CUDA): `/dev/dxg` and, read-only, `/usr/lib/wsl/lib` and `/usr/lib/wsl/drivers`; on a plain Linux box NVIDIA's device nodes (see "GPU access"); off by default                                             |
-| `platform`               | optional: `wsl2` (the default, so a machine file from before the key reads as before) or `linux` (a plain Linux box, see below)                                                                                                                               |
-| `sudoHelpers`            | optional: up to 8 commands the agent may run through sudo, as the sudo rule names them (see "Plain Linux box"); none by default                                                                                                                               |
-| `agentUser`, `agentHome` | optional: the agent user's name and home (default `agent` and `/home/agent`; the home is `/home/NAME`), to adopt a user the box already has (see "Adopting an existing user")                                                                                 |
-| `sudoRules`              | optional: up to 16 more sudoers lines that may name the agent, each word for word as the file has it (see "Adopting an existing user"); none by default                                                                                                       |
-| `keepUserManager`        | optional, `linux` only: `true` leaves the agent's systemd user manager unmasked, so its linger and rootless Docker keep working; the agent can then run code outside the unit, and no sudo rule may name it (see "Adopting an existing user"); off by default |
+| Key                      | What                                                                                                                                                                                                                                                                                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `organization`           | the name the managed policy shows in T3's settings                                                                                                                                                                                                                                                        |
+| `t3Version`              | the exact T3 version (the linking T3's), 0.1.7 or newer (see below); its release files, as `scripts/install.sh`'s                                                                                                                                                                                         |
+| `t3ReleaseBaseUrl`       | where that version's release files are (`T3CODE_RELEASE_BASE_URL` of `scripts/install.sh`)                                                                                                                                                                                                                |
+| `port`                   | T3's port (`T3CODE_PORT`); the Tailscale ACL opens it to the linking T3 only                                                                                                                                                                                                                              |
+| `agentUid`               | the `agent` user's uid (default 1100; not 1000, the first user of every other distro, see Limits)                                                                                                                                                                                                         |
+| `maxRuntimeMode`         | the highest runtime mode T3 allows (`full-access` for a linked PC)                                                                                                                                                                                                                                        |
+| `lockedSettings`         | more T3 settings to lock, `{path: value}`, only ones `t3Version` knows (`agentSlots.…`: a fork build), see below                                                                                                                                                                                          |
+| `memoryMax`, `cpuQuota`  | the unit's `MemoryMax` and `CPUQuota`                                                                                                                                                                                                                                                                     |
+| `nameservers`            | 1 to 3 public DNS servers for `/etc/resolv.conf` (WSL's own one is on the blocked Windows host)                                                                                                                                                                                                           |
+| `allow`                  | optional: private networks the agent may still reach (CIDR list); empty by default; never the Windows host                                                                                                                                                                                                |
+| `devPorts`               | optional, `keepUserManager` only: the TCP ports the agent's own servers outside T3's unit (its user units, rootless Docker's published ports) serve on, `LOW-HIGH` (default `4100-4199`); T3 reaches them at `169.254.211.1` (the host's end of the link). Inside T3's unit every port is the agent's own |
+| `peers`                  | the linking T3's Tailscale address(es) (CIDR list, 1 to 16): the only private addresses the unit talks to                                                                                                                                                                                                 |
+| `tailscaleTag`           | the tag this PC's Tailscale node gets (`tag:name`)                                                                                                                                                                                                                                                        |
+| `autoUpdate`             | optional: `{"enabled": true, "follow": "OWNER/NAME"}` installs that fork's new releases by itself (see "Automatic updates"); off by default                                                                                                                                                               |
+| `gpu`                    | optional: `true` lets the agents use the PC's GPU (CUDA): `/dev/dxg` and, read-only, `/usr/lib/wsl/lib` and `/usr/lib/wsl/drivers`; on a plain Linux box NVIDIA's device nodes (see "GPU access"); off by default                                                                                         |
+| `platform`               | optional: `wsl2` (the default, so a machine file from before the key reads as before) or `linux` (a plain Linux box, see below)                                                                                                                                                                           |
+| `sudoHelpers`            | optional: up to 8 commands the agent may run through sudo, as the sudo rule names them (see "Plain Linux box"); none by default                                                                                                                                                                           |
+| `agentUser`, `agentHome` | optional: the agent user's name and home (default `agent` and `/home/agent`; the home is `/home/NAME`), to adopt a user the box already has (see "Adopting an existing user")                                                                                                                             |
+| `sudoRules`              | optional: up to 16 more sudoers lines that may name the agent, each word for word as the file has it (see "Adopting an existing user"); none by default                                                                                                                                                   |
+| `keepUserManager`        | optional, `linux` only: `true` leaves the agent's systemd user manager unmasked, so its linger and rootless Docker keep working; the agent can then run code outside the unit, and no sudo rule may name it (see "Adopting an existing user"); off by default                                             |
 
 `t3Version` must be 0.1.7 or newer: older releases have no managed policy, so they would run with none of the kit's
 locks and with updates on. A 0.1.7 pre-release counts as older (some 0.1.7 nightlies were built before the policy),
@@ -161,9 +164,9 @@ Commands are for Windows PowerShell unless a step says otherwise. `<distro>` is 
    `wsl -d <distro> -u root -- /opt/pc-agents/current/sbin/pc-agents as-agent -- sh -c '<the install command from Claude Code's docs>'`,
    then the same with `-- claude`; open the link it prints in your browser. The kit runs the command through `env`
    with the agent's `PATH` (`/home/agent/.local/bin` first), so a bare `claude` is found there, and with only
-   `HOME`, `T3CODE_HOME`, `PATH` and `SHELL` set. Codex: its browser login waits on `localhost` port 1455, outside
-   `devPorts`, so the walls refuse it: use its device-code login instead, the same with `-- codex login --device-auth`
-   (`codex login --help` names it).
+   `HOME`, `T3CODE_HOME`, `PATH` and `SHELL` set. Codex: its browser login waits on `localhost` port 1455 in the
+   agent's own network namespace, which your browser cannot reach: use its device-code login instead, the same with
+   `-- codex login --device-auth` (`codex login --help` names it).
    If Claude says its managed settings failed to load, do not continue without them: no guard hook would run in any
    session. Leave it and run `pc-agents check`; the `managed-settings` line names the cause. `EACCES` on `/mnt/c` means
    the unit is from a kit before #1771: run step 3 with a newer `<sha>`. A file under `/etc/claude-code` the agent
@@ -462,7 +465,7 @@ and only on the owner's word:
   box and by the agent firewall (it matches the uid); the unit's other walls (`NoNewPrivileges`, hidden paths,
   `MemoryMax`, `CPUQuota`, `IPAddressAllow`) do not hold. The agent firewall stops only new outgoing connections
   (it lets established ones through), so a listener the agent opens there (a user unit, a published Docker port)
-  answers anyone who can reach the box on the LAN or the tailnet; inside the unit `SocketBindDeny` and
+  answers anyone who can reach the box on the LAN or the tailnet; inside the unit its own network namespace and
   `IPAddressAllow` stop that. So no sudo rule may name the agent with this key (setup
   refuses `sudoHelpers` and `sudoRules` with it), and the `masks` wall says so on every check. Docker restarted
   (or started after T3) makes a new socket that T3's unit sees only after T3's next restart.
@@ -494,8 +497,8 @@ The box runs T3 from its start (the unit is enabled): no logon task. Run step 2 
 machine file; T3 restarts only when something changed.
 
 **The way back** (as root): `systemctl disable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer`,
-`nft delete table inet pc_agents`, then remove the kit's files (`/etc/systemd/system/t3code-agents.service`, the two
-timers and their services, the mask `/etc/systemd/system/user@<agentUid>.service`, `/etc/ssh/sshd_config.d/pc-agents.conf`, `/etc/t3code`, `/etc/pc-agents`,
+`nft delete table inet pc_agents`, `nft delete table ip pc_agents_nat`, `ip netns delete pc-agents` (its veth pair goes with it), then remove the kit's
+files (`/etc/systemd/system/t3code-agents.service`, `pc-agents-network.service`, the two timers and their services, the mask `/etc/systemd/system/user@<agentUid>.service`, `/etc/ssh/sshd_config.d/pc-agents.conf`, `/etc/t3code`, `/etc/pc-agents`,
 `/opt/pc-agents`, `/var/lib/pc-agents`), run `systemctl daemon-reload` and `systemctl try-reload-or-restart ssh.service`,
 and `userdel -r agent` (its home and everything the agents left in it). `/etc/fork-kit/machine.json` is shared with
 the fleet's other kits: remove its `pc-agents` section, or the file if nothing else uses it.
@@ -517,7 +520,13 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   fails until setup runs again. A T3 that starts and then exits within the 15 seconds is reported (`T3 did not
   start or stay up`), and the marker stays. The record
   (`/etc/pc-agents/installed.tsv`) holds a file's old and new hash while it is replaced, so a run stopped right after
-  a write, followed by an edit of the machine file, is not mistaken for a hand edit. A new T3 version is installed by
+  a write, followed by an edit of the machine file, is not mistaken for a hand edit.
+- **The agent's network namespace:** `load-firewall` (setup, `pc-agents-network.service` before every T3 start, and
+  T3's own start) keeps what holds and fixes what is missing: a namespace that is gone (a distro restart) or not one
+  is made again, a veth pair whose agent end is gone is made again (a stale host end removed first), and addresses,
+  links, the default route and IPv4 forwarding are set (`replace`: the same every time). A new namespace marks a
+  restart pending, so a T3 still in the old one restarts; until then the `network` wall fails. Upgrading from a kit
+  without the namespace restarts T3 once (its unit changed); downgrading leaves the namespace and `pca-host` unused. A new T3 version is installed by
   root after the new firewall is loaded, so a slow or failed download never leaves the old firewall in place.
 - **Timeouts and signals:** every program setup runs has a time limit (30 minutes for T3's download, 15 for
   `apt-get`); past it the whole process group is stopped and setup says so. Run it again. Ctrl-C, `SIGTERM` or
@@ -587,16 +596,20 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
 
 - **One VM for all distros (WSL2).** WSL2 runs every distro in one VM: one kernel, one network namespace, one memory cap.
   The firewall table is therefore global and matches the agent's uid in every distro (keep `agentUid` apart from
-  the other distros' users); `localhost` is shared, so a server another distro runs on localhost is reachable on
-  T3's port or `devPorts` (the agent's other localhost traffic is dropped). **Run no localhost servers in other
-  distros** of this PC on those ports. What the agent serves on those ports is forwarded to Windows' `localhost` by
-  WSL: open it in a browser only as you would an unknown site (a page on `localhost` shares cookies with every other
-  `localhost` page, whatever the port).
+  the other distros' users), and so are the kit's veth pair and IPv4 forwarding (`ip_forward=1`: the VM then routes
+  between its interfaces for whoever sends it packets for elsewhere; on WSL2 that is only Windows itself). The
+  agent's `localhost` is its own network namespace's, so other distros' localhost servers are out of its reach, and
+  WSL forwards nothing the agent serves to Windows' `localhost` (T3's port is reached at the distro's addresses).
   Global kernel switches (user namespaces, sysctls) are left alone: the unit closes them for T3 instead. Another
   distro's root can drop or change the global nft table: the check sees it within 2 minutes and stops T3, and the
-  unit's own `IPAddressDeny=` (per cgroup, not global) holds meanwhile. Abstract unix sockets are shared by every
-  distro too (the unit cannot hide them; `RestrictAddressFamilies` keeps `AF_UNIX` for T3 itself), so a program in
-  another distro listening on one is reachable.
+  unit's own `IPAddressDeny=` (per cgroup, not global) holds meanwhile. Abstract unix sockets belong to the network
+  namespace, so the agent's are its own too.
+- **IPv4 only out of the namespace:** the agent reaches the internet over IPv4 (masqueraded as the host), so the
+  machine file needs at least one IPv4 nameserver; T3 is reached on the host's IPv4 addresses (Tailscale's too).
+  The DNAT that forwards T3's port in sits in a table of its own, `table ip pc_agents_nat`: `fib` in an `inet`
+  table needs `nft_fib_inet`, which WSL2's kernel lacks.
+  On a plain box whose forward policy drops (rootful Docker, `ufw`), add accept rules for `pca-host` both ways, or
+  the agent has no network.
 - **The policy binds an honest T3:** it is T3 that applies the locks. The kit makes sure the T3 that runs is the one
   root installed (root-owned under `/opt/pc-agents/t3`, its hash recorded and checked), not one the agent could
   change. An agent can still start its own programs (even its own copy of T3) inside the unit: those ignore the
@@ -606,14 +619,11 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   own public address: a router that loops it back (hairpin NAT) lets the agent reach its admin page, if the router
   serves it there, and every port-forwarded device of the home. Forward no ports to devices the agent must not
   reach, and keep the router's admin page off the public side.
-- **Servers in the agent's dev range only:** a test or dev server that listens on a port outside `devPorts` cannot
-  be reached over `localhost` (port 0, any free port, may be bound, but the agent cannot connect to it there).
-  Point them at `devPorts`, or widen it.
 - **Shared with root's programs in this distro:** the system D-Bus (`/run/dbus`, its own access rules decide),
   `/dev/shm` (mode 1777; others' files keep their modes), and `NETLINK_SOCK_DIAG`, which lists every distro's
   sockets (addresses and ports, not their data).
 - **DNS** goes to the public `nameservers` only. A `systemd-resolved` stub (`127.0.0.53`), which may resolve LAN
-  names through Windows, is out of reach: the agent's localhost traffic outside T3's port and `devPorts` is dropped.
+  names through Windows, is out of reach: it listens on the host's localhost, not the agent's.
 - **Terminals:** what the agent prints in a terminal can use escape codes, such as OSC 52, which some terminals turn
   into a write to the Windows clipboard. `pc-agents as-agent` runs with `--pty`, so the owner steps' output reaches
   your terminal that way too. Do not paste from the clipboard blindly after watching agent output.
@@ -660,8 +670,8 @@ python3 -I -B fork-kit/pc-agents/tests/linux.test.py
 A fake distro in a temporary folder (`PC_AGENTS_ROOT`, refused for root; `tests/fake_distro.py`), with fake
 `useradd`, `usermod`, T3's installer, `systemctl` (it keeps which units are enabled and running, their main process
 and start time, a start limit, and a T3 that dies a moment after it starts), `systemd-run` (a bare command is looked
-up in the caller's `PATH`, as the real one does), `nft` and `curl` (a release list, and T3's answer as the version its
-unit started): every file and mode, a second run changes nothing, a run
+up in the caller's `PATH`, as the real one does), `nft`, `ip` and `nsenter` (a namespace is a file; a started T3 is in
+the one there then) and `curl` (a release list, and T3's answer as the version its unit started): every file and mode, a second run changes nothing, a run
 stopped at every write finishes on the next and restarts T3, an upgrade stopped at every write fails `check` until
 setup runs again, `SIGTERM` and `SIGHUP` end the download too, each kind of foreign distro is refused, and each wall
 fails on its own when its part is taken away. `gpu`: off leaves the unit byte for byte as before the setting existed

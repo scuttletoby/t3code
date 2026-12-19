@@ -174,6 +174,54 @@ class Cache(unittest.TestCase):
             self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b'{"data":{"title":"first"}}\n', b''))
         self.assertEqual(len(self.calls()), 2)
 
+    def board(self):
+        """(real board reads, probe requests with their variables) the fake saw."""
+        calls = self.calls()
+        return ([c for c in calls if c['argv'][:1] == ['project']],
+                [json.loads(c['stdin'])['variables'] for c in calls if c['stdin'] and 'ProjectV2' in c['stdin']])
+
+    def test_board_reads_are_served_while_the_probe_sees_no_change(self):
+        argv = ['project', 'item-list', '1', '--owner', 'o', '--limit', '500', '--format', 'json']
+        self.put('project', '{"items":[1]}\n')
+        self.put('probe_items', '150')
+        first, second = self.run_gh(argv), self.run_gh(argv)
+        self.assertEqual((first.returncode, first.stdout), (0, b'{"items":[1]}\n'))
+        self.assertEqual((second.returncode, second.stdout, second.stderr), (0, first.stdout, b''))
+        real, probes = self.board()
+        self.assertEqual(len(real), 1)
+        # two pages up to the limit, fields with the first only
+        self.assertEqual([(p['first'], p['after'], p['fields']) for p in probes[:2]], [(100, None, True), (100, '99', False)])
+        self.put('probe', 't2')                                     # an item or field changed
+        self.put('project', '{"items":[2]}\n')
+        self.assertEqual(self.run_gh(argv).stdout, b'{"items":[2]}\n')
+        self.put('project', '{"items":[3]}\n')
+        self.config(project_max_age_seconds=0)                      # renames the probe cannot see: bounded by age
+        self.assertEqual(self.run_gh(argv).stdout, b'{"items":[3]}\n')
+        self.config(project_max_age_seconds=600)
+        self.put('probe_item', 'edited')                            # one item's field value changed
+        self.assertEqual(self.run_gh(argv).stdout, b'{"items":[3]}\n')
+        self.put('probe_items', '151')                              # an item was added
+        self.run_gh(argv)
+        self.put('probe_item', 'edited again')
+        self.put('probe_after', 't3')                               # changed while the real call read it: not stored
+        self.run_gh(argv)
+        self.run_gh(argv)
+        self.run_gh(argv)
+        self.assertEqual(self.results(), ['miss', 'hit', 'miss', 'miss', 'miss', 'miss', 'miss', 'miss', 'hit'])
+        fields = ['project', 'field-list', '1', '--owner', '@me']
+        self.run_gh(fields)
+        self.assertEqual({k: v for k, v in self.board()[1][-1].items() if k in ('items', 'login')}, {'items': False})
+
+    def test_a_failed_probe_or_an_unknown_shape_is_the_real_gh(self):
+        self.put('project', 'board\n')
+        self.put('probe_fail', '1')
+        for argv in (['project', 'item-list', '1', '--owner', 'o'], ['project', 'item-list', '1'],
+                     ['project', 'item-list', '1', '--owner', 'o', '--template', '{{.}}']):
+            done = self.run_gh(argv)
+            self.assertEqual((done.returncode, done.stdout), (0, b'board\n'))
+        self.assertEqual(len(self.board()[0]), 3)
+        self.assertEqual(self.results(), ['skip', 'skip', 'skip'])
+
 
 if __name__ == '__main__':
     unittest.main()

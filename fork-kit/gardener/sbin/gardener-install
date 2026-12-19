@@ -5,14 +5,16 @@
   gardener-install uninstall
   gardener-install self-check
 
-install copies bin/gardener, sbin/gardener-install, lib/gardener/, checks/, systemd/, README.md,
+install copies bin/gardener, bin/fork-align, sbin/gardener-install, lib/gardener/, checks/, systemd/, README.md,
 fork-kit/common/{machine_file,kit_install,branch_work,t3_api}.py and the merge gate's lens and review rules (fork-ci/actions/pr-queue:
 the review-tiers check imports them, into gate/) of one release into /usr/local/libexec/gardener/versions/<sha>/ (with
-MANIFEST.sha256), checks the copy, switches the link `current` to it and links /usr/local/bin/gardener and
-/usr/local/sbin/gardener-install to it. With --timer it also writes the kit's one timer: the user units
-gardener.service and gardener.timer in /etc/systemd/user/, which run `gardener run --timer` every hour for each
-user who enables the timer (the machine file's "gardener" section names the projects and their checks); --no-timer
-removes them. Installing never enables the timer for anyone. The choice is kept in /etc/gardener/config.json, so
+MANIFEST.sha256), checks the copy, switches the link `current` to it and links /usr/local/bin/gardener,
+/usr/local/bin/fork-align and /usr/local/sbin/gardener-install to it. With --timer it also writes the kit's timers:
+the user units gardener.service and gardener.timer in /etc/systemd/user/, which run `gardener run --timer` every
+hour for each user who enables the timer (the machine file's "gardener" section names the projects and their
+checks), fork-align.service and fork-align.timer there too (`fork-align tick` every 15 minutes), and the system units
+fork-align-kits.service and fork-align-kits.timer in /etc/systemd/system/ (`fork-align kits --apply`, as root, every
+hour); --no-timer removes them. Installing never enables a timer for anyone. The choice is kept in /etc/gardener/config.json, so
 a run without either option keeps it. Safe to run again, and to stop at any step; one installer at a time. The
 steps every kit shares are in fork-kit/common/kit_install.py.
 """
@@ -27,10 +29,16 @@ except ImportError as e:     # a copy without common/kit_install.py (changed or 
              'root (fork-kit/gardener/README.md, Install)')
 
 UNIT_DIR = '/etc/systemd/user'
-TIMER_UNITS = ('gardener.service', 'gardener.timer')
+SYSTEM_UNIT_DIR = '/etc/systemd/system'
+# (unit, folder): the gardener and fork-align run as a user who enables them; fork-align-kits (kit upgrades) as root
+TIMER_UNITS = (('gardener.service', UNIT_DIR), ('gardener.timer', UNIT_DIR), ('fork-align.service', UNIT_DIR),
+               ('fork-align.timer', UNIT_DIR), ('fork-align-kits.service', SYSTEM_UNIT_DIR),
+               ('fork-align-kits.timer', SYSTEM_UNIT_DIR))
 UNIT_HEADER = '# gardener kit: written by gardener-install.'
-ENABLE = 'systemctl --user daemon-reload && systemctl --user enable --now gardener.timer'
-DISABLE = 'systemctl --user disable --now gardener.timer'
+ENABLE = 'systemctl --user daemon-reload && systemctl --user enable --now gardener.timer fork-align.timer'
+ENABLE_ROOT = 'systemctl daemon-reload && systemctl enable --now fork-align-kits.timer'
+DISABLE = 'systemctl --user disable --now gardener.timer fork-align.timer'
+DISABLE_ROOT = 'systemctl disable --now fork-align-kits.timer'
 
 
 class GardenerInstaller(kit_install.Installer):
@@ -40,20 +48,21 @@ class GardenerInstaller(kit_install.Installer):
     ETC = '/etc/gardener'
     LIBEXEC = '/usr/local/libexec/gardener'
     LINKS = {'/usr/local/bin/gardener': 'bin/gardener',
+             '/usr/local/bin/fork-align': 'bin/fork-align',
              '/usr/local/sbin/gardener-install': 'sbin/gardener-install'}
-    CHECKS = ('checks/checkouts', 'checks/ci-cost', 'checks/cleaner-daily', 'checks/context-budget', 'checks/disk',
+    CHECKS = ('checks/align', 'checks/checkouts', 'checks/ci-cost', 'checks/cleaner-daily', 'checks/context-budget', 'checks/disk',
               'checks/facts', 'checks/flakes', 'checks/install-drift', 'checks/machine-tools', 'checks/queue-wait',
               'checks/reservations', 'checks/review-tiers', 'checks/tool-turns', 'checks/units', 'checks/workflows-off',
               'checks/worktrees')
     # the gate's own code, imported by review-tiers, never copied into the kit's source (GATE_SOURCE)
     GATE = ('gate/config.py', 'gate/lens.py', 'gate/review_config.py', 'gate/review_glob.py', 'gate/review_judge.py',
             'gate/review.vectors.json')
-    SOURCE_FILES = ('bin/gardener', 'sbin/gardener-install', 'README.md', 'common/machine_file.py',
-                    'common/kit_install.py', 'common/branch_work.py', 'common/t3_api.py', 'systemd/gardener.service',
-                    'systemd/gardener.timer') + CHECKS + GATE
-    EXECUTABLE = frozenset({'bin/gardener', 'sbin/gardener-install'} | set(CHECKS))
+    SOURCE_FILES = ('bin/gardener', 'bin/fork-align', 'sbin/gardener-install', 'README.md', 'common/machine_file.py',
+                    'common/kit_install.py', 'common/branch_work.py', 'common/t3_api.py') \
+        + tuple(f'systemd/{name}' for name, _ in TIMER_UNITS) + CHECKS + GATE
+    EXECUTABLE = frozenset({'bin/gardener', 'bin/fork-align', 'sbin/gardener-install'} | set(CHECKS))
     PACKAGE = 'gardener'
-    MODULES = ('__init__', 'brief', 'cli', 'config', 'contract', 'failures', 'judge', 'repairs', 'report', 'runner')
+    MODULES = ('__init__', 'align', 'brief', 'cli', 'config', 'contract', 'failures', 'judge', 'repairs', 'report', 'runner')
     HELP = ('bin/gardener', 'gardener run')
     HAS_CONFIG = True
     KIT_STEPS = ('timer-units',)
@@ -72,7 +81,7 @@ class GardenerInstaller(kit_install.Installer):
         parser.add_argument('--no-timer', dest='timer', action='store_false')
 
     def unit_paths(self):
-        return [f'{UNIT_DIR}/{name}' for name in TIMER_UNITS]
+        return [f'{folder}/{name}' for name, folder in TIMER_UNITS]
 
     def ours_unit(self, path):
         """A unit file this kit wrote (its first line says so), and no link."""
@@ -98,17 +107,21 @@ class GardenerInstaller(kit_install.Installer):
 
     def kit_step(self, step, a, plan, dest):
         # after the links: the timer is only written once the release it runs is the one in use
-        for name, path in zip(TIMER_UNITS, self.unit_paths()):
+        for (name, folder), path in zip(TIMER_UNITS, self.unit_paths()):
             if plan['timer']:
                 if os.path.lexists(self.p(path)) and not self.ours_unit(path):
                     raise self.Refused(f'{path} exists and was not written by this kit: remove it and run again, '
                                        'or run with --no-timer to leave it alone')
-                self.ensure_dir(UNIT_DIR)
+                self.ensure_dir(folder)
                 with open(os.path.join(dest, 'systemd', name), encoding='utf-8') as f:
                     if self.write_file(path, f.read()):
-                        self.say(f'wrote {path}: each user with a config runs `{ENABLE}`; the units check (failed '
-                                 'systemd units) runs daily by default, unless the machine file\'s gardener section '
-                                 'says "unitsCheck": false')
+                        if folder == SYSTEM_UNIT_DIR:
+                            self.say(f'wrote {path}: to upgrade the kits the machine file\'s "fork-align" section '
+                                     f'names, root runs `{ENABLE_ROOT}`')
+                        else:
+                            self.say(f'wrote {path}: each user with a config runs `{ENABLE}`; the units check '
+                                     '(failed systemd units) runs daily by default, unless the machine file\'s '
+                                     'gardener section says "unitsCheck": false')
         if not plan['timer']:
             self.remove_units()
 
@@ -122,7 +135,8 @@ class GardenerInstaller(kit_install.Installer):
         nobody is left with a link in timers.target.wants to a unit that is gone."""
         ours = [path for path in self.unit_paths() if self.ours_unit(path)]
         if ours:
-            self.say(f'the timer goes: each user who enabled it runs `{DISABLE}` first')
+            self.say(f'the timers go: each user who enabled them runs `{DISABLE}` first, and root '
+                     f'`{DISABLE_ROOT}`')
         for path in ours:
             os.unlink(self.p(path))
             self.say(f'removed {path}')
@@ -131,7 +145,8 @@ class GardenerInstaller(kit_install.Installer):
         self.remove_units()
 
     def installed_summary(self, plan):
-        return ', timer units written (every hour; each user enables their own)' if plan['timer'] else ', no timer'
+        return (', timer units written (gardener every hour, fork-align every 15 minutes: each user enables their '
+                'own; fork-align-kits every hour: root enables it)' if plan['timer'] else ', no timer')
 
 
 INSTALLER = GardenerInstaller()
