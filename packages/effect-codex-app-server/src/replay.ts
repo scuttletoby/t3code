@@ -250,8 +250,8 @@ function recorderThreadConfigKeys(transcript: CodexAppServerReplayTranscript): R
 }
 
 /**
- * `cwd`, `model`, host-supplied MCP servers, the T3 thread id and the guard
- * approvals folder vary per machine or run, and
+ * `cwd`, `model`, host-supplied MCP servers (machine-local URLs, short-lived
+ * authorization headers) and the T3 thread id vary per machine or run, and
  * recorder-only keys are not the client's. The config read before a thread
  * request carries the same `cwd`.
  */
@@ -286,11 +286,11 @@ function normalizeThreadRequest(frame: unknown, ignoredConfigKeys: ReadonlySet<s
       ([key]) =>
         key !== "mcp_servers" &&
         !key.startsWith("mcp_servers.") &&
-        key !== "shell_environment_policy.set.T3CODE_THREAD_ID" &&
-        key !== "shell_environment_policy.set.T3CODE_GUARD_APPROVALS_DIR",
+        key !== "shell_environment_policy.set.T3CODE_THREAD_ID",
     ),
   );
   for (const key of ignoredConfigKeys) delete owned[key];
+  delete owned["shell_environment_policy.set.T3CODE_GUARD_APPROVALS_DIR"]; // Fork (guard approvals folder varies per machine)
   return { ...record, params: { ...params, config: owned } };
 }
 
