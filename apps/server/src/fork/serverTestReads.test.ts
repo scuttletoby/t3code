@@ -57,7 +57,7 @@ describe("server test reads by path", () => {
     expect(has(`${S}/holdWork.boot.test.ts`, "file", `${S}/bin.ts`)).toBe(true);
     expect(
       has(
-        `${S}/orchestration-v2/Adapters/AcpAdapter.test.ts`,
+        `${S}/provider/acp/AcpJsonRpcConnection.test.ts`,
         "file",
         "apps/server/scripts/acp-mock-agent.ts",
       ),
