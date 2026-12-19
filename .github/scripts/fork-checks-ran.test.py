@@ -18,6 +18,8 @@ _spec.loader.exec_module(fcr)
 
 SHA, BASE = 'a' * 40, 'b' * 40
 WF = '.github/workflows/fork-checks.yml'
+OWNER, OTHER = 1001, 2002
+OWNED = {'OWNER_ID': str(OWNER), 'PR_AUTHOR_ID': str(OWNER)}
 CFG = {'workflow': WF, 'check': 'No database schema changes', 'outside_check': 'Outside pull request',
        'wait_seconds': 600, 'poll_seconds': 20}
 PR_ENV = {'EVENT_NAME': 'pull_request', 'HEAD_SHA': SHA, 'BASE_SHA': BASE, 'OUTSIDE_PR': 'false', 'PR_NUMBER': '7',
@@ -65,10 +67,12 @@ def pr(number, ref='feature', repo_id=REPO_ID):
 
 
 def wr(rid, jobs, path=WF, event='pull_request_target', status='completed', prs=(7,), head_repo='o/r', branch='feature',
-       conclusion=None):
+       conclusion=None, actor=OWNER):
     """A run of fork-checks.yml on SHA; by default one of pull request #7 (PR_ENV) from this repository's branch
-    `feature`. prs: numbers (entries from that branch) or whole entries. conclusion: the run's own."""
+    `feature`, started by the owner. prs: numbers (entries from that branch) or whole entries. conclusion: the run's
+    own."""
     return {'id': rid, 'path': path, 'event': event, 'status': status, 'conclusion': conclusion, 'jobs': jobs,
+            'actor': {'id': actor},
             'head_branch': branch,
             'pull_requests': [p if isinstance(p, dict) else pr(p, branch) for p in prs],
             'head_repository': {'full_name': head_repo, 'id': REPO_ID if head_repo == 'o/r' else OTHER_ID}}
@@ -292,6 +296,45 @@ class Check(unittest.TestCase):
             self.assertEqual(clock.slept, [], conclusion)
             self.assertIn('https://github.invalid/job/', out)
             self.assertIn('push again', out)
+
+    def test_the_owners_own_push_skipped_by_the_if_passes(self):
+        # fork-checks.yml skips by its if: on the owner's push to the owner's pull request, with no lookup that could
+        # fail; this run may still call it not light (its own lookup failed): the skip passes, not a red for good.
+        skipped = wr(1, [job(CFG['check'], 'completed', 'skipped')], conclusion='skipped')
+        code, out, clock = check(Fake([[skipped]]), **OWNED)
+        self.assertEqual(code, 0, out)
+        self.assertIn("owner's own push", out)
+        self.assertEqual(clock.slept, [])
+        for why, run, env in (
+                ('another account pushed', wr(1, skipped['jobs'], conclusion='skipped', actor=OTHER), OWNED),
+                ('a pull request of another author', skipped, {**OWNED, 'PR_AUTHOR_ID': str(OTHER)}),
+                ('no author known', skipped, {**OWNED, 'PR_AUTHOR_ID': ''}),
+                ('no owner known', skipped, {'OWNER_ID': '', 'PR_AUTHOR_ID': ''}),
+                ('the run still going', wr(1, skipped['jobs'], status='in_progress'), OWNED)):
+            with self.subTest(why):
+                code, out, _ = check(Fake([[run], [wr(1, skipped['jobs'], conclusion='skipped', actor=OTHER)]]),
+                                     cfg={**CFG, 'wait_seconds': 40}, **env)
+                self.assertEqual(code, 1, out)
+
+    def test_the_owner_skip_never_clears_a_red_or_a_failure(self):
+        # a failed check in the owner's own run still fails; an all-skipped owner run (newer) next to an older red
+        # run on the same commit: the red one decides
+        failed = wr(1, [job(CFG['check'], 'completed', 'failure')], conclusion='failure')
+        self.assertEqual(check(Fake([[failed]]), **OWNED)[0], 1)
+        skipped = wr(9, [job(CFG['check'], 'completed', 'skipped')], conclusion='skipped')
+        red = wr(3, [job(CFG['check'], 'completed', 'failure')], conclusion='failure', actor=OTHER)
+        code, out, _ = check(Fake([[skipped, red]]), **OWNED)
+        self.assertEqual(code, 1, out)
+        self.assertIn('/job/', out)
+
+    def test_a_head_run_reads_the_author_from_its_pull_request(self):
+        skipped = wr(1, [job(CFG['check'], 'completed', 'skipped')], conclusion='skipped')
+        head = {**self.HEAD_ENV, 'OWNER_ID': str(OWNER), 'PR_AUTHOR_ID': ''}   # a dispatch has no pull request
+        for author, code in ((OWNER, 0), (OTHER, 1)):
+            with self.subTest(author=author):
+                p = {**self.open_pr(), 'user': {'id': author}}
+                got, out, _ = check(Fake([[skipped]], pulls=[p]), **head)
+                self.assertEqual(got, code, out)
 
     def test_only_skipped_fails_at_once(self):
         code, out, clock = check(Fake([[wr(1, [job(CFG['check'], 'completed', 'skipped')])]]))
