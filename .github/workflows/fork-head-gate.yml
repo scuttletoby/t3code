@@ -69,11 +69,10 @@ jobs:
           fi
           echo "head gate from $repo at $sha"
           { echo "repo=$repo"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
-      # No persist-credentials: false: its cleanup runs `git submodule foreach`, which stops at the vendored gitlinks
-      # under .repos (no .gitmodules entry), so the step would fail (fork-contracts.test.py, checkout). Nothing runs
-      # git in this checkout; the job's read-only token it keeps is the one GH_TOKEN already gives the steps.
+      # fork-ci/actions/checkout: its fetch and the sparse checkout's file fetches are tried again after a connection
+      # error (#2191). It keeps no token, and nothing runs git in this checkout.
       - name: Check out the gate at this workflow's own commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           repository: ${{ steps.toolkit.outputs.repo }}
           ref: ${{ steps.toolkit.outputs.sha }}
@@ -152,11 +151,10 @@ jobs:
           fi
           echo "head gate from $repo at $sha"
           { echo "repo=$repo"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
-      # No persist-credentials: false: its cleanup runs `git submodule foreach`, which stops at the vendored gitlinks
-      # under .repos (no .gitmodules entry), so the step would fail (fork-contracts.test.py, checkout). Nothing runs
-      # git in this checkout; the job's read-only token it keeps is the one GH_TOKEN already gives the steps.
+      # fork-ci/actions/checkout: its fetch and the sparse checkout's file fetches are tried again after a connection
+      # error (#2191). It keeps no token, and nothing runs git in this checkout.
       - name: Check out the gate at this workflow's own commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           repository: ${{ steps.toolkit.outputs.repo }}
           ref: ${{ steps.toolkit.outputs.sha }}
