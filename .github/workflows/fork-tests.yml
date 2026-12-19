@@ -2872,8 +2872,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Require fork-checks to pass on the head commit
         if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.light != 'true') }}

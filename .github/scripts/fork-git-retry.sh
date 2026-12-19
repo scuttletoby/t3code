@@ -11,8 +11,10 @@
 # waits), each try at most GIT_RETRY_TRY seconds (90) and all of them, waits included, at most GIT_RETRY_TOTAL seconds
 # (150): no try starts once the total is spent. A caller with a bigger fetch sets bigger bounds for its call
 # (`GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=360 git_retry fetch ...`). A checkout after a blob:none fetch fetches the files'
-# contents itself (a hung TLS connect there once held a step 5 minutes), so it goes through git_retry too. GIT_RETRY_STDIN: a file each try reads as its stdin
-# (for `fetch --stdin`; a stdin redirected to the call itself would be used up by the first try).
+# contents itself (a hung TLS connect there once held a step 5 minutes), so it goes through git_retry too, with -f: a
+# try cut while writing files leaves them behind, and a checkout without -f refuses to write over them.
+# GIT_RETRY_STDIN: a file each try reads as its stdin (for `fetch --stdin`; a stdin redirected to the call itself would
+# be used up by the first try).
 #
 # One source: this file. A step that runs before the checkout (the checkout itself) or must not run the checkout's code
 # (the secret scan) holds a copy of the function instead of sourcing it; fork-git-retry.test.py holds every copy to this

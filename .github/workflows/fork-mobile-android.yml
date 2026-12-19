@@ -117,8 +117,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       # main's tip is read now, not taken from the run: a re-run of an old dispatch is refused.
       - name: Plan the build
@@ -209,8 +210,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       # No node_modules cache: what this job builds is signed, so it installs from the lockfile.
       - name: Setup dependencies
@@ -325,8 +327,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Download the unsigned APK
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -438,8 +441,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Download the unsigned APK
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

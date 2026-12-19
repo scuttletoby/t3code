@@ -186,8 +186,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Refuse unless only the Environment holds FORK_PUSH_TOKEN, for the series branch only
         env:
@@ -302,8 +303,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Test the follow scripts
         run: bash .github/scripts/fork-follow.test.sh
@@ -528,8 +530,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       # The release can take an hour or more, so the Environment's rule is checked again. (The
       # repository secret cannot be checked from inside the Environment; the Guard job did.)
@@ -684,8 +687,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Download the jobs' reasons
         continue-on-error: true

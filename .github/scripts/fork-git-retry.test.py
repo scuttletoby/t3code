@@ -260,12 +260,11 @@ class Helper(unittest.TestCase):
 
     def test_default_bounds_fit_every_checkout(self):
         """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. With the 5 s kill grace, the checkout's worst case
-        (the fetch, then the checkout's own fetch of the files' contents: 180 s a try, 270 s in all) stays inside a
+        (the fetch, then the checkout's own fetch of the files' contents: two 130 s tries, 270 s in all) stays inside a
         bounded checkout step and leaves at least 2 minutes of every job's timeout to its other steps."""
         self.assertIn('${GIT_RETRY_WAITS:-5 10 20}', FUNCTION)
         self.assertIn('${GIT_RETRY_TRY:-90}', FUNCTION)
         self.assertIn('${GIT_RETRY_TOTAL:-150}', FUNCTION)
-        checkout = "GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout"
         for path in sorted(WORKFLOWS.glob("fork-*.y*ml")):
             for job_id, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 for step in job.get("steps") or []:
@@ -273,7 +272,13 @@ class Helper(unittest.TestCase):
                     fetch = [line for line in run.splitlines() if "git_retry fetch" in line]
                     if not fetch or any("GIT_RETRY_TOTAL=" in line for line in fetch):
                         continue
-                    worst = 150 + 5 + (270 + 5 if checkout in run else 0)
+                    # A checkout try never runs past its total, so its worst case is the total and one kill grace;
+                    # the total holds two whole tries (each killed 5 s after its limit) and the wait between them.
+                    checkouts = re.findall(r"GIT_RETRY_TRY=(\d+) GIT_RETRY_TOTAL=(\d+) git_retry checkout", run)
+                    worst = 150 + 5 + max([int(total) + 5 for _, total in checkouts], default=0)
+                    for each, total in checkouts:
+                        with self.subTest(f"{path.name}/{job_id}: two checkout tries"):
+                            self.assertLessEqual(2 * (int(each) + 5) + 5, int(total) + 5)
                     with self.subTest(f"{path.name}/{job_id}"):
                         if "timeout-minutes" in step:
                             self.assertLess(worst, step["timeout-minutes"] * 60)
@@ -341,8 +346,11 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         return subprocess.run([REAL_GIT, *args], cwd=cwd, env=cls.env, capture_output=True, text=True,
                               check=True).stdout.strip()
 
-    def run_step(self, run, env, refuse):
+    def run_step(self, run, env, refuse, left=None):
         dest = pathlib.Path(tempfile.mkdtemp(prefix="runner.", dir=self.work))
+        for name, text in (left or {}).items():     # files a cut try left behind
+            (dest / name).parent.mkdir(parents=True, exist_ok=True)
+            (dest / name).write_text(text)
         count = dest.parent / f"{dest.name}.fetches"
         count.write_text("0")
         started = time.monotonic()
@@ -358,15 +366,17 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
                               text=True).stdout.strip()
 
     def test_checkout_refused_once_then_checks_out(self):
-        for history, ref in (("tip", self.sha), ("full", "main")):
+        # full: a cut try left a half-written tracked file and no index; the checkout writes over it (-f).
+        for history, ref, sparse, left in (("tip", self.sha, "/.github/scripts/", None),
+                                           ("full", "main", "", {".github/scripts/fork-x.sh": "ec"})):
             with self.subTest(history):
                 p, fetches, took, dest = self.run_step(self.checkout["run"], {"REF": ref, "HISTORY": history,
-                                                                              "SPARSE": "/.github/scripts/",
-                                                                              "REFUSE_CHECKOUT": "1"}, 1)
+                                                                              "SPARSE": sparse,
+                                                                              "REFUSE_CHECKOUT": "1"}, 1, left)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertEqual(fetches, 2)
                 self.assertEqual(self.head(dest), self.sha)
-                self.assertTrue((dest / ".github/scripts/fork-x.sh").exists())
+                self.assertEqual((dest / ".github/scripts/fork-x.sh").read_text(), "echo x\n")
                 self.assertRegex(p.stderr, r"Failed to connect to 127\.0\.0\.1 port \d+")
                 self.assertIn("::warning::git fetch: a connection error on try 1 (exit 128); trying again in 5 s",
                               p.stderr)
@@ -390,7 +400,7 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         run = self.checkout["run"]
         old = run[:run.index("# git_retry: a copy")] + run[run.index("\n}\n", run.index("git_retry() {")) + 3:]
         old = old.replace("git_retry fetch", "git fetch").replace(
-            "GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout", "git checkout")
+            "GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f", "git checkout -q")
         self.assertNotIn("git_retry", old)
         p, fetches, _, _ = self.run_step(old, {"REF": self.sha, "HISTORY": "tip", "SPARSE": ""}, 1)
         self.assertEqual(p.returncode, 128, p.stderr)

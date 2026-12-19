@@ -165,8 +165,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Test the release guards
         shell: bash
@@ -289,8 +290,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Route
         id: route
@@ -367,8 +369,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Cancel the run if a macOS job waits too long for the Mac
         shell: bash
@@ -444,8 +447,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Setup dependencies
         uses: ./.github/actions/fork-setup-ci-deps
@@ -794,8 +798,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Setup dependencies
         uses: ./.github/actions/fork-setup-ci-deps
@@ -1004,8 +1009,9 @@ jobs:
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again.
-          GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout -q --detach FETCH_HEAD
+          # The checkout fetches the files' contents (blob:none): a hang there is cut and tried again; -f writes over
+          # the files a cut try left behind (it writes no index until it has written every file).
+          GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Download release files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

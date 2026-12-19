@@ -649,9 +649,11 @@ function prCodeProblems(workflow) {
   expect(!banned, `uses ${banned?.[0]}`);
   // The only checkout is of github.sha (the range step's HEAD_SHA): main's tip when Fork tests daily calls it, the
   // default branch on a pull request (its scripts; the pull request's commits are only diffed).
-  const checkouts = code.match(/git (checkout|switch|worktree|reset|read-tree)\b.*/g) ?? [];
+  const checkouts =
+    code.match(/git(?:_retry)? (checkout|switch|worktree|reset|read-tree)\b.*/g) ?? [];
   expect(
-    checkouts.length > 0 && checkouts.every((c) => c === 'git checkout -q --detach "$HEAD_SHA"'),
+    checkouts.length > 0 &&
+      checkouts.every((c) => c === 'git_retry checkout -q -f --detach "$HEAD_SHA"'),
     `checks out ${checkouts.join(", ")}`,
   );
   const range = /^ {6}- name: [^\n]*\n {8}id: range\n(?: {8}(?!run:).*\n)*/m.exec(code)?.[0] ?? "";
@@ -761,7 +763,7 @@ test("a workflow that pastes PR values into a script or reaches a token fails th
       "$1${{ github.event.pull_request.head.sha }}",
     ),
     "a second checkout": workflow.replace(
-      /^( {10})(git checkout -q --detach "\$HEAD_SHA")$/m,
+      /^( {10})(GIT_RETRY_TRY=130 GIT_RETRY_TOTAL=270 git_retry checkout -q -f --detach "\$HEAD_SHA")$/m,
       "$1$2\n$1git checkout -q FETCH_HEAD",
     ),
     // `run:` alone, the script on the next line.
