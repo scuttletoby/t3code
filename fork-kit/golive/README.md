@@ -663,7 +663,9 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   elsewhere, or its own partition), where each link in `userdata` leads (any depth, also in the folders the copy
   or the clone skips (`logs/`, `secrets/`); a link whose target cannot be looked at, a loop, a link through a file or
   into a folder the kit may not read, is refused by name; a folder the live T3 removes, or replaces with a file,
-  during any of the three walks refuses the run with "run again"; the live T3 reads and writes there, so the rehearsal folder may neither be inside such a target nor hold one, a dangling one
+  during any of the three walks is left out, as in the copy's live walk, and so is a link it removes while the kit
+  resolves it (each walk is a snapshot: T3 makes and removes temp folders and scratch links all the time); a folder
+  it replaces with a link is taken as that link; a gone or replaced `userdata` itself refuses with "run again"; the live T3 reads and writes there, so the rehearsal folder may neither be inside such a target nor hold one, a dangling one
   too, by real path and file id as well), and every mount at or under any of these; the mount that holds a path is
   the one on top, found by the mount tree (mount id and parent id), not by the list's order, which a moved mount or one placed
   beneath another does not keep: from the one mount above the path with no parent listed, into the child above the
@@ -810,7 +812,7 @@ reusing one half-migrated. A run that needs settling still blocks it.
 | A live `userdata` link into or around the folder          | Refused before any step, any depth, dangling too; the old folder is kept      |
 | Such a link added after R0                                | The clone step's guard, or R0 on the clone, fails the run; nothing ran on it  |
 | A live `userdata` link that loops or cannot be followed   | Refused before any step, naming the link; the old folder is kept              |
-| A live folder removed or made a file in a walk            | Refused (after R0: the run fails), saying run again; the run again passes     |
+| A live folder removed or made a file in a walk            | Left out (its links went with it); the rehearsal runs                         |
 | A link in the copy leads out of it                        | Left out of the clone and named (also one added after R0)                     |
 | The copy's `settings.json` or database a link out         | Refused before any step (`-wal`, `-journal`, any case): a file, a new copy    |
 | An old clone holding links out                            | Removed as any old clone: the removal never follows a link                    |
