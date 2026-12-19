@@ -44,42 +44,9 @@ runs:
         BEFORE: ${{ github.event.before }}
       run: |
         set -uo pipefail
-        # git_retry: a copy of .github/scripts/fork-git-retry.sh (this action runs no file of the checkout);
-        # fork-git-retry.test.py holds it to that file.
-        git_retry() {
-          local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
-          net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
-          net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
-          net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-          net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
-          net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
-          real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
-          real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
-          read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
-          while :; do
-            limit=$((end - SECONDS))
-            ((limit < ${GIT_RETRY_TRY:-90})) || limit=${GIT_RETRY_TRY:-90}
-            ((limit > 0)) || limit=1
-            code=0
-            if [[ -n "${GIT_RETRY_STDIN:-}" ]]; then
-              { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&- < "$GIT_RETRY_STDIN")" || code=$?; } 3>&1
-            else
-              { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&-)" || code=$?; } 3>&1
-            fi
-            [[ -z "$err" ]] || printf '%s\n' "$err" >&2
-            ((code)) || return 0
-            if ((code != 124 && code != 137)) && { ! grep -qE "$net" <<< "$err" || grep -qE "$real" <<< "$err"; }; then
-              return "$code"
-            fi
-            if ((try > ${#waits[@]})) || ((SECONDS + ${waits[try - 1]} + 5 > end)); then
-              echo "::error::git $1: a connection error on try $try, the last one (git_retry: no tries or time left)" >&2
-              return "$code"
-            fi
-            echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
-            sleep "${waits[try - 1]}"
-            try=$((try + 1))
-          done
-        }
+        # git_retry from the helper in this action's own repository (the caller's pinned SHA, which every fork-ci
+        # release holds), never a file of the checkout, and no copy of it to fall behind (#2251).
+        . "$GITHUB_ACTION_PATH/../../../.github/scripts/fork-git-retry.sh"
         [[ "$BEFORE" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ && ! "$BEFORE" =~ ^0+$ ]] || exit 0
         git cat-file -e "$BEFORE^{commit}" 2> /dev/null && exit 0
         if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
@@ -88,7 +55,7 @@ runs:
         fi
         git_retry fetch --no-tags --no-write-fetch-head origin "$BEFORE" ||
           echo "::warning::could not fetch the push's before commit ${BEFORE:0:10}: every test runs"
-    # Only code from this action's folder (the caller's pinned SHA) runs; the checkout is parsed, never run.
+    # Only code of the caller's pinned SHA (this action's folder) runs; the checkout is parsed, never run.
     # The script also reads the runner's GITHUB_SHA and GITHUB_EVENT_PATH (HEAD must be GitHub's merge commit).
     - id: select
       shell: bash
