@@ -1065,6 +1065,34 @@ class Usage(Base):
         self.assertIn('plain', self.started_ids())
         self.assertNotIn('nice', self.started_ids())                # its slot went to plain (priority 9)
 
+    def test_reserve_mode_starts_the_items_of_an_exempt_project(self):
+        """reserve.exemptProjects: an item under a parent whose project (its repo) is exempt starts as if reserve mode
+        were off; another project's item waits; a list that does not validate exempts nothing."""
+        log = os.path.join(self.tmp, 'reserve.jsonl')
+        reserve = {'usedPercentByAccount': {'claudeAgent': 60}, 'log': log,
+                   'exemptProjects': [{'name': 'lib', 'repos': ['Example/Lib']}]}
+        self.cfg['usage']['reserve'] = reserve
+        self.meter('claudeAgent', 0, windows=[{'id': 'seven_day', 'usedPercent': 62,
+                                               'resetsAt': '2026-11-21T12:10:00Z'}])
+        self.cfg['machines']['north']['maxAgents'] = 0
+        self.cfg['parents'] = [{'id': 'thread-lib', 'name': 'lib', 'repo': 'example/lib'}]
+        self.w.api.own = {'thread-lib': []}
+        self.item('w-app', machines=['local'], repo='example/lib')   # the config's parent (example/app): held
+        self.item('w-lib', machines=['local'], repo='example/lib', parentThreadId='thread-lib')
+        self.run_filler()
+        self.run_filler()                                           # runs again: the same answer
+        self.assertEqual(self.started_ids(), ['w-lib'])
+        self.assertTrue(any('waiting w-app' in l and 'reserve mode' in l for l in self.log_lines()))
+        with open(log) as f:
+            self.assertEqual([(x['item'], x['kind'], x['reason']) for x in map(json.loads, f)],
+                             [('w-lib', 'exempt-project', 'project lib')])
+        self.cfg['usage']['reserve'] = dict(reserve, exemptProjects=[{'name': 'lib', 'repos': ['lib']}])
+        self.item('w-lib2', machines=['local'], repo='example/lib', parentThreadId='thread-lib')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w-lib'])
+        self.assertTrue(any('waiting w-lib2' in l and 'usage unknown (reserve.exemptProjects[0].repos' in l
+                            for l in self.log_lines()))
+
 
 class PerAccountCap(Base):
     """usage.maxUsedPercentByAccount {meterName: percent} sets a lower (or higher) cap for that meter; a meter not in

@@ -34,7 +34,15 @@ usage is read at the moment of the start ([`common/usage_reserve.py`](../common/
     "minReasonChars": 10,
     "staleMarginPoints": 10,
     "staleMaxMinutes": 240,
-    "log": "~/.local/state/usage-guard/reserve.jsonl"
+    "log": "~/.local/state/usage-guard/reserve.jsonl",
+    "exemptProjects": [
+      {
+        "name": "<project>",
+        "paths": ["/abs/project/root"],
+        "projectIds": ["<T3 project id>"],
+        "repos": ["<owner>/<name>"]
+      }
+    ]
   }
 }
 ```
@@ -43,6 +51,16 @@ Only `usedPercentByAccount` is needed; the rest show the defaults, except `impor
 kinds (`red-main` and `deploy` must name a run, commit or issue; `security`; `data-loss`; `open-pr` must name the PR
 as `PR #n`); a kind set to `null` is removed. Other keys are refused. Reserve mode is global: any listed account in
 reserve slows every start on the machine, so list only accounts whose usage the machine reads.
+
+`exemptProjects` (default none) names projects the reserve does not hold back; their starts pass as if reserve mode
+were off. Which project a start runs in: a T3 child (native `Agent`, `delegate_task`) and `create_threads` run in the
+caller's project, so the folder the caller's session began in (`CLAUDE_PROJECT_DIR`, which a later `cd` does not
+change; else the hook input's `cwd`) must be one of `paths` or below it; T3 starts every child in its parent's
+checkout, worktree or project root, so a project's children stay exempt however deep the tree. A `t3_thread_launch`
+that names `projectId` runs in that project (one of `projectIds`), a `scratch` one in none. `repos` is the slot
+filler's (a parent thread's repository). Keep the real paths and ids in the machine's guard config, not here. The hard
+stop (`maxUsedPercent`) still holds for every project. A missing or empty list, an unknown folder or project: the
+reserve applies as before; a list that does not validate counts as a bad `reserve` config (below).
 
 A start says it is important with one line in its prompt (any text field of the tool input):
 `[important:<kind>] <reason>`. The guard checks it: the kind must be configured, the reason long enough, and it must
