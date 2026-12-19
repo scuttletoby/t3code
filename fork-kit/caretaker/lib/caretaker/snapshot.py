@@ -293,7 +293,7 @@ def board_item(gh, item_id, field):
 def branch_sha(gh, repo, branch):
     """The branch's tip now, or None when GitHub has no such branch."""
     try:
-        data = gh.rest('GET', f'repos/{repo}/git/ref/heads/{branch}')
+        data = gh.rest('GET', f'repos/{repo}/git/ref/heads/{urllib.parse.quote(branch, safe="/")}')
     except GhError as e:
         if e.missing:
             return None
