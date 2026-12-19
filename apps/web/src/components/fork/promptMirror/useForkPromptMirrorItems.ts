@@ -2,7 +2,7 @@
  * Fork (prompt mirror): a parent's open delegated tasks' prompts as banners in both ChatView lists,
  * read on each thread change and polled (a child's prompt need not change the parent's shell).
  * Prompts upstream already shows answerable here are left to it; a secret or link card of a task on
- * a connected machine holds the task's own card. Primary only.
+ * a connected machine holds the task's own card. Read from the thread's own machine (fork issue 2269).
  */
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
@@ -58,9 +58,8 @@ export async function readPromptMirrorWith(
   return api.readPromptMirror(threadRef, options);
 }
 
-/** When to read again after a read: `null` stops (the thread is on another environment). */
-export function nextPromptMirrorRead(read: PromptMirrorRead): number | null {
-  if (read.type === "elsewhere") return null;
+/** When to read again after a read. */
+export function nextPromptMirrorRead(read: PromptMirrorRead): number {
   if (read.type === "failed") return PROMPT_MIRROR_POLL_IDLE_MS;
   return read.mirror.entries.some((entry) => !isNotKnown(entry))
     ? PROMPT_MIRROR_POLL_SHOWN_MS
@@ -146,8 +145,7 @@ export function useForkPromptMirrorItems(
       if (controller.signal.aborted) return;
       // A failed read shows nothing: the cards are a hint, the task's own thread holds the prompt.
       setRead({ key, entries: promptMirrorEntries(result) });
-      const wait = nextPromptMirrorRead(result);
-      if (wait !== null) timer = setTimeout(() => void readOnce(), wait);
+      timer = setTimeout(() => void readOnce(), nextPromptMirrorRead(result));
     };
     void readOnce();
     return () => {

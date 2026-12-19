@@ -21,6 +21,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
 import { makeNeedsYouStore, type NeedsYouStore } from "./needsYouStore.ts";
 import { openStepsForPage, settleStep } from "./needsYouSteps.ts";
 
@@ -57,20 +58,13 @@ const titleOf = (threads: Threads, threadId: string) =>
     Effect.catchDefect(() => Effect.succeed(null)),
   );
 
-export const handleList = Effect.fn("fork.needsYou.list")(function* (
-  auth: Auth,
+/** The open steps with their threads' titles now, or why the file cannot be read. */
+export const listSteps = Effect.fn("fork.needsYou.listSteps")(function* (
   store: Pick<NeedsYouStore, "read">,
   threads: Threads,
 ) {
-  const refused = yield* authorize(auth, AuthOrchestrationReadScope);
-  if (refused !== null) return refused;
   const loaded = yield* store.read;
-  if (!loaded.ok) {
-    return HttpServerResponse.jsonUnsafe(
-      { state: "unreadable", issue: loaded.issue } satisfies NeedsYouSteps,
-      noStore,
-    );
-  }
+  if (!loaded.ok) return { state: "unreadable", issue: loaded.issue } satisfies NeedsYouSteps;
   const open = loaded.records.filter((record) => record.state === "open");
   const ids = Array.from(new Set(open.map((record) => record.threadId)));
   const titles = new Map(
@@ -82,26 +76,31 @@ export const handleList = Effect.fn("fork.needsYou.list")(function* (
       },
     ),
   );
-  const answer: NeedsYouSteps = {
+  return {
     state: "read",
     steps: openStepsForPage(open, (id) => titles.get(id) ?? null),
-  };
-  return HttpServerResponse.jsonUnsafe(answer, noStore);
+  } satisfies NeedsYouSteps;
 });
 
-export const handleDone = Effect.fn("fork.needsYou.done")(function* (
+export const handleList = Effect.fn("fork.needsYou.list")(function* (
   auth: Auth,
-  store: Pick<NeedsYouStore, "update">,
+  store: Pick<NeedsYouStore, "read">,
+  threads: Threads,
 ) {
-  const refused = yield* authorize(auth, AuthOrchestrationOperateScope);
+  const refused = yield* authorize(auth, AuthOrchestrationReadScope);
   if (refused !== null) return refused;
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const body = decodeDoneBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
-  if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
+  return HttpServerResponse.jsonUnsafe(yield* listSteps(store, threads), noStore);
+});
+
+/** A person's Done; settled once (a second press answers `already`). */
+export const markDone = Effect.fn("fork.needsYou.markDone")(function* (
+  store: Pick<NeedsYouStore, "update">,
+  id: string,
+) {
   const now = yield* Clock.currentTimeMillis;
   const answer = yield* store
     .update((records): { records: typeof records | null; answer: NeedsYouStepDoneAnswer } => {
-      const settled = settleStep(records, { id: body.value.id, by: { kind: "person" }, now });
+      const settled = settleStep(records, { id, by: { kind: "person" }, now });
       switch (settled.type) {
         case "settled":
           return { records: settled.records, answer: { state: "done" } };
@@ -118,7 +117,19 @@ export const handleDone = Effect.fn("fork.needsYou.done")(function* (
         ),
       ),
     );
-  return HttpServerResponse.jsonUnsafe(answer, noStore);
+  return answer;
+});
+
+export const handleDone = Effect.fn("fork.needsYou.done")(function* (
+  auth: Auth,
+  store: Pick<NeedsYouStore, "update">,
+) {
+  const refused = yield* authorize(auth, AuthOrchestrationOperateScope);
+  if (refused !== null) return refused;
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const body = decodeDoneBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
+  if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
+  return HttpServerResponse.jsonUnsafe(yield* markDone(store, body.value.id), noStore);
 });
 
 /** In the server's routes (fork/forkLayers.ts `layerRoutes`). */
@@ -127,6 +138,11 @@ export const layer = Layer.unwrap(
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const threads = yield* ThreadManagement.ThreadManagementService;
     const store = yield* makeNeedsYouStore;
+    // The same reads and Done for fork.ownerRead / fork.ownerAct (fork issue 2269).
+    yield* OwnerViews.register({
+      steps: listSteps(store, threads),
+      stepDone: (id) => markDone(store, id),
+    });
     return Layer.mergeAll(
       HttpRouter.add("GET", NEEDS_YOU_STEPS_PATH, handleList(auth, store, threads)),
       HttpRouter.add("POST", NEEDS_YOU_STEP_DONE_PATH, handleDone(auth, store)),

@@ -4,7 +4,7 @@
  * with no message). The card sits inside the composer's form, so nothing here submits that form.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { RoleQuestionCard } from "@t3tools/contracts";
+import type { EnvironmentId, RoleQuestionCard } from "@t3tools/contracts";
 import { type KeyboardEvent, useState } from "react";
 
 import { Button } from "../../ui/button";
@@ -22,11 +22,14 @@ import {
 import { answerRoleQuestion, dismissRoleQuestion } from "./roleQuestionsApi";
 
 export function RoleQuestionAnswerCard({
+  environmentId,
   card,
   over,
   onOver,
   onClosed,
 }: {
+  /** The machine that holds the role thread: the answer goes there. */
+  readonly environmentId: EnvironmentId;
   readonly card: RoleQuestionCard;
   /** Why the question takes no more answers, once a press found it closed before; else null. */
   readonly over: string | null;
@@ -58,7 +61,9 @@ export function RoleQuestionAnswerCard({
   };
   const send = () => {
     if (!ready || over !== null) return;
-    void press("answer", () => answerRoleQuestion(card.id, answersOf(card.questions, draft)));
+    void press("answer", () =>
+      answerRoleQuestion(environmentId, card.id, answersOf(card.questions, draft)),
+    );
   };
   const said = over ?? note;
   // Enter in a field sends this answer, never the composer's draft around it.
@@ -126,7 +131,9 @@ export function RoleQuestionAnswerCard({
               size="sm"
               variant="ghost"
               disabled={busy}
-              onClick={() => void press("dismiss", () => dismissRoleQuestion(card.id))}
+              onClick={() =>
+                void press("dismiss", () => dismissRoleQuestion(environmentId, card.id))
+              }
             >
               Dismiss
             </Button>

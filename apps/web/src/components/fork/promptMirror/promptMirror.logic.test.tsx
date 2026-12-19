@@ -11,18 +11,13 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-const env = vi.hoisted(() => ({ primary: "env-a" as string | null, token: null as string | null }));
+const env = vi.hoisted(() => ({ primary: "env-a" as string | null }));
+const rpc = vi.hoisted(() => ({ readOwnerView: vi.fn(), actOwnerView: vi.fn() }));
 
 vi.mock("../../../state/environments", () => ({
   readPrimaryEnvironmentId: () => env.primary,
 }));
-vi.mock("../../../environments/primary/target", () => ({
-  resolvePrimaryEnvironmentHttpUrl: (path: string, searchParams?: Record<string, string>) =>
-    `http://server.test${path}?${new URLSearchParams(searchParams).toString()}`,
-}));
-vi.mock("../../../environments/primary/desktopAuth", () => ({
-  readDesktopPrimaryBearerToken: async () => env.token,
-}));
+vi.mock("../ownerViews/ownerViewsApi", () => rpc);
 
 const { readPromptMirror } = await import("./promptMirrorApi");
 const { PROMPT_MIRROR_CARDS_SHOWN, entriesNotShownHere, promptIndexShownWhere, promptMirrorItems } =
@@ -75,11 +70,11 @@ const text = (node: ReactNode) =>
 const mirror = (entries: ReadonlyArray<MirrorEntry>, threadId = "thread-parent") =>
   ({ threadId, entries }) as unknown as PromptMirror;
 
-const answer = (body: unknown, status = 200) =>
-  vi.fn(async () => new Response(JSON.stringify(body), { status }));
+/** The machine answers this view (`null`: offline, an older server, refused). */
+const answer = (body: unknown) => rpc.readOwnerView.mockResolvedValue(body);
 
 afterEach(() => {
-  vi.unstubAllGlobals();
+  rpc.readOwnerView.mockReset();
   env.primary = "env-a";
 });
 
@@ -471,8 +466,6 @@ describe("prompt mirror reads", () => {
       PROMPT_MIRROR_POLL_IDLE_MS,
     );
     expect(nextPromptMirrorRead({ type: "failed" })).toBe(PROMPT_MIRROR_POLL_IDLE_MS);
-    // Another environment's thread: this app cannot ask its server, so it stops.
-    expect(nextPromptMirrorRead({ type: "elsewhere" })).toBeNull();
     expect(promptMirrorEntries(read)).toEqual([entry()]);
     expect(promptMirrorEntries({ type: "failed" })).toEqual([]);
   });
@@ -493,58 +486,34 @@ describe("prompt mirror reads", () => {
     );
   });
 
-  it("no primary environment known yet is a failed read, read again later, not another's", async () => {
-    const fetch = answer(mirror([]));
-    vi.stubGlobal("fetch", fetch);
-    env.primary = null;
-    // On main: "elsewhere", which stops the reads until the parent's shell changes.
-    const read = await readPromptMirror(REF);
-    expect(read).toEqual({ type: "failed" });
-    expect(nextPromptMirrorRead(read)).toBe(PROMPT_MIRROR_POLL_IDLE_MS);
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
   it("mirror calls that fail to load are a failed read, so the reads go on", async () => {
     // On main the load's rejection went unhandled and no next read was set.
     const gone = () => Promise.reject(new TypeError("Failed to fetch dynamically imported module"));
     expect(await readPromptMirrorWith(gone, REF)).toEqual({ type: "failed" });
-    vi.stubGlobal("fetch", answer(mirror([entry()])));
+    answer({ view: "mirror", mirror: mirror([entry()]) });
     expect(await readPromptMirrorWith(() => import("./promptMirrorApi"), REF)).toEqual({
       type: "read",
       mirror: mirror([entry()]),
     });
   });
 
-  it("reads the parent's cards from its own server, by thread id", async () => {
-    const fetch = answer(mirror([entry()]));
-    vi.stubGlobal("fetch", fetch);
-    expect(await readPromptMirror(REF)).toEqual({ type: "read", mirror: mirror([entry()]) });
-    expect(fetch).toHaveBeenCalledWith(
-      "http://server.test/api/fork/prompt-mirror?threadId=thread-parent",
-      expect.anything(),
-    );
+  it("reads a thread's cards from the machine that holds it, on any connected machine", async () => {
+    // On main: a thread on another machine than this app's own server was never read ("elsewhere").
+    for (const environmentId of ["env-a", "env-other"]) {
+      const ref = { ...REF, environmentId } as ScopedThreadRef;
+      answer({ view: "mirror", mirror: mirror([entry()]) });
+      expect(await readPromptMirror(ref)).toEqual({ type: "read", mirror: mirror([entry()]) });
+      expect(rpc.readOwnerView).toHaveBeenLastCalledWith(
+        environmentId,
+        { view: "mirror", threadId: "thread-parent" },
+        {},
+      );
+    }
   });
 
-  it("a thread on another environment is not read there", async () => {
-    const fetch = answer(mirror([]));
-    vi.stubGlobal("fetch", fetch);
-    env.primary = "env-other";
-    expect(await readPromptMirror(REF)).toEqual({ type: "elsewhere" });
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
-  it("an older server, a refusal, a failed call, another shape or thread is a failed read", async () => {
-    for (const fetch of [
-      answer("Not Found", 404),
-      answer("Forbidden", 403),
-      vi.fn(async () => {
-        throw new TypeError("network");
-      }),
-      answer({ entries: [] }),
-      answer(mirror([entry({ secretValue: "x", status: "answered" })])),
-      answer(mirror([entry()], "thread-other")),
-    ]) {
-      vi.stubGlobal("fetch", fetch);
+  it("an offline machine, an older server, or another thread's cards is a failed read", async () => {
+    for (const body of [null, { view: "mirror", mirror: mirror([entry()], "thread-other") }]) {
+      answer(body);
       expect(await readPromptMirror(REF)).toEqual({ type: "failed" });
     }
   });

@@ -24,6 +24,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
+import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 
@@ -214,6 +215,21 @@ const mirrorOf = Effect.fn("fork.promptMirror.read")(function* (
 const text = (body: string, status: number) =>
   HttpServerResponse.text(body, { status, headers: { "cache-control": "no-store" } });
 
+/** A live thread's cards; none when the thread is not here or was deleted. */
+const mirrorOfLive = Effect.fn("fork.promptMirror.mirrorOfLive")(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "getThreadRecords"
+  >,
+  readRemote: RemoteTaskPrompts.ReadRemotePrompts,
+  index: IndexRead | null,
+  threadId: ThreadId,
+) {
+  const shell = yield* threads.getThreadShell(threadId);
+  if (shell === null || shell.deletedAt !== null) return Option.none<PromptMirror>();
+  return Option.some(yield* mirrorOf(threads, readRemote, threadId, index));
+});
+
 /** The route's work: a session that may read orchestration, and a parent thread that is there. */
 export const handlePromptMirror = Effect.fn("fork.promptMirror.handle")(function* (
   auth: Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">,
@@ -232,11 +248,7 @@ export const handlePromptMirror = Effect.fn("fork.promptMirror.handle")(function
     new URL(request.url, "http://mirror.invalid").searchParams.get("threadId"),
   );
   if (Option.isNone(threadId)) return text("threadId is required", 400);
-  const answer = yield* Effect.gen(function* () {
-    const shell = yield* threads.getThreadShell(threadId.value);
-    if (shell === null || shell.deletedAt !== null) return Option.none<PromptMirror>();
-    return Option.some(yield* mirrorOf(threads, readRemote, threadId.value, index));
-  }).pipe(
+  const answer = yield* mirrorOfLive(threads, readRemote, index, threadId.value).pipe(
     Effect.asSome,
     Effect.catchCause(() => Effect.succeedNone),
   );
@@ -267,6 +279,14 @@ export const layer = Layer.unwrap(
       Option.isSome(links) && Option.isSome(http)
         ? cachedReader(RemoteTaskPrompts.makeReader(links.value, http.value))
         : () => Effect.succeed({ type: "unknown", reason: "unlinked" });
+    // The same read for fork.ownerRead (fork issue 2269).
+    yield* OwnerViews.register({
+      mirror: (threadId) =>
+        mirrorOfLive(threads, readRemote, index, threadId).pipe(
+          Effect.map(Option.getOrNull),
+          Effect.catchCause(() => Effect.succeed("failed" as const)),
+        ),
+    });
     return HttpRouter.add(
       "GET",
       PROMPT_MIRROR_PATH,
