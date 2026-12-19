@@ -28,6 +28,11 @@ FAIL_LIMIT = 3            # GitHub refused a delete this often at one commit: st
 GONE_CAP = 2000           # deleted refs remembered per repository (a ref put back at the same commit stays)
 
 
+MACHINE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+REPORT_HEAD = 'caretaker-report v1 worktrees\n'
+MAX_REPORT = 1_000_000
+
+
 class PruneConfigError(Exception):
     pass
 
@@ -52,8 +57,13 @@ def check_config(cfg, repos):
         raise PruneConfigError('"prune.maxPerPass" must be a whole number')
     for s in p['worktrees']:
         if not isinstance(s, dict) or not isinstance(s.get('name'), str) or (
-                not isinstance(s.get('globs'), list) and not isinstance(s.get('command'), list)):
-            raise PruneConfigError('each prune.worktrees entry needs "name" and "globs" (a list) or "command" (a list)')
+                not isinstance(s.get('globs'), list) and not isinstance(s.get('command'), list) and
+                s.get('report') is not True):
+            raise PruneConfigError('each prune.worktrees entry needs "name" and "globs" (a list), "command" (a list) '
+                                   'or "report": true')
+        if s.get('report') is True and not MACHINE.fullmatch(s['name']):
+            raise PruneConfigError(f'prune.worktrees {s["name"]}: a "report" source\'s name is its folder: letters, '
+                                   'digits, ".", "_" and "-" only')
         s.setdefault('required', True)
         s.setdefault('environments', [])
         if not isinstance(s['environments'], list) or not all(isinstance(x, str) and x for x in s['environments']):
@@ -454,20 +464,36 @@ def _common_dir(d):
 
 
 def _git(args, timeout=60):
-    """git in its own process group: on a timeout the whole group goes (a fetch's remote helper and index-pack
-    too), so nothing keeps writing into the archive after the pass moved on."""
+    """git in its own process group: when it is stuck the whole group goes (a fetch's remote helper and index-pack
+    too), so nothing keeps writing into the archive after the pass moved on. Windows (where `caretaker worktrees`
+    and `caretaker report` run too) has no process groups or killpg: there taskkill ends git's whole tree."""
+    win = os.name == 'nt'
     p = subprocess.Popen(['git', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         start_new_session=True)
+                         **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                            if win else
+                            {'start_new_session': True}))
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        _kill_tree(p, win)
         p.communicate()
         raise
     return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
+def _kill_tree(p, win):
+    try:
+        if win:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], capture_output=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        p.kill()          # taskkill missing or refused, or the group already gone: at least git itself
+    except OSError:
+        pass
 
 
 def glob_branches(globs):
@@ -506,10 +532,56 @@ def worktrees_text(globs):
         f'worktree {globs[0]}\ndetached\n\n'
 
 
-def worktree_branches(sources, cached, run_cmd=subprocess.run):
+def receive(machines_dir, sources, name, data, now):
+    """`caretaker receive NAME` (another machine's pinned ssh command; its `caretaker report` sends the payload):
+    stores that machine's worktree list as `<machines_dir>/<NAME>/worktrees.json` with this machine's clock as
+    "received". Only a configured "report" source, one payload of at most MAX_REPORT bytes that lists a worktree;
+    the file is replaced in one rename, so a pass never reads half of it. Returns the number of branches."""
+    if not any(s.get('report') is True and s['name'] == name for s in sources):
+        raise ValueError(f'{name} is not a "report" worktree source in this config')
+    if len(data) > MAX_REPORT:
+        raise ValueError(f'more than {MAX_REPORT} bytes')
+    text = data.decode('utf-8') if isinstance(data, bytes) else data
+    if not text.startswith(REPORT_HEAD):
+        raise ValueError('not a caretaker worktrees report (first line)')
+    text = text[len(REPORT_HEAD):]
+    if not any(line.startswith('worktree ') for line in text.splitlines()):
+        raise ValueError('the report lists no worktree')
+    d = os.path.join(machines_dir, name)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    _save(os.path.join(d, 'worktrees.json'), {'received': now, 'worktrees': text})
+    return len(_porcelain(text))
+
+
+def report_branches(machines_dir, name, since):
+    """A "report" source: the branches in the machine's last pushed list, if it arrived after `since` (the start of
+    the previous pass: a machine that stopped reporting is unknown, not "nothing checked out")."""
+    path = os.path.join(machines_dir, name, 'worktrees.json')
+    try:
+        with open(path) as f:
+            r = json.load(f)
+    except FileNotFoundError:
+        raise OSError('no report from that machine yet') from None
+    except ValueError as e:
+        raise OSError(f'report unreadable: {e}') from None
+    if not isinstance(r, dict) or not isinstance(r.get('received'), (int, float)) or \
+            not isinstance(r.get('worktrees'), str):
+        raise OSError('report unreadable: wrong shape')
+    if not isinstance(since, (int, float)):
+        raise OSError('no earlier pass to compare its report with')
+    if r['received'] < since:
+        raise OSError(f'its last report ({iso(r["received"])}) came before the previous pass ({iso(since)}): '
+                      'it stopped reporting')
+    if 'worktree ' not in r['worktrees']:
+        raise OSError('the report listed no worktree')
+    return _porcelain(r['worktrees'])
+
+
+def worktree_branches(sources, cached, run_cmd=subprocess.run, machines_dir=None, since=None):
     """(branch names, errors, new cache). A required source that fails, or that finds no worktree at all (a moved
-    folder, a typo, a command that printed nothing), leaves the set unknown (None): no branch is deleted. No source
-    at all is unknown too. The cache only shows the last good list."""
+    folder, a typo, a command that printed nothing, a machine whose report did not arrive since the previous pass),
+    leaves the set unknown (None): no branch is deleted. No source at all is unknown too. The cache only shows the
+    last good list."""
     names, errs, cache, unknown = set(), [], dict(cached or {}), not sources
     if not sources:
         errs.append('no worktree source configured')
@@ -523,6 +595,10 @@ def worktree_branches(sources, cached, run_cmd=subprocess.run):
                 if 'worktree ' not in (p.stdout or ''):
                     raise OSError('the command listed no worktree')
                 got = _porcelain(p.stdout)
+            if s.get('report') is True:
+                if not machines_dir:
+                    raise OSError('no machines folder')
+                got |= report_branches(machines_dir, s['name'], since)
             if s.get('globs'):
                 got |= glob_branches(s['globs'])
             cache[s['name']] = sorted(got)
@@ -828,7 +904,7 @@ def archive(arch_dir, repo, seed, refs, url=None, timeout=300):
             pass
 
     def fetch(items):
-        _git(['--git-dir', d, 'fetch', '--no-tags', '--no-write-fetch-head', '-q', src,
+        _git(['-c', 'gc.autoDetach=false', '--git-dir', d, 'fetch', '--no-tags', '--no-write-fetch-head', '-q', src,
               *[f'+refs/{kind}/{name}:{want[(kind, sha)]}' for kind, name, sha in items]], timeout)
         left = []
         for kind, name, sha in items:
@@ -871,7 +947,11 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     cg = CachedGet(gh, st['etags'], fetch)
     log_path = os.path.join(sd, 'prune.jsonl')
     limit = p['maxPerPass'] if max_n is None else max_n
-    trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd)
+    # a machine's pushed worktree list counts when it arrived after the previous pass started (old state: unknown)
+    machines = os.path.join(sd, 'machines')
+    since = st.get('passAt') if isinstance(st.get('passAt'), (int, float)) else None
+    st['passAt'] = now
+    trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd, machines, since)
     # T3 does not say which branch a child on a linked machine works on: only that machine's worktrees can
     unseen = set(getattr(work, 'live_envs', None) or ()) - {e for s in p['worktrees'] for e in s['environments']}
     if unseen and trees is not None:
@@ -962,7 +1042,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             s['errors'].append(f'archive: {e}; nothing deleted')
             continue
         if any(c[0] == 'heads' for c in ready):     # the archive can take minutes: look at the worktrees again
-            again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd)
+            again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd, machines, since)
             for c in [c for c in ready if c[0] == 'heads' and (again is None or c[1] in again)]:
                 ready.remove(c)
                 s['skipped'].append({'ref': f'heads/{c[1]}',
