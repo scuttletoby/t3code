@@ -122,6 +122,133 @@ class UsageGuard(unittest.TestCase):
                     if reason:
                         self.assertIn(reason, result.stderr)
 
+    def test_reserve_mode(self):
+        """At or above the reserve line only important starts pass; an untrusted reading counts as reserve; the
+        reset ends it; the same input gives the same answer every run."""
+        with tempfile.TemporaryDirectory() as folder:
+            caches = Path(folder) / 'caches'
+            caches.mkdir()
+            cfg, log = Path(folder) / 'guard.json', Path(folder) / 'state' / 'reserve.jsonl'
+            config = {'cacheDir': str(caches), 'maxAgeMinutes': 90,
+                      'inheritByConfigDir': {str(Path(folder) / 'claude'): 'claudeAgent'},
+                      'reserve': {'usedPercentByAccount': {'claudeAgent': 60}, 'log': str(log)}}
+
+            def reading(used, age_min=5, resets=60):
+                at = lambda m: (NOW + datetime.timedelta(minutes=m)).isoformat()  # noqa: E731
+                return json.dumps({'usageLimits': {'checkedAt': at(-age_min), 'windows': [
+                    {'id': 'seven_day', 'usedPercent': used, 'resetsAt': at(resets)},
+                    {'id': 'seven_day_fable', 'usedPercent': 99, 'resetsAt': at(resets)}]}})
+
+            def run(tool, inp, cache=None, conf=None):
+                path = caches / 'claudeAgent.json'
+                if cache is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(cache)
+                if conf is None:
+                    cfg.unlink(missing_ok=True)
+                else:
+                    cfg.write_text(conf if isinstance(conf, str) else json.dumps(conf))
+                return subprocess.run(
+                    [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                    input=json.dumps({'tool_name': tool, 'tool_input': inp, 'session_id': 's1'}),
+                    capture_output=True, text=True,
+                    env=dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
+                             USAGE_GUARD_CONFIG=str(cfg)))
+
+            plain = {'description': 'tidy docs', 'prompt': 'Tidy the docs.'}
+            red = {'description': 'fix main', 'prompt': 'Fix it.\n[important:red-main] main CI red since run 12345678'}
+            delegate = 'mcp__t3-code__delegate_task'
+            in_reserve = reading(62)
+            for label, tool, inp, cache, conf, reason in (
+                ('below the line', 'Agent', plain, reading(59), config, None),
+                ('at the line', 'Agent', plain, in_reserve, config, 'reserve mode: claudeAgent at 38% left; only '
+                 'important work starts; queue it for after the weekly reset'),
+                ('marked important', 'Agent', red, in_reserve, config, None),
+                ('older tool name', 'Task', plain, in_reserve, config, 'at 38% left'),
+                ('read-only type', 'Agent', dict(plain, subagent_type='Explore'), in_reserve, config, None),
+                ('unknown kind', 'Agent', dict(plain, prompt='[important:nice] it would be nice to have'),
+                 in_reserve, config, 'kind nice is not one of'),
+                ('short reason', 'Agent', dict(plain, prompt='[important:deploy] down'), in_reserve, config,
+                 'needs a reason'),
+                ('PR not named', 'Agent', dict(plain, prompt='[important:open-pr] finish the fix round'),
+                 in_reserve, config, 'evidence'),
+                ('PR named', 'Agent', dict(plain, prompt='[important:open-pr] fix round of PR #42 after review'),
+                 in_reserve, config, None),
+                ('a number is no PR', 'Agent', dict(plain, prompt='[important:open-pr] #1 priority this week'),
+                 in_reserve, config, 'evidence'),
+                ('red main needs a reference', 'Agent', dict(plain, prompt='[important:red-main] main is red again'),
+                 in_reserve, config, 'evidence'),
+                ('any case, numbered', 'Agent',
+                 dict(plain, prompt='1. [IMPORTANT:Red-Main] main CI red since run 12345678'), in_reserve, config, None),
+                ('read-only is never declared', 'Agent',
+                 dict(plain, prompt='[important:read-only] refactor the whole module and push'), in_reserve, config,
+                 'kind read-only is not one of'),
+                ('delegate in plan mode', delegate, {'task': 'Look.', 'interactionMode': 'plan'}, in_reserve, config,
+                 None),
+                ('launch with read-only tools', 'mcp__t3-code__t3_thread_launch',
+                 {'title': 'look', 'message': 'Read.', 'outsideInput': True}, in_reserve, config, None),
+                ('every thread important', 'mcp__t3-code__create_threads',
+                 {'threads': [{'prompt': red['prompt']}, {'prompt': red['prompt']}]}, in_reserve, config, None),
+                ('input not an object', 'Agent', ['x'], in_reserve, config, 'not an object'),
+                ('delegate', delegate, {'task': 'Tidy.'}, in_reserve, config, 'at 38% left'),
+                ('delegate marked', delegate, {'task': '[important:security] token leaked in the CI log'},
+                 in_reserve, config, None),
+                ('one thread not important', 'mcp__t3-code__create_threads',
+                 {'threads': [{'prompt': red['prompt']}, {'prompt': 'Tidy.'}]}, in_reserve, config, 'at 38% left'),
+                ('old reading over the line', 'Agent', plain, reading(62, age_min=600), config, 'at 38% left'),
+                ('old reading near the line', 'Agent', plain, reading(55, age_min=600), config,
+                 'usage unknown (usage reading is 600 min old (limit 90) and was within 10 points'),
+                ('old reading, important', 'Agent', red, reading(55, age_min=600), config, None),
+                ('old reading far below', 'Agent', plain, reading(50, age_min=600), config, None),
+                ('old reading, own margin', 'Agent', plain, reading(40, age_min=600),
+                 {**config, 'reserve': {**config['reserve'], 'staleMarginPoints': 30}}, 'usage unknown'),
+                ('odd window id', 'Agent', plain, json.dumps({'usageLimits': {'checkedAt': NOW.isoformat(),
+                                                                               'windows': [{'id': ['seven_day']}]}}),
+                 config, 'has no seven_day window'),
+                ('no reading', 'Agent', plain, None, config, 'usage unknown (no usage reading'),
+                ('no reading, important', 'Agent', red, None, config, None),
+                ('empty reading', 'Agent', plain, '', config, 'usage unknown'),
+                ('no weekly window', 'Agent', plain, json.dumps({'usageLimits': {'checkedAt': NOW.isoformat(),
+                                                                                  'windows': []}}),
+                 config, 'has no seven_day window'),
+                ('window reset', 'Agent', plain, reading(99, resets=-1), config, None),
+                ('reset, reading old', 'Agent', plain, reading(99, age_min=600, resets=-1), config, None),
+                ('no reserve line', 'Agent', plain, in_reserve, {**config, 'reserve': {'log': str(log)}}, None),
+                ('no guard config', 'Agent', plain, in_reserve, None, None),
+                ('broken guard config', 'Agent', plain, in_reserve, '{', 'usage unknown (config'),
+                ('broken config, important', 'Agent', red, in_reserve, '{', None),
+                ('bad reserve line', 'Agent', plain, reading(10), {**config, 'reserve': {
+                    'usedPercentByAccount': {'claudeAgent': 'sixty'}, 'log': str(log)}}, 'usedPercentByAccount'),
+                ('misspelt reserve key', 'Agent', plain, reading(10), {**config, 'reserve': {
+                    'usedPercentByAcount': {'claudeAgent': 60}}}, 'unknown key usedPercentByAcount'),
+                ('reserve lines not a map', 'Agent', plain, reading(10), {**config, 'reserve': {
+                    'usedPercentByAccount': []}}, 'usedPercentByAccount'),
+                ('bad evidence pattern', 'Agent', plain, reading(10), {**config, 'reserve': {
+                    **config['reserve'], 'importantKinds': {'hotfix': {'evidence': '('}}}}, 'not a valid pattern'),
+                ('own kind adds to the built-in', 'Agent', red, in_reserve, {**config, 'reserve': {
+                    **config['reserve'], 'importantKinds': {'hotfix': {'about': 'a hotfix', 'evidence': '#\\d+'}}}},
+                 None),
+                ('a kind removed', 'Agent', red, in_reserve, {**config, 'reserve': {
+                    **config['reserve'], 'importantKinds': {'red-main': None}}}, 'kind red-main is not one of'),
+                ('other tools pass', 'Bash', {'command': 'ls'}, in_reserve, config, None),
+            ):
+                with self.subTest(case=label):
+                    for _ in range(2):          # runs again: the same answer, nothing kept between runs
+                        result = run(tool, inp, cache, conf)
+                        self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
+                        if reason:
+                            self.assertIn(reason, result.stderr)
+            lines = [json.loads(x) for x in log.read_text().splitlines()]
+            self.assertIn({'tool': 'Agent', 'started': True, 'kind': 'red-main', 'account': 'claudeAgent',
+                           'left': 38, 'reason': 'main CI red since run 12345678', 'session': 's1'},
+                          [{k: x[k] for k in ('tool', 'started', 'kind', 'account', 'left', 'reason', 'session')}
+                           for x in lines])
+            self.assertTrue(any(not x['started'] and x['title'] == 'tidy docs' for x in lines))
+            # create_threads is refused whole: its important thread is logged as not started too
+            self.assertTrue(any(x['tool'].endswith('create_threads') and x['kind'] == 'red-main'
+                                and not x['started'] for x in lines))
+
 
 if __name__ == '__main__':
     unittest.main()
