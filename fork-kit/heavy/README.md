@@ -869,7 +869,10 @@ Two thin callers come with it:
 - `bin/t3-capacity [--kind KIND] [--long] [MB]`: **one line** by default (#1150), the answer first, so nobody pipes
   it to see the answer: `OK: free=..MB need=..MB available=..MB swapfree=..MB disk=..GB` or `NOT OK: <why> (free=..MB
   need=..MB available=..MB swapfree=..MB disk=..GB)`, ` held=..MB` after available= when reservations hold memory back (#1151; the kit reads reserve.d itself, so
-  no wrapper is needed, and a wrapper that prints its own line makes it two), ` notes=<n>` at the end when there
+  no wrapper is needed, and a wrapper that prints its own line makes it two), ` room=..MB` after disk= on a budget
+  refusal (the room the rule checked the ask against: available less the margin, unused reservations, the usual use
+  of running agents (jobs: all they owe) and the growth it keeps; `<why>` names each term and the largest; free=
+  counts every agent's whole debt, so it can be far below room=), ` notes=<n>` at the end when there
   are notes, and last ` reservations=<name>:<MB>MB/until-<end>` (`<name>:own/until-<end>` for the caller's own),
   comma-separated, at most 6 and then `+<n>`, naming each reservation that holds now with its end (a reminder that
   it is there); the numbers are the long output's. Each expired reservation is one more line on stderr (above).
