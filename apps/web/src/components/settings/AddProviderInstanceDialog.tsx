@@ -33,6 +33,13 @@ import { cn } from "../../lib/utils";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { providersIgnoringCheckedAtAtom } from "../../state/server";
+import { useAtomValue } from "@effect/atom-react";
+import {
+  codexSignInHome,
+  codexSignInSharedWith,
+  readCodexSetupMode,
+} from "./CodexSetupSection.logic";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
 import { Badge } from "../ui/badge";
@@ -244,6 +251,26 @@ export function AddProviderInstanceDialog({
   const previewLabel = label.trim() || gt`${{ provider: driverOption.label }} Workspace`;
 
   const configDraft = configByDriver[driver] ?? EMPTY_CONFIG_DRAFT;
+  // Fork: a typed home that an enabled Codex provider already signs in to would share its account.
+  const serverProviders = useAtomValue(providersIgnoringCheckedAtAtom(environmentId));
+  const draftSignInHome =
+    driver !== "codex"
+      ? null
+      : ([configDraft.shadowHomePath, configDraft.homePath]
+          .map((value) => (typeof value === "string" ? value.trim() : ""))
+          .find((value) => value.length > 0) ?? null);
+  const draftSharesSignInWith = codexSignInSharedWith(
+    draftSignInHome,
+    null,
+    serverProviders.map((provider) => ({
+      instanceId: provider.instanceId,
+      name: provider.displayName ?? provider.instanceId,
+      home: codexSignInHome(
+        provider,
+        readCodexSetupMode(settings.providerInstances?.[provider.instanceId]?.config),
+      ),
+    })),
+  );
   const isLocalAcp = isAcpRegistry && isManualAcpConfiguration && configDraft.source === "local";
   const localCommandPath =
     typeof configDraft.commandPath === "string" ? configDraft.commandPath.trim() : "";
@@ -761,6 +788,11 @@ export function AddProviderInstanceDialog({
                     }
                     environmentId={environmentId}
                   />
+                  {draftSharesSignInWith.length > 0 ? (
+                    <p role="alert" className="text-xs leading-snug text-warning">
+                      {gt`${{ providers: draftSharesSignInWith.join(", ") }} already signs in to this Codex home. Both would use one account, and signing in to either switches both. Leave the home empty to give this provider its own sign-in.`}
+                    </p>
+                  ) : null}
                 </SettingsGroup>
               ) : !isAcpRegistry && wizardStep === 2 ? (
                 <div className="grid gap-2">
