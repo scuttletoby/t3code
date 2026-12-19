@@ -87,11 +87,12 @@ const remoteEntries = (
   read: RemoteTaskPrompts.PromptsRead,
 ): ReadonlyArray<MirrorEntry> => {
   if (read.type === "unknown") return [unknown(base, read.reason)];
-  const { questions, approval, secrets } = read.prompts;
+  const { questions, approval, secrets, pairings } = read.prompts;
   return [
     ...questions.map((question) => open(base, "question", question.requestId, null)),
     ...(approval === null ? [] : [open(base, "approval", approval.requestId, approval.kind)]),
     ...secrets.map((secret) => open(base, "secret", secret.itemId, secret.label)),
+    ...pairings.map((pairing) => open(base, "pairing", pairing.itemId, pairing.label)),
   ];
 };
 

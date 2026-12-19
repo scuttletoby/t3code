@@ -203,6 +203,7 @@ const makeWorld = (): World => ({
       secrets: [
         { itemId: TurnItemId.make("item:box-secret"), label: "Box key", reason: "to log in" },
       ],
+      pairings: [],
     },
   },
   asks: 0,
@@ -364,7 +365,7 @@ describe("the prompt mirror route", () => {
         const world = makeWorld();
         world.there = {
           type: "known",
-          prompts: { found: false, questions: [], approval: null, secrets: [] },
+          prompts: { found: false, questions: [], approval: null, secrets: [], pairings: [] },
         };
         const get = yield* serve(world);
         const mirror = decodeMirror(yield* (yield* get("reader")).json);
