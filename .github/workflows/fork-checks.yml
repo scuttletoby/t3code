@@ -129,18 +129,34 @@ jobs:
           elif git merge-base --is-ancestor "$prev" HEAD 2>/dev/null; then
             base=$prev
           else
-            if ! git_retry fetch -q --no-tags --no-recurse-submodules --depth=1 --filter=blob:none origin "$prev"; then
+            # With its history (commits and trees, no files): only what main does not hold already comes.
+            if ! git_retry fetch -q --no-tags --no-recurse-submodules --filter=blob:none origin "$prev"; then
               echo "::error::The last green run of $caller checked $prev, which can no longer be fetched: check the commits since then by hand."
               exit 1
             fi
-            key=$(git log -1 --format='%an%x1f%ae%x1f%at%x1f%s' "$prev")
-            git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' HEAD > "$log"
-            base=$(KEY="$key" awk -F '\037' '$2 FS $3 FS $4 FS $5 == ENVIRON["KEY"] { print $1; exit }' "$log")
-            if [[ -z "$base" ]]; then
-              echo "::error::The last green run of $caller checked $prev, which is not on main and has no rebased copy there: check the commits since then by hand."
-              exit 1
+            if git merge-base --is-ancestor HEAD "$prev"; then
+              # A re-run of an older run: a newer green run checked this commit already.
+              echo "::notice::The last green run of $caller checked $prev, which holds this commit: nothing to check."
+              base=$HEAD_SHA
+            else
+              # main rewritten (fork-follow's rebase): the newest commit of prev's first parents that has a copy on
+              # main, by author, time and subject. fork-follow drops a patch that became empty, so prev itself may have
+              # none; the walk stops where prev's history meets this commit's.
+              git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' HEAD > "$log"
+              git log --first-parent --format='%H%x1f%an%x1f%ae%x1f%at%x1f%s' "$prev" --not HEAD > "$log.prev"
+              found=$(awk -F '\037' 'NR == FNR { k = $2 FS $3 FS $4 FS $5; if (!(k in main)) main[k] = $1; next }
+                ($2 FS $3 FS $4 FS $5) in main { print main[$2 FS $3 FS $4 FS $5], $1; exit }' "$log" "$log.prev")
+              base=${found%% *}
+              if [[ -z "$base" ]]; then
+                echo "::error::The last green run of $caller checked $prev, which is not on main and has no rebased copy there: check the commits since then by hand."
+                exit 1
+              fi
+              if [[ "${found#* }" == "$prev" ]]; then
+                echo "::notice::main was rewritten since the last green run: $prev is now $base."
+              else
+                echo "::warning::The last green run of $caller checked $prev, which has no copy on main (fork-follow drops a patch that became empty): the range starts at ${found#* }, the newest of its first parents with one, now $base."
+              fi
             fi
-            echo "::notice::main was rewritten since the last green run: $prev is now $base."
           fi
           echo "Checking $(git rev-list --count "$base..HEAD") main commit(s): $base..$HEAD_SHA"
           { echo "base=$base"; echo "head=$HEAD_SHA"; } >> "$GITHUB_OUTPUT"
