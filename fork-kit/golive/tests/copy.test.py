@@ -716,37 +716,62 @@ class PreCopy(CopyBase):
         self.assertFalse(os.path.lexists(os.path.join(result['copy'], 'userdata', 't3-write-Ab12Cd')))
 
     def test_an_entry_gone_while_t3_runs_is_left_out_and_any_other_error_still_refuses(self):
-        userdata = self.m.path('home/userdata')
-        real_lstat, real_scandir = os.lstat, os.scandir
+        userdata, real_lstat, real_stat = self.m.path('home/userdata'), os.lstat, os.stat
+        a1 = os.path.join(userdata, 'attachments', 'a1')
 
-        def lstat(path, error=FileNotFoundError):
-            if path.endswith('settings.json'):
+        def where(path, dir_fd=None):
+            return path if dir_fd is None else os.path.join(os.readlink(f'/proc/self/fd/{dir_fd}'), path)
+
+        def lstat(path, *, dir_fd=None, error=FileNotFoundError):
+            if where(path, dir_fd).endswith('settings.json'):
                 raise error(errno.ENOENT if error is FileNotFoundError else errno.EACCES, 'test', path)
-            return real_lstat(path)
+            return real_lstat(path, dir_fd=dir_fd)
 
-        def scandir(path='.'):
-            if str(path).endswith('attachments/a1'):
-                raise FileNotFoundError(errno.ENOENT, 'gone', path)
-            return real_scandir(path)
-        with mock.patch.object(os, 'lstat', lstat), mock.patch.object(os, 'scandir', scandir):
+        def stat_(path, *, dir_fd=None, follow_symlinks=True):  # T3 removes a1 just before the walk enters it
+            answer = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+            if not isinstance(path, int) and where(path, dir_fd) == a1:
+                os.rename(a1, a1 + '.old')
+            return answer
+        with mock.patch.object(os, 'lstat', lstat), mock.patch.object(os, 'stat', stat_):
             planned = {e['path'] for e in coldcopy.plan(userdata, live=True)[0]}
             self.assertNotIn('settings.json', planned)
             self.assertNotIn('attachments/a1/photo.png', planned)
             self.assertIn('statev2.sqlite', planned)
+            os.rename(a1 + '.old', a1)
             with self.assertRaises(FileNotFoundError):  # T3 stopped: nothing may go missing in the walk
                 coldcopy.plan(userdata)
-        with mock.patch.object(os, 'lstat', lambda p: lstat(p, PermissionError)), self.assertRaises(PermissionError):
+        with mock.patch.object(os, 'lstat', lambda p, *, dir_fd=None: lstat(p, dir_fd=dir_fd, error=PermissionError)), \
+                self.assertRaises(PermissionError):
             coldcopy.plan(userdata, live=True)
 
     def test_a_folder_t3_swaps_for_a_link_mid_walk_is_never_walked_into(self):
-        # Listed as a folder, a link when looked at: nothing below it is planned, so no copy writes through a link.
-        userdata, real_lstat, real_readlink = self.m.path('home/userdata'), os.lstat, os.readlink
-        swapped = os.path.join(userdata, 'attachments', 'a1')
-        link = os.path.join(userdata, 'attachments', 'latest')
-        with mock.patch.object(os, 'lstat', lambda p: real_lstat(link if p == swapped else p)), \
-                mock.patch.object(os, 'readlink', lambda p: real_readlink(link if p == swapped else p)):
-            planned = {e['path']: e['kind'] for e in coldcopy.plan(userdata, live=True)[0]}
-        self.assertEqual(planned['attachments/a1'], 'link')
+        # Checked to be a folder (not a link) just before the walk enters it, then swapped by T3 for a link to a tree
+        # outside the home: nothing below it is planned, so the pre-copy never reads outside the home and no copy
+        # writes through a link. The swap happens right after the walk's own link check (walk: islink by path; fwalk:
+        # stat of the name without following).
+        userdata, real_islink, real_stat = self.m.path('home/userdata'), os.path.islink, os.stat
+        swapped_dir, outside = os.path.join(userdata, 'attachments', 'a1'), self.m.path('outside')
+        os.makedirs(outside)
+        open(os.path.join(outside, 'secret'), 'w').close()
+        swapped = []
+
+        def t3_swaps(path, answer):
+            if path == swapped_dir and not swapped:
+                os.rename(swapped_dir, swapped_dir + '.old')
+                os.symlink(outside, swapped_dir)
+                swapped.append(path)
+            return answer
+
+        def islink(p):
+            return t3_swaps(p, real_islink(p))
+
+        def stat_(p, *, dir_fd=None, follow_symlinks=True):
+            full = p if dir_fd is None else os.path.join(os.readlink(f'/proc/self/fd/{dir_fd}'), p)
+            return t3_swaps(full, real_stat(p, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
+        with mock.patch.object(os.path, 'islink', islink), mock.patch.object(os, 'stat', stat_):
+            planned = {e['path'] for e in coldcopy.plan(userdata, live=True)[0]}
+        self.assertTrue(swapped)
+        self.assertIn('attachments/a1', planned)
         self.assertEqual([p for p in planned if p.startswith('attachments/a1/')], [])
 
     def test_a_pre_copied_file_removed_or_changed_in_the_copy_folder_meanwhile_is_copied_again(self):
@@ -782,8 +807,11 @@ class PreCopy(CopyBase):
 
         with mock.patch.object(coldcopy, '_wait_stopped', fails), self.assertRaises(RuntimeError):
             self.copy()
-        self.assertEqual(len(self.copies()), 1, 'this run removed its own once T3 ran again')
-        self.assertEqual(self.steps()[-2:], [('drop-pre-copy', 'started'), ('drop-pre-copy', 'done')])
+        self.assertEqual(self.copies(), [], "the first run's pre-copy went first, this run's own once T3 ran again")
+        drops = [s['data']['dest'] for s in self.last_run()['steps']
+                 if s['step'] == 'drop-pre-copy' and s['phase'] == 'started']
+        self.assertEqual(len(drops), 2)
+        self.assertEqual(self.steps()[:2], [('drop-pre-copy', 'started'), ('drop-pre-copy', 'done')])
 
     def test_a_failed_removal_keeps_a_refusal_a_refusal_and_the_next_run_removes_the_folder(self):
         self.distinct_stamps()
@@ -889,10 +917,20 @@ class Guard(CopyBase):
         code, result = check.run_check(config.load(), self.adapter)
         self.assertEqual(code, 0, result)
         self.assertIn('its own pre-copy folder', ' '.join(result['info']))
-        # The next run removes it first: the journal names it as that run's pre-copy, and that run never stopped T3.
+        # The next run removes it first: the journal names it as that run's pre-copy, the run never copied at a
+        # stop, and the folder's mark names that run; a folder of the same name another run marked stays.
         self.distinct_stamps()
-        result = self.copy(owner_says_go=True)
-        self.assertEqual(self.copies(), [os.path.basename(result['copy'])])
+        mark = os.path.join(self.m.backups, name, coldcopy.PRE_COPY_MARK)
+        with open(mark) as f:
+            own = f.read()
+        with open(mark, 'w') as f:
+            f.write('another-run')
+        first = self.copy(owner_says_go=True)
+        self.assertEqual(self.copies(), sorted([name, os.path.basename(first['copy'])]))
+        with open(mark, 'w') as f:
+            f.write(own)
+        second = self.copy(owner_says_go=True)
+        self.assertEqual(self.copies(), sorted([os.path.basename(first['copy']), os.path.basename(second['copy'])]))
 
     def test_a_copy_killed_mid_copy_has_no_manifest_and_the_guard_starts_t3(self):
         run = self.killed('''

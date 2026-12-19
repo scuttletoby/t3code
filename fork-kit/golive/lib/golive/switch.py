@@ -516,7 +516,6 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     why = coldcopy._home_problem(cfg) or _blind(cfg, adapter, server)
     if why is not None:
         raise journal.Refused(f'{why}; nothing was changed')
-    coldcopy.drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
     try:
         keep_bytes = keptruntime.plan_keep(cfg, server['version'], cfg.free_floor_mb * MB)
     except ValueError as e:
@@ -587,6 +586,7 @@ def run_switch(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fals
 
 def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
     with journal.run(cfg.state_dir, 'switch') as run:
+        coldcopy.drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
         p = _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok)
         if p is None:
             say(f'the live T3 already runs {cfg.target_version}: nothing to do')

@@ -173,13 +173,17 @@ terminal included; `--here` runs it in the calling process and is refused inside
    still runs): everything step 6 takes, into the new copy folder, with no fsync per file but one `syncfs` of the
    backup disk at the end, then every copied file read back from disk. What T3 removes or replaces by another kind
    while it is walked is left out (only "no such file", "not a folder" and "not a link" are forgiven while T3 runs;
-   any other error still refuses), and T3's own temp folders (`t3-write-XXXXXX`, upstream's atomic writes) are
+   any other error still refuses; each folder is listed through a handle checked to be the folder it was, so one
+   T3 swaps for a link is never walked through), and T3's own temp folders (`t3-write-XXXXXX`, upstream's atomic writes) are
    never taken, live or stopped. A refusal or error that ends the run before step 6 began removes this run's own
    pre-copy (step `drop-pre-copy`), after a stop only once T3 runs again, verified (no home-sized delete ever runs
-   while T3 may be down); from step 6 on the folder is kept as before. A kill, or a removal that failed, leaves it (no manifest: never used, `status` names
-   it); the next `copy` or `switch` removes it first (the journal names it as that run's pre-copy and that run
-   never began to stop T3). A run whose only started steps are these needs no settling, and a failed removal never
-   turns a refusal into a run that needs settling.
+   while T3 may be down); from step 6 on the folder is kept as before. A kill, or a removal that failed or was
+   held back, leaves it (no manifest: never used, `status` names it); the next `copy` or `switch` removes it as
+   its very first step, before any check (so a leftover is never why there is no room), when the journal names it
+   as that run's pre-copy, that run never began step 6, and the folder's `.golive-pre-copy` file names that run
+   (never another run's folder of the same name). One it cannot remove is journalled and never blocks the run. A
+   run whose only started steps are these needs no settling, and a failed removal never turns a refusal into a run
+   that needs settling.
 3. **Guard**: a second detached unit (`t3-golive guard`) waits for this run to end however it ends; if the run
    stopped T3 and left it stopped (killed, crashed), it starts T3 again, and it runs the post hooks if the run
    ran the pre hooks but not the post hooks. If it cannot read the journal it fails open: it starts T3 if the
