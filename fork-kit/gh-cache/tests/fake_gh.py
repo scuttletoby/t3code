@@ -2,7 +2,7 @@
 """A stand-in for GitHub's gh in the gh-cache tests: no network. Every call is one line in $FAKE_GH_DIR/calls.jsonl.
 
 State in $FAKE_GH_DIR: `rest` (the REST body; its ETag is a hash of it), `gql` (what GraphQL reads print), `fail`
-(an HTTP status every call fails with), `sleep` (seconds each GraphQL read takes), `checks_exit`
+(an HTTP status every call fails with; 403 is a used-up rate limit), `sleep` (seconds each GraphQL read takes), `checks_exit`
 (what `pr checks` exits with: 1 a check failed, 8 one is pending), `project` (what `project item-list|field-list`
 prints), `probe` (the board's updatedAt in a project probe; `probe_items` items, `probe_fail` makes the probe
 fail, `probe_item` the first item's updatedAt, `probe_after` the board's updatedAt once the next real board read ran). Like
@@ -82,7 +82,10 @@ def main(argv):
         body = read('rest', '{}')
         etag = 'W/"%s"' % hashlib.sha256(body.encode()).hexdigest()[:16]
         out = []
-        if fail:
+        if fail == '403':
+            status, line, body, code = 403, 'HTTP/2.0 403 Forbidden', '{"message":"API rate limit exceeded"}', 1
+            sys.stderr.write('gh: API rate limit exceeded for user ID 1. (HTTP 403)\n')
+        elif fail:
             status, line, body, code = int(fail), f'HTTP/2.0 {fail} Bad Gateway', '{"message":"Server Error"}', 1
             sys.stderr.write(f'gh: Server Error (HTTP {fail})\n')
         elif headers.get('If-None-Match', '').replace('W/', '') == etag.replace('W/', ''):
@@ -91,7 +94,11 @@ def main(argv):
         else:
             status, line, code = 200, 'HTTP/2.0 200 OK', 0
         if '--include' in argv:
-            out.append(f'{line}\r\nEtag: {etag}\r\nX-Ratelimit-Remaining: 10\r\n\r\n')
+            left = 0 if fail == '403' else int(read('left').strip() or 4000)
+            reset = read('reset').strip() or '1797650585'
+            out.append(f'{line}\r\nEtag: {etag}\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: {left}\r\n'
+                       f'X-Ratelimit-Used: {5000 - left}\r\nX-Ratelimit-Reset: {reset}\r\n'
+                       'X-Ratelimit-Resource: core\r\n\r\n')
         if status == 200:
             out.append(jq(body, expr) if expr else body)
         elif status != 304:
