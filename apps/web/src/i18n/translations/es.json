@@ -23440,5 +23440,14 @@
   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " en caché"],
   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
   "a9de1f058a7e1f55": ["Salida: ", ["tokens"]],
-  "eaf3beb8101eccd9": "Ninguna opción seleccionada"
+  "eaf3beb8101eccd9": "Ninguna opción seleccionada",
+  "170b2b69dc0026b7": [
+    "Comparte su inicio de sesión de Codex con ",
+    ["providers"],
+    ". Iniciar sesión aquí también cambia la cuenta en esos. Da al proveedor añadido su propia ruta de home sombra o deja su home vacío."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " ya inicia sesión en este home de Codex. Ambos usarían una sola cuenta, e iniciar sesión en cualquiera cambia ambos. Deja el home vacío para que este proveedor tenga su propio inicio de sesión."
+  ]
 }

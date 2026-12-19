@@ -40,6 +40,29 @@ import {
 import { codexContinuationIdentity } from "./CodexHomeLayout.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { HttpClient } from "effect/http";
+
+/**
+ * Fork: name the real reason a managed Codex check failed when it is a Codex home problem (for
+ * example a shadow home Windows refused to link). Other errors keep the plain text, so received
+ * data in an error message never reaches clients.
+ */
+export function codexCheckFailureMessage(cause: unknown): string {
+  const plain = "Could not check Codex right now. Retry, or reconnect in provider settings.";
+  let current: unknown = cause;
+  for (let depth = 0; depth < 3 && current instanceof Error; depth += 1) {
+    const tag = "_tag" in current ? String(current._tag) : "";
+    if (tag.startsWith("CodexShadowHome")) {
+      const reason = current.message.trim();
+      if (!reason) return plain;
+      const shown = reason.length > 300 ? `${reason.slice(0, 297)}...` : reason;
+      const sentence = /[.!?]$/.test(shown) ? shown : `${shown}.`;
+      return `Could not check Codex right now: ${sentence} Retry, or reconnect in provider settings.`;
+    }
+    current = current.cause;
+  }
+  return plain;
+}
+
 const DRIVER = ProviderDriverKind.make("codex");
 const INSTALLING_PHASES: ReadonlySet<ProviderInstallState["phase"]> = new Set([
   "downloading",
@@ -263,7 +286,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             : {}),
         }),
       ),
-      Effect.catch(() =>
+      Effect.catch((cause) =>
         runtime.auth.read.pipe(
           Effect.orElseSucceed(() => Option.none()),
           Effect.map((current) => ({
@@ -288,7 +311,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             ...(Option.isSome(current) && current.value.scopes.includes("chatgpt.tokens.use.direct")
               ? { usageLimits }
               : {}),
-            message: "Could not check Codex right now. Retry, or reconnect in provider settings.",
+            message: codexCheckFailureMessage(cause),
           })),
         ),
       ),

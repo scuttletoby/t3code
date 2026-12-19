@@ -767,6 +767,8 @@ interface ProviderInstanceCardProps {
   readonly instance: ProviderInstanceConfig;
   readonly driverOption: ProviderClientDefinition | undefined;
   readonly liveProvider: ServerProvider | undefined;
+  /** Fork: other enabled providers that sign in to the same Codex auth.json. */
+  readonly sharedSignInWith?: ReadonlyArray<string> | undefined;
   readonly mode: "list" | "editor";
   readonly selected?: boolean | undefined;
   readonly onSelect?: (() => void) | undefined;
@@ -836,11 +838,14 @@ function useCustomModelSaves(
 
 /** Unknown drivers stay read-only to preserve fork config. projectOverride switches affect only the
  * project, not instance.enabled. */
+const NO_SHARED_SIGN_IN: ReadonlyArray<string> = [];
+
 export function ProviderInstanceCard({
   instanceId,
   instance,
   driverOption,
   liveProvider,
+  sharedSignInWith = NO_SHARED_SIGN_IN,
   mode,
   selected = false,
   onSelect,
@@ -1225,6 +1230,16 @@ export function ProviderInstanceCard({
     </Popover>
   ) : null;
 
+  const sharedSignInNotice =
+    sharedSignInWith.length > 0 ? (
+      <span
+        role="status"
+        className="mt-1 block text-xs leading-snug text-warning [overflow-wrap:anywhere]"
+      >
+        {gt`Shares its Codex sign-in with ${{ providers: sharedSignInWith.join(", ") }}. Signing in here switches the account for those too. Give the added provider its own shadow home path, or leave its home empty.`}
+      </span>
+    ) : null;
+
   if (mode === "list") {
     return (
       <div
@@ -1283,6 +1298,7 @@ export function ProviderInstanceCard({
                 </span>
               </ProviderStatusDiagnostic>
             </span>
+            {sharedSignInNotice}
           </span>
         </div>
         <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
@@ -1366,6 +1382,7 @@ export function ProviderInstanceCard({
           {restartNotice}
         </p>
       ) : null}
+      {sharedSignInNotice}
       {versionAdvisory && onRunVersionAction ? (
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <ProviderVersionUpdateAction

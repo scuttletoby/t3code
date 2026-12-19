@@ -23281,5 +23281,14 @@
   "f706aecb14cff5d5": ["Indata: ", ["tokens"], ", ", ["cached"], " cachade"],
   "4dfea773d58f15a8": ["Indata: ", ["tokens"]],
   "a9de1f058a7e1f55": ["Utdata: ", ["tokens"]],
-  "eaf3beb8101eccd9": "Inget valt"
+  "eaf3beb8101eccd9": "Inget valt",
+  "170b2b69dc0026b7": [
+    "Delar sin Codex-inloggning med ",
+    ["providers"],
+    ". Att logga in här byter kontot för dem också. Ge den tillagda leverantören en egen skuggkatalog eller lämna dess hemkatalog tom."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " loggar redan in i den här Codex-hemkatalogen. Båda skulle använda ett konto, och inloggning i någon av dem byter båda. Lämna hemkatalogen tom så får leverantören en egen inloggning."
+  ]
 }

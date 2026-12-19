@@ -23449,5 +23449,14 @@
   "f706aecb14cff5d5": ["Entrada: ", ["tokens"], ", ", ["cached"], " em cache"],
   "4dfea773d58f15a8": ["Entrada: ", ["tokens"]],
   "a9de1f058a7e1f55": ["Saída: ", ["tokens"]],
-  "eaf3beb8101eccd9": "Nenhuma opção selecionada"
+  "eaf3beb8101eccd9": "Nenhuma opção selecionada",
+  "170b2b69dc0026b7": [
+    "Compartilha o login do Codex com ",
+    ["providers"],
+    ". Entrar aqui também troca a conta nesses. Dê ao provedor adicionado seu próprio caminho de home sombra ou deixe o home vazio."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " já entra neste home do Codex. Os dois usariam uma única conta, e entrar em qualquer um troca os dois. Deixe o home vazio para que este provedor tenha seu próprio login."
+  ]
 }

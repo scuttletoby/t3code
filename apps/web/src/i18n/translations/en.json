@@ -23140,5 +23140,14 @@
   "f706aecb14cff5d5": ["Input: ", ["tokens"], ", ", ["cached"], " cached"],
   "4dfea773d58f15a8": ["Input: ", ["tokens"]],
   "a9de1f058a7e1f55": ["Output: ", ["tokens"]],
-  "eaf3beb8101eccd9": "None selected"
+  "eaf3beb8101eccd9": "None selected",
+  "170b2b69dc0026b7": [
+    "Shares its Codex sign-in with ",
+    ["providers"],
+    ". Signing in here switches the account for those too. Give the added provider its own shadow home path, or leave its home empty."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " already signs in to this Codex home. Both would use one account, and signing in to either switches both. Leave the home empty to give this provider its own sign-in."
+  ]
 }
