@@ -105,8 +105,7 @@ it.layer(layer)("fork Codex instance home", (it) => {
         // The driver and the adapter each resolve their own layout from it, and set it up again.
         const layout = yield* resolveCodexHomeLayout(config);
         expect(layout.effectiveHomePath).toBe(shadowHome);
-        expect(ForkCodexHome.keepsLocalEntries(layout)).toBe(true);
-        yield* materializeCodexShadowHome(layout, ForkCodexHome.keepsLocalEntries(layout));
+        yield* materializeCodexShadowHome(layout);
         expect(yield* fs.readFileString(path.join(shadowHome, "config.toml"))).toBe(
           'model = "local"\n',
         );

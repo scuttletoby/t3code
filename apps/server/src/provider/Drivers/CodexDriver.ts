@@ -262,7 +262,7 @@ export const CodexDriver: ProviderDriver<
       },
       ...ForkCodexHome.runtimePaths(homeLayout),
     });
-    yield* materializeCodexShadowHome(homeLayout, ForkCodexHome.keepsLocalEntries(homeLayout)).pipe(
+    yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.mapError(
         (cause) =>
           new ProviderDriverError({
