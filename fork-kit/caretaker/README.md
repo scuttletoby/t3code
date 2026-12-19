@@ -59,11 +59,16 @@ the head (read with the CI runs, ETag: free when unchanged). A red writer starts
 checks; only a new head or a check that newly fails at the same head starts another. Its brief asks it, when it
 stops without a push, to end its PR comment with a `<!-- caretaker-red head=... checks=[...] -->` line; before
 queueing, the caretaker reads the PR's comments since the head commit, and a line that covers this head and these
-checks means the cause is told: no writer, and the report links that comment.
+checks means the cause is told: no writer, and the report links that comment. Only a line by someone with write
+access (OWNER, MEMBER or COLLABORATOR) counts, and only one whose checks are a list of names; any other is skipped.
+Comments are read in write mode only. A red writer waits until every run at the head has finished, so a slow check
+that fails later is in the first writer's checks, not a reason for a second writer; a run that has not finished
+after `writerHours` since the last push shows up in the report as needing a look.
 
-**Parked PRs.** A PR with a label in `parkedLabels` (default `["parked"]`) or "parked ..." in its title (for
-example "(parked for upstream #123)") is red or idle on purpose: no writer of any kind, no CI reads, and the report
-lists it under **Parked** with the reason (the label, or the title's words up to the closing bracket).
+**Parked PRs.** A PR with a label in `parkedLabels` (default `["parked"]`) or a parked reason in its title
+("(parked for upstream #123)", "[parked]" or a title that starts with "parked:") is red or idle on purpose: no
+writer of any kind, no CI reads, and the report lists it under **Parked** with the reason (the label, or the title's
+words up to the closing bracket). A title that only mentions parking ("Show parked PRs") is not parked.
 
 **Red main (`mainRed`, opt-in per repository).** The newest finished run of each listed workflow on the default
 branch is read every run (with the ETag of the last answer: unchanged is a free 304). When it failed, timed out or

@@ -209,7 +209,8 @@ class World:
             self.writes.append(('edit', path))
             return {}
         if method == 'GET' and '/comments' in path:
-            return [c for c in self.comments.values() if path.startswith(c['issue'])]
+            return [dict(c, html_url=f'https://github.com/o/r/pull/{c["id"]}') for c in self.comments.values()
+                    if path.startswith(c['issue'])]
         raise AssertionError(f'unexpected {method} {path}')
 
 
@@ -274,14 +275,17 @@ class Rules(unittest.TestCase):
         self.assertEqual([(x['kind'], x['pr']) for x in a], [('green', 6), ('idle', 7)])
         self.assertEqual([(x['kind'], x['ref']) for x in f if not x['handled']], [('pr.owner', '#10')])
         # parked on purpose (red by design, waiting for upstream): no writer of any kind, listed with its reason
+        # (a title that only mentions parking is not parked)
         pk = [view(pr(40, checks='FAILURE', title='Desktop updates (parked for upstream #17588)')),
-              view(pr(41, mergeable='CONFLICTING', labels=['parked'])), view(pr(42, title='Un-parked: go'))]
+              view(pr(41, mergeable='CONFLICTING', labels=['parked'])), view(pr(42, title='Un-parked: go')),
+              view(pr(43, title='Caretaker: parked PRs get none; show parked PRs')),
+              view(pr(44, checks='FAILURE', title='[parked] waits for the new API'))]
         sk = {f'{k}:{n}:{pk[i]["head"][:12]}': NOW - 3600 for i, (k, n) in enumerate(
-            [('red', 40), ('conflict', 41), ('green', 42)])}
+            [('red', 40), ('conflict', 41), ('green', 42), ('green', 43), ('red', 44)])}
         pa, pf, _ = rules.plan_prs(dict(day, parkedLabels=['parked']), pk, Nobody(), sk, {}, NOW)
-        self.assertEqual([x['pr'] for x in pa], [42])
+        self.assertEqual([x['pr'] for x in pa], [42, 43])
         text = report.render('r', 'write', pf, [], [], NOW, 5)[0]
-        self.assertIn('**Parked (2)**: #40 (parked for upstream #17588); #41 (label parked)', text)
+        self.assertIn('**Parked (3)**: #40 (parked for upstream #17588); #41 (label parked); #44 (parked)', text)
         self.assertEqual(rules.plan_prs(rcfg(), prs[:2], Nobody(), seen, {}, NOW)[0], [], 'report mode: idleHours')
 
     def test_ci_cause_rerun_once_then_the_bypass_writer(self):
@@ -537,8 +541,13 @@ class Cycle(unittest.TestCase):
         with open(brief) as f:
             self.assertIn(rules.red_mark(head, ['Lint']), f.read())
         # the writer told the cause in a comment; the state is lost: that comment, not a second writer
-        w.comments[90] = {'id': 90, 'issue': 'repos/o/r/issues/30/comments',
+        # (a mark with a typo is skipped, not a crash; a mark by someone without write access does not count)
+        w.comments[88] = {'id': 88, 'issue': 'repos/o/r/issues/30/comments', 'author_association': 'OWNER',
+                          'body': f'<!-- caretaker-red head={head} checks=[[1]] -->'}
+        w.comments[90] = {'id': 90, 'issue': 'repos/o/r/issues/30/comments', 'author_association': 'OWNER',
                           'body': 'stale base, not this PR\n' + rules.red_mark(head, ['Lint'])}
+        self.assertIsNone(rules.red_told([{'body': rules.red_mark(head, ['Lint']), 'association': 'NONE'}], head,
+                                         ['Lint']))
         os.remove(os.path.join(self.tmp, 'state.json'))
         self.cycle(NOW + 3800)
         self.cycle(NOW + 7400)
@@ -554,6 +563,19 @@ class Cycle(unittest.TestCase):
         # an entry from before checks were kept (or with unreadable checks) covers every check at its head
         self.assertTrue(rules.covered({'id': 'w', 'at': NOW}, ['Tests']))
         self.assertFalse(rules.covered({'id': 'w', 'at': NOW, 'checks': ['Lint']}, ['Lint', 'Tests']))
+        # a check still running when the PR turns red: the writer waits for it, then one writer for all of them
+        w.prs[31] = pr(31, checks='FAILURE')
+        h31 = w.prs[31]['headRefOid']
+        w.runs[611] = dict(w.runs[601], id=611, head=h31)
+        w.runs[612] = dict(w.runs[611], id=612, name='Build', workflow_id=2, status='in_progress', conclusion=None)
+        self.cycle(NOW + 8000)
+        self.cycle(NOW + 11700)
+        self.assertEqual([i for i in self.added if '-red-31-' in i], [])
+        w.runs[612].update(status='completed', conclusion='failure')
+        self.cycle(NOW + 11800)
+        self.cycle(NOW + 11900)
+        self.assertEqual([i for i in self.added if '-red-31-' in i],
+                         [f'care-r-red-31-{h31[:7]}-' + apply.digest('Build\nLint')[:6]])
 
     def test_red_before_tests_reruns_once_then_bypass_writer_and_names_the_runner(self):
         w = self.w

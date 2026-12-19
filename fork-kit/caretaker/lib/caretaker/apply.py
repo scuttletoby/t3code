@@ -193,14 +193,14 @@ class Applier:
         if checks:              # one writer per (PR, head, failing checks): a new failing check is a new id
             iid += '-' + digest('\n'.join(sorted(checks)))[:6]
         rec = {'id': iid, 'pr': a['pr'], 'head': a['head'], 'kind': a['kind'], 'checks': checks}
+        if not self.write:
+            return 'would', f'queue writer {iid}', rec
         if checks:
             url = rules.red_told(snapshot.pr_comments(self.gh, repo, a['pr'], pr.get('committedAt')), a['head'],
                                  checks)
             if url:             # told already (by a writer whose state was lost, or a person): no second writer
                 ctx['queued'][a['key']] = {'id': 'comment', 'at': self.now(), 'checks': checks, 'url': url}
                 return 'skip', f'its cause is already in a PR comment at this head ({url})', None
-        if not self.write:
-            return 'would', f'queue writer {iid}', rec
         brief = self._brief(iid, w, self._task(a, repo, words, cfg['ownerLabel']))
         item = {'id': iid, 'title': f'{a["kind"]} #{a["pr"]}: {a["title"]}'[:120], 'kind': 'writer',
                 'brief': brief, 'repo': repo, 'pr': a['pr'],

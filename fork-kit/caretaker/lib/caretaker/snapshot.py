@@ -174,7 +174,7 @@ def one_pr(gh, repo, number):
 
 
 def pr_comments(gh, repo, number, since=None, pages=10):
-    """[{url, body}] of a pull request's comments (updated since `since`, an ISO time, when given), read whole or a
+    """[{url, body, association}] of a pull request's comments (updated since `since`, an ISO time, when given), read whole or a
     GhError."""
     split(repo)
     q = f'&since={urllib.parse.quote(since, safe="")}' if since else ''
@@ -183,7 +183,8 @@ def pr_comments(gh, repo, number, since=None, pages=10):
         data = gh.rest('GET', f'repos/{repo}/issues/{int(number)}/comments?per_page=100&page={page}{q}')
         if not isinstance(data, list):
             raise GhError(f'{repo}#{number}: comments not readable')
-        out += [{'url': c.get('html_url') or '', 'body': c.get('body') or ''} for c in data if isinstance(c, dict)]
+        out += [{'url': c.get('html_url') or '', 'body': c.get('body') or '', 'association': c.get('author_association')}
+                for c in data if isinstance(c, dict)]
         if len(data) < 100:
             return out
     raise GhError(f'{repo}#{number}: more than {pages * 100} comments: not read whole')

@@ -119,14 +119,16 @@ def plan_runners(events, now, hours=6, alert=3):
                    for r, es in by.items() if len(es) >= alert), key=lambda x: -x[1])
 
 
-def plan_prs(cfg, prs, work, seen, queued, now, ci=None, failing=None):
+def plan_prs(cfg, prs, work, seen, queued, now, ci=None, failing=None, running=None):
     """Open pull requests: stuck ones get a writer through the slot filler (cfg.stuck.<kind> == 'queue') once per
     head, or a finding. `seen` {key: first seen} is updated in place (keys not seen this run are dropped by the
     caller). `ci` {PR number: (rerun runs, again runs)} are red heads that failed before their tests ran (plan_ci):
     a first failure is rerun at once, a repeat becomes kind 'infra' (a writer for the owner-bypass path).
     `failing` {PR number: [failed run names]}: a red writer starts once per (PR, head, failing checks); a check that
-    newly fails at the same head starts one more, nothing else does (see `covered`)."""
-    ci, failing = ci or {}, failing or {}
+    newly fails at the same head starts one more, nothing else does (see `covered`). `running` {PR number: [names of
+    its runs not finished]}: a red writer waits until every run at the head has finished, so a slow check that fails
+    later is in the first writer's checks, not a reason for a second one."""
+    ci, failing, running = ci or {}, failing or {}, running or {}
     repo, st = cfg['repo'], cfg['stuck']
     skip = set(cfg['skipLabels'])
     actions, findings, keys = [], [], set()
@@ -201,6 +203,13 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None, failing=None):
             continue
         if kind == 'infra':
             grace = 0                                      # CI ran twice and nobody pushed: nothing to wait for
+        busy = running.get(n) if kind == 'red' else None
+        if mode == 'queue' and busy:
+            late = quiet >= st['writerHours'] * 3600       # a run that never finishes must not hide the red PR
+            findings.append(finding(f'pr.{kind}', ref, f'{words}; a writer is queued once its running checks '
+                                    f'finish ({", ".join(busy)})', 'look at those runs (a runner stuck?)' if late
+                                    else '', not late))
+            continue
         if mode == 'queue' and now - first >= grace and quiet >= grace:
             actions.append({'type': 'queue.writer', 'key': key, 'kind': kind, 'pr': n, 'head': pr['head'],
                             'branch': pr['branch'], 'base': pr['base'], 'title': pr['title'], 'words': words,
@@ -214,17 +223,20 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None, failing=None):
     return actions, findings, keys
 
 
-PARKED_TITLE = re.compile(r'(?<![\w-])parked\b[^)\]]*', re.I)
+# only a reason in brackets, "(parked for upstream #17588)", or a title that starts with "parked:" / "[parked]":
+# a title that only mentions parking ("Show parked PRs") is not parked
+PARKED_TITLE = re.compile(r'[(\[]\s*(parked\b[^)\]]*)|^\s*(parked\s*:.*)', re.I)
 
 
 def parked(pr, labels):
     """Why a PR is parked on purpose (red or idle by design, e.g. waiting for an upstream change), or None: a
-    parked label, or "parked ..." in its title (the words up to a closing bracket are the reason). No writer then."""
+    parked label, or "(parked ...)" / "[parked ...]" in its title or a title that starts with "parked:" (those words
+    are the reason). No writer then."""
     hit = next((x for x in pr['labels'] if x in labels), None)
     if hit:
         return f'label {hit}'
     m = PARKED_TITLE.search(pr.get('title') or '')
-    return m.group(0).strip() if m else None
+    return (m.group(1) or m.group(2)).strip() if m else None
 
 
 def covered(q, checks):
@@ -246,15 +258,23 @@ def red_mark(head, checks):
     return f'<!-- caretaker-red head={head} checks={json.dumps(sorted(checks))} -->'
 
 
+TOLD_BY = ('OWNER', 'MEMBER', 'COLLABORATOR')
+
+
 def red_told(comments, head, checks):
-    """The URL of a PR comment that already tells the cause of these failing checks at this head, or None."""
+    """The URL of a PR comment that already tells the cause of these failing checks at this head, or None. Only a
+    comment by someone with write access counts (anyone else could stop a writer), and only a mark whose checks are a
+    list of names (a typo is skipped, never a crash)."""
     for c in comments:
+        if c.get('association') not in TOLD_BY:
+            continue
         for m in RED_MARK.finditer(c.get('body') or ''):
             try:
                 told = json.loads(m.group(2))
             except ValueError:
                 continue
-            if m.group(1) == head and isinstance(told, list) and set(checks) <= set(told):
+            if (m.group(1) == head and isinstance(told, list) and all(isinstance(x, str) for x in told)
+                    and set(checks) <= set(told)):
                 return c.get('url') or '?'
     return None
 
