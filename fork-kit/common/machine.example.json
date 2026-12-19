@@ -153,7 +153,6 @@
       "t3Binaries": ["/opt/example/t3/bin/t3"],
       "issueLabels": { "example-owner/repo": ["type:", "size:", "area:"] },
       "issueDuplicates": ["example-owner/repo"],
-      "directMergeRepos": ["example-owner/repo-without-conveyor"],
       "issueCheckedRepos": [{ "repo": "example-owner/repo", "use": "example issue new" }],
       "sharedUnits": [
         "ci.slice",

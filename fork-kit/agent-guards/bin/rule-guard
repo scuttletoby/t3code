@@ -63,20 +63,6 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `heavy` with no --kind does not (3072 MB, learned as nothing); a test already in a job passes, so a fixed
             command is never wrapped twice. The fix: `heavy --kind <testKind> --mb <testMb> -- <the command>`.
             `--help`/`-h` pass. Not judged in text that runs on another machine.
-  prMerge   (#870) a pull request merged or its branch updated by hand: `gh pr merge` (not with `--disable-auto` or
-            help, as flags: `--subject --help` merges) and `gh pr update-branch`, also with gh's flags before the
-            group or the verb (`gh -R o/r pr merge`, `gh pr --repo=o/r merge`: gh_canon, which the other gh rules
-            read too); `gh api` sending anything but GET to `/pulls/N/merge`, `/pulls/N/update-branch` or
-            `repos/O/R/merges`, or to an endpoint a variable may make one; `gh api graphql` whose query names
-            mergePullRequest, updatePullRequestBranch, enablePullRequestAutoMerge, enqueuePullRequest or
-            mergeBranch, in a field, an `@FILE`, `--input FILE` or stdin it can read (one it cannot: refused); a gh
-            alias that does (`gh alias set|import`, or one of gh's config.yml used). Merges go through the merge
-            conveyor only (the `fork:merge-ready` label). Judged after upstream, so a merge into an upstream repo
-            still says upstream. For the repos in ruleGuard.directMergeRepos (no conveyor serves them; none by default)
-            one form passes (direct_merge): the whole command is `gh pr merge NUMBER -R OWNER/REPO` (or the pull
-            request's URL) with flags of a short list, in plain characters. Every other spelling stays refused there,
-            and so do `--admin`, `gh api` (REST has no --admin to refuse: an account that may bypass the repo's rules
-            would), update-branch and an alias.
   rmVar     (#870) a recursive `rm` (`-r`, `-R`, `--recursive` or a prefix like `--rec`, in any flag group; also
             in a `trap` text and run by xargs: the text piped in) of a path whose text holds a variable that may be
             empty: `$X`, `${X}`, `${X%/}`, `${X:-}`, `$1`, `$@`, or one a shell already expanded (`bash -c "rm -rf
@@ -150,8 +136,7 @@ and with an unknown folder (`git -C "$VAR"`, `cd "$VAR"`): a remote other than "
 in that folder, a gh write naming no repo whose clone the guard sees but that folder's remotes differ (worktrees of
 one clone share them), and a package script from a folder with no package.json above (nothing to look up; with one,
 the workspace root's script is judged, so `cd "$PKG" && vp run test` from the root is refused: the safe side); for
-prMerge, curl to the merge API, the fork's MCP merge tool and a gh alias when gh's config cannot be read; for rmVar,
-a `$(..)` in the path (a command's output) and `find -delete`; for secretRead, a file named in a variable (`cat
+rmVar, a `$(..)` in the path (a command's output) and `find -delete`; for secretRead, a file named in a variable (`cat
 "$F"`), a folder searched whole (`grep -r KEY .`), a copy read later (`cp .env x; cat x`), a loop reading it (`while
 read ..; done < .env`), a symlink to one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in`
 and an interpreter that opens it; for unitFreeze, `kill -STOP PID` / `pkill -STOP` of a runner's processes (no unit
@@ -167,6 +152,8 @@ nothing but issueDuplicates' cache. Tests: fork-kit/agent-guards/tests/rule-guar
 import fnmatch, json, os, re, shlex, shutil, signal, subprocess, sys
 
 NAME = 'rule-guard'
+# the names ruleGuard.off takes; prMerge (#870) was removed 12-19 (agents merge by hand again): its name and
+# ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling')
 
@@ -273,17 +260,7 @@ GH_OWN = {'fork', 'create', 'clone', 'set-default', 'view', 'list', 'ls'}   # gh
 GH_API_WRITES = ('-f', '-F', '--field', '--raw-field', '--input')
 GH_OWNER = {'secret': {'--user', '-u', '--org', '-o'}, 'variable': {'--org', '-o'}}   # they name no repo
 GH_OWNER_REPOS = {'--repos', '-r'}   # the repos a user's or an org's secret or variable is for
-# prMerge (#870): gh's verbs that merge a pull request or update its branch, the REST paths and GraphQL mutations
-# that do (a branch merged into another: `POST repos/O/R/merges`, `mergeBranch`), and gh's groups that take a verb
-GH_MERGES = {'merge', 'update-branch'}
-PR_MERGE_PATH = re.compile(r'/pulls/[^/]+/(?:merge|update-branch)/?(?:[?#]|$)|/repos/[^/]+/[^/]+/merges/?(?:[?#]|$)')
-GQL_MERGES = re.compile(r'mergePullRequest|updatePullRequestBranch|enablePullRequestAutoMerge|enqueuePullRequest'
-                        r'|mergeBranch')
-# the one form of a merge let through for ruleGuard.directMergeRepos (direct_merge): the characters of the whole command
-# (none that a shell reads), its flags (the first two take a value) and the pull request
-DIRECT_TEXT = re.compile(r'[A-Za-z0-9 ./:_-]+')
-DIRECT_FLAGS = ('--repo', '--match-head-commit', '--merge', '--squash', '--rebase', '--auto', '--delete-branch')
-DIRECT_PR = re.compile(r'[1-9][0-9]*|https://github\.com/([^/]+/[^/]+)/pull/[1-9][0-9]*')
+# gh's groups that take a verb
 GH_VERB_GROUPS = GH_REPO_GROUPS | {'repo', 'gist', 'alias', 'auth', 'config', 'extension', 'ext', 'codespace', 'cs',
                                    'org', 'ssh-key', 'gpg-key', 'search'}
 # rmVar (#870): variables that are never empty ($$, $#, $?, $!, $-, $PWD)
@@ -2224,193 +2201,6 @@ def issue_duplicates_reason(ws, raws, k, cmd, ctx):
     return duplicate_reason(repo, given.get('--title'), body)
 
 
-def gql_texts(args, cmd, ctx):
-    """The texts `gh api graphql ARGS` sends (its fields, `@FILE` and `--input` files), or None when one cannot be
-    known (a variable, stdin from elsewhere, a file it cannot read)."""
-    out, i = [], 1
-    while i < len(args):
-        w = args[i]
-        name, eq, glued = w.partition('=')
-        flag, value = None, None
-        if name in ('-f', '-F', '--raw-field', '--field', '--input'):
-            flag, value = name, glued if eq else (args[i + 1] if i + 1 < len(args) else '')
-            i += 0 if eq else 1
-        elif w[:2] in ('-f', '-F') and len(w) > 2:
-            flag, value = w[:2], w[2:]
-        if flag == '--input':
-            text = known_file(value, cmd.cwd, ctx, cmd)
-            if text is None:
-                return None
-            out.append(text)
-        elif flag:
-            key, _, field = value.partition('=')
-            if HID in key or (key == 'query' and HID in field):   # a variable's value is no query
-                return None
-            if flag in ('-F', '--field') and field.startswith('@'):
-                field = known_file(field[1:], cmd.cwd, ctx, cmd)
-                if field is None:
-                    return None
-            out.append(field)
-        i += 1
-    return out
-
-
-def direct_repos():
-    return [r.lower() for r in SETTINGS.get('directMergeRepos') or ()]   # .get: the kit's lib may be an older one
-
-
-def direct_merge(command):
-    """Whether the whole command the tool runs is one plain merge in a repo of ruleGuard.directMergeRepos (#870): `gh pr
-    merge NUMBER -R OWNER/REPO` (or the pull request's URL for both) with DIRECT_FLAGS, each once, in any order, and at
-    most `env -u GH_TOKEN` before it. It reads the text itself, not what Reader made of it: in this form the shell, env
-    and gh can read each word in one way only. All else is pr_merge_reason's."""
-    text = command.strip(' \n')
-    words = text.split()
-    words = words[3:] if words[:3] == ['env', '-u', 'GH_TOKEN'] else words
-    if (not DIRECT_TEXT.fullmatch(text) or words[:3] != ['gh', 'pr', 'merge']
-            or os.environ.get('GH_HOST', 'github.com') != 'github.com'):
-        return False
-    given, rest = {}, iter(words[3:])
-    for w in rest:
-        key = '--repo' if w == '-R' else w if w.startswith('-') else 'pr'
-        if key in given or key not in ('pr', *DIRECT_FLAGS):
-            return False
-        given[key] = next(rest, '') if key in DIRECT_FLAGS[:2] else w
-    pr = DIRECT_PR.fullmatch(given.get('pr', ''))
-    if (not pr or bool(pr.group(1)) == ('--repo' in given)   # the repo is named once: by the URL or by -R
-            or not re.fullmatch('[0-9a-fA-F]{40}', given.get('--match-head-commit', '0' * 40))):
-        return False
-    return (pr.group(1) or given['--repo']).lower() in direct_repos()
-
-
-def pr_merge_reason(args, cmd, ctx):
-    """`gh ARGS` (in the order gh reads them: gh_canon): a refusal when it merges a pull request, updates its branch,
-    or merges a branch (#870), by gh pr, REST or GraphQL. Help, and taking auto-merge off, pass. A GraphQL call whose
-    query the guard cannot read is refused."""
-    if args[:1] == ['api']:
-        method, endpoint = gh_api_call(args)
-        if method == 'GET':
-            return None
-        endpoint = '/' + (endpoint or '').lstrip('/')
-        if endpoint.rstrip('/').lower().endswith('/graphql'):
-            texts = gql_texts(args, cmd, ctx)
-            if texts is None:
-                return (f'Refused by {NAME}: this `gh api graphql` call sends a query this guard cannot read (a '
-                        'variable, a file it cannot open, or stdin from elsewhere), so it cannot tell whether it '
-                        'merges a pull request or updates its branch. Write the query in the command (`-f query=..`) '
-                        'or in a file it can read; merges go through the `fork:merge-ready` label only.')
-            m = next((m for t in texts for m in [GQL_MERGES.search(t)] if m), None)
-            if not m:
-                return None
-            what = 'update-branch' if m.group(0) == 'updatePullRequestBranch' else 'merge'
-            verb = f'gh api graphql {m.group(0)}'
-        else:
-            m, segs = PR_MERGE_PATH.search(endpoint), endpoint.strip('/').split('/')
-            # a variable where the merge part could be: the whole endpoint, `repos/O/R/$X`, `pulls/N/$X`
-            if HID in segs[-1] and (len(segs) <= 4 or segs[-3] == 'pulls'):
-                return (f'Refused by {NAME}: `gh api {method}` to an endpoint this guard cannot read (a variable), so '
-                        'it cannot tell whether it merges a pull request or updates its branch. Write the endpoint '
-                        'out; merges go through the `fork:merge-ready` label only.')
-            if not m:
-                return None
-            what = m.group(0).strip('/?#').rpartition('/')[2]
-            verb = f'gh api {method} .../{what}'
-            what = 'merge' if what == 'merges' else what
-    elif args[:1] == ['pr'] and args[1:2] and args[1] in GH_MERGES:
-        row = f'pr.{args[1]}'
-        if gh_given(args[2:], row, HELP) or (args[1] == 'merge' and gh_given(args[2:], row, {'--disable-auto'})):
-            return None
-        what, verb = args[1], f'gh pr {args[1]}'
-    else:
-        return None
-    if what == 'merge':
-        repo = next((r for r in direct_repos()   # the listed one this command names
-                     if re.search(rf'(?<![\w.-]){re.escape(r)}(?![\w.-])', ctx.command, re.I)), 'owner/repo')
-        return (f'Refused by {NAME}: `{verb}` merges by hand. Merges go through the merge conveyor '
-                'only: it tests each PR on main\'s tip and merges in order. Add the label instead (`gh pr edit N '
-                '--add-label fork:merge-ready`) and stop; the conveyor merges it when it is green. `gh pr merge N '
-                '--disable-auto` and `--help` pass. A repo that no conveyor serves has nothing that reads the label: '
-                'the owner can list it in this machine\'s ruleGuard.directMergeRepos. In a listed repo a merge passes '
-                f'only as a call of its own, nothing before or after it: `gh pr merge 123 -R {repo} --squash` (123: '
-                'the pull request\'s number; or --merge, --rebase; also --auto, --delete-branch, --match-head-commit '
-                'with the full SHA; no other flag, no quotes, no variables).')
-    return (f'Refused by {NAME}: `{verb}` updates a pull request\'s branch on GitHub, which only the merge conveyor '
-            'does (it brings each ready PR up to main\'s tip itself). Label the PR `fork:merge-ready` and stop; for '
-            'a conflict, `git fetch origin && git merge origin/main` in your checkout, fix it and push.')
-
-
-def gh_config_aliases():
-    """gh's own aliases ({name: expansion}) from its config.yml (GH_CONFIG_DIR, XDG_CONFIG_HOME/gh, ~/.config/gh);
-    an expansion it cannot read (a YAML block) is HID."""
-    folder = os.environ.get('GH_CONFIG_DIR') or os.path.join(
-        os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'gh')
-    out, inside = {}, False
-    for line in read_file(os.path.join(folder, 'config.yml'), None).splitlines():
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        if not line[0].isspace():
-            inside = line.split('#')[0].rstrip() == 'aliases:'
-            continue
-        m = inside and re.match(r'\s+("[^"]*"|\'[^\']*\'|[^:\s]+):\s*(.*)$', line)
-        if m:
-            value = m.group(2).strip()
-            if value[:1] in ('"', "'") and value[-1:] == value[:1] and len(value) > 1:
-                value = value[1:-1].replace("''", "'") if value[0] == "'" else value[1:-1].replace('\\"', '"')
-            elif value[:1] in ('|', '>') or not value:
-                value = HID
-            out[m.group(1).strip('\'"')] = value
-    return out
-
-
-def unread_alias():
-    return (f'Refused by {NAME}: a gh alias whose text this guard cannot read, so it cannot tell whether it merges a '
-            'pull request. Write the alias out; merges go through the `fork:merge-ready` label only.')
-
-
-def gh_alias_reason(cmd, ws, raws, k, ctx, depth):
-    """A gh alias that merges (#870): `gh alias set NAME 'pr merge'` (its expansion judged as gh's or, with `!` or
-    --shell, as shell text), `gh alias import` of a file naming a merge (or one it cannot read), and an alias of gh's
-    config used (`gh m 12`), judged as what it expands to."""
-    args = ws[k + 1:]
-    if args[:2] == ['alias', 'set']:
-        pos = [a for a in args[2:] if not a.startswith('-')]
-        if len(pos) < 2:
-            return None
-        text, shell = pos[1], pos[1].startswith('!') or bool({'-s', '--shell'} & set(args[2:]))
-    elif args[:2] == ['alias', 'import']:
-        pos = [a for a in args[2:] if not a.startswith('-') or a == '-']
-        text = known_file(pos[0] if pos else '-', cmd.cwd, ctx, cmd)
-        if text is None or re.search(r'\bmerge\b|update-branch|' + GQL_MERGES.pattern, text):
-            return (f'Refused by {NAME}: `gh alias import` of aliases that may merge a pull request or update its '
-                    'branch (or that this guard cannot read). Merges go through the `fork:merge-ready` label only.')
-        return None
-    elif args and args[0] not in GH_VERB_GROUPS and args[0] != 'api' and depth < MAX_ALIAS:
-        found = gh_config_aliases().get(args[0])
-        if found is None:
-            return None
-        if HID in found:
-            return unread_alias()
-        text, shell = found, found.startswith('!')
-        if not shell:   # $1.. take the arguments, the rest are appended (as gh does)
-            rest, used = args[1:], set()
-            for n in range(len(rest), 0, -1):
-                if f'${n}' in text:
-                    text, used = text.replace(f'${n}', shlex.quote(rest[n - 1])), used | {n}
-            text += ''.join(' ' + shlex.quote(a) for n, a in enumerate(rest, 1) if n not in used)
-        else:
-            text += ''.join(' ' + shlex.quote(a) for a in args[1:])
-    else:
-        return None
-    if HID in text and args[:2] == ['alias', 'set']:
-        return unread_alias()
-    if shell:
-        r = Reader(cmd.cwd, cmd.remote, cmd.unknown)
-        r.read(text.lstrip('!'))
-        return next((why for c in r.cmds for why in [ctx.run(reasons, c, ctx, depth + 1)] if why), None)
-    new = split_string(text)
-    return reasons(cmd.copy(ws[:k + 1] + new, raws[:k + 1] + new), ctx, depth + 1)
-
-
 def unguarded_vars(raw, safe=()):
     """The variables in a word's source text that may be empty: `$X`, `${X}`, `${X%/}`, `${X:-}`, ... but not
     `${X:?..}` (the shell stops when it is empty), `$$`, `$#`, `$?`, `$!`, `$-`, `$PWD`, the names in `safe`, nor
@@ -2823,10 +2613,6 @@ def reasons(cmd, ctx, depth=0):
     if name == 'gh':
         order = gh_canon(ws[k + 1:])   # `gh -R o/r pr merge 1` is `gh pr merge -R o/r 1`
         ws, raws = ws[:k + 1] + [ws[k + 1 + j] for j in order], raws[:k + 1] + [raws[k + 1 + j] for j in order]
-        if 'prMerge' not in OFF:
-            why = ctx.run(gh_alias_reason, cmd, ws, raws, k, ctx, depth)
-            if why:
-                return why
         if 'ciSkip' not in OFF and ws[k + 1:k + 3] == ['pr', 'merge']:
             why = ctx.run(lambda: message_reason(gh_merge_messages(cmd, ws[k + 3:], raws[k + 3:], cmd.cwd, ctx)))
             if why:
@@ -2848,9 +2634,7 @@ def reasons(cmd, ctx, depth=0):
             why = ctx.run(issue_duplicates_reason, ws, raws, k, cmd, ctx)
             if why:
                 return why
-        if 'prMerge' in OFF or ctx.run(direct_merge, ctx.command):
-            return None
-        return ctx.run(pr_merge_reason, ws[k + 1:], cmd, ctx)
+        return None
     if name in ('curl', 'wget'):
         if 'upstream' not in OFF and SETTINGS['upstreamRepos']:
             hit = ctx.run(net_upstream, name, ws[k + 1:])
