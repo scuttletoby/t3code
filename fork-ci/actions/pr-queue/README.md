@@ -1412,20 +1412,24 @@ counts as caused by the change:
   every check, the workflow files at least (`[".github/**"]`), plus build files every check uses. Both names of a
   renamed file count;
 - `base_red`: on the newest base commit (at most 5 back) that has a run of the check from the same workflow as the
-  red one, that run failed too. Only check runs count (anyone with write access can post a commit status), and a run
-  still going there decides nothing.
+  red one, run for a push to (or the schedule of) the base branch, that run failed too. Only check runs count (anyone
+  with write access can post a commit status; a merged pull request's own runs are not the base's), and a run still
+  going there decides nothing.
 
 `never` lists checks that are never bypassed, such as a secret scan (a public repository's); `head_check` never is
 either. Every check named in `never` or `paths` must be one of `required_checks` (a typo would drop the guard).
-A red run of a required check's name counts even when a newer run of that name passed. A pull request from another
-repository is never bypassed, and `unrelated` with `"ready": "open"` needs `authors`. `issue_label` is made if it is
+A red run of a required check's name counts even when a newer run of that name passed, and any run of it still going
+(an older one too) waits. A required check the branch rules pin to one App counts only that App's runs. A pull
+request from another repository is never bypassed, and `"ready": "open"` needs `authors` (with or without
+`unrelated`). `issue_label` is made if it is
 missing.
 
 The admin merge skips every rule of the base branch, so before it the queue reads them (rulesets and classic
 protection, with the queue's token) and refuses the bypass when they need something it does not judge: a required
 check that is not in `required_checks`, an approving review the pull request does not have (or a review that
-requests changes), signed commits, resolved conversations, a locked branch, linear history with `merge_method`
-"merge", or any other rule kind. It also needs GitHub's merge state to be BLOCKED or UNSTABLE (blocked only by the
+requests changes), signed commits, resolved conversations, a review of the last push, a merge method the rules do
+not allow, a locked branch, linear history with `merge_method` "merge", any other rule kind or setting, classic
+protection that also binds admins (`enforce_admins`), or a ruleset the token may not bypass. It also needs GitHub's merge state to be BLOCKED or UNSTABLE (blocked only by the
 checks), and right before the admin merge it reads the pull request again: the same head, still ready, the same red
 checks and nothing else red or running. Turn "Require branches to be up to date" off: the fast lane brings nothing up
 to date. The queue's token must be the repository owner's (an admin), and the branch rules must let admins
@@ -1515,11 +1519,17 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+  check_suite:
+    types: [completed]
   pull_request_target:
     types: [auto_merge_enabled, labeled, ready_for_review]
   status:
   workflow_dispatch:
 ```
+
+`workflow_run.workflows` lists every workflow that posts a required check (a missing one leaves its pull requests
+waiting until another event comes); `check_suite` covers checks an App posts outside Actions. The queue's own run, or
+the one waiting in its concurrency group, never counts as a workflow that still runs on a head.
 
 It runs only on events that run the base's code (`push`, `schedule`,
 `workflow_dispatch`, `workflow_run`, `check_suite`, `status`,

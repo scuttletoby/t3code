@@ -21,8 +21,10 @@ check that evidence shows the change did not cause (`unrelated`: a check whose p
 nor the `shared` ones (required with `paths`), or the same check from the same workflow red on the base) merges with the owner bypass
 (`--admin`) after one follow-up issue per check and pull request (`issue_label`). The bypass first reads the base
 branch's rules and refuses when they need anything the queue does not judge (another required check, a review,
-signatures and more), never takes a pull request from another repository, and reads the pull request again right
-before the admin merge. Anything unsure waits. The reusable
+signatures, classic protection that binds admins, a ruleset the token may not bypass and more), never takes a pull
+request from another repository, counts only the pinned App's runs of a pinned check, waits while any run of a
+required check still goes, and reads the pull request again right before the admin merge. Anything unsure waits.
+`"ready": "open"` now always needs `authors`. The reusable
 workflow now also runs on `workflow_run`, `check_suite`, `status` and `pull_request_target` (never `pull_request`),
 and reads the config from the caller's default branch.
 

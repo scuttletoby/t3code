@@ -1584,6 +1584,14 @@ class Queue:
         app, name = self.cfg.head_check_app, self.cfg.head_check
         if not app:
             return rollup
+        mine = self.app_runs(head, name, app, n)
+        if mine is None:
+            return None
+        return [c for c in rollup or [] if (c.get('name') or c.get('context')) != name] + mine
+
+    def app_runs(self, head, name, app, n):
+        """App `app`'s newest runs of check `name` on commit `head`, as rollup items (plus `check_suite`, the REST
+        suite), or None when they could not be read (printed)."""
         if not SHA.fullmatch(head or ''):
             print(f'#{n}: no head to read the {name} check of')
             return None
@@ -1596,11 +1604,11 @@ class Queue:
         except (ValueError, KeyError, TypeError):
             print(f'#{n}: reading the {name} check of App {app} failed: {r.stderr.strip()[:200] or "no check_runs"}')
             return None
-        mine = [{'__typename': 'CheckRun', 'name': name, 'status': (c.get('status') or '').upper(),
+        return [{'__typename': 'CheckRun', 'name': name, 'status': (c.get('status') or '').upper(),
                  'conclusion': (c.get('conclusion') or '').upper() or None, 'startedAt': c.get('started_at'),
-                 'workflowName': ''} for c in runs
+                 'workflowName': '', 'detailsUrl': c.get('details_url') or c.get('html_url'),
+                 'check_suite': c.get('check_suite')} for c in runs
                 if c.get('name') == name and (c.get('app') or {}).get('id') == app]
-        return [c for c in rollup or [] if (c.get('name') or c.get('context')) != name] + mine
 
     def required_now(self, rollup):
         """lens.check_state of each required check's newest run, by name: the ruleset takes the newest run of a name,
@@ -1648,7 +1656,8 @@ class Queue:
             print(f'#{p["number"]}: {what}, and which workflows still run on {head[:12] or "its head"} is unknown: '
                   'waiting')
             return None
-        if any((x.get('status') or '').lower() != 'completed' for x in runs):
+        own = os.environ.get('GITHUB_WORKFLOW')   # the queue's own run (or one waiting in its group) moves nothing
+        if any((x.get('status') or '').lower() != 'completed' for x in runs if not own or x.get('workflowName') != own):
             return None
         if ended:
             return ended[0][0], f'ended {ended[0][1]}'

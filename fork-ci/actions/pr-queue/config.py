@@ -158,9 +158,9 @@ def _fast(v):
                     why = review_config.glob_problem(g)
                     if why:
                         bad.append(f'fast.unrelated glob {g!r}: {why}')
-        if not bad and ready == 'open' and not v.get('authors'):
-            bad.append('fast.unrelated with ready "open" and no authors: anyone\'s pull request could be merged with '
-                       'the owner bypass (name the authors, or arm with auto-merge or a label)')
+    if not bad and ready == 'open' and not v.get('authors'):
+        bad.append('fast.ready "open" with no authors: anyone\'s pull request would merge once its checks pass (name '
+                   'the authors, or arm with auto-merge or a label)')
     if bad:
         raise ConfigError('; '.join(bad))
     return True
