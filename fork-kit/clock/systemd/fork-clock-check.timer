@@ -1,0 +1,12 @@
+# clock kit: written by clock-install. Do not edit: run the installer again.
+[Unit]
+Description=clock-check every 10 minutes (fork-kit/clock)
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+# a check missed while the machine was off or asleep runs once at start or resume
+Persistent=true
+
+[Install]
+WantedBy=timers.target

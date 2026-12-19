@@ -486,7 +486,7 @@ def load(rel, name):
     loader.exec_module(mod)
     return mod
 failed = []
-if how == 'kit_install':        # agent-guards, ci-lane, cleaner, gardener, golive, heartbeat, playtest-web, schedule-kick, turn-end-guard, unit-watch, update-policy: check_options' file part
+if how == 'kit_install':        # agent-guards, ci-lane, cleaner, clock, gardener, golive, heartbeat, playtest-web, schedule-kick, turn-end-guard, unit-watch, update-policy: check_options' file part
     m = load(installer, 'kit_installer')
     inst, missing = m.INSTALLER, []
     for rel in inst.source_files():
