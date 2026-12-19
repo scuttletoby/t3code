@@ -51,7 +51,7 @@ const authorize = Effect.fn("fork.guardApprovals.authorize")(function* (
 });
 
 /** A thread as the walk reads it; `null` when it is not there or its read failed. */
-export const shellOf =
+const shellOf =
   (threads: Threads) =>
   (threadId: string): Effect.Effect<GuardThread | null> =>
     threads.getThreadShell(ThreadId.make(threadId)).pipe(
@@ -67,7 +67,7 @@ export const shellOf =
       Effect.catchDefect(() => Effect.succeed(null)),
     );
 
-export const handleList = Effect.fn("fork.guardApprovals.list.route")(function* (
+const handleList = Effect.fn("fork.guardApprovals.list.route")(function* (
   auth: Auth,
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,
@@ -78,7 +78,7 @@ export const handleList = Effect.fn("fork.guardApprovals.list.route")(function* 
   return HttpServerResponse.jsonUnsafe(answer, noStore);
 });
 
-export const handleDecide = Effect.fn("fork.guardApprovals.decide.route")(function* (
+const handleDecide = Effect.fn("fork.guardApprovals.decide.route")(function* (
   auth: Auth,
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,

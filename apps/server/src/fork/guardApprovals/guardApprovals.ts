@@ -26,7 +26,7 @@ import {
 } from "./guardApprovalsStore.ts";
 
 /** The most requests one list answer holds; `more` counts the rest. */
-export const LIST_MAX = 50;
+const LIST_MAX = 50;
 /** The most skipped files one list answer names. */
 const SKIPPED_MAX = 20;
 /** Parents walked up from the thread that hit the guard, at most. */
@@ -63,7 +63,7 @@ const waking = new Set<string>();
  * 32 steps. `top` is `null` when this server has no thread with that id (or there is no id): the
  * request then shows on the page alone. Any id shape is a thread id here (`mcp:launch:<hash>` too).
  */
-export const topThreadOf = Effect.fn("fork.guardApprovals.top")(function* (
+const topThreadOf = Effect.fn("fork.guardApprovals.top")(function* (
   world: Pick<GuardApprovalsWorld, "shell">,
   threadId: string | null,
 ) {
@@ -162,12 +162,7 @@ const fenceFor = (command: string) =>
 type Approved = Pick<GuardRequest, "id" | "command" | "cwd">;
 
 /** The approved message, or one that points at the file when the command does not fit whole. */
-export function approvedText(
-  request: Approved,
-  dir: string | null,
-  textMax: number,
-  note = "",
-): string {
+function approvedText(request: Approved, dir: string | null, textMax: number, note = ""): string {
   const head = `[guard approval ${request.id}] ${note}The owner approved this command once.`;
   const fence = fenceFor(request.command);
   const whole = `${head} Run it now, exactly as written, in ${request.cwd}:\n${fence}\n${request.command}\n${fence}`;

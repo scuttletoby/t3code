@@ -18,7 +18,7 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../../config.ts";
 
 /** The shared folder in the server's state folder; the guard writes `requests/`, the server `decisions/`. */
-export const GUARD_APPROVALS_FOLDER = "guard-approvals";
+const GUARD_APPROVALS_FOLDER = "guard-approvals";
 /** The server's own record of each decision it wrote: no agent session is told where it is. */
 export const GUARD_APPROVALS_LEDGER_FOLDER = "guard-approvals-ledger";
 /** The env var provider sessions get it in, next to T3CODE_THREAD_ID, so guard hooks find it. */
@@ -38,8 +38,8 @@ export const FILE_MAX_BYTES = 256 * 1024;
 /** The guard files no request for a longer command: the owner could not read all of it. */
 const COMMAND_MAX = 20_000;
 /** Folder entries looked at per listing, and the newest files read of them, at most. */
-export const ENTRIES_MAX = 20_000;
-export const SCAN_MAX = 2000;
+const ENTRIES_MAX = 20_000;
+const SCAN_MAX = 2000;
 const SCRIPTS_MAX = 64;
 /** The longest skip reason or file name shown. */
 const ISSUE_MAX = 200;
@@ -61,7 +61,7 @@ const capped = (text: string) =>
   text.length > ISSUE_MAX ? `${text.slice(0, ISSUE_MAX - 1)}…` : text;
 
 /** A time in a file: ms since the epoch, or ISO 8601 text; `null` when it is neither. */
-export function timeOf(value: unknown): number | null {
+function timeOf(value: unknown): number | null {
   const ms = typeof value === "string" ? Date.parse(value) : value;
   return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : null;
 }
@@ -154,7 +154,7 @@ const decodeScripts = (value: unknown): ReadonlyArray<GuardScript> | null => {
  * A request file's text as a request, or what is wrong with it. `file` is its name in `requests/`.
  * Only `typeof` and patterns touch the values: nothing in a file can throw or run long here.
  */
-export function decodeGuardRequest(file: string, text: string): Decoded {
+function decodeGuardRequest(file: string, text: string): Decoded {
   const r = parseObject(text);
   if (r === null) return bad("it is not a JSON object (a write cut short?)");
   if (r.version !== 1) return bad("its version is not 1, the one this T3 Code reads");
@@ -212,7 +212,7 @@ export function decodeGuardRequest(file: string, text: string): Decoded {
 }
 
 /** The decision as its file holds it: times as ISO 8601 text in UTC. */
-export const encodeDecision = (d: GuardDecision) =>
+const encodeDecision = (d: GuardDecision) =>
   `${JSON.stringify({
     version: d.version,
     id: d.id,
@@ -373,7 +373,7 @@ type FileRead =
  * One file, never through a symlink, a FIFO or a device (non-blocking open, then fstat), and never
  * more than FILE_MAX_BYTES of it. Windows lacks the flags: there lstat looks first.
  */
-export function readGuarded(file: string): FileRead {
+function readGuarded(file: string): FileRead {
   let fd: number;
   try {
     if (NodeFS.constants.O_NOFOLLOW === undefined && NodeFS.lstatSync(file).isSymbolicLink()) {
