@@ -5,6 +5,9 @@
 # plans; both must hold the same line, so removing a line withdraws it, also for a re-run.
 # One line per approved branch head:
 #   <branch head, 40 hex> <main commit the branch is up to date with, 40 hex> <note>
+# A note that starts with "branch=<branch>" approves the branch from that head on: a later head of it
+# that descends from this one without a merge commit lands on this line (fixes after a stopped plan
+# need no new line). The upstream code stays this head's; the run's summary lists the commits on top.
 # Every main commit after the second one is added to the branch, never matched to a copy on it.
 # A line whose head has landed does nothing more; remove it whenever convenient.
 c154d87d4e5743a488346722bac877bc14a04d8e 1e6262fd7e9b0484cd0cdba8c0011fb18692fdbf catch-up 20261213: main through #2058 on upstream v0.1.17-nightly.20261213.6158 (#1798)
