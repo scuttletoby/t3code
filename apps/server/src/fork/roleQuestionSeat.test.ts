@@ -515,17 +515,32 @@ describe("RoleQuestionSeat in the Codex adapter", () => {
         },
         {
           ...CodexAdapterTestkit.CodexOrchestratorReplayHarness,
-          // The adapter reads these settings; MCP profiles read threads from the scenario's own
-          // store (one in-memory database).
-          makeProviderAdapterRegistryLayer: (replay) =>
-            Layer.unwrap(
-              Effect.map(CodexReplay.makeReplayDriver(replay), (driver) =>
-                CodexAdapterTestkit.layer({
-                  transcript: replay,
-                  driver,
-                  settings: settings.pipe(Layer.orDie),
-                }),
-              ),
+          // Upstream's registry layer with these settings for the adapter (its replay gate kept);
+          // MCP profiles read threads from the scenario's own store (one in-memory database).
+          makeProviderAdapterRegistryLayer: (replay, options = {}) =>
+            Layer.effectContext(
+              Effect.gen(function* () {
+                const replayGate = options.replayGate;
+                if (replayGate !== undefined) {
+                  yield* Effect.addFinalizer(() => Effect.sync(() => replayGate.releaseAll()));
+                }
+                const driver = yield* CodexReplay.makeReplayDriver(
+                  replay,
+                  replayGate === undefined
+                    ? {}
+                    : {
+                        beforeEmitInbound: (entry) =>
+                          Effect.promise((signal) => replayGate.beforeEmit(entry.label, signal)),
+                      },
+                );
+                return yield* Layer.build(
+                  CodexAdapterTestkit.layer({
+                    transcript: replay,
+                    driver,
+                    settings: settings.pipe(Layer.orDie),
+                  }),
+                );
+              }),
             ).pipe(Layer.provide(SqlitePersistence.layerMemory.pipe(Layer.orDie))),
         },
       ).pipe(provideDeterministicTestRuntime);

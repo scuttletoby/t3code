@@ -36,6 +36,7 @@ import {
   claudeMcpProfilePlan,
   claudeMcpServersOutsidePlan,
   makeClaudeMcpProfiles,
+  makeThreadMcpProfilesById,
   planKeyFor,
 } from "./claudeMcpProfile.ts";
 import { CHILD_BACKGROUND_AGENT_REFUSAL } from "./claudeBackgroundAgents.ts";
@@ -1286,6 +1287,22 @@ describe("makeClaudeMcpProfiles without a thread store (#640)", () => {
       assert.strictEqual(yield* plannedChild(plan, thread("child", "parent")), child);
       assert.strictEqual(yield* plannedChild(plan, thread("top")), "all");
     }),
+  );
+
+  it.effect(
+    "by id with settings but no store, reads the thread at once as one with no parent",
+    () =>
+      Effect.gen(function* () {
+        // Codex knows a thread only by id; with no store (upstream's adapter contract suite) no row
+        // ever comes, so the read neither waits for one nor refuses.
+        const byId = yield* makeThreadMcpProfilesById.pipe(
+          Effect.provide(ServerSettingsService.ServerSettingsService.layerTest()),
+        );
+        const resolved = yield* byId(ThreadId.make("codex-alone"));
+        assert.strictEqual(resolved._tag, "Resolved");
+        assert.strictEqual(resolved.name, "all");
+        assert.isFalse(resolved.narrowedByParent);
+      }),
   );
 
   it.effect("built alone (no store, no settings: the default settings), a child gets all", () =>
