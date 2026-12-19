@@ -816,8 +816,10 @@ result_name = re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(gh_eval(m[1], {"github": 
 derived = f"{caller[0]['name']} / {result_name}" if len(caller) == 1 else None
 check("config: requiredCheck is the check Fork tests daily makes", cfg["requiredCheck"] == derived, str(derived))
 start = daily["jobs"].get("release", {})
+# Its fork checks too (#2111 review): a red schema check on main holds the release back.
 check("daily: a green run on main starts the release of exactly the commit it tested",
-      start.get("needs") == "tests" and "needs.tests.result == 'success'" in start.get("if", "")
+      start.get("needs") == ["tests", "fork_checks"] and "needs.tests.result == 'success'" in start.get("if", "")
+      and "needs.fork_checks.result == 'success'" in start.get("if", "")
       and "refs/heads/main" in start.get("if", "") and start.get("permissions") == {"actions": "write"}
       and 'gh workflow run fork-ci-release.yml' in json.dumps(start) and 'source=\\"$GITHUB_SHA\\"' in json.dumps(start)
       and caller[0]["with"] == {"ref": "${{ github.sha }}"}, json.dumps(start))

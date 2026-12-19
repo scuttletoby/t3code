@@ -1,0 +1,4 @@
+{
+  "about": "The owner's App bots, by numeric account id, whose pull requests and pushes get the owner's light lane (owner 12-18: the owner's own pull requests block only on build and typecheck, the tests of the changed code and the secret scan). The repository owner's own account is always trusted and is not listed. Read from a commit a pull request cannot change: the base commit, or the default branch (.github/scripts/fork-light-lane.sh and .py). fork-checks.yml's check job skips by its if: only on the owner's own push to the owner's own pull request (the owner's id, no list); on any other event its light step runs the same script with the default branch's copy of this file. An id: gh api users/<login>[bot] --jq .id.",
+  "bot_ids": [356267909]
+}

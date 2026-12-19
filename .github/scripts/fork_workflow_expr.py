@@ -6,7 +6,8 @@ import re
 
 def gh_eval(text, ctx, raw=False):
     """A GitHub Actions expression, as GitHub evaluates it, for the few forms fork workflows use:
-    literals, contexts (a missing property is null), !, ==, != (strings ignore case), &&, || (each
+    literals, contexts (a missing property is null), !, ==, != (strings ignore case; operands of two
+    different types are both turned into numbers first, so 5 == '5'), &&, || (each
     gives one of its operands), parentheses, format(), startsWith(), endsWith() and the status functions success(),
     failure(), cancelled() and always() (ctx["status"]). Anything else raises ValueError. True or false, or with
     raw the value itself (what a ${{ }} inside a string puts there)."""
@@ -15,6 +16,30 @@ def gh_eval(text, ctx, raw=False):
 
     def truthy(v):
         return v not in (None, False, 0, "")
+
+    def kind(v):
+        return ("null" if v is None else "boolean" if isinstance(v, bool) else
+                "number" if isinstance(v, (int, float)) else "string" if isinstance(v, str) else "object")
+
+    def number(v):
+        """GitHub's number coercion: null 0, a boolean 0 or 1, a string its number (blank 0, otherwise NaN)."""
+        if kind(v) in ("null", "boolean", "number"):
+            return float(v or 0)
+        if kind(v) == "string":
+            if not v.strip():
+                return 0.0
+            try:
+                return float(int(v.strip(), 0)) if v.strip().lower().startswith(("0x", "0o")) else float(v)
+            except ValueError:
+                return float("nan")
+        return float("nan")
+
+    def equal(a, b):
+        if kind(a) != kind(b):
+            return number(a) == number(b)
+        if kind(a) == "string":
+            return a.lower() == b.lower()
+        return a == b
 
     def peek():
         return tokens[pos] if pos < len(tokens) else None
@@ -71,8 +96,7 @@ def gh_eval(text, ctx, raw=False):
         while peek() in ("==", "!="):
             op = take()
             right = primary()
-            a, b = (x.lower() if isinstance(x, str) else x for x in (left, right))
-            left = (a == b) if op == "==" else (a != b)
+            left = equal(left, right) if op == "==" else not equal(left, right)
         return left
 
     def conjunction():
