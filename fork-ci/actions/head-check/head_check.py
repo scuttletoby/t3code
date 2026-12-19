@@ -14,13 +14,17 @@ queue's own rules, imported, never copied:
     pr_queue.holds: the head is that commit, or a clean merge of the base into it, byte for byte (a queue update);
     or pr_queue.rebased: the head lands on the base exactly what the read change lands there, the parts of it the base already
     holds aside (a rebase, or a stacked parent that squash-merged since: owner 12-13).
-The config is the queue's own JSON file (config.py), read from the base commit, so the check and the queue read the
-same people and override, and a pull request cannot change them for its own check. The config the merge would leave is
+The config is the queue's own JSON file (config.py), read from the default branch's tip at check time (tip_config:
+the tip GitHub names now, never the merge commit's base, which a re-run of an old merge keeps), so the check and the
+queue read the same people, override and review rules, a pull request cannot change them for its own check, and a
+re-run judges by the rules of today. Checkout mode writes the config's blob id as an annotation (CONFIG_NOTE), so the
+queue can tell a red judged under an older config and re-run it once (pr_queue.Queue.config_rerun). The config the merge would leave is
 read for one thing only: it must parse, under size caps, or the head is refused (merged_config_problem), since merged
 it would refuse every head after it.
 `--required-lenses` (the project's, per pull request if it likes) adds lenses that must be among the reads.
 The config's optional `review` block (../pr-queue/README.md, "Review rules") names lenses by changed path: the paths
-are `git diff --name-status -M` from the merge base to the head (changed_paths), judged by review_judge.judge (with the
+are `git diff --name-status -M` from the merge base to the head (the merge commit's base, not the tip the config came
+from) (changed_paths), judged by review_judge.judge (with the
 optional `pin_only` key, also the two sides of a change of pin and review-kit link files only: pin_sides, issue
 #1714). In `enforce` its lenses are required too; in `shadow` the summary only says what they would have been. A
 change it cannot judge (no merge base, a failed diff) is refused, never passed. The same block judges the review itself
@@ -39,7 +43,8 @@ request with no lens comments and no required lens (nothing to compare); a draft
 never pass, when anything is unknown: GitHub unreadable after ATTEMPTS (the reviews' flags and inline comments too), a
 malformed answer, a checkout whose merge commit merges another head than the one GitHub reports, a read commit that is
 not in the checkout and cannot be fetched.
-Refuse to start (exit 2, before GitHub is read) on a config or argument error, a git older than 2.43, and a checkout
+Refuse to start (exit 2; before GitHub is read but for the default branch's tip in checkout mode) on a config or
+argument error, a git older than 2.43, and a checkout
 that is not GitHub's two-parent merge commit, is shallow or is tampered with. Reads only (a fetch of a missing read
 commit into the job's own checkout aside) and posts nothing: a re-run on the same head gives the same answer, and a
 run stopped half-way leaves nothing behind.
@@ -52,7 +57,7 @@ for a check that runs where nothing of the pull request is ever checked out (for
 head come from differs (Checkout).
 `--required-lenses` takes one lens name per line (a name may hold a comma: `data-integrity (DI-1, DI-2)`).
 """
-import argparse, hashlib, json, os, re, subprocess, sys, tempfile, time, unicodedata
+import argparse, dataclasses, hashlib, json, os, re, subprocess, sys, tempfile, time, unicodedata
 
 sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pr-queue'))
@@ -63,6 +68,9 @@ import review_config  # noqa: E402
 import review_judge  # noqa: E402
 
 ATTEMPTS, RETRY_SECONDS = 3, 10
+# The default branch and its tip now (default_tip): where the config is read in checkout mode.
+TIP_QUERY = ('query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { defaultBranchRef { '
+             'name target { oid } } } }')
 FETCH_SECONDS = 900   # a fetch of a read commit that takes longer counts as failed (seconds in normal use, #1891)
 FIELDS = 'isDraft,headRefOid,comments,reviews'
 WARN = 'warn'   # a verdict row that passes but a reader should look at (a comment that is no lens report): not green
@@ -206,7 +214,7 @@ def same_change(checkout, head, read):
     """(True, how) when the checkout's merge commit merges `head` and head carries `read`'s change (pr_queue.carries,
     the queue's own answer: the queue re-arms exactly the heads this passes),
     else (False, why). Only the checkout's own commits and GitHub's (a fetch of a missing read) are looked at. cli
-    refuses a checkout that is no merge commit before this runs (base_config); the check here is for other callers."""
+    refuses a checkout that is no merge commit before this runs (decide); the check here is for other callers."""
     parents = checkout.merge_parents()
     if not parents:
         return False, "HEAD is not GitHub's two-parent merge commit, so the pull request head is unknown"
@@ -385,7 +393,7 @@ def changed_lines(checkout, base, head):
 
 
 def path_judgement(checkout, rules, config_path):
-    """(review_judge.Judgement, None) of the head's changed paths under the base's `review` rules, or (None, why)."""
+    """(review_judge.Judgement, None) of the head's changed paths under the default branch's `review` rules, or (None, why)."""
     parents = checkout.merge_parents()
     if not parents:
         return None, "HEAD is not GitHub's two-parent merge commit, so the changed paths are unknown"
@@ -480,13 +488,22 @@ def path_row(mode, judgement, warnings=()):
 
 
 def decide(repo, n, config_path, checkout, required, pass_drafts, gh, sleep, out, problems):
-    """The one rule path of both modes: (code, ok, reason, rows). code is REFUSED (every problem printed at once, before
-    GitHub is read), 1 for a failed head (or a pull request GitHub would not give), 0 for a pass. With a `review` block
-    in the base's config, the path rules are judged first: a change they cannot judge is REFUSED (fail closed, in
-    either mode), and in `enforce` their lenses join `required`."""
+    """The one rule path of both modes: (code, ok, reason, rows). code is REFUSED (every problem printed at once; only
+    the default branch's tip is read from GitHub before, and one GitHub would not give is refused too), 1 for a failed
+    head (or a pull request GitHub would not give), 0 for a pass. With a `review` block in the default branch's config, the path rules are
+    judged first: a change they cannot judge is REFUSED (fail closed, in either mode), and in `enforce` their lenses
+    join `required`."""
     cfg, paths = None, None
+    if not problems and not checkout.merge_parents():
+        problems.append("HEAD is not GitHub's two-parent merge commit (check out the pull_request event's default ref)")
     if not problems:
-        cfg = base_config(checkout, config_path, problems)
+        # Bare, the base is the default branch's tip the gate read from GitHub's API just now (head_gate.preflight).
+        tip, why = (checkout.merge_parents()[0], None) if checkout.bare else default_tip(repo, gh, sleep)
+        if tip is None:   # refused, not failed: nothing of the head was judged, and its author has nothing to fix
+            problems.append(f'could not read the default branch\'s tip from GitHub after {ATTEMPTS} tries, so the '
+                            f'config that judges the head is not known: {why}')
+        else:
+            cfg = tip_config(checkout, config_path, tip, problems, out)
     if cfg is not None:
         why = merged_config_problem(checkout, config_path)
         if why:
@@ -577,7 +594,7 @@ def diff_key(checkout, base, sha):
 
 
 def review_rounds(rules, review, pr, checkout, prefix):
-    """(review_judge.Rounds, None) of the pull request's lens comments under the base's `review` rules, or (None, why).
+    """(review_judge.Rounds, None) of the pull request's lens comments under the default branch's `review` rules, or (None, why).
     The round counts every lens header the check reads now (round_history: old, edited and hidden ones too; a deleted
     comment is gone from GitHub, so only the round marker of a later header keeps it counted), each read change once
     (own_change), and only its fix rounds (review_judge.fix_rounds: a read counts when the round before it had a blocker
@@ -648,13 +665,13 @@ def cli(argv=None, env=None, gh=gh_run, sleep=time.sleep, git=None, out=print):
     p.add_argument('--repo', required=True, help='owner/name')
     p.add_argument('--pr', required=True, help='the pull request number')
     p.add_argument('--config', required=True, help="the merge queue's JSON config (../pr-queue/README.md, Config): a "
-                   'path in the repository, read from the base commit the merge commit tests')
+                   "path in the repository, read from the default branch's tip at check time (bare: --base)")
     p.add_argument('--path', default='.', help="the checkout of GitHub's merge commit (fetch-depth: 0); with --bare, "
                    'the bare repository holding --base and --head')
     p.add_argument('--required-lenses', default='', help='lens names, one per line, that must read the head')
     p.add_argument('--pass-drafts', action='store_true', help='pass a draft without reading its review')
     p.add_argument('--bare', action='store_true', help='read a bare repository (head_gate.py) instead of a checkout')
-    p.add_argument('--base', default='', help='with --bare: the base tip the config is read from')
+    p.add_argument('--base', default='', help="with --bare: the default branch's tip, which the config is read from")
     p.add_argument('--head', default='', help='with --bare: the head GitHub named when the base was read')
     p.add_argument('--remote', help='with --bare: where a missing read commit is fetched from (default origin): a '
                    'remote name, a path or a URL; not plain http, not empty')
@@ -701,8 +718,8 @@ MAX_ORDER_STEPS = 1_000_000   # rule order check search states (#1966's critical
 # as a blob of its target text, and a submodule (160000) can name any object, so the object alone says nothing.
 FILE_MODES = ('100644', '100755')
 MERGE_TREE_SECONDS = 1800   # a merge that takes longer is refused (seconds in normal use, #1891)
-LOCKS = ('the base config would refuse every pull request after it, the one that fixes it too, and the queue would '
-         'stop')
+LOCKS = ("the default branch's config would refuse every pull request after it, the one that fixes it too, and the "
+         'queue would stop')
 
 
 def repo_path(path):
@@ -711,40 +728,73 @@ def repo_path(path):
     return path[2:] if path.startswith('./') else path
 
 
-def base_config(checkout, path, problems):
-    """The queue's config as the base commit holds it (the merge commit's first parent), never the pull request's own
-    copy: a pull request cannot widen whose comments count for its own check. None with a problem added."""
-    parents = checkout.merge_parents()
-    if not parents:
-        problems.append("HEAD is not GitHub's two-parent merge commit (check out the pull_request event's default ref)")
+def default_tip(repo, gh, sleep):
+    """(the default branch's tip now, None) or (None, why) after ATTEMPTS tries, from GitHub's API: the commit the
+    config is read from in checkout mode."""
+    owner, name = repo.split('/', 1)
+    why = ''
+    for attempt in range(ATTEMPTS):
+        if attempt:
+            sleep(RETRY_SECONDS)
+        r = gh('api', 'graphql', '-f', f'query={TIP_QUERY}', '-f', f'owner={owner}', '-f', f'name={name}')
+        try:
+            tip = json.loads(r.stdout)['data']['repository']['defaultBranchRef']['target']['oid'] \
+                if r.returncode == 0 else None
+        except (ValueError, KeyError, TypeError):
+            tip = None
+        if isinstance(tip, str) and SHA.fullmatch(tip.lower()):
+            return tip.lower(), None
+        why = (r.stderr or r.stdout or '').strip()[:300] or 'no default branch tip in the answer'
+    return None, why
+
+
+NO_CONFIG = '0' * 40   # the CONFIG_NOTE of a check whose default branch tip has no config (git's null id)
+
+
+def tip_config(checkout, path, tip, problems, out=None):
+    """The queue's config as the default branch's tip holds it now, never the pull request's own copy nor its merge
+    commit's base: a pull request cannot widen whose comments count for its own check, and a re-run of an old merge
+    judges by today's rules, the queue's (issue: a review mode changed while armed heads were red under the old one).
+    The tip is fetched by sha when the checkout lacks it (main moved since the checkout). Checkout mode first writes the
+    config's blob id as the CONFIG_NOTE annotation, before it is parsed: a red under a config that did not parse is
+    re-run by the queue too once the default branch's is fixed, and a tip without the config writes NO_CONFIG, so a red
+    under a deleted config is too once it is back. None with a problem added."""
+    if not (checkout.has(tip) or checkout.fetch(tip)):
+        problems.append(f'the default branch\'s tip {tip[:12]} is not in the checkout and could not be fetched, so the '
+                        'config that judges the head cannot be read')
         return None
-    # Bare, the base is the tip the gate read from GitHub's API, fetched by sha: what the pull request's branch says
-    # about its own config is never read.
-    r = checkout.git('show', f'{parents[0]}:{repo_path(path)}', errors='surrogateescape')
+    r = checkout.git('show', f'{tip}:{repo_path(path)}', errors='surrogateescape')
     if r.returncode != 0:
-        problems.append(f'the base commit {parents[0][:12]} has no config {path}')
+        if out and not checkout.bare:   # judged under no config: once one is back, the queue's blob differs
+            out(f'::notice title={pr_queue.CONFIG_NOTE}::{NO_CONFIG}')
+        problems.append(f'the default branch\'s tip {tip[:12]} has no config {path}')
         return None
+    b = checkout.git('rev-parse', '--verify', '-q', f'{tip}:{repo_path(path)}', errors='surrogateescape')
+    blob = b.stdout.strip().lower() if b.returncode == 0 else ''
+    if out and not checkout.bare and SHA.fullmatch(blob):
+        out(f'::notice title={pr_queue.CONFIG_NOTE}::{blob}')
     try:   # as bytes: config.parse refuses one that is not UTF-8, as the queue does
-        return config.parse(r.stdout.encode('utf-8', 'surrogateescape'), f'{path} at the base {parents[0][:12]}')
+        cfg = config.parse(r.stdout.encode('utf-8', 'surrogateescape'), f'{path} at the default branch tip {tip[:12]}')
     except config.ConfigError as e:
         problems.append(str(e))
         return None
+    return dataclasses.replace(cfg, blob=blob) if SHA.fullmatch(blob) else cfg
 
 
 def merged_config_problem(checkout, path):
     """Why the config this pull request would merge must not merge, or None. The config that judges a head is the
-    base's, so a head is judged by the old config and could merge a new one that does not parse (or is in enforce with
-    a rule order enforce refuses, or is deleted); after it, the base config refuses every head, the one that fixes it
-    too, and the queue stops. So the config the merge leaves must parse (config.parse), under the caps above, and stay
+    default branch's (tip_config), so a head is judged by the old config and could merge a new one that does not parse
+    (or is in enforce with a rule order enforce refuses, or is deleted); after it, the default branch's config refuses
+    every head, the one that fixes it too, and the queue stops. So the config the merge leaves must parse (config.parse), under the caps above, and stay
     a regular file (FILE_MODES: the queue reads no other). It is the merge's, never the head's own copy: two
     pull requests that each leave a good config can merge into a bad one, and an older head's stale copy says nothing
-    once an owner fixed the base. Checkout mode reads GitHub's merge commit
+    once an owner fixed the default branch. Checkout mode reads GitHub's merge commit
     (HEAD), bare mode `git merge-tree` of the base and the head (a head that does not merge cleanly is refused: the
     merged config is unknown, and GitHub cannot merge it either). The merged config is never used for anything else:
-    the rules that judge the head stay the base's. Any exception is a refusal that says why, never a crash or a pass."""
+    the rules that judge the head stay the default branch's. Any exception is a refusal that says why, never a crash or a pass."""
     parents = checkout.merge_parents()
     if not parents:
-        return None   # base_config refused it already
+        return None   # decide refused it already
     try:
         return _merged_config_problem(checkout, path, *parents)
     except Exception as e:   # unknown never passes
@@ -834,7 +884,7 @@ def _merged_config_problem(checkout, path, base, head):
                 'in case: a checkout on a case-insensitive file system (macOS, Windows) keeps one of the two, and '
                 'which one is up to git. Rename or delete it')
     if tree_entry(checkout, base, rel) == new:
-        return None   # the merge leaves the base's own config, mode and text, which base_config parsed
+        return None   # the merge leaves the base's own config, mode and text: this pull request does not change it
     size = checkout.git('cat-file', '-s', oid).stdout.strip()
     if not size.isdigit() or int(size) > MAX_CONFIG_BYTES:
         return config_size_problem(path, size)

@@ -45,11 +45,19 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   change. The check asks `pr_queue.carries`, the queue's own answer, so the
   queue re-arms exactly the heads this check passes.
 - **The config** is the queue's own JSON file (`config.py`). It is read from
-  the base commit that the run's merge commit tests, never from the pull
-  request's copy, so a pull request cannot change whose comments count for its
-  own check.
+  the default branch's tip at check time (its sha from GitHub's API, its text
+  from git by that sha), never from the pull request's copy, so a pull request
+  cannot change whose comments count for its own check. Not from the merge
+  commit's base: a re-run of an old merge commit reads today's config, so a
+  config change on the default branch (a `review.mode` switch) reaches every
+  armed pull request at its next run. The path rules still diff the head
+  against its merge base. In checkout mode the job writes the config's blob
+  sha as a note (an annotation titled `pr_queue head-check config`, written
+  before the config is parsed): the queue re-runs a head check that failed
+  under another config than the default branch's, once per head and config
+  (pr-queue README, "The queue").
 - **Lenses by changed path** (`review_judge.py`, the pr-queue README, "Review
-  rules"): when the base's config has a `review` block, the paths the head
+  rules"): when the default branch's config has a `review` block, the paths the head
   changes against its merge base (`git diff --name-status -M`, renames under
   both paths, no cap) are judged by its rules. In `enforce` the lenses of every
   rule hit (whatever its weight) are required on top of `required-lenses`; in
@@ -94,8 +102,13 @@ merges another head than the one GitHub reports (a newer push has its own
 run), or the read commit is not in the checkout and cannot be fetched (GitHub
 no longer has it, or the checkout kept no credentials: see Usage).
 
-It refuses to start (exit 2, before it reads GitHub, every reason at once) on
-a config error (also a base commit without the config), a missing pull
+It refuses to start (exit 2, before it reads the pull request, every reason at
+once; in checkout mode after it read the default branch's tip) on a default
+branch tip GitHub does not give after three tries (the config that judges the
+head is not known; nothing of the head is judged, so its author has nothing to
+fix),
+a config error (also a default branch tip without the config, or one that is
+not in the checkout and cannot be fetched), a missing pull
 request number (not a `pull_request` event), a lens name in `required-lenses`
 that names no lens, a `review` block whose path rules cannot judge the head
 (above), a git older than 2.43, a checkout that is not GitHub's
@@ -198,7 +211,7 @@ default branch and posted by an App that only the default branch can use.
 
 | Input             | Default                            | Meaning                                                                                             |
 | ----------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `config`          | (required)                         | the queue's JSON config, a path in the repository, read from the base commit                        |
+| `config`          | (required)                         | the queue's JSON config, a path in the repository, read from the default branch's tip at check time |
 | `required-lenses` | (empty)                            | lens names, one per line, that must be among the reads; matched as lens keys (case, `r2`)           |
 | `pass-drafts`     | `false`                            | `true` passes a draft without reading its review; add `ready_for_review` to the workflow's triggers |
 | `path`            | `.`                                | where the merge commit is checked out, relative to the workspace (an absolute path is refused)      |
@@ -278,7 +291,8 @@ How it works:
   from the caller's tree. Nothing of the pull request is checked out: the
   head and the base tip are read from the API and fetched by sha into a new
   bare repository, and `head_check.decide` (the same rule code as the action,
-  in bare mode) judges them. The config is read from the base tip. Before it
+  in bare mode) judges them. The config is read from the base tip (the
+  default branch's tip the gate read from the API). Before it
   makes that repository the gate checks its git (2.43 or newer) and its
   remote (https, a path or a remote name): either problem fails the head's
   check run ("not judged: ..."), with no repository made and nothing fetched.

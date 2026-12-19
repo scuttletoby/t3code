@@ -41,7 +41,7 @@ def _gh_never_ran():
 
 atexit.register(_gh_never_ran)
 
-import argparse, contextlib, fcntl, io, json, re, stat, subprocess, threading, time  # noqa: E402
+import argparse, contextlib, dataclasses, fcntl, io, json, re, stat, subprocess, threading, time  # noqa: E402
 import unittest, unittest.mock, urllib.parse, zlib  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2156,12 +2156,13 @@ class StuckUpToDate(unittest.TestCase):
         return out
 
     def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False, rerun_fail=False, actions=None,
-              gate_all=(), gate_fails=False, moved=None, fail_page=None):
+              gate_all=(), gate_fails=False, moved=None, fail_page=None, notes=None):
         """#1 (oldest): up to date (BLOCKED) with rollup `first`; #2: BEHIND and green. actions: {run id: run} as the
         Actions API shows it (None: gone; default ACTIONS); gate_all: the gate App's every run of its check on #1's head
-        (gate_fails: that read fails); moved: #1's head once the queue has posted a notice; fail_page: the page of a
-        run's jobs or of the gate history that fails."""
-        self.posted, self.updated, self.asked, self.reruns = [], [], [], []
+        (gate_fails: that read fails); moved: #1's head once the queue has posted a notice (True: at once); fail_page:
+        the page of a run's jobs or of the gate history that fails; notes: {job id: its annotations} (None: the read
+        fails)."""
+        self.posted, self.updated, self.asked, self.reruns, self.annotated = [], [], [], [], []
         actions = self.ACTIONS if actions is None else actions
         listed = [{'number': 1, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BLOCKED',
                    'createdAt': '2026-11-07T00:00:01Z', 'statusCheckRollup': first, 'headRefOid': self.H1,
@@ -2174,11 +2175,15 @@ class StuckUpToDate(unittest.TestCase):
             if a[:2] == ('pr', 'list'):
                 return ok(json.dumps(listed))
             if a[:2] == ('pr', 'view'):
-                head = moved if moved and self.posted else self.H1
+                head = self.H2 if moved is True else moved if moved and self.posted else self.H1
                 return ok(json.dumps({'headRefOid': head, 'comments': [own(c) for c in comments]}))
             if a[:2] == ('pr', 'comment'):
                 self.posted.append(a[-1])
                 return ok()
+            if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/check-runs/(\d+)/annotations\?per_page=100', a[1])):
+                self.annotated.append(m[1])
+                found = (notes or {}).get(m[1])
+                return failed('boom') if found is None else ok(json.dumps(found))
             if a[:2] == ('run', 'list'):
                 self.asked.append(a[a.index('--commit') + 1])
                 return failed('boom') if runs_fail else ok(runs)
@@ -2339,6 +2344,145 @@ class StuckUpToDate(unittest.TestCase):
         code, out = self.sweep(self.checks() + [self.OLD_RED], comments=[first], actions=rerun)
         self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], [], []), out)
         self.assertIn('already asked to re-run: not told again', out)
+
+    # A plain-job head check that went red under the default branch's older config (its review mode then): its run
+    # names that config's blob (CONFIG_NOTE), the queue's config is the default branch's now.
+    OLD_CFG, NEW_CFG, NEWER_CFG = '0c' * 20, '1c' * 20, '2c' * 20
+    HEAD_RED = {**OLD_RED, 'name': 'review-check', 'detailsUrl': f'https://github.com/{REPO}/actions/runs/88/job/8801'}
+    HEAD_RUN = {'88': {'id': 88, 'head_sha': H1, 'repository': {'full_name': REPO}, 'status': 'completed',
+                       'jobs': [job(8801, 'review-check', 'failure', 88), job(8802, 'build', 'success', 88)]}}
+    RERUN_8801 = [('--job', '8801', '--repo', REPO)]
+
+    def head_red(self, blob=NEW_CFG, note=OLD_CFG, job=8801, **kw):   # job: a re-run's job has a new id
+        self.q.cfg = dataclasses.replace(self.q.cfg, blob=blob)
+        notes = {str(job): [{'title': Q.CONFIG_NOTE, 'message': note}] if note else []}
+        kw.setdefault('notes', notes)
+        kw.setdefault('actions', {'88': {**self.HEAD_RUN['88'], 'jobs': [self.job(job, 'review-check', 'failure', 88),
+                                                                          self.job(8802, 'build', 'success', 88)]}})
+        red = {**self.HEAD_RED, 'detailsUrl': f'https://github.com/{REPO}/actions/runs/88/job/{job}'}
+        return self.sweep(self.checks(review_check=None) + [red], **kw)
+
+    def test_a_head_check_red_under_an_older_config_is_re_run_once_per_head_and_config(self):
+        code, out = self.head_red()
+        self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], self.RERUN_8801, []), out)
+        self.assertIn(f'failed under the config blob {self.OLD_CFG[:12]}, and the default branch\'s is '
+                      f'{self.NEW_CFG[:12]} now', out)
+        self.assertEqual(self.annotated, ['8801'], out)
+        # It runs again (or ran again after a stop between the record and the request, or in a new process with the
+        # same --state-file) and the head check is still the older config's: never a second request, never a loop;
+        # the PR is told how to re-run it, once. Nothing more is read than the first time: the finished job's note
+        # is in STATE.notes, the record is checked before the Actions API.
+        for queue in (self.q, make_queue(self.d)):
+            self.q = queue
+            code, out = self.head_red(actions={})
+            self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+            self.assertEqual(self.annotated, [], out)
+            self.assertIn('the queue asked for this head and config before', out)
+            self.assertIn('was judged under an older config', self.posted[0])
+            self.assertIn('Re-run failed jobs', self.posted[0])
+        # The re-run (a new job) judged it under today's config and it is red still: its own red, told as any red.
+        code, out = self.head_red(note=self.NEW_CFG, job=8803)
+        self.assertEqual((self.reruns, len(self.posted)), ([], 1), out)
+        self.assertIn('Fix the cause and push', self.posted[0])
+        # The default branch's config changed again: once more, for that config.
+        code, out = self.head_red(blob=self.NEWER_CFG, note=self.NEW_CFG, job=8803)
+        self.assertEqual((self.reruns, self.posted), ([('--job', '8803', '--repo', REPO)], []), out)
+        with open(self.q.state + Q.RERUNS) as f:
+            self.assertEqual(len(json.load(f)), 2)
+        # The head is no open PR's head any more (merged, closed or pushed): its keys and its jobs' notes go, and
+        # only those (another repository's key, an old_red run key stay).
+        with open(self.q.state + Q.RERUNS) as f:
+            kept = json.load(f) + ['other/repo#head-check ' + 'ab' * 20 + ' config ' + self.NEW_CFG, f'{REPO}#77']
+        Q.write_text(self.q.state + Q.RERUNS, json.dumps(kept))
+        self.H1 = 'a1' * 20
+
+        def records():
+            with open(self.q.state + Q.RERUNS) as f, open(self.q.state + Q.NOTES) as g:
+                return json.load(f), json.load(g)
+        # Not while the list may miss an open PR (list_limit of them listed), nor in a dry run: nothing changes.
+        before = records()
+        for cfg, dry in ((dataclasses.replace(self.q.cfg, list_limit=2), False), (self.q.cfg, True)):
+            self.q.cfg = cfg
+            self.sweep(self.checks(), dry=dry)
+            self.assertEqual(records(), before)
+        self.q.cfg = dataclasses.replace(self.q.cfg, list_limit=CFG.list_limit)
+        self.sweep(self.checks())
+        self.assertEqual(records(), (sorted(kept[2:]), {}))
+
+    def test_a_finished_job_is_without_its_note_for_good_only_when_a_later_run_finds_none_too(self):
+        # GitHub may show a job completed before its annotations: one run that finds none (however often it looks)
+        # never keeps that for good, so the note found by a later run still counts.
+        for _ in range(2):
+            code, out = self.head_red(note=None)
+            self.assertEqual((self.annotated, self.reruns), (['8801'], []), out)
+        self.q = make_queue(self.d)   # the next run
+        code, out = self.head_red()
+        self.assertEqual((self.annotated, self.reruns), (['8801'], self.RERUN_8801), out)
+        # A job a later run finds without its note too is kept without one: never read again.
+        for queue, reads in ((self.q, ['8805']), (make_queue(self.d), ['8805']), (make_queue(self.d), [])):
+            self.q = queue
+            code, out = self.head_red(note=None, job=8805)
+            self.assertEqual((self.annotated, self.reruns), (reads, []), out)
+        # The queue's own cache that does not parse starts again, written over; a file that is not the queue's
+        # own (writable by others here) is neither used nor written.
+        for mode, kept in ((0o600, False), (0o666, True)):
+            with self.subTest(mode=oct(mode)):
+                self.q = make_queue(self.d)
+                with open(self.q.state + Q.NOTES, 'w') as f:
+                    f.write('{"half": ')
+                os.chmod(self.q.state + Q.NOTES, mode)
+                code, out = self.head_red(note=self.NEW_CFG, job=8804)
+                self.assertEqual(self.annotated, ['8804'], out)
+                with open(self.q.state + Q.NOTES) as f:
+                    text = f.read()
+                self.assertEqual(text == '{"half": ', kept, text)
+                if not kept:
+                    self.assertEqual(json.loads(text), {f'{REPO.lower()} job 8804 {Q.CONFIG_NOTE}': self.NEW_CFG})
+
+    def test_a_head_check_red_is_re_run_only_when_all_of_it_is_known(self):
+        # Green, another red, no note (a head check from before CONFIG_NOTE: its re-run runs that release again), a
+        # note GitHub does not give, the same config, the gate App's check, a moved head, a run the Actions API does
+        # not vouch for, a dry run: nothing is re-run and nothing is recorded.
+        green = self.checks()
+        cases = {'green': dict(first=green), 'another red': dict(first=self.checks(build='FAILURE',
+                                                                                   review_check=None) + [self.HEAD_RED]),
+                 'no note': dict(note=None), 'notes not read': dict(notes={}), 'same config': dict(note=self.NEW_CFG),
+                 'the queue knows no blob': dict(blob=''), 'gate App': dict(app=True), 'moved': dict(moved=True),
+                 'a run still going': dict(actions={'88': {**self.HEAD_RUN['88'], 'status': 'in_progress'}}),
+                 'dry': dict(dry=True)}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.d = tempfile.mkdtemp(prefix='pr-queue-stuck-')   # no case sees another's records
+                self.addCleanup(shutil.rmtree, self.d, True)
+                self.q = make_queue(self.d, dataclasses.replace(CFG, head_check_app=9) if kw.pop('app', 0) else CFG)
+                if 'first' in kw:
+                    self.q.cfg = dataclasses.replace(self.q.cfg, blob=self.NEW_CFG)
+                    code, out = self.sweep(kw.pop('first'), actions=self.HEAD_RUN, notes={}, **kw)
+                else:
+                    code, out = self.head_red(**kw)
+                self.assertEqual((code, self.reruns), (0, []), out)
+                self.assertFalse(os.path.exists(self.q.state + Q.RERUNS), out)
+                if name == 'dry':
+                    self.assertIn('a real run re-runs job 8801 once', out)
+                    self.assertFalse(os.path.exists(self.q.state + Q.NOTES), out)
+        # A record that cannot be read, or a request GitHub refuses: nothing more is asked, and the PR is told.
+        os.makedirs(os.path.dirname(self.q.state), exist_ok=True)
+        with open(self.q.state + Q.RERUNS, 'w') as f:
+            f.write('{"not": "a list"}')
+        code, out = self.head_red()
+        self.assertEqual((self.reruns, len(self.posted)), ([], 1), out)
+        self.assertIn('was judged under an older config', self.posted[0])
+        os.remove(self.q.state + Q.RERUNS)
+        # A record that cannot be written (a full disk): nothing is asked, and the PR is told.
+        with unittest.mock.patch.object(Q, 'write_text', side_effect=OSError('No space left on device')):
+            code, out = self.head_red()
+        self.assertEqual((self.reruns, len(self.posted)), ([], 1), out)
+        self.assertIn('was judged under an older config', self.posted[0])
+        self.assertFalse(os.path.exists(self.q.state + Q.RERUNS), out)
+        code, out = self.head_red(rerun_fail=True)
+        self.assertEqual((self.reruns, len(self.posted)), (self.RERUN_8801, 1), out)
+        code, out = self.head_red()
+        self.assertEqual(self.reruns, [], out)
 
     def test_two_failed_required_jobs_of_one_run_ask_one_re_run(self):
         # Two required checks failed in one old workflow run: is that run re-run once (one request, one notice), and

@@ -5,7 +5,7 @@ description: >-
   with fetch-depth 0, on pull_request events. Reads only and posts nothing. Needs git 2.43+, gh and python3.
 inputs:
   config:
-    description: The merge queue's JSON config (pr-queue README, "Config"), a path in the repository, read from the base commit.
+    description: The merge queue's JSON config (pr-queue README, "Config"), a path in the repository, read from the default branch's tip at check time.
     required: true
   required-lenses:
     description: Lens names, one per line (a name may hold a comma), that must be among the reads (default none).
