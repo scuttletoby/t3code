@@ -85,9 +85,10 @@ vi.mock("../../../state/threadHandoff", () => ({
   openThreadHandoffDialog: vi.fn(),
   readCanMoveThreads: () => false,
 }));
-vi.mock("../../../state/threadWorkspace", () => ({
+// Partial: upstream renames this module's checks; only the dialog opener is stubbed.
+vi.mock("../../../state/threadWorkspace", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../state/threadWorkspace")>()),
   openThreadWorkspaceDialog: vi.fn(),
-  readCanMoveThreadWorkspace: () => false,
 }));
 vi.mock("../../../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));
 vi.mock("../../../state/use-atom-command", () => ({
