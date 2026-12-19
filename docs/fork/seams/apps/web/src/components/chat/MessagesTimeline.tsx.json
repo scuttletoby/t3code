@@ -1,10 +1,19 @@
 {
-  "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes. Quick replies (#879 item 17): one import and one element at the end of TimelineRowContent, after upstream's row parts, that draws the buttons of an assistant message's closing replies fence (fork/assistantLook/ForkQuickReplies.tsx); it draws nothing outside the assistant look, for any other row, or for a message with no such fence.",
+  "why": "The assistant's thread is drawn as texting (#879 item 17): one import, one hook call after upstream's useOpenPrLink (with the other hooks, before the row context the compiler memoizes) and one data-fork-look attribute on the timeline's viewport, which is undefined, so the DOM is upstream's, unless the thread holds the assistant role now and the device's assistantChatView is on. The look is CSS only, scoped to that attribute (fork/assistantLook), so no upstream row changes. Quick replies (#879 item 17): one import and one element at the end of TimelineRowContent, after upstream's row parts, that draws the buttons of an assistant message's closing replies fence (fork/assistantLook/ForkQuickReplies.tsx); it draws nothing outside the assistant look, for any other row, or for a message with no such fence. Inset settle pin (#2278): one import, one hook call after maintainScrollAtEnd and one call each after upstream's resize pins (viewport resize and item size change) to fork/insetSettlePin, which pins the end instantly while the bottom inset settles, so a smooth follow still running from before the shrink cannot hold the settle's pins back; it does nothing outside an inset settle.",
   "added": [
     "import { useForkAssistantLook } from \"../fork/assistantLook/useForkAssistantLook\"; // Fork (assistant look)",
     "const forkAssistantLook = useForkAssistantLook(routeThreadKey); // Fork (assistant look)",
     "data-fork-look={forkAssistantLook}",
     "import { ForkQuickReplies } from \"../fork/assistantLook/ForkQuickReplies\"; // Fork (quick replies)",
     "{row.kind === \"message\" ? <ForkQuickReplies message={row.message} /> : null}"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-19",
+    "added": [
+      "import { useForkInsetSettlePin } from \"../fork/insetSettlePin/useForkInsetSettlePin\";",
+      "const forkSettlePin = useForkInsetSettlePin(listRef, insetSettling, maintainScrollAtEnd);",
+      "forkSettlePin(previous.height);",
+      "forkSettlePin();"
+    ]
+  }
 }
