@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""provider-hooks: run the machine's Claude Code guard hooks for Codex and Antigravity agents too.
+
+  provider-hooks plan                     what would be carried to each provider, and what is left out and why
+  provider-hooks apply  [--quiet]         write the Codex and Antigravity hook files (safe to run again)
+  provider-hooks check                    exit 1 when a written file is missing or stale, or a problem is left
+  provider-hooks install                  root, Linux: copy the tool, add a systemd path unit that re-applies
+                                          whenever the Claude managed settings change, then apply
+  provider-hooks uninstall                remove the units and every file this tool wrote
+  provider-hooks agy-hook PLAN INDEX      (run by Antigravity) one carried guard, in Antigravity's hook format
+
+One source: the PreToolUse hooks in Claude Code's managed settings folder (root-owned; written by the guard
+kits). Nothing is copied by hand and no guard is changed: the same guard commands run, in each provider's own
+hook mechanism:
+- Codex: managed hooks in /etc/codex/requirements.toml (trusted by policy, `[features] hooks = true` pinned, so
+  an agent cannot turn them off). Each guard command is a script under the managed folder.
+- Antigravity: a hooks.json whose handlers run `agy-hook`, which turns Antigravity's input into the Claude hook
+  input the guards read, and the guard's refusal into Antigravity's {"decision": "deny"}.
+See README.md for what is carried, what is not, and why.
+"""
+import argparse
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+TOOL = 'provider-hooks'
+MARK = '# provider-hooks: written by provider-hooks'
+PLAIN = re.compile(r'^[A-Za-z0-9_]+(\|[A-Za-z0-9_]+)*$')   # Claude Code: a plain name list is matched exactly
+NAME = re.compile(r'[^a-z0-9]+')
+# Antigravity tool names (lowercased step types) whose call is a shell command line, and its MCP call
+AGY_SHELL = ('run_command', 'shell_exec')
+AGY_MCP = 'mcp.*'
+REASON_MAX = 4000
+
+DEFAULTS = {
+    'source': '/etc/claude-code/managed-settings.d',
+    'machineConfig': '/etc/fork-kit/machine.json',
+    'codexRequirements': '/etc/codex/requirements.toml',
+    'codexDir': '/usr/local/libexec/provider-hooks/codex',
+    'agyDir': '/etc/fork-kit/provider-hooks',
+    'tool': '/usr/local/libexec/provider-hooks/provider-hooks',
+    'python': '/usr/bin/python3',
+    'unitDir': '/etc/systemd/system',
+}
+
+
+def say(msg):
+    print(f'{TOOL}: {msg}', file=sys.stderr)
+
+
+class Paths:
+    """Every absolute path, under --root when given (tests use a stand-in root)."""
+
+    def __init__(self, root):
+        self.root = os.path.abspath(root) if root else ''
+
+    def __call__(self, path):
+        return self.root + path if self.root else path
+
+
+def machine_settings(p):
+    """The `provider-hooks` section of the machine config: {"antigravityUsers": [...]}. Missing: defaults."""
+    try:
+        with open(p(DEFAULTS['machineConfig']), encoding='utf-8') as fh:
+            sec = json.load(fh).get('provider-hooks') or {}
+    except FileNotFoundError:
+        sec = {}
+    except (OSError, ValueError, AttributeError) as exc:
+        return None, f'machine config unreadable: {exc}'
+    users = sec.get('antigravityUsers', [])
+    if not isinstance(users, list) or not all(isinstance(u, str) and u for u in users):
+        return None, 'machine config: provider-hooks.antigravityUsers must be a list of user names'
+    return {'antigravityUsers': users}, None
+
+
+# ---------------------------------------------------------------- reading the source and choosing what to carry
+
+def read_source(p):
+    """[(file, group)] for every PreToolUse group, files in name order (the order Claude Code merges them).
+    A file that is not valid JSON stops the run: guards half-written by a kit install must not be dropped."""
+    folder = p(DEFAULTS['source'])
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith('.json') and not n.startswith('.'))
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        return None, f'{folder}: {exc}'
+    out = []
+    for n in names:
+        path = os.path.join(folder, n)
+        try:
+            st = os.stat(path)
+            if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o022):
+                return None, f'{path}: not root-owned or writable by others; refusing to carry its commands'
+            with open(path, encoding='utf-8') as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            return None, f'{path}: {exc}'
+        for g in ((data.get('hooks') or {}).get('PreToolUse') or []) if isinstance(data, dict) else []:
+            if isinstance(g, dict):
+                out.append((n, g))
+    return out, None
+
+
+def choose(groups):
+    """(carried, left): carried = [{name, file, matcher, kind, command, timeout, failClosed}], left = [(what, why)].
+    A group is carried when its tools exist in Codex and Antigravity under a faithful mapping:
+    - a plain list naming Bash (Monitor, Read, Grep... are Claude-only and dropped from the list);
+    - a regex starting with ^mcp__ (MCP tool names are mcp__server__tool in Codex; agy-hook maps Antigravity's).
+    Everything else stays Claude-only: catch-alls (they expect Claude's tool set), and regexes naming other
+    Claude tools (Agent/Task: Codex's spawn_agent input is not Claude's)."""
+    carried, left, seen = [], [], {}
+    for file, g in groups:
+        matcher = g.get('matcher')
+        hooks = [h for h in g.get('hooks') or [] if isinstance(h, dict) and h.get('type', 'command') == 'command'
+                 and isinstance(h.get('command'), str) and h['command'].strip()]
+        what = f'{file} {matcher!r}'
+        if not hooks:
+            left.append((what, 'no command hook'))
+            continue
+        if not isinstance(matcher, str) or matcher in ('', '*'):
+            left.append((what, 'catch-all: its commands expect Claude Code tool names'))
+            continue
+        if PLAIN.match(matcher):
+            if 'Bash' not in matcher.split('|'):
+                left.append((what, 'names only Claude Code tools (file tools differ in Codex and Antigravity)'))
+                continue
+            kind, codex_matcher = 'bash', '^Bash$'
+        elif matcher.startswith('^mcp__'):
+            kind, codex_matcher = 'mcp', matcher
+            try:
+                re.compile(matcher)
+            except re.error as exc:
+                left.append((what, f'bad regex: {exc}'))
+                continue
+        else:
+            left.append((what, 'regex naming Claude Code tools (Agent, Task, ...): no faithful mapping'))
+            continue
+        for h in hooks:
+            m = re.search(r'/([A-Za-z0-9_.-]+-guard)\b', h['command'])
+            base = NAME.sub('-', (m.group(1) if m else file.rsplit('.', 1)[0]).lower()).strip('-') or 'hook'
+            seen[base] = seen.get(base, 0) + 1
+            timeout = h.get('timeout') if isinstance(h.get('timeout'), int) and h['timeout'] > 0 else 60
+            carried.append({
+                'name': f'{len(carried) + 1:02d}-{base}' + (f'-{seen[base]}' if seen[base] > 1 else ''),
+                'file': file, 'matcher': matcher, 'kind': kind, 'codexMatcher': codex_matcher,
+                'command': h['command'], 'timeout': min(timeout, 600),
+                'failClosed': h.get('onFailure') == 'block'})
+    return carried, left
+
+
+# ---------------------------------------------------------------- rendering
+
+def toml_str(s):
+    return json.dumps(s)   # a JSON string is a valid TOML basic string (same escapes)
+
+
+def render_codex(carried, p):
+    codex_dir = DEFAULTS['codexDir']
+    lines = [f'{MARK} from {DEFAULTS["source"]}; do not edit (rewritten on every apply).',
+             '# Remove with `provider-hooks uninstall`. See fork-kit/provider-hooks/README.md.', '',
+             '[features]', 'hooks = true', '', '[hooks]', f'managed_dir = {toml_str(codex_dir)}', '']
+    for c in carried:
+        lines += ['[[hooks.PreToolUse]]', f'matcher = {toml_str(c["codexMatcher"])}', '',
+                  '[[hooks.PreToolUse.hooks]]', 'type = "command"',
+                  f'command = {toml_str(codex_dir + "/" + c["name"])}', f'timeout = {c["timeout"]}', '']
+    return '\n'.join(lines)
+
+
+def render_script(c):
+    return (f'#!/bin/sh\n# provider-hooks: from {DEFAULTS["source"]}/{c["file"]} (matcher {c["matcher"]}); '
+            'do not edit (rewritten on every apply)\n' + c['command'].rstrip('\n') + '\n')
+
+
+def render_agy(carried, p):
+    plan = {'version': 1, 'guards': [{k: c[k] for k in ('name', 'matcher', 'kind', 'command', 'timeout', 'failClosed')}
+                                     for c in carried]}
+    groups = []
+    for i, c in enumerate(carried):
+        cmd = ' '.join([DEFAULTS['python'], '-IB', p(DEFAULTS['tool']), 'agy-hook',
+                        p(DEFAULTS['agyDir'] + '/antigravity-plan.json'), str(i)])
+        groups.append({'matcher': '|'.join(AGY_SHELL) if c['kind'] == 'bash' else AGY_MCP,
+                       'hooks': [{'type': 'command', 'command': cmd, 'timeout': c['timeout'] + 5}]})
+    hooks = {'fork-guards': {'PreToolUse': groups}} if groups else {}
+    return json.dumps(plan, indent=2) + '\n', json.dumps(hooks, indent=2) + '\n'
+
+
+# ---------------------------------------------------------------- writing
+
+def write_if_changed(path, text, mode, dry):
+    """True when the file was (or would be) written. Temp file + rename, so a stopped run leaves old or new."""
+    try:
+        with open(path, encoding='utf-8') as fh:
+            if fh.read() == text and (os.stat(path).st_mode & 0o7777) == mode:
+                return False
+    except OSError:
+        pass
+    if dry:
+        return True
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f'.{os.path.basename(path)}.', suffix='.ph-tmp', dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def ours(path):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            return fh.readline().startswith(MARK)
+    except FileNotFoundError:
+        return True    # nothing there: ours to write
+    except OSError:
+        return False
+
+
+def user_link(user, target, p, dry, remove=False):
+    """~user/.gemini/config/hooks.json -> target. Returns (changed, problem). Never touches a file or a
+    link to somewhere else: that is the user's own hooks file (reported)."""
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return False, f'antigravity user {user!r} does not exist'
+    home = p(pw.pw_dir)
+    link = os.path.join(home, '.gemini', 'config', 'hooks.json')
+    try:
+        current = os.readlink(link)
+    except FileNotFoundError:
+        current = None
+    except OSError:
+        return False, f'{link} is a real file, not this tool\'s link: left alone (merge it by hand)'
+    if remove:
+        if current == target:
+            if not dry:
+                os.unlink(link)
+            return True, None
+        return False, None
+    if current == target:
+        return False, None
+    if current is not None:
+        return False, f'{link} links to {current}, not {target}: left alone'
+    if not os.path.isdir(home):
+        return False, f'{home} missing'
+    if dry:
+        return True, None
+    made = []
+    d = home
+    for part in ('.gemini', 'config'):
+        d = os.path.join(d, part)
+        if not os.path.isdir(d):
+            os.mkdir(d, 0o755)
+            made.append(d)
+    os.symlink(target, link)
+    if os.geteuid() == 0:
+        for x in made:
+            os.lchown(x, pw.pw_uid, pw.pw_gid)
+        os.lchown(link, pw.pw_uid, pw.pw_gid)
+    return True, None
+
+
+def run_apply(p, dry=False, quiet=False):
+    problems, changed = [], []
+    settings, prob = machine_settings(p)
+    if prob:
+        problems.append(prob)
+        settings = {'antigravityUsers': []}
+    groups, prob = read_source(p)
+    if prob:   # keep the last good files: a broken source must not drop guards
+        problems.append(prob)
+        say(prob)
+        return changed, problems
+    carried, left = choose(groups)
+
+    # Codex: scripts first (requirements.toml names them), then requirements.toml, then stale scripts out
+    req = p(DEFAULTS['codexRequirements'])
+    cdir = p(DEFAULTS['codexDir'])
+    if not ours(req):
+        problems.append(f'{req} was not written by this tool: Codex hooks NOT installed (merge by hand or move it)')
+    else:
+        want = {c['name'] for c in carried}
+        for c in carried:
+            if write_if_changed(os.path.join(cdir, c['name']), render_script(c), 0o755, dry):
+                changed.append(os.path.join(cdir, c['name']))
+        if write_if_changed(req, render_codex(carried, p), 0o644, dry):
+            changed.append(req)
+        for n in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []:
+            if n not in want:
+                changed.append(f'removed {os.path.join(cdir, n)}')
+                if not dry:
+                    os.unlink(os.path.join(cdir, n))
+
+    # Antigravity: plan, then hooks.json (it names the plan), then each listed user's link
+    adir = p(DEFAULTS['agyDir'])
+    plan, hooks = render_agy(carried, p)
+    for name, text in (('antigravity-plan.json', plan), ('antigravity-hooks.json', hooks)):
+        if write_if_changed(os.path.join(adir, name), text, 0o644, dry):
+            changed.append(os.path.join(adir, name))
+    target = DEFAULTS['agyDir'] + '/antigravity-hooks.json'
+    for u in settings['antigravityUsers']:
+        ch, prob = user_link(u, p(target), p, dry)
+        if ch:
+            changed.append(f'link for {u}')
+        if prob:
+            problems.append(prob)
+
+    if not quiet:
+        for c in carried:
+            print(f'carried  {c["name"]}: {c["file"]} {c["matcher"]}' + (' (fails closed)' if c['failClosed'] else ''))
+        for what, why in left:
+            print(f'left out {what}: {why}')
+        for c in changed:
+            print(('would write ' if dry else 'wrote ') + c)
+    for prob in problems:
+        say(prob)
+    return changed, problems
+
+
+def locked(p, fn):
+    adir = p(DEFAULTS['agyDir'])
+    os.makedirs(adir, exist_ok=True)
+    with open(os.path.join(adir, '.lock'), 'w') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        for n in os.listdir(adir):   # a stopped run's temp file
+            if n.endswith('.ph-tmp'):
+                os.unlink(os.path.join(adir, n))
+        return fn()
+
+
+# ---------------------------------------------------------------- Antigravity runtime adapter
+
+def agy_event(ev):
+    """Antigravity PreToolUse input -> Claude Code hook input (the fields the guards read)."""
+    call = ev.get('toolCall') if isinstance(ev.get('toolCall'), dict) else {}
+    name = call.get('name') if isinstance(call.get('name'), str) else ''
+    args = call.get('args') if isinstance(call.get('args'), dict) else {}
+    cwd = args.get('Cwd') if isinstance(args.get('Cwd'), str) and args.get('Cwd') else ev.get('cwd')
+    out = {'session_id': str(ev.get('conversationId') or ''), 'cwd': cwd if isinstance(cwd, str) else '',
+           'hook_event_name': 'PreToolUse', 'tool_use_id': str(call.get('id') or ''), 'permission_mode': 'default'}
+    if name in AGY_SHELL:
+        cmd = args.get('CommandLine')
+        out.update(tool_name='Bash', tool_input={'command': cmd} if isinstance(cmd, str) else {})
+    elif isinstance(args.get('ServerName'), str) and isinstance(args.get('ToolName'), str):
+        a = args.get('Arguments')
+        if isinstance(a, str):
+            try:
+                a = json.loads(a)
+            except ValueError:
+                a = {'raw': a}
+        out.update(tool_name=f'mcp__{args["ServerName"]}__{args["ToolName"]}',
+                   tool_input=a if isinstance(a, dict) else {})
+    else:
+        out.update(tool_name=name, tool_input=args)
+    return out
+
+
+def agy_hook(plan_path, index):
+    """Always prints one JSON answer and exits 0 (Antigravity reads stdout). {} = no opinion (never "allow":
+    that would skip Antigravity's own permission prompt)."""
+    def answer(obj):
+        print(json.dumps(obj))
+        return 0
+    try:
+        with open(plan_path, encoding='utf-8') as fh:
+            g = json.load(fh)['guards'][int(index)]
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        return answer({'decision': 'deny', 'reason': f'{TOOL}: guard plan unreadable ({exc}); refused'})
+    closed = bool(g.get('failClosed'))
+
+    def failed(why):
+        if closed:
+            return answer({'decision': 'deny', 'reason': f'{g["name"]}: {why}; the call is refused'})
+        say(f'{g["name"]}: {why}; not checked')
+        return answer({})
+    try:
+        ev = json.loads(sys.stdin.read() or '{}')
+        if not isinstance(ev, dict):
+            raise ValueError('not an object')
+    except ValueError as exc:
+        return failed(f'hook input unreadable ({exc})')
+    claude = agy_event(ev)
+    if g['kind'] == 'bash':
+        if claude['tool_name'] != 'Bash':
+            return answer({})
+        if 'command' not in claude['tool_input']:
+            return failed('command line unreadable')
+    elif not re.search(g['matcher'], claude['tool_name']):
+        return answer({})
+    cwd = claude['cwd'] if claude['cwd'] and os.path.isdir(claude['cwd']) else '/'
+    try:
+        r = subprocess.run(['/bin/sh', '-c', g['command']], input=json.dumps(claude), capture_output=True,
+                           text=True, cwd=cwd, timeout=g['timeout'])
+    except subprocess.TimeoutExpired:
+        return failed(f'no answer within {g["timeout"]} s')
+    except OSError as exc:
+        return failed(f'could not run ({exc})')
+    if r.returncode == 2:
+        return answer({'decision': 'deny', 'reason': (r.stderr.strip() or f'{g["name"]} refused')[-REASON_MAX:]})
+    if r.returncode != 0:
+        return failed(f'failed (exit {r.returncode}): {r.stderr.strip()[-500:]}')
+    try:
+        out = json.loads(r.stdout) if r.stdout.strip() else {}
+    except ValueError:
+        out = {}
+    spec = out.get('hookSpecificOutput') if isinstance(out, dict) else None
+    dec = spec.get('permissionDecision') if isinstance(spec, dict) else None
+    if dec in ('deny', 'ask'):
+        reason = spec.get('permissionDecisionReason') or r.stderr.strip() or g['name']
+        return answer({'decision': dec, 'reason': str(reason)[-REASON_MAX:]})
+    if isinstance(out, dict) and out.get('decision') == 'block':
+        return answer({'decision': 'deny', 'reason': str(out.get('reason') or g['name'])[-REASON_MAX:]})
+    return answer({})
+
+
+# ---------------------------------------------------------------- install / uninstall (root, Linux)
+
+UNITS = {
+    'provider-hooks.service': """[Unit]
+Description=provider-hooks: carry Claude Code guard hooks to Codex and Antigravity
+
+[Service]
+Type=oneshot
+ExecStart={python} -IB {tool} apply --quiet
+""",
+    'provider-hooks.path': """[Unit]
+Description=provider-hooks: re-apply when the Claude Code managed settings or machine config change
+
+[Path]
+PathChanged={source}
+PathChanged={machine}
+Unit=provider-hooks.service
+
+[Install]
+WantedBy=multi-user.target
+""",
+}
+
+
+def systemctl(*args):
+    return subprocess.run(['systemctl', *args], capture_output=True, text=True)
+
+
+def install(p):
+    if os.geteuid() != 0 and not p.root:
+        say('install needs root (it writes /etc/codex and system units)')
+        return 2
+    me = os.path.abspath(__file__)
+    with open(me, encoding='utf-8') as fh:
+        write_if_changed(p(DEFAULTS['tool']), fh.read(), 0o755, False)
+    fmt = {'python': DEFAULTS['python'], 'tool': DEFAULTS['tool'], 'source': DEFAULTS['source'],
+           'machine': DEFAULTS['machineConfig']}
+    units = [n for n, t in UNITS.items() if write_if_changed(p(DEFAULTS['unitDir'] + '/' + n), t.format(**fmt),
+                                                              0o644, False)]
+    if units:
+        systemctl('daemon-reload')
+    r = systemctl('enable', '--now', 'provider-hooks.path')
+    if r.returncode != 0:
+        say(f'systemctl enable provider-hooks.path failed: {r.stderr.strip()}')
+        return 1
+    _, problems = locked(p, lambda: run_apply(p))
+    return 1 if problems else 0
+
+
+def uninstall(p):
+    systemctl('disable', '--now', 'provider-hooks.path')
+    for n in UNITS:
+        try:
+            os.unlink(p(DEFAULTS['unitDir'] + '/' + n))
+        except FileNotFoundError:
+            pass
+    systemctl('daemon-reload')
+    settings, _ = machine_settings(p)
+    for u in (settings or {}).get('antigravityUsers', []):
+        user_link(u, p(DEFAULTS['agyDir'] + '/antigravity-hooks.json'), p, False, remove=True)
+    req = p(DEFAULTS['codexRequirements'])
+    if os.path.exists(req) and ours(req):
+        os.unlink(req)
+    for d in (DEFAULTS['codexDir'], DEFAULTS['agyDir']):
+        if os.path.isdir(p(d)):
+            shutil.rmtree(p(d))
+    try:
+        os.unlink(p(DEFAULTS['tool']))
+    except FileNotFoundError:
+        pass
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=TOOL, description=__doc__.split('\n')[0])
+    ap.add_argument('--root', help=argparse.SUPPRESS)   # tests: a stand-in for /
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('plan')
+    a = sub.add_parser('apply')
+    a.add_argument('--quiet', action='store_true')
+    sub.add_parser('check')
+    sub.add_parser('install')
+    sub.add_parser('uninstall')
+    h = sub.add_parser('agy-hook')
+    h.add_argument('plan')
+    h.add_argument('index')
+    args = ap.parse_args(argv)
+    p = Paths(args.root)
+    if args.cmd == 'agy-hook':
+        return agy_hook(args.plan, args.index)
+    if args.cmd == 'plan':
+        _, problems = run_apply(p, dry=True)
+        return 1 if problems else 0
+    if args.cmd == 'check':
+        changed, problems = run_apply(p, dry=True, quiet=True)
+        for c in changed:
+            say(f'stale: {c}')
+        return 1 if changed or problems else 0
+    if args.cmd == 'apply':
+        _, problems = locked(p, lambda: run_apply(p, quiet=args.quiet))
+        return 1 if problems else 0
+    if args.cmd == 'install':
+        return install(p)
+    return uninstall(p)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
