@@ -72,6 +72,8 @@ import * as HostToolsVisibility from "../hostTools/hostToolsVisibility.ts";
 import * as LensReport from "./reviewRules/lensReport.ts";
 import * as LensStartVisibility from "./reviewRules/lensStartVisibility.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
+import { BackgroundPolicy } from "../background/BackgroundPolicy.ts";
+import { SessionStore } from "../auth/SessionStore.ts";
 
 const ENVIRONMENT = EnvironmentId.make("environment-t3-tool-groups");
 const PROJECT = ProjectId.make("project-t3-tool-groups");
@@ -222,6 +224,8 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
             }),
         }),
         Layer.mock(Playtest)({ filePath: "unused" }),
+        Layer.mock(BackgroundPolicy)({}),
+        Layer.mock(SessionStore)({ cookieName: "unused", legacyCookieName: undefined }),
         Layer.mock(LaneStore)({
           board: () =>
             Effect.succeed({ definitions: {}, lanes: {}, claims: [], outbox: [], notes: [] }),
