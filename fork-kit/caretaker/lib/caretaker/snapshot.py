@@ -341,6 +341,30 @@ def head_runs(gh, repo, sha, cache=None):
     return views
 
 
+def branch_runs(gh, repo, workflow, branch, cache, page=20):
+    """The newest `page` runs of one workflow on one branch, newest first, each a run view with `event` and
+    `created`. Read with the ETag kept in `cache` ({workflow: {etag, runs}}): a 304 gives back the runs read last
+    time and costs no rate limit."""
+    split(repo)
+    path = (f'repos/{repo}/actions/workflows/{workflow}/runs?branch={branch}&per_page={int(page)}'
+            '&exclude_pull_requests=true')
+    old = _cached(cache.get(workflow))
+    data, etag = gh.get_if_changed(path, old['etag'] if old else None)
+    if old and data is None and etag == old['etag']:
+        return [dict(r) for r in old['runs']]
+    runs = (data or {}).get('workflow_runs') if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        raise GhError(f'{repo}: runs of {workflow} on {branch}: not a list of runs, not used')
+    views = sorted((dict(_run_view(r), event=r.get('event') or '', created=r.get('created_at') or '')
+                    for r in runs if isinstance(r, dict) and isinstance(r.get('id'), int)),
+                   key=lambda v: v['id'], reverse=True)
+    if etag:
+        cache[workflow] = {'etag': etag, 'runs': [dict(v) for v in views]}
+    else:
+        cache.pop(workflow, None)
+    return views
+
+
 def run(gh, repo, run_id):
     split(repo)
     return _run_view(gh.rest('GET', f'repos/{repo}/actions/runs/{int(run_id)}'))

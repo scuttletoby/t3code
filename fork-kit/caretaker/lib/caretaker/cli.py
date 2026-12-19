@@ -12,7 +12,7 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
 import argparse, fcntl, json, os, re, subprocess, sys, time, urllib.parse
 
-from . import apply as applymod, docs, prune, report, rules, snapshot
+from . import apply as applymod, docs, mainred, prune, report, rules, snapshot
 from .gh import Gh, GhError
 from .work import Work
 
@@ -78,6 +78,18 @@ def load_config(path):
         r.setdefault('issueState', False)
         r.setdefault('linkLines', False)
         r.setdefault('cancelFinishedQueueItems', False)
+        mr = r.get('mainRed')
+        if mr is not None:
+            wfs = mr.get('workflows') if isinstance(mr, dict) else None
+            if not isinstance(wfs, list) or not wfs or not all(
+                    isinstance(w, str) and mainred.WORKFLOW.match(w) for w in wfs):
+                raise ConfigError(f'{r["name"]}: mainRed.workflows must list workflow file names (name.yml)')
+            mr.setdefault('remindMinutes', 120)
+            if not isinstance(mr['remindMinutes'], int) or mr['remindMinutes'] < 0:
+                raise ConfigError(f'{r["name"]}: mainRed.remindMinutes must be 0 (never) or more minutes')
+            for k in ('threadId', 'fixLabel'):
+                if mr.get(k) is not None and (not isinstance(mr[k], str) or not mr[k]):
+                    raise ConfigError(f'{r["name"]}: mainRed.{k} must be text')
         repos.append(r)
     if not repos:
         raise ConfigError('"repos" is empty')
@@ -129,6 +141,9 @@ class T3:
     def __init__(self, server):
         import t3_api
         self.c = t3_api.Client(server.get('url'), expand(server.get('tokenFile')), server.get('timeoutSeconds', 60))
+
+    def notify(self, thread, request_id, text):
+        return self.c.notify(thread, request_id, text)
 
     def children(self, parent):
         status, data = self.c._call('GET', '/api/fork/delegate?parentThreadId=' + urllib.parse.quote(parent, safe=''))
@@ -272,6 +287,9 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         except GhError as e:
             errors[name].append(f'open PRs ({e})')
             continue
+        if r.get('mainRed'):
+            t3 = getattr(work, 't3', None)
+            findings[name] += mainred.check(gh, r, default, rs, now, write, t3.notify if t3 else None, errors[name])
         ci = _ci_read(gh, r, prs, rs, state, now, errors[name]) if r['stuck']['infra'] == 'rerun' else {}
         a, f, keys = rules.plan_prs(r, prs, work, rs['seen'], rs['queued'], now, ci)
         rs['seen'] = {k: v for k, v in rs['seen'].items() if k in keys}
