@@ -649,6 +649,8 @@ class Setup(Case):
         self.write('/run/netns/other', '')   # another's namespace, not the one load-firewall made (a new inode)
         os.replace(self.path('/run/netns/other'), self.path('/run/netns/pc-agents'))
         other = os.stat(self.path('/run/netns/pc-agents')).st_ino
+        # A second link keeps that inode in use: once `netns delete` frees it, the next file can get its number.
+        os.link(self.path('/run/netns/pc-agents'), self.path('/other-netns-held'))
         os.unlink(self.path('/log/ip'))
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
