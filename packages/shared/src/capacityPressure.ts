@@ -51,10 +51,12 @@ export interface PressureRule {
    */
   readonly swapFillingMb: number;
   /**
-   * From "ok", an elevated read counts as the second in a row only this long after the first (the
-   * PSI avg10 window): asks and cached reads closer together are the same sample.
+   * From "ok", an elevated read counts as the second in a row only this long after the first: PSI
+   * avg10 decays to 1/e in 10 s, so one burst must have time to fall under the elevated lines.
    */
   readonly elevatedConfirmSeconds: number;
+  /** A first elevated read older than this is no longer "in a row": the next one starts again. */
+  readonly elevatedConfirmWithinSeconds: number;
   readonly elevatedClearSeconds: number;
   readonly severeClearSeconds: number;
 }
@@ -144,9 +146,9 @@ export function rawLevel(
 
 /**
  * The next level. Severe, no previous state, an unread part, no `nowMs` or a clock that went back: at
- * once. From "ok" to "elevated" only on a second elevated read `elevatedConfirmSeconds` after the first
- * (`elevatedSeenMs`). Down one step after the clear time of calm reads; no `nowMs` never steps down,
- * and an unknown swap trend never ends the wait.
+ * once. From "ok" to "elevated" only on a second elevated read `elevatedConfirmSeconds` up to
+ * `elevatedConfirmWithinSeconds` after the first (`elevatedSeenMs`). Down one step after the clear
+ * time of calm reads; no `nowMs` never steps down, and an unknown swap trend never ends the wait.
  */
 export function nextPressure(
   rule: PressureRule,
@@ -172,6 +174,10 @@ export function nextPressure(
     // The same sample again (asks and cached reads within the PSI window).
     if (seen <= nowMs && nowMs < seen + rule.elevatedConfirmSeconds * 1000) {
       return { level: "ok", calmSinceMs: null, elevatedSeenMs: seen };
+    }
+    // Too old to be in a row: this read is a new first one.
+    if (nowMs >= seen + rule.elevatedConfirmWithinSeconds * 1000) {
+      return { level: "ok", calmSinceMs: null, elevatedSeenMs: nowMs };
     }
     // A second sample, or a clock that went back.
     return { level: "elevated", calmSinceMs: null };

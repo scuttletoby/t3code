@@ -58,6 +58,7 @@
             },
             "swapFillingMb": "uint",
             "elevatedConfirmSeconds": "uint",
+            "elevatedConfirmWithinSeconds": "uint",
             "elevatedClearSeconds": "uint",
             "severeClearSeconds": "uint"
           }
