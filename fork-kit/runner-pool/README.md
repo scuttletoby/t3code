@@ -1,0 +1,113 @@
+# runner-pool: a job's own Docker, walled in
+
+Fork only. Each runner-pool slot gives a CI job its own rootless Docker (dockerd as a second user of the slot, the
+`-d` user), reached only through an allow-list proxy, the gate. The job, its Docker and its containers share one
+systemd slice with one memory and CPU cap. When the job unit stops, everything of the slot's is wiped and scanned
+before it gets another job. If something is left over, the slot is quarantined. This folder is the first part
+(PR0, "Docker walls"): the slot's users, its Docker, the gate, the slice, the wipe, the scan and quarantine. The
+launcher that runs the job unit itself (the runner, its file view and network) builds on it in a later part.
+
+## The parts
+
+- `bin/runner-pool`: the root tool. Its verbs:
+  - `slot-add`, `slot-remove`: the users and their subuid/subgid lines.
+  - `lease`: folders, views and the slice, before the job unit starts.
+  - `docker-up`: the helper and the gate, once the job unit runs.
+  - `wipe`: the job unit's `ExecStopPost=+`.
+  - `scan`, `status`, `unquarantine`.
+- `lib/pool.py`: what the verbs do.
+- `lib/dockergate.py`: the gate. It runs as the `-d` user (Python standard library only) and listens on the job's
+  socket `/run/runner-pool/<slot>/docker.sock` (mode 0660, the job's group). It forwards a Docker API request only
+  when every part of it is known and allowed. Anything else gets a 403 that names why
+  (`runner-pool dockergate: refused: ...`).
+- `proof/runner-pool-proof.py`: the live proof (needs root). Two throwaway slots show every wall holds on this host.
+  It prints `ok`/`FAIL` per wall and removes all it made.
+- `tests/`: the gate's refusals and what the docker CLI, buildx and Compose send; subuid parsing and overlaps; slot
+  names; the job paths list; the proof's job walls kept in step with the launcher's `sandbox()`.
+
+## A slot
+
+Slot names are `<repo>-<N>`: `[a-z0-9-]`, at most 27 characters, a launcher NAME.
+
+**Users.** The slot `web-1` has two users:
+- `rp-web-1`, the job. It has no subuid range and its own group only.
+- `rp-web-1-d`, Docker. It has its own group, plus the job's group so it can read the job's folder.
+
+Neither user lingers. The `-d` user's subuid/subgid range is one fixed block of 65536 ids at `2^30 + uid * 65536`.
+It is added only when no line of anyone else overlaps it, and its lines are written under the files' lock.
+
+**Folders.**
+
+| Folder | Owner | What it is |
+| --- | --- | --- |
+| `/var/lib/runner-pool/job/<slot>` | the job | The job's folder (0710). Containers bind from here only. |
+| `/run/runner-pool/<slot>` | the job | Its run folder, holding the gate's socket. |
+| `/run/runner-pool/<slot>-d` | the `-d` user | Its run folder, holding dockerd's own socket. |
+| `/var/lib/runner-pool/docker/<slot>` | the `-d` user | dockerd's data-root (0700). |
+| `/run/runner-pool/.state/<slot>` | root | lease.json, the slice name, the `clean` and `wiping` marks, and the helper's and the gate's file views. |
+
+**Units.**
+
+`runner-pool-docker@<slot>.service`, the helper:
+- runs dockerd-rootless as the `-d` user, bound to the job unit and in its slice;
+- uses the job's network namespace;
+- has a delegated cgroup: rootlesskit (no detach-netns, own pid and cgroup namespaces) moves itself and dockerd into
+  a child of it, so the cgroupfs driver gives each container its own cgroup beside them (inside the slice);
+- allows one private address on top of the slice's: 10.0.2.3, slirp4netns's DNS forwarder inside the rootless
+  network, for dockerd's and the containers' name lookups (slirp4netns asks the lease's public servers; its gateway
+  to loopback, 10.0.2.2, is off);
+- uses the containerd image store and daemon.json builder entitlements off;
+- has the systemd walls rootless Docker can live with (no syscall filter, namespace or address-family limits).
+
+`runner-pool-dockergate@<slot>.socket` and `.service`, the gate:
+- runs as the `-d` user;
+- has no network;
+- has the full systemd walls, with no new privileges and an empty capability set.
+
+**Slice.** `runner-pool-<repo>-<class>-<N>.slice` has:
+- MemoryMax and MemorySwapMax=0;
+- CPUQuota and TasksMax;
+- IPAddressDeny of every private range except localhost and Docker's own pool (172.31.0.0/16), as one
+  IPAddressAllow (set-property keeps one drop-in per property, so a second one would replace the first).
+
+## A job's life
+
+```sh
+runner-pool slot-add web-1           # once; again changes nothing
+runner-pool lease web-1 --job-unit runner-pool-job@web-1.service --netns <ns> --class build \
+  --memory-mb 4096 --cpu-percent 200 --job-paths <fork-fleet-job-paths.txt> --resolv <resolv.conf>
+# start the job unit in the printed slice, with ExecStopPost=+runner-pool wipe web-1, then:
+runner-pool docker-up web-1          # prints the job's DOCKER_HOST socket
+```
+
+**The wipe**, in order (as the job unit's `ExecStopPost=+`, which systemd still runs in the job's mount namespace:
+every verb first joins the host's, and the kit must be installed where the job's view shows it, under `/usr`):
+1. Kill the slice.
+2. Stop the gate and the helper.
+3. Unmount and delete the slot's folders and dockerd's data.
+4. Clear the users' keyrings and wait for the kernel to collect them.
+5. Scan for anything of the slot's uids, gids or subuid range: processes, files in the slot's folders and in `/tmp`,
+   `/var/tmp`, `/dev/shm` and `/dev/mqueue`, SysV IPC, and keys.
+
+When the scan finds nothing, the slot is `clean`. When it finds something, the slot is quarantined:
+- the evidence goes to `/var/lib/runner-pool/quarantine/<slot>/evidence.txt`;
+- the slot gets no lease until a person looks, removes the cause and runs `runner-pool unquarantine <slot>` (it wipes
+  and scans again).
+
+**The state question.** What happens when a part runs again, stops half-way, or meets old or empty state:
+- Each step either finishes or leaves a mark. A wipe writes `wiping` first. A wipe that finds that mark left by an
+  earlier wipe treats it as evidence and quarantines.
+- A lease refuses a slot that is quarantined, leased or not clean (it wipes first when the slot is not clean). It
+  refuses any of its folders that is already there.
+- `slot-add` run again checks the users' shape and the exact subid lines, and adds nothing.
+- `slot-remove` wipes first and refuses a quarantined slot.
+
+## Proof
+
+```sh
+sudo fork-kit/runner-pool/proof/runner-pool-proof.py [HOST:PORT ...]
+```
+
+The proof refuses a host that already has any runner-pool part. It mirrors the fleet launcher's network rules on its
+own links and nft table, and it undoes every change it made, also on failure. Before the run, it checks that each
+HOST:PORT (a LAN service that must stay closed to containers) answers from the host.
