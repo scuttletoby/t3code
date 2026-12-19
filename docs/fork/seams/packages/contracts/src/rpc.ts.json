@@ -1,5 +1,5 @@
 {
-  "why": "The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The thread menu's MCP profile (fork issue 875, the follow-up of PR 6) reads one fork RPC, `fork.mcpProfileFacts`, defined in the fork file forkMcpProfileFacts.ts: one import and one entry in upstream's RPC group, as the read above. Guard approvals on every linked machine (fork issue 2156, follow-up of 1824) read and decide through two fork RPCs, `fork.guardApprovals` and `fork.guardApprovalDecide`, defined in the fork file forkGuardApprovals.ts: one import and two entries in upstream's RPC group, so each environment is reached through upstream's transport and auth middleware (a per-environment HTTP call fails for DPoP-bound environments).",
+  "why": "The Usage tab's fleet list (fork issue 1146) reads one fork RPC, `fork.fleetUsage`, defined in the fork file forkFleetUsage.ts: one import and one entry in upstream's RPC group, so the method gets upstream's transport, auth middleware and client typing without a second socket. The thread menu's MCP profile (fork issue 875, the follow-up of PR 6) reads one fork RPC, `fork.mcpProfileFacts`, defined in the fork file forkMcpProfileFacts.ts: one import and one entry in upstream's RPC group, as the read above. The owner views (fork issue 2156 and the one-place owner asks) are two fork RPCs, `fork.ownerRead` and `fork.ownerAct`, defined in the fork file forkOwnerViews.ts: one import and two entries in upstream's RPC group, so the owner's pages (prompt cards, owner questions, needs-you steps, guard approvals) read and answer every linked machine through upstream's transport and auth middleware (a per-environment HTTP call fails for DPoP-bound environments).",
   "added": [
     "import { WsForkFleetUsageRpc } from \"./forkFleetUsage.ts\"; // Fork (fleet usage)",
     "WsForkFleetUsageRpc, // Fork (fleet usage)",
@@ -7,11 +7,11 @@
     "WsForkMcpProfileFactsRpc, // Fork (MCP profile facts)"
   ],
   "announced": {
-    "since": "2026-12-18",
+    "since": "2026-12-19",
     "added": [
-      "import * as ForkGuardApprovals from \"./forkGuardApprovals.ts\"; // Fork (guard approvals)",
-      "ForkGuardApprovals.WsForkGuardApprovalsRpc, // Fork (guard approvals)",
-      "ForkGuardApprovals.WsForkGuardApprovalDecideRpc, // Fork (guard approvals)"
+      "import * as ForkOwnerViews from \"./forkOwnerViews.ts\"; // Fork (owner views)",
+      "ForkOwnerViews.WsForkOwnerReadRpc, // Fork (owner views)",
+      "ForkOwnerViews.WsForkOwnerActRpc, // Fork (owner views)"
     ]
   }
 }
