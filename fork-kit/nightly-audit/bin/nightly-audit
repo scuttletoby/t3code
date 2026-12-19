@@ -125,6 +125,8 @@ def check_project(raw, where):
     suites = raw.get('suites', [])
     if not isinstance(suites, list) or any(not isinstance(s, dict) or not s.get('workflow') for s in suites):
         raise Problem(f'{where}: "suites" must be a list of {{"workflow": "file.yml", "inputs"?: {{}}}}')
+    if any(not isinstance(s.get('alertIssue', ''), str) for s in suites):
+        raise Problem(f'{where}: a suite\'s "alertIssue" must be the title of the issue its own alert opens')
     for key in ('criticalPaths', 'ignorePaths'):
         if not isinstance(raw.get(key, []), list):
             raise Problem(f'{where}: "{key}" must be a list of globs')
@@ -942,24 +944,41 @@ class Audit:
         self.log(p['name'], f'decision issue #{got["number"]} from {iid}')
 
     def queue_red(self, p, st, cur, failing):
-        wid = f'na-red-{p["name"]}-{cur["target"][:12]}'
+        # an unpinned suite tests the branch head its run started on, which can be later than the target
+        bad = cur['suites'][failing[0]].get('tested') or cur['target']
+        wid = f'na-red-{p["name"]}-{bad[:12]}'
         last = st['markers']['lastPassed']
         # an unpinned suite tests the branch head its run got, which may be newer than the target
         tested = sorted({cur['suites'][wf].get('tested') or cur['target'] for wf in failing})
-        out = [f'# Nightly audit: full suites red on {p["repo"]} {cur["target"][:12]}', '',
+        out = [f'# Nightly audit: full suites red on {p["repo"]} {bad[:12]}', '',
                f'The nightly full suites failed on {", ".join(tested)} (night target {cur["target"]}; report: issue '
                f'#{cur["issue"]}).', '']
+        alerts = []
         for wf in failing:
             rec = cur['suites'][wf]
             out.append(f'- {wf}: {rec.get("conclusion")} on {(rec.get("tested") or cur["target"])[:12]} {rec.get("url")}')
+            alerts += self.alert_issues(p, cur, wf)
         ranges = ' or '.join(f'{(last[:12] + "..") if last else ""}{t[:12]}' for t in tested)
         out += ['', f'Last passed commit: {last or "none known (no earlier pass recorded)"}. The first bad change is '
-                    f'in {ranges} on `{cur["config"]["branch"]}`.', '',
-                '- Read the failing jobs, reproduce once, find the first bad change (bisect over first-parent commits '
+                    f'in {ranges} on `{cur["config"]["branch"]}`.', '']
+        for n, title in alerts:
+            out += [f'The suite\'s own alert already opened issue #{n} ("{title}") for this red: fix it through that '
+                    f'issue (your pull request says `Fixes #{n}`, your findings go there as a comment); open no other '
+                    'issue for it.', '']
+        out += ['- Read the failing jobs, reproduce once, find the first bad change (bisect over first-parent commits '
                 'only when the log does not say).',
                 '- Fix forward; never revert a migration or touch stored data without a backup.', '']
-        self.queue_writer(p, st, cur, wid, f'Nightly suites red {p["name"]} {cur["target"][:7]}',
+        self.queue_writer(p, st, cur, wid, f'Nightly suites red {p["name"]} {bad[:7]}',
                           '\n'.join(out + self.writer_rules(p, cur)) + '\n')
+
+    def alert_issues(self, p, cur, wf):
+        """[(number, title)] of the open issue a red suite's own alert opened (`alertIssue`: its exact title, opened by
+        GitHub Actions), so the fix writer works through it instead of beside it."""
+        title = next((s.get('alertIssue') for s in cur['config']['suites'] if s['workflow'] == wf), None)
+        if not title:
+            return []
+        got = self.gh.api(f'repos/{p["repo"]}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100') or []
+        return [(i['number'], title) for i in got if i.get('title') == title and 'pull_request' not in i][:1]
 
     # --- the end of a night ---
     def finish(self, p, st, cur):
