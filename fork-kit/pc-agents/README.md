@@ -102,6 +102,7 @@ The kit reads the `pc-agents` section of the machine file `/etc/fork-kit/machine
 | `agentUser`, `agentHome` | optional: the agent user's name and home (default `agent` and `/home/agent`; the home is `/home/NAME`), to adopt a user the box already has (see "Adopting an existing user")                                                                                                                             |
 | `sudoRules`              | optional: up to 16 more sudoers lines that may name the agent, each word for word as the file has it (see "Adopting an existing user"); none by default                                                                                                                                                   |
 | `keepUserManager`        | optional, `linux` only: `true` leaves the agent's systemd user manager unmasked, so its linger and rootless Docker keep working; the agent can then run code outside the unit, and no sudo rule may name it (see "Adopting an existing user"); off by default                                             |
+| `caretakerReport`        | optional: the caretaker reporter, a kit unit that sends the agent's worktree list and pins to the caretaker's machine every minute (see "Caretaker reporter"); none by default                                                                                                                            |
 
 `t3Version` must be 0.1.7 or newer: older releases have no managed policy, so they would run with none of the kit's
 locks and with updates on. A 0.1.7 pre-release counts as older (some 0.1.7 nightlies were built before the policy),
@@ -406,6 +407,43 @@ With no grant whose `src` is `tag:pc-agents`, the PC starts no connection into t
 reach any tailnet address anyway (100.64.0.0/10 and `fc00::/7` are dropped for it). Replies to the linking T3 are
 allowed (connection tracking).
 
+## Caretaker reporter (opt-in)
+
+The caretaker (`fork-kit/caretaker`) deletes a branch only when every agent machine has reported that no checkout uses
+it. On a pc-agents machine the agent may not have user units (the `user-units` wall) and its uid cannot reach the
+tailnet, so the kit runs the reporter itself. In the machine file's `pc-agents` section:
+
+```json
+"caretakerReport": {
+  "name": "<machine name>", "host": "<caretaker's IPv4>", "port": 2222, "user": "<user there>",
+  "hostKey": "ssh-ed25519 AAAA...",
+  "globs": ["~/.t3/worktrees/*/*", "~/.t3/projects/*", "~/projects/*"],
+  "pinNames": ["/opt/pc-agents/[0-9a-f]*"]
+}
+```
+
+`hostKey` is the caretaker's ssh host key, as its known_hosts line has it after the host. `globs`, `pins` and
+`pinNames` are `caretaker report`'s (absolute or `~/`, the agent's home). `gid` (optional, default 1199) is the
+reporter's group. Setup then:
+
+- makes the group `pc-agents-report` with that gid (refused, nothing changed, when another group has that gid or the
+  group has members) and the key `/etc/pc-agents/report/key` (root's, mode 0640, that group);
+- copies the caretaker into the release folder and writes `pc-agents-report.service` (oneshot, as the agent with
+  group `pc-agents-report`, the caretaker's host alone, the agent's home read-only, everything on its command line
+  from the machine file, never from the agent's own `~/.config/caretaker/report.json`) and `.timer` (every minute);
+- lets that group alone through the firewall, to that host and port only (`meta skgid`; nft resolves a control group
+  once when the firewall loads, and the oneshot unit's is gone between runs);
+- prints the line that pins the key to `caretaker receive NAME` in `authorized_keys` on the caretaker's machine.
+
+The agent is never in the group (the `agent` wall), so it cannot read the key or pass the firewall, and it cannot
+ptrace or read the memory of the reporter (that needs the same group too). It can stop a run (its own uid). The
+reporter runs `git` on the agent's checkouts (`worktree list`, `for-each-ref`; global and system git config off): if
+a checkout's own config made git run code, that code would have the key and the caretaker's host:port, where the
+forced command takes only this machine's reports, which the agent could forge. A forged report can at most hide a
+branch the agent already can delete itself. The `report` wall checks the group and the key; the `units` wall the two
+units. Remove `caretakerReport` and run setup: the units and known_hosts go (the key and the group stay, so turning it
+on again needs no new pin).
+
 ## Plain Linux box (`"platform": "linux"`)
 
 A machine of its own (a spare PC or laptop, a VM) with systemd and Debian 12 or Ubuntu 22.04 or newer. Here no
@@ -550,6 +588,10 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   or gone later (a note: setup, T3's start and the automatic update all go on) or added later changes no file: once
   it is loaded, a T3 restart gives the agent the nodes. A machine file without `platform` or `gpu` reads as before
   (`wsl2`, off).
+- **Caretaker reporter:** run again, nothing changes and the key stays (it is pinned on the caretaker's machine). A
+  stop while the key is made leaves `key.new` (made again) or a new `key.pub` without `key` (both made again); the key's
+  owner and mode are set on every run. Turned off, an earlier run's units are stopped and removed when they are the
+  kit's (the record says so); a hand-written unit of the same name is left alone.
 - **Managed settings (#1771):** a kit from before the `/mnt` change gets the new unit at its next setup, and T3 restarts
   once. While that restart is pending, the `managed-settings` wall does not judge the Windows folder in the T3 still
   running under the old unit (the `restart` wall judges that T3), so setup restarts it instead of taking it down. An

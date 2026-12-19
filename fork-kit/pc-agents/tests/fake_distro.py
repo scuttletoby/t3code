@@ -24,6 +24,11 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                         '[ "$prev" = --shell ] && sh=$a; prev=$a; done\n'
                         'echo "$a:x:$uid:$uid::/home/$a:$sh" >>"$R/etc/passwd"\n'
                         'echo "$a:x:$uid:" >>"$R/etc/group"\nmkdir -p "$R/home/$a"\n',
+    'usr/sbin/groupadd': 'R="${0%/usr/sbin/groupadd}"; echo "$*" >>"$R/log/groupadd"; echo "$3:x:$2:" >>"$R/etc/group"\n',
+    # ssh-keygen -q -t T -N '' -C COMMENT -f FILE: a fake key pair (FILE, FILE.pub) under the fake root
+    'usr/bin/ssh-keygen': 'R="${0%/usr/bin/ssh-keygen}"; echo "$*" >>"$R/log/ssh-keygen"; c=; f=; prev=\n'
+                          'for a; do [ "$prev" = -C ] && c=$a; [ "$prev" = -f ] && f=$a; prev=$a; done\n'
+                          '(umask 077; echo "PRIVATE KEY (test)" >"$R$f"); echo "ssh-ed25519 AAAAtest $c" >"$R$f.pub"\n',
     'usr/sbin/usermod': 'R="${0%/usr/sbin/usermod}"; echo "$*" >>"$R/log/usermod"\n'
                         '[ "$1" = --shell ] && sed -i "s#^$3:\\(\\([^:]*:\\)\\{5\\}\\)[^:]*\\$#$3:\\1$2#" "$R/etc/passwd"\n',
     # systemd-run: like the real one, a bare command name is looked up in the CALLER's PATH, before anything runs
@@ -93,7 +98,8 @@ TOOLS = {  # fake programs, under the fake root; each finds the root from its ow
                          '  [ -e "$R/log/t3-dies" ] && [ -e "$S/$u.active" ] && { [ -e "$S/$u.seen" ] && '
                          'rm -f "$S/$u.active"; : >"$S/$u.seen"; }\n'
                          '  st=disabled; [ -e "$S/$u.enabled" ] && st=enabled\n'
-                         '  case "$u" in pc-agents-walls.service|pc-agents-update.service|pc-agents-network.service) st=static;; esac\n'
+                         '  case "$u" in pc-agents-walls.service|pc-agents-update.service|pc-agents-network.service|pc-agents-report.service) '
+                         'st=static;; esac\n'
                          '  echo "LoadState=${f:+loaded}"; echo "FragmentPath=$f"\n'
                          '  one "$S/$u.dropins"; echo "DropInPaths=$val"; echo "UnitFileState=$st"\n'
                          '  [ -e "$S/reload" ] && echo NeedDaemonReload=yes || echo NeedDaemonReload=no\n'
