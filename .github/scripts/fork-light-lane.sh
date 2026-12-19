@@ -34,18 +34,19 @@ pusher=''
 # The script first says whether the decision needs the pusher (--ask): only a trusted author's pull request on an
 # event other than synchronize does, so any other costs no API call and no wait.
 if [[ "$(python3 -I "$script" "${args[@]}" --ask 2>/dev/null)" == ask && -n "$repo" && -n "$branch" ]]; then
-  err=$(mktemp) || err=/dev/null
+  err=$(mktemp) || err=''
+  trap '[[ -z "$err" ]] || rm -f -- "$err"' EXIT
   read -r -a waits <<< "${LIGHT_LOOKUP_WAITS-5 10 20}"
   for ((try = 0; ; try++)); do
     if pusher=$(gh api -X GET "repos/$repo/activity" -f "ref=refs/heads/$branch" -f per_page=100 \
-      --jq "[.[] | select(.after == \"$sha\")][0].actor.id // empty" 2> "$err"); then
+      --jq "[.[] | select(.after == \"$sha\")][0].actor.id // empty" 2> "${err:-/dev/null}"); then
       [[ -z "$pusher" ]] || break
       why="the push of $sha to $branch is not in its activity list"
     else
       pusher='' why="cannot read the activity of $branch"
-      cat "$err" >&2
+      [[ -z "$err" ]] || cat "$err" >&2
       # Refused or not there (no access, no such repository or branch): waiting does not change that.
-      if grep -qE 'HTTP 40[134]' "$err" 2>/dev/null; then
+      if [[ -n "$err" ]] && grep -qE 'HTTP 40[134]' "$err"; then
         echo "::warning::fork-light-lane: $why (refused, not tried again): not light" >&2
         break
       fi
@@ -56,6 +57,8 @@ if [[ "$(python3 -I "$script" "${args[@]}" --ask 2>/dev/null)" == ask && -n "$re
     fi
     sleep "${waits[try]}"
   done
-  [[ "$err" == /dev/null ]] || rm -f -- "$err"
+  # exec below runs no EXIT trap: the file goes here.
+  [[ -z "$err" ]] || rm -f -- "$err"
+  trap - EXIT
 fi
 exec python3 -I "$script" "${args[@]}" --pusher-id "$pusher"
