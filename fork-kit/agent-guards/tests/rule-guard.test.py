@@ -249,6 +249,15 @@ REFUSED = [
     ('unitFreeze', 'busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 '
                    'org.freedesktop.systemd1.Manager FreezeUnit s heavy.slice'),
     ('unitFreeze', 'echo 1 | sudo tee /sys/fs/cgroup/system.slice/ci.slice/cgroup.freeze'),
+    ('unitFreeze', 'systemd-run --user --unit x --slice app.slice systemctl --user freeze ci-runners.slice'),
+    ('unitFreeze', 'systemctl -C cap kill -sSIGSTOP example-merge-queue-runner'),   # no suffix: a .service
+    ('unitFreeze', 'systemctl kill --signal=19 "$UNIT"'),
+    ('unitFreeze', 'ssh box systemctl --user kill --sig "$S" heavy.slice'),
+    ('unitFreeze', 'busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/ci_2eslice '
+                   'org.freedesktop.systemd1.Unit Freeze'),
+    ('unitFreeze', 'dbus-send --session --print-reply --dest=org.freedesktop.systemd1 /org/freedesktop/systemd1 '
+                   'org.freedesktop.systemd1.Manager.KillUnit string:ci.slice string:all int32:19'),
+    ('unitFreeze', 'cd /sys/fs/cgroup/heavy.slice && echo 1 > cgroup.freeze'),
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -415,6 +424,11 @@ PASSED = [
     'cat ~/.ssh/*.pub',
     'cat *',                                              # nearly all glob: not judged
     'systemctl --user thaw ci.slice heavy.slice',         # unitFreeze: the way back passes
+    'systemctl --user status ci.slice; systemctl --user kill -s TERM ci.slice; systemctl kill -s STOP my.service',
+    'echo 0 > /sys/fs/cgroup/ci.slice/cgroup.freeze; cat /sys/fs/cgroup/heavy.slice/cgroup.freeze',
+    'busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager '
+    'KillUnit ssi my.service all "$SIG"',
+    "git commit -m 'guards: no more systemctl --user freeze ci.slice'",
 ]
 
 

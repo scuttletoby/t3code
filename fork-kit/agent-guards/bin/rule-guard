@@ -116,7 +116,7 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             on the unit's object path; a write (`>`, tee) to a cgroup.freeze file under its cgroup. A name without
             a suffix is a .service (as systemctl reads it), a slice counts for the slices it sits in (`ci-x.slice` is
             in `ci.slice`), and a variable or a glob as the unit is refused (it may name one). Also in text that runs
-            on another machine. `systemctl thaw`, `status` and a plain `kill` pass.
+            on another machine. `systemctl thaw`, `status`, a plain `kill` and `echo 0` (a thaw) pass.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -147,7 +147,8 @@ a `$(..)` in the path (a command's output) and `find -delete`; for secretRead, a
 "$F"`), a folder searched whole (`grep -r KEY .`), a copy read later (`cp .env x; cat x`), a loop reading it (`while
 read ..; done < .env`), a symlink to one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in`
 and an interpreter that opens it; for unitFreeze, `kill -STOP PID` / `pkill -STOP` of a runner's processes (no unit
-is named), a unit that sits in a shared slice by its own name (list it), `systemctl stop`, and `set-property`.
+is named), a unit that sits in a shared slice by its own name (list it), `systemctl stop`, `set-property`, units
+piped in through xargs, and a relative cgroup.freeze path after a `cd` it cannot follow.
 
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
@@ -215,7 +216,12 @@ WRAPPERS = {   # a command follows them; value: their one-letter flags that take
     'time': 'fo', 'command': '', 'builtin': '', 'nohup': '', 'setsid': '', 'chrt': 'TPD', 'taskset': '',
     'flock': 'wEc', 'numactl': 'CNmpiu', 'doas': 'uCa', 'runuser': 'ugGwsc', 'systemd-run': 'puEMH', 'unbuffer': '',
     'chronic': '', 'heavy': '', 'xargs': 'adEILnPs'}
-LONG_VALUES = {'heavy': {'--wait', '--kind', '--mb', '--measure', '--stall', '--step'}, 'env': {'--unset', '--chdir'}}
+LONG_VALUES = {'heavy': {'--wait', '--kind', '--mb', '--measure', '--stall', '--step'}, 'env': {'--unset', '--chdir'},
+               'systemd-run': {'--unit', '--slice', '--description', '--property', '--setenv', '--uid', '--gid',
+                               '--working-directory', '--nice', '--host', '--machine', '--service-type',
+                               '--on-active', '--on-boot', '--on-startup', '--on-unit-active', '--on-unit-inactive',
+                               '--on-calendar', '--timer-property', '--path-property', '--socket-property',
+                               '--capsule', '--background', '--shell-prompt-prefix'}}
 POSITIONAL = {'chrt': 1, 'taskset': 1, 'flock': 1}
 KEYWORDS = {'!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'}
 OPENERS = {'{', 'if', 'while', 'until'}
@@ -2537,11 +2543,11 @@ UNIT_SUFFIXES = ('.service', '.socket', '.target', '.device', '.mount', '.automo
                  '.slice', '.scope')
 STOPS = ('STOP', 'TSTP', 'TTIN', 'TTOU')   # the signals that stop a process until a CONT
 STOP_NUMBERS = {str(int(getattr(signal, 'SIG' + s))) for s in STOPS}
-SYSTEMCTL_SHORT = 'tpsnoHMP'   # systemctl's one-letter flags that take a value
+SYSTEMCTL_SHORT = 'tpsnoHMPC'   # systemctl's one-letter flags that take a value
 SYSTEMCTL_LONG = {'--type', '--property', '--state', '--signal', '--kill-whom', '--kill-value', '--job-mode', '--root',
                   '--image', '--image-policy', '--lines', '--output', '--host', '--machine', '--what', '--message',
                   '--timestamp', '--when', '--drop-in', '--preset-mode', '--boot-loader-entry', '--boot-loader-menu',
-                  '--reboot-argument', '--check-inhibitors', '--root-shift'}
+                  '--reboot-argument', '--check-inhibitors', '--root-shift', '--capsule', '--legend'}
 DBUS_CLIENTS = {'busctl', 'gdbus', 'dbus-send'}
 # systemd's D-Bus methods that freeze or signal a unit: on the manager (the unit's name is an argument) or on the
 # unit's own object (/org/freedesktop/systemd1/unit/<escaped name>); value: whether it takes a signal
@@ -2641,21 +2647,38 @@ def dbus_reason(name, args):
     method = next((m for w in ws for m in DBUS_METHODS if w == m or w.endswith('.' + m)), None)
     if not method or (DBUS_METHODS[method] and not any(stop_signal(w) for w in ws if w.isdigit() or HID in w)):
         return None
-    units = [w for w in ws if w.endswith(UNIT_SUFFIXES) or (HID in w and not w.startswith('-'))]
+    units = [w for w in ws if w.endswith(UNIT_SUFFIXES)]
     units += [re.sub(r'_([0-9a-f]{2})', lambda m: chr(int(m.group(1), 16)), w[len(UNIT_PATH):])
               for w in ws if w.startswith(UNIT_PATH)]
+    if not units:   # no unit named: one in a variable may be the unit
+        units = [w for w in ws if HID in w and not w.startswith('-')]
     hit = next((h for h in (shared_unit(u, named=False) for u in units) if h), None)
     return UNIT_REASON.format(f'`{name}` calling systemd\'s {method}', hit) if hit else None
 
 
+def echoes_zero(c):
+    """Whether a command only writes 0 (`echo 0`, `printf 0`): a thaw."""
+    if c is None:
+        return False
+    ws, k = command_at(c.words)
+    return (k < len(ws) and base(ws[k]) in ('echo', 'printf')
+            and [w for w in ws[k + 1:] if not w.startswith('-')] in (['0'], ['0\\n'], ['%s', '0']))
+
+
 def cgroup_freeze_reason(cmd, ws, k):
-    """A write to the cgroup.freeze file of a shared unit's cgroup (`echo 1 > ../ci.slice/cgroup.freeze`, tee)."""
+    """A write to the cgroup.freeze file of a shared unit's cgroup (`echo 1 > ../ci.slice/cgroup.freeze`, tee); a
+    known 0 (a thaw) passes. A relative path is taken from the command's folder (after a plain `cd`)."""
+    tee = base(ws[k]) == 'tee'
+    if echoes_zero(cmd.prev if tee else cmd):
+        return None
     paths = [t for op, t in cmd.redirs if op in WRITES]
-    if base(ws[k]) == 'tee':
+    if tee:
         paths += [w for w in ws[k + 1:] if not w.startswith('-')]
     for p in paths:
         if base(p) != 'cgroup.freeze':
             continue
+        if not p.startswith('/') and cmd.cwd:
+            p = os.path.join(cmd.cwd, p)
         parts = [d for d in p.split('/')[:-1] if d.endswith(UNIT_SUFFIXES) or HID in d]
         hit = next((h for h in (shared_unit(d, named=False) for d in parts) if h), None)
         if hit:
