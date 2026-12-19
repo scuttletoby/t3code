@@ -1233,6 +1233,8 @@ describe("__fork-report settings", () => {
       "host tools: settings only so far; no host tool exists yet (later stage 1 parts)",
     roleQuestionsWait:
       "role questions: on (the default) leaves every question as upstream's; only the person turns it off (#808)",
+    removedBuiltInProviderInstances:
+      "which built-in provider instances the machine has, like providerInstances; it starts nothing",
   };
 
   it("counts every fork setting as a feature or names why it is not a switch", () => {
