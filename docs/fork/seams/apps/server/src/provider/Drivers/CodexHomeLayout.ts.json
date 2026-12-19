@@ -1,0 +1,7 @@
+{
+  "why": "An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. Materializing a fork shadow home keeps files Codex wrote there (as upstream already does on Windows) instead of replacing them with links.",
+  "added": [
+    "keepLocalEntries = false, // Fork: an added instance's own shadow home keeps its files",
+    "return (isWindows || keepLocalEntries) && !KNOWN_SHARED_DIRECTORY_NAMES.has(entryName)"
+  ]
+}
