@@ -244,6 +244,20 @@ REFUSED = [
     ('secretRead', 'yq .env'),                                       # yq FILE alone reads it
     ('secretRead', "awk -F = '{print $2}' .env"),
     ('secretRead', 'sed -e p .env'),
+    # the defaults of ruleGuard.sharedUnits: also through each way to freeze or stop a unit in place
+    ('unitFreeze', 'systemctl --user kill -s STOP ci.slice'),
+    ('unitFreeze', 'busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 '
+                   'org.freedesktop.systemd1.Manager FreezeUnit s heavy.slice'),
+    ('unitFreeze', 'echo 1 | sudo tee /sys/fs/cgroup/system.slice/ci.slice/cgroup.freeze'),
+    ('unitFreeze', 'systemd-run --user --unit x --slice app.slice systemctl --user freeze ci-runners.slice'),
+    ('unitFreeze', 'systemctl -C cap kill -sSIGSTOP example-merge-queue-runner'),   # no suffix: a .service
+    ('unitFreeze', 'systemctl kill --signal=19 "$UNIT"'),
+    ('unitFreeze', 'ssh box systemctl --user kill --sig "$S" heavy.slice'),
+    ('unitFreeze', 'busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/ci_2eslice '
+                   'org.freedesktop.systemd1.Unit Freeze'),
+    ('unitFreeze', 'dbus-send --session --print-reply --dest=org.freedesktop.systemd1 /org/freedesktop/systemd1 '
+                   'org.freedesktop.systemd1.Manager.KillUnit string:ci.slice string:all int32:19'),
+    ('unitFreeze', 'cd /sys/fs/cgroup/heavy.slice && echo 1 > cgroup.freeze'),
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -409,6 +423,12 @@ PASSED = [
     'dd if=.env of=/tmp/x',
     'cat ~/.ssh/*.pub',
     'cat *',                                              # nearly all glob: not judged
+    'systemctl --user thaw ci.slice heavy.slice',         # unitFreeze: the way back passes
+    'systemctl --user status ci.slice; systemctl --user kill -s TERM ci.slice; systemctl kill -s STOP my.service',
+    'echo 0 > /sys/fs/cgroup/ci.slice/cgroup.freeze; cat /sys/fs/cgroup/heavy.slice/cgroup.freeze',
+    'busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager '
+    'KillUnit ssi my.service all "$SIG"',
+    "git commit -m 'guards: no more systemctl --user freeze ci.slice'",
 ]
 
 
@@ -417,7 +437,7 @@ class Rules(unittest.TestCase):
     def test_each_rule_refuses_its_pattern_with_the_reason_and_the_fix(self):
         words = {'ciSkip': 'CI-skip marker', 'gitStash': 'git stash', 't3Cli': 'T3 CLI', 'heavy': 'whole',
                  'heredoc': 'unquoted heredoc', 'prMerge': 'fork:merge-ready', 'rmVar': ':?}',
-                 'secretRead': 'secret'}
+                 'secretRead': 'secret', 'unitFreeze': 'root causes only'}
         for rule, cmd in REFUSED:
             with self.subTest(cmd=cmd):
                 why = G.decide(cmd, '/tmp')
@@ -602,6 +622,30 @@ class OldSettings(unittest.TestCase):
         """A copy without the kit's lib uses FALLBACK: the same values as config.SPEC's defaults."""
         self.assertEqual(G.FALLBACK, fx.config.defaults('ruleGuard'))
         self.assertEqual(G.RULES, fx.config.RULES)
+
+
+class SharedUnits(unittest.TestCase):
+    """unitFreeze (12-19): the units and slices of the machine file's ruleGuard.sharedUnits are not frozen."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='rule-guard-test-')
+        cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {
+            'sharedUnits': ['ci.slice', 'example-queue-*.service']}}))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        fx.use_machine(fx.NO_MACHINE)
+
+    def test_freezing_a_listed_slice_is_refused_with_the_root_cause_path(self):
+        why = self.g.decide('systemctl --user freeze ci.slice', '/tmp')
+        self.assertIn('`ci.slice` matches `ci.slice` of ruleGuard.sharedUnits', why)
+        self.assertIn('root causes only', why)
+        self.assertIn('`heavy queue`', why)
+
+    def test_freezing_an_unrelated_unit_passes(self):
+        self.assertIsNone(self.g.decide('systemctl --user freeze example-app.service', '/tmp'))
 
 
 def git(where, *args):

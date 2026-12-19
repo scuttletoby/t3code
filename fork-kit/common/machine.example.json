@@ -154,6 +154,13 @@
       "issueLabels": { "example-owner/repo": ["type:", "size:", "area:"] },
       "issueDuplicates": ["example-owner/repo"],
       "directMergeRepos": ["example-owner/repo-without-conveyor"],
+      "sharedUnits": [
+        "ci.slice",
+        "heavy.slice",
+        "*runner*",
+        "*merge-queue*",
+        "example-project.slice"
+      ],
       "heavyCommands": [
         { "words": ["knip"], "scopedBy": ["--workspace", "-W"], "why": "a whole-repo knip run" },
         { "words": ["vp", "test"], "scopedBy": [], "why": "the whole test suite" }
