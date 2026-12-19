@@ -104,7 +104,6 @@ export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
 export * from "./forkRoleQuestions.ts";
 export * from "./forkSupervisor.ts";
-export * from "./forkWorkPanel.ts";
 export * from "./handoff.ts";
 export * from "./mcpProfile.ts";
 export * from "./mcpProfileResolve.ts";
@@ -400,10 +399,10 @@ export const ForkClientSettingsFields = {
    * upstream's Issues page back. On (owner decision, fork issue 828).
    */
   ownerQuestionsPage: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
-  /** Work panel: CI and capacity in a thread's side panel, next to its sub-agents; on. */
-  workPanelEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /** Assistant chat view: the assistant's thread drawn as text bubbles with its face; on. */
   assistantChatView: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Sidebar Memory section: memory used on each connected machine and in total; off. */
+  sidebarMemoryEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 };
 
 /** Fork settings a project may override; listed in `PROJECT_SCOPED_SERVER_SETTING_KEYS`. */
