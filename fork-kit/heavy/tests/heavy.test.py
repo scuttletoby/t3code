@@ -214,9 +214,9 @@ class Heavy(unittest.TestCase):
 
     def check_script(self, name, free, before=''):
         """A fake `heavy facts` (HEAVY_CHECK_HEAVY): runs the shell text BEFORE, then answers one valid free/v1 object,
-        free or busy, dated now."""
+        free or busy, dated now, at level ok (the queue asks the level too while swap is low)."""
         code = ('import datetime, json, sys; at = datetime.datetime.now(datetime.timezone.utc).isoformat(); '
-                f'print(json.dumps({{"v": 1, "free": {free}, "at": at, "notes": [], "reason": "test busy"}})); '
+                f'print(json.dumps({{"v": 1, "free": {free}, "at": at, "level": "ok", "notes": [], "reason": "test busy"}})); '
                 f'sys.exit({0 if free else 75})')
         return self.script(name, f'{before}\nexec "{sys.executable}" -I -c {shlex.quote(code)}')
 
