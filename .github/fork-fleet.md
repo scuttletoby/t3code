@@ -1055,7 +1055,12 @@ refused: the upstream sync's release (a `workflow_call`: the workflow ref is
 `fork-follow.yml`), a run of another branch or a tag, a stranger's run, a
 re-run by `github-actions`. All three lines of defence check it: `route-release`
 (no Mac labels), the dispatcher (GitHub's run record) and the gate hook in the
-job. No pull request ever runs the release workflow (it has no
+job. The commit built must be on `main` too: the release builds its `ref` input,
+which may name any branch, an unmerged pull request's head or another fork's
+commit by sha. `route-release` checks preflight's resolved commit and the gate
+hook the event's `inputs.ref` (a trusted branch's name, or a commit on one):
+an anonymous commits-only fetch of that commit and `main`, then `git merge-base
+--is-ancestor`; any doubt is GitHub-hosted. No pull request ever runs the release workflow (it has no
 `pull_request` trigger; the contracts test keeps it so). There is no
 containment on the Mac: a job runs as the owner's user. That is the price of
 building and signing there, and why the rule is this narrow.
@@ -1080,7 +1085,10 @@ building and signing there, and why the rule is this narrow.
    triggered by `github-actions`, so it is never rescued again. A run the
    owner cancelled, or one that failed on GitHub-hosted runners only, is left
    alone. Cost: the cancel also cancels the run's other unfinished jobs, which
-   the re-run runs again.
+   the re-run runs again. When another job failed on its own (a red Tests
+   shard), only the first unfinished Mac job and the jobs after it are re-run
+   (`actions/jobs/<id>/rerun`): that red is a person's to look at, never retried
+   only because the Mac's job failed too.
 
 **Signing.** Unchanged. `fork-codesign.cjs` makes a temporary keychain for the
 job and restores the search list afterwards; the job's `HOME` is inside its

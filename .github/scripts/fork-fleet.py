@@ -48,7 +48,7 @@ refuses any job but the run and attempt its runner was made for, or one that bre
 Runner.Worker, so no later step runs, `if: always()` ones included.
 Standard library only: a fleet host copies this file and CONFIG, nothing else.
 """
-import argparse, calendar, http.client, json, os, re, secrets, signal, subprocess, sys, time
+import argparse, calendar, http.client, json, os, re, secrets, signal, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +74,7 @@ SHA = re.compile(r'[0-9a-f]{40}')
 TAG_PREFIX = re.compile(r'[a-z0-9][a-z0-9/_-]{0,58}/')
 SYNC_REMOTE = 'https://github.com/{}.git'   # .format(repository): read anonymously, the repository is public
 SYNC_CHECK_SECONDS = 30
+RELEASE_CHECK_SECONDS = 90   # the release commit's check: main's commits only (no trees, no files), one fetch
 WINDOW = 24 * 3600     # the sweep looks at runs created this long ago at most
 CANCEL_WAIT = 120      # seconds the sweep watches a run it cancelled, to re-run it in the same pass
 SHOW_UP = 120          # seconds the watch waits for every routed fleet job to be listed (a skipped one never is)
@@ -545,6 +546,66 @@ def made_by_the_sync(cfg, sha, run=subprocess.run):
             f'{": " + said if said else ""})')
 
 
+def release_commit_refused(cfg, sha, run=subprocess.run):
+    """Why the release pool may NOT build commit `sha`, or None: it must be on a trusted branch (main). The Mac has no
+    containment (the owner's user, the signing secrets), and the release builds whatever its ref input names: any
+    branch, an unmerged pull request's head, another fork's pull request commit by sha. The trust rule (`refused`)
+    sees only the workflow's own branch, and fork-release.sh's on-main check runs only before a publish. So
+    route-release (preflight's resolved commit) and the gate hook (the event's inputs.ref) check the commit itself:
+    its fetch from this repository with the trusted branches, commits only, and git's merge-base. Anonymous like
+    made_by_the_sync, in a scratch repository of its own (never a checkout's .git/config); any doubt (no full sha, a
+    commit or branch that cannot be fetched, git failing, a timeout) refuses, and a refusal only ever means
+    GitHub-hosted."""
+    branches = cfg['trusted']['push_branches']
+    if not (isinstance(sha, str) and SHA.fullmatch(sha)):
+        return f'the release commit {sha!r} is not a full sha, so whether it is on {", ".join(branches)} cannot be told'
+    plain = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1',
+             'GIT_CONFIG_GLOBAL': '/dev/null'}
+    with tempfile.TemporaryDirectory(prefix='fork-fleet-release-') as d:
+        def git(*args):
+            return run(['git', '-c', 'protocol.version=2', '-c', 'http.version=HTTP/1.1', *args], env=plain, cwd=d,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=RELEASE_CHECK_SECONDS,
+                       check=False)
+        try:
+            for verb, *args in (('init', '-q', '--bare'),
+                                ('fetch', '-q', '--no-tags', '--filter=tree:0', SYNC_REMOTE.format(cfg['repository']),
+                                 sha, *[f'+refs/heads/{b}:refs/heads/{b}' for b in branches])):
+                got = git(verb, *args)
+                if got.returncode != 0:
+                    said = first_line(got.stderr, prefer=('fatal:', 'error:'))
+                    return (f'whether the release commit {sha[:12]} is on {", ".join(branches)} cannot be told (git '
+                            f'{verb} exit {got.returncode}{": " + said if said else ""})')
+            for b in branches:
+                got = git('merge-base', '--is-ancestor', sha, f'refs/heads/{b}')
+                if got.returncode == 0:
+                    return None
+                if got.returncode != 1:
+                    return (f'whether the release commit {sha[:12]} is on {b} cannot be told (git merge-base exit '
+                            f'{got.returncode})')
+        except (OSError, subprocess.SubprocessError) as e:
+            return (f'whether the release commit {sha[:12]} is on {", ".join(branches)} cannot be told '
+                    f'({e.__class__.__name__})')
+    return (f'the release builds commit {sha[:12]}, which is not on {", ".join(branches)}: only a merged commit is '
+            'built on the release pool')
+
+
+def release_input_refused(cfg, env, event, check=release_commit_refused):
+    """The gate's own check of a release run's commit, or None for any other run: the event's inputs.ref (what the
+    release's preflight builds) must name a trusted branch or a commit on one (release_commit_refused). Anything else,
+    a missing input included, refuses."""
+    release = release_workflow(cfg)
+    if not release or not (env.get('GITHUB_WORKFLOW_REF') or '').startswith(f'{cfg["repository"]}/{release}@'):
+        return None
+    inputs = event.get('inputs') if isinstance(event, dict) else None
+    ref = inputs.get('ref') if isinstance(inputs, dict) else None
+    if ref in cfg['trusted']['push_branches']:
+        return None
+    if isinstance(ref, str) and SHA.fullmatch(ref):
+        return check(cfg, ref)
+    return (f'a release run of {ref!r} (its ref input): only a trusted branch or a commit on one is built on the '
+            'release pool')
+
+
 def first_line(text, limit=200, prefer=()):
     """The first non-empty line of a tool's output, printable characters only and at most `limit` long, for a log
     line: never more than one line, so it cannot add a line (a workflow command) of its own. With `prefer`, the first
@@ -669,9 +730,9 @@ def stop_job(why, kill=os.kill, find=worker_above, pause=time.sleep):
     return 1
 
 
-def gate(cfg, env, stop=stop_job):
+def gate(cfg, env, stop=stop_job, release_check=release_commit_refused):
     event, why = read_event(env)
-    why = why or made_for(env) or refused(cfg, env, event)
+    why = why or made_for(env) or refused(cfg, env, event) or release_input_refused(cfg, env, event, release_check)
     if why:
         return stop(why)
     say(f'fork-fleet: allowed (run {env.get("GITHUB_RUN_ID")} attempt {env.get("GITHUB_RUN_ATTEMPT")}, '
@@ -1014,7 +1075,7 @@ def release_mode(value):
     return got
 
 
-def route_release(cfg, env, event, now=time.time, nonce=None):
+def route_release(cfg, env, event, now=time.time, nonce=None, release_check=release_commit_refused):
     """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted. Only for a
     trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor) in auto, and
     only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac is awake, on
@@ -1036,6 +1097,10 @@ def route_release(cfg, env, event, now=time.time, nonce=None):
     if why or free < 1:
         say(f'GitHub-hosted: pool {pool["name"]}: ' + (why or 'no free slot'))
         return {}
+    why = release_check(cfg, env.get('RELEASE_SHA'))
+    if why:
+        say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)}')
+        return {}
     nonce = nonce or secrets.token_hex(8)
     attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
     out = {j['job']: [pool['label'], f'{pool["label"]}-{j["job"]}-{nonce}-a{attempt}'] for j in rel['jobs']}
@@ -1044,12 +1109,12 @@ def route_release(cfg, env, event, now=time.time, nonce=None):
     return out
 
 
-def cmd_route_release(cfg, env):
+def cmd_route_release(cfg, env, release_check=release_commit_refused):
     """route-release: writes attempt, watch, want and one output per release job (its runs-on as JSON, or empty for
     GitHub-hosted) to $GITHUB_OUTPUT."""
     rel = cfg.get('release') or {}
     event, _ = read_event(env)
-    out = route_release(cfg, env, event)
+    out = route_release(cfg, env, event, release_check=release_check)
     lines = [f'attempt={env.get("GITHUB_RUN_ATTEMPT") or "1"}', f'watch={"true" if out else "false"}',
              f'want={len(out)}']
     lines += [f'{j["job"]}={json.dumps(out[j["job"]], separators=(",", ":")) if j["job"] in out else ""}'
@@ -1238,9 +1303,15 @@ def release_rescue_reason(cfg, run, jobs):
 
 def rescue_release(cfg, env, gh):
     """fork-fleet.yml's rescue job, on each completed release run (workflow_run): a trusted run whose jobs on the
-    release pool did not finish has its failed jobs re-run, GitHub-hosted: the re-run does not re-run route, so its
-    jobs' runs-on take the hosted runner (the attempt output is not theirs). The re-run is triggered by github-actions,
-    not a trusted actor, so its own end is left alone: one rescue per run at most."""
+    release pool did not finish has them re-run, GitHub-hosted: the re-run does not re-run route, so its jobs' runs-on
+    take the hosted runner (the attempt output is not theirs). The re-run is triggered by github-actions, not a
+    trusted actor, so its own end is left alone: one rescue per run at most.
+
+    What is re-run: when every other job that failed was only cancelled (the watch's cancel stops the whole run), the
+    run's failed jobs, so the release can finish. When another job failed or timed out on its own (a Tests shard went
+    red), only the release pool's first unfinished job and the jobs after it (POST actions/jobs/<id>/rerun takes its
+    dependents; the pool's jobs are a chain, the check needs the build): a red of the release's own is left to a
+    person, never retried here only because the Mac's job also failed."""
     rel = cfg.get('release')
     if not rel:
         say('no release pool in the config: nothing to rescue')
@@ -1254,14 +1325,29 @@ def rescue_release(cfg, env, gh):
     if why:
         say(f'run {run["id"]}: left alone, not a trusted run: {why}')
         return 0
-    jobs = fleet_jobs_of(cfg, gh, run['id'])
+    every = gh.pages(f'actions/runs/{run["id"]}/jobs?filter=latest', 'jobs')
+    jobs = [j for j in every if is_fleet(cfg, j)]
     why = release_rescue_reason(cfg, run, jobs)
     if not why:
         say(f'run {run["id"]}: no job of the release pool to rescue')
         return 0
-    gh.call(f'actions/runs/{run["id"]}/rerun-failed-jobs', method='POST')
-    say(f'::notice::fork-fleet: run {run["id"]}: {why}: its failed jobs re-run GitHub-hosted')
-    summary(env, [f'run {run["id"]}: failed jobs re-run GitHub-hosted: {why}'])
+    reds = [j for j in every if not is_fleet(cfg, j) and j.get('conclusion') in FAILED]
+    if not reds:
+        gh.call(f'actions/runs/{run["id"]}/rerun-failed-jobs', method='POST')
+        say(f'::notice::fork-fleet: run {run["id"]}: {why}: its failed jobs re-run GitHub-hosted')
+        summary(env, [f'run {run["id"]}: failed jobs re-run GitHub-hosted: {why}'])
+        return 0
+    left = ', '.join(sorted(str(j.get('name')) for j in reds))
+    first = min((j for j in jobs if j.get('conclusion') in FAILED + ('cancelled',)), key=lambda j: int(j['id']),
+                default=None)
+    if first is None:
+        say(f'::warning::fork-fleet: run {run["id"]}: {why}, and {left} failed: no job of the release pool to re-run, '
+            'left to a person')
+        return 0
+    gh.call(f'actions/jobs/{int(first["id"])}/rerun', method='POST')
+    say(f'::notice::fork-fleet: run {run["id"]}: {why}: {first.get("name")} and the jobs after it re-run '
+        f'GitHub-hosted; {left} failed on its own and is left to a person')
+    summary(env, [f'run {run["id"]}: {first.get("name")} re-run GitHub-hosted ({why}); not re-run: {left}'])
     return 0
 
 
