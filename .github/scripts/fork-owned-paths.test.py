@@ -566,7 +566,17 @@ check("workflow: the fork-owned files `changes` reads are the tooling step's, ea
 # The step also reads this workflow (the tooling-only jobs' sparse checkouts); a change to it runs every test too.
 check("workflow: `changes` checks out this workflow for the tooling step, and the map's always_all holds it",
       "/.github/workflows/fork-tests.yml" in sparse.split() and ".github/workflows/**" in always_all, sparse)
-named -= TOOLING_STEP_FILES | {".github/workflows/fork-tests.yml"}
+# The owner's light-lane scripts (fork-light-lane.sh, its gh guard and fork-light-lane.py: the `light` step of
+# `changes` and the head run's resolve step) are fork-owned too: no app job reads them, only that step's answer (which
+# vitest files run), like this workflow's own text; a change to one runs their test, fork-contracts.test.py
+# (light-owner, gh-guard), which the map selects for all of .github.
+LIGHT_STEP_FILES = {".github/scripts/fork-light-lane.sh", ".github/scripts/fork-gh-guard.sh",
+                    ".github/scripts/fork-light-lane.py"}
+contracts_reads = next((t["reads"] for t in select_config["inputs"]
+                        if t.get("test") == ".github/scripts/fork-contracts.test.py"), [])
+check("workflow: a change to the light-lane script runs its test (fork-contracts.test.py)",
+      ".github/**" in contracts_reads, contracts_reads)
+named -= TOOLING_STEP_FILES | LIGHT_STEP_FILES | {".github/workflows/fork-tests.yml"}
 bad = sorted(p for p, v in owned(sorted(named)).items() if v)
 check("workflow: no file an app job or `changes` names is fork-owned", not bad and len(named) > 5,
       f"owned: {', '.join(bad)}; named: {', '.join(sorted(named))}")

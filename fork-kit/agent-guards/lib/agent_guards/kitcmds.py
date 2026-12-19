@@ -15,10 +15,12 @@ GIT = 'git'
 STALL_SECONDS = 300
 
 
-def _run(cmd, cwd=None, timeout=None, capture=True):
-    """(exit code, stdout, stderr); a command that is missing or does not finish in time is exit 127 or 124."""
+def _run(cmd, cwd=None, timeout=None, capture=True, env=None):
+    """(exit code, stdout, stderr); a command that is missing or does not finish in time is exit 127 or 124. env: added
+    to the environment."""
     try:
-        env = {'GIT_HTTP_LOW_SPEED_LIMIT': '1000', 'GIT_HTTP_LOW_SPEED_TIME': str(STALL_SECONDS), **os.environ}
+        env = {'GIT_HTTP_LOW_SPEED_LIMIT': '1000', 'GIT_HTTP_LOW_SPEED_TIME': str(STALL_SECONDS), **os.environ,
+               **(env or {})}
         r = subprocess.run(cmd, cwd=cwd, timeout=timeout, text=True, errors='replace', env=env,
                            stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None)
         return r.returncode, r.stdout or '', r.stderr or ''
@@ -558,9 +560,9 @@ formatted (vp fmt), then linted (vp lint), with the vp of the checkout's package
 the words before its `vp check` come first (`effect-tsgo vp lint` where it is `effect-tsgo vp check`). Then the fork checks behind most "Fork checks" reds run as that workflow
 runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the schema check, the upstream-files check
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
-check's lines are printed. Their lists are REF's, as on a pull request, unless that workflow's if: skips this
-branch's pull request (the open one, else one the gh user opens; the owner's skips it): then HEAD's, as Fork tests
-daily judges it once merged. Then the test files the change touches (changed test files, and each changed source file's
+check's lines are printed. Their lists are REF's, as on a pull request, unless that workflow skips its checks on this
+branch's pull request (the open one, else one the gh user opens, pushed by the gh user), by the check job's if: or its
+light-lane step (the owner's or an owner's App bot's): then HEAD's, as Fork tests full judges it once merged. Then the test files the change touches (changed test files, and each changed source file's
 own NAME.test.* beside it, else in the nearest tests/ folder: its own folder's, then each one above) run, once the
 machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK, each as a heavy job (heavy
 --kind test) where the machine file's ruleGuard.testJobs is on. *.test.py: python3 -B;
@@ -672,10 +674,13 @@ def has_fork_checks(top, ref):
 
 # Which lists judge the change ($DEFAULT_SHA, the checks' --config-ref) is the rule CI applies to this branch's pull
 # request: REF's fork-checks.yml job if: (REF's fork_workflow_expr.gh_eval, the evaluator the workflow tests use) on
-# the pull request's author. A job that runs judges it by REF's lists; a skipped one leaves it to Fork tests full,
-# which judges main by its tip's lists, so HEAD's (a new seam entry with its line passes, #2203). Anything unknown:
-# REF's lists (a false red, never a false green).
+# the pull request's author and the push the gh user is about to make, then, where the check job has the light-lane
+# step (owner 12-18: fork-light-lane.sh, whose skip is in the check steps' if:, which are not read), REF's
+# fork-light-lane.py on the same ids with REF's bot list. Checks that run judge it by REF's lists; skipped ones leave it
+# to Fork tests full, which judges main by its tip's lists, so HEAD's (a new seam entry with its line passes, #2203).
+# Anything unknown: REF's lists (a false red, never a false green).
 WORKFLOW_EXPR = '.github/scripts/fork_workflow_expr.py'
+LIGHT_LANE_SCRIPT, LIGHT_LANE_STEP = '.github/scripts/fork-light-lane.py', re.compile(r'fork-light-lane\.sh\b')
 GITHUB_REMOTE = re.compile(r'github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$')
 
 
@@ -687,8 +692,9 @@ def _gh_json(path):
 
 
 def pull_request_event(top, base):
-    """(the pull_request_target context of this branch's pull request, who opened it) for gh_eval: the open one,
-    else one the gh user would open now. Raises ValueError when that cannot be told."""
+    """(the pull_request_target context of this branch's pull request, who opened it, the branch) for gh_eval: the
+    gh user's push to the open one (synchronize), else the one the gh user would open now (opened). Raises ValueError
+    when that cannot be told (an App's token cannot read its own account: not told)."""
     remote = base.partition('/')[0]
     code, url, _ = _run([GIT, '-C', top, 'config', '--get', f'remote.{remote}.url'], timeout=10)
     m = GITHUB_REMOTE.search(url.strip()) if code == 0 else None
@@ -700,19 +706,43 @@ def pull_request_event(top, base):
     pulls = _gh_json(f'repos/{repo}/pulls?state=open&head={head}') if code == 0 else []
     if len(pulls) > 1:
         raise ValueError(f'{len(pulls)} open pull requests from {branch.strip()}')
+    me = _gh_json('user')   # who pushes: the event's sender
+    me = {'login': me['login'], 'id': me['id']}
     if pulls:
-        pr = pulls[0]
+        pr, action = pulls[0], 'synchronize'
         base_repo, who = pr['base']['repo'], f'#{pr["number"]} by {pr["user"]["login"]}'
     else:
-        base_repo, login = _gh_json(f'repos/{repo}'), _gh_json('user')['login']
+        base_repo, action = _gh_json(f'repos/{repo}'), 'opened'
         owner = base_repo['owner']['login']
         # GitHub's association for the one who would open it: only an owner's is certain from here
-        pr = {'user': {'login': login}, 'author_association': 'OWNER' if login.lower() == owner.lower() else 'NONE',
+        pr = {'user': me, 'author_association': 'OWNER' if me['login'].lower() == owner.lower() else 'NONE',
               'head': {'repo': {'full_name': base_repo['full_name']}}}
-        who = f'by {login}, not open yet'
+        who = f'by {me["login"]}, not open yet'
     return {'github': {'event_name': 'pull_request_target', 'repository_id': str(base_repo['id']),
                        'repository': base_repo['full_name'], 'repository_owner': base_repo['owner']['login'],
-                       'event': {'pull_request': pr}}}, who
+                       'repository_owner_id': str(base_repo['owner']['id']),
+                       'event': {'action': action, 'sender': me, 'pull_request': pr}}}, who, branch.strip()
+
+
+def light_lane(top, base, tmp, ctx, branch, head):
+    """Whether REF's fork-light-lane.py puts the pull request of ctx (pull_request_event's) on the owner's light lane,
+    with REF's bot list; the gh user's push is the head commit's. Raises ValueError when it cannot tell."""
+    script = _show(top, base, LIGHT_LANE_SCRIPT)
+    if script is None:
+        raise ValueError(f'{LIGHT_LANE_SCRIPT} is not in {base}')
+    path = os.path.join(tmp, os.path.basename(LIGHT_LANE_SCRIPT))
+    with open(path, 'w') as fh:
+        fh.write(script)
+    gh, event = ctx['github'], ctx['github']['event']
+    code, out, err = _run([sys.executable, '-I', path, '--config-ref', base, '--repo', gh['repository'],
+                           '--owner-id', gh['repository_owner_id'], '--author-id', str(event['pull_request']['user']['id']),
+                           '--action', event['action'], '--sender-id', str(event['sender']['id']), '--head-sha', head,
+                           '--branch', branch, '--pusher-id', str(event['sender']['id'])],
+                          cwd=top, timeout=120, env={'GITHUB_OUTPUT': ''})   # no step output of a CI run's
+    m = re.match(r'light=(true|false)\b', out) if code == 0 else None
+    if not m:
+        raise ValueError(f'{LIGHT_LANE_SCRIPT} at {base}: {(err.strip().splitlines() or [out.strip() or f"exit {code}"])[-1][:160]}')
+    return m[1] == 'true'
 
 
 def config_ref(prog, top, base, default, head, tmp):
@@ -722,7 +752,7 @@ def config_ref(prog, top, base, default, head, tmp):
     try:
         if expr is None:
             raise ValueError(f'{WORKFLOW_EXPR} is not in {base}')
-        ifs, jobs, job = {}, set(), None
+        ifs, jobs, light_jobs, job = {}, set(), set(), None
         for line in (wf or '').splitlines():
             if (j := re.match(r'  ([\w-]+):\s*$', line)):
                 job = j[1]
@@ -730,6 +760,8 @@ def config_ref(prog, top, base, default, head, tmp):
                 ifs[job] = c[1]
             elif job and FORK_CHECK_STEP.match(line):
                 jobs.add(job)
+            elif job and LIGHT_LANE_STEP.search(line):
+                light_jobs.add(job)
         conds = {ifs.get(j) for j in jobs}
         if len(conds) != 1 or None in conds:
             raise ValueError(f'the fork check steps in {base}\'s {FORK_CHECKS_WORKFLOW} are not under one job if:')
@@ -740,8 +772,10 @@ def config_ref(prog, top, base, default, head, tmp):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         cond = conds.pop()
-        ctx, who = pull_request_event(top, base)
+        ctx, who, branch = pull_request_event(top, base)
         runs = mod.gh_eval(cond, ctx)
+        if runs and jobs <= light_jobs:   # every check job's light-lane step can skip its checks
+            runs = not light_lane(top, base, tmp, ctx, branch, head)
         # Fork tests full (the nightly audit's dispatch) calls the workflow: no pull request (another repository's id skips
         # both)
         daily = mod.gh_eval(cond, {'github': {**ctx['github'], 'event_name': 'workflow_dispatch', 'event': {}}})
