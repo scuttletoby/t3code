@@ -138,7 +138,7 @@ means the same thing on both sides.
 `.github/workflows/**` always count as critical, whatever the rules say, with the
 lenses of the first critical rule. So a pull request that weakens the rules needs
 the critical lenses, and it is judged by the old rules: the gate reads the config
-from the base tip only. The one exception is the optional pin-only class (below):
+from the base tip only (the default branch's tip when the check runs). The one exception is the optional pin-only class (below):
 a change of nothing but fork CI pin swaps takes the `pin_only` lenses instead. The small class
 (`small_change`) never covers a protected path: a one-line workflow edit keeps the critical lenses. The config file is named as git names a changed file
 (one leading `./` aside; no empty, `.` or `..` segment): any other character is
@@ -306,7 +306,7 @@ request at its next gate run (a push, a base change, or the backfill dispatch);
 a check posted before stays as it was until then.
 
 Fix every config warning before switching to `enforce`: the gate reads the
-config from the base tip, so a base config that does not parse refuses every
+config from the base tip (the default branch's tip when the check runs), so a base config that does not parse refuses every
 head, the one that fixes it too, and the queue stops (an owner then has to push
 the fix by hand). The gate therefore refuses a pull request whose merged config
 (GitHub's merge commit, or `git merge-tree` of base and head in the gate's bare
@@ -923,7 +923,8 @@ why on the pull request, once per head, check and reason, and passed over (with
 - a required check whose newest run failed (`FAILURE`, `ERROR`, `TIMED_OUT`,
   or `CANCELLED` after a red with nothing green since), behind or not. The
   newest run of the name counts, whichever workflow ran it, as the ruleset
-  reads it. Its author fixes it; nothing in the queue re-runs it.
+  reads it. Its author fixes it; nothing in the queue re-runs it, except a
+  `head_check` judged under an older config (below).
 - up to date, and a required check's newest run ended without passing and
   without a red (`CANCELLED`, `STARTUP_FAILURE`, `STALE`, ...), and no
   workflow runs on the head any more (a newer run may still be queued): nothing
@@ -972,6 +973,43 @@ why on the pull request, once per head, check and reason, and passed over (with
   field. An old failure whose run the queue
   already re-ran is not told again. The re-run's own run then holds the queue
   like any running check.
+
+**A head check judged under an older config.** The head check reads the config
+from the default branch's tip when it runs, but GitHub keeps the merge commit of
+a run, and an armed pull request whose check failed under the old config (a
+`review.mode` switch away from `enforce`, a lens added to `lens_authors`) would
+stay red. So the queue re-runs that check's job once, when everything below is
+known, and tells the pull request otherwise:
+
+- the pull request is armed and its `head_check` is its only red required
+  check (a green pull request is never touched), and the check is a plain
+  Actions job (no `head_check_app`: the gate refuses re-runs on purpose);
+- the job's note, an annotation titled `pr_queue head-check config` among its
+  first 100, names the blob sha of the config the job read, and that is not the
+  blob of the config this queue run read from the default branch (its own
+  checkout, `committed_config`, the same file the check reads);
+- the job is the failed job the check's own link names, in a completed run of
+  this repository on this head (the same rules as for an older failed run,
+  above), and the head has not moved.
+
+Before the request `<repo>#head-check <head> config <blob>` is added to
+`STATE.reruns` (the queue's blob, under its lock), and only then `gh run rerun
+--job` asks GitHub for that one job. So the queue asks at most once per head and
+default-branch config, whatever GitHub answered and however many runs follow; the
+re-run reads the same config the queue read, so its note then matches and nothing
+re-runs it again. Only a newer config on the default branch (a new key) can ask
+again, once. A run that stops after the record and before the request, a record
+that cannot be read or written, a refused request, or a head check that fails
+again under a config already asked for, is told on the pull request ("was judged
+under an older config": re-run it by hand or push), never re-run. A job with no
+note (a run of a release before this one, a bare gate run, a job that stopped
+before it read the config, a default branch tip it could not read or fetch), a
+failed read of the annotations or a note equal to the queue's blob is an
+ordinary red. A default-branch config that is deleted or does not parse refuses
+the queue and the check alike; the check writes its note before it parses (git's
+null id, forty `0`s, for a tip without the config), so once the config is back
+the queue re-runs it once. A dry
+run says which job a real run would re-run and writes nothing.
 
 A head with no check and no workflow run at all still holds the queue: nothing
 tells "not started yet" from "never starts" (every workflow filtered out by

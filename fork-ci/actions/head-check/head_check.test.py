@@ -45,7 +45,7 @@ def _gh_never_ran():
 
 atexit.register(_gh_never_ran)
 
-import json, subprocess, time, types, unittest, unittest.mock  # noqa: E402
+import json, re, subprocess, time, types, unittest, unittest.mock  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -132,6 +132,7 @@ def lines(n=30, extra=None, at=None):
 
 
 LOCATIONS = {}   # path -> the arguments that name it: a checkout (--path) or, bare, the gate's repository (--bare ...)
+TIP = {}   # 'sha': the default branch's tip fake_gh names (H.default_tip): the base of the newest checkout
 
 
 class World:
@@ -207,6 +208,7 @@ class World:
         self.git(self.co, 'fetch', '-q', '--no-tags', 'origin', '+refs/pull/7/merge:refs/remotes/pull/7/merge')
         self.git(self.co, 'checkout', '-q', '--detach', merge)
         LOCATIONS[self.co] = ['--path', self.co]
+        TIP['sha'] = base
         return self.co
 
     def git_dir(self, path):
@@ -217,16 +219,27 @@ def base_files(cfg_raw=CFG_RAW, **files):
     return {CONFIG_PATH: json.dumps(cfg_raw), 'x.py': lines(), **files}
 
 
-def fake_gh(*answers, calls=None, flags=None):
+def tip_answer(sha):
+    return 0, json.dumps({'data': {'repository': {'defaultBranchRef': {'name': 'main', 'target': {'oid': sha}}}}})
+
+
+def fake_gh(*answers, calls=None, flags=None, tip=None):
     """gh that answers `pr view` with each answer in turn (the last one repeats): (code, stdout). flags: the answers to
     the queries for the reviews' flags and inline comments (pr_queue.review_flags), in turn; none left: it fails. Not
-    given: a pull request without a review or an inline comment."""
+    given: a pull request without a review or an inline comment. tip: the default branch's tip (H.default_tip), a sha
+    or the answers in turn (code, stdout); not given: the base of the newest checkout (TIP)."""
     calls = [] if calls is None else calls
     views, flags = [], None if flags is None else list(flags)
+    tips = [tip] if isinstance(tip, str) else None if tip is None else list(tip)
     queries = [f'query={q}' for q in (pr_queue.REVIEW_FLAGS_QUERY, pr_queue.MORE_COMMENTS_QUERY)]
 
     def gh(*a):
         calls.append(a)
+        if a[:2] == ('api', 'graphql') and f'query={H.TIP_QUERY}' in a:
+            assert a[-2:] == ('-f', f'name={REPO.split("/")[1]}'), a
+            answer = tips[0] if tips and len(tips) == 1 else tips.pop(0) if tips else TIP['sha']
+            code, out = tip_answer(answer) if isinstance(answer, str) else answer
+            return types.SimpleNamespace(returncode=code, stdout=out, stderr='boom' if code else '')
         if a[:2] == ('api', 'graphql') and any(q in a for q in queries):
             code, out = flags_page() if flags is None else flags.pop(0) if flags else (1, '')
             return types.SimpleNamespace(returncode=code, stdout=out, stderr='boom' if code else '')
@@ -270,6 +283,11 @@ def flags_page(*reviews, edited=False, more=None, inline=(), inline_more=None):
 
 def more_comments_page(nodes=(), more=None):
     return 0, json.dumps({'data': {'node': {'comments': inline_page(nodes, more)}}})
+
+
+def pr_reads(calls):
+    """The gh calls that read the pull request: all but the default branch's tip (H.default_tip)."""
+    return [c[:2] for c in calls if f'query={H.TIP_QUERY}' not in c]
 
 
 def run_cli(path, gh, *extra, env=None, sleeps=None, config_path=CONFIG_PATH):
@@ -608,12 +626,26 @@ class SameChange(unittest.TestCase):
         code, out = self.check(head, read=read, base=m1)
         self.assertEqual(code, 1, out)
 
-    def test_the_config_is_the_bases_not_the_pull_requests(self):
+    def test_the_config_is_the_default_branchs_tip_now_not_the_pull_requests_nor_a_stale_bases(self):
         # The head's copy makes the owner a bot, which would hide the owner's stale lens (no lens comments: pass).
         head = self.w.commit(base_files(cfg_raw={**CFG_RAW, 'bot_logins': ['owner']},
                                         **{'x.py': lines(extra=['unread'], at=20)}), [self.read])
         code, out = self.check(head)
         self.assertEqual(code, 1, out)
+        # The default branch moved past the base the merge commit tests (an old merge, run again) and its config now
+        # makes the owner a bot: today's config judges, as the queue's does (bare: the gate names the tip as --base).
+        tip = self.w.commit(base_files(cfg_raw={**CFG_RAW, 'bot_logins': ['owner']}, **{'y.py': 'y\n'}), [self.m1])
+        head = self.w.commit(base_files(**{'x.py': lines(extra=['unread'], at=20)}), [self.read])
+        path = self.w.checkout(tip if self.BARE else self.m1, head)   # the checkout lacks the tip: it is fetched
+        calls, answer = [], (0, json.dumps(pr([self.p.lens('correctness', self.read)], head=head)))
+        code, out = run_cli(path, fake_gh(answer, calls=calls, tip=tip))
+        self.assertEqual(code, 0, out)
+        blob = self.w.git(self.w.work, 'rev-parse', f'{tip}:{CONFIG_PATH}')   # the queue re-runs by it (config_rerun)
+        self.assertEqual(f'::notice title={pr_queue.CONFIG_NOTE}::{blob}' in out.splitlines(), not self.BARE, out)
+        self.assertEqual(sum(f'query={H.TIP_QUERY}' in c for c in calls), 0 if self.BARE else 1)
+        if not self.BARE:   # run again on the same merge commit: the base's config judges while it is the tip
+            code, out = run_cli(path, fake_gh(answer, tip=self.m1))
+            self.assertEqual(code, 1, out)
 
     def test_a_base_without_the_config_is_refused(self):
         bare_base = self.w.commit({'other.py': 'o\n'}, [])
@@ -621,6 +653,8 @@ class SameChange(unittest.TestCase):
         code, out = run_cli(path, fake_gh((0, json.dumps(pr([])))))
         self.assertEqual(code, H.REFUSED, out)
         self.assertIn('has no config', out)
+        # judged under no config: the queue re-runs it once a config is back (its blob is never git's null id)
+        self.assertEqual(f'::notice title={pr_queue.CONFIG_NOTE}::{H.NO_CONFIG}' in out.splitlines(), not self.BARE, out)
 
     def test_a_shallow_or_tampered_checkout_is_refused(self):
         shallow = 'full history' if self.BARE else 'fetch-depth: 0'
@@ -1186,8 +1220,8 @@ class PathRules(unittest.TestCase):
                 self.assertEqual(code, H.REFUSED, out)
                 self.assertIn(f'merged, this pull request leaves {CONFIG_PATH} a config that does not parse:', out)
                 self.assertIn(why, out)
-                self.assertIn('the base config would refuse every pull request after it, the one that fixes it too',
-                              out)
+                self.assertIn("the default branch's config would refuse every pull request after it, the one that "
+                              'fixes it too', out)
         code, out = self.check(base, self.head(base, drop=[CONFIG_PATH], **{'docs/a.md': 'a\n'}), EVERY_LENS)
         self.assertEqual(code, H.REFUSED, out)   # missing state: a base without the config refuses every head
         self.assertIn(f'merged, this pull request deletes {CONFIG_PATH}', out)
@@ -1257,7 +1291,7 @@ class PathRules(unittest.TestCase):
         head = self.entry(self.head(base, mode=None, **{'docs/a.md': 'a\n'}), '100644', oid, base)
         code, out = self.check(base, head, EVERY_LENS)
         self.assertEqual(code, H.REFUSED, out)
-        self.assertIn(f'{CONFIG_PATH} at the base {base[:12]}: not UTF-8 text', out)
+        self.assertIn(f'{CONFIG_PATH} at the default branch tip {base[:12]}: not UTF-8 text', out)
 
     def test_a_base_config_that_is_not_utf8_is_a_refusal_whatever_the_locale(self):   # #442 item 8
         # git's output is UTF-8 by contract, not by the job's locale: under a latin-1 one every byte decodes, and the
@@ -1305,7 +1339,7 @@ class PathRules(unittest.TestCase):
                 fix = self.w.commit(base_files(**PROMPTS, **self.STORE), [locked])
                 code, out = self.check(locked, fix, EVERY_LENS)
                 self.assertEqual(code, H.REFUSED, out)   # only an owner's push makes it a file again
-                self.assertIn(f'{CONFIG_PATH} at the base {locked[:12]}: not JSON', out)
+                self.assertIn(f'{CONFIG_PATH} at the default branch tip {locked[:12]}: not JSON', out)
         big = json.dumps({**CFG_RAW, 'lens_format_doc': 'd' * H.MAX_CONFIG_BYTES})   # the gate reads it, uncapped
         base = self.entry(m, '120000', self.blob(big), m)
         fix = self.w.commit(base_files(cfg_raw=json.loads(big), **PROMPTS, **self.STORE), [base])
@@ -2593,10 +2627,19 @@ class Runs(unittest.TestCase):
         calls, sleeps = [], []
         code, out = run_cli(self.path, fake_gh((1, ''), calls=calls), env=self.env, sleeps=sleeps)
         self.assertEqual(code, 1)
-        self.assertEqual(len(calls), H.ATTEMPTS)
+        self.assertEqual(len([c for c in calls if c[:2] == ('pr', 'view')]), H.ATTEMPTS)
         self.assertEqual(sleeps, [H.RETRY_SECONDS] * (H.ATTEMPTS - 1))
         self.assertIn('::error::', out)
         self.assertEqual(self.read_file('output'), 'result=fail\n')
+        # The default branch's tip (checkout mode: the config's commit) unread, or one GitHub names that cannot be
+        # fetched: never a pass, nothing else read. Bare, the gate named it (--base): it is never read here.
+        for tip, want in (([(1, '')] * H.ATTEMPTS, 1), ([(0, '{"data": {"repository": null}}')] * H.ATTEMPTS, 1),
+                          ('e' * 40, H.REFUSED)):
+            with self.subTest(tip=tip):
+                calls = []
+                code, out = run_cli(self.path, fake_gh((0, self.good), calls=calls, tip=tip), env=self.env)
+                self.assertEqual(code, 0 if self.BARE else want, out)
+                self.assertEqual(pr_reads(calls) == [], not self.BARE)
 
     def test_one_failed_read_is_retried(self):
         self.assertEqual(run_cli(self.path, fake_gh((1, ''), (0, self.good)))[0], 0)
@@ -2628,7 +2671,7 @@ class Runs(unittest.TestCase):
         calls, sleeps = [], []
         code, out = run_cli(self.path, fake_gh((0, answer), calls=calls, flags=[]), env=self.env, sleeps=sleeps)
         self.assertEqual(code, 1, out)
-        self.assertEqual([c[:2] for c in calls], [('pr', 'view'), ('api', 'graphql')] * H.ATTEMPTS)
+        self.assertEqual(pr_reads(calls), [('pr', 'view'), ('api', 'graphql')] * H.ATTEMPTS)
         self.assertIn('edit flags', out)
         self.assertEqual(self.read_file('output'), 'result=fail\n')
         code, out = run_cli(self.path, fake_gh((0, answer), flags=[(1, ''), flags_page(*reviews)]))
@@ -2640,7 +2683,7 @@ class Runs(unittest.TestCase):
         calls = []
         code, out = run_cli(self.path, fake_gh((0, answer), calls=calls, flags=pages))
         self.assertEqual(code, 0, out)
-        self.assertEqual(sum(c[:2] == ('api', 'graphql') for c in calls), 2)
+        self.assertEqual(sum(c == ('api', 'graphql') for c in pr_reads(calls)), 2)
         code, out = run_cli(self.path, fake_gh((0, answer), flags=pages[:1]))   # page 2 fails every time
         self.assertEqual(code, 1, out)
 
@@ -2705,7 +2748,7 @@ class Runs(unittest.TestCase):
         calls, sleeps = [], []
         code, out = run_cli(self.path, fake_gh((0, self.good), calls=calls, flags=[]), env=self.env, sleeps=sleeps)
         self.assertEqual(code, 1, out)   # before: no review, so no second read, and a pass
-        self.assertEqual([c[:2] for c in calls], [('pr', 'view'), ('api', 'graphql')] * H.ATTEMPTS)
+        self.assertEqual(pr_reads(calls), [('pr', 'view'), ('api', 'graphql')] * H.ATTEMPTS)
         self.assertIn('inline comments', out)
         self.assertEqual(self.read_file('output'), 'result=fail\n')
         code, out = run_cli(self.path, fake_gh((0, self.good), flags=[(1, ''), flags_page()]))
@@ -2790,8 +2833,8 @@ class Runs(unittest.TestCase):
         answer = json.dumps(pr([self.p.post(f'{LENS}: {name} · read at: {self.read}\n::error::forged')],
                                head=self.read))
         code, out = run_cli(self.path, fake_gh((0, answer)))
-        self.assertTrue(all(not line.startswith('::') or line.startswith('::error::#7') for line in out.splitlines()),
-                        out)
+        own = re.compile(r'::error::#7|::notice title=pr_queue head-check config::[0-9a-f]{40}$')   # the check's own
+        self.assertTrue(all(not line.startswith('::') or own.match(line) for line in out.splitlines()), out)
 
 
 class RunsBare(Runs):

@@ -41,7 +41,7 @@ def _gh_never_ran():
 
 atexit.register(_gh_never_ran)
 
-import argparse, contextlib, fcntl, io, json, re, stat, subprocess, threading, time  # noqa: E402
+import argparse, contextlib, dataclasses, fcntl, io, json, re, stat, subprocess, threading, time  # noqa: E402
 import unittest, unittest.mock, urllib.parse, zlib  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2156,11 +2156,12 @@ class StuckUpToDate(unittest.TestCase):
         return out
 
     def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False, rerun_fail=False, actions=None,
-              gate_all=(), gate_fails=False, moved=None, fail_page=None):
+              gate_all=(), gate_fails=False, moved=None, fail_page=None, notes=None):
         """#1 (oldest): up to date (BLOCKED) with rollup `first`; #2: BEHIND and green. actions: {run id: run} as the
         Actions API shows it (None: gone; default ACTIONS); gate_all: the gate App's every run of its check on #1's head
-        (gate_fails: that read fails); moved: #1's head once the queue has posted a notice; fail_page: the page of a
-        run's jobs or of the gate history that fails."""
+        (gate_fails: that read fails); moved: #1's head once the queue has posted a notice (True: at once); fail_page:
+        the page of a run's jobs or of the gate history that fails; notes: {job id: its annotations} (None: the read
+        fails)."""
         self.posted, self.updated, self.asked, self.reruns = [], [], [], []
         actions = self.ACTIONS if actions is None else actions
         listed = [{'number': 1, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BLOCKED',
@@ -2174,11 +2175,14 @@ class StuckUpToDate(unittest.TestCase):
             if a[:2] == ('pr', 'list'):
                 return ok(json.dumps(listed))
             if a[:2] == ('pr', 'view'):
-                head = moved if moved and self.posted else self.H1
+                head = self.H2 if moved is True else moved if moved and self.posted else self.H1
                 return ok(json.dumps({'headRefOid': head, 'comments': [own(c) for c in comments]}))
             if a[:2] == ('pr', 'comment'):
                 self.posted.append(a[-1])
                 return ok()
+            if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/check-runs/(\d+)/annotations\?per_page=100', a[1])):
+                found = (notes or {}).get(m[1])
+                return failed('boom') if found is None else ok(json.dumps(found))
             if a[:2] == ('run', 'list'):
                 self.asked.append(a[a.index('--commit') + 1])
                 return failed('boom') if runs_fail else ok(runs)
@@ -2339,6 +2343,82 @@ class StuckUpToDate(unittest.TestCase):
         code, out = self.sweep(self.checks() + [self.OLD_RED], comments=[first], actions=rerun)
         self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], [], []), out)
         self.assertIn('already asked to re-run: not told again', out)
+
+    # A plain-job head check that went red under the default branch's older config (its review mode then): its run
+    # names that config's blob (CONFIG_NOTE), the queue's config is the default branch's now.
+    OLD_CFG, NEW_CFG, NEWER_CFG = '0c' * 20, '1c' * 20, '2c' * 20
+    HEAD_RED = {**OLD_RED, 'name': 'review-check', 'detailsUrl': f'https://github.com/{REPO}/actions/runs/88/job/8801'}
+    HEAD_RUN = {'88': {'id': 88, 'head_sha': H1, 'repository': {'full_name': REPO}, 'status': 'completed',
+                       'jobs': [job(8801, 'review-check', 'failure', 88), job(8802, 'build', 'success', 88)]}}
+    RERUN_8801 = [('--job', '8801', '--repo', REPO)]
+
+    def head_red(self, blob=NEW_CFG, note=OLD_CFG, **kw):
+        self.q.cfg = dataclasses.replace(self.q.cfg, blob=blob)
+        notes = {'8801': [{'title': Q.CONFIG_NOTE, 'message': note}] if note else []}
+        kw.setdefault('notes', notes)
+        kw.setdefault('actions', self.HEAD_RUN)
+        return self.sweep(self.checks(review_check=None) + [self.HEAD_RED], **kw)
+
+    def test_a_head_check_red_under_an_older_config_is_re_run_once_per_head_and_config(self):
+        code, out = self.head_red()
+        self.assertEqual((code, self.updated, self.reruns, self.posted), (0, [2], self.RERUN_8801, []), out)
+        self.assertIn(f'failed under the config blob {self.OLD_CFG[:12]}, and the default branch\'s is '
+                      f'{self.NEW_CFG[:12]} now', out)
+        # It runs again (or ran again after a stop between the record and the request, or in a new process with the
+        # same --state-file) and the head check is still the older config's: never a second request, never a loop;
+        # the PR is told how to re-run it, once.
+        for queue in (self.q, make_queue(self.d)):
+            self.q = queue
+            code, out = self.head_red()
+            self.assertEqual((code, self.updated, self.reruns, len(self.posted)), (0, [2], [], 1), out)
+            self.assertIn('the queue asked for this head and config before', out)
+            self.assertIn('was judged under an older config', self.posted[0])
+            self.assertIn('Re-run failed jobs', self.posted[0])
+        # The re-run judged it under today's config and it is red still: its own red, told as any red, not re-run.
+        code, out = self.head_red(note=self.NEW_CFG)
+        self.assertEqual((self.reruns, len(self.posted)), ([], 1), out)
+        self.assertIn('Fix the cause and push', self.posted[0])
+        # The default branch's config changed again: once more, for that config.
+        code, out = self.head_red(blob=self.NEWER_CFG, note=self.NEW_CFG)
+        self.assertEqual((self.reruns, self.posted), (self.RERUN_8801, []), out)
+        with open(self.q.state + Q.RERUNS) as f:
+            self.assertEqual(len(json.load(f)), 2)
+
+    def test_a_head_check_red_is_re_run_only_when_all_of_it_is_known(self):
+        # Green, another red, no note (a head check from before CONFIG_NOTE: its re-run runs that release again), a
+        # note GitHub does not give, the same config, the gate App's check, a moved head, a run the Actions API does
+        # not vouch for, a dry run: nothing is re-run and nothing is recorded.
+        green = self.checks()
+        cases = {'green': dict(first=green), 'another red': dict(first=self.checks(build='FAILURE',
+                                                                                   review_check=None) + [self.HEAD_RED]),
+                 'no note': dict(note=None), 'notes not read': dict(notes={}), 'same config': dict(note=self.NEW_CFG),
+                 'the queue knows no blob': dict(blob=''), 'gate App': dict(app=True), 'moved': dict(moved=True),
+                 'a run still going': dict(actions={'88': {**self.HEAD_RUN['88'], 'status': 'in_progress'}}),
+                 'dry': dict(dry=True)}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.q = make_queue(self.d, dataclasses.replace(CFG, head_check_app=9) if kw.pop('app', 0) else CFG)
+                if 'first' in kw:
+                    self.q.cfg = dataclasses.replace(self.q.cfg, blob=self.NEW_CFG)
+                    code, out = self.sweep(kw.pop('first'), actions=self.HEAD_RUN, notes={}, **kw)
+                else:
+                    code, out = self.head_red(**kw)
+                self.assertEqual((code, self.reruns), (0, []), out)
+                self.assertFalse(os.path.exists(self.q.state + Q.RERUNS), out)
+                if name == 'dry':
+                    self.assertIn('a real run re-runs job 8801 once', out)
+        # A record that cannot be read, or a request GitHub refuses: nothing more is asked, and the PR is told.
+        os.makedirs(os.path.dirname(self.q.state), exist_ok=True)
+        with open(self.q.state + Q.RERUNS, 'w') as f:
+            f.write('{"not": "a list"}')
+        code, out = self.head_red()
+        self.assertEqual((self.reruns, len(self.posted)), ([], 1), out)
+        self.assertIn('was judged under an older config', self.posted[0])
+        os.remove(self.q.state + Q.RERUNS)
+        code, out = self.head_red(rerun_fail=True)
+        self.assertEqual((self.reruns, len(self.posted)), (self.RERUN_8801, 1), out)
+        code, out = self.head_red()
+        self.assertEqual(self.reruns, [], out)
 
     def test_two_failed_required_jobs_of_one_run_ask_one_re_run(self):
         # Two required checks failed in one old workflow run: is that run re-run once (one request, one notice), and
