@@ -5,6 +5,7 @@ REST paths the pass reads; the archive and worktree tests use real git.
 
   python3 -I -B fork-kit/caretaker/tests/prune.test.py"""
 import hashlib, json, os, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
@@ -720,6 +721,27 @@ class RealGit(unittest.TestCase):
                                         '--pins', os.path.join(self.d, 'pin.json'), '--pin-names', src],
                              capture_output=True, text=True)
         self.assertEqual(rep.returncode, 0, rep.stderr)
+        self.assertEqual(prune.report_branches(os.path.join(self.d, 'state', 'machines'), 'mac', 0), names)
+        self.assertEqual(prune.report_pins(os.path.join(self.d, 'state', 'machines'), 'mac', 0),
+                         '{"sha": "abc"}\n' + src + '\n')
+        # root's reporter (pc-agents, --gather-as): the same reports, read by a `caretaker` run as USER with GROUP
+        # alone, sent by this one (here not root: the user switch is recorded, the child runs as the tester)
+        import grp, pwd
+        real, switches = subprocess.Popen, []
+
+        def popen(argv, *args, **kw):
+            if 'user' in kw:
+                switches.append((argv[3:5], kw.pop('user'), kw.pop('group'), kw.pop('extra_groups')))
+            return real(argv, *args, **kw)
+        me = f'{pwd.getpwuid(os.getuid()).pw_name}:{grp.getgrgid(os.getgid()).gr_name}'
+        for kind in ('worktrees', 'pins'):   # what the run above stored: only this run's reports count below
+            os.unlink(os.path.join(self.d, 'state', 'machines', 'mac', kind + '.json'))
+        with mock.patch.object(subprocess, 'Popen', popen):
+            code = cli.main(['report', '--gather-as', me, '--ssh', f'sh -c "{recv}"', os.path.join(self.d, '*'),
+                             '--pins', os.path.join(self.d, 'pin.json'), '--pin-names', src])
+        self.assertEqual(code, 0)
+        self.assertEqual(switches, [([cmd[3], 'worktrees'], os.getuid(), os.getgid(), []),
+                                    ([cmd[3], 'pins'], os.getuid(), os.getgid(), [])])
         self.assertEqual(prune.report_branches(os.path.join(self.d, 'state', 'machines'), 'mac', 0), names)
         self.assertEqual(prune.report_pins(os.path.join(self.d, 'state', 'machines'), 'mac', 0),
                          '{"sha": "abc"}\n' + src + '\n')
