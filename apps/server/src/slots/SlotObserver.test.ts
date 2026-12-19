@@ -2608,7 +2608,6 @@ describe("SlotGate enforce mode", () => {
   );
 
   describe("the host kit (dynamic slots D8)", () => {
-    const KIT_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
     const WRITER_MB = CAPACITY_RULE.kinds[WRITER_KIND]!.startMb;
     const LIGHT_MB = CAPACITY_RULE.kinds[LIGHT_KIND]!.startMb;
     /** A kit that answers `answers` in turn (the last one again after), noting each ask. */

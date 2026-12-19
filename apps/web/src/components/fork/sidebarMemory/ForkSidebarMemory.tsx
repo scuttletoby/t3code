@@ -2,13 +2,15 @@
  * Fork (sidebar Memory section): memory used on each machine this device has switched on, and the
  * sum over them, at the foot of the sidebar. Right-click the sidebar to show or hide it
  * (`sidebarMemoryEnabled`, this device only, off by default). It reads upstream's live host sample
- * (`serverEnvironment.liveHostResources`, the query the thread's Machine load card reads), only
- * while it shows and the window is visible, so it adds no polling of its own.
+ * (`serverEnvironment.liveHostResources`, the query the thread's Machine load card reads): while
+ * the section is on, the sidebar is open and the window is visible, that query asks each
+ * connected machine every 15 seconds, once per machine however many places read it.
  * Docs: docs/fork/settings/client.sidebarMemoryEnabled.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this section is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, HostPressureLevel } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { useSyncExternalStore } from "react";
@@ -25,6 +27,7 @@ import { environmentHostPressureAtom, environmentPresentations } from "../../../
 import { serverEnvironment } from "../../../state/server";
 import { percentOf } from "../../chat/ThreadDetailsMachineLoad.logic";
 import { UsageRow, type UsageTone } from "../../chat/ThreadDetailsUsage";
+import { useSidebarVisibility } from "../../ui/sidebar";
 import { machineUnreachable } from "../remoteChild/remoteChildLook.logic";
 import {
   type MachineMemoryInput,
@@ -35,6 +38,8 @@ import {
   summarizeMemory,
 } from "./sidebarMemory.logic";
 
+/** One missed 15 s refresh plus its 5 s timeout: a sample older than this is not kept. */
+const STALE_LIMIT_MS = 40_000;
 const NO_MACHINES: ReadonlyArray<MachineMemoryInput> = [];
 const IDLE_ATOM = Atom.make(NO_MACHINES).pipe(Atom.withLabel("fork-sidebar-memory:idle"));
 
@@ -52,17 +57,31 @@ const machinesMemoryAtom = Atom.make((get): ReadonlyArray<MachineMemoryInput> =>
       continue;
     }
     const result = get(serverEnvironment.liveHostResources({ environmentId, input: {} }));
+    // One failed ask (a timeout) keeps the last good sample, marked stale, rather than a gap; a
+    // second one in a row drops it, since the sample is then older than STALE_LIMIT_MS.
+    const previous = AsyncResult.isFailure(result)
+      ? Option.getOrNull(result.previousSuccess)
+      : null;
+    const sample = AsyncResult.isSuccess(result)
+      ? result.value
+      : previous !== null &&
+          // oxlint-disable-next-line effecttsgo/global-date -- `AsyncResult` timestamps come from `Date.now`.
+          Date.now() - previous.timestamp < STALE_LIMIT_MS
+        ? previous.value
+        : null;
     machines.push({
       ...base,
-      state: AsyncResult.isSuccess(result)
-        ? {
-            kind: "sample",
-            totalBytes: result.value.totalMemoryBytes,
-            availableBytes: result.value.availableMemoryBytes,
-          }
-        : AsyncResult.isFailure(result)
-          ? { kind: "noAnswer" }
-          : { kind: "waiting" },
+      state:
+        sample !== null
+          ? {
+              kind: "sample",
+              totalBytes: sample.totalMemoryBytes,
+              availableBytes: sample.availableMemoryBytes,
+              stale: AsyncResult.isFailure(result),
+            }
+          : AsyncResult.isFailure(result)
+            ? { kind: "noAnswer" }
+            : { kind: "waiting" },
     });
   }
   return machines;
@@ -109,10 +128,10 @@ function MachineRow({ row, tone }: { readonly row: MemoryRow; readonly tone: Usa
     <UsageRow
       label={row.label}
       fill={percentOf(row.usedBytes / row.totalBytes)}
-      tone={tone}
+      tone={row.stale ? null : tone}
       muted
       value={`${used} / ${total}`}
-      tooltip={`${row.label}: ${used} used of ${total}, ${formatBytes(row.totalBytes - row.usedBytes)} free`}
+      tooltip={`${row.label}: ${used} used of ${total}, ${formatBytes(row.totalBytes - row.usedBytes)} free${row.stale ? " (last sample; the latest ask got no answer)" : ""}`}
     />
   );
 }
@@ -123,7 +142,9 @@ function SidebarMemoryRows() {
     readDocumentVisible,
     readServerDocumentVisible,
   );
-  const machines = useAtomValue(visible ? machinesMemoryAtom : IDLE_ATOM);
+  // The mobile sheet stays mounted while closed, so the sidebar's own open state gates the asks too.
+  const sidebarShown = useSidebarVisibility();
+  const machines = useAtomValue(visible && sidebarShown ? machinesMemoryAtom : IDLE_ATOM);
   const pressures = useAtomValue(environmentHostPressureAtom);
   if (machines.length === 0) return null;
   const { rows, total } = summarizeMemory(machines);
@@ -145,7 +166,11 @@ function SidebarMemoryRows() {
         ))}
         {total !== null ? (
           <UsageRow
-            label="Total"
+            label={
+              total.counted === total.machines
+                ? "Total"
+                : `Total (${total.counted} of ${total.machines})`
+            }
             fill={percentOf(total.usedBytes / total.totalBytes)}
             tone={null}
             value={`${formatBytes(total.usedBytes)} / ${formatBytes(total.totalBytes)}`}
@@ -167,12 +192,19 @@ export function ForkSidebarMemory() {
   return enabled ? <SidebarMemoryRows /> : null;
 }
 
+/** Whether the right-clicked node sits in selected text, whose menu stays the browser's. */
+function selectionCovers(target: EventTarget): boolean {
+  if (typeof window === "undefined" || !(target instanceof Node)) return false;
+  const selection = window.getSelection();
+  return selection !== null && !selection.isCollapsed && selection.containsNode(target, true);
+}
+
 /**
  * The sidebar's right-click menu (where no row opened its own): Memory, ticked while it shows.
  * A pick flips this device's `sidebarMemoryEnabled`.
  */
 export function openForkSidebarMenu(event: ReactMouseEvent<HTMLElement>): void {
-  if (!opensSidebarMenu(event)) return;
+  if (!opensSidebarMenu(event, selectionCovers(event.target))) return;
   const api = readLocalApi();
   if (!api) return;
   event.preventDefault();

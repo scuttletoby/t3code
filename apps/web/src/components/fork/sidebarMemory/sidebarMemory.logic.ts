@@ -7,12 +7,18 @@
 
 /** What this client knows of one machine's memory now. */
 export type MachineMemoryState =
-  | { readonly kind: "sample"; readonly totalBytes: number; readonly availableBytes: number }
+  | {
+      readonly kind: "sample";
+      readonly totalBytes: number;
+      readonly availableBytes: number;
+      /** The last good sample, kept while the latest ask failed (a timeout). */
+      readonly stale?: boolean;
+    }
   /** Switched on for this device but not connected: no sample is current. */
   | { readonly kind: "offline" }
   /** Connected, first sample not back yet. */
   | { readonly kind: "waiting" }
-  /** Connected, the last ask failed (an older server, a timeout) and no sample is held. */
+  /** Connected, the last ask failed (an older server, a timeout) and no earlier sample is held. */
   | { readonly kind: "noAnswer" };
 
 export interface MachineMemoryInput {
@@ -28,6 +34,8 @@ export interface MemoryRow {
   readonly usedBytes: number | null;
   readonly totalBytes: number | null;
   readonly status: "sample" | "offline" | "waiting" | "noAnswer";
+  /** A sample row showing the last good sample because the latest ask failed. */
+  readonly stale: boolean;
 }
 
 export interface MemoryTotal {
@@ -50,17 +58,23 @@ function rowOf(machine: MachineMemoryInput): MemoryRow {
   const base = { id: machine.id, label: machine.label };
   const { state } = machine;
   if (state.kind !== "sample") {
-    return { ...base, usedBytes: null, totalBytes: null, status: state.kind };
+    return { ...base, usedBytes: null, totalBytes: null, status: state.kind, stale: false };
   }
   // A sample with no total, or numbers that are not byte counts, says nothing.
   if (!usable(state.totalBytes) || state.totalBytes === 0 || !usable(state.availableBytes)) {
-    return { ...base, usedBytes: null, totalBytes: null, status: "noAnswer" };
+    return { ...base, usedBytes: null, totalBytes: null, status: "noAnswer", stale: false };
   }
   const usedBytes = Math.min(
     state.totalBytes,
     Math.max(0, state.totalBytes - state.availableBytes),
   );
-  return { ...base, usedBytes, totalBytes: state.totalBytes, status: "sample" };
+  return {
+    ...base,
+    usedBytes,
+    totalBytes: state.totalBytes,
+    status: "sample",
+    stale: state.stale === true,
+  };
 }
 
 /** One row per machine (by name), and the sum over those with a sample. */
@@ -91,16 +105,30 @@ export function sidebarMemoryMenuItem(enabled: boolean) {
   return { id: SIDEBAR_MEMORY_MENU_ID, label: "Memory", checked: enabled } as const;
 }
 
+/** Right-clicks here keep the browser's own menu: links, text fields, editable text. */
+const NATIVE_MENU_SELECTOR =
+  "a[href], input, textarea, select, [contenteditable]:not([contenteditable='false'])";
+
 /**
- * Whether a right-click on the sidebar opens its section menu: not when a row already opened its
- * own menu (it prevents the default), and not in a text field, whose menu is the browser's.
+ * Whether a right-click on the sidebar opens its section menu. Not when a row already opened its
+ * own menu (it prevents the default), not on selected text or where the browser's own menu
+ * belongs (links, text fields, editable text), and not when the click came from outside the
+ * sidebar's own DOM: React passes a right-click on a portaled menu or dialog up the component tree
+ * to the sidebar's handler (upstream's SidebarThreadGroup heading checks the same).
  */
-export function opensSidebarMenu(event: {
-  readonly defaultPrevented: boolean;
-  readonly target: EventTarget | null;
-}): boolean {
-  if (event.defaultPrevented) return false;
-  const target = event.target;
-  if (typeof Element === "undefined" || !(target instanceof Element)) return true;
-  return target.closest("input, textarea, [contenteditable=''], [contenteditable='true']") === null;
+export function opensSidebarMenu(
+  event: {
+    readonly defaultPrevented: boolean;
+    readonly target: unknown;
+    readonly currentTarget: { contains(node: unknown): boolean };
+  },
+  textSelected: boolean,
+): boolean {
+  if (event.defaultPrevented || textSelected) return false;
+  const { target } = event;
+  if (typeof target !== "object" || target === null || !event.currentTarget.contains(target)) {
+    return false;
+  }
+  const closest = (target as { readonly closest?: unknown }).closest;
+  return typeof closest !== "function" || closest.call(target, NATIVE_MENU_SELECTOR) === null;
 }
