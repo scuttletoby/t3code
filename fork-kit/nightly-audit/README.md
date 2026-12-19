@@ -11,8 +11,9 @@ Per project, once a night, inside the project's window (UTC, from its config):
 1. **Target**: the head of the project's branch at the start of the night. Everything below is about that one commit.
 2. **Full suites**: the project's suite workflows on the target, only when the target is not the last passed commit.
    A run that already tests the target (the project's own scheduled nightly, a push run) is used instead of a new
-   one. A stopped (cancelled) run is started again, up to `maxAttempts`; it never counts as a pass. A red suite queues
-   one fix writer (`na-red-<project>-<sha12>`).
+   one. A suite without `{sha}` in its inputs tests the branch head its run gets, which may be newer than the target:
+   that head is the one that passed, or the one the red brief names. A stopped (cancelled) run is started again, up to
+   `maxAttempts`; it never counts as a pass. A red suite queues one fix writer (`na-red-<project>-<sha12>`).
 3. **Review lenses**: over every first-parent commit since the last audited commit, one unit per merged pull request
    (`(#N)` or `Merge pull request #N`). Units whose files are all in `ignorePaths` are skipped. One lens group per
    unit while that stays within `maxGroups` (default 10), else one per area (`areas`, else the folder most of its
@@ -68,7 +69,7 @@ Read at the target commit; no file means the project is off. See [project.exampl
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `version`                                                             | `1`                                                                                                        |
 | `window`                                                              | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done           |
-| `suites`                                                              | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` in an input is the target |
+| `suites`                                                              | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` pins the target (step 2)  |
 | `deployed`                                                            | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                       |
 | `criticalFrom`                                                        | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                  |
 | `criticalPaths`, `ignorePaths`                                        | globs in the gate's dialect (`**` whole segments, `*` within one)                                          |
