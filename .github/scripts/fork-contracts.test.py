@@ -6610,9 +6610,9 @@ for label, mutate in {
 
 
 # The range step's script, run as Actions runs it, on a scratch repository served over file:// with a stub gh that
-# answers the run list through jq with the real --jq filter. main: u1 <- f1 <- f2 <- f3 (f2 30 h old, f3 1 h); `new`
-# is main rebased by fork-follow: u1 <- u2 <- f1' <- f2' <- f3' <- f4 (same author, author time and subject); `side`
-# holds a commit main never had.
+# answers the run list through jq with the real --jq filter. main: u1 <- f1 <- f2 <- f3 <- f5 (f2 30 h old, f3 1 h);
+# `new` is main rebased by fork-follow: u1 <- u2 <- f1' <- f2' <- f3' <- f4 (same author, author time and subject),
+# which dropped f5 (an empty patch); `side` holds a commit main never had.
 def range_problems():
     job = (real.get(CHECKS_FILE, {}).get("jobs") or {}).get("no_schema_changes") or {}
     run = next((st.get("run") for st in job.get("steps") or [] if st.get("id") == "range"), None)
@@ -6642,10 +6642,11 @@ def range_problems():
     git("init", "-q")
     u1 = commit("upstream one", 72)
     f1, f2, f3 = commit("fork one", 48), commit("fork two", 30), commit("fork three", 1)
+    f5 = commit("fork five", 0)
     git("checkout", "-q", "-b", "new", u1)
     commit("upstream two", 2)
     f1n, f2n = commit("fork one", 48), commit("fork two", 30)
-    commit("fork three", 1)
+    f3n = commit("fork three", 1)
     f4 = commit("fork four", 0)
     git("checkout", "-q", "-b", "side", u1)
     x = commit("side only", 40)
@@ -6660,6 +6661,8 @@ def range_problems():
         ("a red run, then the next run still covers those commits", f3, [("failure", f2), ("success", f1)], f1),
         ("main rebased since: the commit's copy", f4, [("success", f2)], f2n),
         ("main rebased and the commit has no copy: fails", f4, [("success", x)], None),
+        ("main rebased and the commit dropped: its newest first parent with a copy", f4, [("success", f5)], f3n),
+        ("an older run re-run, a newer green run checked its commit: an empty range", f2, [("success", f3)], f2),
         ("no green run: the last 24 hours", f3, [], f2),
         ("the run list unreadable: fails", f3, "fail", None),
     ]] + [("another author's pull request: its own commits, no run list", f3, "fail", u1, (u1, x))]):
@@ -6681,16 +6684,19 @@ def range_problems():
         got, got_head = outputs.get("base"), outputs.get("head")
         want_head = (pr[1] if pr else head) if want is not None else None
         args = (ws / "gh-args").read_text().splitlines() if (ws / "gh-args").exists() else []
+        said = r.stdout + r.stderr
         if (r.returncode == 0) != (want is not None) or got != want or got_head != want_head \
                 or args[:2] != ([] if pr else ["api", runs_url]) \
-                or (want is None and "::error::" not in r.stdout + r.stderr and runs != "fail"):
+                or (want is None and "::error::" not in said and runs != "fail") \
+                or (("::warning::" in said and f5 in said and f3 in said) != (runs == [("success", f5)])):
             problems.append(f"{label}: exit {r.returncode}, base {got}, head {got_head}, want {want}..{want_head}, "
                             f"gh {args[:2]}: {(r.stdout + r.stderr).strip()[-300:]}")
     return problems
 
 
 problems = range_problems()
-check("checks-daily: the range starts at the last green daily run's commit, past red runs (or its rebased copy; "
+check("checks-daily: the range starts at the last green daily run's commit, past red runs (or its rebased copy, or "
+      "its newest first parent's when it was dropped, with a warning; empty when a newer run checked this commit; "
       "the last 24 hours when there is none) and fails when it cannot tell; on a pull request it is that pull "
       "request's base..head", not problems, "; ".join(problems))
 
