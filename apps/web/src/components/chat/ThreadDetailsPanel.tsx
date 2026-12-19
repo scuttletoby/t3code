@@ -23,7 +23,6 @@ import { OpenInPicker } from "./OpenInPicker";
 import { ThreadDetailsMachineLoad } from "./ThreadDetailsMachineLoad";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
-import * as ForkFleet from "../fork/fleetActivity/ForkFleetActivity"; // Fork (fleet activity)
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
 import { ThreadServersPanel } from "./ThreadServersPanel";
 import {
@@ -116,7 +115,6 @@ const scratchWorkspaceRootAtomFamily = Atom.family((environmentId: EnvironmentId
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const visible = useClientSettings(resolveThreadDetailsVisibility);
-  const forkFleet = ForkFleet.useTakesLineage(props); // Fork (fleet activity)
   const order = useClientSettings(resolveThreadDetailsOrder);
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const t3File = useT3ProjectFileState(
@@ -338,7 +336,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 threadId={props.threadId}
                 showLineage={visible.lineage}
                 showSideChats={visible.sideChats}
-                {...(forkFleet ? { showLineage: false } : {})} // Fork (fleet activity)
               />
             ) : null,
           tasks:
@@ -364,7 +361,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           <>
             <div className="group/details-items">
               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
-              <ForkFleet.ForkFleetActivity {...props} density={density} />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled.
                   `:not(:empty)` instead of `>*` makes WebKit restyle the page for each added icon. */}

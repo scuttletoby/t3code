@@ -126,8 +126,6 @@ const slotFacts = Effect.fn("EnvironmentFacts.slotFacts")(
       slotsFree,
       memoryFloorMb,
       freeMemoryMb,
-      // Not a placement fact: the work panel's capacity bar reads it (`readWithSlotLimit`).
-      slotLimit: machine.max,
     };
   },
   Effect.catchCause(() => Effect.succeed(unavailable(REASON_GATE_UNREAD))),
@@ -168,10 +166,10 @@ const agentCosts = Effect.gen(function* () {
 }).pipe(Effect.catchCause(() => Effect.succeed({} as Readonly<Record<string, number>>)));
 
 /**
- * The facts for this machine's `t3_environment_read`, and the gate's machine limit (`null`: none;
- * absent: not counted), which `slotsFree` (clamped at 0) cannot give back once the gate is over it.
+ * The facts for this machine's `t3_environment_read`. `hostResources` is left out when the host
+ * sampler is not there or its read fails; `placement` is always given.
  */
-export const readWithSlotLimit = Effect.gen(function* () {
+export const read = Effect.gen(function* () {
   const host = yield* Effect.serviceOption(HostResources.HostResources);
   const hostRead = Option.isNone(host)
     ? Effect.succeedNone
@@ -200,30 +198,20 @@ export const readWithSlotLimit = Effect.gen(function* () {
   const reasons = [slots.available ? undefined : slots.reason, self.notAvailable].filter(
     (reason) => reason !== undefined,
   );
-  const { slotLimit, ...placementSlots } = { slotLimit: undefined, ...slots };
   const placement: Placement = {
-    ...placementSlots,
+    ...slots,
     labels: self.labels,
     ...(reasons.length === 0 ? {} : { available: false, reason: reasons.join(" ") }),
     factsAt: yield* Clock.currentTimeMillis,
   };
   return {
-    facts: {
-      ...(Option.isSome(hostResources) ? { hostResources: hostResources.value } : {}),
-      placement,
-      fileLinks: ENVIRONMENT_FILE_LINK_AGENT_HINT,
-      ...(usage === null ? {} : { usage }),
-      ...(Object.keys(costs).length === 0 ? {} : { agentCostMb: costs }),
-    },
-    slotLimit: slotLimit as number | null | undefined,
+    ...(Option.isSome(hostResources) ? { hostResources: hostResources.value } : {}),
+    placement,
+    fileLinks: ENVIRONMENT_FILE_LINK_AGENT_HINT,
+    ...(usage === null ? {} : { usage }),
+    ...(Object.keys(costs).length === 0 ? {} : { agentCostMb: costs }),
   };
 }).pipe(Effect.withSpan("EnvironmentFacts.read"));
-
-/**
- * The facts for this machine's `t3_environment_read`. `hostResources` is left out when the host
- * sampler is not there or its read fails; `placement` is always given.
- */
-export const read = Effect.map(readWithSlotLimit, ({ facts }) => facts);
 
 // Placement's decode leaves `usage` and `agentCostMb` out: an answer it cannot read there never
 // refuses a machine (the slot filler reads the costs on its own).

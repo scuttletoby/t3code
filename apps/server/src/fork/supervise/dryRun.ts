@@ -163,7 +163,7 @@ export function parseDryRun(
     : run.value;
 }
 
-/** The file's dry run, for `wait_list` and the work panel; undefined while there is none. */
+/** The file's dry run, for `wait_list`; undefined while there is none. */
 export const readDryRun = Effect.fn("SupervisorDryRun.read")(function* (
   filePath: string,
   intervalMs: number = TICK_INTERVAL_MS,

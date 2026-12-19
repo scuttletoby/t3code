@@ -1,11 +1,7 @@
 {
   "why": "Right-clicking the sidebar where no row opens its own menu shows the fork's sidebar menu: Memory, ticked while the sidebar's Memory section shows (fork/sidebarMemory, client.sidebarMemoryEnabled). A row's menu prevents the default first, so it wins; text fields keep the browser's menu.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "import { openForkSidebarMenu } from \"./fork/sidebarMemory/ForkSidebarMemory\"; // Fork: sidebar Memory section",
-      "onContextMenu={openForkSidebarMenu} // Fork: sidebar Memory section on/off"
-    ]
-  }
+  "added": [
+    "import { openForkSidebarMenu } from \"./fork/sidebarMemory/ForkSidebarMemory\"; // Fork: sidebar Memory section",
+    "onContextMenu={openForkSidebarMenu} // Fork: sidebar Memory section on/off"
+  ]
 }
