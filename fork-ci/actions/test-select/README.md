@@ -180,7 +180,8 @@ Worked out from the checkout on every run (never cached, so it cannot go stale),
   Then:
   - a path that names a file is an input (a script it runs is followed the same way);
   - a folder counts with everything under it only when the file lists it (`os.walk`, `os.listdir`, `glob`, `.glob`,
-    `.rglob`, `.iterdir`, `shutil.copytree`); a folder only named is a base for other paths;
+    `.rglob`, `.iterdir`, `shutil.copytree`); a folder only named is a base for other paths; a `.glob` method lists its
+    own value (`(RUN / "x").glob("*")`), never the working directory as `glob.glob("*")` does;
   - a glob with a known folder (`docs/*.md`) takes in the changed paths it matches; one that starts with a wildcard
     names no place;
   - a known folder with an unknown rest (`ROOT / "plugins" / name`, also `os.path.join(TOOLS, f"{name}.py")`) takes
@@ -194,7 +195,9 @@ Worked out from the checkout on every run (never cached, so it cannot go stale),
 - **shell and JavaScript files** it reaches (`.sh`, `.bash`, `.mjs`, `.cjs`, `.js`, or such a `#!` line): every word
   that names a file of the repository, relative to the file or the root, followed the same way; `$HERE/x`,
   `${DIR}/x` and `$(dirname "$0")/x` resolve when the variable is set from the script's own folder (`dirname "$0"`,
-  `BASH_SOURCE`, `readlink -f`, `cd ... && pwd`); a folder word takes in the folder unless the file is inside it;
+  `BASH_SOURCE`, `readlink -f`, `cd ... && pwd`); after any other variable (`"${ROOT:-/srv/app}/tools/x.sh"`) a rest
+  that names a repository file (from the script's folder or the root) takes that file in; a folder word takes in the
+  folder unless the file is inside it;
 - **symlinks**: a tracked link (to a file or a folder) counts as its target too, both ways: a change to the target
   picks every test that reaches the link, and a change to the link picks the tests that reach the target.
 

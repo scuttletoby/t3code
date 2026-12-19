@@ -15,8 +15,8 @@ Each run derives every test file's inputs from the checkout (never a cache, so t
     names no place. A path with a known folder and an unknown rest (ROOT / 'plugins' / name) takes in that folder,
     except a folder the file itself is inside (HERE, ROOT, the repository root: the base of nearly every path);
   - shell and JavaScript files it reaches (.sh, .bash, .mjs, .cjs, .js, or such a #! line): every word that names a
-    file of the repository, relative to the file or the root, followed the same way; a folder word takes in the
-    folder, unless the file is inside it.
+    file of the repository, relative to the file or the root, followed the same way, also after a variable it cannot
+    work out ("${ROOT:-/srv/checkout}/tools/x.sh"); a folder word takes in the folder, unless the file is inside it.
   - follow_calls (config): in a large shared module, what a plain top-level function names counts only when the
     function is reached: module-level code, a class, a decorated def, a reached function or another of the test's
     inputs (files under a folder it lists or a glob it names too) says its name; a name it cannot work out (getattr
@@ -270,11 +270,13 @@ class Repo:
 # ---------------------------------------------------------------- Python: imports and the paths a file names
 
 def dotted(node):
+    """'os.path.join' for os.path.join; None when a part is no plain name: (ROOT / 'x').glob is a method of a value,
+    never the function glob (glob('*') lists the working directory; the method, its own folder)."""
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
         d = dotted(node.value)
-        return f'{d}.{node.attr}' if d else node.attr
+        return f'{d}.{node.attr}' if d else None
     return None
 
 
@@ -1531,8 +1533,9 @@ class Graph:
         """Words that start with a variable or $(...): "$HERE/lib.sh", "${DIR}/x", "$(dirname "$0")/x". A variable
         set from the script's own folder ($(dirname "$0"), BASH_SOURCE, readlink -f, cd ... && pwd; JavaScript's
         __dirname) or from such a variable plus a path resolves; any other one before a path that names a file of the
-        repository (from the script's folder or the root) runs every test that reaches this file. Returns the text
-        without those words, the resolved paths (absolute) and the reasons."""
+        repository (from the script's folder or the root: "${ROOT:-/srv/checkout}/tools/x.sh") takes in that file,
+        followed as any other (every test that reaches this script takes it in), and runs every test whose own file
+        this is. Returns the text without those words, the resolved paths (absolute) and the reasons."""
         here = os.path.join(self.repo.root, posixpath.dirname(rel))
         known = {'__dirname': {here}}
         for _ in range(4):   # a variable built from another one
@@ -1577,9 +1580,9 @@ class Graph:
             for c in (os.path.join(here, rest), os.path.join(self.repo.root, rest)):
                 r = self.repo.rel(c)
                 if r and self.repo.kind(r):
+                    words.add(os.path.normpath(c))   # each file it can name: a test that reaches this file takes it in
                     always.add(('own', f'{rel}: {docs_scope.shown(src[start:q + tail.end()])}: a path from a '
                                        f'variable it cannot work out'))
-                    break
         for start, end in reversed(cut):
             src = src[:start] + ' ' + src[end:]
         return src, words, always
