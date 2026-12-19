@@ -363,6 +363,10 @@ class NamedPaths(Repo):
         self.one("import glob\nglob.glob(os.path.join(ROOT, 'docs', '*.md'))\n",
                  {'docs/a.md': '', 'docs/a.txt': ''}, 'docs/new.md', ['docs/a.txt', 'docs/x/b.md'])
 
+    def test_a_path_methods_glob_is_from_its_own_folder(self):   # not glob.glob from the working directory (the root)
+        self.one("from pathlib import Path\n(Path(ROOT) / 'docs').glob('*.md')\n",
+                 {'docs/a.md': '', 'README.md': ''}, 'docs/new.md', ['README.md'])
+
     def test_a_pattern_that_starts_with_a_wildcard_names_no_place(self):
         self.one("import glob\nglob.glob(os.path.join(ROOT, 'conf', 'a.ini'))\nP = '**/*.ini'\n",
                  {'conf/a.ini': '', 'conf/b.ini': ''}, 'conf/a.ini', ['conf/b.ini'])
@@ -440,6 +444,11 @@ class NamedPaths(Repo):
         self.one("subprocess = None\nSH = os.path.join(ROOT, 'tools', 'go.sh')\n",
                  {'tools/go.sh': 'python3 tools/dep.py\ncp -r assets/ "$OUT"\n', 'tools/dep.py': 'import dep2\n',
                   'tools/dep2.py': '', 'assets/a.png': ''}, 'tools/dep2.py')
+
+    def test_a_reached_script_path_from_a_variable_it_cannot_work_out(self):   # a link into the default checkout
+        self.one("SH = os.path.join(ROOT, 'tools', 'run.sh')\n",
+                 {'tools/run.sh': 'sh "${APP_ROOT:-/srv/app}/tools/lib.sh" -q\n', 'tools/lib.sh': 'cat conf/a.ini\n',
+                  'conf/a.ini': '', 'tools/other.sh': ''}, 'conf/a.ini', ['tools/other.sh'])
 
     def test_a_shell_folder_word_takes_in_the_folder(self):
         self.one("SH = os.path.join(ROOT, 'tools', 'go.sh')\n",
