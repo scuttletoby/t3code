@@ -13,6 +13,11 @@ nothing.
 
 ## After ci/v14
 
+### test-select: the push's before-commit fetch sources the release's `git_retry` (#2251)
+
+The step sources `.github/scripts/fork-git-retry.sh` from the action's own pinned SHA, as the checkout action does,
+instead of holding a copy of it that could fall behind the helper.
+
 ### pr-queue and head-gate workflows: their sparse checkouts use the checkout action (#2191)
 
 `fork-pr-queue.yml` and `fork-head-gate.yml` check out the toolkit (and pr-queue the caller's config) with
