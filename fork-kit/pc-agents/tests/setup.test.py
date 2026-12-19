@@ -1183,6 +1183,106 @@ class Readme(unittest.TestCase):
             self.assertTrue(line.startswith('wsl -d <distro> -u root -e '), line)
 
 
+class Reporter(Case):
+    """The caretaker reporter (caretakerReport): a kit unit, as the agent with a group of its own that alone reads
+    the key and alone passes the firewall, to the caretaker's host and port only."""
+    REPORT = {'name': 'box-wsl', 'host': '100.70.0.5', 'port': 2222, 'user': 'keeper',
+              'hostKey': 'ssh-ed25519 ' + 'A' * 68, 'globs': ['~/.t3/worktrees/*/*', '~/projects/*'],
+              'pinNames': ['/opt/pc-agents/[0-9a-f]*']}
+    KEY = '/etc/pc-agents/report/key'
+
+    def setUp(self):
+        super().setUp()
+        self.machine({**CONFIG, 'caretakerReport': self.REPORT})
+
+    def test_set_up_walled_and_let_through_to_the_caretaker_alone(self):
+        self.ready()
+        self.assertEqual(self.log('groupadd'), ['--gid 1199 pc-agents-report'])
+        self.assertIn('pc-agents-report:x:1199:', self.read('/etc/group').splitlines())
+        self.assertEqual(stat.S_IMODE(os.stat(self.path(self.KEY)).st_mode), 0o640)
+        unit = self.read('/etc/systemd/system/pc-agents-report.service')
+        for line in ('User=agent', 'Group=pc-agents-report', 'NoNewPrivileges=yes', 'IPAddressDeny=any',
+                     'IPAddressAllow=100.70.0.5/32', 'BindReadOnlyPaths=/home/agent', 'ProtectHome=tmpfs',
+                     'ExecStart=/usr/bin/python3 -I -B /opt/pc-agents/current/caretaker/bin/caretaker report --ssh '
+                     '"/usr/bin/ssh -F none -p 2222 -i /etc/pc-agents/report/key -o IdentitiesOnly=yes -o '
+                     'UserKnownHostsFile=/etc/pc-agents/report/known_hosts',
+                     'keeper@100.70.0.5" ~/.t3/worktrees/*/* ~/projects/* --pin-names /opt/pc-agents/[0-9a-f]*'):
+            self.assertIn(line, unit)
+        self.assertEqual(self.read('/etc/pc-agents/report/known_hosts'), '[100.70.0.5]:2222 ssh-ed25519 ' + 'A' * 68 + '\n')
+        nft = self.read('/etc/pc-agents/firewall.nft')
+        accept = nft.index('meta skgid 1199 ip daddr 100.70.0.5 tcp dport 2222 accept')
+        self.assertLess(accept, nft.index('100.64.0.0/10'))   # before the drop of the caretaker's range
+        self.assertLess(nft.index('meta skuid != 1100 accept'), accept)   # the agent's uid only
+        self.assertIn('enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer '
+                      'pc-agents-report.timer', self.log())
+        for src, (dst, _) in k.CODE.items():
+            if src.startswith('fork-kit/caretaker/'):
+                self.assertTrue(os.path.isfile(self.path(f'/opt/pc-agents/{SHA1}/{dst}')), dst)
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn('PASS  report', out)
+        before = self.snapshot()
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertEqual(self.snapshot(), before)   # nothing changes, the key the least: it is pinned there
+        self.assertEqual(len(self.log('ssh-keygen')), 1)
+
+    def test_every_caretaker_module_is_in_the_release_folder(self):
+        lib = os.path.join(REPO, 'fork-kit', 'caretaker', 'lib', 'caretaker')
+        self.assertEqual(sorted(f'fork-kit/caretaker/lib/caretaker/{n}' for n in os.listdir(lib) if n.endswith('.py')),
+                         sorted(src for src in k.CODE if src.startswith('fork-kit/caretaker/lib/')))
+
+    def test_a_key_others_read_or_a_group_with_members_fails_the_wall(self):
+        self.ready()
+        os.chmod(self.path(self.KEY), 0o644)
+        code, out = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn('FAIL  report', out)
+        os.chmod(self.path(self.KEY), 0o640)
+        self.write('/etc/group', self.read('/etc/group').replace('pc-agents-report:x:1199:', 'pc-agents-report:x:1199:agent'))
+        code, out = self.check()
+        self.assertIn('FAIL  report', out)
+        self.assertIn('FAIL  agent', out)
+
+    def test_stopped_while_making_the_key_then_run_again(self):
+        self.write(self.KEY + '.new', 'half a key')
+        self.write(self.KEY + '.pub', 'ssh-ed25519 AAAAold caretaker-report:box-wsl\n')   # renamed in, key not yet
+        self.ready()
+        self.assertEqual(self.read(self.KEY), 'PRIVATE KEY (test)\n')
+        self.assertFalse(os.path.lexists(self.path(self.KEY + '.new')))
+        self.assertIn('AAAAtest', self.read(self.KEY + '.pub'))
+
+    def test_turned_off_stops_and_removes_it(self):
+        self.ready()
+        self.machine(CONFIG)
+        code, out = self.setup_run()
+        self.assertEqual(code, 0, out)
+        self.assertIn('disable --now pc-agents-report.timer', self.log())
+        for p in ('/etc/systemd/system/pc-agents-report.service', '/etc/systemd/system/pc-agents-report.timer',
+                  '/etc/pc-agents/report/known_hosts'):
+            self.assertFalse(os.path.lexists(self.path(p)), p)
+            self.assertNotIn(p, k.record())
+        self.assertNotIn('skgid', self.read('/etc/pc-agents/firewall.nft'))
+        self.assertEqual(self.check()[0], 0)
+
+    def test_a_gid_or_group_not_its_own_is_refused_before_anything_changes(self):
+        self.write('/etc/group', self.read('/etc/group') + 'other:x:1199:\n')
+        code, out = self.setup_run()
+        self.assertEqual(code, 1, out)
+        self.assertIn('refused, nothing changed', out)
+        self.assertIn("gid 1199 (caretakerReport.gid) is group other's", out)
+        self.assertEqual(self.log('groupadd'), [])
+
+    def test_a_machine_file_it_cannot_trust_is_refused(self):
+        for bad, words in (({'gid': 1100}, 'not the agent\'s own'), ({'host': 'fd7a::1'}, 'an IPv4 address'),
+                           ({'globs': ['~/x"; rm -rf /']}, 'path glob'), ({'globs': ['~/%h']}, 'path glob'),
+                           ({'hostKey': 'ssh-ed25519 short'}, 'host key'), ({'extra': 1}, 'unknown key')):
+            with self.subTest(bad=bad):
+                self.machine({**CONFIG, 'caretakerReport': {**self.REPORT, **bad}})
+                code, out = self.setup_run()
+                self.assertEqual(code, 2, out)
+                self.assertIn(words, out)
+
+
 # Whether a release holds every CODE source: .github/scripts/fork-ci-release.test.py, for every kit (one place).
 
 
