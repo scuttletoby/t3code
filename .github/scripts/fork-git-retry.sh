@@ -23,6 +23,7 @@ git_retry() {
   net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
   net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
   net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+  net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
   real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
   real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
   read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -78,10 +79,10 @@ git_raw_blobs() { awk '/^:/ { if ($1 ~ /^:(100|120)/) print $3; if ($2 ~ /^(100|
 git_fetch_blobs() {
   local promisor ids
   promisor="$(git_promisor)" || { [[ -z "${2:-}" ]] || : > "$2"; return 0; }
-  ids="$(git rev-parse --absolute-git-dir)/fork-fetch-blobs.ids"
+  ids="$(git rev-parse --absolute-git-dir)/fork-fetch-blobs.ids" || return
   LC_ALL=C comm -23 <(awk '$0 !~ /^0+$/' "$1" | LC_ALL=C sort -u) \
-    <(git cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort -u) > "$ids"
-  [[ -z "${2:-}" ]] || cp "$ids" "$2"
+    <(git cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort -u) > "$ids" || return
+  [[ -z "${2:-}" ]] || cp "$ids" "$2" || return
   [[ -s "$ids" ]] || return 0
   GIT_RETRY_STDIN="$ids" git_retry -c fetch.negotiationAlgorithm=noop fetch --quiet "$promisor" --no-tags \
     --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin

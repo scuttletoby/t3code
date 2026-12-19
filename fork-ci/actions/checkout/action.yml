@@ -13,7 +13,8 @@ inputs:
   ref:
     description: >-
       A commit id (40 hex), a full ref (refs/heads/x, refs/tags/x) or a branch name. Empty: the commit that started the
-      run (github.sha) for this repository, the default branch's tip for another.
+      run (github.sha) for this repository, the default branch's tip for another. A bare name is a branch (a tag needs
+      refs/tags/), and a short commit id is not taken.
     required: false
     default: ""
   token:
@@ -21,7 +22,7 @@ inputs:
     required: false
     default: ""
   path:
-    description: Where to check out, relative to the workspace; it must be empty or absent.
+    description: "Where to check out, relative to the workspace; it must be empty or absent. Empty: the workspace."
     required: false
     default: "."
   fetch-depth:
@@ -68,6 +69,7 @@ runs:
         [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "repository is owner/name, not '$REPOSITORY'."
         [[ "$FETCH_DEPTH" =~ ^[0-9]+$ ]] || fail "fetch-depth is a number, not '$FETCH_DEPTH'."
         [[ "$CONE" == true || "$CONE" == false ]] || fail "sparse-checkout-cone-mode is true or false, not '$CONE'."
+        CHECKOUT_PATH="${CHECKOUT_PATH:-.}"
         [[ "$CHECKOUT_PATH" != /* && "/$CHECKOUT_PATH/" != */../* ]] || fail "path is inside the workspace, not '$CHECKOUT_PATH'."
         if [[ -z "$REF" ]]; then
           if [[ "$REPOSITORY" == "$GITHUB_REPOSITORY" ]]; then REF="$GITHUB_SHA"; else REF=HEAD; fi
@@ -97,14 +99,19 @@ runs:
           echo "::add-mask::$TOKEN"
           auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::$auth"
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          # After any GIT_CONFIG_* entries the job already has.
+          n="${GIT_CONFIG_COUNT:-0}"
+          export GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=http.$GITHUB_SERVER_URL/.extraheader"
+          export "GIT_CONFIG_VALUE_$n=AUTHORIZATION: basic $auth"
         fi
         git init -q
         git remote add origin "$GITHUB_SERVER_URL/$REPOSITORY"
         git_retry fetch "${args[@]}" origin "$src"
+        # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
         if (( ${#patterns[@]} )); then
           if [[ "$CONE" == true ]]; then git sparse-checkout set --cone "${patterns[@]}"; else git sparse-checkout set --no-cone "${patterns[@]}"; fi
+        else
+          export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600
         fi
         git_retry checkout -q -f --detach FETCH_HEAD
         echo "checkout: $REPOSITORY at $(git rev-parse HEAD) in '$CHECKOUT_PATH'"

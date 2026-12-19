@@ -32,7 +32,8 @@ as it sets no other input.
   environment), never `.git/config`. A later step that reads a file outside the checkout makes git fetch it without
   the token. That works for a public repository; for a private one, fetch the files in this step's place, or use
   actions/checkout.
-- **A name is a branch** (`refs/heads/<name>`); give a tag as `refs/tags/<name>`.
+- **A name is a branch** (`refs/heads/<name>`); give a tag as `refs/tags/<name>`. A commit id is the full 40 hex.
+- **A whole tree's checkout** (no `sparse-checkout`) gets longer tries: 300 s each, 600 s in all.
 - No submodules, LFS, `clean`, `set-safe-directory` or `show-progress`.
 
 A later step that reads files the checkout did not write (both sides of a diff, say) fetches them first with

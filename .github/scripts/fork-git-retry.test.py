@@ -24,7 +24,7 @@ GIT_FETCH = re.compile(r"(?<![\w-])git((?:\s+-c\s+\S+)*)\s+(fetch|clone)\b")
 # A fetch that makes a partial clone, and a checkout, which in one fetches the files it writes (git's lazy fetch: once,
 # no retry; #2191).
 FILTERED = re.compile(r"--filter=")
-GIT_CHECKOUT = re.compile(r"(?<![\w-])git((?:\s+-c\s+\S+)*)\s+(checkout|switch)\b")
+GIT_CHECKOUT = re.compile(r"(?<![\w-])git((?:\s+-[cC]\s+\S+)*)\s+(checkout|switch)\b")
 # The fetches that keep their own handling, each with the reason (a part of its command line, as written). One that is gone fails, so
 # the list cannot keep an entry for a fetch that no longer is.
 OWN_HANDLING = {
@@ -154,6 +154,19 @@ class Census(unittest.TestCase):
                 bare += [f"{label}: {line}" for line in lines if GIT_CHECKOUT.search(line)]
         self.assertEqual(bare, [], "a checkout in a partial clone not through git_retry")
 
+    def test_fork_checks_fetches_the_blobs_its_checks_read_first(self):
+        """fork-checks.yml's three checks read both sides of the range's files, which its partial clone has not."""
+        steps = yaml.safe_load((WORKFLOWS / "fork-checks.yml").read_text())["jobs"]["no_schema_changes"]["steps"]
+        runs = [str(step.get("run", "")) for step in steps]
+        fetch = [i for i, run in enumerate(runs) if "git_fetch_blobs" in run]
+        checks = [i for i, run in enumerate(runs) if re.search(r"fork-(schema|upstream-files|seam)-check\.cjs", run)]
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(fetch and fetch[0] < min(checks), "no fetch of the blobs before the checks")
+
+    def test_census_sees_a_bare_checkout(self):
+        self.assertTrue(GIT_CHECKOUT.search('git -C "$dir" -c a=b checkout -q x'))
+        self.assertFalse(GIT_CHECKOUT.search("git_retry checkout -q x"))
+
     def test_census_sees_a_bare_fetch(self):
         self.assertTrue(GIT_FETCH.search('git -c a=b fetch -q origin "$src"'))
         self.assertTrue(GIT_FETCH.search("timeout 9 git clone x"))
@@ -210,6 +223,9 @@ NET = [
     "fatal: unable to access 'https://github.com/o/r/': OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0",
     "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL (err 8)\nfatal: early EOF",
     "fatal: unable to access 'https://github.com/o/r/': Empty reply from server",
+    "error: RPC failed; curl 56 GnuTLS recv error (-110): The TLS connection was non-properly terminated.",
+    "error: RPC failed; curl 16 Error in the HTTP2 framing layer\nfatal: expected flush after ref listing",
+    "fatal: unable to access 'https://github.com/o/r/': Resolving timed out after 10000 milliseconds",
     # A partial clone's lazy fetch during a checkout (fork run 50422490336, #2191).
     "fatal: unable to access 'https://github.com/o/r/': SSL connection timeout\n"
     "fatal: could not fetch ae67a4d31b0000000000000000000000000000000 from promisor remote",
