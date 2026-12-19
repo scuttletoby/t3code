@@ -833,5 +833,91 @@ class Cycle(unittest.TestCase):
             cli.load_config(path)
 
 
+
+class UserInstall(unittest.TestCase):
+    """caretaker-user-install --report: done only when the scheduler's own first run succeeded; nothing written on a
+    pc-agents machine. The scheduler (systemctl, launchctl, log, ssh-keygen) is faked; the files are real."""
+
+    def setUp(self):
+        import importlib.machinery, importlib.util, subprocess
+        from unittest import mock
+        self.tmp = tempfile.mkdtemp()
+        path = os.path.join(os.path.dirname(HERE), 'bin', 'caretaker-user-install')
+        loader = importlib.machinery.SourceFileLoader('caretaker_user_install', path)
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(m)
+        home = os.path.join(self.tmp, 'home')
+        for k, v in dict(HOME=home, DEST=os.path.join(home, 'kit'), UNITS=os.path.join(home, 'units'),
+                         REPORT_CONFIG=os.path.join(home, 'report.json'), KEY=os.path.join(home, '.ssh', 'key'),
+                         PLIST=os.path.join(home, 'job.plist'), PC_AGENTS=(os.path.join(self.tmp, 'pc-agents'),),
+                         STEP=0).items():
+            setattr(m, k, v)
+        self.m, self.calls, self.answers = m, [], {}
+
+        def call(argv, must=True):
+            self.calls.append(argv)
+            if argv[0] == 'ssh-keygen':
+                f = argv[argv.index('-f') + 1]
+                for path, text in ((f, 'PRIVATE'), (f + '.pub', 'ssh-ed25519 AAAAtest c')):
+                    with open(path, 'w') as out:
+                        out.write(text)
+            out = next((v for k, v in self.answers.items() if tuple(argv[:len(k)]) == k), [(0, '')])
+            code, text = out.pop(0) if len(out) > 1 else out[0]
+            return subprocess.CompletedProcess(argv, code, text, '')
+        m.call = call
+        self.platform = mock.patch.object(sys, 'platform', 'linux')
+        self.platform.start()
+        self.addCleanup(self.platform.stop)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp)
+
+    def report(self):
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.m.report_install('box', 'ssh keeper@100.70.0.5', ['~/projects/*'])
+
+    def test_linux_done_only_when_the_timer_unit_s_own_run_succeeded(self):
+        self.answers[('systemctl', '--user', 'start')] = [(1, '')]
+        self.answers[('systemctl', '--user', 'show')] = [(0, '255\n')]
+        with self.assertRaises(SystemExit) as e:
+            self.report()
+        self.assertIn('first scheduled run FAILED: exit 255', str(e.exception))
+        self.assertIn(['systemctl', '--user', 'start', 'caretaker-report.service'], self.calls)
+        self.assertTrue(os.path.exists(os.path.join(self.m.UNITS, 'caretaker-report.timer')))
+        # run again once the key is pinned: the run succeeds, the key is made once
+        self.answers.clear()
+        self.report()
+        self.assertEqual(sum(c[0] == 'ssh-keygen' for c in self.calls), 1)
+
+    def test_macos_a_privacy_prompt_for_its_python_fails_loudly_with_the_path(self):
+        sys.platform = 'darwin'
+        py = os.path.realpath(sys.executable)
+        self.answers[('launchctl', 'print')] = [(0, 'state = running\n\tpid = 4242\n')]
+        tcc = (f'14:05:27.932 AUTHREQ_SUBJECT: msgID=4242.7, subject={py}\n'
+               '14:05:27.935 AUTHREQ_SUBJECT: msgID=99.1, subject=/Applications/Other.app\n'
+               '14:05:27.940 AUTHREQ_PROMPTING: msgID=99.1, service=kTCCServiceSystemPolicyDocumentsFolder\n')
+        self.answers[('log', 'show')] = [(0, tcc), (0, tcc + tcc.replace('99.1', '4242.7'))]
+        with self.assertRaises(SystemExit) as e:
+            self.report()
+        self.assertIn(f'privacy prompt for {py}', str(e.exception))
+        self.assertIn('Full Disk Access', str(e.exception))
+        self.assertEqual(sum(c[:2] == ['log', 'show'] for c in self.calls), 2)   # another app's prompt: waits on
+        # granted: launchd's run exits 0 and it is done
+        self.answers[('launchctl', 'print')] = [(0, 'state = running\n'), (0, 'last exit code = 0\n')]
+        self.answers[('log', 'show')] = [(0, '')]
+        self.report()
+
+    def test_a_pc_agents_machine_gets_nothing_written(self):
+        os.makedirs(self.m.PC_AGENTS[0])
+        for run in (self.report, lambda: self.m.install(os.path.join(self.tmp, 'config.json'))):
+            with self.assertRaises(SystemExit) as e:
+                run()
+            self.assertIn('caretakerReport', str(e.exception))
+        self.assertEqual(self.calls, [])
+        self.assertFalse(os.path.exists(self.m.HOME))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)

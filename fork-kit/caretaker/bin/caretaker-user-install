@@ -15,8 +15,12 @@
 Copies bin/caretaker, lib/caretaker/*.py and common/t3_api.py to ~/.local/share/fork-kit/caretaker (a new copy beside
 the old, swapped in one rename), writes the systemd user units from systemd/, and enables the timer. It first loads
 the config with the new copy and installs nothing when the caretaker refuses it. Safe to run again. No root.
+--report is done only when the scheduler's own first run of the reporter succeeded (its exit status): a reporter that
+cannot read or send from where the scheduler runs it is an error now, not a silent minute job.
+On a pc-agents machine (fork-kit/pc-agents) it writes nothing: user units there fail its walls and stop T3, and its
+agent cannot reach the caretaker; the kit runs the reporter itself (caretakerReport in its machine file).
 Exit 0 done, 2 an error."""
-import argparse, glob, json, os, re, shutil, subprocess, sys
+import argparse, glob, json, os, re, shutil, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -30,6 +34,21 @@ REPORT_CONFIG = os.path.join(HOME, '.config', 'caretaker', 'report.json')
 KEY = os.path.join(HOME, '.ssh', 'caretaker-report')
 PLIST = os.path.join(HOME, 'Library', 'LaunchAgents', 'com.fork-kit.caretaker-report.plist')
 TASK = 'fork-kit caretaker-report'
+LABEL = 'com.fork-kit.caretaker-report'
+PC_AGENTS = ('/etc/pc-agents', '/opt/pc-agents')   # what `pc-agents setup` makes
+STEP = 2   # seconds between looks at a scheduled run that is still running
+
+
+def pc_agents_machine():
+    """Whether pc-agents runs here: no user units, no user reporter (fork-kit/pc-agents/README.md)."""
+    return sys.platform.startswith('linux') and any(os.path.exists(p) for p in PC_AGENTS)
+
+
+def refuse_on_pc_agents():
+    if pc_agents_machine():
+        sys.exit('caretaker-user-install: this is a pc-agents machine: nothing written. Its walls stop T3 when the '
+                 'agent has user units. Set "caretakerReport" in the machine file\'s "pc-agents" section and run '
+                 '`pc-agents setup` as root (fork-kit/pc-agents/README.md "Caretaker reporter")')
 
 
 def files():
@@ -69,6 +88,8 @@ def copy_kit(check):
 
 
 def install(config):
+    refuse_on_pc_agents()
+
     def check(new):
         p = call([sys.executable, '-I', '-B', os.path.join(new, 'bin', 'caretaker'), 'status', '--config', config],
                  must=False)
@@ -117,10 +138,66 @@ def _xml(t):
     return t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
 
+def tcc_prompt(py, since):
+    """Whether macOS's privacy service (TCC) put up a prompt for this python since `since` (its own log: a
+    subject line, then a prompting line with the same msgID). A launchd run waiting on one is stuck until someone
+    answers it at the screen: a launchd job has no terminal app's grant."""
+    p = call(['log', 'show', '--style', 'compact', '--start', since, '--predicate',
+              'subsystem == "com.apple.TCC" AND (eventMessage CONTAINS "AUTHREQ_SUBJECT" '
+              'OR eventMessage CONTAINS "AUTHREQ_PROMPTING")'], must=False)
+    out = p.stdout or ''
+    ours = set(re.findall(rf'AUTHREQ_SUBJECT: msgID=([\d.]+), subject={re.escape(py)}\s*$', out, re.M))
+    return any(m in ours for m in re.findall(r'AUTHREQ_PROMPTING: msgID=([\d.]+)', out))
+
+
+def first_run_launchd(py, since):
+    """(exit status, None) of launchd's first run of the job (RunAtLoad), or (None, why) when it died on a signal
+    or waits on a privacy prompt."""
+    target, real = f'gui/{os.getuid()}/{LABEL}', os.path.realpath(py)
+    while True:
+        out = call(['launchctl', 'print', target], must=False).stdout or ''
+        code = re.search(r'last exit code = (-?\d+)', out)
+        if code:
+            return int(code[1]), None
+        sig = re.search(r'last terminating signal = (.+)', out)
+        if sig:
+            return None, f'killed by {sig[1].strip()}'
+        if tcc_prompt(real, since):
+            return None, (f'its run waits on a macOS privacy prompt for {real}. Answer it with Allow at the screen, '
+                          f'or add {real} in System Settings > Privacy & Security > Full Disk Access (+, then '
+                          'Cmd-Shift-G and paste the path); or drop globs under ~/Documents, ~/Desktop and '
+                          '~/Downloads')
+        time.sleep(STEP)
+
+
+def first_run_task():
+    """(exit status, None) of a run of the scheduled task that Task Scheduler started now."""
+    ps = ['powershell', '-NoProfile', '-NonInteractive', '-Command']
+    q = (f"$t = Get-ScheduledTask -TaskName '{TASK}'; $i = $t | Get-ScheduledTaskInfo; "
+         "'{0}|{1}|{2}' -f $t.State, $i.LastTaskResult, $i.LastRunTime.ToUniversalTime().ToString('o')")
+    before = call(ps + [q]).stdout.strip().split('|')[-1]
+    call(['schtasks', '/Run', '/TN', TASK])
+    while True:
+        state, result, ran = call(ps + [q]).stdout.strip().split('|')
+        if state != 'Running' and ran != before:
+            return int(result), None
+        time.sleep(STEP)
+
+
+def first_run_systemd():
+    """(exit status, None) of a run of the user unit that systemd ran now (a oneshot's start ends with its run)."""
+    p = call(['systemctl', '--user', 'start', REPORT_UNITS[0]], must=False)
+    if p.returncode == 0:
+        return 0, None
+    status = call(['systemctl', '--user', 'show', '-p', 'ExecMainStatus', '--value', REPORT_UNITS[0]], must=False)
+    return int(status.stdout.strip() or 1) or 1, None
+
+
 def report_install(name, ssh, globs, pins=(), pin_names=()):
     """An agent machine's reporter: no caretaker config here, only report.json (ssh command, globs and the pin
-    globs whose text it sends too: what `caretaker pins PINS --names PIN_NAMES` prints there). Runs once
-    before it schedules anything, so a list it cannot read or send is an error now, not a silent minute job."""
+    globs whose text it sends too: what `caretaker pins PINS --names PIN_NAMES` prints there). Done only when the
+    scheduler's own first run succeeded, so a list it cannot read or send from there is an error now."""
+    refuse_on_pc_agents()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name):
         sys.exit('caretaker-user-install: --report NAME: letters, digits, ".", "_" and "-" only')
     if not os.path.exists(KEY):
@@ -137,27 +214,26 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
     entry = os.path.join(DEST, 'bin', 'caretaker')
     print('Pin this key on the caretaker\'s machine (one line in ~/.ssh/authorized_keys there):')
     print(f'  command="<caretaker bin> receive {name} --config <its config>",restrict {pub} caretaker-report:{name}')
-    p = call([py, '-I', '-B', entry, 'report'], must=False)
-    if p.returncode != 0:
-        print(f'first report failed (pin the key, then run this again): {p.stderr.strip()[-300:]}')
+    print('Waiting for the scheduler\'s first run of the reporter to finish ...', flush=True)
     if sys.platform == 'darwin':
         pw = ''.join(f'<string>{_xml(a)}</string>' for a in (py, '-I', '-B', entry, 'report'))
         log = os.path.join(HOME, 'Library', 'Logs', 'caretaker-report.log')
         _write(PLIST, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
-               '<key>Label</key><string>com.fork-kit.caretaker-report</string>'
+               f'<key>Label</key><string>{LABEL}</string>'
                f'<key>ProgramArguments</key><array>{pw}</array>'
                '<key>StartInterval</key><integer>60</integer><key>RunAtLoad</key><true/>'
                f'<key>StandardErrorPath</key><string>{_xml(log)}</string></dict></plist>\n')
         dom = f'gui/{os.getuid()}'
         call(['launchctl', 'bootout', dom, PLIST], must=False)
+        since = time.strftime('%Y-%m-%d %H:%M:%S')
         call(['launchctl', 'bootstrap', dom, PLIST])
-        where = f'launchd {PLIST}'
+        where, (code, why) = f'launchd {PLIST}', first_run_launchd(py, since)
     elif os.name == 'nt':
         pyw = os.path.join(os.path.dirname(py), 'pythonw.exe')       # no console window every minute
         call(['schtasks', '/Create', '/F', '/SC', 'MINUTE', '/MO', '1', '/TN', TASK,
               '/TR', subprocess.list2cmdline([pyw if os.path.exists(pyw) else py, '-I', '-B', entry, 'report'])])
-        where = f'scheduled task "{TASK}"'
+        where, (code, why) = f'scheduled task "{TASK}"', first_run_task()
     else:
         os.makedirs(UNITS, exist_ok=True)
         _write(os.path.join(UNITS, REPORT_UNITS[0]),
@@ -171,8 +247,13 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
                '[Install]\nWantedBy=timers.target\n')
         call(['systemctl', '--user', 'daemon-reload'])
         call(['systemctl', '--user', 'enable', '--now', REPORT_UNITS[1]])
-        where = 'systemd user timer caretaker-report.timer'
-    print(f'caretaker reporter {name} installed: {where}, every minute.')
+        where, (code, why) = 'systemd user timer caretaker-report.timer', first_run_systemd()
+    if why or code:
+        sys.exit(f'caretaker-user-install: reporter {name} is scheduled ({where}) but its first scheduled run '
+                 f'FAILED: {why or f"exit {code}"}. Nothing reaches the caretaker until that is fixed (pin the key '
+                 f'there first; its log: {os.path.join(HOME, "Library", "Logs", "caretaker-report.log")} on macOS, '
+                 '`journalctl --user -u caretaker-report` on Linux); then run this again')
+    print(f'caretaker reporter {name} installed: {where}, every minute; its first scheduled run succeeded.')
 
 
 def report_uninstall():
