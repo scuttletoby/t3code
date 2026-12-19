@@ -13,6 +13,19 @@ nothing.
 
 ## After ci/v14
 
+### board-sync: a new action that keeps a Project (v2) board and the issues current on each event
+
+An issue event adds or moves its card (Status and other single-select fields from its labels); a pull request event
+adds its card and moves the issues it names; a merge closes the issues it fixes that are still open (with a comment
+naming it) and adds a line to their "Current state"; a closed item leaves the board or goes to Done. No timer: it runs
+on `issues` and on the `workflow_run` of a secret-free `pull_request` relay, and `backfill` catches a board up once.
+Off unless `.t3code/issues.json` has a `board` section. Only pull requests from the repository's own branches by
+authors with write access touch issues; an issue reopened after the merge stays open.
+
+**Upgrade**: none for existing users. To use it, add the `board` section, the two workflows of its README, and a
+`board-token` that can write the project (a user-owned project needs a classic personal token with `project` and
+`repo`, kept as an environment secret limited to the default branch).
+
 ### pr-queue and head-check: `head_check` is optional
 
 A queue config without `head_check` now parses (pr-queue, and the head check that reads the same config): without it
