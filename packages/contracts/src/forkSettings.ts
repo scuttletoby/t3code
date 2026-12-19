@@ -100,6 +100,7 @@ export * from "./forkHostTools.ts";
 export * from "./forkIssuesConfig.ts";
 export * from "./forkMcpProfileFacts.ts";
 export * from "./forkNeedsYouSteps.ts";
+export * from "./forkOwnerViews.ts";
 export * from "./forkOwnerQuestionList.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";

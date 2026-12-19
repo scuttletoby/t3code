@@ -31,6 +31,7 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { OwnerQuestionStore } from "./ownerQuestionStore.ts";
+import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import {
   answerOwnerQuestion,
   type OwnerQuestionAnswerRefusal,
@@ -131,23 +132,14 @@ const recordSent = (
     .answer(record.id, sentAnswers(record, text), at)
     .pipe(orUnreadable("an answer sent before cannot be recorded"));
 
-export const handleList = Effect.fn("fork.roleQuestions.list")(function* (
-  auth: Auth,
+/** A thread's open kept questions, or `unreadable` (never shown as "none"). */
+export const listQuestions = Effect.fn("fork.roleQuestions.listQuestions")(function* (
   store: Pick<Store, "listOpen">,
+  threadId: string,
 ) {
-  const refused = yield* authorize(auth, AuthOrchestrationReadScope);
-  if (refused !== null) return refused;
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const threadId = new URL(request.url, "http://localhost").searchParams.get("threadId")?.trim();
-  if (!threadId) return HttpServerResponse.text("Bad Request", { status: 400 });
   const open = yield* store.listOpen.pipe(orUnreadable("the open questions cannot be read"));
-  if (open === "unreadable") {
-    return HttpServerResponse.jsonUnsafe(
-      { state: "unreadable" } satisfies RoleQuestionsRead,
-      noStore,
-    );
-  }
-  const answer: RoleQuestionsRead = {
+  if (open === "unreadable") return { state: "unreadable" } satisfies RoleQuestionsRead;
+  return {
     state: "read",
     threadId: ThreadId.make(threadId),
     questions: open
@@ -159,25 +151,30 @@ export const handleList = Effect.fn("fork.roleQuestions.list")(function* (
         questions,
         askedAt,
       })),
-  };
-  return HttpServerResponse.jsonUnsafe(answer, noStore);
+  } satisfies RoleQuestionsRead;
+});
+
+export const handleList = Effect.fn("fork.roleQuestions.list")(function* (
+  auth: Auth,
+  store: Pick<Store, "listOpen">,
+) {
+  const refused = yield* authorize(auth, AuthOrchestrationReadScope);
+  if (refused !== null) return refused;
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const threadId = new URL(request.url, "http://localhost").searchParams.get("threadId")?.trim();
+  if (!threadId) return HttpServerResponse.text("Bad Request", { status: 400 });
+  return HttpServerResponse.jsonUnsafe(yield* listQuestions(store, threadId), noStore);
 });
 
 /** One answer at a time in this process, so two presses cannot each send their own message. */
-export const handleAnswer = Effect.fn("fork.roleQuestions.answer")(function* (
-  auth: Auth,
+export const answerQuestion = Effect.fn("fork.roleQuestions.answerQuestion")(function* (
   store: Pick<Store, "get" | "answer">,
   threads: Threads,
   lock: Semaphore.Semaphore,
   engine: Engine,
+  { id, answers }: RoleQuestionAnswerBody,
 ) {
-  const refused = yield* authorize(auth, AuthOrchestrationOperateScope);
-  if (refused !== null) return refused;
-  const request = yield* HttpServerRequest.HttpServerRequest;
-  const body = decodeAnswerBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
-  if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
-  const { id, answers } = body.value;
-  const state = yield* Effect.gen(function* () {
+  return yield* Effect.gen(function* () {
     const record = yield* store.get(id).pipe(orUnreadable("the question cannot be read"));
     if (record === "unreadable") return record;
     if (record === null) return REFUSED.unknown_record;
@@ -221,24 +218,32 @@ export const handleAnswer = Effect.fn("fork.roleQuestions.answer")(function* (
     if (saved === "unreadable") return saved;
     return saved.type === "answered" ? "answered" : REFUSED[saved.reason];
   }).pipe(lock.withPermits(1));
-  return reply(state);
 });
 
-export const handleDismiss = Effect.fn("fork.roleQuestions.dismiss")(function* (
+export const handleAnswer = Effect.fn("fork.roleQuestions.answer")(function* (
   auth: Auth,
-  store: Pick<Store, "get" | "answer" | "withdraw">,
+  store: Pick<Store, "get" | "answer">,
+  threads: Threads,
   lock: Semaphore.Semaphore,
   engine: Engine,
 ) {
   const refused = yield* authorize(auth, AuthOrchestrationOperateScope);
   if (refused !== null) return refused;
   const request = yield* HttpServerRequest.HttpServerRequest;
-  const body = decodeDismissBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
+  const body = decodeAnswerBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
-  const state = yield* Effect.gen(function* () {
-    const record = yield* store
-      .get(body.value.id)
-      .pipe(orUnreadable("the question cannot be read"));
+  return reply(yield* answerQuestion(store, threads, lock, engine, body.value));
+});
+
+/** A person's Dismiss; one at a time with the answers (the same lock). */
+export const dismissQuestion = Effect.fn("fork.roleQuestions.dismissQuestion")(function* (
+  store: Pick<Store, "get" | "answer" | "withdraw">,
+  lock: Semaphore.Semaphore,
+  engine: Engine,
+  id: string,
+) {
+  return yield* Effect.gen(function* () {
+    const record = yield* store.get(id).pipe(orUnreadable("the question cannot be read"));
     if (record === "unreadable") return record;
     if (record === null) return REFUSED.unknown_record;
     if (record.status !== "open") return REFUSED[record.status];
@@ -257,7 +262,20 @@ export const handleDismiss = Effect.fn("fork.roleQuestions.dismiss")(function* (
       .pipe(orUnreadable("the question cannot be dismissed"));
     return after === "unreadable" ? after : ("dismissed" as const);
   }).pipe(lock.withPermits(1));
-  return reply(state);
+});
+
+export const handleDismiss = Effect.fn("fork.roleQuestions.dismiss")(function* (
+  auth: Auth,
+  store: Pick<Store, "get" | "answer" | "withdraw">,
+  lock: Semaphore.Semaphore,
+  engine: Engine,
+) {
+  const refused = yield* authorize(auth, AuthOrchestrationOperateScope);
+  if (refused !== null) return refused;
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const body = decodeDismissBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
+  if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
+  return reply(yield* dismissQuestion(store, lock, engine, body.value.id));
 });
 
 /** In the server's routes (fork/forkLayers.ts `layerRoutes`), with the store provided there. */
@@ -271,6 +289,12 @@ export const layer = Layer.unwrap(
       events: yield* EventSink.EventSinkV2,
     };
     const lock = yield* Semaphore.make(1);
+    // The same reads and presses for fork.ownerRead / fork.ownerAct (fork issue 2269): one lock.
+    yield* OwnerViews.register({
+      roleQuestions: (threadId) => listQuestions(store, threadId),
+      roleAnswer: (body) => answerQuestion(store, threads, lock, engine, body),
+      roleDismiss: (id) => dismissQuestion(store, lock, engine, id),
+    });
     return Layer.mergeAll(
       HttpRouter.add("GET", ROLE_QUESTIONS_PATH, handleList(auth, store)),
       HttpRouter.add(

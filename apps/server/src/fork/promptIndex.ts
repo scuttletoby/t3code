@@ -44,6 +44,7 @@ import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
 import type { StepRecord } from "./needsYou/needsYouSteps.ts";
+import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import {
   type ChainThread,
   READING_CHAIN_MAX,
@@ -871,6 +872,13 @@ export const layerRoutes = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const { reader, forPeer } = yield* PromptIndexService;
+    // The same rows for fork.ownerRead (fork issue 2269).
+    yield* OwnerViews.register({
+      index: reader.read.pipe(
+        Effect.map(({ index, world }) => pageOf(index, world)),
+        Effect.catchCause(() => Effect.succeed("failed" as const)),
+      ),
+    });
     return Layer.mergeAll(
       HttpRouter.add("GET", PROMPT_INDEX_PATH, handleOwner(auth, reader)),
       HttpRouter.add("GET", PROMPT_INDEX_PEER_PATH, handlePeer(auth, forPeer)),
