@@ -286,6 +286,47 @@ class Helper(unittest.TestCase):
         self.assertLess(took, 12)
         self.assertIn("no tries or time left", p.stderr)
 
+    def test_a_killed_try_leaves_no_lock_behind(self):
+        """A try killed after its grace (137: git ignored SIGTERM) leaves .git/index.lock, which would stop the next
+        try at once ("File exists"); it goes before the next try. A lock with no kill (another git's) is never removed."""
+        for label, first, code, lock in (
+                ("killed", 'trap "" TERM; sleep 30', 0, False),
+                ("not killed", 'echo "fatal: Failed to connect to x port 443" >&2; exit 128', 128, True)):
+            with self.subTest(label):
+                tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-git-retry-lock."))
+                try:
+                    env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "GIT_CONFIG_NOSYSTEM": "1",
+                           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_RETRY_WAITS": "0 0 0", "GIT_RETRY_TRY": "1",
+                           "LC_ALL": "C"}
+                    repo = tmp / "repo"
+                    repo.mkdir()
+                    git = lambda *a: subprocess.run([REAL_GIT, "-c", "user.name=t", "-c", "user.email=t@x.invalid", *a],
+                                                    cwd=repo, env=env, check=True, capture_output=True)
+                    git("init", "-q")
+                    (repo / "f").write_text("f\n")
+                    git("add", "f")
+                    git("commit", "-qm", "a")
+                    (tmp / "bin").mkdir()
+                    (tmp / "bin/git").write_text(f"""#!/bin/bash
+[[ "$1" == checkout ]] || exec {REAL_GIT} "$@"
+n=$(( $(cat "{tmp}/tries" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{tmp}/tries"
+if (( n == 1 )); then : > .git/index.lock; {first}; fi
+exec {REAL_GIT} "$@"
+""")
+                    (tmp / "bin/git").chmod(0o755)
+                    p = subprocess.run(["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c",
+                                        f'. "{HELPER}"; git_retry checkout -q -f --detach HEAD'], cwd=repo, env=env,
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual((p.returncode, int((tmp / "tries").read_text())), (code, 2), p.stderr)
+                    self.assertEqual((repo / ".git/index.lock").exists(), lock, p.stderr)
+                    if lock:
+                        self.assertIn("index.lock': File exists", p.stderr)
+                    else:
+                        self.assertIn("(exit 137)", p.stderr)
+                        self.assertIn("removed the index.lock the killed try 1 left", p.stderr)
+                finally:
+                    shutil.rmtree(tmp)
+
     def test_stdout_passes_and_each_try_reads_the_whole_stdin_file(self):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-git-retry-stdin."))
         try:
@@ -298,17 +339,22 @@ class Helper(unittest.TestCase):
         self.assertEqual(stdins, ["a\nb\n", "a\nb\n"])
 
     def test_default_bounds_fit_every_checkout(self):
-        """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. With the 5 s kill grace, the checkout's worst case
-        stays inside a bounded checkout step and leaves at least 2 minutes of every job's timeout to its other steps."""
+        """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. With the 5 s kill grace, the checkout step's worst
+        case (its fetch and its checkout) stays inside a bounded checkout step and leaves at least 2 minutes of every job's timeout to its other steps."""
         self.assertIn('${GIT_RETRY_WAITS:-5 10 20}', FUNCTION)
         self.assertIn('${GIT_RETRY_TRY:-90}', FUNCTION)
         self.assertIn('${GIT_RETRY_TOTAL:-150}', FUNCTION)
-        worst = 150 + 5
         for path in sorted(WORKFLOWS.glob("fork-*.y*ml")):
             for job_id, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 for step in job.get("steps") or []:
-                    if "git_retry fetch" not in str(step.get("run", "")) or "GIT_RETRY_TOTAL=" in str(step["run"]):
+                    run = str(step.get("run", ""))
+                    fetch = [line for line in run.splitlines() if "git_retry fetch" in line]
+                    if not fetch or any("GIT_RETRY_TOTAL=" in line for line in fetch):
                         continue
+                    # Its fetch, then its checkout (a bare one has the default bounds): a try never runs past its
+                    # total, so each call's worst case is its total and one kill grace.
+                    worst = 150 + 5 + max([int(total or 150) + 5 for total in re.findall(
+                        r"(?:GIT_RETRY_TRY=\d+ GIT_RETRY_TOTAL=(\d+) )?git_retry checkout", run)], default=0)
                     with self.subTest(f"{path.name}/{job_id}"):
                         if "timeout-minutes" in step:
                             self.assertLess(worst, step["timeout-minutes"] * 60)
