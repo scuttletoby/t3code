@@ -62,7 +62,8 @@ function shadowHomeErrorText(error: { readonly message: string }): string {
 /**
  * The Codex settings an instance runs with, from upstream's inherited home settings. An added
  * instance gets a shadow home linked to the shared one; when linking fails (no symlinks, or a
- * shared directory it already owns) that folder runs as a private home, sign-in still apart.
+ * shared directory it already owns) that folder runs as a private home, sign-in still apart. Its
+ * shadow home keeps the files Codex wrote there for as long as the caller's scope (the instance).
  */
 export const config = Effect.fn("ForkCodexHome.config")(function* (
   inheritedHome: CodexSettings,
@@ -77,13 +78,20 @@ export const config = Effect.fn("ForkCodexHome.config")(function* (
   const shadowConfig = { ...inheritedHome, shadowHomePath };
   const shadowLayout = yield* resolveCodexHomeLayout(shadowConfig);
   const privateHome = shadowLayout.effectiveHomePath;
-  if (privateHome === undefined) return inheritedHome;
+  if (privateHome === undefined) {
+    // An overlay always has its own home; never fall back to sharing the default sign-in.
+    return yield* new ProviderDriverError({
+      driver: DRIVER_KIND,
+      instanceId,
+      detail: "Could not resolve this Codex provider's own sign-in home.",
+    });
+  }
   const usePrivateHome = <E extends { readonly message: string }>(cause: E) =>
     Effect.logWarning("Codex shared state is not linked; using a private Codex home.", {
       instanceId,
       cause: cause.message,
     }).pipe(Effect.as({ ...inheritedHome, homePath: privateHome, shadowHomePath: "" }));
-  KeptShadowHomes.keep(privateHome);
+  yield* KeptShadowHomes.keep(privateHome);
   return yield* materializeCodexShadowHome(shadowLayout, true).pipe(
     Effect.as<CodexSettings>(shadowConfig),
     Effect.catchTags({

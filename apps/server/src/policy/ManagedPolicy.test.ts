@@ -582,7 +582,7 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           ),
         ].toSorted();
         const missingSettings = manageableTopLevelKeys
-          .filter((key) => !FORK_SERVER_SETTING_KEYS.includes(key)) // Fork: forkKeys.test.ts covers these
+          .filter((key) => !FORK_SERVER_SETTING_KEYS.includes(key)) // Fork: in fixtures/fork-current.json
           .filter((key) => !(key in settings));
         assert.deepEqual(
           missingSettings,

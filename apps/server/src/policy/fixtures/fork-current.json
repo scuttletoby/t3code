@@ -1,0 +1,217 @@
+{
+  "schemaVersion": 1,
+  "organization": "Example Corp",
+  "settings": {
+    "accountOrder": {
+      "value": [],
+      "locked": true
+    },
+    "accountThreadRules": {
+      "value": {},
+      "locked": true
+    },
+    "activityProbe": {
+      "value": true,
+      "locked": true
+    },
+    "agentSlots": {
+      "value": {
+        "enabled": true,
+        "mode": "observe",
+        "maxPerMachine": 10,
+        "maxPerAccount": {},
+        "minFreeMemoryMb": 1024,
+        "reserveSeconds": 120,
+        "startGraceSeconds": 30
+      },
+      "locked": true
+    },
+    "antigravityUsageLimits": {
+      "value": true,
+      "locked": true
+    },
+    "armedSweep": {
+      "value": {
+        "mode": "off",
+        "scope": "linked",
+        "intervalSeconds": 300,
+        "stallMinutes": 30,
+        "rerunGraceMinutes": 12,
+        "maxWakesPerHead": 3,
+        "aggregateChecks": ["fork-ci-result"]
+      },
+      "locked": true
+    },
+    "assistant": {
+      "value": {
+        "enabled": true
+      },
+      "locked": true
+    },
+    "automaticUpdates": {
+      "value": false,
+      "locked": true
+    },
+    "automaticUpdatesQuietCommand": {
+      "value": "",
+      "locked": true
+    },
+    "childPullRequestWatch": {
+      "value": false,
+      "locked": true
+    },
+    "handoff": {
+      "value": {
+        "mode": "off",
+        "threads": {},
+        "source": "agent",
+        "instructions": "",
+        "sizeTokens": 150000,
+        "idleTokens": 75000,
+        "roles": "handoff"
+      },
+      "locked": true
+    },
+    "headlessUsageRefreshInterval": {
+      "value": 600000,
+      "locked": true
+    },
+    "hostTools": {
+      "value": {
+        "computers": {},
+        "projects": []
+      },
+      "locked": true
+    },
+    "hostToolsOutsideInput": {
+      "value": {},
+      "locked": true
+    },
+    "lanes": {
+      "value": {
+        "enabled": false,
+        "definitions": {}
+      },
+      "locked": true
+    },
+    "limitReportOnce": {
+      "value": false,
+      "locked": true
+    },
+    "mcpCarriedProfiles": {
+      "value": "apply",
+      "locked": true
+    },
+    "mcpProfile": {
+      "value": "all",
+      "locked": true
+    },
+    "mcpProfiles": {
+      "value": {},
+      "locked": true
+    },
+    "mcpSubagentProfile": {
+      "value": "inherit",
+      "locked": true
+    },
+    "mcpThreadProfiles": {
+      "value": {},
+      "locked": true
+    },
+    "modelPolicy": {
+      "value": {
+        "mode": "off",
+        "allow": []
+      },
+      "locked": true
+    },
+    "placement": {
+      "value": {
+        "mode": "off",
+        "labels": [],
+        "factsCommand": "",
+        "never": [],
+        "weights": {}
+      },
+      "locked": true
+    },
+    "placementNeeds": {
+      "value": [],
+      "locked": true
+    },
+    "playtest": {
+      "value": {
+        "enabled": false,
+        "push": [],
+        "renewMinutes": 10,
+        "idleMinutes": 90,
+        "maxHours": 6
+      },
+      "locked": true
+    },
+    "reviewRules": {
+      "value": {
+        "preset": "recommended"
+      },
+      "locked": true
+    },
+    "roleQuestionsWait": {
+      "value": true,
+      "locked": true
+    },
+    "stopFinishedChildren": {
+      "value": {
+        "enabled": false,
+        "graceSeconds": 60
+      },
+      "locked": true
+    },
+    "threadRoles": {
+      "value": {
+        "assistant": null,
+        "orchestrators": {}
+      },
+      "locked": true
+    },
+    "usagePacing": {
+      "value": {},
+      "locked": true
+    },
+    "usagePacingExempt": {
+      "value": {
+        "lenses": false,
+        "issueLabels": []
+      },
+      "locked": true
+    },
+    "usagePacingGate": {
+      "value": "advise",
+      "locked": true
+    },
+    "usagePacingLowerEffort": {
+      "value": {},
+      "locked": true
+    },
+    "waitChecks": {
+      "value": {},
+      "locked": true
+    },
+    "waitFor": {
+      "value": {
+        "enabled": true,
+        "defaultTimeoutHours": 24,
+        "maxTimeoutHours": 168,
+        "maxPerThread": 20,
+        "fileSweepSeconds": 5,
+        "unitSweepSeconds": 15,
+        "prSweepSeconds": 120,
+        "noChecksGraceSeconds": 900,
+        "errorGraceSeconds": 900,
+        "maxErrorWakesPerSweep": 3,
+        "keepEndedHours": 24,
+        "stoppedHandOverHours": 24
+      },
+      "locked": true
+    }
+  }
+}
