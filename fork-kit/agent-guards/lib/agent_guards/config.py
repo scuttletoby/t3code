@@ -37,6 +37,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
                        "issueDuplicates": ["owner/name"], "directMergeRepos": ["owner/name"],
+                       "issueCheckedRepos": [{"repo": "owner/name", "use": "proj issue new"}],
                        "sharedUnits": ["ci.slice", "heavy.slice", "*runner*", "*merge-queue*"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
@@ -171,6 +172,18 @@ def _issue_labels(value):
     return None
 
 
+def _issue_checked(value):
+    """ruleGuard.issueCheckedRepos (issueFiling): [{"repo": "owner/name", "use": "the checked command"}]."""
+    for v in value:
+        if not isinstance(v, dict) or set(v) != {'repo', 'use'}:
+            return f'every entry must be {{"repo": "owner/name", "use": "the command that files it"}}, not {v!r}'
+        if _exact_repos([v['repo']]):
+            return _exact_repos([v['repo']])
+        if not isinstance(v['use'], str) or not v['use'].strip() or '`' in v['use'] or '\n' in v['use']:
+            return f'"use" must be the one-line command that files an issue there (no backticks), not {v["use"]!r}'
+    return None
+
+
 def _words(value):
     for v in value:
         if not isinstance(v, str) or not COMMAND_RE.match(v):
@@ -186,7 +199,7 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
 
 
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates', 'unitFreeze')   # rule-guard's patterns (ruleGuard.off)
+         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling')   # rule-guard's patterns (ruleGuard.off)
 # rule-guard's sharedUnits (unitFreeze, 12-19): systemd units and slices no agent may freeze or stop in place, as globs
 # over unit names: the CI runners, heavy and the merge queues every agent's work runs in. A machine lists its own
 SHARED_UNITS = ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*']
@@ -418,6 +431,7 @@ SPEC = {
         'issueLabels': (dict, {}, _issue_labels),
         'issueDuplicates': (list, [], _exact_repos),
         'directMergeRepos': (list, [], _exact_repos),
+        'issueCheckedRepos': (list, [], _issue_checked),
         'sharedUnits': (list, SHARED_UNITS, _units),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
         'testJobs': (bool, False, None),

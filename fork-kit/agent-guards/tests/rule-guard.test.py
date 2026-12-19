@@ -1607,6 +1607,72 @@ class IssueDuplicates(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, '.cache')))
 
 
+class IssueFiling(unittest.TestCase):
+    """issueFiling (12-19): a repo of ruleGuard.issueCheckedRepos takes new issues only through its checked command."""
+    USE = 'proj issue new'
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='rule-guard-filing-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        kept = {k: v for k, v in os.environ.items() if k != 'GH_REPO'}
+        env = mock.patch.dict(os.environ, kept, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.clone = os.path.join(self.tmp, 'clone')
+        subprocess.run(['git', 'init', '-q', self.clone], check=True)
+        subprocess.run(['git', '-C', self.clone, 'remote', 'add', 'origin', f'git@github.com:{FORK}.git'], check=True)
+        self.machine = fx.machine_file(self.tmp, {'ruleGuard': {'issueCheckedRepos': [{'repo': FORK, 'use': self.USE}]}})
+        self.g = fx.load_hook('rule-guard', self.machine)
+
+    def tool(self, given, via=None):
+        with mock.patch.object(fx, 'VIA', via):
+            return fx.run_hook('rule-guard', {'hook_event_name': 'PreToolUse', 'tool_name': 'mcp__t3-code__create_issue',
+                                              'cwd': self.clone, 'tool_input': {'title': 't', 'body': 'b', **given}},
+                               self.machine)
+
+    def test_a_raw_create_on_a_listed_repo_is_refused_with_the_checked_command(self):
+        self.assertIsNone(self.g.SETTINGS_PROBLEM)
+        for cmd in (f"gh issue create -R {FORK} -t x -b y", f"gh -R {FORK.upper()} issue new --title x --body y",
+                    f"GH_REPO={FORK} gh issue create -t x -b y", "gh issue create -t x -b y",   # the clone's repo
+                    f"gh api repos/{FORK}/issues -f title=x", f"gh api -X POST /repos/{FORK}/issues --input b.json",
+                    "gh api 'repos/{owner}/{repo}/issues' -f title=x"):
+            with self.subTest(cmd=cmd):
+                self.assertIn(f'file it with `{self.USE}` (overlap check + relation line)',
+                              self.g.decide(cmd, self.clone) or '')
+        for given in ({'scope': FORK}, {}, {'owner': 'example-fork', 'repo': 'repo'}):
+            for via in (None, 'fast'):
+                with self.subTest(given=given, via=via):
+                    r = self.tool(given, via)
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn(f'`{self.USE}`', r.stderr)
+
+    def test_the_checked_command_and_reads_pass(self):
+        for cmd in (f'{self.USE} --title x --body y', f'gh issue list -R {FORK}', f'gh api repos/{FORK}/issues',
+                    f'gh issue create --help -R {FORK}', f'gh issue comment 3 -R {FORK} -b x'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.clone))
+
+    def test_a_create_on_an_unlisted_repo_passes(self):
+        for cmd in ('gh issue create -R o/r -t x -b y', 'gh api repos/o/r/issues -f title=x',
+                    f'GH_REPO=$R gh issue create -t x -b y'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.clone))
+        for given in ({'scope': 'o/r'}, {'projectId': 'p'}):
+            self.assertEqual(self.tool(given).returncode, 0, given)
+
+    def test_no_list_an_old_one_and_off_change_nothing(self):
+        """State question: an empty or missing list, or the rule turned off, refuses nothing; a broken one says so."""
+        for part, problem in (({}, False), ({'issueCheckedRepos': []}, False),
+                              ({'issueCheckedRepos': [{'repo': FORK, 'use': self.USE}], 'off': ['issueFiling']}, False),
+                              ({'issueCheckedRepos': [FORK]}, True), ({'issueCheckedRepos': [{'repo': FORK}]}, True)):
+            with self.subTest(part=part):
+                g = fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
+                self.assertEqual(bool(g.SETTINGS_PROBLEM), problem)
+                self.assertIsNone(g.decide(f'gh issue create -R {FORK} -t x -b y', self.clone))
+                self.assertIsNone(g.decide_create('mcp__t3-code__create_issue', {'title': 't', 'scope': FORK}))
+
+
 class Hook(unittest.TestCase):
     """The hook as Claude Code runs it: exit 2 and the reason on stderr refuses; 0 and nothing passes."""
 

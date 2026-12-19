@@ -117,6 +117,14 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             a suffix is a .service (as systemctl reads it), a slice counts for the slices it sits in (`ci-x.slice` is
             in `ci.slice`), and a variable or a glob as the unit is refused (it may name one). Also in text that runs
             on another machine. `systemctl thaw`, `status`, a plain `kill` and `echo 0` (a thaw) pass.
+  issueFiling (12-19: issues stay current at their events) only for the repos in ruleGuard.issueCheckedRepos
+            ([{"repo": "owner/name", "use": "proj issue new"}]; none by default): a new issue filed past the repo's
+            checked path (its `use` command checks for overlap and writes the relation line): `gh issue create|new`
+            whose repo is one (`-R|--repo`, GH_REPO, else the repo gh picks from the clone, as for upstream), `gh api`
+            POST to `repos/OWNER/REPO/issues` (also `{owner}/{repo}`), and an MCP `create_issue` tool call (T3's
+            `scope`, else the clone's repo; a GitHub server's `owner` + `repo`). The checked command runs gh in its own
+            process, which this hook never sees, so it passes. What it cannot tell passes (a repo in a variable, a
+            GH_REPO an export may or may not set, a T3 `projectId` alone), and so does `--help`.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -130,7 +138,7 @@ marker itself, which is what ciSkip reads).
 
 Not covered (a mistake guard, not a wall): a command built at run time or kept in a variable, a script file, a
 heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they are no
-shell text; issueDuplicates reads `create_issue`), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as
+shell text; issueDuplicates and issueFiling read `create_issue`), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as
 the next word after the row's words (`vp test --shard 1/4` reads `1/4` as a filter and passes), a message given by
 `-C|-c COMMIT`, a `gh api graphql` mutation for upstream (it names a node id, not a repo), a message file written by
 another program (cp, a script) or a `cat` of a file into the message across a pipe of more than one step, xargs
@@ -148,7 +156,8 @@ a `$(..)` in the path (a command's output) and `find -delete`; for secretRead, a
 read ..; done < .env`), a symlink to one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in`
 and an interpreter that opens it; for unitFreeze, `kill -STOP PID` / `pkill -STOP` of a runner's processes (no unit
 is named), a unit that sits in a shared slice by its own name (list it), `systemctl stop`, `set-property`, units
-piped in through xargs, and a relative cgroup.freeze path after a `cd` it cannot follow.
+piped in through xargs, and a relative cgroup.freeze path after a `cd` it cannot follow; for issueFiling, a GraphQL
+`createIssue` (it names a node id, not a repo), `gh issue transfer` and curl to the issues API.
 
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
@@ -159,7 +168,7 @@ import fnmatch, json, os, re, shlex, shutil, signal, subprocess, sys
 
 NAME = 'rule-guard'
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates', 'unitFreeze')
+         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -176,7 +185,7 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'run', '-r', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
-    'issueLabels': {}, 'issueDuplicates': [], 'directMergeRepos': [],
+    'issueLabels': {}, 'issueDuplicates': [], 'directMergeRepos': [], 'issueCheckedRepos': [],
     'sharedUnits': ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*'],
     'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
@@ -2135,6 +2144,68 @@ def duplicate_reason(repo, title, body):
     return None
 
 
+# issueFiling: the REST call that opens an issue (POST), and the MCP tools that do
+ISSUE_API = re.compile(r'(?:https://api\.github\.com)?/?repos/([^/]+)/([^/?#]+)/issues/?(?:[?#]|$)')
+CREATE_TOOL = re.compile(r'^mcp__.+__create_issue$')
+
+
+def checked_use(repo):
+    """(owner/name, the `use` command) of the ruleGuard.issueCheckedRepos row for `repo` (any case), or None."""
+    repo = repo_of(repo) if isinstance(repo, str) else None
+    for row in (SETTINGS.get('issueCheckedRepos') or ()) if repo else ():   # .get: the kit's lib may be an older one
+        if row['repo'].lower() == repo.lower():
+            return row['repo'], row['use']
+    return None
+
+
+def filing_text(hit):
+    repo, use = hit
+    return (f'Refused by {NAME}: {repo} takes new issues only through its checked path (ruleGuard.issueCheckedRepos): '
+            f'file it with `{use}` (overlap check + relation line). That command runs gh itself and passes this guard.')
+
+
+def issue_filing_reason(ws, k, cmd):
+    """`gh issue create|new` or `gh api` POST to repos/O/R/issues at ws[k] (in the order gh reads it) for a repo of
+    ruleGuard.issueCheckedRepos: the refusal, else None. What it cannot tell passes."""
+    args, env_repo = ws[k + 1:], gh_env_repo(ws, k, cmd.env)
+    if args[:1] == ['issue'] and args[1:2] in (['create'], ['new']):
+        flags = gh_flags(args[2:], f'issue.{args[1]}')
+        if any(f in ('--help', '-h') for f, _ in flags):
+            return None
+        named = [v for f, v in flags if f in ('-R', '--repo')]
+        repo = named[-1] if named else env_repo
+    elif args[:1] == ['api']:
+        method, endpoint = gh_api_call(args)
+        m = ISSUE_API.match(endpoint or '')
+        if method != 'POST' or not m:
+            return None
+        repo = f'{m.group(1)}/{m.group(2)}'
+        if repo == '{owner}/{repo}':   # gh fills them in from GH_REPO or the clone
+            repo = env_repo
+    else:
+        return None
+    if repo is UNSURE:
+        return None
+    if repo is None and not cmd.unknown and not cmd.remote:
+        repo = gh_default(cmd.cwd)
+    hit = checked_use(repo)
+    return filing_text(hit) if hit else None
+
+
+def create_filing_reason(tool_input, cwd):
+    """issueFiling for an MCP `create_issue` call: T3's own tool files into `scope`, else into the thread's project
+    (the clone's repo; a `projectId` alone names a project only T3 knows); a GitHub server's takes `owner` + `repo`."""
+    owner, name = tool_input.get('owner'), tool_input.get('repo')
+    if isinstance(owner, str) and isinstance(name, str):
+        repo = f'{owner}/{name}'
+    else:
+        repo = tool_input.get('scope')
+        if repo is None and tool_input.get('projectId') is None:
+            repo = gh_default(cwd)
+    hit = checked_use(repo)
+    return filing_text(hit) if hit else None
+
+
 def issue_duplicates_reason(ws, raws, k, cmd, ctx):
     """`gh issue create|new` at ws[k] (in the order gh reads it): duplicate_reason of the issue it makes."""
     if ws[k + 1:k + 2] != ['issue'] or ws[k + 2:k + 3] not in (['create'], ['new']) or cmd.remote:
@@ -2696,8 +2767,15 @@ def unit_freeze_reason(cmd, ws, k):
 
 
 def decide_create(tool, tool_input, cwd=None):
-    """The refusal reason for a call of T3's `create_issue` tool (#1769), or None. It files into `scope`, else into the
-    thread's project: the repo gh would pick too. A `projectId` alone names a project only T3 knows."""
+    """The refusal reason for a call of an MCP `create_issue` tool (issueFiling) or T3's own (#1769), or None. T3's
+    files into `scope`, else into the thread's project: the repo gh would pick too. A `projectId` alone names a project
+    only T3 knows."""
+    if (isinstance(tool_input, dict) and 'issueFiling' not in OFF and SETTINGS.get('issueCheckedRepos')
+            and CREATE_TOOL.match(tool)):
+        _CONFIG.clear()
+        why = create_filing_reason(tool_input, cwd)
+        if why:
+            return why
     if 'issueDuplicates' in OFF or not SETTINGS['issueDuplicates'] or not isinstance(tool_input, dict):
         return None
     from agent_guards import issuedup
@@ -2757,6 +2835,10 @@ def reasons(cmd, ctx, depth=0):
             hit = ctx.run(gh_upstream, ws, k, gh_env_repo(ws, k, cmd.env), cmd.cwd, cmd.unknown)
             if hit:
                 return fix_upstream(hit)
+        if 'issueFiling' not in OFF and SETTINGS.get('issueCheckedRepos'):
+            why = ctx.run(issue_filing_reason, ws, k, cmd)
+            if why:
+                return why
         if 'issueLabels' not in OFF and SETTINGS['issueLabels'] and not any(base(w) == 'xargs' for w in ws[:k]):
             why = ctx.run(issue_labels_reason, ws[k + 1:], gh_env_repo(ws, k, cmd.env))
             if why:
