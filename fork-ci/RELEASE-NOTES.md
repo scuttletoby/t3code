@@ -118,6 +118,17 @@ and workflow file): after the move, give each a new merge commit (push, update t
 pull request). The check fetches the tip when its checkout lacks it, with the checkout's credentials, as it already
 fetches the read commit (README, Usage).
 
+### test-select: a push picks from the pushed range
+
+A `push` run no longer runs every test: it picks the tests the pushed range (the event's `before` .. HEAD) can reach,
+as a pull request picks from its merge base. A push to a tag, a new branch (`before` all zeros), a missing `before` and a force push
+(`before` not on HEAD's first-parent line, fetched first when the checkout lacks it) still run every test, and so does
+every event other than `pull_request` and `push`. A push run that went red or was cancelled is not tested again by the
+next push (nor one GitHub never ran: `[skip ci]`, a `paths` filter, a run cancelled by `concurrency`).
+
+**Upgrade**: keep `fetch-depth: 0` on the checkout. A caller that relied on push runs for its full run runs every
+test on a `schedule` (or another event) instead.
+
 ### test-select and test-select/trace: `include`, a config split into fragment files; duplicate entries refused (#2068)
 
 The config may name JSON fragment files in the optional `include` (a list of repository globs, for example
