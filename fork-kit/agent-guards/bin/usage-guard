@@ -2,7 +2,7 @@
 """usage-guard: PreToolUse hook. Refuses starting a child agent (delegate_task, t3_thread_launch,
 create_threads) if the target Claude or Codex account cannot start, and, in usage reserve mode (common/usage_reserve.py:
 a configured account's weekly window at or above its reserve line), every child start that is not important,
-the native Agent tool included.
+the native Agent tool included, unless it runs in a project the reserve exempts (reserve.exemptProjects).
 Config: ~/.config/usage-guard/config.json (account map, threshold, reserve). Exit 2 = refuse."""
 import datetime
 import json
@@ -81,6 +81,10 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None):
     decided = []
     for inp in targets:
         inp = inp if isinstance(inp, dict) else {}
+        project = exempt_project(r, ev, tool, inp)
+        if project:
+            decided.append((inp, usage_reserve.EXEMPT, f"project {project}"))
+            continue
         shape = (usage_reserve.read_only_agent(r, inp.get("subagent_type")) if native
                  else usage_reserve.read_only_start(inp))
         decided.append((inp, *usage_reserve.declared(r, usage_reserve.strings(inp), shape)))
@@ -93,6 +97,20 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None):
     for _, kind, reason in decided:
         if not kind:
             refuse(usage_reserve.refusal(st, r, reason))
+
+
+def exempt_project(r, ev, tool, inp):
+    """The exempt project a start runs in, else None. A new top-level thread that names its T3 project
+    (t3_thread_launch projectId) is in that project, a scratch one in none; every other start (a child, native or
+    delegate_task, or create_threads, which inherit) is in the caller's: the folder its session began in
+    (CLAUDE_PROJECT_DIR, which a later cd does not change), else the hook input's cwd."""
+    if tool.endswith("t3_thread_launch"):
+        if inp.get("scratch"):
+            return None
+        if inp.get("projectId"):
+            return usage_reserve.exempt(r, project_id=inp.get("projectId"))
+    here = os.environ.get("CLAUDE_PROJECT_DIR") or ev.get("cwd")
+    return usage_reserve.exempt(r, directory=here)
 
 
 def target_of(inp):
