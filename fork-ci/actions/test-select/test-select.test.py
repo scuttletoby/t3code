@@ -1171,7 +1171,7 @@ class Push(Repo):
         for before, why in ((missing, 'is not a commit here'), (gone, 'not on the first-parent line')):
             with self.subTest(before):
                 r = subprocess.run(['bash', '-c', fetch_step()], cwd=self.d, capture_output=True, text=True,
-                                   env={**os.environ, **ENV, 'BEFORE': before})
+                                   env={**os.environ, **ENV, 'BEFORE': before, 'GITHUB_ACTION_PATH': HERE})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual('could not fetch' in r.stdout, before == missing, r.stdout + r.stderr)
                 everything, chosen, out = self.select(event='push', before=before)
@@ -1367,15 +1367,18 @@ class IncludeFragments(Repo):
 
 
 class Action(CleanEnv):
-    """action.yml runs only this folder's script (the caller's pinned SHA), never a file from the checkout."""
+    """action.yml runs only files of the caller's pinned SHA (this folder's script, git-clean's, the git_retry helper),
+    never a file from the checkout."""
     text = open(ACTION).read()
 
     def test_runs_only_its_own_script(self):
         runs = re.findall(r'^\s*run: (.*)$', self.text, re.M)
         self.assertEqual(runs, ['exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require',   # the git-clean check of this pinned SHA
-                                '|',   # a push's before commit fetched (git only, no file of the checkout)
+                                '|',   # a push's before commit fetched (git through this SHA's git_retry, no file of the checkout)
                                 'python3 -I "$GITHUB_ACTION_PATH/test_select.py" --config "$CONFIG" --event "$EVENT"'])
-        self.assertNotRegex(fetch_step(), r'\$GITHUB_WORKSPACE|\./|\bsource\b|(^|\s)\. ')
+        helper = '. "$GITHUB_ACTION_PATH/../../../.github/scripts/fork-git-retry.sh"\n'
+        self.assertEqual(fetch_step().count(helper), 1)
+        self.assertNotRegex(fetch_step().replace(helper, ''), r'\$GITHUB_WORKSPACE|\./|\bsource\b|(^|\s)\. ')
         self.assertNotIn('uses:', self.text)
         self.assertIn('using: composite', self.text)
 
