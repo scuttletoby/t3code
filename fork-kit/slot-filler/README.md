@@ -132,6 +132,15 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+- `head` (optional, with `pr`): the full 40-character sha of the PR's head the item was made for (the caretaker's
+  and catch-up-rebase's writers set it). Right before such an item starts, the filler reads its PR again: one
+  GraphQL call through `gh` (so the gh cache) reads the PRs of every such item waiting to start, at most 50 per call.
+  A merged or closed PR, or a head that moved since, drops the item to `cancelled/` marked `{"by": "slot-filler"}`
+  with one log line ("not starting `<id>`: PR #7 head moved from ...; dropped at pick time"): its run could only be
+  wasted, and whoever made it makes a new one for a new head. A writer whose PR another live agent works on (a live
+  started item naming it, or a live child whose title names it: the rule that holds back a fix-red writer) waits
+  instead, and so does one whose PR cannot be read. A failed batch read is logged once and each PR is read alone.
+  An item with `head` but no `pr`, or a short sha, is refused when it is read.
 - `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs`, `readyWhen` and
   `waitsFor` PRs).
   Default: the config's `repo`, so an item without it behaves exactly as before. Every PR read of the item asks
