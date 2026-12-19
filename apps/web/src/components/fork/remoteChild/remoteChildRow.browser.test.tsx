@@ -34,6 +34,9 @@ vi.mock(import("../lineagePins/ForkLineagePins"), async (original) => ({
 vi.mock(import("../../../state/entities"), () => ({
   useReopenedRemoteTasks: () => new Set(),
   useQuietThreadShell: (() => null) as never,
+  // Upstream's rows read one field of the shell through a selector; the shell is absent here too.
+  useQuietThreadShellSelector: ((_ref: unknown, select: (shell: null) => unknown) =>
+    select(null)) as never,
   useQuietThreadProjection: ((ref: unknown) =>
     ref === null ? null : { projection: state.projection }) as never,
   useThreadRelationshipShells: (() =>
@@ -52,6 +55,8 @@ vi.mock(import("../../../state/environments"), () => ({
       : { label: "Linked machine", entry: { enabled: true }, connection: { phase } };
   }) as never,
   useEnvironmentProviders: (() => state.providers) as never,
+  // ThreadRelationshipsControl reads providers through this one since upstream's checkedAt change
+  useEnvironmentProvidersIgnoringCheckedAt: (() => state.providers) as never,
 }));
 vi.mock(import("../../../state/peerLinks"), () => ({
   peerLinkEnvironment: { readThread: {} } as never,
