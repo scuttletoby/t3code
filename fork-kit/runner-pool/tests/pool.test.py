@@ -219,5 +219,22 @@ class Delete(unittest.TestCase):
             self.assertEqual(read(os.path.join(keep, 'f')), 'x')
 
 
+class Lock(unittest.TestCase):
+    def test_one_verb_per_slot_never_waits(self):
+        """A second verb on a busy slot is refused at once (a waiting wipe would deadlock a lease's); others go on."""
+        run_, root_dir = pool.RUN, pool.root_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            pool.RUN, pool.root_dir = tmp, lambda path, mode: os.makedirs(path, mode, exist_ok=True)
+            try:
+                fd = pool.slot_lock('rp-1')
+                with self.assertRaisesRegex(pool.PoolError, 'busy'):
+                    pool.slot_lock('rp-1')
+                os.close(pool.slot_lock('rp-2'))
+                os.close(fd)
+                os.close(pool.slot_lock('rp-1'))
+            finally:
+                pool.RUN, pool.root_dir = run_, root_dir
+
+
 if __name__ == '__main__':
     unittest.main()
