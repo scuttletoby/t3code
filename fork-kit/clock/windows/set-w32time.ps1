@@ -74,11 +74,18 @@ try {
   Invoke-Checked 'w32tm' @('/config', "/manualpeerlist:$peerList", '/syncfromflags:manual', '/update') | Out-Null
   Write-Output "w32time: peers $peerList (manual)"
   Invoke-Checked 'w32tm' @('/config', '/update') | Out-Null
-  Invoke-Checked 'w32tm' @('/resync', '/force') | Out-Null
-  Write-Output 'w32time: resynced'
 } catch {
   [Console]::Error.WriteLine("set-w32time: $($_.Exception.Message) (each step is safe to run again)")
   exit 1
+}
+
+# The settings are in: a resync that fails now (no network yet, a peer not answering) is a report line, and
+# w32time syncs by itself at its next poll
+try {
+  Invoke-Checked 'w32tm' @('/resync', '/force') | Out-Null
+  Write-Output 'w32time: resynced'
+} catch {
+  Write-Output "w32time: no resync now ($($_.Exception.Message)); it syncs at its next poll"
 }
 
 # What it shows now: a report only, never a reason to fail after the settings are in

@@ -2,6 +2,8 @@
 (exit code, stdout); tests pass their own."""
 import subprocess
 
+from . import chrony
+
 # (name, units): chrony's unit is chrony.service on Debian and Ubuntu (alias chronyd.service), chronyd.service
 # elsewhere
 DAEMONS = (('systemd-timesyncd', ('systemd-timesyncd.service',)), ('chrony', ('chrony.service', 'chronyd.service')),
@@ -48,7 +50,25 @@ def chrony_state(run):
     return leap, selected, network
 
 
-def check(role, platform, run=run):
+def read_cmdline(pid):
+    """A process's arguments ([] when it is gone or unreadable)."""
+    try:
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            return [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
+    except OSError:
+        return []
+
+
+def chronyd_args(run, read):
+    """The running chronyd's arguments, from its unit's main process ([] when none)."""
+    for unit in dict(DAEMONS)['chrony']:
+        code, out = run(['systemctl', 'show', '-p', 'MainPID', '--value', unit])
+        if code == 0 and out.strip().isdigit() and int(out.strip()) > 0:
+            return read(int(out.strip()))
+    return []
+
+
+def check(role, platform, run=run, read=read_cmdline):
     """(what this check saw, [(reason, text)]) for the role on this platform. The reason is a fixed id, so a
     problem whose text changes (a pool's addresses) stays one episode."""
     if not platform.startswith('linux'):
@@ -67,6 +87,9 @@ def check(role, platform, run=run):
         if 'chrony' not in daemons:
             return 'owner: chrony not running', problems + [('chrony-stopped',
                                                              'chrony is not running (run clock-install again)')]
+        if not chrony.runs_kit_settings(chronyd_args(run, read)):
+            problems.append(('chrony-args', f'chronyd does not run with -f {chrony.CONF} (or runs with -x, leaving '
+                                            'the clock alone): run clock-install again'))
         leap, selected, network = chrony_state(run)
         if leap != 'Normal':
             problems.append(('chrony-unsynced', f'chrony is not synchronised (leap status {leap or "unreadable"})'))

@@ -131,6 +131,26 @@ class Install(fx.FakeHost):
         self.assertEqual(self.sys.masked, {'ntp.service'})
         self.assertIn('systemd-timesyncd.service', self.sys.active)
 
+    def test_the_first_layout_is_undone_and_chrony_conf_is_the_packages_again(self):
+        marked = ''.join(chrony.LEGACY_MARK + line if line.startswith(('pool', 'sourcedir', 'makestep')) else line
+                         for line in CHRONY_CONF.splitlines(True))          # what #2166's owner left behind
+        with open(self.path(chrony.MAIN), 'w') as f:
+            f.write(marked)
+        os.chmod(self.path(chrony.MAIN), 0o640)
+        with open(self.path(chrony.LEGACY_CONF), 'w') as f:
+            f.write(chrony.HEADER + '\nrefclock PHC /dev/ptp_hyperv poll 3\n')
+        self.role('owner')
+        self.assertEqual(self.install()[0], 0)
+        self.assertFalse(os.path.exists(self.path(chrony.LEGACY_CONF)))
+        with open(self.path(chrony.MAIN), 'rb') as f:
+            self.assertEqual(f.read(), CHRONY_CONF.encode())
+        self.assertEqual(os.stat(self.path(chrony.MAIN)).st_mode & 0o777, 0o640)
+        self.assertIn('systemctl restart chrony.service', self.sys.log)
+        self.role('system')
+        self.assertEqual(self.install()[0], 0)
+        with open(self.path(chrony.MAIN), 'rb') as f:
+            self.assertEqual(f.read(), CHRONY_CONF.encode())
+
     def test_a_run_stopped_after_the_settings_still_restarts_chrony_on_the_next(self):
         self.role('owner')
         self.sys.fail.add('mask')                           # after both files are written, before the restart

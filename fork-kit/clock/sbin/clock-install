@@ -15,7 +15,7 @@ writes and starts fork-clock-check.timer, a check every 10 minutes as root. The 
 /etc/fork-clock/config.json, so a run without either option keeps it. It prints what it changed. Safe to run again,
 and to stop at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
 """
-import os, subprocess, sys
+import os, stat, subprocess, sys
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path[:0] = [os.path.join(_kit, 'lib'), _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
@@ -150,8 +150,22 @@ class ClockInstaller(kit_install.Installer):
         elif self.restart_owed():
             os.unlink(self.p(PENDING))
 
+    def forget_first_layout(self):
+        """The kit's first layout (#2166) undone: its conf.d file, and its marks in the packaged chrony.conf, which
+        then is byte for byte the package's again (its mode kept). A restart is owed until chrony runs without it."""
+        if self.ours_file(chrony.LEGACY_CONF):
+            self.owe_restart(True)
+            os.unlink(self.p(chrony.LEGACY_CONF))
+            self.say(f'removed {chrony.LEGACY_CONF} (an earlier layout of this kit)')
+        text = self.read_text(chrony.MAIN)
+        if text and any(line.startswith(chrony.LEGACY_MARK) for line in text.splitlines()):
+            self.owe_restart(True)
+            self.write_file(chrony.MAIN, chrony.unmark(text), mode=stat.S_IMODE(os.stat(self.p(chrony.MAIN)).st_mode))
+            self.say(f'restored {chrony.MAIN} as the package has it (an earlier layout of this kit)')
+
     def unconfigure_chrony(self, unit):
         """This kit's chrony files gone (the packaged settings apply again)."""
+        self.forget_first_layout()
         paths = [p for p in (chrony.CONF, self.drop_in_path(unit)) if self.ours_file(p)]
         if paths:
             self.owe_restart(True)
@@ -172,6 +186,7 @@ class ClockInstaller(kit_install.Installer):
             self.must('apt-get', 'install', '-y', '--no-install-recommends', 'chrony')
             self.say('installed chrony (apt removes systemd-timesyncd with it)')
             unit = self.chrony_unit()
+        self.forget_first_layout()
         self.give_back(keep=[u for u in self.masked() if u != unit])     # an earlier follower masked chrony
         files = {chrony.CONF: chrony.render(), self.drop_in_path(unit): chrony.drop_in()}
         if any(self.read_text(path) != text for path, text in files.items()):

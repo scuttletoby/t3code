@@ -9,7 +9,7 @@ import json, os, shutil, sys, tempfile, unittest
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(KIT, 'lib'), os.path.join(os.path.dirname(KIT), 'common')]
 import machine_file  # noqa: E402
-from clock import cli, judge, roles, settings, sntp  # noqa: E402
+from clock import chrony, cli, judge, roles, settings, sntp  # noqa: E402
 
 
 class Settings(unittest.TestCase):
@@ -72,12 +72,18 @@ def roles_run(active=(), tracking='', sources='', synced='yes'):
     def run(argv):
         if argv[:2] == ['systemctl', 'is-active']:
             return (0, 'active\n') if argv[2] in active else (3, 'inactive\n')
+        if argv[:2] == ['systemctl', 'show']:
+            return (0, '4242\n') if argv[-1] in active else (0, '0\n')
         if argv[:3] == ['chronyc', '-n', 'tracking']:
             return 0, tracking
         if argv[:3] == ['chronyc', '-n', 'sources']:
             return 0, sources
         return 0, synced + '\n'
     return run
+
+
+def kit_args(pid):
+    return ['/usr/sbin/chronyd', '-F', '1', '-f', chrony.CONF] if pid == 4242 else []
 
 
 SOURCES = ('MS Name/IP address         Stratum Poll Reach LastRx Last sample\n' + '=' * 79 + '\n'
@@ -90,16 +96,20 @@ class Roles(unittest.TestCase):
         self.assertIn('systemd-timesyncd runs', roles.check('follower', 'linux',
                                                             roles_run({'systemd-timesyncd.service'}))[1][0][1])
         good = roles_run({'chrony.service'}, 'Leap status     : Normal\n', SOURCES)
-        self.assertEqual(roles.check('owner', 'linux', good)[1], [])
+        self.assertEqual(roles.check('owner', 'linux', good, kit_args)[1], [])
+        for args in (['/usr/sbin/chronyd', '-F', '1', '-x', '-f', chrony.CONF], ['/usr/sbin/chronyd', '-F', '1']):
+            self.assertEqual([k for k, _ in roles.check('owner', 'linux', good, lambda pid: args)[1]],
+                             ['chrony-args'])                 # -x leaves the clock alone; no -f: the pool settings
         two = roles_run({'chrony.service', 'systemd-timesyncd.service'}, 'Leap status     : Not synchronised\n',
                         SOURCES.replace('#*', '#?') + '^* 162.159.200.1   3   6  377  20  +1ms[+1ms] +/- 10ms\n')
-        self.assertEqual(len(roles.check('owner', 'linux', two)[1]), 4)   # two owners, unsynced, no PHC, network
+        # two owners, unsynced, no PHC, network
+        self.assertEqual(len(roles.check('owner', 'linux', two, kit_args)[1]), 4)
         keys = set()
         for ip in ('162.159.200.1', '185.125.190.56'):     # a pool's addresses change: still the same episode
             net = roles_run({'chrony.service'}, 'Leap status     : Normal\n',
                             SOURCES + f'^+ {ip}   3   6  377  20  +1ms[+1ms] +/- 10ms\n')
             keys.add(judge.episode(judge.step(judge.new_state(), 'ok', 0.0, 1.0, 3,
-                                              roles.check('owner', 'linux', net)[1])[1]))
+                                              roles.check('owner', 'linux', net, kit_args)[1])[1]))
         self.assertEqual(keys, {'role:chrony-network'})
         self.assertEqual(roles.check('system', 'linux', roles_run(synced='no'))[1][0][0], 'unsynced')
         self.assertEqual(roles.check('system', 'darwin', roles_run(synced='no'))[1], [])

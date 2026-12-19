@@ -47,6 +47,15 @@ chrony`; apt removes systemd-timesyncd with it, and the kit masks timesyncd too)
 to `/etc/chrony/fork-clock.conf` and a drop-in `/etc/systemd/system/chrony.service.d/fork-clock.conf` that starts
 chronyd with `-f` on that file, with `Restart=on-failure` every 5 s. The packaged `/etc/chrony/chrony.conf` (its
 pool sources) is never read and never edited, so package updates, unattended ones too, go through untouched.
+The drop-in skips the package's start script on purpose: WSL2 counts as a container there, so Ubuntu's
+`chronyd-starter.sh` would add `-x` and chronyd would never set the clock. The owner check reads the running
+chronyd's command line and reports one without `-f /etc/chrony/fork-clock.conf`, or with `-x`. A machine that ran
+the kit's first layout (#2166: a `conf.d/fork-clock.conf` and its pool lines commented out with `#fork-clock# `)
+gets both undone on its next install run, whatever the role: `chrony.conf` is then byte for byte the package's.
+
+**Leaving the owner role in WSL.** Installing chrony removed systemd-timesyncd, so `system` there gives back
+nothing that keeps time except chrony on its packaged settings (network pools). For the distro default, reinstall
+systemd-timesyncd (`apt-get install systemd-timesyncd`, which removes chrony) or remove chrony.
 
 **Why chrony steps (`makestep 1.0 -1`).** The owner steps the clock whenever it is more than 1 s off and slews
 below that. After sleep or `wsl --shutdown` the guest is often seconds or hours behind: slewing 10 s at chrony's
@@ -143,14 +152,18 @@ role.
   runs with the default servers and limit. A broken machine file is refused by the installer and alerted once by
   the check.
 - **PHC device missing**: the installer refuses role `owner` before changing anything (not a Hyper-V guest, or a
-  kernel without `hv_utils`); pick `follower` or `system`. If the device goes later, chrony stops with an error and
-  systemd keeps starting it again; the check alerts on the role meanwhile.
+  kernel without `hv_utils`); pick `follower` or `system`. If the device goes later, a running chrony keeps going
+  without a source and the clock runs free: the check alerts on the role (no PHC selected, not synchronised) and on
+  the offset once it is over the limit. A chrony started without the device fails, and systemd tries again every
+  5 s.
 
 ## Limits
 
 - Role `owner` installs chrony with apt (Debian, Ubuntu). Its drop-in starts `/usr/sbin/chronyd $DAEMON_OPTS -f
   /etc/chrony/fork-clock.conf` in place of the package's start command (Ubuntu's `chronyd-starter.sh`, which only
-  adds `-x` in containers, where the owner role does not belong).
+  adds `-x` in containers, and WSL2 counts as one).
+- `$DAEMON_OPTS` (from `/etc/default/chrony`; Ubuntu's is `-F 1`) still reaches chronyd. A `-x` put there leaves the
+  clock alone, and the owner check reports it (`chrony-args`).
 - The owner trusts the host: it follows the Hyper-V clock, not the internet. The check against public servers is
   what catches a wrong host.
 - The check needs outbound UDP 123. Behind a firewall that blocks it, every run is `unknown` and it alerts after
