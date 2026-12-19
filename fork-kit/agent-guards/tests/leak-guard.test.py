@@ -226,6 +226,20 @@ class PostTest(Case):
         self.refused(f'gh event listen --resource {url} --note x', f'gh event subscription rename sub_1 {FAKE_PLACE}',
                      f'gh event listen --resource {url} extra')
 
+    def test_gh_project_card_commands_post_nothing_but_text_fields_are_read(self):
+        """Adding, archiving, deleting or setting a card by ids, and linking a repo, send no text of the command: they
+        pass even when the item URL names a private repo. Text fields, drafts and unknown words or flags are posts."""
+        url = f'https://github.com/o/{FAKE_PLACE}/issues/7'
+        self.passes(f'gh project item-add 5 --owner o --url {url}', f'gh project item-add 5 --owner=o --url={url} -q .id',
+                    'gh project item-edit --id I --project-id P --field-id F --single-select-option-id S',
+                    'gh project item-edit --id I --project-id P --field-id F --clear', 'gh project item-archive 5 --id I',
+                    f'gh project item-delete 5 --owner o --id I 2>&1 >/dev/null', f'gh project link 5 -R o/{FAKE_PLACE}',
+                    f'gh project item-list 5 --owner o -L 500 --format json -q .{FAKE_PLACE}')
+        self.refused(f"gh project item-edit --id I --project-id P --field-id F --text '{FAKE_NAME}'",
+                     f"gh project item-create 5 --owner o --title '{FAKE_NAME}'",
+                     f"gh project item-edit --id I --field Notes --value '{FAKE_NAME}'",
+                     f'gh project item-add 5 --url {url} --note x', f'gh project item-add 5 --url {url} {FAKE_PLACE}')
+
     def test_only_private_repos_go_unread(self):
         """With leakGuard.privateRepos, does a post go unread only to a listed repo named for certain (by -R, a
         literal API path, an item URL, the folder's one remote), while every other repo, and a target that is not
