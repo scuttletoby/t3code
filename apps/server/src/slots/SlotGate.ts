@@ -6,8 +6,6 @@
  */
 import {
   DEFAULT_SERVER_SETTINGS,
-  type ForkHostKit,
-  type ForkHostKitAnswer,
   type OrchestrationV2ThreadShellSnapshot,
   type ProviderInstanceId,
   type ServerSettings as ServerSettingsValue,
@@ -335,11 +333,6 @@ export class SlotGate extends Context.Service<
     readonly usage: Effect.Effect<SlotUsage | null>;
     /** For `wait_list`: the capacity rule beside the gate (`observe`) or deciding (`enforce`). */
     readonly observed: Effect.Effect<SlotRuleStatus | null>;
-    /**
-     * For the work panel's capacity (dynamic slots D8): whether the host kit is here, whether the
-     * gate asks it now, and its last answer. A gate with no kit service: absent, `path` null.
-     */
-    readonly kitStatus: Effect.Effect<ForkHostKit>;
     /**
      * Fork: the host kit's learned cost per start of each agent kind (`heavy facts`), as
      * last read; `{}` with no kit or before its first answer. Never waits on the kit: a read older
@@ -773,8 +766,6 @@ const make = Effect.gen(function* () {
   let kitUnavailable = false;
   /** While the kit gives no answer: not asked again before this time (`KIT_RETRY_AFTER`). */
   let kitRetryAtMs = 0;
-  /** The kit's last answer to an ask (free, busy or none), for the work panel. */
-  let kitLast: ForkHostKitAnswer | null = null;
 
   /**
    * A decision only wakes the writer, a fiber of its own that writes the newest peaks (the whole
@@ -1352,15 +1343,6 @@ const make = Effect.gen(function* () {
       held * costMb(undefined, nowMs);
     if (kitUnavailable && nowMs < kitRetryAtMs) return null;
     const answer = yield* kitFacts.ask({ kind, mb });
-    // A kit gone since its last ask leaves that answer as the last one it gave.
-    if (answer.type !== "absent") {
-      kitLast = {
-        at: yield* Clock.currentTimeMillis,
-        kind,
-        answer: answer.type,
-        ...(answer.type === "free" ? {} : { reason: answer.reason }),
-      };
-    }
     if (answer.type === "unavailable") {
       kitRetryAtMs = (yield* Clock.currentTimeMillis) + Duration.toMillis(KIT_RETRY_AFTER);
       if (!kitUnavailable) {
@@ -1890,22 +1872,6 @@ const make = Effect.gen(function* () {
       if (kitCostsLast === null || nowMs - kitCostsLast.atMs >= Duration.toMillis(KIT_COSTS_FRESH))
         yield* Queue.offer(wakeKitCosts, undefined);
       return kitCostsLast?.costs ?? {};
-    }),
-    kitStatus: Effect.gen(function* () {
-      const found: KitFacts.KitLocation =
-        kit === undefined ? { type: "absent", path: null } : yield* kit.locate;
-      const settings = yield* readSettings;
-      const enforce =
-        Option.isSome(settings) && agentSlotsMode(settings.value.agentSlots) === "enforce";
-      const nowMs = yield* Clock.currentTimeMillis;
-      return {
-        kit: found.type,
-        path: found.path,
-        ...(found.type === "unsafe" ? { problem: found.reason } : {}),
-        asks: enforce && found.type === "present",
-        last: kitLast,
-        ...(kitUnavailable && kitRetryAtMs > nowMs ? { retryAt: kitRetryAtMs } : {}),
-      } satisfies ForkHostKit;
     }),
     attachReservations: Effect.fn("SlotGate.attachReservations")((source: StoredReservations) =>
       Effect.sync(() => {

@@ -37,19 +37,10 @@ export interface KitAsk {
   readonly mb: number;
 }
 
-/** Where the kit is, for the work panel's capacity; nothing is run to find it. */
-export type KitLocation =
-  /** `path`: where the server looks; null where it looks for none (not Linux). */
-  | { readonly type: "absent"; readonly path: string | null }
-  | { readonly type: "present"; readonly path: string }
-  /** Found, but never run: a part of its path someone else could change (`reason`). */
-  | { readonly type: "unsafe"; readonly path: string; readonly reason: string };
-
 export class KitFacts extends Context.Service<
   KitFacts,
   {
     readonly ask: (input: KitAsk) => Effect.Effect<KitAnswer>;
-    readonly locate: Effect.Effect<KitLocation>;
     /** Each kind's learned cost per start (`readKitCosts`); a kind the kit cannot say is left out. */
     readonly costs: (
       kinds: ReadonlyArray<string>,
@@ -259,21 +250,6 @@ export const readKitCosts = Effect.fn("KitFacts.readKitCosts")(function* (
   ) as Readonly<Record<string, number>>;
 });
 
-/** Where the kit at `heavyPath` is, its path judged as an ask judges it; never runs it. */
-export const locateKit = (heavyPath: string, uid: number): Effect.Effect<KitLocation> =>
-  Effect.promise(() => resolveTrusted(heavyPath, uid)).pipe(
-    Effect.map((resolved): KitLocation => {
-      switch (resolved.type) {
-        case "missing":
-          return { type: "absent", path: heavyPath };
-        case "unsafe":
-          return { type: "unsafe", path: heavyPath, reason: resolved.reason };
-        default:
-          return { type: "present", path: heavyPath };
-      }
-    }),
-  );
-
 /** The kit at `heavyPath` (tests give their own); `uid`: the user this server runs as. */
 const layerAt = (heavyPath: string, uid: number) =>
   Layer.effect(
@@ -286,7 +262,6 @@ const layerAt = (heavyPath: string, uid: number) =>
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
           );
         }),
-        locate: Effect.suspend(() => locateKit(heavyPath, uid)),
         costs: Effect.fn("KitFacts.costs")(function* (kinds: ReadonlyArray<string>) {
           return yield* readKitCosts(heavyPath, uid, kinds).pipe(
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
@@ -309,7 +284,6 @@ export const layer = Layer.unwrap(
             ask: Effect.fn("KitFacts.absent")(function* () {
               return yield* Effect.succeed({ type: "absent" } satisfies KitAnswer);
             }),
-            locate: Effect.succeed({ type: "absent", path: null } satisfies KitLocation),
             costs: Effect.fn("KitFacts.noCosts")(function* () {
               return yield* Effect.succeed({});
             }),

@@ -1,6 +1,6 @@
 /**
  * Fork (supervisor, fork issue 1627, step 4): what the supervisor's dry run would send, as
- * `wait_list` and the fleet view show it. It sends nothing; the server keeps the last tick's rows
+ * `wait_list` shows it. It sends nothing; the server keeps the last tick's rows
  * in a state file, so a reader never waits on a tick.
  */
 import * as Schema from "effect/Schema";

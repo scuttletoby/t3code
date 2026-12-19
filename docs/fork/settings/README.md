@@ -42,3 +42,11 @@ fails while a setting's row or section is left in the README, and names this fol
 An early draft had a client setting for one "anchor machine" for new work. It was removed before it
 shipped: upstream's load balancing does the same. Settings saved with it still load. See
 [anchor-machine.md](../anchor-machine.md).
+
+The work panel's switch, `client.workPanelEnabled` (an orchestrator's side panel showed "fleet
+activity": each machine's agent slots and free memory, the gardener's last run and the slot
+filler's queue), was removed in [#2167](https://github.com/scuttletoby/t3code/issues/2167) with the
+panel and its `fork.workPanel` call. A client settings file that still has it loads as before; the
+key is dropped on read. Memory per machine and in total moved to the sidebar's Memory section
+([`client.sidebarMemoryEnabled`](client.sidebarMemoryEnabled.md)); the side panel shows the Lineage
+list again, with the sub-orchestrators and the gardener pinned on top.

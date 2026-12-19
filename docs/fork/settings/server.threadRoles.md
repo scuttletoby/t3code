@@ -40,13 +40,12 @@ orchestrator itself. A sub-orchestrator holds its role only while its orchestrat
 orchestrator of its own project; a stale entry gives no role and can still be removed. The thread
 header shows a Sub-orchestrator badge; the calm sidebar never lists it (also not when pinned): the
 left side shows only the assistant and the project orchestrators, and the orchestrator's side panel
-lists its sub-orchestrators ([`client.workPanelEnabled`](client.workPanelEnabled.md), fleet
-activity). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
+pins its sub-orchestrators on top of its Lineage list (below). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
 and the mobile app keeps them under Other threads.
 
 **Pinned in the orchestrator's Lineage** ([#2098](https://github.com/scuttletoby/t3code/issues/2098)).
 The orchestrator's side panel pins its gardener, then its sub-orchestrators (by title), on top of
-its Lineage list (or of its fleet activity, which replaces that list): the same rows (provider logo,
+its Lineage list: the same rows (provider logo,
 title, run time while running, else Idle), then a small gap, then the usual list. They show while
 idle too, and a pinned thread is not repeated in the list below. Only marks that hold now pin: a
 thread deleted, archived or moved to another project, or whose orchestrator is no longer the
@@ -64,10 +63,8 @@ old one in the same save; Remove role clears it; making the thread the orchestra
 sub-orchestrator clears it. The server refuses the same refusals as for a sub-orchestrator, and also
 a second gardener under one orchestrator and a thread that is both a sub-orchestrator and a
 gardener. The thread header shows a Gardener badge; the calm sidebar never lists it; the
-orchestrator's fleet activity shows it as its own row with the last run
-([`client.workPanelEnabled`](client.workPanelEnabled.md)). Set up per project: pick the thread with
-Make gardener, set the project's `thread` key in the machine file's `gardener` section to that
-thread's id (fork-kit/gardener README), and bind the project's scheduled relay to that thread
+orchestrator's side panel pins it on top of its Lineage list. Set up per project: pick the thread with
+Make gardener and bind the project's scheduled relay to that thread
 (deleting a thread deletes the scheduled tasks bound to it, so a gardener thread deleted by hand
 needs a new thread, a new mark and a new binding).
 

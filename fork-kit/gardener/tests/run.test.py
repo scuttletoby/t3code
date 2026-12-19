@@ -926,7 +926,7 @@ class Config(gf.Temp):
         self.write_machine(self.project([{'name': 'worktrees', 'fix': True},
                                          {'path': self.finding_script('demo', GOOD)}],
                                         model={'endpoint': 'http://127.0.0.1:9/v1', 'model': 'local'},
-                                        thread='thread-gardener'))      # for T3's fleet view; the run ignores it
+                                        thread='thread-gardener'))      # old key: still loads, nothing reads it
         code, out = self.run_cli('check')
         self.assertEqual(code, 0, out)
         self.assertIn('example: report to example-owner/app, any time of day, model local', out)

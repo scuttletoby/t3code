@@ -1,5 +1,5 @@
 // Fork (fleet usage, fork issues 1146 & 1553): merging linked-machine usage into the original
-// Usage tab presentations and adapting readings for the work panel.
+// Usage tab presentations.
 import {
   EnvironmentId,
   ProviderDriverKind,
@@ -21,7 +21,6 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { combinePoolAccounts, withoutCoveredNotices } from "./combinedUsage.logic";
 import {
-  asLimitAccounts,
   mergeFleetPresentations,
   receiveFleetUsage,
   type ReceivedFleetUsage,
@@ -653,28 +652,6 @@ describe("mergeFleetPresentations", () => {
           line.includes("This machine's version does not report its usage"),
       ),
     ).toBe(true);
-  });
-});
-
-describe("asLimitAccounts", () => {
-  it("hands the work panel the same accounts, an unknown one with its reason", () => {
-    const accounts = asLimitAccounts(received(), NOW);
-    expect(accounts[0]).toMatchObject({ key: "a1", displayName: "Claude · Max" });
-    expect(accounts[0]?.limits.windows).toHaveLength(1);
-    expect(accounts[1]?.limits).toEqual({
-      windows: [],
-      unavailable: { message: "Laptop did not answer: It did not answer within 10 seconds." },
-    });
-    expect(asLimitAccounts(null, NOW)).toEqual([]);
-  });
-
-  // The work panel reads the same kept answer: does it stop counting old numbers too?
-  it("hands the work panel a kept answer past the stale limit as unknown", () => {
-    const [claude] = asLimitAccounts(received(), NOW + 3 * HOUR);
-    expect(claude?.limits).toEqual({
-      windows: [],
-      unavailable: { message: "Last read 3 h ago on Desk, too old to show." },
-    });
   });
 });
 

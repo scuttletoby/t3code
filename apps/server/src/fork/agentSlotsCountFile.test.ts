@@ -201,10 +201,7 @@ it("the server's runtime services write it, beside the one slot gate", () => {
   const source = NodeFS.readFileSync(NodePath.join(import.meta.dirname, "forkLayers.ts"), "utf8");
   const services = source.slice(source.indexOf("export const layerRuntimeServices"));
   const block = services.slice(0, services.indexOf("\n);"));
-  assert.match(
-    block,
-    /Layer\.mergeAll\(WorkPanel\.layer, AgentSlotsCountFile\.layer\)\.pipe\(\s*Layer\.provideMerge\(SlotGate\.layer\)/,
-  );
+  assert.match(block, /AgentSlotsCountFile\.layer\.pipe\(Layer\.provideMerge\(SlotGate\.layer\)\)/);
   assert.strictEqual(source.split("SlotGate.layer").length - 1, 1, "one slot gate only");
   assert.match(block, /\n  AgentSlotsCountFile\.endedLayer,\n/);
 });

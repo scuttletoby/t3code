@@ -1,7 +1,7 @@
 """ci-lane: the own CI lane in shadow (fork-kit/ci-lane/README.md).
 
   ci-lane tick [--config FILE] [--state-dir DIR]     one pass (the timer, every minute)
-  ci-lane status [--json] [--state-dir DIR]          the open heads and their jobs (the work panel's rows)
+  ci-lane status [--json] [--state-dir DIR]          the open heads and their jobs, one row each
   ci-lane parity [--json] [--config FILE] [--state-dir DIR]
                                                      the lane against Actions, and the phase 3 gate
 
@@ -147,7 +147,7 @@ def log_line(text):
 
 
 def rows(state):
-    """One row per job of each open head: what the work panel shows (#1136)."""
+    """One row per job of each open head, for a CI view."""
     out = []
     for sha, head in sorted(state.get('heads', {}).items()):
         for key, job in sorted(head['jobs'].items()):

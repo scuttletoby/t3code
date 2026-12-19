@@ -60,7 +60,6 @@ import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
-import * as WorkPanel from "./workPanel/workPanel.ts";
 
 /**
  * Wraps upstream's agent activity relay: a held server (`serve --hold-work`) publishes none. A
@@ -87,12 +86,9 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
  */
 export const layerRuntimeServices = Layer.mergeAll(
   UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
-  // fork.workPanel: the thread side panel's shared GitHub runs read and this machine's capacity,
-  // which reads this one slot gate (fork issue 1136). The gate's count is also written beside
-  // server-runtime.json for the agent-slots hook (agentSlotsCountFile.ts, fork issue 849).
-  Layer.mergeAll(WorkPanel.layer, AgentSlotsCountFile.layer).pipe(
-    Layer.provideMerge(SlotGate.layer),
-  ),
+  // The one slot gate; its count is also written beside server-runtime.json for the agent-slots
+  // hook (agentSlotsCountFile.ts, fork issue 849).
+  AgentSlotsCountFile.layer.pipe(Layer.provideMerge(SlotGate.layer)),
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
   // Shadow of a notice digest (one wake per decision): counts, holds nothing.
@@ -206,7 +202,7 @@ export const layerRoutes = Layer.mergeAll(
   // Armed pull requests that cannot merge by themselves: their thread woken once per head and reason.
   ArmedSweep.layer,
   // The supervisor in dry run (issue 1627): judges the wait graph every minute and writes what it
-  // would send for wait_list and the work panel; sends nothing. With server.waitFor.
+  // would send for wait_list; sends nothing. With server.waitFor.
   Supervisor.layer,
   // POST /api/fork/pr-steps: each open pull request's next step, for the slot filler; a session token only.
   PrSteps.layer,
