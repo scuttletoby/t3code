@@ -66,9 +66,10 @@ that fails later is in the first writer's checks, not a reason for a second writ
 after `writerHours` since the last push shows up in the report as needing a look.
 
 **Parked PRs.** A PR with a label in `parkedLabels` (default `["parked"]`) or a parked reason in its title
-("(parked for upstream #123)", "[parked]" or a title that starts with "parked:") is red or idle on purpose: no
+("(parked for upstream #123)", "(parked until ...)", "[parked]" or a title that starts with "parked:") is red or idle on purpose: no
 writer of any kind, no CI reads, and the report lists it under **Parked** with the reason (the label, or the title's
-words up to the closing bracket). A title that only mentions parking ("Show parked PRs") is not parked.
+words up to the closing bracket). A title that only mentions parking ("Show parked PRs") or uses it as a commit scope ("feat(parked): ...") is
+not parked.
 
 **Red main (`mainRed`, opt-in per repository).** The newest finished run of each listed workflow on the default
 branch is read every run (with the ETag of the last answer: unchanged is a free 304). When it failed, timed out or
