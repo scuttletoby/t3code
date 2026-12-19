@@ -18,6 +18,12 @@ Config (the `reserve` object of the usage-guard config, ~/.config/usage-guard/co
   staleMaxMinutes       the oldest reading the margin is trusted for (default 240); older is usage unknown
   log                   JSON-lines log of each decision in reserve mode (default
                         ~/.local/state/usage-guard/reserve.jsonl)
+  exemptProjects        projects the reserve does not hold back: [{"name", "paths", "projectIds", "repos"}]. A start
+                        is in a project when the session it starts from began in one of `paths` (or below it; a T3
+                        child always runs in its parent's project: its parent's checkout, worktree or project root),
+                        when it names one of `projectIds` as the T3 project of a new thread, or (slot filler) when
+                        its parent thread's repository is one of `repos`. Missing or empty: no project is exempt.
+                        The usage guard's hard stop (maxUsedPercent) still holds for every project.
 Top-level `cacheDir` and `maxAgeMinutes` are the usage guard's own.
 
 A start declares itself important with one line in its text: `[important:<kind>] <reason>`. Read-only work is never
@@ -56,7 +62,10 @@ DEFAULT_KINDS = {
 READ_ONLY = 'read-only'
 DEFAULT_READ_ONLY_AGENT_TYPES = ('Explore', 'Plan', 'claude-code-guide', 'web-fetch')
 RESERVE_KEYS = ('usedPercentByAccount', 'windows', 'importantKinds', 'readOnlyAgentTypes', 'minReasonChars',
-                'staleMarginPoints', 'staleMaxMinutes', 'log')
+                'staleMarginPoints', 'staleMaxMinutes', 'log', 'exemptProjects')
+EXEMPT_KEYS = ('name', 'paths', 'projectIds', 'repos')
+EXEMPT = 'exempt-project'
+REPO_NAME = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 KIND_NAME = re.compile(r'^[a-z0-9_-]+$')
 MARKER = re.compile(r'^[ \t>*-]*(?:\d+[.)][ \t]*)?\[(?i:important):\s*([A-Za-z0-9_-]+)\s*\][ \t]*(.*)$', re.M)
 FUTURE_SKEW_S = 60
@@ -126,7 +135,60 @@ def config(cfg):
             return None, f'reserve.{key} must be a number of 0 or more'
     if not isinstance(r.get('log', DEFAULT_LOG), str) or '\0' in r.get('log', DEFAULT_LOG):
         return None, 'reserve.log must be a path'
+    bad = _exempt_problem(r.get('exemptProjects', []))
+    if bad:
+        return None, bad
     return dict(r, importantKinds=kinds), None
+
+
+def _exempt_problem(projects):
+    """Why reserve.exemptProjects is invalid, else None."""
+    if not isinstance(projects, list):
+        return 'reserve.exemptProjects must be a list of projects'
+    for i, p in enumerate(projects):
+        where = f'reserve.exemptProjects[{i}]'
+        if not isinstance(p, dict):
+            return f'{where} must be an object'
+        odd = sorted(str(k) for k in p if k not in EXEMPT_KEYS)
+        if odd:
+            return f'{where} has unknown key {", ".join(odd)[:80]} (it takes {", ".join(EXEMPT_KEYS)})'
+        if not isinstance(p.get('name'), str) or not p['name'].strip():
+            return f'{where} needs a "name"'
+        lists = {k: p.get(k, []) for k in EXEMPT_KEYS[1:]}
+        if not all(isinstance(v, list) and all(isinstance(x, str) and x and '\0' not in x for x in v)
+                   for v in lists.values()):
+            return f'{where}: paths, projectIds and repos must be lists of names'
+        if not any(lists.values()):
+            return f'{where} names no paths, projectIds or repos'
+        for path in lists['paths']:
+            if not os.path.isabs(path) or os.path.normpath(path) == '/':
+                return f'{where}.paths: {path[:80]} must be an absolute folder other than /'
+        for repo in lists['repos']:
+            if not REPO_NAME.match(repo):
+                return f'{where}.repos: {repo[:80]} is not owner/name'
+    return None
+
+
+def _under(directory, root):
+    return directory == root or directory.startswith(root.rstrip('/') + '/')
+
+
+def exempt(r, directory=None, project_id=None, repo=None):
+    """The name of the exempt project a start runs in, else None: `directory` (the folder its session began in) at
+    or below one of a project's paths (as written or with links resolved), `project_id` one of its projectIds, or
+    `repo` (owner/name, any case) one of its repos. A config that did not validate (None) exempts nothing."""
+    dirs = []
+    if isinstance(directory, str) and os.path.isabs(directory) and '\0' not in directory:
+        dirs = {os.path.normpath(directory), os.path.realpath(directory)}
+    for p in (r or {}).get('exemptProjects') or []:
+        roots = {f(x) for x in p.get('paths', []) for f in (os.path.normpath, os.path.realpath)}
+        if any(_under(d, root) for d in dirs for root in roots):
+            return p['name']
+        if isinstance(project_id, str) and project_id in p.get('projectIds', []):
+            return p['name']
+        if isinstance(repo, str) and repo.lower() in {x.lower() for x in p.get('repos', [])}:
+            return p['name']
+    return None
 
 
 def kinds_of(r):

@@ -5231,10 +5231,15 @@ class Filler:
     def reserve_why(self, it):
         """None when the item may start as far as reserve mode goes, else why it waits (it stays queued). Important:
         an `important` object {kind, reason} that passes the guard's checks, or an item that names its pull request
-        (`pr`: lens, fix round, rebase) while that PR is open and `open-pr` is a kind. Each start in reserve mode is
-        logged."""
+        (`pr`: lens, fix round, rebase) while that PR is open and `open-pr` is a kind. An item whose parent thread's
+        project (its repository: the child runs in its parent's project) the reserve exempts starts as if reserve mode
+        were off. Each start in reserve mode is logged."""
         st = self.reserve_state()
         if not st or not st['on']:
+            return None
+        project = usage_reserve.exempt(self.reserve_cfg, repo=self.parent_repo(self.parent_of(it)))
+        if project:
+            self.reserve_ok[it['id']] = (usage_reserve.EXEMPT, f'project {project}')
             return None
         imp = it.get('important')
         texts = []
