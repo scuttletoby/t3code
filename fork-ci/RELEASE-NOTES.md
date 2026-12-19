@@ -13,6 +13,15 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-check: `head_check` is optional
+
+A queue config without `head_check` now parses (pr-queue, and the head check that reads the same config): without it
+there is no head gate, and a push to an armed pull request that is already up to date merges unread.
+`head_check_app` without `head_check` is refused.
+
+**Upgrade**: move the pin before you drop `head_check` from the config (an older release refuses a config without
+it).
+
 ### checkout: a new action, actions/checkout with a retried fetch and checkout (#2191)
 
 A sparse or filtered actions/checkout is a partial clone, and git fetches the files its checkout writes once, with no
