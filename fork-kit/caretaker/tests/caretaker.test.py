@@ -8,7 +8,7 @@ import json, os, re, sys, tempfile, time, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
 sys.dont_write_bytecode = True
-from caretaker import apply, cli, docs, report, rules, snapshot  # noqa: E402
+from caretaker import apply, cli, docs, prune, report, rules, snapshot  # noqa: E402
 from caretaker.gh import GhError  # noqa: E402
 
 NOW = 1_800_000_000.0
@@ -351,6 +351,11 @@ class Rules(unittest.TestCase):
         self.assertEqual((a, f[0]['kind']), ([], 'branch.moved'))
         user = view(pr(10, baseRefName='b9'))
         self.assertEqual(rules.plan_merged(rcfg(), [m], {}, [user], 'main', NOW)[0], [])
+        # with prune on, prune alone deletes branches (its keeps: config globs, parent PRs, worktrees, agents)
+        kept = dict(m, headRef={'name': 'fork-follow/x', 'oid': m['head']})
+        c = {'stateDir': '/x', 'prune': {}, 'repos': [rcfg(prune={'keep': ['fork-follow/*'], 'prRepos': ['up/r']})]}
+        prune.check_config(c, c['repos'])
+        self.assertEqual(rules.plan_merged(c['repos'][0], [m, kept], {}, [], 'main', NOW), ([], []))
 
     def test_board(self):
         b = {'status': {'field': 'Status', 'done': 'Done', 'inProgress': 'In Progress', 'ready': 'Ready',
@@ -690,7 +695,6 @@ class Cycle(unittest.TestCase):
         self.assertEqual(self.added, [])
 
     def test_prune_writes_only_when_both_modes_say_write_and_its_details_stay_local(self):
-        from caretaker import prune
         calls, real = [], prune.run_pass
 
         def fake(cfg, gh, work, now, write, save=True, **k):

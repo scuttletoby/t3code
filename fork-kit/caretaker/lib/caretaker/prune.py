@@ -62,6 +62,8 @@ def check_config(cfg, repos):
         if not isinstance(rp, dict):
             raise PruneConfigError(f'{r["name"]}: "prune" must be an object')
         rp.setdefault('branches', True)
+        if rp['branches']:      # one delete path: a merged head goes through prune and all its keeps
+            r['deleteMergedBranches'] = False
         rp.setdefault('keep', [])
         rp.setdefault('keepTags', [])
         rp.setdefault('tags', [])
