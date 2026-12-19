@@ -1,0 +1,37 @@
+{
+  "why": "The fork's lines in upstream's provider settings. #2253 (port of upstream #52764 plus a fork warning) passes each Codex row the other enabled Codex providers that sign in to the same auth.json, so the row warns that they switch accounts together; its lines predate this entry and are listed here. Upstream's provider settings also always show a default row for Codex and Claude. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists built-in defaults the owner removed; the import and one condition leave a listed id's row out. An empty list, the default, leaves upstream's behaviour.",
+  "added": [
+    "import {",
+    "codexSignInHome,",
+    "codexSignInSharedWith,",
+    "readCodexSetupMode,",
+    "} from \"./CodexSetupSection.logic\";",
+    "const NO_SHARED_SIGN_IN: ReadonlyArray<string> = [];",
+    "// Fork: enabled Codex providers that sign in to one auth.json switch accounts together.",
+    "const codexSignInHomes = serverProviders.map((provider) => ({",
+    "instanceId: provider.instanceId,",
+    "name: provider.displayName ?? provider.instanceId,",
+    "home: codexSignInHome(",
+    "provider,",
+    "readCodexSetupMode(settings.providerInstances?.[provider.instanceId]?.config),",
+    "),",
+    "}));",
+    "const sharedSignInByInstance = new Map(",
+    "codexSignInHomes.map((entry) => [",
+    "entry.instanceId,",
+    "codexSignInSharedWith(entry.home, entry.instanceId, codexSignInHomes),",
+    "]),",
+    ");",
+    "sharedSignInWith={sharedSignInByInstance.get(row.instanceId) ?? NO_SHARED_SIGN_IN}",
+    "sharedSignInWith,",
+    "readonly sharedSignInWith: ReadonlyArray<string>;",
+    "sharedSignInWith={sharedSignInWith}"
+  ],
+  "announced": {
+    "since": "2026-12-19",
+    "added": [
+      "isRemovedBuiltInProviderInstance,",
+      "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork"
+    ]
+  }
+}
