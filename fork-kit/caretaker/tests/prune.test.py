@@ -20,6 +20,10 @@ def sha(n):
     return hashlib.sha1(str(n).encode()).hexdigest()
 
 
+def rid(tag):
+    return int(sha(tag)[:6], 16)
+
+
 class Hub:
     """One repository: branches, tags, PRs, releases, active runs, pinned files; REST GETs (with ETags) and writes."""
 
@@ -30,7 +34,7 @@ class Hub:
                      'to-upstream': sha('up'), 'pinned-br': sha('pb')}
         self.tags = {'v1': (sha('t1'), 'tag'), 'v2': (sha('t2'), 'commit'), 'v3': (sha('t3'), 'tag'),
                      'v4': (sha('t4'), 'commit'), 'v5': (sha('t5'), 'commit'), 'odd-tag': (sha('odd'), 'commit')}
-        self.dates = {sha('t1'): 1, sha('t2'): 2, sha('t3'): 3, sha('t4'): 4, sha('t5'): 5}
+        self.dates = {sha('t1'): 1, sha('t2'): 2, sha('t3'): 3, sha('t4'): 4, sha('t5'): 5, sha('t0'): 0}
         self.released = ['v1']
         self.prs = [  # n, head, sha, state, merged, base
             (1, 'merged', sha('m'), 'closed', True, 'main'), (2, 'closed', sha('c'), 'closed', False, 'main'),
@@ -64,7 +68,7 @@ class Hub:
         if base == f'repos/{REPO}/branches':
             return [{'name': 'protected-x'}] if page == 1 else []
         if base == f'repos/{REPO}/releases':
-            return [{'tag_name': t} for t in self.released] if page == 1 else []
+            return [{'tag_name': t, 'id': rid(t)} for t in self.released] if page == 1 else []
         if base == f'repos/{REPO}/actions/runs':
             return {'workflow_runs': [{'head_branch': b} for b in self.runs] if args['status'] == 'in_progress'
                     and page == 1 else []}
@@ -86,6 +90,12 @@ class Hub:
         self.calls['rest'] += 1
         base, _, qs = path.partition('?')
         args = dict(x.split('=', 1) for x in qs.split('&') if x)
+        if method == 'DELETE' and '/releases/' in base:
+            self.calls['writes'] += 1
+            gone = next(t for t in self.released if rid(t) == int(base.rsplit('/', 1)[1]))
+            self.released.remove(gone)
+            self.deletes.append(f'release/{gone}')
+            return None
         if method == 'DELETE':
             self.calls['writes'] += 1
             kind, name = base.split('/git/refs/', 1)[1].split('/', 1)
@@ -102,10 +112,14 @@ class Hub:
             return self.answer(path)
         if base.endswith('/actions/runs'):
             return {'workflow_runs': [{'status': 'in_progress'} for b in self.runs if b == args['branch']]}
+        if '/releases/' in base:
+            t = next(t for t in self.released if rid(t) == int(base.rsplit('/', 1)[1]))
+            return {'id': rid(t), 'tag_name': t, 'name': t, 'body': 'notes', 'assets': [{'name': 'a.jar', 'size': 1}]}
         if '/git/tags/' in base or '/git/commits/' in base:
             s = base.rsplit('/', 1)[1]
             when = '2026-01-01T00:00:0%dZ' % self.dates[s]
-            return {'tagger': {'date': when}} if '/git/tags/' in base else {'committer': {'date': when}}
+            return {'tagger': {'date': when}, 'object': {'sha': sha('commit of ' + s), 'type': 'commit'}} \
+                if '/git/tags/' in base else {'committer': {'date': when}}
         if '/git/blobs/' in base:
             s = base.rsplit('/', 1)[1]
             import base64
@@ -232,7 +246,7 @@ class Prune(unittest.TestCase):
             if path.startswith(f'repos/{REPO}/releases'):
                 reads.append(path)
                 if len(reads) > 1:
-                    return [{'tag_name': t} for t in self.hub.released + ['v2']] if 'page=1' in path or \
+                    return [{'tag_name': t, 'id': rid(t)} for t in self.hub.released + ['v2']] if 'page=1' in path or \
                         'page=' not in path else []
             return answer(path)
         self.hub.answer = later_release
@@ -389,6 +403,49 @@ class Prune(unittest.TestCase):
         self.run_pass()
         # a pass with nothing new reads its lists again with ETags and its tag dates from state: nothing is paid
         self.assertEqual(self.hub.calls['rest'] - before, 0)
+
+    def test_machine_pins_sha_pins_and_releases_that_go(self):
+        # pins on this machine: a rollback pin.json names v2's commit; an installed kit keeps versions/<commit>
+        # of the annotated v0; a release family that deletes its Releases takes v1 and its Release
+        self.hub.tags['v0'] = (sha('t0'), 'tag')
+        conf, lib = os.path.join(self.sd, 'conf'), os.path.join(self.sd, 'libexec')
+        os.makedirs(os.path.join(conf, 'kit'))
+        os.makedirs(os.path.join(lib, 'kit', 'versions', sha('commit of ' + sha('t0'))))
+        with open(os.path.join(conf, 'kit', 'pin.json.bak-old'), 'w') as f:
+            json.dump({'sha': sha('t2').upper()}, f)
+        here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*', lib + '/*/versions/*']}
+
+        def cfg(*sources, releases='delete'):
+            c = config(self.sd)
+            c['prune']['pins'] += list(sources)
+            c['repos'][0]['prune']['tags'][0]['releases'] = releases
+            prune.check_config(c, c['repos'])
+            return c
+        s = self.run_pass(cfg=cfg(here))
+        kept = s['kept']
+        self.assertEqual((kept['tag v2'], kept['tag v0']), ('its sha is in a pinned file',) * 2)
+        self.assertEqual([x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')], ['tags/v1'])
+        self.assertIn('Release goes too', s['planned'][-1]['why'])
+        self.assertEqual(self.run_pass(cfg=cfg(here, releases='keep'))['kept']['tag v1'], 'GitHub Release')
+        # a required machine source not read (matches nothing, or its command fails): no tag of the repositories
+        # it pins goes (branches still do)
+        fails = lambda c, **k: tree_cmd()(c) if c == ['tree-list'] else subprocess.CompletedProcess(c, 255, '', 'no')
+        for bad in ({'name': 'moved', 'globs': [conf + '/none/*']}, {'name': 'other', 'command': ['ssh-fails']}):
+            self.run_pass(cfg=cfg(here))
+            s = self.run_pass(cfg=cfg(here, bad), run_cmd=fails)
+            self.assertEqual([x for x in s['planned'] if x['ref'].startswith('tags/')], [])
+            self.assertTrue(any(bad['name'] in e and 'no tag is deleted' in e for e in s['errors']))
+        self.assertEqual(sorted(self.hub.deletes), ['heads/closed', 'heads/lonely', 'heads/merged'])
+        # one that pins another repository only, or is not required, does not hold this one: the Release goes
+        # first, then the tag, both in the log line
+        other = {'name': 'other', 'command': ['ssh-fails'], 'repos': ['x/y']}
+        self.run_pass(cfg=cfg(here, other), run_cmd=fails)
+        s = self.run_pass(cfg=cfg(here, other, {'name': 'off', 'globs': [conf + '/none/*'], 'required': False}),
+                          run_cmd=fails)
+        self.assertEqual(self.hub.deletes[3:], ['release/v1', 'tags/v1'])
+        self.assertTrue(any('not required' in e for e in s['errors']))
+        rec = [r for r in self.log() if r['ref'] == 'tags/v1' and r['result'] == 'deleted'][0]
+        self.assertEqual((rec['releases'][0]['tag_name'], rec['releases'][0]['body']), ('v1', 'notes'))
 
     def test_bad_prune_config_is_refused(self):
         cfg = self.cfg()

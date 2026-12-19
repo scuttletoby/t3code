@@ -2,8 +2,11 @@
 
 No ages: a ref goes as soon as nothing keeps it. Kept is the default branch, a protected branch, a name the config
 keeps, an open PR's head or base, a branch checked out in a live worktree, the branch of an active Actions run, a
-branch a live agent's task or a queued item names, a tag a GitHub Release uses, a tag in the newest N of its
-family, and a tag that a pinned file names. A tag outside every configured family is never touched.
+branch a live agent's task or a queued item names, a tag a GitHub Release uses (unless its family says
+"releases": "delete": then the Release goes with the tag), a tag in the newest N of its family, and a tag that a
+pinned file names by name or by sha (its own or its commit's). Pinned files are read from repositories, from files
+on this machine and from commands (another machine's files over ssh); one that is not read stops every delete. A
+tag outside every configured family is never touched.
 
 Every ref is deleted only on the pass AFTER the one that planned it, at the same sha (so a dry run, or the first
 pass after an install, deletes nothing), only after its commits were fetched into a local archive repository, and
@@ -16,7 +19,7 @@ import base64, calendar, concurrent.futures, fnmatch, glob, json, os, re, signal
 from .gh import GhError
 
 ACTIVE_RUNS = ('in_progress', 'queued', 'waiting', 'requested', 'pending')
-CACHE_V = 'v2 '          # bump when a projection below changes: a 304 must never return an old shape
+CACHE_V = 'v3 '          # bump when a projection below changes: a 304 must never return an old shape
 MAX_PAGES = 30
 MAX_PIN_FILES = 500
 MAX_BLOB = 1_000_000
@@ -55,9 +58,22 @@ def check_config(cfg, repos):
         if not isinstance(s['environments'], list) or not all(isinstance(x, str) and x for x in s['environments']):
             raise PruneConfigError(f'prune.worktrees {s["name"]}: "environments" must list T3 environment ids')
     for s in p['pins']:
-        if not isinstance(s, dict) or not re.fullmatch(r'[\w.-]+/[\w.-]+', s.get('repo') or '') or not isinstance(
-                s.get('paths'), list) or not s['paths']:
-            raise PruneConfigError('each prune.pins entry needs "repo" (OWNER/NAME) and "paths" (a list)')
+        if not isinstance(s, dict):
+            raise PruneConfigError('each prune.pins entry must be an object')
+        if 'repo' in s:
+            if not re.fullmatch(r'[\w.-]+/[\w.-]+', s.get('repo') or '') or not isinstance(
+                    s.get('paths'), list) or not s['paths']:
+                raise PruneConfigError('a prune.pins repository entry needs "repo" (OWNER/NAME) and "paths" (a list)')
+        elif not isinstance(s.get('name'), str) or not s['name'] or not (
+                _str_list(s.get('globs')) or _str_list(s.get('command'))):
+            raise PruneConfigError('each prune.pins entry needs "repo" and "paths", or "name" and "globs" (files on '
+                                   'this machine) or "command" (a list; prints the pinned text)')
+        else:
+            s.setdefault('repos', [])
+            if not isinstance(s['repos'], list) or not all(
+                    isinstance(x, str) and re.fullmatch(r'[\w.-]+/[\w.-]+', x) for x in s['repos']):
+                raise PruneConfigError(f'prune.pins {s["name"]}: "repos" must be a list of OWNER/NAME')
+        s.setdefault('required', True)
     for r in repos:
         rp = r.get('prune')
         if rp is None:
@@ -80,13 +96,19 @@ def check_config(cfg, repos):
         for f in rp['tags']:
             if not isinstance(f, dict) or not isinstance(f.get('match'), str) or type(
                     f.get('keep')) is not int or f['keep'] < 1 or f.get('order', 'date') not in ('date', 'name') or \
-                    f.get('group', 'match') not in ('match', 'dir'):
+                    f.get('group', 'match') not in ('match', 'dir') or \
+                    f.get('releases', 'keep') not in ('keep', 'delete'):
                 raise PruneConfigError(f'{r["name"]}: each prune.tags entry needs "match", "keep" (>= 1), '
-                                       '"order" date|name and "group" match|dir')
+                                       '"order" date|name, "group" match|dir and "releases" keep|delete')
             f.setdefault('order', 'date')
             f.setdefault('group', 'match')
+            f.setdefault('releases', 'keep')
         if rp.get('archiveSeed'):
             rp['archiveSeed'] = os.path.expanduser(rp['archiveSeed'])
+
+
+def _str_list(v):
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x for x in v)
 
 
 def _load(path, default):
@@ -216,7 +238,15 @@ def read_repo(cg, repo, rp):
            'prRepos': pr_repos}
     if rp['tags']:
         out['tags'] = cg.get(f'repos/{repo}/git/matching-refs/tags/', lambda d: _refs(d, 'refs/tags/'))
-        out['released'] = set(cg.pages(f'repos/{repo}/releases', lambda d: [x['tag_name'] for x in d]))
+        out['released'] = set(releases(cg, repo))
+    return out
+
+
+def releases(cg, repo):
+    """{tag name: [release id, ...]} of every Release, drafts too (one projection: CachedGet keys by path)."""
+    out = {}
+    for tag, rid in cg.pages(f'repos/{repo}/releases', lambda d: [[x['tag_name'], x['id']] for x in d]):
+        out.setdefault(tag, []).append(rid)
     return out
 
 
@@ -254,11 +284,61 @@ def tag_date(gh, repo, sha, typ, dates):
     return dates[sha]
 
 
-def pin_texts(gh, cg, pins, blob_dir):
-    """The text of every file under each pin source's paths (blobs kept by sha on disk: a blob never changes)."""
-    texts = []
+def local_pin_text(globs):
+    """The pinned text on this machine: each file a glob matches, whole, and each folder's path (a kit installer
+    keeps every installed release in <libexec>/versions/<sha>/, so the folder name is the pin). Raises OSError
+    when the globs match nothing (a moved file or a typo must not read as "nothing pinned") or a file is not
+    read."""
+    texts, n = [], 0
+    for g in globs:
+        for path in sorted(glob.glob(os.path.expanduser(g))):
+            n += 1
+            if n > MAX_PIN_FILES:
+                raise OSError(f'more than {MAX_PIN_FILES} pinned files')
+            if os.path.isdir(path):
+                texts.append(path)
+                continue
+            if os.path.getsize(path) > MAX_BLOB:
+                raise OSError(f'{path} is over {MAX_BLOB} bytes')
+            with open(path, encoding='utf-8', errors='replace') as f:
+                texts.append(f.read())
+    if not n:
+        raise OSError('the globs matched no file')
+    return '\n'.join(texts)
+
+
+def _machine_pins(s, run_cmd):
+    if s.get('command'):
+        p = run_cmd(s['command'], capture_output=True, text=True, timeout=s.get('timeoutSeconds', 60))
+        if p.returncode != 0:
+            raise OSError(f'exit {p.returncode}: {(p.stderr or "").strip()[-200:]}')
+        if not (p.stdout or '').strip():
+            raise OSError('the command printed nothing')
+        if len(p.stdout) > MAX_PIN_FILES * MAX_BLOB:
+            raise OSError('the command printed too much')
+        return p.stdout
+    return local_pin_text(s['globs'])
+
+
+def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run):
+    """(text, notes, unread): the text of every file under each repository pin source's paths (blobs kept by sha
+    on disk: a blob never changes), and of each machine source (files here, or a command's output). A repository
+    source not read raises (nothing is deleted). A required machine source not read goes into unread: {repository
+    it pins (its "repos"; '*' for all): why}, and no tag of those repositories is deleted; one with "required":
+    false is left out with a note."""
+    texts, notes, unread = [], [], {}
     os.makedirs(blob_dir, mode=0o700, exist_ok=True)
     for s in pins:
+        if 'repo' not in s:
+            try:
+                texts.append(_machine_pins(s, run_cmd))
+            except (OSError, subprocess.TimeoutExpired) as e:
+                if s.get('required', True):
+                    for x in s.get('repos') or ['*']:
+                        unread[x.lower()] = f'pinned files {s["name"]}: {e}'
+                else:
+                    notes.append(f'pinned files {s["name"]}: {e} (not required)')
+            continue
         ref = s.get('ref') or 'HEAD'
         tree = cg.get(f'repos/{s["repo"]}/git/trees/{q(ref)}?recursive=1', lambda d: {
             'truncated': bool(d.get('truncated')),
@@ -284,7 +364,7 @@ def pin_texts(gh, cg, pins, blob_dir):
                 fh.write(text)
             os.replace(f + '.part', f)
             texts.append(text)
-    return '\n'.join(texts)
+    return '\n'.join(texts), notes, unread
 
 
 # --------------------------------------------------------------------------------------------- live use
@@ -488,6 +568,34 @@ def tag_named(text, tag):
     return re.search(re.escape(tag) + r'(?![A-Za-z0-9])', text or '') is not None
 
 
+def sha_named(text, sha):
+    """A full 40-hex sha in the text (a workflow's `uses: ...@<sha>`, a pin.json "sha", a versions/<sha> folder)."""
+    return re.search(r'(?<![0-9a-fA-F])' + re.escape(sha) + r'(?![0-9a-fA-F])', text or '', re.I) is not None
+
+
+def peel(gh, repo, sha, typ, cache):
+    """The commit an annotated tag points to (kept by tag sha: a tag object never changes)."""
+    for _ in range(4):
+        if typ != 'tag':
+            return sha
+        if sha not in cache:
+            d = gh.rest('GET', f'repos/{repo}/git/tags/{sha}')
+            o = (d or {}).get('object') or {}
+            if not re.fullmatch(r'[0-9a-f]{40}', o.get('sha') or '') or not o.get('type'):
+                raise GhError(f'no object for tag {sha[:12]}')
+            cache[sha] = [o['sha'], o['type']]
+        sha, typ = cache[sha]
+    raise GhError('a tag of a tag of a tag')
+
+
+def tag_family(rp, name):
+    """The first prune.tags family a tag name matches, with its index, or (None, None)."""
+    for i, f in enumerate(rp['tags']):
+        if fnmatch.fnmatchcase(name, f['match']):
+            return i, f
+    return None, None
+
+
 def _natural(s):
     return [(0, int(x), '') if x.isdigit() else (1, 0, x) for x in re.split(r'(\d+)', s)]
 
@@ -571,16 +679,16 @@ def plan_branches(r, seen, cg, live, why_cache=None, held=None):
     return out, kept
 
 
-def plan_tags(gh, r, seen, pins, dates, held=None):
+def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
     rp, repo = r['prune'], r['repo']
     held = held or {}
+    peeled = {} if peeled is None else peeled
     fam = {}
     for name, (sha, typ) in seen['tags'].items():
-        for i, f in enumerate(rp['tags']):
-            if fnmatch.fnmatchcase(name, f['match']):
-                key = name.rsplit('/', 1)[0] if f['group'] == 'dir' and '/' in name else ''
-                fam.setdefault((i, key), []).append((name, sha, typ))
-                break
+        i, f = tag_family(rp, name)
+        if f is not None:
+            key = name.rsplit('/', 1)[0] if f['group'] == 'dir' and '/' in name else ''
+            fam.setdefault((i, key), []).append((name, sha, typ))
     out, kept = [], {}
     for (i, key), tags in fam.items():
         f = rp['tags'][i]
@@ -597,7 +705,8 @@ def plan_tags(gh, r, seen, pins, dates, held=None):
             tags = sorted([t for t in tags if t[0] in when], key=lambda t: (when[t[0]], _natural(t[0])), reverse=True)
         for k, (name, sha, typ) in enumerate(tags):
             hold = _held(name, sha, 'tags', held)
-            if name in seen['released']:
+            released = name in seen['released']
+            if released and f['releases'] == 'keep':
                 kept[name] = 'GitHub Release'
             elif name in seen['runs']:
                 kept[name] = 'active Actions run'
@@ -612,7 +721,16 @@ def plan_tags(gh, r, seen, pins, dates, held=None):
             elif hold:
                 kept[name] = hold
             else:
-                out.append((name, sha, f'older than the newest {f["keep"]} of {label}, no release, not pinned'))
+                try:
+                    commit = peel(gh, repo, sha, typ, peeled)
+                except (GhError, ValueError, TypeError) as e:     # its commit not known: a sha pin could hold it
+                    kept[name] = f'commit not read ({e})'
+                    continue
+                if sha_named(pins, sha) or sha_named(pins, commit):
+                    kept[name] = 'its sha is in a pinned file'
+                else:
+                    out.append((name, sha, f'older than the newest {f["keep"]} of {label}, not pinned' + (
+                        ', its GitHub Release goes too' if released else ', no release')))
     return out, kept
 
 
@@ -691,7 +809,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     fresh_s = 3 * 60 * int((cfg.get('every') or {}).get('prune') or 5) if fresh_s is None else fresh_s
     sd = cfg['stateDir']
     st = _load(os.path.join(sd, 'prune-state.json'), {})
-    for k in ('plans', 'dates', 'worktrees', 'etags', 'why'):
+    for k in ('plans', 'dates', 'peeled', 'worktrees', 'etags', 'why'):
         if not isinstance(st.get(k), dict):
             st[k] = {}
     # what was deleted and what GitHub refused: a small file of its own, written before every delete (a pass that
@@ -711,10 +829,10 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         trees = None
         terrs.append(f'a live agent runs on linked machine {", ".join(sorted(unseen))} and no worktree source lists '
                      'it ("environments"); no branch is deleted this pass')
-    pins, perr = None, None
+    pins, perr, pnotes, unread = None, None, [], {}
     try:
-        pins = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'))
-    except (GhError, OSError, ValueError, KeyError, TypeError) as e:
+        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd)
+    except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         perr = f'pinned files: {e}; nothing is deleted'
     live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
     out, tag_shas, read_all = {}, set(), only is None
@@ -724,7 +842,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 st['plans'].pop(r['name'])
             continue
         rp, repo, name = r['prune'], r['repo'], r['name']
-        s = out[name] = {'mode': 'write' if write else 'dry-run', 'errors': list(terrs), 'planned': [],
+        s = out[name] = {'mode': 'write' if write else 'dry-run', 'errors': list(terrs) + pnotes, 'planned': [],
                          'deleted': [], 'skipped': [], 'kept': {}}
         if perr:
             s['errors'].append(perr)
@@ -759,9 +877,12 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 s['errors'].append(f'branches: {e}; no branch planned')
         elif rp['branches']:
             s['errors'].append('live worktrees, agents or pinned files unknown: no branch is deleted this pass')
-        if rp['tags'] and pins is not None:
+        why_unread = unread.get('*') or unread.get(repo.lower())
+        if rp['tags'] and why_unread:
+            s['errors'].append(f'{why_unread}; no tag is deleted this pass')
+        elif rp['tags'] and pins is not None:
             try:
-                t, kept = plan_tags(gh, r, seen, pins, st['dates'], held)
+                t, kept = plan_tags(gh, r, seen, pins, st['dates'], held, st['peeled'])
                 cands += [('tags', n, sha, why) for n, sha, why in t]
                 s['kept'].update({f'tag {k}': v for k, v in kept.items()})
             except (GhError, ValueError, KeyError, TypeError) as e:
@@ -801,7 +922,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
 
         def released_now():          # the Release list read again (304 when unchanged), once per repository
             if not rel:
-                rel.append(set(cg.pages(f'repos/{repo}/releases', lambda d: [x['tag_name'] for x in d])))
+                rel.append(releases(cg, repo))
             return rel[0]
         for kind, n, sha, why in ready:
             ref = f'{kind}/{n}'
@@ -811,14 +932,18 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             rec = {'t': now, 'at': iso(now), 'repo': repo, 'ref': ref, 'sha': sha, 'why': why,
                    'archive': arch[(kind, sha)]}
 
-            def before_write(ref=ref, sha=sha, rec=rec):
+            def before_write(releases_gone=(), ref=ref, sha=sha, rec=rec):
+                if releases_gone:
+                    rec['releases'] = releases_gone
                 held['gone'][ref] = [sha, now, 'deleting']
                 while len(held['gone']) > GONE_CAP:      # the oldest goes first
                     held['gone'].pop(min(held['gone'], key=lambda x: _when(held['gone'][x])))
                 _save(held_path, hf)
                 _log(log_path, dict(rec, result='deleting'))
+            fam = tag_family(rp, n)[1] if kind == 'tags' else None
             try:
-                res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now)
+                res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now,
+                              with_release=bool(fam and fam['releases'] == 'delete'))
             except GhError as e:
                 res = f'GitHub: {e}'
             if res != 'done':
@@ -837,8 +962,9 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             held['failed'].pop(ref, None)
             _log(log_path, dict(rec, result='deleted'))
             s['deleted'].append(rec)
-    if read_all:      # a tag's date is kept while a tag has that sha
+    if read_all:      # a tag's date and commit are kept while a tag has that sha
         st['dates'] = {k: v for k, v in st['dates'].items() if k in tag_shas}
+        st['peeled'] = {k: v for k, v in st['peeled'].items() if k in tag_shas}
     if save:
         _save(held_path, hf)
         st['etags'] = dict(cg.cache, **cg.kept()) if only else cg.kept()
@@ -851,8 +977,19 @@ def _when(v):
     return v[1] if isinstance(v, list) and len(v) >= 2 and isinstance(v[1], (int, float)) else 0
 
 
-def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None):
-    """Read again, then log, then delete: 'done' or why not."""
+def _release_record(gh, repo, rid):
+    """What a Release held, for the log line before it is deleted (its files are not kept: the commit is)."""
+    d = gh.rest('GET', f'repos/{repo}/releases/{rid}')
+    if not isinstance(d, dict) or d.get('id') != rid:
+        raise GhError(f'release {rid} not read')
+    return {k: d.get(k) for k in ('id', 'tag_name', 'name', 'body', 'draft', 'prerelease', 'created_at',
+                                  'published_at', 'target_commitish')} | {
+        'assets': [{k: a.get(k) for k in ('name', 'size', 'digest')} for a in d.get('assets') or []]}
+
+
+def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None, with_release=False):
+    """Read again, then log, then delete: 'done' or why not. with_release: the tag's GitHub Releases go first
+    (each one's text and file list go to the log line)."""
     try:
         now = gh.rest('GET', f'repos/{repo}/git/ref/{kind}/{q(name)}')
     except GhError as e:
@@ -863,9 +1000,13 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
         return 'gone already'
     if (now.get('object') or {}).get('sha') != sha:
         return 'it moved since the plan'
+    rels = []
     if kind == 'tags':
-        if released_now is None or name in released_now():     # the list, not releases/tags/X: a '/' in a tag
-            return 'a GitHub Release uses it now (or the list was not read)'          # name is safe this way
+        if released_now is None:
+            return 'the Release list was not read'
+        rels = released_now().get(name) or []         # the list, not releases/tags/X: a '/' in a tag name is safe
+        if rels and not with_release:
+            return 'a GitHub Release uses it now'
     else:
         owner = repo.split('/')[0]
         for qs in (f'head={q(owner + ":" + name)}', f'base={q(name)}'):
@@ -877,7 +1018,10 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
     runs = gh.rest('GET', f'repos/{repo}/actions/runs?branch={q(name)}&per_page=20')     # a tag push's run too
     if not isinstance(runs, dict) or any(x.get('status') != 'completed' for x in runs.get('workflow_runs') or []):
         return 'an Actions run uses it now (or GitHub did not say)'
-    before_write()        # the log line comes first: no delete is ever missing from prune.jsonl
+    gone = [_release_record(gh, repo, rid) for rid in rels]
+    before_write(gone)    # the log line comes first: no delete is ever missing from prune.jsonl
+    for rid in rels:      # a pass that stops between the two: next pass sees a tag with no Release, same plan
+        gh.rest('DELETE', f'repos/{repo}/releases/{rid}')
     gh.rest('DELETE', f'repos/{repo}/git/refs/{kind}/{q(name)}')
     return 'done'
 

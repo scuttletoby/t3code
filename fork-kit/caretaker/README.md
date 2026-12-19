@@ -151,12 +151,33 @@ a `filler.queueDir` that is not there, no `parents` to ask T3 about, T3 not answ
 machine that no worktree source lists in `environments` (T3 does not say which branch such an agent works on), or
 pinned files not read. A branch put back by hand at the commit it was deleted at is kept.
 
-A **tag** is only looked at when it matches a `prune.tags` family. It is kept while a GitHub Release uses it, it
-is in `keepTags`, it is one of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the
-newest N per folder, e.g. per `backup/<branch>/`), or a pinned file names it (`prune.pins`: the files under those
-paths in that repository's default branch, or `ref`, e.g. workflows that pin `ci/vNN`). A tag whose date could not
-be read is kept. If the pinned files could not be read (or one is over 1 MB), nothing is deleted. For families
-whose names carry a timestamp (`backup/<branch>-YYYYMMDD`), `"order": "name"` needs no date reads.
+A **tag** is only looked at when it matches a `prune.tags` family (the first one it matches). It is kept while a
+GitHub Release uses it (unless the family says `"releases": "delete"`, see below), it is in `keepTags`, it is one
+of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the newest N per folder, e.g. per
+module in `<module>/vX.Y.Z` or per `backup/<branch>/`), or a pinned file names it, by name or by sha (the tag's own
+sha or, for an annotated tag, its commit's: a workflow's `uses: ...@<sha>`, a `pin.json` `"sha"`, a kit's
+`versions/<sha>/` folder). A tag whose date or commit could not be read is kept. For families whose names carry a
+timestamp or a version, `"order": "name"` needs no date reads.
+
+`prune.pins` lists where pinned files are read:
+
+- `{"repo": "OWNER/REPO", "paths": [".github"]}`: the files under those paths in that repository's default branch
+  (or `ref`), e.g. workflows that pin `ci/vNN`;
+- `{"name": "this machine", "globs": ["~/.config/*/pin.json*", "/usr/local/libexec/*/versions/*"]}`: files on the
+  caretaker's machine (each file's text; a folder counts by its path, so an installed kit's `versions/<sha>/`
+  keeps that release); the globs together must match something;
+- `{"name": "other machine", "command": ["ssh", "<host>", "caretaker", "pins", "<globs>"]}`: another machine's
+  pins (`caretaker pins GLOB...` prints what a `globs` source reads); the command must exit 0 and print something.
+
+A repository source that is not read (a GitHub error, a file over 1 MB) means nothing is deleted that pass. A
+machine source that is not read (globs that match nothing, a command that fails or prints nothing) means no tag
+is deleted that pass in the repositories it lists in `"repos"` (OWNER/NAME; none listed: every repository);
+branches still go. `"required": false` leaves it out with a note instead (only for a machine that holds no pins).
+
+`"releases": "delete"` on a tag family (default `"keep"`): a Release no longer keeps its tag. Right before the
+tag goes, each of its Releases is read (name, text, draft, dates, file names, sizes and digests go into the
+`deleting` log line) and deleted, then the tag. The Release files are not archived: the commit is, so they can
+be built again. Use it only where the newest N releases are all anyone downloads.
 
 How a delete happens:
 
@@ -181,7 +202,9 @@ How a delete happens:
 
 Restore: `gh api repos/OWNER/REPO/git/refs -f ref=refs/heads/BRANCH -f sha=SHA` (or `refs/tags/TAG`, with the tag
 object's sha for an annotated tag); the sha is in `prune.jsonl` and the commit is in the archive (`git -C <archive> push https://github.com/OWNER/REPO.git
-refs/caretaker/heads/SHA:refs/heads/BRANCH` if GitHub no longer has it).
+refs/caretaker/heads/SHA:refs/heads/BRANCH` if GitHub no longer has it). A deleted Release: put the tag back,
+build its files again from that commit and `gh release create TAG <files> --title NAME --notes BODY` with the name
+and text from the `releases` field of its `deleting` log line.
 
 Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota), refs come from
 `git/matching-refs` in one call, and the pinned files are read by blob sha and cached.
@@ -196,7 +219,11 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
     { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"],
       "environments": ["<its T3 environment id>"] }
   ],
-  "pins": [{ "repo": "OWNER/REPO", "paths": [".github"] }]
+  "pins": [
+    { "repo": "OWNER/REPO", "paths": [".github"] },
+    { "name": "this machine", "globs": ["~/.config/*/pin.json*", "/usr/local/libexec/*/versions/*"] },
+    { "name": "other machine", "command": ["ssh", "<host>", "<prints its pin files>"] }
+  ]
 }
 ```
 
@@ -208,7 +235,8 @@ and per repository in `repos[]`:
   "keep": ["release", "release/*", "queue/*", "fork-follow/*", "gh-readonly-queue/*"],
   "prRepos": [],
   "keepTags": ["ci/*"],
-  "tags": [{ "match": "backup/*", "keep": 2, "order": "name", "group": "dir" }],
+  "tags": [{ "match": "backup/*", "keep": 2, "order": "name", "group": "dir" },
+           { "match": "*/v*", "keep": 3, "order": "name", "group": "dir", "releases": "delete" }],
   "archiveSeed": "<a local clone, for a fast archive>"
 }
 ```
