@@ -408,6 +408,41 @@ class Prune(unittest.TestCase):
         self.assertNotIn('tags/v00', self.hub.deletes)
         s = passes(NOW + 2100, pins)        # it reports again: v00 is planned
         self.assertEqual(tags(s), ['tags/v00'])
+
+    def test_report_landing_during_a_pass_counts(self):
+        """Each machine reports about every minute and a pass reads other sources for tens of seconds before it reads
+        the reports: one that landed after the pass started counts (the limit is the clock when the report is read),
+        one stamped after that clock still does not."""
+        machines = os.path.join(self.sd, 'machines')
+        trees = [{'name': 'here', 'command': ['tree-list']}, {'name': 'mac', 'report': True}]
+        c = config(self.sd, worktrees=trees)
+        c['prune']['pins'].append({'name': 'mac', 'report': True, 'repos': [REPO]})
+        prune.check_config(c, c['repos'])
+        tree_list = prune.payload(prune.REPORT_HEAD, 'worktree /m/a\nbranch refs/heads/main\n\n')
+        pins = prune.payload(prune.PINS_HEAD, f'/opt/kit/versions/{sha("t2")}\n')
+        clk, lag = [0.0], [10]
+
+        def slow_tree_list(cmd, **k):   # the local list takes 30 s; the mac reports `lag` s after it started
+            t = clk[0]
+            for data in (tree_list, pins):
+                prune.receive(machines, trees, 'mac', data, t + lag[0], c['prune']['pins'])
+            clk[0] = t + 30
+            return tree_cmd()(cmd, **k)
+
+        def passes(t):
+            clk[0] = t
+            return prune.run_pass(c, self.hub, Work(), t, True, run_cmd=slow_tree_list, archive_fn=fake_archive,
+                                  fetch=self.hub.fetch, clock=lambda: clk[0])['r']
+        tags = lambda s: [x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')]
+        self.hub.tags['v0'] = (sha('t0'), 'commit')
+        passes(NOW)                         # first pass: nothing to compare with
+        s = passes(NOW + 300)               # reports stamped 10 s into the pass, read at 30 s: fresh
+        self.assertFalse(any('ran ahead' in e for e in s['errors']), s['errors'])
+        self.assertEqual(tags(s), ['tags/v0'])
+        lag[0] = 40                         # stamped 10 s after the clock at read time: a clock ran ahead
+        s = passes(NOW + 600)
+        self.assertEqual(tags(s), [])
+        self.assertTrue(any('mac' in e and 'ran ahead' in e for e in s['errors']), s['errors'])
         # receive takes pins only for a configured "report" pin source; such a source names no globs or command
         with self.assertRaisesRegex(ValueError, 'not a "report" pin source'):
             prune.receive(machines, trees, 'pc', pins, NOW)
