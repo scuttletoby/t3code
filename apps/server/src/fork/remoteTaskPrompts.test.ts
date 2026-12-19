@@ -133,6 +133,7 @@ const EXPECTED: RemoteTaskPrompts.TaskPrompts = {
       reason: "to push the release",
     },
   ],
+  pairings: [],
 };
 
 describe("promptsOf", () => {
@@ -143,7 +144,7 @@ describe("promptsOf", () => {
   it("an empty thread waits on nothing (and is found)", () => {
     expect(
       RemoteTaskPrompts.promptsOf({ runs: [], nodes: [], runtimeRequests: [], turnItems: [] }),
-    ).toEqual({ found: true, questions: [], approval: null, secrets: [] });
+    ).toEqual({ found: true, questions: [], approval: null, secrets: [], pairings: [] });
   });
 });
 
@@ -255,7 +256,7 @@ describe("the task prompts route in the server's router", () => {
         const server = yield* serve(true, there);
         const notFound = {
           type: "known",
-          prompts: { found: false, questions: [], approval: null, secrets: [] },
+          prompts: { found: false, questions: [], approval: null, secrets: [], pairings: [] },
         };
         expect(yield* server.read("link-token")).toEqual(notFound);
         there.current = "archived";
@@ -376,6 +377,7 @@ const one = (prompts: Record<string, unknown>) => ({
   questions: [],
   approval: null,
   secrets: [],
+  pairings: [],
   ...prompts,
 });
 
@@ -512,7 +514,7 @@ describe("reportOf", () => {
   it("a thread there that is gone is unknown too", () => {
     const report = RemoteTaskPrompts.reportOf(task(), {
       type: "known",
-      prompts: { found: false, questions: [], approval: null, secrets: [] },
+      prompts: { found: false, questions: [], approval: null, secrets: [], pairings: [] },
     });
     expect(report.next).toContain("its thread on box is gone");
     expect(report.promptsKnown).toBe(false);
@@ -542,7 +544,7 @@ describe("reportOf", () => {
     expect(
       RemoteTaskPrompts.reportOf(task(), {
         type: "known",
-        prompts: { found: true, questions: [], approval: null, secrets: [] },
+        prompts: { found: true, questions: [], approval: null, secrets: [], pairings: [] },
       }),
     ).toEqual({
       hasPendingQuestion: false,

@@ -1,7 +1,8 @@
 /**
  * Fork: what a delegated task's thread here waits on for a person, by the rule of upstream's
  * `pendingTaskApproval`: live questions and approvals of its own runs not ended, and its pending
- * secret cards (label and reason, never a value) and pairing cards.
+ * secret cards (label and reason, never a value); and the thread's pending pairing cards, whose
+ * run may have ended.
  */
 import {
   NodeId,
@@ -160,7 +161,10 @@ export const promptsInRuns = (
         ? [{ itemId: item.id, label: item.label, reason: item.reason }]
         : [],
     ),
-    pairings: items.flatMap((item) =>
+    // A link card outlives its run: the agent ends its turn after asking and the outcome arrives
+    // as a message (upstream counts a pending one as the thread's live work). So every pending
+    // one of the thread counts, not only those of runs still open.
+    pairings: child.turnItems.flatMap((item) =>
       item.type === "link_request" && item.linkStatus === "pending"
         ? [
             {
