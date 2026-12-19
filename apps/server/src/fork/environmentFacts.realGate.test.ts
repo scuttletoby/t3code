@@ -52,6 +52,10 @@ const readOver = (
   agentSlots: Record<string, unknown>,
 ) =>
   EnvironmentFacts.read.pipe(
+    Effect.map(({ placement: { hostKey: _hostKey, ...placement }, ...facts }) => ({
+      ...facts,
+      placement,
+    })),
     Effect.provide(
       SlotGate.layerOver.pipe(
         Layer.provideMerge(

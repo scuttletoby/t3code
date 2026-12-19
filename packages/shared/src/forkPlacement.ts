@@ -50,6 +50,11 @@ export interface PlacementFacts {
   /** `null`: no memory floor set there. `0` keeps nothing back. At the floor is available. */
   readonly memoryFloorMb?: number | null;
   readonly freeMemoryMb?: number | null;
+  /**
+   * The same for every server on one host (a Windows server and the one in its WSL VM): such
+   * servers share one pool of memory, CPU and agent room ({@link shareHosts}). Absent: its own host.
+   */
+  readonly hostKey?: string;
   /** The machine's own clock; never used for age (clocks differ). */
   readonly factsAt: number;
 }
@@ -335,7 +340,9 @@ const H8: Check = (machine) => {
   if (isBadCount(placement.slotsFree))
     return "The machine's free slot count is not a valid number.";
   if (isFiniteNumber(placement.slotsFree) && placement.slotsFree < 1) {
-    return "No agent slot is free there.";
+    return placement.hostKey === undefined
+      ? "No agent slot is free there."
+      : "No agent slot is free there, counting the agents of the other servers on its host.";
   }
   if (isBadCount(placement.memoryFloorMb))
     return "The machine's memory floor is not a valid number.";
@@ -402,6 +409,59 @@ export const checkHardRules = (
     if (only !== undefined && !only.has(rule)) return [];
     const reason = check(machine, task, now);
     return reason === null ? [] : [{ rule, reason }];
+  });
+
+const validCounts = (values: ReadonlyArray<unknown>) =>
+  values.filter((value): value is number => isFiniteNumber(value) && value >= 0);
+
+/**
+ * Servers that report one `hostKey` share that host's room, so it is never counted twice: each is
+ * judged by the group's least free memory and highest CPU, and its free slots less the agents the
+ * others run. A count a server does not report, or reports badly, is left as it is (H2/H8 judge it).
+ */
+const shareHosts = (machines: ReadonlyArray<PlacementMachine>): ReadonlyArray<PlacementMachine> =>
+  machines.map((machine) => {
+    const facts = machine.facts;
+    const key = facts?.placement?.hostKey;
+    if (facts === null || facts.placement === undefined || key === undefined) return machine;
+    const siblings = machines.flatMap((other) =>
+      other !== machine && other.facts?.placement?.hostKey === key ? [other.facts] : [],
+    );
+    if (siblings.length === 0) return machine;
+    const own = facts.placement;
+    const siblingAgents = validCounts(siblings.map((other) => other.placement?.runningAgents));
+    const freeMemory = validCounts(siblings.map((other) => other.placement?.freeMemoryMb));
+    const placement: PlacementFacts = {
+      ...own,
+      ...(isFiniteNumber(own.slotsFree) && own.slotsFree >= 0
+        ? { slotsFree: Math.max(0, own.slotsFree - siblingAgents.reduce((a, b) => a + b, 0)) }
+        : {}),
+      ...(isFiniteNumber(own.freeMemoryMb) && own.freeMemoryMb >= 0
+        ? { freeMemoryMb: Math.min(own.freeMemoryMb, ...freeMemory) }
+        : {}),
+    };
+    const host = facts.hostResources;
+    const hostResources =
+      host === undefined
+        ? undefined
+        : {
+            ...host,
+            availableMemoryBytes: Math.min(
+              host.availableMemoryBytes,
+              ...validCounts(siblings.map((other) => other.hostResources?.availableMemoryBytes)),
+            ),
+            cpuUtilization:
+              host.cpuUtilization === null
+                ? null
+                : Math.max(
+                    host.cpuUtilization,
+                    ...validCounts(siblings.map((other) => other.hostResources?.cpuUtilization)),
+                  ),
+          };
+    return {
+      ...machine,
+      facts: { ...facts, placement, ...(hostResources === undefined ? {} : { hostResources }) },
+    };
   });
 
 /** Here first, then by id: the same machines in any order give the same pick. */
@@ -473,7 +533,7 @@ export const choosePlacement = (input: PlacementInput): PlacementResult => {
   if (mode === "off")
     return { kind: "off", reason: "Placement is off: the task runs as upstream." };
   const { task, now } = input;
-  const machines = stableOrder(input.machines);
+  const machines = shareHosts(stableOrder(input.machines));
   const duplicate = duplicateId(machines);
   if (duplicate !== undefined) {
     const reason = `Two machines share the id ${duplicate}, so none is picked.`;

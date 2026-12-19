@@ -6,7 +6,9 @@ free, and rules in code decide where a delegated task runs. Machines have no fix
 machine gets work as soon as its facts fit.
 
 Placement starts **off**, and then T3 works as upstream's does: an agent names a machine, or the work
-runs here. Fork issue #883 tracks the rows. The settings reference is
+runs here. One exception, whatever the mode: when this machine's agent slots are full, a worktree
+child whose call names no machine goes to a linked machine with room (below). Fork issue #883
+tracks the rows. The settings reference is
 [`server.placement`](settings/server.placement.md) and [`server.placementNeeds`](settings/server.placementNeeds.md).
 
 ## What is built
@@ -38,6 +40,24 @@ which commit (`git ls-remote`, read when the notice is sent). A branch that is n
 pushed, or was merged and deleted. A task that ran in another repository than the parent's is not
 looked up, and the notice says so. It also says when the branch is not known, for example when this
 server restarted while the machine was away.
+
+## When this machine is full
+
+A `delegate_task` worktree child that this machine refuses with `slots_full` (which starts nothing)
+is sent to the linked machine the rules below pick, in any placement mode, from the parent's pushed
+commit (P7), and the reply says where it went. A machine that refuses it too, with `slots_full` or
+`usage_pacing_hold`, passes it to the next. Only when none takes it is the call refused
+`slots_full`, and the message names every linked machine and why each was passed over. The pick is
+stored first, so a retry with the same `clientRequestId` goes where the first try went; when none
+took it, the retry tries this machine first again. A call that names a machine is never moved, and
+a shared child (which works in this machine's folder) stays here.
+
+Servers on one host (a Windows server and the one in its WSL VM) share that host's room. Each
+reports a key made from its host name (WSL uses the Windows computer name unless `wsl.conf` sets
+another), and servers with the same key are judged together: by the least free memory and the
+highest CPU any of them reports, and with free slots less the agents the others run. A server
+next to a full one is then not counted as fresh room. Two hosts with the same name count as one,
+which only ever counts less room.
 
 ## Set up a machine
 
@@ -117,7 +137,7 @@ CPU, weight); ties go to this machine.
 | H5   | it has every label of a "never meet" group                                                                |
 | H6   | it lacks a label the project's work needs                                                                 |
 | H7   | it does not have exactly one checkout of the project's repository, or lacks the provider or model         |
-| H8   | no agent slot is free, free memory is below its floor, or its CPU is at 95 % or more                      |
+| H8   | no agent slot is free, free memory is below its floor, or its CPU is at 95 % or more (one host: shared)   |
 | H9   | the task was itself placed: a placed task's children run where it runs                                    |
 
 The engine is `packages/shared/src/forkPlacement.ts`; the advice that calls it is
