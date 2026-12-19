@@ -6,7 +6,7 @@ import contextlib, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit_fixture as kf  # noqa: E402
-from ghapps import admin, common as c, install  # noqa: E402
+from ghapps import admin, common as c, gitcred, install  # noqa: E402
 from ghapps.common import Refused  # noqa: E402
 
 SHA_A, SHA_B = 'a' * 40, 'b' * 40
@@ -45,6 +45,12 @@ class FakeOps(install.Ops):
     def visudo_ok(self, path):
         self.calls.append(('visudo', path and os.path.basename(path)))
         return self.visudo(path)
+
+    def agent_git(self, user, args):
+        """The real git, on the fake agent home only."""
+        proc = subprocess.run([c.GIT, *args], capture_output=True, cwd=self.host.root, text=True,
+                              env={'PATH': c.SAFE_PATH, 'HOME': self.homes[user], 'GIT_CONFIG_NOSYSTEM': '1'})
+        return proc.returncode, proc.stdout, proc.stderr
 
     def run_as(self, user, cmd):
         self.calls.append(('run_as', user, cmd))
@@ -117,8 +123,8 @@ class Install(Base):
         text = kf.read(sudoers)
         self.assertIn('agent ALL=(ghrun) NOPASSWD: /usr/local/libexec/gh-apps/gh-as\n', text)
         self.assertIn('ghrun ALL=(ghkeys) NOPASSWD: /usr/local/libexec/gh-apps/gh-mint\n', text)
-        self.assertIn(f'Defaults!{c.PRIV_AS} env_reset, !setenv, secure_path="{c.SAFE_PATH}"\n', text)
-        # sudo's I/O logging never keeps the token gh-mint prints
+        # sudo's I/O logging never keeps the token gh-mint (or gh-as --git-credential) prints
+        self.assertIn(f'Defaults!{c.PRIV_AS} env_reset, !setenv, secure_path="{c.SAFE_PATH}", !log_output\n', text)
         self.assertIn(f'Defaults!{c.MINT} env_reset, !setenv, secure_path="{c.SAFE_PATH}", !log_output\n', text)
         self.assertEqual(os.readlink(self.host.path(c.WRAPPER)), self.host.path(c.LIBEXEC) + '/current/bin/gh-as')
         self.assertEqual(json.loads(kf.read(self.host.path(c.CONFIG)))['agent_users'], ['agent'])
@@ -449,6 +455,29 @@ class Install(Base):
                 self.assertEqual(self.quiet(install.self_check_main), 1)
 
 
+    def test_git_credential_puts_the_app_helper_first_and_keeps_the_users_own(self):
+        gitconfig = self.host.path('/home/agent/.gitconfig')
+        with open(gitconfig, 'w') as f:   # what gh auth setup-git writes
+            f.write('[credential "https://github.com"]\n\thelper =\n\thelper = !/usr/bin/gh auth git-credential\n')
+        git = lambda args: self.ops.agent_git('agent', args)  # noqa: E731
+        helpers = lambda: git(['config', '--global', '--get-all', gitcred.HELPER_KEY])[1].split('\n')[:-1]  # noqa
+        self.install(git_credential=True)
+        self.assertEqual(helpers(), ['', c.GIT_HELPER, '!/usr/bin/gh auth git-credential'])
+        self.assertEqual(git(['config', '--global', '--get', gitcred.PATH_KEY])[1], 'true\n')
+        self.assertTrue(json.loads(kf.read(self.host.path(c.CONFIG)))['git_credential'])
+        self.assertEqual(os.readlink(self.host.path(c.GIT_HELPER)),
+                         self.host.path(c.LIBEXEC) + '/current/bin/git-credential-gh-apps')
+        self.assertEqual(install.git_problems(self.ops), [])
+        first = snapshot(self.host.root)
+        self.install()                                        # run again (flag kept from the config): no change
+        self.assertEqual(snapshot(self.host.root), first)
+        with open(gitconfig, 'a') as f:                       # gh auth setup-git again: resets the list
+            f.write('[credential "https://github.com"]\n\thelper =\n\thelper = !/usr/bin/gh auth git-credential\n')
+        self.assertIn('agent agent: git asks', '\n'.join(install.git_problems(self.ops)))
+        self.install(git_credential=False)                    # off: our line goes, the user's own stays
+        self.assertEqual(helpers(), ['', '!/usr/bin/gh auth git-credential', '', '!/usr/bin/gh auth git-credential'])
+        self.assertEqual(install.git_problems(self.ops), [])
+
     @unittest.skipIf(os.geteuid() == 0, 'root sees into every folder')
     def test_self_check_as_an_agent_skips_what_it_cannot_see(self):
         self.install()
@@ -497,6 +526,13 @@ class Admin(Base):
                 admin.add_key(self.ops, name, app_id, repo, 5, FAKE_PEM)
         with self.assertRaisesRegex(Refused, "app name 'gh' is not allowed"):   # gh-as gh -- gh ... = the command
             admin.add_key(self.ops, 'gh', 11, 'octo/x', 5, FAKE_PEM)
+
+    def test_one_app_on_two_repositories_is_two_app_files(self):
+        self.add_key(name='demo', repo='octo/demo')
+        self.add_key(name='demo-other', repo='octo/other')   # same App id, its key fed again
+        self.assertEqual(sorted((a['app_id'], a['repo']) for a in map(c.load_app, c.app_names())),
+                         [(11, 'octo/demo'), (11, 'octo/other')])
+        self.assertEqual(c.app_for_repo('octo/other')['name'], 'demo-other')
 
     def test_key_on_stdin_must_be_a_private_key(self):
         def read(data):

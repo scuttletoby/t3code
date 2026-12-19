@@ -1,6 +1,7 @@
 {
   "tests": [
     "fork-kit/gh-apps/tests/install.test.py",
+    "fork-kit/gh-apps/tests/gitcred.test.py",
     "fork-kit/gh-apps/tests/mint.test.py",
     "fork-kit/gh-apps/tests/parity.test.py",
     "fork-kit/gh-apps/tests/policy.test.py",

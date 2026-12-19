@@ -1,7 +1,8 @@
 # gh-apps: GitHub App tokens for agents, without giving agents the keys
 
 `gh-as` lets an agent run a short list of `gh` commands as a GitHub App, on one repository, while the agent's
-own user can never read the App's private key or a token. It is option H-B of the gate-trust design: two
+own user can never read the App's private key, nor a token unless the owner turns on git credentials for the host
+(below). It is option H-B of the gate-trust design: two
 service users, one sudoers file, code in a root-owned folder.
 
 Linux only for now (v1). It needs `python3`, `sudo` (with `@includedir /etc/sudoers.d`), `visudo`, `useradd`,
@@ -49,6 +50,13 @@ agent user                 ghrun (sudo, one fixed command)           ghkeys (sud
   (`!log_output`), so a token never lands in a sudo log.
 - Each call runs in its own folder under `/var/lib/gh-apps/run`, locked by an open file that `gh` holds too, so
   killing the wrapper (even with `kill -9`) never lets a later call delete a folder `gh` still uses.
+- **git over https (opt-in per host).** With `--git-credential` at install, `git clone`, `fetch` and `push` of a
+  repository that has an App use a token of that App, through the credential helper
+  `/usr/local/bin/git-credential-gh-apps` (username `x-access-token`, password the token). It answers only `get`
+  for `https://github.com/OWNER/NAME[.git]`, and asks the privileged `gh-as --git-credential` (the same sudoers
+  line, the same App lookup, the same `gh-mint`). Any other host or repository, no App for it, the feature off, or
+  any refusal: it prints nothing and git asks its next helper, the user's own login. Off by default: then
+  `gh-as --git-credential` refuses and the helper stays silent.
 
 ## What it stops, and what it does not
 
@@ -60,6 +68,8 @@ agent user                 ghrun (sudo, one fixed command)           ghkeys (sud
 | Plant a `git` or `gh` in `PATH`                                                            | **no effect**: fixed paths only                                                                 |
 | Upload the key through a file flag (`--body-file /etc/gh-apps/keys/x.pem`)                 | **no**: the agent itself opens the file, and cannot read it                                     |
 | Use a token on another repository or host                                                  | **no**: one-repository tokens, `GH_HOST` fixed, `-R` must name the App's repository             |
+| Get a raw token (git credentials **off**, the default)                                     | **no**: `gh-as --git-credential` refuses                                                        |
+| Get a raw token (git credentials **on**)                                                   | **yes**: one hour, one repository, all of the App's permissions on it (see below)               |
 | Rulesets, protection, Environments, secrets, members, disabling workflows                  | **no**, through `gh-as`                                                                         |
 
 What it does **not** stop:
@@ -69,7 +79,12 @@ What it does **not** stop:
   repository, the App's own permissions (never admin).
 - **Anything the agent does with its own login.** If the agent user also has a person's `gh` or git login, that
   login can do all of the above itself. Stage 2 of the gate-trust design removes it; this kit does not.
-- **git push.** git cannot use these tokens yet; it stays on whatever login the agent user has.
+- **A raw token, with git credentials on.** The helper hands git (so the agent) a token: one hour, one
+  repository, with **all** of the App's permissions on that repository. gh-as's command guard does not bind it: the
+  agent can call the API with it directly, for an hour. It is still far less than a person's token on the same
+  user: that one reaches every repository the person can reach, often with admin, and lasts until someone revokes
+  it; this one ends by itself, names one repository and has only what the App was given (never admin). Turn it on
+  only where agents push, and give the App only what agents need. git over ssh is not covered.
 - **Root.** Anyone with root on the host can read the keys. Run the install and `gh-apps-admin` in a shell no
   agent sees.
 - **The App's permissions.** gh-as limits commands, not the App: each token gets all of the App's permissions
@@ -84,11 +99,12 @@ What it does **not** stop:
 | Path                                          | Owner, mode                  | What                                                     |
 | --------------------------------------------- | ---------------------------- | -------------------------------------------------------- |
 | `/usr/local/bin/gh-as`                        | link                         | the wrapper the agent runs                               |
+| `/usr/local/bin/git-credential-gh-apps`       | link                         | the git credential helper (used only when turned on)     |
 | `/usr/local/libexec/gh-apps/versions/<sha>/`  | root 755                     | the code of one release, with `MANIFEST.sha256`          |
 | `/usr/local/libexec/gh-apps/current`          | link                         | the release in use (switched in one step on upgrade)     |
 | `/usr/local/libexec/gh-apps/gh-as`, `gh-mint` | links                        | the two commands sudo allows                             |
 | `/usr/local/sbin/gh-apps-admin`               | link                         | the owner's command (root)                               |
-| `/etc/gh-apps/config.json`                    | root 644                     | `gh` path and the agent users                            |
+| `/etc/gh-apps/config.json`                    | root 644                     | `gh` path, agent users, `git_credential` (default false) |
 | `/etc/gh-apps/apps/<name>.json`               | root 644                     | app id, installation id, repository                      |
 | `/etc/gh-apps/keys/<name>.pem`                | root:ghkeys 640 (folder 750) | App private keys                                         |
 | `/etc/gh-apps/installed.tsv`                  | root 644                     | every path, owner, mode and hash (what self-check reads) |
@@ -130,6 +146,37 @@ Placeholders in CAPITALS. As root, in a shell no agent sees.
    be, for the same repository, and a broken app file could be for any: one broken file stops every `gh-as` call
    until the owner fixes or removes it. So an agent can never pick a stronger App.
    `gh-apps-admin list`, `gh-apps-admin remove-app APP_NAME` and `gh-apps-admin self-check` do the rest.
+
+   **One App on several repositories:** each app file names one repository, so set it up once per repository,
+   under another name, with the same App id. The key is already on the host, so feed that file:
+
+   ```
+   gh-apps-admin add-key OTHER_NAME --app-id AGENT_APP_ID --repo OWNER/OTHER < /etc/gh-apps/keys/APP_NAME.pem
+   ```
+
+   The App must be installed on that repository too. Each name gets its own cached token, made for its own
+   repository only. On a key rotation, run `add-key` again for every name of that App.
+
+3. **git credentials** (optional, per host). Run the bootstrap (or `gh-apps-install install`) again with
+   `--git-credential`; `--no-git-credential` turns it off again (with neither, the installed value stays). As each
+   agent user, the installer sets in that user's `~/.gitconfig`:
+
+   ```
+   [credential "https://github.com"]
+   	helper =
+   	helper = /usr/local/bin/git-credential-gh-apps
+   	helper = THE USER'S OWN HELPERS, AS BEFORE (for example !/usr/bin/gh auth git-credential)
+   	useHttpPath = true
+   ```
+
+   The empty `helper =` resets the list, so the App helper comes first and the user's own login answers every
+   repository without an App. A helper set only in `/etc/gitconfig` would not work: `gh auth setup-git` writes
+   such a reset in `~/.gitconfig`, which wipes it. For the same reason, running `gh auth setup-git` again later
+   puts the App helper out of first place: `gh-as --self-check` (as the agent), `gh-apps-admin self-check` and
+   the installer then say `git asks ... first`; run the installer again to fix it. Running it again changes
+   nothing when it is right. Turning it off removes only the App helper line. `useHttpPath` makes path-aware
+   helpers (such as `store`) key their entries by repository; gh's helper does not care. A repository's own
+   `.git/config` could reset the list too; self-check does not look there.
 
 Old copies: the installer removes each agent's old `~/.cache/gh-apps`, `~/.local/bin/gh-as` and
 `~/.local/bin/gh-app-token`. Keys in `~/.config/gh-apps` were readable by the agent, so they count as leaked: they

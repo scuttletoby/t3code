@@ -2,6 +2,7 @@
 # gh-apps bootstrap: installs the gh-apps kit of one release of this fork. Run as root, in a shell no agent sees:
 #
 #   sh gh-apps-bootstrap.sh --repo FORK_OWNER/FORK --sha RELEASE_SHA --agent-user AGENT_USER [--gh-path /usr/bin/gh]
+#      [--git-credential | --no-git-credential]   (agents' git gets App tokens; default: as installed, else off)
 #
 # It refuses a sha that is not a commit on the fork's protected release branch (ci-release), downloads exactly
 # that commit, prints the sha and the hash of what it downloaded, and runs its installer (safe to run again).
@@ -14,13 +15,14 @@ unset TMPDIR CURL_HOME SSL_CERT_FILE SSL_CERT_DIR || true
 
 die() { echo "gh-apps-bootstrap: $*" >&2; exit 1; }
 
-repo='' sha='' agent='' gh_path='' branch='ci-release' api='https://api.github.com' codeload='https://codeload.github.com'
+repo='' sha='' agent='' gh_path='' git_credential='' branch='ci-release' api='https://api.github.com' codeload='https://codeload.github.com'
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo) repo="${2-}"; shift 2 ;;
     --sha) sha="${2-}"; shift 2 ;;
     --agent-user) agent="${2-}"; shift 2 ;;
     --gh-path) gh_path="${2-}"; shift 2 ;;
+    --git-credential|--no-git-credential) git_credential="$1"; shift ;;
     --release-branch) branch="${2-}"; shift 2 ;;
     *) die "unknown option $1 (see the top of this file)" ;;
   esac
@@ -59,4 +61,5 @@ kit="$top/fork-kit/gh-apps"
 echo "gh-apps-bootstrap: release $sha of $repo, download sha256 $(sha256sum "$work/kit.tar.gz" | cut -d' ' -f1)"
 set -- install --source "$kit" --sha "$sha" --agent-user "$agent"
 [ -z "$gh_path" ] || set -- "$@" --gh-path "$gh_path"
+[ -z "$git_credential" ] || set -- "$@" "$git_credential"
 python3 -I -B "$kit/sbin/gh-apps-install" "$@"
