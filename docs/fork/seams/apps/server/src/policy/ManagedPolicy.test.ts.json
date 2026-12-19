@@ -1,0 +1,9 @@
+{
+  "why": "Upstream's policy baseline test (fixtures/current.json) requires every manageable top-level setting in upstream's fixture. Fork settings are the fork's: apps/server/src/policy/managedSettings.forkKeys.test.ts covers how a policy manages them, so the baseline check leaves FORK_SERVER_SETTING_KEYS out instead of the fork rewriting upstream's fixture each release. Upstream's one-line filter is split over three lines (the one lost line).",
+  "added": [
+    "FORK_SERVER_SETTING_KEYS,",
+    "const missingSettings = manageableTopLevelKeys",
+    ".filter((key) => !FORK_SERVER_SETTING_KEYS.includes(key)) // Fork: forkKeys.test.ts covers these",
+    ".filter((key) => !(key in settings));"
+  ]
+}
