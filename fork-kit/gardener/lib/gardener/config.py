@@ -177,7 +177,7 @@ def project(obj, where):
         'timeZone': (str, '', _zone),
         'model': (dict, None, None),
         'checks': (list, REQ, None),
-        'thread': (str, '', _thread_or_empty),
+        'thread': (str, '', _thread_or_empty),  # unused since fork #2167; kept so old files load
         'repair': (dict, None, None),
         'brief': (dict, None, None),
     }, where)

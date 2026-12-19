@@ -403,10 +403,10 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
-    id: "work-panel",
-    title: "Work panel",
+    id: "sidebar-memory",
+    title: "Sidebar memory",
     to: FORK_PAGE,
-    searchTerms: ["work panel workPanelEnabled ci checks queue runs side panel capacity"],
+    searchTerms: ["sidebar memory ram machines total sidebarMemoryEnabled right click"],
     environmentOnly: true,
   },
   {

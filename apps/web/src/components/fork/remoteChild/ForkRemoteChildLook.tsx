@@ -16,7 +16,7 @@ import { getProviderClient } from "@t3tools/client-runtime/provider-clients";
 import { useEnvironment } from "../../../state/environments";
 import { machineUnreachable, remoteChildDriver } from "./remoteChildLook.logic";
 
-export const isKnownDriver = (kind: string) => getProviderClient(kind) !== undefined;
+const isKnownDriver = (kind: string) => getProviderClient(kind) !== undefined;
 
 /** The row's props as upstream passes them: the task record and the provider there. */
 export function useRemoteChildLook(row: {

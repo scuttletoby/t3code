@@ -146,10 +146,10 @@ Two differences that come from the method, not the lane (both keep the gate at "
 - **Commit:** Actions tests a pull request's merge commit with its base; the lane tests the head commit. A
   difference can come from the base.
 
-## Work panel rows
+## Status rows
 
 `ci-lane status --json` prints one row per job of each open head (commit, what, part, attempt, state, start, time,
-note), for a CI view (T3's work panel, #1136, no longer shows CI since #1572).
+note), for a CI view.
 
 ## Config
 

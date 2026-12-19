@@ -1,0 +1,5 @@
+- Change: The sidebar has a Memory section: memory in use on each machine switched on for this device and, with two or more, the total over those that answered. Right-click the sidebar and tick Memory to show or hide it (also Settings → Fork → Sidebar memory). The work panel (an orchestrator's fleet activity view with slots and free memory per machine, the gardener's last run and the slot filler's queue) and its `fork.workPanel` call are gone; the side panel shows the Lineage list again.
+- Why: The owner wanted only the memory figures, for every machine and in total, where they are always in view; the rest of the work panel went unused.
+- Setting: `client.sidebarMemoryEnabled`
+- Default: off
+- PR: [#2167](https://github.com/scuttletoby/t3code/pull/2167)

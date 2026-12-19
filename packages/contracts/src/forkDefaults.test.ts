@@ -66,7 +66,6 @@ describe("fork setting defaults", () => {
       "server.antigravityUsageLimits",
       "server.assistant",
       "client.ownerQuestionsPage",
-      "client.workPanelEnabled",
     ]);
   });
 });
