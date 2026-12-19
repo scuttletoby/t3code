@@ -24,6 +24,7 @@ import { AttachmentToolkit } from "../mcp/toolkits/attachment/tools.ts";
 import { DeviceToolkit } from "../mcp/toolkits/device/tools.ts";
 import { EnvironmentToolkit } from "../mcp/toolkits/environment/tools.ts";
 import { FeedbackToolkit } from "../mcp/toolkits/feedback/tools.ts";
+import { HomeWidgetToolkit } from "../mcp/toolkits/homeWidgets/tools.ts";
 import { HtmlToolkit } from "../mcp/toolkits/html/tools.ts";
 import { IssuesToolkit } from "../mcp/toolkits/issues/tools.ts";
 import { MessageToolkit } from "../mcp/toolkits/message/tools.ts";
@@ -91,6 +92,7 @@ const TOOLKITS: ReadonlyArray<readonly [string, { readonly tools: object }]> = [
   ["device", DeviceToolkit],
   ["environment", EnvironmentToolkit],
   ["feedback", FeedbackToolkit],
+  ["homeWidgets", HomeWidgetToolkit],
   ["html", HtmlToolkit],
   ["issues", IssuesToolkit],
   ["message", MessageToolkit],

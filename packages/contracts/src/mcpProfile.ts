@@ -80,6 +80,7 @@ export const MCP_T3_TOOL_GROUPS = [
   "playtest",
   "workflows",
   "feedback",
+  "widgets",
   "lanes",
   "read",
   "start",

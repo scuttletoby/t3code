@@ -105,6 +105,7 @@ function metadataFromTranscript(transcript: ProviderReplayTranscript): {
 export function layer(input: {
   readonly transcript: CodexReplay.CodexAppServerReplayTranscript;
   readonly driver?: CodexReplay.CodexAppServerReplayDriver;
+  readonly settings?: Layer.Layer<ServerSettings.ServerSettingsService>; // Fork: a test's settings
 }) {
   const layerReplay =
     input.driver === undefined
@@ -146,7 +147,7 @@ export function layer(input: {
       Layer.mergeAll(
         layerReplayClientFactory,
         layerServerConfig,
-        ServerSettings.layerTest().pipe(Layer.orDie),
+        input.settings ?? ServerSettings.layerTest().pipe(Layer.orDie), // Fork: a test's settings
         IdAllocator.layer,
         PortScanner.layerTest,
       ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),

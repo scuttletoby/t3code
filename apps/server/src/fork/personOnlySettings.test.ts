@@ -278,6 +278,8 @@ const OPEN_KEYS_REVIEWED: Readonly<Record<string, string>> = {
   "t3_thread_send $.outputSchema": OUTPUT_SCHEMA,
   "t3_project_create $.defaultModelSelection.options": MODEL_SELECTION,
   "t3_project_update $.defaultModelSelection.options": MODEL_SELECTION,
+  "t3_theme_set $.sidebarRowLayout":
+    "upstream's sidebar row layout (each line's row items), checked and written to that one setting only",
   "t3_thread_configure $.modelSelection.options": MODEL_SELECTION,
   "t3_thread_import $.modelSelection.instanceId": MODEL_SELECTION,
   "t3_thread_import $.modelSelection.model": MODEL_SELECTION,
