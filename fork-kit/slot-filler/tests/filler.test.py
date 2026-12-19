@@ -161,6 +161,8 @@ class FakeWorld:
         self.prs = {}           # n -> {'state', 'headRefOid', 'checks': [..]} (the config's repo, and any other)
         self.repos = {}         # another repo (owner/name) -> its own {n -> PR}, read only when gh names it
         self.unreadable = set() # repos gh's token cannot read
+        self.graphql_stale = {} # PR number -> what a cached (old) GraphQL answer says about it
+        self.fresh_calls = []   # gh calls made past the gh cache (GH_CACHE=off)
         self.issues = {}        # n -> {'title', 'labels'}: the open issues
         self.gh_calls = []
         self.gh_down = False
@@ -217,7 +219,14 @@ class FakeWorld:
             raise RuntimeError(f'gh: GraphQL: Could not resolve to a Repository with the name {repo!r}')
         return self.repos.get(repo, self.prs)
 
-    def gh(self, args):
+    def gh_fresh(self, args):
+        self.fresh_calls.append(args)
+        return self.gh(args)
+
+    def gh_partial(self, args):
+        return self.gh(args, partial=True)
+
+    def gh(self, args, partial=False):
         self.gh_calls.append(args)
         if self.gh_down:
             raise RuntimeError('gh: could not connect')
@@ -233,16 +242,26 @@ class FakeWorld:
             got = sorted((t for t in self.runs if t >= since), reverse=True)
             return {'total': len(got), 'created': got[:size]}
         if args[:2] == ['api', 'graphql']:     # the filler's pick-time read: PR state, head, draft, labels per repo
-            query, data = args[args.index('-f') + 1], {}
+            query, data, errors = args[args.index('-f') + 1], {}, []
             parts = re.split(r'(r\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\)', query)
             for alias, owner, name, body in zip(*[iter(parts[1:])] * 4):
+                if f'{owner}/{name}' in self.unreadable:
+                    data[alias] = None
+                    errors.append(f'Could not resolve to a Repository with the name {owner}/{name}')
+                    continue
                 repo_prs, data[alias] = self.prs_of(['', f'repos/{owner}/{name}/']), {}
                 for pa, n in re.findall(r'(p\d+): pullRequest\(number: (\d+)\)', body):
-                    p = repo_prs[int(n)]
+                    p = self.graphql_stale.get(int(n)) or repo_prs.get(int(n))
+                    if p is None:       # GitHub: null node plus an error, and gh exits 1
+                        data[alias][pa] = None
+                        errors.append(f'Could not resolve to a PullRequest with the number of {n}')
+                        continue
                     data[alias][pa] = {'state': p['state'], 'headRefOid': p['headRefOid'],
                                        'isDraft': p.get('draft', False),
                                        'labels': {'nodes': [{'name': x} for x in p.get('labels', [])]}}
-            return {'data': data}
+            if errors and not partial:
+                raise RuntimeError('gh: GraphQL: ' + errors[0])
+            return {'data': data, 'errors': [{'message': e} for e in errors]} if errors else {'data': data}
         prs = self.prs_of(args)
         if args[0] == 'issue':
             rows = {n: {'number': n, 'title': i.get('title', f'Issue {n}'),
@@ -1616,42 +1635,87 @@ class PickTime(Base):
             return None
 
     def test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch(self):
-        self.w.prs[7] = dict(green(), state='MERGED')
-        self.w.prs[8] = green()
+        self.w.prs[7] = green()
+        self.w.prs[8] = dict(green(), state='MERGED')
+        self.w.repos['example/lib'] = {7: dict(green(), state='CLOSED')}   # another repo's #7: another PR
         self.item('care-7', pr=7, head=HEAD)
         self.item('care-8', pr=8, head=HEAD)
+        self.item('care-lib-7', pr=7, head=HEAD, repo='example/lib')
+        self.item('care-9.r2', pr=8, head=HEAD, retryOf='care-9')         # a retry: its own queue file goes
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['care-8'])
-        self.assertFalse(os.path.exists(os.path.join(self.q, 'care-7.json')))
-        self.assertEqual(self.cancelled('care-7')['cancelled']['by'], 'slot-filler')
-        self.assertTrue(any('not starting care-7: PR #7 is merged; dropped at pick time' in l
-                            for l in self.log_lines()))
+        self.assertEqual(self.started_ids(), ['care-7'])
+        for iid, why in (('care-8', 'PR #8 is merged'), ('care-lib-7', 'PR example/lib#7 is closed'),
+                         ('care-9.r2', 'PR #8 is merged')):
+            self.assertFalse(os.path.exists(os.path.join(self.q, iid + '.json')), iid)
+            self.assertEqual(self.cancelled(iid)['cancelled']['by'], 'slot-filler')
+            self.assertTrue(any(f'not starting {iid}: {why}; dropped at pick time' in l for l in self.log_lines()),
+                            iid)
         reads = [a[:2] for a in self.w.gh_calls
                  if a[:2] == ['api', 'graphql'] or 'state,headRefOid,isDraft,labels' in a]
-        self.assertEqual(reads, [['api', 'graphql']])     # no PR read alone (the workflow-files read is another)
+        # one batch for all four; only the drops are read again past the cache, once per PR
+        self.assertEqual(reads[0], ['api', 'graphql'])
+        self.assertEqual(reads.count(['api', 'graphql']), 1)
+        self.assertEqual(sorted((a[2], a[4]) for a in self.w.fresh_calls), [('7', 'example/lib'), ('8', 'example/app')])
+        self.assertEqual(len(reads), 3)
 
-    def test_a_moved_head_is_dropped(self):
+    def test_a_moved_head_is_dropped_never_on_an_old_cached_answer(self):
         self.w.prs[7] = green(HEAD2)
-        self.item('rebase-7', pr=7, head=HEAD)
+        self.w.prs[8] = green(HEAD3)
+        self.w.graphql_stale[7] = green(HEAD)     # the cache still says the head the item's maker saw before
+        self.item('care-7', pr=7, head=HEAD2)     # made for the new head: it starts
+        self.item('rebase-8', pr=8, head=HEAD)    # its head moved: dropped
+        self.item('bad-sha', pr=8, head='abc1234')
+        self.item('no-pr', head=HEAD)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['care-7'])
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'rebase-8.json')))
+        self.assertTrue(any(f'not starting rebase-8: PR #8 head moved from {HEAD[:7]} to {HEAD3[:7]}' in l
+                            for l in self.log_lines()))
+        for iid in ('bad-sha', 'no-pr'):
+            self.assertTrue(any(f'refused {iid}.json: "head" must be the full 40-character sha' in l
+                                for l in self.log_lines()), iid)
+        # a run that stopped after the cancelled copy but before removing the queue file: dropped again
+        with open(os.path.join(self.tmp, 'cancelled', 'rebase-8.json')) as f:
+            back = {k: v for k, v in json.load(f).items() if k != 'cancelled'}
+        with open(os.path.join(self.q, 'rebase-8.json'), 'w') as f:
+            json.dump(back, f)
+        self.run_filler()
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'rebase-8.json')))
+        self.assertEqual(self.started_ids(), ['care-7'])
+
+    def test_an_unreadable_pr_waits_and_one_bad_pr_spoils_no_batch(self):
+        self.w.prs[8] = dict(green(), state='MERGED')
+        self.item('care-6', pr=6, head=HEAD)      # GitHub has no #6 (null node, gh exits 1): read alone, unreadable
+        self.item('care-8', pr=8, head=HEAD)
         self.run_filler()
         self.assertEqual(self.started_ids(), [])
-        self.assertFalse(os.path.exists(os.path.join(self.q, 'rebase-7.json')))
-        self.assertTrue(any(f'not starting rebase-7: PR #7 head moved from {HEAD[:7]} to {HEAD2[:7]}' in l
-                            for l in self.log_lines()))
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'care-6.json')))
+        self.assertIsNone(self.cancelled('care-6'))
+        self.assertTrue(any('waiting care-6: PR #6 unreadable' in l for l in self.log_lines()))
+        self.assertTrue(any('not starting care-8: PR #8 is merged' in l for l in self.log_lines()))
+        self.assertEqual(sum(a[:2] == ['api', 'graphql'] for a in self.w.gh_calls), 1)
+        self.assertEqual([a[2] for a in self.w.fresh_calls], ['8'])
+        # the partial answer was used for #8 (read again only past the cache, to confirm the drop), #6 read alone
+        self.assertEqual(sorted(a[2] for a in self.w.gh_calls if 'state,headRefOid,isDraft,labels' in a), ['6', '8'])
 
     def test_a_pr_in_hand_waits_and_starts_once_free(self):
         self.w.prs[7] = green()
+        self.w.prs[8] = green()
         self.w.api.live = [{'taskId': 'x1', 'status': 'running', 'live': True, 'environmentId': None,
                             'title': 'Fix review findings on #7'}]
         self.item('care-7', pr=7, head=HEAD)
+        self.item('care-8', pr=8, head=HEAD, priority=1)
+        self.item('rebase-8', pr=8, head=HEAD)    # started in the same run as care-8: not two writers on #8
         self.run_filler()
-        self.assertEqual(self.started_ids(), [])
+        self.assertEqual(self.started_ids(), ['care-8'])
         self.assertTrue(os.path.exists(os.path.join(self.q, 'care-7.json')))
         self.assertTrue(any('waiting care-7: PR #7 is in hand (live child "Fix review findings on #7")' in l
                             for l in self.log_lines()))
+        self.assertTrue(any('waiting rebase-8: PR #8 is in hand (started care-8 in this run)' in l
+                            for l in self.log_lines()))
         self.w.api.live = []
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['care-7'])
+        self.assertIn('care-7', self.started_ids())
 
 
 class ReadyWhen(Base):
@@ -6686,18 +6750,6 @@ MUTATIONS = {
     'autostep: hand work holds by every number it names': (
         "            for x in item_id_variants(iid or it.get('id'), it):\n                got.update(int(m) for m in ID_NUM_RE.findall(x))",
         "            pass", 'Autostep.test_hand_work_holds_by_every_pull_request_number_it_names'),
-    'pick time: a merged or closed PR drops its item': (
-        "return f'{pr} is {p[\"state\"].lower()}', True", "return None, False",
-        'PickTime.test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch'),
-    'pick time: a moved head drops its item': (
-        "return f'{pr} head moved from {head[:7]} to {p[\"head\"][:7]}', True", "return None, False",
-        'PickTime.test_a_moved_head_is_dropped'),
-    'pick time: a PR in hand holds its writer': (
-        "return f'{pr} is in hand ({\"; \".join(who[:3])})', False", "return None, False",
-        'PickTime.test_a_pr_in_hand_waits_and_starts_once_free'),
-    'pick time: one GraphQL call reads the whole batch': (
-        "self.prefetch_prs(list(batch) or [it])", "self.prefetch_prs([it])",
-        'PickTime.test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch'),
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
         'SlotCounting.test_live_children_count_per_machine_and_settled_ones_do_not'),

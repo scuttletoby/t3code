@@ -1368,10 +1368,18 @@ class Api(t3_api.Client):
                 if isinstance(m, dict) and isinstance(m.get('environmentId'), str)}
 
 
-def gh_json(cfg, args):
+def gh_json(cfg, args, fresh=False, partial=False):
+    """gh's JSON answer. `fresh`: past a gh cache wrapper (GH_CACHE=off: GitHub itself answers). `partial`: a
+    GraphQL answer that has errors (gh exits 1) still gives its `data`, so one bad node spoils only itself."""
     cmd = list(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh']) + args
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                       env=dict(os.environ, GH_CACHE='off') if fresh else None)
     if r.returncode != 0:
+        if partial:
+            with contextlib.suppress(ValueError):
+                d = json.loads(r.stdout or 'null')
+                if isinstance(d, dict) and isinstance(d.get('data'), dict):
+                    return d
         raise RuntimeError((r.stderr or r.stdout).strip()[:200] or f'gh exit {r.returncode}')
     return json.loads(r.stdout or 'null')
 
@@ -1699,6 +1707,8 @@ class World:
         self.api = Api(cfg)
         self.now = utc_now
         self.gh = lambda args: gh_json(cfg, args)
+        self.gh_fresh = lambda args: gh_json(cfg, args, fresh=True)
+        self.gh_partial = lambda args: gh_json(cfg, args, partial=True)
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
         self.memory = read_local_memory
@@ -1764,6 +1774,9 @@ class Filler:
         self.pr_cache = {}
         self.fresh_prs = set()   # (repo, PR) the pick-time batch read (or tried to) this run (prefetch_prs)
         self.owner_briefs = {}   # brief path -> its text, for pr_owners, read once per run
+        self.owner_started = None   # raw_items(started_dir) for pr_owners, read once per run
+        self.confirmed_prs = set()   # (repo, PR) read past the gh cache this run, before a drop (live_pr_problem)
+        self.started_prs = {}    # (repo, PR) -> id of the item started for it in this run (an owner for pr_owners)
         self.run_cache = {}   # (repo, head, check name) -> the newest run, read once per run (newest_run)
         self.known_repos_cache = None   # known_repos(), read once per run
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
@@ -2176,15 +2189,16 @@ class Filler:
         return None, f'{name} has no project for {repo} (its "projects")'
 
     # --- GitHub ----------------------------------------------------------------------------------------------
-    def pr(self, n, repo=None):
+    def pr(self, n, repo=None, fresh=False):
         """The PR's state, head, draft and labels, read once per run per repo and number. `repo`: the item's (default:
-        the config's), so one number in two repos is two PRs."""
+        the config's), so one number in two repos is two PRs. `fresh`: read again now, past the gh cache."""
         repo = repo or self.cfg.get('repo')
         if not repo:
             raise RuntimeError('config has no "repo" for PR checks')
         key = (repo.lower(), n)
-        if key not in self.pr_cache:
-            d = self.w.gh(['pr', 'view', str(n), '-R', repo, '--json', 'state,headRefOid,isDraft,labels'])
+        if key not in self.pr_cache or fresh:
+            d = (self.w.gh_fresh if fresh else self.w.gh)(['pr', 'view', str(n), '-R', repo, '--json',
+                                                            'state,headRefOid,isDraft,labels'])
             labels = d.get('labels') if isinstance(d.get('labels'), list) else None
             self.pr_cache[key] = {'state': d.get('state'), 'head': d.get('headRefOid'), 'green': None,
                                   'draft': d.get('isDraft'), 'repo': repo,
@@ -2702,22 +2716,23 @@ class Filler:
                                '{ nodes { name } } }' for n in nums)
                 parts.append(f'r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {prs} }}')
             try:
-                d = self.w.gh(['api', 'graphql', '-f', 'query=query { ' + ' '.join(parts) + ' }'])
-                data = d['data']
-                got = {}
-                for i, (r, nums) in enumerate(sorted(repos.items())):
-                    for n in nums:
-                        node = data[f'r{i}'][f'p{n}']
-                        labels = (node.get('labels') or {}).get('nodes')
-                        got[(r, n)] = {
-                            'state': node.get('state'), 'head': node.get('headRefOid'), 'green': None,
-                            'draft': node.get('isDraft'), 'repo': want[(r, n)],
-                            'labels': [x.get('name') for x in labels if isinstance(x, dict)]
-                            if isinstance(labels, list) else None}
+                data = self.w.gh_partial(['api', 'graphql', '-f', 'query=query { ' + ' '.join(parts) + ' }'])['data']
             except Exception as e:  # noqa: BLE001 - GitHub down or an odd answer: each PR is read alone
                 self.note('prs/batch', f'pick-time PR read failed ({type(e).__name__}: {str(e)[:160]}); each PR is '
                           'read alone')
                 continue
+            got = {}
+            for i, (r, nums) in enumerate(sorted(repos.items())):
+                for n in nums:
+                    node = (data.get(f'r{i}') or {}).get(f'p{n}') if isinstance(data.get(f'r{i}'), dict) else None
+                    if not isinstance(node, dict):
+                        continue          # a repository or PR GitHub did not give: that PR is read alone (pr())
+                    labels = (node.get('labels') or {}).get('nodes') if isinstance(node.get('labels'), dict) else None
+                    got[(r, n)] = {
+                        'state': node.get('state'), 'head': node.get('headRefOid'), 'green': None,
+                        'draft': node.get('isDraft'), 'repo': want[(r, n)],
+                        'labels': [x.get('name') for x in labels if isinstance(x, dict)]
+                        if isinstance(labels, list) else None}
             for key, p in got.items():
                 old = self.pr_cache.get(key)
                 if isinstance(old, dict) and old.get('head') == p['head'] and old.get('green') is not None:
@@ -2735,6 +2750,10 @@ class Filler:
         pr = f'PR {self.pr_label(n, repo)}'
         try:
             p = self.pr(n, repo)
+            if (p.get('state') in ('MERGED', 'CLOSED') or p.get('head') != head) and \
+                    (str(repo).lower(), n) not in self.confirmed_prs:
+                p = self.pr(n, repo, fresh=True)    # a drop is for good: never on a cached (maybe old) answer
+                self.confirmed_prs.add((str(repo).lower(), n))
         except Exception as e:  # noqa: BLE001 - GitHub down: never start on an unknown state, never drop on one
             return f'{pr} unreadable ({str(e)[:120]})', False
         if p.get('state') in ('MERGED', 'CLOSED'):
@@ -2754,10 +2773,13 @@ class Filler:
         task the filler started for an item that names it, or a live child whose title names it, the caretaker's
         "nobody works on it"). Queued items are no owners, and the item's own earlier runs are not others."""
         own = base_item_id(it['id'], it)
-        started = self.raw_items(self.started_dir)
+        if self.owner_started is None:
+            self.owner_started = self.raw_items(self.started_dir)
+        started = self.owner_started
         busy = self.fix_red_busy(repo, n, getattr(self, 'children_now', None) or [], [], started, self.owner_briefs)
         mine = {f'started {iid}' for iid, rec, _ in started if base_item_id(iid, rec) == own}
-        return [b for b in busy if b not in mine]
+        now = self.started_prs.get((str(repo).lower(), n))     # started in this run: not in T3's live list yet
+        return [b for b in busy if b not in mine] + ([f'started {now} in this run'] if now else [])
 
     def drop_stale(self, path, it, why):
         """Moves a queue item that can only waste a run (its PR merged, closed or pushed since it was made) to the
@@ -6007,6 +6029,8 @@ class Filler:
         frm = (' from the backlog' if it.get('backlog') else
                f' (retry of {it["retryOf"]})' if it.get('retryOf') else '')
         tier_info = f' [{jk}: {provider}/{model or "default"}{f"/{effort}" if effort else ""}]' if tc else ''
+        if pr_number_ok(it.get('pr')) and it.get('kind') != 'lens':
+            self.started_prs.setdefault((str(self.item_repo(it)).lower(), it['pr']), it['id'])
         self.log(f'started {it["id"]}{frm} on {intent["machine"]} as {instance}{tier_info}{skipped}: task '
                  f'{ans["taskId"]} ({it["kind"]}, "{it["title"][:80]}")'
                  + (f'; one run for {", ".join(m["id"] for m in it["batch"])} too' if it.get('batch') else ''))
@@ -6463,14 +6487,12 @@ class Filler:
                 for name in (it.get('machines') or list(self.cfg['machines'])):
                     wanted.setdefault(name, set()).add(it['kind'])
                 continue
+            live_why = None
             if it.get('head') is not None and not it.get('backlog'):
-                why, drop = self.live_pr_problem(it, [x[0] for x in items[at:]])
-                if why and drop:
-                    self.drop_stale(src or os.path.join(self.q, (it.get('retryOf') or it['id']) + '.json'), it, why)
-                    continue
-                if why:
-                    self.note(key, f'waiting {it["id"]}: {why}')
-                    waits(it)
+                live_why, drop = self.live_pr_problem(it, [x[0] for x in items[at:]])
+                if live_why and drop:
+                    # src: a retry's queue file (its run id differs); else the item is its own queue file
+                    self.drop_stale(src or os.path.join(self.q, it['id'] + '.json'), it, live_why)
                     continue
             hold = self.parent_hold(self.parent_of(it))
             if hold:
@@ -6483,7 +6505,7 @@ class Filler:
                 self.note(key, f'waiting {it["id"]}: {held}; kept')
                 waits(it)       # work that waits: no idle alarm, and it starts after the reset
                 continue
-            why = self.ready(it) or self.dispatch_problem(it)
+            why = live_why or self.ready(it) or self.dispatch_problem(it)
             if not why and it.get('pick'):
                 why = self.take_issues(it)
                 if why:
