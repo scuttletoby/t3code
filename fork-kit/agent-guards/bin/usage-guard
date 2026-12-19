@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """usage-guard: PreToolUse hook. Refuses starting a child agent (delegate_task, t3_thread_launch,
-create_threads) if the target Claude or Codex account cannot start.
-Config: ~/.config/usage-guard/config.json (account map, threshold). Exit 2 = refuse."""
+create_threads) if the target Claude or Codex account cannot start, and, in usage reserve mode (common/usage_reserve.py:
+a configured account's weekly window at or above its reserve line), every child start that is not important,
+the native Agent tool included.
+Config: ~/.config/usage-guard/config.json (account map, threshold, reserve). Exit 2 = refuse."""
 import datetime
 import json
 import os
@@ -11,6 +13,7 @@ _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
 import t3_codex_usage  # noqa: E402
+import usage_reserve  # noqa: E402
 
 CFG = os.path.expanduser(os.environ.get("USAGE_GUARD_CONFIG", "~/.config/usage-guard/config.json"))
 
@@ -18,19 +21,39 @@ def refuse(msg):
     print("usage-guard: " + msg, file=sys.stderr)
     sys.exit(2)
 
+MCP_TOOLS = ("delegate_task", "t3_thread_launch", "create_threads")
+AGENT_TOOLS = ("Agent", "Task")   # Claude Code's native subagent tool (Task: its older name)
+
+
 def main():
     try:
         ev = json.load(sys.stdin)
     except Exception:
         refuse("could not read the hook input: start refused")
     tool = ev.get("tool_name", "")
-    if not any(tool.endswith(t) for t in ("delegate_task", "t3_thread_launch", "create_threads")):
+    native = tool in AGENT_TOOLS
+    if not native and not any(tool.endswith(t) for t in MCP_TOOLS):
         return
+    inp = ev.get("tool_input") or {}
+    if not isinstance(inp, dict):
+        refuse("the tool input is not an object: start refused")
+    now = datetime.datetime.now(datetime.timezone.utc)
     try:
         cfg = json.load(open(CFG))
+        if not isinstance(cfg, dict):
+            raise ValueError("not an object")
+    except FileNotFoundError:
+        if native:
+            return   # no guard set up on this machine: the native tool was never guarded without one
+        refuse(f"config {CFG} unreadable (missing): start refused")
     except Exception as e:
+        if native:   # reserve mode with the usage unknown: important work still starts
+            reserve_gate(None, ev, tool, [inp], now, unreadable=f"config {CFG} unreadable ({e})")
+            return
         refuse(f"config {CFG} unreadable ({e}): start refused")
-    inp = ev.get("tool_input") or {}
+    if native:
+        reserve_gate(cfg, ev, tool, [inp], now)
+        return
     targets = []
     if tool.endswith("create_threads"):
         for t in inp.get("threads") or [inp]:
@@ -38,7 +61,39 @@ def main():
     else:
         targets.append(inp)
     for t in targets:
+        if not isinstance(t, dict):
+            refuse("each thread must be an object: start refused")
         check(cfg, t)
+    reserve_gate(cfg, ev, tool, targets, now)
+
+
+def reserve_gate(cfg, ev, tool, targets, now, unreadable=None):
+    """Usage reserve mode: a call with any start that is not important is refused whole; each start's decision is
+    logged. Stateless: the same reading and input give the same answer on every run."""
+    if unreadable:
+        st, r = {"on": True, "account": "usage-guard config", "left": None, "why": unreadable}, None
+    else:
+        st = usage_reserve.state(cfg, now)
+        if not st or not st["on"]:
+            return
+        r = usage_reserve.config(cfg)[0]
+    native = tool in AGENT_TOOLS
+    decided = []
+    for inp in targets:
+        inp = inp if isinstance(inp, dict) else {}
+        shape = (usage_reserve.read_only_agent(r, inp.get("subagent_type")) if native
+                 else usage_reserve.read_only_start(inp))
+        decided.append((inp, *usage_reserve.declared(r, usage_reserve.strings(inp), shape)))
+    started = all(kind for _, kind, _ in decided)
+    for inp, kind, reason in decided:
+        title = inp.get("description") or inp.get("title") or ""
+        usage_reserve.log(r, {"tool": tool, "account": st["account"], "left": st["left"], "unknown": st["why"],
+                              "started": started, "kind": kind, "reason": str(reason)[:300],
+                              "title": str(title)[:120], "session": ev.get("session_id"), "cwd": ev.get("cwd")}, now)
+    for _, kind, reason in decided:
+        if not kind:
+            refuse(usage_reserve.refusal(st, r, reason))
+
 
 def target_of(inp):
     tgt = inp.get("target", {})
@@ -140,4 +195,9 @@ def check(cfg, inp):
         refuse(f"usage data for {acct} is {age:.0f} min old (limit {cfg.get('maxAgeMinutes', 45)}): refresh it in T3 (provider status) before starting")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - a crashed hook (exit 1) would let the start through: refuse it
+        refuse(f"internal error ({type(e).__name__}: {e}): start refused")
