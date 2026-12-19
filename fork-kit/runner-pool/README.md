@@ -30,6 +30,7 @@ launcher that runs the job unit itself (the runner, its file view and network) b
 Slot names are `<repo>-<N>`: `[a-z0-9-]`, at most 27 characters, a launcher NAME.
 
 **Users.** The slot `web-1` has two users:
+
 - `rp-web-1`, the job. It has no subuid range and its own group only.
 - `rp-web-1-d`, Docker. It has its own group, plus the job's group so it can read the job's folder.
 
@@ -38,17 +39,18 @@ It is added only when no line of anyone else overlaps it, and its lines are writ
 
 **Folders.**
 
-| Folder | Owner | What it is |
-| --- | --- | --- |
-| `/var/lib/runner-pool/job/<slot>` | the job | The job's folder (0710). Containers bind from here only. |
-| `/run/runner-pool/<slot>` | the job | Its run folder, holding the gate's socket. |
-| `/run/runner-pool/<slot>-d` | the `-d` user | Its run folder, holding dockerd's own socket. |
-| `/var/lib/runner-pool/docker/<slot>` | the `-d` user | dockerd's data-root (0700). |
-| `/run/runner-pool/.state/<slot>` | root | lease.json, the slice name, the `clean` and `wiping` marks, and the helper's and the gate's file views. |
+| Folder                               | Owner         | What it is                                                                                              |
+| ------------------------------------ | ------------- | ------------------------------------------------------------------------------------------------------- |
+| `/var/lib/runner-pool/job/<slot>`    | the job       | The job's folder (0710). Containers bind from here only.                                                |
+| `/run/runner-pool/<slot>`            | the job       | Its run folder, holding the gate's socket.                                                              |
+| `/run/runner-pool/<slot>-d`          | the `-d` user | Its run folder, holding dockerd's own socket.                                                           |
+| `/var/lib/runner-pool/docker/<slot>` | the `-d` user | dockerd's data-root (0700).                                                                             |
+| `/run/runner-pool/.state/<slot>`     | root          | lease.json, the slice name, the `clean` and `wiping` marks, and the helper's and the gate's file views. |
 
 **Units.**
 
 `runner-pool-docker@<slot>.service`, the helper:
+
 - runs dockerd-rootless as the `-d` user, bound to the job unit and in its slice;
 - uses the job's network namespace;
 - has a delegated cgroup: rootlesskit (no detach-netns, own pid and cgroup namespaces) moves itself and dockerd into
@@ -60,11 +62,13 @@ It is added only when no line of anyone else overlaps it, and its lines are writ
 - has the systemd walls rootless Docker can live with (no syscall filter, namespace or address-family limits).
 
 `runner-pool-dockergate@<slot>.socket` and `.service`, the gate:
+
 - runs as the `-d` user;
 - has no network;
 - has the full systemd walls, with no new privileges and an empty capability set.
 
 **Slice.** `runner-pool-<repo>-<class>-<N>.slice` has:
+
 - MemoryMax and MemorySwapMax=0;
 - CPUQuota and TasksMax;
 - IPAddressDeny of every private range except localhost and Docker's own pool (172.31.0.0/16), as one
@@ -82,6 +86,7 @@ runner-pool docker-up web-1          # prints the job's DOCKER_HOST socket
 
 **The wipe**, in order (as the job unit's `ExecStopPost=+`, which systemd still runs in the job's mount namespace:
 every verb first joins the host's, and the kit must be installed where the job's view shows it, under `/usr`):
+
 1. Kill the slice.
 2. Stop the gate and the helper.
 3. Unmount and delete the slot's folders and dockerd's data.
@@ -90,11 +95,13 @@ every verb first joins the host's, and the kit must be installed where the job's
    `/var/tmp`, `/dev/shm` and `/dev/mqueue`, SysV IPC, and keys.
 
 When the scan finds nothing, the slot is `clean`. When it finds something, the slot is quarantined:
+
 - the evidence goes to `/var/lib/runner-pool/quarantine/<slot>/evidence.txt`;
 - the slot gets no lease until a person looks, removes the cause and runs `runner-pool unquarantine <slot>` (it wipes
   and scans again).
 
 **The state question.** What happens when a part runs again, stops half-way, or meets old or empty state:
+
 - Each step either finishes or leaves a mark. A wipe writes `wiping` first. A wipe that finds that mark left by an
   earlier wipe treats it as evidence and quarantines.
 - A lease refuses a slot that is quarantined, leased or not clean (it wipes first when the slot is not clean). It
