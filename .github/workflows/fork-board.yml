@@ -1,0 +1,63 @@
+name: Fork board
+
+# Fork only. Keeps the Roadmap board (the `board` section of .t3code/issues.json) in step after each push to main, never on
+# a timer of its own: it follows Fork issue state (a push to main, so a merge, starts that), after that run has closed the
+# issues the merge fixed. Each run is board-sync's backfill: open issues and pull requests get their card with Status,
+# Priority and Area from their labels, issues closed and pull requests merged in the last 7 days (Fork issue state's own
+# window) get a card in Done, a pull request closed unmerged leaves the board. It reads the state as it is now, so a run
+# again, a dropped run or one stopped half-way end in the same board (fork-ci/actions/board-sync/README.md).
+# Not on issue or pull request events: pr-guard (fork-contracts.test.py) lets no workflow here start on them, nor on the
+# end of a workflow they start. BOARD_TOKEN is a secret of the environment `board` (deployment branches: main only), a
+# classic token with the project and repo scopes; without it the board is skipped with a warning.
+# workflow_dispatch: the same by hand, with a longer window (30: the last month's finished work).
+on:
+  workflow_run:
+    workflows: [Fork issue state]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      done_days:
+        description: Also add the issues closed and pull requests merged in the last N days, in Done
+        type: number
+        default: 30
+      dry_run:
+        description: Only print what it would write
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One at a time and never cut off: GitHub keeps one waiting run, and each run does the whole board.
+concurrency:
+  group: fork-board
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Board
+    if: ${{ github.repository_id == '1455037189' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: board
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: |
+            /.t3code/issues.json
+            /fork-ci/actions/board-sync/
+            /fork-ci/actions/issue-state/
+            /fork-ci/actions/root-cause/
+          sparse-checkout-cone-mode: false
+
+      - name: Sync the board
+        uses: ./fork-ci/actions/board-sync
+        with:
+          command: backfill
+          done-days: ${{ github.event_name == 'workflow_dispatch' && inputs.done_days || 7 }}
+          dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          board-token: ${{ secrets.BOARD_TOKEN }}
