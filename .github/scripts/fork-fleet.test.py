@@ -253,6 +253,8 @@ class FakeGitHub:
             return {'jobs': copy.deepcopy(self.jobs[int(m[1])])}
         if m := re.fullmatch(r'GET actions/runs/(\d+)', route):
             return copy.deepcopy(self.runs[int(m[1])])
+        if re.fullmatch(r'POST actions/jobs/\d+/rerun', route):
+            return {}
         if m := re.fullmatch(r'POST actions/runs/(\d+)/(cancel|rerun|rerun-failed-jobs)', route):
             if m[2] == 'cancel' and self.on_cancel:
                 self.on_cancel(int(m[1]))
@@ -1222,11 +1224,18 @@ class ReleasePool(unittest.TestCase):
         self.assertIsNotNone(ff.workflow_mismatch(CFG, POOLS[WAITING], release))
         self.assertIsNone(ff.workflow_mismatch(CFG, POOLS[WAITING], tests))
 
-    def route(self, e=None, event=PUSH, mode='', beat=None):
-        e = dict(release_env() if e is None else e, FLEET_MODE=mode)
+    def route(self, e=None, event=PUSH, mode='', beat=None, on_main=True):
+        e = dict(release_env() if e is None else e, FLEET_MODE=mode, RELEASE_SHA=SHA)
         if beat is not None:
             e[MAC['beacon']] = beat
-        return quiet(ff.route_release, CFG, e, event, now=lambda: T0, nonce=NONCE)
+        asked = []
+
+        def check(cfg, sha):
+            asked.append(sha)
+            return None if on_main else f'commit {sha[:12]} is not on main'
+        got = quiet(ff.route_release, CFG, e, event, now=lambda: T0, nonce=NONCE, release_check=check)
+        self.assertLessEqual(set(asked), {SHA})   # preflight's resolved commit, never the workflow's own
+        return got
 
     def test_route_sends_the_macos_jobs_to_a_free_mac(self):
         got, _ = self.route(beat=beacon(1), e=release_env(GITHUB_RUN_ATTEMPT='3'))
@@ -1245,6 +1254,8 @@ class ReleasePool(unittest.TestCase):
                 GITHUB_WORKFLOW_REF=f'{REPO}/.github/workflows/fork-follow.yml@refs/heads/main')),
             'a manual run of another branch': dict(beat=beacon(1), e=release_env(
                 GITHUB_REF='refs/heads/fork/x', GITHUB_WORKFLOW_REF=f'{REPO}/{RELEASE}@refs/heads/fork/x')),
+            'a manual run on main that builds a commit not on main (its ref input: a branch, a pull request head)':
+                dict(beat=beacon(1), on_main=False),
         }
         for name, kw in cases.items():
             with self.subTest(name):
@@ -1255,18 +1266,79 @@ class ReleasePool(unittest.TestCase):
             out, ev = os.path.join(d, 'out'), os.path.join(d, 'event.json')
             with open(ev, 'w') as f:
                 json.dump(PUSH, f)
-            e = dict(release_env(), GITHUB_OUTPUT=out, GITHUB_EVENT_PATH=ev, FLEET_MODE='')
-            quiet(ff.cmd_route_release, CFG, e)
+            e = dict(release_env(), GITHUB_OUTPUT=out, GITHUB_EVENT_PATH=ev, FLEET_MODE='', RELEASE_SHA=SHA)
+            on_main = lambda cfg, sha: None   # noqa: E731
+            quiet(ff.cmd_route_release, CFG, e, release_check=on_main)
             with open(out) as f:
                 hosted = dict(line.split('=', 1) for line in f.read().splitlines())
             self.assertEqual(hosted, {'attempt': '1', 'watch': 'false', 'want': '0', **{k: '' for k in RELEASE_KEYS}})
             os.remove(out)
             e[MAC['beacon']] = beacon(1, at=time.time())
-            quiet(ff.cmd_route_release, CFG, e)
+            quiet(ff.cmd_route_release, CFG, e, release_check=on_main)
             with open(out) as f:
                 got = dict(line.split('=', 1) for line in f.read().splitlines())
             self.assertEqual((got['watch'], got['want']), ('true', str(len(RELEASE_KEYS))))
             self.assertEqual([json.loads(got[k])[0] for k in RELEASE_KEYS], [MAC['label']] * len(RELEASE_KEYS))
+
+    def test_the_release_commit_must_be_on_main(self):
+        """Nightly audit #2220: a manual release on main builds its ref input, and the Mac must not build a branch, an
+        unmerged pull request's head or another fork's commit. A real git server (file://), read as the check reads
+        GitHub: commits only, anonymously."""
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = os.path.join(tmp, 'srv', REPO)
+            os.makedirs(srv)
+            g = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'HOME': tmp, 'PATH': os.environ['PATH'],
+                 'GIT_AUTHOR_NAME': 'A', 'GIT_AUTHOR_EMAIL': 'a@example.invalid', 'GIT_COMMITTER_NAME': 'A',
+                 'GIT_COMMITTER_EMAIL': 'a@example.invalid'}
+
+            def git(*args):
+                return subprocess.run(['git', *args], cwd=srv, env=g, check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(msg):
+                git('commit', '-q', '--allow-empty', '-m', msg)
+                return git('rev-parse', 'HEAD')
+            git('init', '-q', '-b', 'main')
+            git('config', 'uploadpack.allowFilter', 'true')
+            git('config', 'uploadpack.allowAnySHA1InWant', 'true')
+            old, tip = commit('one'), commit('two')
+            git('checkout', '-q', '-b', 'fork/x', old)
+            branch = commit('a branch only')
+            git('checkout', '-q', '--detach', old)
+            head = commit('a pull request head')
+            git('update-ref', 'refs/pull/7/head', head)
+            git('checkout', '-q', 'main')
+            with unittest.mock.patch.object(ff, 'SYNC_REMOTE', f'file://{tmp}/srv/{{}}'):
+                self.assertIsNone(ff.release_commit_refused(CFG, tip))
+                self.assertIsNone(ff.release_commit_refused(CFG, old))
+                for name, sha, said in [('a branch\'s commit', branch, 'not on main'),
+                                        ('a pull request head', head, 'not on main'),
+                                        ('a commit the repository does not have', 'f' * 40, 'cannot be told'),
+                                        ('a branch name', 'fork/x', 'not a full sha')]:
+                    with self.subTest(name):
+                        self.assertIn(said, ff.release_commit_refused(CFG, sha))
+
+    def test_the_gate_checks_the_release_runs_ref_input(self):
+        def gate(inputs, on_main=True):
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, 'event.json')
+                with open(path, 'w') as f:
+                    json.dump(dict(PUSH, **({} if inputs is None else {'inputs': inputs})), f)
+                asked, stops = [], []
+
+                def check(cfg, sha):
+                    asked.append(sha)
+                    return None if on_main else 'not on main'
+                e = release_env(GITHUB_EVENT_PATH=path, FORK_FLEET_RUN='5', FORK_FLEET_ATTEMPT='1')
+                got, _ = quiet(ff.gate, CFG, e, stop=lambda why: stops.append(why) or 1, release_check=check)
+            return got, len(stops), asked
+        self.assertEqual(gate({'ref': 'main', 'publish': 'false'}), (0, 0, []))
+        self.assertEqual(gate({'ref': SHA}), (0, 0, [SHA]))
+        for name, (inputs, on_main) in {'a commit not on main': ({'ref': SHA}, False),
+                                        'a branch': ({'ref': 'fork/x'}, True),
+                                        'no ref input': ({}, True), 'no inputs': (None, True)}.items():
+            with self.subTest(name):
+                self.assertEqual(gate(inputs, on_main)[:2], (1, 1))
 
     def watch(self, jobs, want=2, appear=None):
         gh = FakeGitHub()
@@ -1322,10 +1394,32 @@ class ReleasePool(unittest.TestCase):
                 a_job(12, mac_labels('mac_verify'), status='completed', runner='r', conclusion='cancelled',
                       completed=T0 + 60)),
         }
-        for name, (run, job) in cases.items():
+        cases['the watch cancelled the run, the tests with it'] = (
+            cases['no runner took the build (the watch cancelled the run)'][0],
+            cases['no runner took the build (the watch cancelled the run)'][1],
+            a_job(20, ['ubuntu-24.04'], status='completed', runner='GitHub Actions 2', conclusion='cancelled',
+                  completed=T0 + bound, name='Tests / Test (1)'))
+        for name, (run, *jobs) in cases.items():
             with self.subTest(name):
-                got, writes, _ = self.rescue(run, job)
+                got, writes, _ = self.rescue(run, *jobs)
                 self.assertEqual((got, writes), (0, [('POST', 'actions/runs/5/rerun-failed-jobs')]))
+
+    def test_the_rescue_never_re_runs_another_red_of_the_release(self):
+        """Nightly audit #2220: a release whose tests went red gets no retry (and no publish on a flaky pass) only
+        because its Mac job failed too: the Mac's jobs alone are re-run, from the first one, the rest is a person's."""
+        done = dict(event='workflow_dispatch', path=RELEASE, status='completed', conclusion='failure')
+        red = a_job(20, ['ubuntu-24.04'], status='completed', runner='GitHub Actions 2', conclusion='failure',
+                    completed=T0 + 60, name='Tests / Test (1)')
+        build = a_job(11, mac_labels('mac_build'), status='completed', runner='r', conclusion='success',
+                      completed=T0 + 60)
+        verify = a_job(12, mac_labels('mac_verify'), status='completed', runner='r', conclusion='failure',
+                       completed=T0 + 90)
+        got, writes, log = self.rescue(a_run(**done), red, build, verify)
+        self.assertEqual((got, writes), (0, [('POST', 'actions/jobs/12/rerun')]))
+        self.assertIn('Tests / Test (1) failed on its own and is left to a person', log)
+        got, writes, _ = self.rescue(a_run(**done), red, dict(build, conclusion='failure'),
+                                     dict(verify, conclusion='skipped'))
+        self.assertEqual((got, writes), (0, [('POST', 'actions/jobs/11/rerun')]))
 
     def test_the_rescue_leaves_everything_else_alone(self):
         done = dict(event='workflow_dispatch', path=RELEASE, status='completed')

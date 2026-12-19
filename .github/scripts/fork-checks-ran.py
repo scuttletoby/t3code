@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Did fork-checks.yml pass on this pull request's head? (issues #401 and #430, run by fork-tests.yml's fork_ci_result job)
 
-Owner 12-18: pull request runs no longer call it. fork-checks.yml checks no pull request (Fork tests daily calls it on
-main), and fork_ci_result runs its fork-checks steps only outside pull requests and their head runs, where this script
-passes (below). It stays until a follow-up retires it with the policies' fork_checks section.
+Owner 12-18: the owner's own pull requests skip it (fork-tests.yml's changes job says `light` for them, and their
+fork-checks run in Fork tests daily on main). Every other author's pull request is still checked by fork-checks.yml on
+each event, and this script is the only required gate of that check (fork-checks.yml's header; fork_ci_result runs
+its fork-checks steps whenever a run is not light): keep it while anyone else can open a pull request here.
 
 fork-checks.yml runs on pull_request_target, which GitHub blocks from 2026-12-02 unless a repository Actions policy
 allows it for that file (.github/fork-actions-policies.json). Its checks are not required, so a blocked, failed or
@@ -24,8 +25,8 @@ waits while that job is queued or running (or skipped in a run not yet finished)
 fails at once, and so does a finished run without the job (a blocked event leaves one). The Actions API needs only
 actions: read, which every caller of fork-tests.yml grants.
 
-The config is read from the pull request's base commit (BASE_SHA, fetched when the checkout lacks it), not from the
-checkout: pull_request_target runs the base branch's copy of fork-checks.yml, so a pull request that renames its job
+The config is read from the pull request's base commit (BASE_SHA; it and the config's blob are fetched when the
+checkout lacks them, with no lazy fetch and tried again after a connection error), not from the checkout: pull_request_target runs the base branch's copy of fork-checks.yml, so a pull request that renames its job
 or file is judged by the names the base branch's copy produces, and cannot edit the config its own check reads.
 Missing or undecodable there: fail.
 
@@ -59,7 +60,21 @@ CONFIG_PATH = '.github/fork-actions-policies.json'
 TESTS_WORKFLOW = '.github/workflows/fork-tests.yml'   # the workflow whose fork-ci-result a ruleset requires
 SHA = re.compile(r'[0-9a-f]{40}')
 NUMBER = re.compile(r'[1-9][0-9]*')
-GIT_TIMEOUT, GIT_CALLS = 60, 3            # seconds per git call; at most cat-file, fetch, show
+# Seconds per git call, and git calls at most: 4 local reads and two fetches (the base commit, the config's blob) of
+# up to 4 tries each, GIT_RETRY_WAITS seconds apart, the next one only after a connection error.
+GIT_TIMEOUT, GIT_CALLS = 60, 12
+GIT_RETRY_WAITS = (5, 10, 20)
+# A connection error, in git's words (fork-git-retry.sh's lists): worth another try unless a GIT_REAL error is there too.
+GIT_NET = re.compile(r'Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out'
+                     r'|Network is unreachable|Temporary failure in name resolution|Recv failure|Send failure'
+                     r'|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake|TLS connect error'
+                     r'|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect'
+                     r'|hung up unexpectedly|was not closed cleanly|transfer closed with|Empty reply from server'
+                     r'|SSL connection timeout|GnuTLS recv error|HTTP2 framing layer|Resolving timed out')
+GIT_REAL = re.compile(r'not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed'
+                      r'|could not read (Username|Password)|Repository not found'
+                      r'|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository'
+                      r'|invalid refspec')
 API_TIMEOUT, API_CALLS_PER_POLL = 30, 2   # seconds per API call; one poll: the run list, then one run's jobs
 #                                           or (no run of this pull request) the pull request
 # A check that runs is waited for up to wait_seconds, however slow its runner (#1891). One that is not there at all after
@@ -128,24 +143,52 @@ class GitHub:
             raise Transient(f'{type(e).__name__} on {path.split("?")[0]}: {e}') from None
 
 
-def base_config(sha, cwd=None, env=None):
-    """fork_checks of CONFIG_PATH on commit sha, fetched from origin when the checkout lacks it."""
-    def git(*args, local=False):
-        # local: no lazy fetch. In the partial checkout cat-file would fetch a missing commit from origin itself, a
-        # fetch the timeout cuts and nothing tries again (#2050's summary failed closed so); the fetch below is the one.
-        run_env = {**(os.environ if env is None else env), 'GIT_NO_LAZY_FETCH': '1'} if local else env
+def base_config(sha, cwd=None, env=None, sleep=time.sleep):
+    """fork_checks of CONFIG_PATH on commit sha. Every read is local (GIT_NO_LAZY_FETCH=1): in the partial checkout
+    (blob:none, sparse to /.github/scripts/) git would fetch a missing commit or blob from origin by itself, once, with
+    no retry, a fetch the timeout cuts (#2050's summary failed closed so). What is missing, the commit and then the
+    file's blob, comes in a fetch of its own, tried again after a connection error only (git's words, or the timeout),
+    each try one of the GIT_CALLS git calls."""
+    calls = []
+
+    def git(*args):
+        if len(calls) >= GIT_CALLS:
+            raise ConfigError(f'git {args[0]}: no git call left of {GIT_CALLS} ({"; ".join(calls[-2:])})')
+        calls.append(args[0])
+        run_env = {**(os.environ if env is None else env), 'GIT_NO_LAZY_FETCH': '1'}
         try:
             return subprocess.run(['git', *args], cwd=cwd, env=run_env, capture_output=True, timeout=GIT_TIMEOUT)
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(args, 124, b'', f'timed out after {GIT_TIMEOUT} s'.encode())
+        except OSError as e:
             raise ConfigError(f'git {args[0]} failed: {e}') from None
 
-    if git('cat-file', '-e', f'{sha}^{{commit}}', local=True).returncode != 0:
-        r = git('fetch', '-q', '--no-tags', '--no-recurse-submodules', '--depth=1', '--filter=blob:none', 'origin', sha)
-        if r.returncode != 0:
-            raise ConfigError(f'cannot fetch the base commit {sha}: {r.stderr.decode(errors="replace").strip()}')
-    r = git('show', f'{sha}:{CONFIG_PATH}')
+    def fetch(what, oid, *how):
+        for wait in (*GIT_RETRY_WAITS, None):
+            r = git('fetch', '-q', '--no-tags', '--no-recurse-submodules', *how, 'origin', oid)
+            if r.returncode == 0:
+                return
+            said = r.stderr.decode(errors='replace').strip()
+            if wait is None or not (r.returncode == 124 or (GIT_NET.search(said) and not GIT_REAL.search(said))):
+                raise ConfigError(f'cannot fetch {what}: {said}')
+            print(f'::warning::git fetch of {what}: a connection error ({said.splitlines()[-1] if said else ""}); '
+                  f'trying again in {wait} s', file=sys.stderr)
+            sleep(wait)
+
+    if git('cat-file', '-e', f'{sha}^{{commit}}').returncode != 0:
+        fetch(f'the base commit {sha}', sha, '--depth=1', '--filter=blob:none')
+    r = git('rev-parse', '--verify', '-q', f'{sha}:{CONFIG_PATH}')
     if r.returncode != 0:
         raise ConfigError(f'no {CONFIG_PATH} on the base commit {sha} ({r.stderr.decode(errors="replace").strip()})')
+    blob = r.stdout.decode().strip()
+    r = git('cat-file', 'blob', blob)
+    if r.returncode != 0:
+        fetch(f'{CONFIG_PATH} of the base commit {sha}', blob, '--filter=blob:none',
+              '--no-write-fetch-head', '--recurse-submodules=no')
+        r = git('cat-file', 'blob', blob)
+        if r.returncode != 0:
+            raise ConfigError(f'cannot read {CONFIG_PATH} of the base commit {sha} after its fetch '
+                              f'({r.stderr.decode(errors="replace").strip()})')
     try:
         cfg = json.loads(r.stdout.decode())['fork_checks']
         if not isinstance(cfg, dict):
