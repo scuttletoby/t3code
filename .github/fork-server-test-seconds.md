@@ -27,7 +27,7 @@ because it opens a changed file by path. The script finds those reads in every c
   folders it reads.
 
 `apps/server/src/fork/serverTestReads.test.ts` pins the scan. A read the scan cannot see (a path made from
-`process.cwd()`, or from a value another module hands in) is not followed; Fork tests daily runs every file.
+`process.cwd()`, or from a value another module hands in) is not followed; Fork tests full runs every file.
 
 ## What the table holds
 
