@@ -157,10 +157,12 @@ GitHub Release uses it (unless the family says `"releases": "delete"`, see below
 of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the newest N per folder, e.g. per
 module in `<module>/vX.Y.Z` or per `backup/<branch>/`), or a pinned file names it, by name or by sha (the tag's own
 sha or, for an annotated tag, its commit's: a workflow's `uses: ...@<sha>`, a `pin.json` `"sha"`, a kit's
-`versions/<sha>/` folder), or by the sha256 of a file of its GitHub Release (a jar that runs somewhere: a
-`command` source that prints the sha256 of every running file). A tag whose date or commit could not be read is
-kept, and so is a tag in a `"releases": "delete"` family whose Release has a file without a sha256 from GitHub. For families whose names carry a
-timestamp or a version, `"order": "name"` needs no date reads.
+`versions/<sha>/` folder), or by a sha256 that a file of its GitHub Release has or its annotated tag message names
+(a release tag's `jar: <file> sha256=<hex>` lines; that covers a tag whose Release is missing or partial). With a
+`command` source that prints the sha256 of every file that runs somewhere, a tag whose build runs is kept. A tag
+whose date or commit could not be read is kept, and so is a tag in a `"releases": "delete"` family whose Release
+has a file without a sha256 from GitHub. For families whose names carry a timestamp or a version, `"order":
+"name"` needs no date reads.
 
 `prune.pins` lists where pinned files are read:
 
@@ -187,7 +189,9 @@ sorts by version number, a release above its pre-releases, and two builds of one
 `"releases": "delete"` on a tag family (default `"keep"`): a Release no longer keeps its tag. Right before the
 tag goes, each of its Releases is read (name, text, draft, dates, file names, sizes and digests go into the
 `deleting` log line) and deleted, then the tag. The Release files are not archived: the commit is, so they can
-be built again. Use it only where the newest N releases are all anyone downloads.
+be built again. Use it only where the newest N releases are all anyone downloads. A repository with such a family
+needs a required machine pin source that covers it (the config check refuses it otherwise): what runs where,
+by sha256, so a live build's Release never goes.
 
 How a delete happens:
 
@@ -201,11 +205,14 @@ How a delete happens:
    as `skipped ... a later pass`.
 4. Each ready ref is first copied into a local bare archive (`<archiveDir>/<owner>__<name>.git`, ref
    `refs/caretaker/<heads|tags>/<sha>`, fetched from `gitUrl`, default `https://github.com/{repo}.git`); a ref
-   that did not arrive is not deleted. The worktrees are read again after the archive.
+   that did not arrive is not deleted and counts like a refused delete (step 5). The worktrees and the pinned
+   files are read again after the archive (it can take minutes): a branch checked out or a tag pinned meanwhile
+   stays, and a pin source not read then keeps every tag it covers.
 5. Right before the DELETE it reads the ref again: same sha; for a tag no GitHub Release; for a branch no open PR
    (here or in the parent or `prRepos`) and no Actions run that is not completed. A delete GitHub refuses three
    times at one commit is held until the ref moves. For a tag: no Release in the list read again (a `/` in the
-   name is safe) and no Actions run on it that is not completed.
+   name is safe) and no Actions run on it that is not completed; in a `"releases": "delete"` family, the same
+   Releases and file sha256s the plan judged (a Release made or changed since then stops it).
 6. Every step goes to `<stateDir>/prune.jsonl` (`deleting`, then `deleted` or `failed`, with sha, reason and
    archive ref). What was deleted and what GitHub refused is saved in `<stateDir>/prune-held.json` before each
    DELETE, so a pass that stops half-way still knows it: a ref the next pass still finds at that commit was never

@@ -125,6 +125,12 @@ def check_config(cfg, repos):
             f.setdefault('order', 'date')
             f.setdefault('group', 'match')
             f.setdefault('releases', 'keep')
+        if any(f['releases'] == 'delete' for f in rp['tags']) and not any(
+                s.get('required') and 'repo' not in s and (not s['repos'] or r['repo'].lower() in {
+                    x.lower() for x in s['repos']}) for s in p['pins']):
+            raise PruneConfigError(f'{r["name"]}: a "releases": "delete" family needs a required machine pin source '
+                                   'for this repository (what runs where, by sha256): without one a live build\'s '
+                                   'Release could go')
         if rp.get('archiveSeed'):
             rp['archiveSeed'] = os.path.expanduser(rp['archiveSeed'])
 
@@ -261,7 +267,8 @@ def read_repo(cg, repo, rp):
     if rp['tags']:
         out['tags'] = cg.get(f'repos/{repo}/git/matching-refs/tags/', lambda d: _refs(d, 'refs/tags/'))
         out['files'] = {}
-        out['released'] = set(releases(cg, repo, out['files']))
+        out['releaseIds'] = releases(cg, repo, out['files'])
+        out['released'] = set(out['releaseIds'])
     return out
 
 
@@ -680,21 +687,45 @@ def sha_named(text, sha):
     return re.search(r'(?<![0-9a-fA-F])' + re.escape(sha) + r'(?![0-9a-fA-F])', text or '', re.I) is not None
 
 
-def peel(gh, repo, sha, typ, cache):
-    """The commit an annotated tag points to (kept by tag sha: a tag object never changes)."""
+HEX64 = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
+
+
+def peel(gh, repo, sha, typ, cache, hashes=None):
+    """The commit an annotated tag points to (kept by tag sha: a tag object never changes). hashes (a set) gets every
+    sha256 its tag messages name (a release tag's `jar: <file> sha256=<hex>` lines: what it shipped, Release or not)."""
     for _ in range(4):
         if typ != 'tag':
             return sha
         c = cache.get(sha)
-        if not (isinstance(c, list) and len(c) == 2 and isinstance(c[0], str) and re.fullmatch(r'[0-9a-f]{40}', c[0])
-                and isinstance(c[1], str)):          # not cached, or an odd state file: read it again
-            d = gh.rest('GET', f'repos/{repo}/git/tags/{sha}')
+        if not (isinstance(c, list) and len(c) == 3 and isinstance(c[0], str) and re.fullmatch(r'[0-9a-f]{40}', c[0])
+                and isinstance(c[1], str) and isinstance(c[2], list) and all(
+                    isinstance(x, str) and HEX64.fullmatch(x) for x in c[2])):
+            d = gh.rest('GET', f'repos/{repo}/git/tags/{sha}')     # not cached, an older state file or an odd one
             o = (d or {}).get('object') or {}
-            if not re.fullmatch(r'[0-9a-f]{40}', o.get('sha') or '') or not o.get('type'):
-                raise GhError(f'no object for tag {sha[:12]}')
-            cache[sha] = [o['sha'], o['type']]
-        sha, typ = cache[sha]
+            msg = (d or {}).get('message')
+            if not re.fullmatch(r'[0-9a-f]{40}', o.get('sha') or '') or not o.get('type') or not isinstance(msg, str):
+                raise GhError(f'no object or message for tag {sha[:12]}')
+            cache[sha] = [o['sha'], o['type'], sorted(set(HEX64.findall(msg.lower())))]
+        if hashes is not None:
+            hashes.update(cache[sha][2])
+        sha, typ = cache[sha][:2]
     raise GhError('a tag of a tag of a tag')
+
+
+def pin_why(pins, gh, repo, name, sha, typ, peeled, files):
+    """Why pinned text keeps this tag, or None: its name, its sha or its commit's, the sha256 of a file of its
+    Release, or a sha256 its tag message names. Raises when its commit is not read (a sha pin could hold it)."""
+    if tag_named(pins, name):
+        return 'named in a pinned file'
+    hashes = set()
+    commit = peel(gh, repo, sha, typ, peeled, hashes)
+    if sha_named(pins, sha) or sha_named(pins, commit):
+        return 'its sha is in a pinned file'
+    if any(x and sha_named(pins, x) for x in files):
+        return 'a file of its GitHub Release is in a pinned file (by sha256)'
+    if any(sha_named(pins, x) for x in sorted(hashes)):
+        return 'a sha256 its tag message names is in a pinned file'
+    return None
 
 
 def tag_family(rp, name):
@@ -860,16 +891,14 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
             elif hold:
                 kept[name] = hold
             else:
+                files = (seen.get('files') or {}).get(name) or []
                 try:
-                    commit = peel(gh, repo, sha, typ, peeled)
+                    why = pin_why(pins, gh, repo, name, sha, typ, peeled, files)
                 except (GhError, ValueError, TypeError) as e:     # its commit not known: a sha pin could hold it
                     kept[name] = f'commit not read ({e})'
                     continue
-                files = (seen.get('files') or {}).get(name) or []
-                if sha_named(pins, sha) or sha_named(pins, commit):
-                    kept[name] = 'its sha is in a pinned file'
-                elif any(x and sha_named(pins, x) for x in files):
-                    kept[name] = "a file of its GitHub Release is in a pinned file (by sha256)"
+                if why:
+                    kept[name] = why
                 elif released and not all(files):      # a file pin (what runs where) could hold it: not known
                     kept[name] = 'a file of its GitHub Release has no sha256'
                 else:
@@ -1070,15 +1099,33 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 ready.remove(c)
                 s['skipped'].append({'ref': f'heads/{c[1]}',
                                      'why': 'checked out (or worktrees unknown) after the plan'})
+        tags_ready = [c for c in ready if c[0] == 'tags']
+        if tags_ready:      # ... and the pins (a deploy or a rollback may have put an old build live meanwhile)
+            try:
+                again, _n, unread2 = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd)
+                why2 = unread2.get('*') or unread2.get(repo.lower())
+            except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+                again, why2 = None, f'pinned files: {e}'
+            for c in tags_ready:
+                try:
+                    w = why2 or pin_why(again, gh, repo, c[1], c[2], seen['tags'][c[1]][1], st['peeled'],
+                                        (seen.get('files') or {}).get(c[1]) or [])
+                except (GhError, ValueError, TypeError) as e:
+                    w = f'commit not read ({e})'
+                if w:
+                    ready.remove(c)
+                    s['skipped'].append({'ref': f'tags/{c[1]}', 'why': f'pins read again after the archive: {w}'})
         rel = []
 
         def released_now():          # the Release list read again (304 when unchanged), once per repository
             if not rel:
-                rel.append(releases(cg, repo))
+                files = {}
+                rel.append((releases(cg, repo, files), files))
             return rel[0]
         for kind, n, sha, why in ready:
             ref = f'{kind}/{n}'
-            if (kind, sha) not in arch:
+            if (kind, sha) not in arch:      # counts like a refused delete: held after FAIL_LIMIT, the backlog goes on
+                _count_fail(held, ref, sha)
                 s['skipped'].append({'ref': ref, 'why': 'not in the archive'})
                 continue
             rec = {'t': now, 'at': iso(now), 'repo': repo, 'ref': ref, 'sha': sha, 'why': why,
@@ -1095,7 +1142,9 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             fam = tag_family(rp, n)[1] if kind == 'tags' else None
             try:
                 res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now,
-                              with_release=bool(fam and fam['releases'] == 'delete'))
+                              with_release=bool(fam and fam['releases'] == 'delete'),
+                              planned=((seen.get('releaseIds') or {}).get(n) or [],
+                                       (seen.get('files') or {}).get(n) or []))
             except GhError as e:
                 res = f'GitHub: {e}'
             if res != 'done':
@@ -1103,10 +1152,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                     _log(log_path, dict(rec, result='failed', error=res))
                     if (held['gone'].get(ref) or [None])[0] == sha:
                         held['gone'].pop(ref)    # still there: not "put back"
-                    f = held['failed'].get(ref)
-                    n_fail = f[1] + 1 if isinstance(f, list) and len(f) == 2 and f[0] == sha and \
-                        isinstance(f[1], int) else 1
-                    held['failed'][ref] = [sha, n_fail]
+                    _count_fail(held, ref, sha)
                 s['skipped'].append({'ref': ref, 'why': res})
                 continue
             st['plans'][name]['refs'].pop(ref, None)
@@ -1125,6 +1171,12 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     return out
 
 
+def _count_fail(held, ref, sha):
+    f = held['failed'].get(ref)
+    n = f[1] + 1 if isinstance(f, list) and len(f) == 2 and f[0] == sha and isinstance(f[1], int) else 1
+    held['failed'][ref] = [sha, n]
+
+
 def _when(v):
     return v[1] if isinstance(v, list) and len(v) >= 2 and isinstance(v[1], (int, float)) else 0
 
@@ -1139,9 +1191,11 @@ def _release_record(gh, repo, rid):
         'assets': [{k: a.get(k) for k in ('name', 'size', 'digest')} for a in d.get('assets') or []]}
 
 
-def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None, with_release=False):
+def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None, with_release=False,
+            planned=([], [])):
     """Read again, then log, then delete: 'done' or why not. with_release: the tag's GitHub Releases go first
-    (each one's text and file list go to the log line)."""
+    (each one's text and file list go to the log line); planned: (Release ids, file sha256s) the plan judged,
+    so a Release made or changed since then (its files never checked against the pins) stops it."""
     try:
         now = gh.rest('GET', f'repos/{repo}/git/ref/{kind}/{q(name)}')
     except GhError as e:
@@ -1156,9 +1210,12 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
     if kind == 'tags':
         if released_now is None:
             return 'the Release list was not read'
-        rels = released_now().get(name) or []         # the list, not releases/tags/X: a '/' in a tag name is safe
+        ids, files = released_now()
+        rels = ids.get(name) or []         # the list, not releases/tags/X: a '/' in a tag name is safe
         if rels and not with_release:
             return 'a GitHub Release uses it now'
+        if sorted(rels) != sorted(planned[0]) or (files.get(name) or []) != list(planned[1]):
+            return 'its GitHub Releases changed since the plan'
     else:
         owner = repo.split('/')[0]
         for qs in (f'head={q(owner + ":" + name)}', f'base={q(name)}'):
