@@ -20,13 +20,8 @@ reads, cross-folder reads included). Every other run runs every tooling test, an
     run where it is not there.
 Fail closed: any error here also runs every test.
 
-The tier (#1858: one full run per pull request). A pull request run is `cheap` unless the pull request has
-fork:merge-ready (the label run itself, or a push after the label) or its auto-merge is on when the run starts: the
-cheap tier runs Changes, Lint, the secret scan and the chosen tooling tests of the short jobs (workflows,
-tooling_tests), and fork-tests.yml skips the app jobs. Its tooling tests are the chosen ones (every test when the rules
-above say so) without the kit tests and the secret scan's tests (secret_tests `false`; tooling_tests `false` when
-nothing else is left). Every other run, and a run with the repository variable FORK_CI_CHEAP_TIER `off`, is `full`.
-Fail closed: a payload that cannot be read, or a list of tests that cannot be, is `full`.
+Each pull request push has one run, and it is the full run (#1858, owner 12-19): the tests chosen above run in the jobs
+they belong to, the kit tests and the secret scan's included. No label starts a run.
 
 An app-only release run (APP_ONLY=true: fork-release.yml's call of fork-tests.yml) runs the short jobs' tooling tests
 and shuts the tooling job (app_only()): the app ships there, the host tools that job tests do not.
@@ -35,7 +30,7 @@ A tooling test the full run runs but the map does not name runs on every pull re
 the map names it (tooling_tests(); a list that cannot be read: every test). So a test that lands on the default branch
 without a map entry costs its own run time, and never a red check or a missed test.
 
-Outputs (GITHUB_OUTPUT): `tier` (`cheap` or `full`), `tooling` (`all`, or a JSON list of the chosen test files: FORK_CI_TEST_SELECT of
+Outputs (GITHUB_OUTPUT): `tooling` (`all`, or a JSON list of the chosen test files: FORK_CI_TEST_SELECT of
 fork-ci-tests.cjs), and two gates: `tooling_tests`, `true` when the job of that name (every kit, action, fleet walls
 and root test, and the secret scan's own) has a test to run, so a pull request with none starts no runner for it; and
 `secret_tests`, `true` when a pull request changes one of the scanner's own files (the map's reads of its tests), also
@@ -83,9 +78,7 @@ SELECTOR = 'fork-ci/actions/test-select/test_select.py'
 RUNNER = '.github/scripts/fork-ci-tests.cjs'
 LIST = '.github/fork-ci-tests.txt'
 ENTRIES = 'docs/fork/ci-tests/'   # one `<test>.txt` per test that is not in LIST
-READY_LABEL = 'fork:merge-ready'
 SWITCH_OFF = 'off'
-CHEAP, FULL = 'cheap', 'full'
 # The parts of fork-tests.yml's jobs that run only tooling tests, as the runner matches them (a path prefix; `run by`
 # entries are not in a part). fork-tooling-select.test.py checks these against the workflow.
 ACTION_PART = ('fork-ci/', '.github/scripts/fork-fleet-walls')
@@ -490,42 +483,14 @@ def app_only(root):
     """(outputs, reason) of an app-only release run (APP_ONLY=true; fork-release.yml): the tooling tests of the short
     jobs (workflows, lint) and none of the tooling job's (the kit, action, fleet walls and root tests and the secret
     scan's: they test host tools, which ship in Fork CI release; their pull requests ran them, the night runs them
-    all). The tier stays full: every app job runs. Fail closed: anything it cannot read runs every test."""
+    all). Every app job runs. Fail closed: anything it cannot read runs every test."""
     try:
         runs = run_by(root)
         chosen = [t for t in tooling_tests(root) if not in_tooling_job(t, runs)]
     except (Exception, SystemExit) as err:
-        return {'tier': FULL, 'tooling': 'all', **gates(None, {}, 'true')}, f'every tooling test: cannot list them ({err})'
-    return ({'tier': FULL, 'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, runs, 'false')},
+        return {'tooling': 'all', **gates(None, {}, 'true')}, f'every tooling test: cannot list them ({err})'
+    return ({'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, runs, 'false')},
             'app-only release: the short jobs\' tooling tests, no tooling job')
-
-
-def tier(event, switch, event_path):
-    """(CHEAP or FULL, why): what this run is (see the docstring)."""
-    if event != 'pull_request':
-        return FULL, f'a {event or "(no event)"} run'
-    if (switch or '').strip().lower() == SWITCH_OFF:
-        return FULL, 'FORK_CI_CHEAP_TIER is off'
-    try:
-        with open(event_path, encoding='utf-8') as f:
-            pull = json.load(f)['pull_request']
-        labels = [x.get('name') for x in pull.get('labels') or []]
-        armed = pull.get('auto_merge') is not None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-        return FULL, f'cannot read the pull request\'s labels ({type(e).__name__})'
-    if READY_LABEL in labels:
-        return FULL, f'the pull request has {READY_LABEL}'
-    if armed:
-        return FULL, 'the pull request\'s auto-merge is on'
-    return CHEAP, f'no {READY_LABEL} yet: adding it starts the full run'
-
-
-def cheap_tests(root, chosen):
-    """The cheap tier's tooling tests: the chosen ones (None: every one) without the kit tests and the secret scan's.
-    OSError or ValueError when the list cannot be read."""
-    runs = run_by(root)
-    every = tooling_tests(root) if chosen is None else chosen
-    return [t for t in every if not t.startswith(KIT_PART) and t != SECRET_TEST]
 
 
 def job_checkouts(t, runs, outs):
@@ -707,7 +672,7 @@ def main(argv=None):
     if e('APP_ONLY') == 'true':
         out, reason = app_only(root)
         print(reason)
-        print(' '.join(f'{k}={out[k]}' for k in ('tier', *GATES)))
+        print(' '.join(f'{k}={out[k]}' for k in GATES))
         gh = e('GITHUB_OUTPUT')
         if gh:
             with open(gh, 'a', encoding='utf-8') as f:
@@ -717,22 +682,14 @@ def main(argv=None):
     chosen, reason = choose(root, e('EVENT_NAME', ''), e('BASE_REF', ''), e('DEFAULT_BRANCH', ''),
                             e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''), changed_path)
     secret = secret_gate(root, e('EVENT_NAME', ''), changed_path, e('FORK_CI_TOOLING_SELECT', ''))
-    level, why = tier(e('EVENT_NAME', ''), e('FORK_CI_CHEAP_TIER', ''), e('GITHUB_EVENT_PATH', ''))
-    if level == CHEAP:
-        try:
-            chosen, reason = cheap_tests(root, chosen), f'cheap tier, no kit or secret scan test; {reason}'
-            secret = 'false'
-        except (OSError, ValueError) as err:
-            level, why = FULL, f'the cheap tier\'s tests cannot be read ({err})'
     if chosen is None:
-        out = {'tier': level, 'tooling': 'all', **gates(None, {}, secret)}
+        out = {'tooling': 'all', **gates(None, {}, secret)}
         print(f'every tooling test: {reason}')
     else:
-        out = {'tier': level, 'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, run_by(root), secret)}
+        out = {'tooling': json.dumps(chosen, separators=(',', ':')), **gates(chosen, run_by(root), secret)}
         print(f'affected tooling tests only: {reason}')
         for t in chosen:
             print(f'  {t}')
-    print(f'tier: {level} ({why})')
     print(' '.join(f'{g}={out[g]}' for g in GATES))
     gh = e('GITHUB_OUTPUT')
     if gh:
