@@ -22,7 +22,7 @@ git_retry() {
   net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
   net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
   net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-  net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+  net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
   real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
   real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
   read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -49,4 +49,43 @@ git_retry() {
     sleep "${waits[try - 1]}"
     try=$((try + 1))
   done
+}
+
+# A partial clone (a fetch with --filter=blob:none, as actions/checkout does for a sparse checkout) has no file contents
+# but those it checked out: git fetches any other blob from the promisor remote when a command first reads it (a
+# checkout, diff, show, cat-file, merge), once and with no retry, so a moment's network trouble fails that command
+# ("could not fetch <id> from promisor remote"). A step that reads such blobs fetches them up front with
+# git_fetch_blobs, through git_retry; a checkout's own reads go through `git_retry checkout`.
+
+# git_promisor: prints the promisor remote (extensions.partialclone or, as `git clone --filter` and `git fetch --filter`
+# leave it, the remote marked `promisor = true`, in any spelling git takes for true); fails in a full clone.
+git_promisor() {
+  local name
+  name="$(git config --get extensions.partialclone || true)"
+  [[ -n "$name" ]] || name="$(git config --type=bool --get-regexp '^remote\..*\.promisor$' \
+    | awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }' || true)"
+  [[ -n "$name" ]] && printf '%s\n' "$name"
+}
+
+# git_raw_blobs: the blob ids (not gitlinks) on both sides of the `--raw` lines on stdin (git diff, diff-tree, log).
+git_raw_blobs() { awk '/^:/ { if ($1 ~ /^:(100|120)/) print $3; if ($2 ~ /^(100|120)/) print $4 }'; }
+
+# git_fetch_blobs IDS [ASKED]: fetches in one batch, through git_retry, the blobs file IDS names (one id a line; an
+# all-zero id, the side a change does not have, is left out) that are not here yet, so reading them later fetches
+# nothing. ASKED, if given, gets the ids it asked for. A blob already here is not asked for (listing the objects here
+# never fetches); in a full clone, which has every blob, it does nothing.
+git_fetch_blobs() {
+  local promisor dir status=0
+  promisor="$(git_promisor)" || { [[ -z "${2:-}" ]] || : > "$2"; return 0; }
+  dir="$(mktemp -d)"
+  awk '$0 !~ /^0+$/' "$1" | sort -u > "$dir/wanted"
+  git cat-file --batch-all-objects --batch-check='%(objectname)' | sort -u > "$dir/here"
+  comm -23 "$dir/wanted" "$dir/here" > "$dir/ids"
+  [[ -z "${2:-}" ]] || cp "$dir/ids" "$2"
+  if [[ -s "$dir/ids" ]]; then
+    GIT_RETRY_STDIN="$dir/ids" git_retry -c fetch.negotiationAlgorithm=noop fetch --quiet "$promisor" --no-tags \
+      --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin || status=$?
+  fi
+  rm -rf "${dir:?}"
+  return "$status"
 }

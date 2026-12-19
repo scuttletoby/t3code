@@ -1,0 +1,110 @@
+name: checkout
+description: >-
+  actions/checkout's fetch and checkout through git_retry (.github/scripts/fork-git-retry.sh): a connection error in the
+  fetch, or in the fetch git makes for the files of a sparse or filtered checkout (a partial clone fetches each missing
+  file when the checkout writes it, once and with no retry), is tried again; any other error fails at once. The same
+  inputs as actions/checkout for the ones it has. Into an empty path only; keeps no credentials. Needs bash, git and
+  timeout (GNU coreutils; gtimeout on macOS).
+inputs:
+  repository:
+    description: owner/name of the repository to check out.
+    required: false
+    default: ${{ github.repository }}
+  ref:
+    description: >-
+      A commit id (40 hex), a full ref (refs/heads/x, refs/tags/x) or a branch name. Empty: the commit that started the
+      run (github.sha) for this repository, the default branch's tip for another.
+    required: false
+    default: ""
+  token:
+    description: A token that may read the repository, for a private one; empty (the default) fetches without one.
+    required: false
+    default: ""
+  path:
+    description: Where to check out, relative to the workspace; it must be empty or absent.
+    required: false
+    default: "."
+  fetch-depth:
+    description: Commits of history to fetch; 0 fetches all of it.
+    required: false
+    default: "1"
+  filter:
+    description: >-
+      git fetch's --filter (blob:none: no file contents but the checked-out ones). Empty: blob:none when
+      sparse-checkout is set, none otherwise (as actions/checkout).
+    required: false
+    default: ""
+  sparse-checkout:
+    description: The paths or patterns to check out, one per line; empty checks out every file.
+    required: false
+    default: ""
+  sparse-checkout-cone-mode:
+    description: '"true": sparse-checkout lists folders (cone mode); "false": gitignore-style patterns.'
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Check out through git_retry
+      shell: bash
+      env:
+        REPOSITORY: ${{ inputs.repository }}
+        REF: ${{ inputs.ref }}
+        TOKEN: ${{ inputs.token }}
+        CHECKOUT_PATH: ${{ inputs.path }}
+        FETCH_DEPTH: ${{ inputs.fetch-depth }}
+        FILTER: ${{ inputs.filter }}
+        SPARSE: ${{ inputs.sparse-checkout }}
+        CONE: ${{ inputs.sparse-checkout-cone-mode }}
+      run: |
+        set -euo pipefail
+        fail() { echo "::error::checkout: $*" >&2; exit 1; }
+        # macOS has no timeout of its own; coreutils' is gtimeout there.
+        if ! command -v timeout > /dev/null; then
+          command -v gtimeout > /dev/null || fail "git_retry needs timeout (GNU coreutils); this runner has none."
+          timeout() { gtimeout "$@"; }
+        fi
+        . "$GITHUB_ACTION_PATH/../../../.github/scripts/fork-git-retry.sh"
+        [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "repository is owner/name, not '$REPOSITORY'."
+        [[ "$FETCH_DEPTH" =~ ^[0-9]+$ ]] || fail "fetch-depth is a number, not '$FETCH_DEPTH'."
+        [[ "$CONE" == true || "$CONE" == false ]] || fail "sparse-checkout-cone-mode is true or false, not '$CONE'."
+        [[ "$CHECKOUT_PATH" != /* && "/$CHECKOUT_PATH/" != */../* ]] || fail "path is inside the workspace, not '$CHECKOUT_PATH'."
+        if [[ -z "$REF" ]]; then
+          if [[ "$REPOSITORY" == "$GITHUB_REPOSITORY" ]]; then REF="$GITHUB_SHA"; else REF=HEAD; fi
+        fi
+        if [[ "$REF" =~ ^[0-9a-f]{40}$ || "$REF" == refs/* || "$REF" == HEAD ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+        # One pattern a line, spaces around it dropped (no mapfile: macOS's own bash is 3.2).
+        patterns=()
+        while IFS= read -r line; do
+          line="${line#"${line%%[![:space:]]*}"}"
+          line="${line%"${line##*[![:space:]]}"}"
+          [[ -z "$line" ]] || patterns+=("$line")
+        done <<< "$SPARSE"
+        if [[ -z "$FILTER" ]] && (( ${#patterns[@]} )); then FILTER=blob:none; fi
+        args=(-q --no-tags --no-recurse-submodules)
+        ((FETCH_DEPTH == 0)) || args+=("--depth=$FETCH_DEPTH")
+        [[ -z "$FILTER" ]] || args+=("--filter=$FILTER")
+        cd "$GITHUB_WORKSPACE"
+        # A path with files (an earlier checkout, a reused runner's workspace) is never checked out over: git-clean
+        # empties a reused one first.
+        if [[ -e "$CHECKOUT_PATH" ]] && [[ -n "$(ls -A "$CHECKOUT_PATH")" ]]; then
+          fail "'$CHECKOUT_PATH' is not empty; this action checks out only into an empty path (git-clean empties a reused workspace)."
+        fi
+        mkdir -p "$CHECKOUT_PATH"
+        cd "$CHECKOUT_PATH"
+        # The token reaches git's own processes for this step only (the lazy fetches of the checkout too), never .git/config.
+        if [[ -n "$TOKEN" ]]; then
+          echo "::add-mask::$TOKEN"
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+        fi
+        git init -q
+        git remote add origin "$GITHUB_SERVER_URL/$REPOSITORY"
+        git_retry fetch "${args[@]}" origin "$src"
+        if (( ${#patterns[@]} )); then
+          if [[ "$CONE" == true ]]; then git sparse-checkout set --cone "${patterns[@]}"; else git sparse-checkout set --no-cone "${patterns[@]}"; fi
+        fi
+        git_retry checkout -q -f --detach FETCH_HEAD
+        echo "checkout: $REPOSITORY at $(git rev-parse HEAD) in '$CHECKOUT_PATH'"

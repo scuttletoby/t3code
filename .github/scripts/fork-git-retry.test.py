@@ -14,12 +14,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 HELPER = ROOT / ".github/scripts/fork-git-retry.sh"
 HELPER_TEXT = HELPER.read_text()
-FUNCTION = HELPER_TEXT[HELPER_TEXT.index("git_retry() {"):].rstrip("\n")
+FUNCTION = HELPER_TEXT[HELPER_TEXT.index("git_retry() {"):HELPER_TEXT.index("\n}\n", HELPER_TEXT.index("git_retry() {")) + 2]
 REAL_GIT = shutil.which("git")
 SOURCES = ('. .github/scripts/fork-git-retry.sh', '. "$here/fork-git-retry.sh"',
-           '. "$(dirname "${BASH_SOURCE[0]}")/fork-git-retry.sh"')
+           '. "$(dirname "${BASH_SOURCE[0]}")/fork-git-retry.sh"',
+           '. "$GITHUB_ACTION_PATH/../../../.github/scripts/fork-git-retry.sh"')
 # A git fetch or clone in code, after any `-c name=value`.
 GIT_FETCH = re.compile(r"(?<![\w-])git((?:\s+-c\s+\S+)*)\s+(fetch|clone)\b")
+# A fetch that makes a partial clone, and a checkout, which in one fetches the files it writes (git's lazy fetch: once,
+# no retry; #2191).
+FILTERED = re.compile(r"--filter=")
+GIT_CHECKOUT = re.compile(r"(?<![\w-])git((?:\s+-c\s+\S+)*)\s+(checkout|switch)\b")
 # The fetches that keep their own handling, each with the reason (a part of its command line, as written). One that is gone fails, so
 # the list cannot keep an entry for a fetch that no longer is.
 OWN_HANDLING = {
@@ -106,12 +111,19 @@ class Copies(unittest.TestCase):
         # checks' range step.
         self.assertEqual(n, 23)
 
+    def test_the_checkout_action_sources_the_helper(self):
+        text = (ROOT / "fork-ci/actions/checkout/action.yml").read_text()
+        self.assertNotIn("git_retry() {", text)
+        self.assertIn(SOURCES[-1], text)
+        release = (ROOT / ".github/fork-ci-release.json").read_text()
+        self.assertIn('".github/scripts/fork-git-retry.sh"', release)
+
     def test_every_caller_has_it(self):
         for _, label, text in run_texts():
             if "git_retry " not in text.replace("git_retry() {", ""):
                 continue
             with self.subTest(label):
-                first_use = min(m.start() for m in re.finditer(r"\bgit_retry (?:fetch|clone|-c)\b", text))
+                first_use = min(m.start() for m in re.finditer(r"\bgit_retry (?:fetch|clone|checkout|-c)\b", text))
                 defined = text.find("git_retry() {")
                 sourced = min((text.find(s) for s in SOURCES if s in text), default=-1)
                 self.assertTrue(0 <= defined < first_use or 0 <= sourced < first_use,
@@ -131,6 +143,16 @@ class Census(unittest.TestCase):
                     bare.append(f"{label}: {line}")
         self.assertEqual(bare, [], "a git fetch or clone not through git_retry (or listed in OWN_HANDLING)")
         self.assertEqual(sorted(set(OWN_HANDLING) - seen), [], "OWN_HANDLING lists a fetch that is gone")
+
+    def test_every_checkout_in_a_partial_clone_goes_through_git_retry(self):
+        """A run or script that fetches with --filter checks out through git_retry: the checkout fetches the files it
+        writes, and git's own fetch of them has no retry (#2191)."""
+        bare = []
+        for _name, label, text in run_texts():
+            lines = code_lines(text)
+            if any(FILTERED.search(line) for line in lines):
+                bare += [f"{label}: {line}" for line in lines if GIT_CHECKOUT.search(line)]
+        self.assertEqual(bare, [], "a checkout in a partial clone not through git_retry")
 
     def test_census_sees_a_bare_fetch(self):
         self.assertTrue(GIT_FETCH.search('git -c a=b fetch -q origin "$src"'))
@@ -188,6 +210,9 @@ NET = [
     "fatal: unable to access 'https://github.com/o/r/': OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0",
     "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL (err 8)\nfatal: early EOF",
     "fatal: unable to access 'https://github.com/o/r/': Empty reply from server",
+    # A partial clone's lazy fetch during a checkout (fork run 50422490336, #2191).
+    "fatal: unable to access 'https://github.com/o/r/': SSL connection timeout\n"
+    "fatal: could not fetch ae67a4d31b0000000000000000000000000000000 from promisor remote",
 ]
 REAL = [
     "fatal: couldn't find remote ref refs/heads/gone",
@@ -302,6 +327,8 @@ class EndToEnd(unittest.TestCase):
         cls.closed.bind(("127.0.0.1", 0))
         port = cls.closed.getsockname()[1]
         # The git a step finds on PATH: its first REFUSE fetches go to the closed port, the rest to the local origin.
+        # So do the lazy fetches of its first REFUSE_CHECKOUT checkouts: git runs them itself, with the checkout's
+        # config (-c reaches them through GIT_CONFIG_PARAMETERS).
         bin_dir = cls.work / "bin"
         bin_dir.mkdir()
         (bin_dir / "git").write_text(f"""#!/bin/bash
@@ -310,6 +337,11 @@ for a in "$@"; do
   if [[ "$a" == fetch ]]; then
     n=$(( $(cat "$FETCH_COUNT") + 1 )); echo "$n" > "$FETCH_COUNT"
     (( n > REFUSE )) || to="http://127.0.0.1:{port}/"
+    break
+  fi
+  if [[ "$a" == checkout ]]; then
+    n=$(( $(cat "$FETCH_COUNT.checkouts" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FETCH_COUNT.checkouts"
+    (( n > ${{REFUSE_CHECKOUT:-0}} )) || to="http://127.0.0.1:{port}/"
     break
   fi
 done
@@ -330,8 +362,8 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         return subprocess.run([REAL_GIT, *args], cwd=cwd, env=cls.env, capture_output=True, text=True,
                               check=True).stdout.strip()
 
-    def run_step(self, run, env, refuse):
-        dest = pathlib.Path(tempfile.mkdtemp(prefix="runner.", dir=self.work))
+    def run_step(self, run, env, refuse, dest=None):
+        dest = dest or pathlib.Path(tempfile.mkdtemp(prefix="runner.", dir=self.work))
         count = dest.parent / f"{dest.name}.fetches"
         count.write_text("0")
         started = time.monotonic()
@@ -374,12 +406,81 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         """The step as it was (one plain git fetch) fails where the step now passes: the fixture reproduces the flake."""
         run = self.checkout["run"]
         old = run[:run.index("# git_retry: a copy")] + run[run.index("\n}\n", run.index("git_retry() {")) + 3:]
-        old = old.replace("git_retry fetch", "git fetch")
+        old = old.replace("git_retry ", "git ")
         self.assertNotIn("git_retry", old)
         p, fetches, _, _ = self.run_step(old, {"REF": self.sha, "HISTORY": "tip", "SPARSE": ""}, 1)
         self.assertEqual(p.returncode, 128, p.stderr)
         self.assertEqual(fetches, 1)
         self.assertRegex(p.stderr, r"Failed to connect to 127\.0\.0\.1 port \d+")
+
+
+    def test_checkout_lazy_fetch_refused_once_then_checks_out(self):
+        """The sparse checkout fetches its files while it writes them (#2191): a refused one is tried again; the step
+        as it was (a plain git checkout) fails on it."""
+        env = {"REF": self.sha, "HISTORY": "tip", "SPARSE": "/.github/scripts/", "REFUSE_CHECKOUT": "1"}
+        p, fetches, _, dest = self.run_step(self.checkout["run"], env, 0)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.head(dest), self.sha)
+        self.assertEqual((dest / ".github/scripts/fork-x.sh").read_text(), "echo x\n")
+        self.assertRegex(p.stderr, r"Failed to connect to 127\.0\.0\.1 port \d+")
+        self.assertIn("::warning::git checkout: a connection error on try 1", p.stderr)
+        old = self.checkout["run"].replace("git_retry checkout", "git checkout")
+        p, _, _, _ = self.run_step(old, env, 0)
+        self.assertNotEqual(p.returncode, 0, p.stderr)
+        self.assertRegex(p.stderr, r"Failed to connect to 127\.0\.0\.1 port \d+")
+
+    def action_step(self, inputs, refuse, dest=None):
+        step = yaml.safe_load((ROOT / "fork-ci/actions/checkout/action.yml").read_text())["runs"]["steps"][0]
+        defaults = {"REPOSITORY": "me/t3code", "REF": "", "TOKEN": "", "CHECKOUT_PATH": ".", "FETCH_DEPTH": "1",
+                    "FILTER": "", "SPARSE": "", "CONE": "true"}
+        work = dest or pathlib.Path(tempfile.mkdtemp(prefix="runner.", dir=self.work))
+        env = {**defaults, **inputs, "GITHUB_ACTION_PATH": str(ROOT / "fork-ci/actions/checkout"),
+               "GITHUB_WORKSPACE": str(work), "GITHUB_SHA": self.sha}
+        return self.run_step(step["run"], env, refuse, work)
+
+    def test_checkout_action(self):
+        """fork-ci/actions/checkout: its fetch and its checkout's file fetches, each refused once, are tried again;
+        the token never reaches .git/config; a name is a branch; a path with files is never checked out over."""
+        p, fetches, _, dest = self.action_step({"SPARSE": "  /.github/scripts/\n\n", "CONE": "false",
+                                                "TOKEN": "tok-never-kept", "REFUSE_CHECKOUT": "1"}, 1)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((fetches, self.head(dest)), (2, self.sha))
+        self.assertEqual((dest / ".github/scripts/fork-x.sh").read_text(), "echo x\n")
+        self.assertIn("::warning::git fetch: a connection error on try 1", p.stderr)
+        self.assertIn("::warning::git checkout: a connection error on try 1", p.stderr)
+        self.assertNotIn("tok-never-kept", (dest / ".git/config").read_text())
+        self.assertIn("::add-mask::tok-never-kept", p.stdout)
+        p, fetches, _, dest = self.action_step({"REF": "main", "FETCH_DEPTH": "0", "CHECKOUT_PATH": "sub/dir"}, 0)
+        self.assertEqual((p.returncode, fetches), (0, 1), p.stderr)
+        self.assertEqual(self.head(dest / "sub/dir"), self.sha)
+        self.assertFalse((dest / "sub/dir/.git/shallow").exists())
+        busy = pathlib.Path(tempfile.mkdtemp(prefix="runner.", dir=self.work))
+        (busy / "left").write_text("x")
+        p, fetches, _, _ = self.action_step({}, 0, busy)
+        self.assertEqual((p.returncode, fetches), (1, 0), p.stderr)
+        self.assertIn("::error::checkout: '.' is not empty", p.stderr)
+
+    def test_fetch_blobs_fetches_what_is_missing_once(self):
+        """git_fetch_blobs: the blobs a later read needs, fetched in one batch through git_retry (a refusal is tried
+        again); the next call asks for none; a full clone asks for none."""
+        dest = pathlib.Path(tempfile.mkdtemp(prefix="runner.", dir=self.work))
+        self.git(self.work, "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{self.work}/gh/me/t3code",
+                 str(dest / "c"))
+        self.git(dest / "c", "remote", "set-url", "origin", "https://github.example/me/t3code")
+        blob = self.git(dest / "c", "rev-parse", f"{self.sha}:.github/scripts/fork-x.sh")
+        (dest / "ids").write_text(f"{blob}\n{'0' * 40}\n")
+        run = f'. "{HELPER}"; cd c; git_fetch_blobs ../ids ../asked'
+        p, fetches, _, _ = self.run_step(run, {}, 1, dest)
+        self.assertEqual((p.returncode, fetches), (0, 2), p.stderr)
+        self.assertEqual((dest / "asked").read_text(), f"{blob}\n")
+        here = subprocess.run([REAL_GIT, "cat-file", "-e", blob], cwd=dest / "c", capture_output=True,
+                              env={**self.env, "GIT_NO_LAZY_FETCH": "1"})
+        self.assertEqual(here.returncode, 0, here.stderr)
+        p, fetches, _, _ = self.run_step(run, {}, 0, dest)
+        self.assertEqual((p.returncode, fetches, (dest / "asked").read_text()), (0, 0, ""), p.stderr)
+        self.git(self.work, "clone", "-q", "--no-checkout", f"file://{self.work}/gh/me/t3code", str(dest / "full"))
+        p, fetches, _, _ = self.run_step(run.replace("cd c;", "cd full;"), {}, 0, dest)
+        self.assertEqual((p.returncode, fetches, (dest / "asked").read_text()), (0, 0, ""), p.stderr)
 
 
 if __name__ == "__main__":
