@@ -444,7 +444,7 @@ export function recordAgentPeak(
  * The peaks of `kind`'s runs that ended less than `AGENT_PEAK_WINDOW_MS` from `nowMs`, either way (a
  * clock that went back a little keeps the runs it now sees ahead; further is no run). No clock: none.
  */
-export function recentAgentPeaks(
+function recentAgentPeaks(
   peaks: AgentPeaks,
   kind: string,
   nowMs: number | undefined,
