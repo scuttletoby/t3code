@@ -366,7 +366,7 @@ class Writer(unittest.TestCase):
 
     def test_it_checks_out_only_git_objects_and_the_config(self):
         checkout = step('Checkout')
-        self.assertRegex(checkout['uses'], r'^actions/checkout@[0-9a-f]{40}$')
+        self.assertRegex(checkout['uses'], r'^scuttletoby/t3code/fork-ci/actions/checkout@[0-9a-f]{40}$')
         self.assertEqual((checkout['with']['fetch-depth'], checkout['with']['filter']), (0, 'blob:none'))
         self.assertEqual(checkout['with']['sparse-checkout'].split(), [f'/{CONFIG}'])
         self.assertNotIn('path', checkout['with'])
@@ -488,7 +488,7 @@ print(json.dumps(body))
 
     def find(self, runs, **routes):
         self.set_routes({'actions/workflows/fork-tests.yml/runs': runs, **routes})
-        env = {**self.env, 'GH_TOKEN': 't', 'HEAD_SHA': self.base, 'RUN_ID': '100'}
+        env = {**self.env, 'GH_TOKEN': 't', 'HEAD_SHA': self.base, 'RUN_ID': '100', 'DEFAULT_BRANCH': 'main'}
         r = run_bash(step('Find the newest record of this head')['run'], env, cwd=self.repo)
         return r, read_outputs(self.d / 'out')
 
@@ -523,7 +523,9 @@ print(json.dumps(body))
         r, out = self.find(self.runs((12, 1)), **self.earlier_run(12, 1, record=odd))
         self.assertEqual(r.returncode, 0, r.stderr)
         fetches = [line for line in (self.d / 'git-calls').read_text().splitlines() if line.startswith('fetch')]
-        self.assertEqual(fetches, [f'fetch -q --no-tags --filter=blob:none origin {"f" * 40}'])
+        # The default branch first (the plan's base, #2191), then the one commit id.
+        self.assertEqual(fetches, ['fetch -q --no-tags --filter=blob:none origin +refs/heads/main:refs/remotes/origin/main',
+                                   f'fetch -q --no-tags --filter=blob:none origin {"f" * 40}'])
         # origin lacks it: no record, every part runs (git_retry tries again only after a connection error)
         self.assertEqual(out, {})
         self.assertIn('every part runs', r.stdout)

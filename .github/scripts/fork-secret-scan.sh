@@ -234,7 +234,7 @@ set -euo pipefail
 # checkout); fork-git-retry.test.py holds it to that file. A fetch whose failure fails the scan goes through it: tried
 # again after a connection error only, within the same time limit the fetch had.
 git_retry() {
-  local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+  local net real waits err lock held code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
   net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
   net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
   net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
@@ -265,6 +265,19 @@ git_retry() {
     echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
     sleep "${waits[try - 1]}"
     try=$((try + 1))
+    # A checkout cut off half-way leaves index.lock behind, and every later try would fail on it. It goes only when no
+    # process has it open (lsof; without lsof, when no git process of this user runs); else the next try fails on it.
+    lock=""
+    [[ "$1" != checkout ]] || lock="$(git rev-parse --git-path index.lock 2> /dev/null)" || lock=""
+    if [[ -n "$lock" && -e "$lock" ]]; then
+      if command -v lsof > /dev/null; then held="$(lsof -t -- "$lock" 2> /dev/null || true)"
+      elif command -v pgrep > /dev/null; then held="$(pgrep -u "$(id -u)" -x git || true)"
+      else held="no lsof or pgrep"; fi
+      if [[ -z "$held" ]]; then
+        echo "::warning::git_retry: removing $lock, left by the try that was cut off (no process has it open)" >&2
+        rm -f -- "$lock"
+      fi
+    fi
   done
 }
 

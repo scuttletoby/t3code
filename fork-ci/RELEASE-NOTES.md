@@ -13,6 +13,21 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head-gate workflows: their sparse checkouts use the checkout action (#2191)
+
+`fork-pr-queue.yml` and `fork-head-gate.yml` check out the toolkit (and pr-queue the caller's config) with
+`fork-ci/actions/checkout` instead of actions/checkout, so a connection error in those fetches is tried again. The
+caller's config is fetched with the job's token, which no file keeps.
+
+**Upgrade**: the runner needs bash, git and GNU `timeout` (`gtimeout` on macOS), and the queue's `caller` and
+`toolkit` folders must be empty before the checkout (the workflow removes them first).
+
+### checkout: a try cut off half-way no longer leaves its index.lock to the next (#2191)
+
+A checkout that `git_retry` cut off at its time limit could leave `.git/index.lock`, and the next try then failed on
+it at once. Before a retried checkout, `git_retry` now removes that lock when no process has it open (`lsof`; without
+`lsof`, when no `git` process of the user runs); one still held stays.
+
 ### ci-demand: the scorecard is made on each event, not once a day
 
 `ci_demand.py --run ID` reads one CI run (a `workflow_run` event) and saves its own page once it is completed.
