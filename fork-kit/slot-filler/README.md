@@ -663,6 +663,10 @@ is at or above its reserve line, an item starts only when it is important:
 - it names its pull request (`pr`: lenses, fix rounds, rebases), GitHub says that PR is open, and `open-pr` is a
   kind.
 
+An item whose parent thread's project is exempt (the guard's `reserve.exemptProjects`: the parent's repository, its
+`repo` in `parents`, else the config's, is one of a project's `repos`; the child runs in its parent's project) starts
+as if reserve mode were off, logged in the reserve log as `"kind": "exempt-project"`.
+
 Every other item stays in the queue or backlog, logged once as `waiting <id>: reserve mode: <account> at X% left; ...;
 kept`. It counts as waiting work, so there is no idle alarm, and its issues are not claimed. It starts on the first run
 after the window resets. The reading is taken once per run and judged as in the guard (a missing or corrupt reading,

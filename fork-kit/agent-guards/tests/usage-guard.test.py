@@ -139,7 +139,7 @@ class UsageGuard(unittest.TestCase):
                     {'id': 'seven_day', 'usedPercent': used, 'resetsAt': at(resets)},
                     {'id': 'seven_day_fable', 'usedPercent': 99, 'resetsAt': at(resets)}]}})
 
-            def run(tool, inp, cache=None, conf=None):
+            def run(tool, inp, cache=None, conf=None, project=None, cwd=None):
                 path = caches / 'claudeAgent.json'
                 if cache is None:
                     path.unlink(missing_ok=True)
@@ -149,12 +149,15 @@ class UsageGuard(unittest.TestCase):
                     cfg.unlink(missing_ok=True)
                 else:
                     cfg.write_text(conf if isinstance(conf, str) else json.dumps(conf))
+                env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
+                           USAGE_GUARD_CONFIG=str(cfg))
+                env.pop('CLAUDE_PROJECT_DIR', None)
+                if project:
+                    env['CLAUDE_PROJECT_DIR'] = project
+                ev = {'tool_name': tool, 'tool_input': inp, 'session_id': 's1', **({'cwd': cwd} if cwd else {})}
                 return subprocess.run(
                     [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
-                    input=json.dumps({'tool_name': tool, 'tool_input': inp, 'session_id': 's1'}),
-                    capture_output=True, text=True,
-                    env=dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
-                             USAGE_GUARD_CONFIG=str(cfg)))
+                    input=json.dumps(ev), capture_output=True, text=True, env=env)
 
             plain = {'description': 'tidy docs', 'prompt': 'Tidy the docs.'}
             red = {'description': 'fix main', 'prompt': 'Fix it.\n[important:red-main] main CI red since run 12345678'}
@@ -243,7 +246,45 @@ class UsageGuard(unittest.TestCase):
                         self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
                         if reason:
                             self.assertIn(reason, result.stderr)
+            # reserve.exemptProjects: a start in an exempt project passes plain; every other project, no list, an
+            # empty list or a list that does not validate keeps the reserve; the hard stop holds for every project
+            game, other = str(Path(folder) / 'game'), str(Path(folder) / 'tools')
+            exempt = {**config, 'reserve': {**config['reserve'], 'exemptProjects': [
+                {'name': 'game', 'paths': [game], 'projectIds': ['p-game']}]}}
+            launch = 'mcp__t3-code__t3_thread_launch'
+            for label, tool, inp, cache, conf, project, cwd, reason in (
+                ('child of the exempt project', 'Agent', plain, in_reserve, exempt, game, None, None),
+                ('below its folder, after a cd elsewhere', delegate, {'task': 'Tidy.'}, in_reserve, exempt,
+                 game + '/wt/a', other, None),
+                ('no session folder: the hook cwd', 'Agent', plain, in_reserve, exempt, None, game, None),
+                ('another project', 'Agent', plain, in_reserve, exempt, other, None, 'at 38% left'),
+                ('a cd into it does not count', 'Agent', plain, in_reserve, exempt, other, game, 'at 38% left'),
+                ('a folder that only starts alike', 'Agent', plain, in_reserve, exempt, game + '-x', None,
+                 'at 38% left'),
+                ('launch names the exempt project', launch, {'title': 't', 'message': 'Go.', 'projectId': 'p-game'},
+                 in_reserve, exempt, other, None, None),
+                ('launch from it into another project', launch, {'title': 't', 'message': 'Go.',
+                 'projectId': 'p-tools'}, in_reserve, exempt, game, None, 'at 38% left'),
+                ('launch from it to scratch', launch, {'title': 't', 'message': 'Go.', 'scratch': True},
+                 in_reserve, exempt, game, None, 'at 38% left'),
+                ('no list', 'Agent', plain, in_reserve, config, game, None, 'at 38% left'),
+                ('empty list', 'Agent', plain, in_reserve, {**config, 'reserve': {
+                    **config['reserve'], 'exemptProjects': []}}, game, None, 'at 38% left'),
+                ('list that does not validate', 'Agent', plain, in_reserve, {**config, 'reserve': {
+                    **config['reserve'], 'exemptProjects': [{'name': 'game', 'paths': ['game']}]}}, game, None,
+                 'usage unknown (reserve.exemptProjects[0].paths'),
+                ('the hard stop still holds', delegate, {'task': 'Tidy.'}, reading(96), exempt, game, None,
+                 'is full'),
+            ):
+                with self.subTest(case=label):
+                    for _ in range(2):
+                        result = run(tool, inp, cache, conf, project, cwd)
+                        self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
+                        if reason:
+                            self.assertIn(reason, result.stderr)
             lines = [json.loads(x) for x in log.read_text().splitlines()]
+            self.assertTrue(any(x['kind'] == 'exempt-project' and x['reason'] == 'project game' and x['started']
+                                for x in lines))
             self.assertIn({'tool': 'Agent', 'started': True, 'kind': 'red-main', 'account': 'claudeAgent',
                            'left': 38, 'reason': 'main CI red since run 12345678', 'session': 's1'},
                           [{k: x[k] for k in ('tool', 'started', 'kind', 'account', 'left', 'reason', 'session')}
