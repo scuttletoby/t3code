@@ -73,6 +73,7 @@ export function runCapacityVector(
     reason: decision.reason,
     level: decision.level,
     calmSinceMs: decision.pressure.calmSinceMs,
+    elevatedSeenMs: decision.pressure.elevatedSeenMs ?? null,
     freeMb: decision.freeMb,
     marginMb: decision.marginMb,
     owedMb: decision.owedMb,

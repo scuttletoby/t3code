@@ -256,28 +256,32 @@ class Readings(unittest.TestCase):
 class AgentLearning(unittest.TestCase):
     """The kit learns agent costs with the server's numbers (slotObserve.ts learnedAgentMb): agent-learning.json."""
 
+    @staticmethod
+    def runs_of(case):
+        """A case's runs: a number ended at nowMs, {mb, agoMs} agoMs before it (null: no time, an old file's)."""
+        now, runs = AGENT_LEARNING['nowMs'], []
+        for run in case['runs']:
+            mb, ago = (run['mb'], run['agoMs']) if isinstance(run, dict) else (run, 0)
+            runs = cr.record_agent_peak(runs, mb, None if ago is None else now - ago)
+        return runs
+
     def test_every_case(self):
-        self.assertEqual(AGENT_LEARNING['format'], 'agent-learning/1')
-        rule = cr.shipped_rule(SHARED)
+        self.assertEqual(AGENT_LEARNING['format'], 'agent-learning/2')
+        rule, now = cr.shipped_rule(SHARED), AGENT_LEARNING['nowMs']
         for case in AGENT_LEARNING['cases']:
-            runs = []
-            for peak in case['runs']:
-                runs = cr.record_agent_peak(runs, peak)
             with self.subTest(case['name']):
-                self.assertEqual(cr.learned_agent_mb(rule, runs, case['kind']), case['expectMb'])
-
-    def test_every_short_run_case(self):
-        rule = cr.shipped_rule(SHARED)
+                self.assertEqual(cr.learned_agent_mb(rule, self.runs_of(case), case['kind'], now), case['expectMb'])
         for case in AGENT_LEARNING['short']:
-            runs = []
-            for peak in case['runs']:
-                runs = cr.record_agent_peak(runs, peak)
             with self.subTest(case['name']):
-                self.assertIs(cr.short_run_counts(rule, runs, case['kind'], case['peakMb']), case['expect'])
+                self.assertIs(cr.short_run_counts(rule, self.runs_of(case), case['kind'], case['peakMb'], now),
+                              case['expect'])
 
-    def test_a_bool_or_text_is_no_run(self):
-        self.assertEqual(cr.record_agent_peak([5], True), [5])
-        self.assertEqual(cr.record_agent_peak([5], '700'), [5])
+    def test_a_bool_text_or_untimed_peak_is_no_run(self):
+        run = [{'mb': 5, 'atMs': 1}]
+        for peak, at in ((True, 1), ('700', 1), (700, None), (700, True), (700, float('nan'))):
+            self.assertEqual(cr.record_agent_peak(run, peak, at), run)
+        self.assertEqual(cr.learned_agent_mb(cr.shipped_rule(SHARED), [{'mb': 9000, 'atMs': 0}] * 20, 'agent-light',
+                                             None), 384, 'no clock: the start cost')
 
 
 if __name__ == '__main__':

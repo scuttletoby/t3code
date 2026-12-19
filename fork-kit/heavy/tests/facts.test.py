@@ -1798,12 +1798,15 @@ class State(Case):
         t = NOW + datetime.timedelta(seconds=6)
         fill = RULE['pressure']['swapFillingMb']
         self.assertLess(fill, 100)
-        self.assertEqual(self.facts('--mb', '64', now=t)[1]['level'], 'elevated',
-                         f'it fell 100 MB (more than {fill}) since the last call, under 15% free: filling')
+        self.assertEqual(self.facts('--mb', '64', now=t)[1]['level'], 'ok',
+                         f'it fell 100 MB (more than {fill}) since the last call, under 15% free: filling, a first read')
+        self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288, swap_free=400))
+        t = t + datetime.timedelta(seconds=RULE['pressure']['elevatedConfirmSeconds'])
+        self.assertEqual(self.facts('--mb', '64', now=t)[1]['level'], 'elevated', 'still filling: the second in a row')
         os.unlink(self.m.cache)                     # the same reading without the carried one: no trend
         self.assertEqual(self.facts('--mb', '64', now=t)[1]['level'], 'ok')
         with open(self.m.cache) as f:
-            self.assertEqual(json.load(f)['pressure']['job']['swapFreeMb'], 500, 'kept for the next call')
+            self.assertEqual(json.load(f)['pressure']['job']['swapFreeMb'], 400, 'kept for the next call')
 
     def test_cost_file_missing_learned_broken(self):
         build = 'job-build'
@@ -2229,16 +2232,21 @@ class State(Case):
 # #882 D5: the server's agent learning, as its docs give it (slotObserve.ts learnedAgentMb), spelled out here so the
 # tests below fail on main on what a writer costs, not on a name main lacks
 RUNS_FILE = 'agent-runs.json'
-RUNS_TO_LOWER, PEAK_RUNS = 10, 20
+RUNS_TO_LOWER, PEAK_RUNS = 10, 200
 LATER = NOW + datetime.timedelta(seconds=30)        # a scope read at NOW and LATER lasted a run (SlotGate.runEnded)
 NOW_S, LATER_S = int(NOW.timestamp()), int(LATER.timestamp())
 
 
+def timed(runs, at_s=NOW_S):
+    """Runs (MB) as an agent runs file keeps them: each with when it ended (epoch ms)."""
+    return [{'mb': mb, 'atMs': at_s * 1000} for mb in runs]
+
+
 def learned_mb(runs, kind):
-    """The highest of the last 20 runs without the top 15 % (at least one) x 1.15, up to 128 MB; the start cost the
-    floor below 10 runs, then half of it; at most 4x it."""
+    """The p95 of runs that all ended within the last 24 hours: the highest without the top 5 % (at least one) x 1.15,
+    up to 128 MB; the start cost the floor below 10 runs, then half of it; at most 4x it."""
     start, runs = RULE['kinds'][kind]['startMb'], runs[-PEAK_RUNS:]
-    out = max(1, len(runs) * 15 // 100)
+    out = max(1, len(runs) * 5 // 100)
     runs = sorted(runs)[:-out] + [0] * out                      # left out, but still counted as runs
     b = RULE['learnedBounds']
     floor = -(-start * b['minPercent'] // 100) if len(runs) >= RUNS_TO_LOWER else start
@@ -2264,7 +2272,8 @@ class AgentCosts(Case):
             return {}
 
     def runs(self):
-        return self.file().get('runs', {})
+        """Each kind's runs (MB), without the times they ended."""
+        return {kind: [run['mb'] for run in runs] for kind, runs in self.file().get('runs', {}).items()}
 
     @staticmethod
     def unit(i, tag='writer', agent='claude'):
@@ -2400,7 +2409,7 @@ class AgentCosts(Case):
                 spoil(self.m.root + f'{AGENTS}/{unit}/memory.stat')
                 d = self.facts('--kind', WRITER, '--fresh')[1]
                 self.assertEqual(d['memory']['owedMb'], owed)
-                self.assertEqual(self.file(), {'v': 2, 'runs': {}, 'live': {f'{AGENTS}/{unit}': self.live(320)}})
+                self.assertEqual(self.file(), {'v': 3, 'runs': {}, 'live': {f'{AGENTS}/{unit}': self.live(320)}})
                 shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
                 os.unlink(self.state())
 
@@ -2448,9 +2457,10 @@ class AgentCosts(Case):
         self.m.agent(None, 100, unit=self.unit(7))
         os.makedirs(os.path.dirname(self.state()))
         v1 = json.dumps({'v': 1, 'runs': [1] * 20, 'live': {}})            # the first draft's: any T3 scope
-        for text, written in (('{broken', True), ('', True), ('[]', True), (v1, True),
-                              ('{"v": 2, "runs": [1], "live": {}}', True),
-                              ('{"v": 3, "runs": {}, "live": {}}', False)):
+        v2 = json.dumps({'v': 2, 'runs': {WRITER: [1] * 20}, 'live': {}})   # runs with no time: old, no runs
+        for text, written in (('{broken', True), ('', True), ('[]', True), (v1, True), (v2, True),
+                              ('{"v": 3, "runs": [1], "live": {}}', True),
+                              ('{"v": 4, "runs": {}, "live": {}}', False)):
             with open(self.state(), 'w') as f:
                 f.write(text)
             d = self.facts('--kind', WRITER, '--fresh')[1]
@@ -2458,15 +2468,16 @@ class AgentCosts(Case):
             with open(self.state()) as f:
                 self.assertEqual(f.read() != text, written, text)
         self.assertTrue(any('newer kit' in n for n in d['notes']), d['notes'])
-        hostile = {'v': 2, 'runs': {WRITER: [1] * 30 + [0, -4, 'x', True], 'job-build': [1] * 20, 'x': 5},
+        bad = [{'mb': mb, 'atMs': NOW_S * 1000} for mb in (0, -4, 'x', True)] + [1, {'mb': 1}, {'mb': 1, 'atMs': 'x'}]
+        hostile = {'v': 3, 'runs': {WRITER: timed([1] * 30) + bad, 'job-build': timed([1] * 20), 'x': 5},
                    'live': {'rel': {'kind': WRITER, 'mb': 5}, '/x': {'kind': WRITER, 'mb': -1},
                             '/y': {'kind': 'job-build', 'mb': 5}, '/z': 7}}
         with open(self.state(), 'w') as f:
             json.dump(hostile, f)
         d = self.facts('--kind', WRITER, '--fresh')[1]
-        self.assertEqual(d['memory']['owedMb'], learned_mb([1] * 20, WRITER) - 100,
+        self.assertEqual(d['memory']['owedMb'], learned_mb([1] * 30, WRITER) - 100,
                          'a hostile file lowers a writer to the rule floor at most')
-        self.assertEqual(learned_mb([1] * 20, WRITER),
+        self.assertEqual(learned_mb([1] * 30, WRITER),
                          RULE['kinds'][WRITER]['startMb'] * RULE['learnedBounds']['minPercent'] // 100)
         self.assertEqual(self.file().get('live'), {f'{AGENTS}/{self.unit(7)}': self.live(128)},
                          'odd live entries are dropped')
@@ -2478,7 +2489,7 @@ class AgentCosts(Case):
         os.makedirs(folder, exist_ok=True)
         stale = os.path.join(folder, RUNS_FILE + '.123.dead.tmp')
         with open(stale, 'w') as f:
-            f.write('{"v": 2, "ru')
+            f.write('{"v": 3, "ru')
         os.utime(stale, (time.time() - 3600,) * 2)
         self.finish(2, 300)
         self.facts('--kind', WRITER, '--fresh')
@@ -2521,7 +2532,7 @@ class FirstJob(Case):
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
         with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [1200] * 2}, 'live': {}}, f)    # x 1.15: 1408 MB
+            json.dump({'v': 3, 'runs': {WRITER: timed([1200] * 2)}, 'live': {}}, f)    # x 1.15: 1408 MB
         for i in range(7):
             tag, use = ('writer', 268) if i < 5 else ('light', 124)
             self.m.agent(None, use, unit=f't3code-claude-{tag}-{i:08x}.scope')
@@ -2553,9 +2564,12 @@ class FirstJob(Case):
             hq.release(q, first)
             self.assertEqual(q.look(second)[:2], (True, 'fits'))
 
-    def test_a_3072_mb_job_fits_beside_a_running_one_while_the_agents_use_little(self):
+    def test_a_job_beside_a_running_one_gets_what_two_growing_writers_leave(self):
         """The follow-up of #1762: 5 writers that use 234 to 363 MB and one build, with the writers' real last 20 runs.
-        At the highest run (832, so 1024 MB a writer) they owed 5216 MB with the build and 876 MB was free."""
+        Their p95 (832 left out, 768 x 1.15 = 883) prices a writer at 896 MB: 5 x 896 - 1498 (their use) + 1594 (the
+        build) = 4576 owed. A job leaves the build, each writer's usual use (422) and two whole growths of 896 - 384:
+        7282 - 1190 - 1594 - 422 - 2 x 512 = 3052 MB, so a 3072 MB job waits. At the highest run (832, so 1024 MB a
+        writer) they owed 5216 MB with the build."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7282, swap_free=2610))
         runs = [320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352, 256, 320]
         path = os.path.join(self.m.home, '.local', 'state', 'heavy', RUNS_FILE)
@@ -2563,14 +2577,21 @@ class FirstJob(Case):
         for i, use in enumerate((234, 280, 300, 321, 363)):
             self.m.agent(None, use, unit=f't3code-claude-writer-{i:08x}.scope')
         self.m.job('build', 2048, demand_mb=454)
+
+        def runs_file(mbs, at_s=NOW_S):
+            return json.dumps({'v': 3, 'runs': {WRITER: timed(mbs, at_s)}, 'live': {}})
         for name, text, owed, largest in (
-                ('the real runs', json.dumps({'v': 2, 'runs': {WRITER: runs}, 'live': {}}), 3296, 3564),
-                ('one 5120 MB run', json.dumps({'v': 2, 'runs': {WRITER: runs[:-1] + [5120]}, 'live': {}}), 3296, 3564),
-                ('a damaged file: the start cost', '{"v": 2, "ru', 3936, 3308)):
+                ('the real runs', runs_file(runs), 4576, 3052),
+                # the 5120 is left out, the 832 counts: 957, up to 1024 a writer; growths 2 x 640
+                ('one 5120 MB run', runs_file(runs[:-1] + [5120]), 5216, 2796),
+                ('runs older than 24 hours: the start cost', runs_file(runs, NOW_S - 86400), 3936, 3308),
+                ('a damaged file: the start cost', '{"v": 3, "ru', 3936, 3308)):
             with self.subTest(name):
                 with open(path, 'w') as f:
                     f.write(text)
                 for kind in (('--kind', 'test'), ('--kind', 'job-default'), ()):        # MB alone: the same answer
+                    if kind[-1:] == ('job-default',) and largest < self.cost('job-default'):
+                        continue                                # a default job asks at least its start cost
                     code, d = self.facts(*kind, '--mb', str(largest), '--fresh')
                     self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['costMb']),
                                      (hf.EXIT_FREE, 1190, owed, largest), kind)
@@ -2581,17 +2602,20 @@ class FirstJob(Case):
                     self.assertEqual(d['memory']['roomMb'], largest, kind)
                     self.assertIn(f'room {largest} MB = available ', d['reason'])
         with open(path, 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: runs}, 'live': {}}, f)
-        # really low: 5000 - 1190 - 1594 (the build) - 422 (usual use) - 512 (two that grow) = 1282
+            f.write(runs_file(runs))
+        # really low: 5000 - 1190 - 1594 (the build) - 422 (usual use) - 1024 (two that grow) = 770
         high, low = (self.m.meminfo(11900, mb, swap_free=2610) for mb in (7282, 5000))
         self.m.write('/proc/meminfo', low)
-        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('1282', '1283')],
+        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('770', '771')],
                          [hf.EXIT_FREE, hf.EXIT_BUSY])
+        with open(path, 'w') as f:                              # the CLI runs at the real time, not at NOW
+            f.write(runs_file(runs, int(time.time())))
         self.m.write('/proc/meminfo', high)
         os.unlink(self.m.cache)
-        for mb in ('3072', '1536'):                             # before a build, before a writer
+        for mb, ok in (('3072', False), ('1536', True)):        # before a build, before a writer
             code, out, err = self.cli([T3CAP, mb])
-            self.assertEqual((code, out.startswith(f'OK: free=2796MB need={mb}MB available=7282MB')), (0, True), out + err)
+            want = f'OK: free=1516MB need={mb}MB available=7282MB' if ok else f'NOT OK: {mb} MB: budget ('
+            self.assertEqual((code, out.startswith(want)), (0 if ok else 1, True), out + err)
         self.m.write('/proc/meminfo', low)
         os.unlink(self.m.cache)
         for mb in ('3072', '1536'):
@@ -2619,7 +2643,7 @@ class FirstJob(Case):
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
         with open(os.path.join(state, RUNS_FILE), 'w') as f:
-            json.dump({'v': 2, 'runs': {WRITER: [1200] * 2}, 'live': {}}, f)    # x 1.15: 1408 MB
+            json.dump({'v': 3, 'runs': {WRITER: timed([1200] * 2)}, 'live': {}}, f)    # x 1.15: 1408 MB
         app = os.path.join(self.tmp, 'app')
         with open(os.path.join(self.m.reserve, 'app.conf'), 'w') as f:
             f.write(f'2500 {app}/\n')
