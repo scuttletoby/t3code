@@ -125,12 +125,14 @@ def check_config(cfg, repos):
             f.setdefault('order', 'date')
             f.setdefault('group', 'match')
             f.setdefault('releases', 'keep')
-        if any(f['releases'] == 'delete' for f in rp['tags']) and not any(
-                s.get('required') and 'repo' not in s and (not s['repos'] or r['repo'].lower() in {
-                    x.lower() for x in s['repos']}) for s in p['pins']):
-            raise PruneConfigError(f'{r["name"]}: a "releases": "delete" family needs a required machine pin source '
-                                   'for this repository (what runs where, by sha256): without one a live build\'s '
-                                   'Release could go')
+        for f in rp['tags']:        # a Release may go only while a named source says what runs where, by sha256
+            if f['releases'] != 'delete':
+                continue
+            src = next((s for s in p['pins'] if 'repo' not in s and s.get('name') == f.get('liveSource')), None)
+            if src is None or not src.get('required') or r['repo'].lower() not in {x.lower() for x in src['repos']}:
+                raise PruneConfigError(f'{r["name"]}: a "releases": "delete" family needs "liveSource": the name of '
+                                       'a required machine pin source whose "repos" lists this repository (what runs '
+                                       'where, by sha256): without one a live build\'s Release could go')
         if rp.get('archiveSeed'):
             rp['archiveSeed'] = os.path.expanduser(rp['archiveSeed'])
 
@@ -765,7 +767,8 @@ def _held(name, sha, kind, held):
         return 'put back after a delete (same commit)'
     f = (held.get('failed') or {}).get(ref)
     if isinstance(f, list) and len(f) == 2 and f[0] == sha and isinstance(f[1], int) and f[1] >= FAIL_LIMIT:
-        return f'GitHub refused the delete {f[1]} times at this commit'
+        return (f'its delete failed {f[1]} times at this commit (GitHub refused it or the archive missed it): '
+                'held until the ref moves or its entry leaves prune-held.json')
     return None
 
 

@@ -189,9 +189,10 @@ sorts by version number, a release above its pre-releases, and two builds of one
 `"releases": "delete"` on a tag family (default `"keep"`): a Release no longer keeps its tag. Right before the
 tag goes, each of its Releases is read (name, text, draft, dates, file names, sizes and digests go into the
 `deleting` log line) and deleted, then the tag. The Release files are not archived: the commit is, so they can
-be built again. Use it only where the newest N releases are all anyone downloads. A repository with such a family
-needs a required machine pin source that covers it (the config check refuses it otherwise): what runs where,
-by sha256, so a live build's Release never goes.
+be built again. Use it only where the newest N releases are all anyone downloads. Such a family needs
+`"liveSource"`: the name of a required machine pin source whose `"repos"` lists the repository (the config check
+refuses it otherwise; a source that covers every repository by default does not count): what runs where, by
+sha256, so a live build's Release never goes.
 
 How a delete happens:
 
@@ -209,8 +210,8 @@ How a delete happens:
    files are read again after the archive (it can take minutes): a branch checked out or a tag pinned meanwhile
    stays, and a pin source not read then keeps every tag it covers.
 5. Right before the DELETE it reads the ref again: same sha; for a tag no GitHub Release; for a branch no open PR
-   (here or in the parent or `prRepos`) and no Actions run that is not completed. A delete GitHub refuses three
-   times at one commit is held until the ref moves. For a tag: no Release in the list read again (a `/` in the
+   (here or in the parent or `prRepos`) and no Actions run that is not completed. A delete GitHub refuses (or an
+   archive miss) three times at one commit is held until the ref moves or its entry leaves `prune-held.json`. For a tag: no Release in the list read again (a `/` in the
    name is safe) and no Actions run on it that is not completed; in a `"releases": "delete"` family, the same
    Releases and file sha256s the plan judged (a Release made or changed since then stops it).
 6. Every step goes to `<stateDir>/prune.jsonl` (`deleting`, then `deleted` or `failed`, with sha, reason and
@@ -281,7 +282,8 @@ and per repository in `repos[]`:
   "prRepos": [],
   "keepTags": ["ci/*"],
   "tags": [{ "match": "backup/*", "keep": 2, "order": "name", "group": "dir" },
-           { "match": "*/v*", "keep": 3, "order": "name", "group": "dir", "releases": "delete" }],
+           { "match": "*/v*", "keep": 3, "order": "name", "group": "dir", "releases": "delete",
+             "liveSource": "<the machine pin source that lists the running builds>" }],
   "archiveSeed": "<a local clone, for a fast archive>"
 }
 ```

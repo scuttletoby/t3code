@@ -469,12 +469,13 @@ class Prune(unittest.TestCase):
         os.makedirs(os.path.join(lib, 'kit', 'versions', sha('commit of ' + sha('t0'))))
         with open(os.path.join(conf, 'kit', 'pin.json.bak-old'), 'w') as f:
             json.dump({'sha': sha('t2').upper()}, f)
-        here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*'], 'names': [lib + '/*/versions/*']}
+        here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*'], 'names': [lib + '/*/versions/*'],
+                'repos': [REPO]}
 
         def cfg(*sources, releases='delete'):
             c = config(self.sd)
             c['prune']['pins'] += list(sources)
-            c['repos'][0]['prune']['tags'][0]['releases'] = releases
+            c['repos'][0]['prune']['tags'][0].update(releases=releases, liveSource='this machine')
             prune.check_config(c, c['repos'])
             return c
         s = self.run_pass(cfg=cfg(here))
@@ -521,10 +522,11 @@ class Prune(unittest.TestCase):
         self.assertNotIn('tags/v1', self.hub.deletes)
         self.hub.assets = {}
         self.run_pass(cfg=cfg(here, releases='keep'))        # kept: its plan ends
-        # deleting Releases needs a required machine pin source for the repository (what runs, by sha256)
-        for sources in ((), ({'name': 'elsewhere', 'globs': [conf + '/*'], 'repos': ['x/y']},),
+        # deleting Releases needs the family's named, required machine pin source that lists the repository (what
+        # runs, by sha256); a source that covers every repository by default does not count
+        for sources in ((), (dict(here, name='elsewhere'),), (dict(here, repos=[]),), (dict(here, repos=['x/y']),),
                         (dict(here, required=False),)):
-            with self.assertRaisesRegex(prune.PruneConfigError, 'needs a required machine pin source'):
+            with self.assertRaisesRegex(prune.PruneConfigError, 'needs "liveSource"'):
                 cfg(*sources)
         # a required machine source not read, or read only in part: no tag of the repositories it pins goes
         # (branches still do). Matches nothing, one of its globs matches nothing, a "globs" match is a folder (only
