@@ -272,7 +272,7 @@ describe("slot filler messages as one gray line (#1614)", () => {
     '[slot filler] About to start "#1578 code lens round 2" (w-1578-lens) on mac as your child; its result will follow. Nothing to do now.';
   const idleText =
     "[slot filler] slots idle: mac 4/4 agents (2/2 writers) free since 2026-12-04T08:00:00Z; " +
-    "rift-wsl room for 3 agents (1 writers) by memory free since 2026-12-04T08:10:00Z" +
+    "pc-a-wsl room for 3 agents (1 writers) by memory free since 2026-12-04T08:10:00Z" +
     "; queue+backlog empty for those machines. Queue work (queue/ or backlog/ of the slot filler) or lower their caps.";
 
   it("shows a start's wake as one line naming the task and machine, the full text kept for the fold", () => {
@@ -297,7 +297,7 @@ describe("slot filler messages as one gray line (#1614)", () => {
       row(idleText, `message:slot-filler:${threadId}:idle-alarm:1764838800:4242`),
     );
     expect(line?.kind).toBe("idle");
-    expect(line?.summary).toBe("idle: mac 4/4, rift-wsl room for 3");
+    expect(line?.summary).toBe("idle: mac 4/4, pc-a-wsl room for 3");
     expect(line?.failure).toBe(false);
     expect(line?.text).toBe(idleText);
   });
@@ -309,17 +309,17 @@ describe("slot filler messages as one gray line (#1614)", () => {
       ),
     );
     expect(stopped?.failure).toBe(true);
-    expect(stopped?.summary).toBe("idle: mac 4/4, rift-wsl room for 3 · 2 stopped");
+    expect(stopped?.summary).toBe("idle: mac 4/4, pc-a-wsl room for 3 · 2 stopped");
     const refusal = slotFillerLine(
-      row("[slot filler] w-1600 refused on rift-wsl: slots_full; nothing started\nDetails follow."),
+      row("[slot filler] w-1600 refused on pc-a-wsl: slots_full; nothing started\nDetails follow."),
     );
     expect(refusal).toMatchObject({
       kind: "other",
-      summary: "w-1600 refused on rift-wsl: slots_full; nothing started",
+      summary: "w-1600 refused on pc-a-wsl: slots_full; nothing started",
       failure: true,
     });
     expect(slotFillerLineText(refusal!)).toBe(
-      "Slot filler · w-1600 refused on rift-wsl: slots_full; nothing started",
+      "Slot filler · w-1600 refused on pc-a-wsl: slots_full; nothing started",
     );
   });
 
