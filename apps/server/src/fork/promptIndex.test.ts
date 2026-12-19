@@ -119,9 +119,9 @@ const records = (world: World, threadId: ThreadId) => ({
       runId: ENDED_RUN,
       linkStatus: "pending",
       label: null,
-      hint: "rift",
+      hint: "pc-a",
       url: null,
-      reason: "to link rift again",
+      reason: "to link pc-a again",
     })),
   ],
 });
@@ -422,7 +422,7 @@ describe("the prompt index", () => {
           title: `Title of ${delegated}`,
           kind: "pairing",
           promptId: "item:delegated-link",
-          label: "rift",
+          label: "pc-a",
           readingThreadId: BOX_THREAD,
         },
       ]);
