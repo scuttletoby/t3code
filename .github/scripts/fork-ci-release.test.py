@@ -88,8 +88,9 @@ for k in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "G
     os.environ.pop(k, None)
 os.environ.update(GIT_CONFIG_GLOBAL=str(gitconfig), GIT_CONFIG_NOSYSTEM="1", GH_CONFIG_DIR=str(work / "gh"))
 
-CFG = {"sourceBranch": "main", "requiredCheck": "Tests / fork-ci-result",
-       "requiredWorkflow": ".github/workflows/fork-tests-daily.yml", "branch": "ci-release", "tagPrefix": "ci/v",
+CFG = {"sourceBranch": "main", "requiredCheck": "Secret scan",
+       "requiredWorkflow": ".github/workflows/fork-secret-scan.yml", "requiredEvents": ["push"], "branch": "ci-release",
+       "tagPrefix": "ci/v",
        "legacyTags": ["ci/v1"], "paths": ["LICENSE", "fork-ci", ".github/workflows/fork-pr-queue.yml"]}
 CALL_ONLY = "on:\n  workflow_call:\n    inputs:\n      x:\n        type: string\njobs: {}\n"
 
@@ -333,30 +334,42 @@ hook.unlink()
 kind, r = p.run()
 check("push refused: a re-run once the remote accepts releases ci/v2", kind == "ok" and r["tag"] == "ci/v2", str(r))
 
-# --- the required check (Tests / fork-ci-result of Fork tests daily) ------------------------------
+# --- the required check (Secret scan of the push to main: releases follow main on its light check) ---------------
 q = World("checks")
 for verdict, want in (("pending", "none"), ("failure", "refused"), ("missing", "refused"), ("success", "ok")):
-    kind, msg = q.run(required=lambda sha, v=verdict: (v, f"fork-ci-result {v}"))
+    kind, msg = q.run(required=lambda sha, v=verdict: (v, f"secret scan {v}"))
     check(f"required check {verdict}: {want}", kind == want, str(msg))
-DAILY, BY_HAND = ".github/workflows/fork-tests-daily.yml", ".github/workflows/fork-tests.yml"
-SCHED, DISPATCH, OTHER = 505, 506, 502  # check suite ids
-wf_runs = [{"id": 5, "event": "schedule", "path": DAILY, "head_branch": "main", "check_suite_id": SCHED},
-           {"id": 6, "event": "workflow_dispatch", "path": DAILY, "head_branch": "main", "check_suite_id": DISPATCH},
-           {"id": 2, "event": "workflow_dispatch", "path": BY_HAND, "head_branch": "main", "check_suite_id": OTHER},
-           {"id": 7, "event": "workflow_dispatch", "path": DAILY, "head_branch": "feature", "check_suite_id": 507},
-           {"id": 3, "event": "pull_request", "path": DAILY, "head_branch": "main", "check_suite_id": 503}]
-check("trusted suites: only the daily workflow's schedule and by-hand runs on main",
-      rel.trusted_suites(wf_runs, DAILY, "main") == {SCHED, DISPATCH}, str(rel.trusted_suites(wf_runs, DAILY, "main")))
+SCAN, DAILY = ".github/workflows/fork-secret-scan.yml", ".github/workflows/fork-tests-daily.yml"
+PUSH, DISPATCH, OTHER = 505, 506, 502  # check suite ids
+wf_runs = [{"id": 5, "event": "push", "path": SCAN, "head_branch": "main", "check_suite_id": PUSH},
+           {"id": 6, "event": "workflow_dispatch", "path": SCAN, "head_branch": "main", "check_suite_id": DISPATCH},
+           {"id": 2, "event": "schedule", "path": DAILY, "head_branch": "main", "check_suite_id": OTHER},
+           {"id": 7, "event": "push", "path": SCAN, "head_branch": "feature", "check_suite_id": 507},
+           {"id": 3, "event": "pull_request", "path": SCAN, "head_branch": "main", "check_suite_id": 503}]
+EV = tuple(CFG["requiredEvents"])
+check("trusted suites: only the scan workflow's push runs on main (the config's events)",
+      rel.trusted_suites(wf_runs, SCAN, "main", EV) == {PUSH}, str(rel.trusted_suites(wf_runs, SCAN, "main", EV)))
+check("trusted suites: without requiredEvents, schedule and by-hand runs (the old default)",
+      rel.trusted_suites(wf_runs, SCAN, "main") == {DISPATCH})
+bad_cfg = work / "bad-events.json"
+for label, events in (("empty", []), ("not a list", "push"), ("not an event name", ["push; rm"])):
+    bad_cfg.write_text(json.dumps(dict(CFG, requiredEvents=events)))
+    try:
+        rel.load_config(bad_cfg)
+        refused = False
+    except rel.Refuse:
+        refused = True
+    check(f"config: requiredEvents {label} refuses", refused)
 NAME = CFG["requiredCheck"]
-run = lambda i, status, conclusion, slug="github-actions", suite=SCHED: {  # noqa: E731
+run = lambda i, status, conclusion, slug="github-actions", suite=PUSH: {  # noqa: E731
     "id": i, "name": NAME, "status": status, "conclusion": conclusion, "app": {"slug": slug}, "check_suite": {"id": suite}}
 for label, runs, want in (
         ("none at all refuses (a wrong name or commit, never a wait)", [], "missing"),
-        ("a check named only fork-ci-result (the old name) is not found", [dict(run(1, "completed", "success"),
-                                                                                name="fork-ci-result")], "missing"),
-        ("a daily run that passed is green", [run(1, "completed", "success")], "success"),
-        ("a daily run by hand that passed is green", [run(1, "completed", "success", suite=DISPATCH)], "success"),
-        ("a green fork-tests.yml run by hand does not count", [run(1, "completed", "success", suite=OTHER)], "missing"),
+        ("a check named Tests / fork-ci-result (the daily's, before 12-19) is not found",
+         [dict(run(1, "completed", "success"), name="Tests / fork-ci-result")], "missing"),
+        ("a push scan that passed is green", [run(1, "completed", "success")], "success"),
+        ("a green scan run by hand does not count", [run(1, "completed", "success", suite=DISPATCH)], "missing"),
+        ("a green daily run does not count", [run(1, "completed", "success", suite=OTHER)], "missing"),
         ("a green re-run after a red run releases", [run(1, "completed", "failure"), run(2, "completed", "success")],
          "success"),
         ("an old pass, a new failure", [run(1, "completed", "success"), run(2, "completed", "failure")], "failure"),
@@ -364,27 +377,27 @@ for label, runs, want in (
         ("a cancelled run is not a pass", [run(1, "completed", "cancelled")], "failure"),
         ("a check of the same name from another app does not count", [run(1, "completed", "success", "evil")],
          "missing")):
-    got, why = rel.check_verdict(runs, NAME, rel.trusted_suites(wf_runs, DAILY, "main"))
+    got, why = rel.check_verdict(runs, NAME, rel.trusted_suites(wf_runs, SCAN, "main", EV))
     check(f"check verdict: {label}", got == want, f"{got}: {why}")
 
 # The same through main(): the API answers come from the fake gh_get, so the wiring (the check's name in the URL, the
-# daily workflow's runs on main) is what decides.
+# scan workflow's runs on main, the config's events) is what decides.
 g = World("gate")
 gate_sha = sh(g.remote, "rev-parse", "main")
 gate_cfg = g.dir / "release.json"  # the world's paths, not the real config's (it may list files the world lacks)
 gate_cfg.write_text(json.dumps(CFG))
 for label, checks_, want in (
-        ("main(): a red daily run refuses", [run(1, "completed", "failure")], 1),
-        ("main(): only a green fork-tests.yml run by hand refuses (not found)", [run(2, "completed", "success",
-                                                                                  suite=OTHER)], 1),
-        ("main(): a green daily run plans the release", [run(1, "completed", "success")], 0)):
+        ("main(): a red push scan refuses", [run(1, "completed", "failure")], 1),
+        ("main(): only a green scan run by hand refuses (not found)", [run(2, "completed", "success",
+                                                                          suite=DISPATCH)], 1),
+        ("main(): a green push scan plans the release", [run(1, "completed", "success")], 0)):
     asked = []
 
     def fake_gh_get(path, checks_=checks_):
         asked.append(path)
         if "/check-runs?" in path:
             return {"check_runs": checks_}
-        if "/actions/workflows/fork-tests-daily.yml/runs?" in path:
+        if "/actions/workflows/fork-secret-scan.yml/runs?" in path:
             return {"workflow_runs": wf_runs}
         raise AssertionError(path)
     real, rel.gh_get = rel.gh_get, fake_gh_get
@@ -396,7 +409,7 @@ for label, checks_, want in (
     finally:
         rel.gh_get = real
     check(label, code == want and any(f"head_sha={gate_sha}&branch=main" in x for x in asked)
-          and any("check_name=Tests%20%2F%20fork-ci-result&" in x for x in asked)
+          and any("check_name=Secret%20scan&" in x for x in asked)
           and ("release:" in out.getvalue()) == (label.endswith("plans the release")), f"{code} {out.getvalue()} {asked}")
 
 # --- verify-download (the consumer smoke test's check) -------------------------------------------
@@ -784,9 +797,39 @@ check("ruleset: both active, nobody bypasses",
 wf = yaml.safe_load((root / ".github/workflows/fork-ci-release.yml").read_text())
 on = wf.get(True, wf.get("on"))
 jobs = wf["jobs"]
-check("workflow: starts only on workflow_dispatch (Fork tests daily starts it), with a source input",
-      set(on) == {"workflow_dispatch"} and on["workflow_dispatch"]["inputs"]["source"]["default"] == ""
-      and wf["env"]["SOURCE"] == "${{ inputs.source || github.sha }}", str(on))
+check("workflow: starts on the push secret scan of main (workflow_run) and by hand, with a source input",
+      set(on) == {"workflow_dispatch", "workflow_run"} and on["workflow_dispatch"]["inputs"]["source"]["default"] == ""
+      and on["workflow_run"] == {"workflows": [yaml.safe_load((root / cfg["requiredWorkflow"]).read_text())["name"]],
+                                 "types": ["completed"]}
+      and wf["env"]["SOURCE"] == "${{ inputs.source || github.event.workflow_run.head_sha || github.sha }}", str(on))
+check("config: releases follow main's push runs (owner 12-19), not the night's full suite",
+      cfg["requiredEvents"] == ["push"] and "daily" not in cfg["requiredWorkflow"], str(cfg["requiredEvents"]))
+# The plan job's if:, as GitHub would evaluate it, for workflow_run events (a dispatch: no workflow_run).
+sys.path.insert(0, str(root / ".github/scripts"))
+from fork_workflow_expr import gh_eval  # noqa: E402
+plan_if = jobs["plan"]["if"].strip()
+plan_if = plan_if[3:-2] if plan_if.startswith("${{") else plan_if
+
+
+def plan_runs(event_name, **wr):
+    base = {"event": "push", "conclusion": "success", "head_branch": "main",
+            "head_repository": {"full_name": "scuttletoby/t3code"}}
+    ctx = {"github": {"repository_id": "1455037189", "event_name": event_name, "repository": "scuttletoby/t3code",
+                      "event": {"workflow_run": dict(base, **wr)} if event_name == "workflow_run" else {}},
+           "inputs": {}}
+    return bool(gh_eval(plan_if, ctx))
+
+
+for label, args, want in (("a green push scan of main", ("workflow_run",), True),
+                          ("a dispatch", ("workflow_dispatch",), True),
+                          ("a red scan", ("workflow_run",), False),
+                          ("a pull request's run", ("workflow_run",), False),
+                          ("another branch", ("workflow_run",), False),
+                          ("a run from another repository", ("workflow_run",), False)):
+    wr = {"a red scan": {"conclusion": "failure"}, "a pull request's run": {"event": "pull_request"},
+          "another branch": {"head_branch": "feature"},
+          "a run from another repository": {"head_repository": {"full_name": "someone/t3code"}}}.get(label, {})
+    check(f"workflow: plan runs for {label}: {want}", plan_runs(*args, **wr) is want)
 check("workflow: one release at a time, never cancelled half-way",
       wf.get("concurrency", {}).get("cancel-in-progress") is False)
 check("workflow: no write permission but the alert's issues (the push uses FORK_PUSH_TOKEN)",
@@ -804,23 +847,22 @@ check("workflow: release runs only after this attempt's guard passed",
 rel_run = next((s.get("run", "") for s in jobs["release"]["steps"] if s.get("id") == "release"), "")
 check("workflow: release is the script's release with the required check, of the given source",
       "fork-ci-release.py release --require-check" in rel_run and '--source "$SOURCE"' in rel_run)
-# The check the release needs is the one Fork tests daily makes: its calling job's name, then fork-tests.yml's result job.
-daily = yaml.safe_load((root / cfg["requiredWorkflow"]).read_text())
-tests_wf = yaml.safe_load((root / ".github/workflows/fork-tests.yml").read_text())
-caller = [j for j in daily["jobs"].values() if j.get("uses") == "./.github/workflows/fork-tests.yml"]
-# fork_ci_result's name is an expression (#1858): what a called run of the daily (a schedule) renders it to.
-sys.path.insert(0, str(root / ".github/scripts"))
-from fork_workflow_expr import gh_eval  # noqa: E402
-result_name = re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(gh_eval(m[1], {"github": {"event_name": "schedule", "event": {}}},
-                                                           raw=True)), tests_wf["jobs"]["fork_ci_result"]["name"])
-derived = f"{caller[0]['name']} / {result_name}" if len(caller) == 1 else None
-check("config: requiredCheck is the check Fork tests daily makes", cfg["requiredCheck"] == derived, str(derived))
-start = daily["jobs"].get("release", {})
-check("daily: a green run on main starts the release of exactly the commit it tested",
-      start.get("needs") == "tests" and "needs.tests.result == 'success'" in start.get("if", "")
-      and "refs/heads/main" in start.get("if", "") and start.get("permissions") == {"actions": "write"}
-      and 'gh workflow run fork-ci-release.yml' in json.dumps(start) and 'source=\\"$GITHUB_SHA\\"' in json.dumps(start)
-      and caller[0]["with"] == {"ref": "${{ github.sha }}"}, json.dumps(start))
+# The check the release needs is the one the scan workflow's push run makes: its one job's name besides `outside_pr`
+# (the pull-request notice every fork workflow has), which runs on a push to main (its if:, as GitHub evaluates it).
+scan_wf = yaml.safe_load((root / cfg["requiredWorkflow"]).read_text())
+scan_jobs = [j for jid, j in scan_wf["jobs"].items() if jid != "outside_pr"]
+derived = scan_jobs[0].get("name") if len(scan_jobs) == 1 else None
+check("config: requiredCheck is the check the scan workflow's push run makes", cfg["requiredCheck"] == derived, str(derived))
+scan_if = scan_jobs[0]["if"].strip()
+scan_if = scan_if[3:-2] if scan_if.startswith("${{") else scan_if
+check("config: the scan job runs on a push to main", bool(gh_eval(scan_if, {"github": {
+    "repository_id": "1455037189", "event_name": "push", "ref": "refs/heads/main", "repository": "scuttletoby/t3code",
+    "event": {"deleted": False, "repository": {"default_branch": "main"}}}})))
+check("config: the scan workflow starts on a push to main",
+      (scan_wf.get(True) or scan_wf.get("on"))["push"] == {"branches": [cfg["sourceBranch"]]})
+daily = yaml.safe_load((root / ".github/workflows/fork-tests-daily.yml").read_text())
+check("daily: the night's full run starts no release (releases follow main by day; its reds become fix PRs)",
+      "fork-ci-release" not in json.dumps(daily["jobs"]), str(list(daily["jobs"])))
 check("workflow: the plan job writes nothing (plan, no token)",
       "fork-ci-release.py plan --require-check" in json.dumps(jobs["plan"]) and "FORK_PUSH" not in json.dumps(jobs["plan"]))
 smoke_uses = [s.get("uses", "") for s in jobs["smoke"]["steps"] if s.get("uses")]
