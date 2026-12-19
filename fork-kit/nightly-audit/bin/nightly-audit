@@ -100,6 +100,10 @@ def load_host(path):
             raise Problem(f'{path}: project {p["name"]} needs "repo": "owner/name"')
         if not isinstance(p.get('item', {}), dict):
             raise Problem(f'{path}: project {p["name"]}: "item" must be an object (fields added to every queued item)')
+    authors = cfg.get('reportAuthors')
+    if authors is not None and (not isinstance(authors, list) or not authors
+                                or not all(isinstance(a, str) and a for a in authors)):
+        raise Problem(f'{path}: "reportAuthors" must list the GitHub logins the lenses post their reports as')
     if not isinstance(cfg.get('slotFiller'), list) or not cfg['slotFiller']:
         raise Problem(f'{path}: "slotFiller" must be the command that runs the filler (argv list, without "add")')
     cfg.setdefault('stateDir', '~/.local/state/nightly-audit')
@@ -126,6 +130,9 @@ def check_project(raw, where):
             raise Problem(f'{where}: "{key}" must be a list of globs')
     if not isinstance(raw.get('areas', {}), dict):
         raise Problem(f'{where}: "areas" must map a name to a list of globs')
+    for key in ('maxGroups', 'groupLines'):
+        if key in raw and (not isinstance(raw[key], int) or isinstance(raw[key], bool) or raw[key] < 1):
+            raise Problem(f'{where}: "{key}" must be a whole number of at least 1')
     out = dict(raw)
     out['window'] = {'start': w['start'], 'hours': hours}
     out.setdefault('branch', 'main')
@@ -134,6 +141,7 @@ def check_project(raw, where):
     out.setdefault('ignorePaths', [])
     out.setdefault('areas', {})
     out.setdefault('maxGroups', 10)
+    out.setdefault('groupLines', 1500)
     out.setdefault('areaDepth', 1)
     out.setdefault('maxAttempts', 2)
     out.setdefault('baselineDays', 2)
@@ -276,9 +284,16 @@ class Repo:
 
     def commit(self, sha):
         subject, author, when = self.git('log', '-1', '--format=%s%x00%an%x00%cI', sha).stdout.rstrip('\n').split('\0')
-        files = self.git('diff-tree', '--no-commit-id', '-r', '--name-only', '--no-renames', '-m', '--first-parent',
-                         '--root', sha).stdout.split('\n')
-        return {'sha': sha, 'subject': subject, 'author': author, 'when': when, 'files': [f for f in files if f]}
+        # --numstat reads the blobs: the blob-less clone fetches the ones this diff needs (one batch, no API calls)
+        stat = self.git('diff-tree', '--no-commit-id', '-r', '-z', '--numstat', '--no-renames', '-m', '--first-parent',
+                        '--root', sha).stdout
+        files, lines = [], 0
+        for rec in stat.split('\0'):
+            if rec:
+                added, deleted, path = rec.split('\t', 2)
+                files.append(path)
+                lines += sum(int(n) for n in (added, deleted) if n.isdigit())     # a binary file counts 0
+        return {'sha': sha, 'subject': subject, 'author': author, 'when': when, 'files': files, 'lines': lines}
 
 
 # --- the audit ---------------------------------------------------------------------------------------------------
@@ -305,37 +320,40 @@ def slug(text):
 
 
 def make_groups(units, cfg):
-    """Groups of units, one lens run each: one per merged PR while that stays within `maxGroups`, else one per area
-    (critical and normal apart, so only critical groups get the second reviewer)."""
+    """(groups, deferred unit keys). A group is one lens run: one per merged PR while they fit in `maxGroups`, else
+    the units of one area and weight, packed in merge order up to `groupLines` changed lines (what one review pass
+    reads; a bigger PR is a group alone). Areas never mix, and critical and normal stay apart (only critical groups
+    get the second reviewer). `maxGroups` is the night's cost limit: the groups past it, the newest, wait for the
+    next night (their units stay unreported)."""
     if len(units) <= cfg['maxGroups']:
-        return [{'key': u['key'], 'units': [u['key']], 'critical': u['critical'], 'area': u['area']} for u in units]
-    by = {}
+        return [{'key': u['key'], 'units': [u['key']], 'critical': u['critical'], 'area': u['area'],
+                 'lines': u.get('lines', 0)} for u in units], []
+    bins, last = [], {}
     for u in units:
-        by.setdefault((u['area'], u['critical']), []).append(u['key'])
-    while len(by) > cfg['maxGroups']:
-        # fold the two smallest groups of one weight into its "other" group; never a critical into a normal one
-        pair = None
-        for weight in (False, True):
-            same = sorted((k for k in by if k[1] == weight), key=lambda k: (len(by[k]), k))
-            if len(same) > 1 and (pair is None or len(by[same[0]]) + len(by[same[1]]) < pair[0]):
-                pair = (len(by[same[0]]) + len(by[same[1]]), same[0], same[1])
-        if pair is None:
-            break
-        merged = by.pop(pair[1]) + by.pop(pair[2])
-        by.setdefault(('other', pair[1][1]), []).extend(merged)
+        b, n = last.get((u['area'], u['critical'])), u.get('lines', 0)
+        if b is None or b['lines'] + n > cfg.get('groupLines', 1500):
+            b = last[(u['area'], u['critical'])] = {'area': u['area'], 'critical': u['critical'], 'units': [],
+                                                    'lines': 0}
+            bins.append(b)
+        b['units'].append(u['key'])
+        b['lines'] += n
     out = []
-    for (area, critical), members in by.items():
-        h = hashlib.sha256('\n'.join(sorted(members)).encode()).hexdigest()[:8]
-        out.append({'key': f'{slug(area)}{"-crit" if critical else ""}-{h}', 'units': sorted(members),
-                    'critical': critical, 'area': area})
-    return sorted(out, key=lambda g: g['key'])
+    for b in bins[:cfg['maxGroups']]:
+        h = hashlib.sha256('\n'.join(sorted(b['units'])).encode()).hexdigest()[:8]
+        out.append(dict(b, key=f'{slug(b["area"])}{"-crit" if b["critical"] else ""}-{h}', units=sorted(b['units'])))
+    return sorted(out, key=lambda g: g['key']), [k for b in bins[cfg['maxGroups']:] for k in b['units']]
 
 
-def parse_report(body, item_id):
+def parse_report(body, item_id, target):
     """The lens report in `body` for `item_id`, or None: {'blocker': [...], 'major': [...], 'minor': [...],
-    'decision': [...], 'raw': {key: line}}. A report missing a blocker or major line is no report."""
+    'decision': [...], 'raw': {key: line}}. A report missing a blocker or major line, or whose header names another
+    seat (`lens: nightly-a|b`, the item's last letter) or another commit than `read at: <target>`, is no report."""
     lines = [re.sub(r'[`*]', '', x).strip().lstrip('-').strip() for x in body.replace('\r', '').split('\n')]
     if f'item: {item_id}' not in lines:
+        return None
+    head = next((x for x in lines if x.lower().startswith('lens:')), '')
+    if not re.match(rf'lens:\s*nightly-{item_id[-1]}\b', head, re.I) or \
+            not re.search(rf'\bread at:\s*{target}\b', head, re.I):
         return None
     out, raw = {k: [] for k in REPORT_KEYS}, {}
     for x in lines:
@@ -357,6 +375,7 @@ class Audit:
         self.host, self.now, self.out, self.dry = host, now or now_utc(), out, dry
         self.gh = gh or GitHub(host['gh'])
         self.state_dir = expand(host['stateDir'])
+        self.authors = None
 
     def log(self, project, text):
         line = f'{stamp(self.now)} {project}: {text}'
@@ -469,7 +488,8 @@ class Audit:
         need_lenses = m['lastAudited'] != head
         cur = {'night': night, 'state': 'open', 'startedAt': stamp(self.now), 'target': head, 'config': cfg,
                'base': None, 'baseline': False, 'issue': None, 'groups': [], 'suites': {}, 'suiteResult': None,
-               'work': [], 'decisions': [], 'minors': []}
+               'work': [], 'decisions': [], 'minors': [], 'deferred': []}
+        kept = st.pop('kept', None) or {'groups': [], 'units': {}}
         if need_lenses:
             base = m['lastAudited']
             if not base or not repo.is_ancestor(base, head):
@@ -481,20 +501,24 @@ class Audit:
             cur['base'] = base
             since = None
             if base is None:
-                since = cfg.get('baselineSince') or stamp(self.now - datetime.timedelta(days=cfg['baselineDays']))
+                # kept until a night ends with nothing deferred: the window of a baseline never slides past a unit
+                since = st.get('baselineFrom') or cfg.get('baselineSince') or \
+                    stamp(self.now - datetime.timedelta(days=cfg['baselineDays']))
+                st['baselineFrom'] = since
             units = []
             for sha in repo.first_parent(base, head, since):
                 c = repo.commit(sha)
                 key, pr = unit_of(c)
-                if st['units'].get(key, {}).get('reported'):
-                    continue            # a missed night's catch-up: reported already, never twice
+                if st['units'].get(key, {}).get('reported') or key in kept['units']:
+                    continue            # a missed night's catch-up: reported already, or its lens still runs
                 if c['files'] and all(matches(f, cfg['ignorePaths']) for f in c['files']):
                     continue
                 units.append({'key': key, 'pr': pr, 'sha': sha, 'subject': c['subject'][:200], 'files': c['files'],
-                              'critical': any(critical(f, cfg) for f in c['files']),
+                              'lines': c['lines'], 'critical': any(critical(f, cfg) for f in c['files']),
                               'area': area_of(c['files'], cfg['areas'], cfg['areaDepth'])})
-            cur['units'] = {u['key']: u for u in units}
-            cur['groups'] = make_groups(units, cfg)
+            groups, cur['deferred'] = make_groups(units, cfg)
+            cur['units'] = dict(kept['units'], **{u['key']: u for u in units})
+            cur['groups'] = kept['groups'] + groups
         else:
             cur['units'] = {}
         cur['suitesNeeded'], cur['lensesNeeded'] = need_suites, need_lenses
@@ -503,6 +527,7 @@ class Audit:
             if need_lenses:
                 m['lastAudited'] = head
                 st['units'] = {}
+                st.pop('baselineFrom', None)
             self.log(p['name'], f'night {night}: nothing to do at {head[:7]}')
             self.archive(p, st, cur)
             st['current'] = None
@@ -511,16 +536,25 @@ class Audit:
         st['current'] = cur
         self.save(p, st)
         self.log(p['name'], f'night {night}: target {head[:7]}, {len(cur["units"])} change(s) in '
-                            f'{len(cur["groups"])} lens group(s), suites {"yes" if need_suites else "no (passed)"}')
+                            f'{len(cur["groups"])} lens group(s) ({len(kept["groups"])} still running from an earlier '
+                            f'night), {len(cur["deferred"])} deferred to the next night, suites '
+                            f'{"yes" if need_suites else "no (passed)"}')
         return cur
 
     def supersede(self, p, st, cur, night):
         """A night that did not finish before the next one starts: its markers never moved; the next night covers
-        what it did not finish (reported units stay reported)."""
+        what it did not finish (reported units stay reported). Its queued lenses still run, so the next night keeps
+        their groups, ids and issue and collects them there; a group kept once already is reviewed afresh."""
         cur['state'] = 'superseded'
+        kept = [g for g in cur['groups'] if g.get('queued') and not g.get('done') and not g.get('kept')]
+        for g in kept:
+            g.update(kept=True, issue=cur['issue'], target=cur['target'])
+        st['kept'] = {'groups': kept, 'units': {k: cur['units'][k] for g in kept for k in g['units']}}
         if cur.get('issue') and not self.dry:
             self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}/comments', 'POST',
-                        {'body': f'Not finished before night {night}: that night covers what is left here.'})
+                        {'body': f'Not finished before night {night}: that night covers what is left here'
+                                 + (f' and still reads the reports of {", ".join(g["key"] for g in kept)} here.'
+                                    if kept else '.')})
         self.archive(p, st, cur)
         st['current'] = None
         self.save(p, st)
@@ -561,7 +595,12 @@ class Audit:
         for g in cur['groups']:
             names = ', '.join(f'#{cur["units"][k]["pr"]}' if cur['units'][k]['pr'] else cur['units'][k]['sha'][:7]
                               for k in g['units'])
-            lines.append(f'- `{g["key"]}` {"critical" if g["critical"] else "normal"}: {names}')
+            lines.append(f'- `{g["key"]}` {"critical" if g["critical"] else "normal"}: {names}'
+                         + (f' (its lenses report on #{g["issue"]})' if g.get('kept') else ''))
+        if cur.get('deferred'):
+            lines.append('- deferred to the next night (over `maxGroups`): ' + ', '.join(
+                f'#{cur["units"][k]["pr"]}' if cur['units'][k]['pr'] else cur['units'][k]['sha'][:7]
+                for k in cur['deferred']))
         if cur['suitesNeeded']:
             lines.append('')
             lines.append('Full suites: ' + ', '.join(s['workflow'] for s in cur['config']['suites']))
@@ -767,20 +806,21 @@ class Audit:
         waiting = {iid: g for g in cur['groups'] if g.get('queued') and not g.get('done') for iid in g['items']}
         if not waiting or not cur['issue']:     # issue 0: a plan, which makes no issue
             return
-        comments, page = [], 1
-        while True:
-            got = self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}/comments?per_page=100&page={page}') or []
-            comments += got
-            if len(got) < 100 or page >= 10:
-                break
-            page += 1
+        authors, comments = self.report_authors(p), {}
         for g in {id(g): g for g in waiting.values()}.values():
+            issue = g.get('issue') or cur['issue']
+            if issue not in comments:
+                comments[issue] = self.comments(p, issue)
             reports = g.setdefault('reports', {})
             for iid in g['items']:
                 if iid in reports:
                     continue
-                for c in comments:
-                    r = parse_report(c.get('body') or '', iid)
+                for c in comments[issue]:
+                    # only the lenses' own login: anyone who can comment could otherwise mark a group clean first,
+                    # or write the findings a fix writer with push rights acts on
+                    if (c.get('user') or {}).get('login') not in authors:
+                        continue
+                    r = parse_report(c.get('body') or '', iid, g.get('target') or cur['target'])
                     if r:
                         r['url'] = c.get('html_url')
                         reports[iid] = r
@@ -792,6 +832,34 @@ class Audit:
                 for k in g['units']:
                     st['units'][k] = {'reported': True, 'night': cur['night']}
                 self.save(p, st)
+
+    def comments(self, p, issue):
+        out, page = [], 1
+        while True:
+            got = self.gh.api(f'repos/{p["repo"]}/issues/{issue}/comments?per_page=100&page={page}') or []
+            out += got
+            if len(got) < 100 or page >= 10:
+                return out
+            page += 1
+
+    def report_authors(self, p):
+        """The logins a lens report is accepted from: the host's `reportAuthors`, else the login this machine's gh
+        runs as (the lenses it queues run here too). Read once per run."""
+        if self.authors is None:
+            if self.host.get('reportAuthors'):
+                self.authors = set(self.host['reportAuthors'])
+            else:
+                try:
+                    login = (self.gh.api('user') or {}).get('login')
+                except RateLimited:
+                    raise
+                except Problem as e:
+                    raise Problem(f'{e}; set "reportAuthors" in the host config to the logins the lenses post '
+                                  'as') from None
+                if not login:
+                    raise Problem('gh api user named no login; set "reportAuthors" in the host config')
+                self.authors = {login}
+        return self.authors
 
     def work_from(self, p, st, cur, g):
         """Findings become work: one fix writer per report with a blocker or major (its minors too), one decision
@@ -839,7 +907,8 @@ class Audit:
     def fix_brief(self, p, cur, g, iid, r):
         out = [f'# Nightly audit fix: {p["repo"]}, {g["key"]}', '',
                f'A nightly audit lens found problems in changes merged to `{cur["config"]["branch"]}`. Report: '
-               f'{r.get("url")} (issue #{cur["issue"]}, lens item `{iid}`).', '', '## Findings (as reported)', '']
+               f'{r.get("url")} (issue #{g.get("issue") or cur["issue"]}, lens item `{iid}`).', '',
+               '## Findings (as reported)', '']
         for k in ('blocker', 'major', 'minor'):
             out.append(f'- {k}: {r["raw"].get(k, "none")}')
         out += ['', '## The changes', '']
@@ -856,8 +925,8 @@ class Audit:
         if self.dry:
             return
         self.ensure_label(p, DECISION_LABEL, 'Needs a decision from the owner')
-        body = '\n'.join([token, f'The nightly audit (issue #{cur["issue"]}, {r.get("url")}) found something that '
-                                 'needs a decision:', '', *[f'- {d}' for d in r['decision']], '',
+        body = '\n'.join([token, f'The nightly audit (issue #{g.get("issue") or cur["issue"]}, {r.get("url")}) found '
+                                 'something that needs a decision:', '', *[f'- {d}' for d in r['decision']], '',
                           'Recommendation and detail: the lens report linked above.'])
         got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST',
                           {'title': f'Nightly audit: {r["decision"][0][:80]}', 'body': body,
@@ -895,9 +964,11 @@ class Audit:
                 out.append(f'- {x["url"]}: ' + '; '.join(x['minor']))
             self.queue_writer(p, st, cur, wid, f'Nightly audit minors {p["name"]} {cur["night"]}',
                               '\n'.join(out + [''] + self.writer_rules(p, cur)) + '\n')
-        if cur['lensesNeeded']:
+        if cur['lensesNeeded'] and not cur.get('deferred'):
+            # deferred units are not reviewed yet: the marker stays and the ledger of reported units goes on
             m['lastAudited'] = cur['target']
             st['units'] = {}
+            st.pop('baselineFrom', None)
         if cur['suiteResult'] == 'passed':
             m['lastPassed'] = cur['passedSha']
         dep = cur['config'].get('deployed')
@@ -909,10 +980,12 @@ class Audit:
                 m['lastDeployed'] = runs[0]['head_sha']
         cur['state'] = 'done'
         cur['finishedAt'] = stamp(self.now)
-        clean = cur['suiteResult'] in (None, 'passed') and not cur['work'] and not cur['decisions']
+        clean = cur['suiteResult'] in (None, 'passed') and not cur['work'] and not cur['decisions'] and \
+            not cur.get('deferred')
         summary = [f'Night {cur["night"]} done at {cur["finishedAt"]}.',
                    f'- suites: {cur["suiteResult"] or "not needed (passed before)"}',
-                   f'- lens groups: {len(cur["groups"])}, work queued: {", ".join(cur["work"]) or "none"}',
+                   f'- lens groups: {len(cur["groups"])}, deferred to the next night: {len(cur.get("deferred") or [])} '
+                   f'change(s), work queued: {", ".join(cur["work"]) or "none"}',
                    f'- markers: last audited {(m["lastAudited"] or "-")[:12]}, last passed {(m["lastPassed"] or "-")[:12]},'
                    f' last deployed {(m["lastDeployed"] or "-")[:12]}']
         if not self.dry:
