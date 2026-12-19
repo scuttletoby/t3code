@@ -43,6 +43,7 @@ class World:
         self.timeline, self.comments = {}, {}
         self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0, 'notModified': 0}
         self.runs, self.logs, self.partial_runs = {}, {}, False                      # Actions runs {id: run + 'jobs'}; job logs {job id: text}
+        self.on_main = {}                                                           # workflow file: run ids on main
 
     def text(self, path):
         self.calls['rest'] += 1
@@ -50,7 +51,8 @@ class World:
 
     def _run(self, r):
         return {'id': r['id'], 'name': r['name'], 'workflow_id': r['workflow_id'], 'status': r['status'],
-                'conclusion': r['conclusion'], 'run_attempt': r['attempt'], 'head_sha': r['head']}
+                'conclusion': r['conclusion'], 'run_attempt': r['attempt'], 'head_sha': r['head'],
+                'event': r.get('event', 'push'), 'created_at': r.get('created', iso(NOW))}
 
     def _pr_node(self, p):
         n = {k: p[k] for k in ('number', 'title', 'isDraft', 'state', 'merged', 'mergedAt', 'closedAt', 'updatedAt',
@@ -145,6 +147,10 @@ class World:
 
     def rest(self, method, path, body=None):
         self.calls['rest'] += 1
+        m = re.match(r'repos/o/r/actions/workflows/([\w.-]+)/runs\?branch=main&', path)
+        if method == 'GET' and m:
+            ids = sorted(self.on_main.get(m.group(1), []), reverse=True)
+            return {'total_count': len(ids), 'workflow_runs': [self._run(self.runs[i]) for i in ids]}
         if path.startswith('repos/o/r/actions/runs'):
             m = re.match(r'repos/o/r/actions/runs(?:/(\d+))?(/jobs|/rerun-failed-jobs)?(?:\?(.*))?$', path)
             rid, sub, q = m.groups()
@@ -638,6 +644,85 @@ class Cycle(unittest.TestCase):
         self.assertEqual(s['repos']['r']['errors'], [])
         with open(os.path.join(self.tmp, 'state.json')) as f:
             self.assertNotIn('old', json.load(f)['repos']['r']['seen'])
+
+    def test_red_main_is_the_top_line_told_once_reminded_and_gone_when_green(self):
+        w, told = self.w, []
+        self.cfg['repos'][0]['mainRed'] = {'workflows': ['daily.yml'], 'threadId': 'orch', 'remindMinutes': 120,
+                                           'fixLabel': 'merge-first'}
+        t3 = type('T3', (), {'down': False})()
+
+        def notify(thread, rid, text):
+            if t3.down:
+                raise OSError('T3 down')
+            told.append((thread, rid, text))
+            return {'state': 'sent'}
+        t3.notify = notify
+        work = Nobody()
+        work.t3 = t3
+
+        def main_run(rid, conclusion, event='push', jobs=()):
+            w.runs[rid] = {'id': rid, 'name': 'Daily', 'workflow_id': 7, 'status': 'completed',
+                           'conclusion': conclusion, 'attempt': 1, 'head': f'{rid:040x}', 'event': event,
+                           'jobs': list(jobs) or [{'id': rid * 10, 'name': 'Tests / Lint', 'conclusion': conclusion,
+                                                   'runner': 'r', 'steps': [['Lint', conclusion]]}]}
+            w.on_main.setdefault('daily.yml', []).append(rid)
+        main_run(601, 'success')
+        main_run(602, 'failure')
+        main_run(603, 'cancelled')                          # says nothing either way
+        main_run(604, 'failure')
+        main_run(605, 'failure', event='pull_request')      # a PR's run: not main's verdict
+        s = self.cycle(work=work)
+        self.assertEqual(len(told), 1)
+        self.assertEqual(told[0][0], 'orch')
+        self.assertIn('Tests / Lint: Lint', told[0][2])
+        self.assertIn('merge-first', told[0][2])
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            text = f.read()
+        self.assertLess(text.index('**Fix first (1)**'), text.index('Fixed by itself'))
+        self.assertIn('2 run(s) red in a row', text)
+        self.assertEqual(s['repos']['r']['errors'], [])
+        # runs again: unchanged runs come back as 304 (no rate limit), nothing told again
+        before = w.calls['notModified']
+        self.cycle(NOW + 300, work=work)
+        self.assertEqual(len(told), 1)
+        self.assertGreater(w.calls['notModified'], before)
+        # stops half-way (the message went, the state was not saved): told again with the same request id, which T3
+        # sends once
+        os.remove(os.path.join(self.tmp, 'state.json'))
+        self.cycle(NOW + 360, work=work)
+        self.assertEqual([x[1] for x in told], [told[0][1]] * 2)
+        # T3 down at the reminder: in the report, and the same message is asked again on the next run
+        t3.down = True
+        s = self.cycle(NOW + 360 + 7200, work=work)
+        self.assertTrue(any('T3 not told' in e for e in s['repos']['r']['errors']))
+        t3.down = False
+        self.cycle(NOW + 360 + 7500, work=work)
+        self.assertEqual(len(told), 3)
+        self.assertNotEqual(told[2][1], told[0][1])
+        self.assertIn('Still red after', told[2][2])
+        # shadow mode tells nobody; a green run ends the streak and its line, and sends nothing
+        self.cfg['mode'] = 'shadow'
+        self.cycle(NOW + 360 + 15000, work=work)
+        self.assertEqual(len(told), 3)
+        self.cfg['mode'] = 'write'
+        main_run(606, 'success')
+        self.cycle(NOW + 360 + 15300, work=work)
+        self.assertEqual(len(told), 3)
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertNotIn('Fix first', f.read())
+        with open(os.path.join(self.tmp, 'state.json')) as f:
+            self.assertEqual(json.load(f)['repos']['r']['mainRed']['streaks'], {})
+        # red again later: a new streak, told at once
+        main_run(607, 'timed_out')
+        self.cycle(NOW + 360 + 15600, work=work)
+        self.assertEqual(len(told), 4)
+        self.assertIn(':607:0', told[3][1])
+        cfg = dict(rcfg(), mainRed={'workflows': ['../x']})
+        path = os.path.join(self.tmp, 'cfg.json')
+        with open(path, 'w') as f:
+            json.dump({'mode': 'write', 'repos': [cfg]}, f)
+        with self.assertRaises(cli.ConfigError):
+            cli.load_config(path)
 
 
 if __name__ == '__main__':

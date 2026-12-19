@@ -36,6 +36,14 @@ def render(name, mode, findings, done_24h, errors, now, every_min):
     for r in done_24h:
         counts[r['type']] = counts.get(r['type'], 0) + 1
     body = []
+    top = [f for f in todo if f.get('top')]
+    if top:
+        # a red default branch holds every merge that trusts it: above everything else
+        body.append(f'**Fix first ({len(top)})**')
+        for f in sorted(top, key=lambda f: (f['kind'], f['ref'])):
+            body.append(f'- {f["ref"]}: {f["text"]} → {f["next"]} `{f["kind"]}`')
+        body.append('')
+        todo = [f for f in todo if not f.get('top')]
     fixed = ', '.join(f'{n} {WORDS.get(t, t)}' for t, n in sorted(counts.items())) or 'nothing'
     body.append(f'Fixed by itself in the last 24 h: {fixed}.')
     if todo:
