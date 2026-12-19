@@ -375,7 +375,7 @@ class Prune(unittest.TestCase):
                 except ValueError:
                     pass
             return prune.run_pass(c, self.hub, Work(), t, True, run_cmd=tree_cmd(), archive_fn=fake_archive,
-                                  fetch=self.hub.fetch)['r']
+                                  fetch=self.hub.fetch, clock=lambda: 0)['r']     # the test's times only
         tags = lambda s: [x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')]
         self.hub.tags['v0'] = (sha('t0'), 'commit')
         s = passes(NOW, pins)               # first pass after an install, or old state: nothing to compare with

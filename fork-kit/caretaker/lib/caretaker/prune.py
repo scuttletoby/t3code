@@ -668,7 +668,7 @@ def _pushed(machines_dir, name, kind, since, now=None):
     path = os.path.join(machines_dir, name, f'{kind}.json')
     try:
         with open(path, encoding='utf-8') as f:
-            r = json.load(f)
+            r = json.load(f, parse_int=float)    # a huge whole number reads as inf (refused), never OverflowError
     except FileNotFoundError:
         raise OSError(f'no {kind} report from that machine yet') from None
     except (ValueError, RecursionError) as e:
@@ -684,7 +684,7 @@ def _pushed(machines_dir, name, kind, since, now=None):
     if r['received'] < since:
         raise OSError(f'its last {kind} report ({iso(r["received"])}) came before the previous pass ({iso(since)}): '
                       'it stopped reporting')
-    if r['received'] > max(time.time(), now or 0):     # the clock now (a report may land during the pass)
+    if r['received'] > (time.time() if now is None else now):
         raise OSError(f'its last {kind} report is stamped {iso(r["received"])}, after now: a clock ran ahead')
     return r[kind]
 
@@ -1082,10 +1082,11 @@ def archive(arch_dir, repo, seed, refs, url=None, timeout=300):
 # --------------------------------------------------------------------------------------------- one pass
 
 def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subprocess.run, archive_fn=archive,
-             fetch=None, save=True, fresh_s=None):
+             fetch=None, save=True, fresh_s=None, clock=time.time):
     """One pass over every repository with a "prune" entry. Returns {repo name: summary}. save=False (caretaker
     run --dry-run) leaves the state and the plan files as they were. A ref is deleted only when the previous saved
-    plan, made for the same repository at most fresh_s seconds ago, named it at the same sha."""
+    plan, made for the same repository at most fresh_s seconds ago, named it at the same sha. clock: the real clock
+    (a pushed report stamped after max(clock(), now) does not count; tests set it)."""
     p = cfg.get('prune')
     if not p:
         return {}
@@ -1110,7 +1111,8 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     machines = os.path.join(sd, 'machines')
     since = st.get('passAt') if isinstance(st.get('passAt'), (int, float)) else None
     st['passAt'] = now
-    trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd, machines, since, now)
+    trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd, machines, since,
+                                                      max(clock(), now))  # newest report allowed: the clock now
     # T3 does not say which branch a child on a linked machine works on: only that machine's worktrees can
     unseen = set(getattr(work, 'live_envs', None) or ()) - {e for s in p['worktrees'] for e in s['environments']}
     if unseen and trees is not None:
@@ -1119,7 +1121,8 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                      'it ("environments"); no branch is deleted this pass')
     pins, perr, pnotes, unread = None, None, [], {}
     try:
-        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines, since, now)
+        pins, pnotes, unread = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines, since,
+                                           max(clock(), now))
     except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         perr = f'pinned files: {e}; nothing is deleted'
     live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
@@ -1205,7 +1208,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             continue
         if any(c[0] == 'heads' for c in ready):     # the archive can take minutes: look at the worktrees again
             again, _e, _c = worktree_branches(p['worktrees'], dict(st['worktrees']), run_cmd, machines, since,
-                                              now)
+                                              max(clock(), now))  # a report may have landed during the pass
             for c in [c for c in ready if c[0] == 'heads' and (again is None or c[1] in again)]:
                 ready.remove(c)
                 s['skipped'].append({'ref': f'heads/{c[1]}',
@@ -1214,7 +1217,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         if tags_ready:      # ... and the pins (a deploy or a rollback may have put an old build live meanwhile)
             try:
                 again, _n, unread2 = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines,
-                                               since, now)    # pushed pins too (none: report sources unread)
+                                               since, max(clock(), now))    # pushed pins too
                 why2 = unread2.get('*') or unread2.get(repo.lower())
             except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
                 again, why2 = None, f'pinned files: {e}'

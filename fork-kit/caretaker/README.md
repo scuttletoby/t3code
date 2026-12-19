@@ -184,7 +184,9 @@ has a file without a sha256 from GitHub. For families whose names carry a timest
 A repository source that is not read (a GitHub error, a file over 1 MB) means nothing is deleted that pass. A
 machine source that is not read, or read only in part, means no tag is deleted that pass in the repositories it
 lists in `"repos"` (OWNER/NAME; none listed: every repository); branches still go (machine pins name tags and
-shas). `"required": false` leaves it out with a note instead (only for a machine that holds no pins). A sha pin
+shas). `"required": false` leaves it out with a note instead (only for a machine that holds no pins, e.g. a
+`"report": true` source for a machine that pushes only its worktrees: its pins count if it starts sending
+them). A sha pin
 is a full 40-character sha; a short one does not keep a tag.
 
 `"order": "name"` on a family whose tags are all versions (`v1.2.3`, `v1.2.3-rc1`, `v1.2.3+build`; per folder)
@@ -281,9 +283,10 @@ a `"report": true` pin source for that machine holds its tags.
 line (`caretaker-report v1 end <byte count>`: a payload cut off on the way is refused, never stored as the whole)
 and lists a worktree (`worktrees.json`) or pinned text that is not empty (`pins.json`; a refused pins payload
 replaces the file with the reason, so the last good pins stop counting), and replaces the file in one rename
-(through its own temp file) with this machine's clock as `received`. Two reports of one machine at once: the one
-that lands last stays, at most one reporter minute old. A list counts when it arrived after
-the previous pass started: a machine that is off, asleep or cut off is unknown after one pass, and no branch is
+(through its own temp file) with this machine's clock as `received`. Two reports of one machine at once (a run by hand
+next to the timer; the timers never overlap): the one that lands last stays. A list counts when it arrived after
+the previous pass started and is not stamped after the clock now (a stamp from a clock that ran ahead counts again
+only once the clock passes it): a machine that is off, asleep or cut off is unknown after one pass, and no branch is
 deleted until it reports again (a checkout made after its last report and before the delete is the one gap; the
 archive and the other live checks cover it). The first pass after an install, or with old state, has no previous
 pass to compare with: unknown too. `--report-uninstall` removes the reporter.
