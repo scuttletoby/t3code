@@ -6,6 +6,7 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
   caretaker prune [--config FILE] [--repo NAME] [--write [--max N]]
                                                 branch and tag pruning now: a dry run that lists (and arms) the plan,
                                                 or with --write the real deletes of what the last pass planned
+                                                (at most --max N, default prune.maxPerPass; the rest wait)
   caretaker worktrees GLOB...                   the branches the checkouts here hold, as `git worktree list
                                                 --porcelain` (for a "command" worktree source on another machine)
   caretaker pins GLOB... [--names GLOB...]      the pinned text here: each file a GLOB matches, each path a --names
