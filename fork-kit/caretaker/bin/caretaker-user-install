@@ -205,28 +205,40 @@ def first_run_task():
 
 
 def first_run_systemd():
-    """(exit status, None) of a run of the user unit that systemd ran now, or (None, why) when it died on a
-    signal. Started without blocking so a run that hangs is told; a run the timer had already started counts."""
+    """(exit status, None) of a run of the user unit that systemd ran now, with the config just written, or
+    (None, why) when it died on a signal or systemd did not run it. A run already going is waited out first (a start
+    while it runs joins it, and it read the old config); started without blocking so a run that hangs is told."""
     unit = REPORT_UNITS[0]
 
     def show():
-        out = call(['systemctl', '--user', 'show', '-p', 'ActiveState,Result,ExecMainStatus,ExecMainPID,InvocationID',
-                    unit], must=False).stdout or ''
+        out = call(['systemctl', '--user', 'show', '-p', 'ActiveState,Result,ExecMainStatus,ExecMainPID,InvocationID,'
+                    'ConditionResult,ConditionTimestampMonotonic', unit], must=False).stdout or ''
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
-    before = show()
-    call(['systemctl', '--user', 'start', '--no-block', unit])
+
+    def pid(u):
+        return u.get('ExecMainPID') if u.get('ExecMainPID') not in (None, '0') else None
     tick = ticker(f'journalctl --user -u {unit}')
+    call(['systemctl', '--user', 'reset-failed', unit], must=False)   # no earlier start-limit-hit or failed run
+    before = show()
+    while before.get('ActiveState') in ('activating', 'active', 'deactivating', 'reloading'):
+        tick(pid(before))
+        before = show()
+    call(['systemctl', '--user', 'start', '--no-block', unit])
     while True:
         now = show()
-        ran = now.get('InvocationID') and (now['InvocationID'] != before.get('InvocationID')
-                                           or before.get('ActiveState') in ('activating', 'active'))
-        if ran and now.get('ActiveState') in ('inactive', 'failed'):
-            if now.get('Result') == 'success':
-                return 0, None
-            if now.get('Result') == 'signal':
-                return None, f'killed by signal {now.get("ExecMainStatus")}'
-            return int(now.get('ExecMainStatus') or 1) or 1, None
-        tick(now.get('ExecMainPID') if now.get('ExecMainPID') not in (None, '0') else None)
+        if now.get('InvocationID') and now['InvocationID'] != before.get('InvocationID'):
+            if now.get('ActiveState') in ('inactive', 'failed'):
+                if now.get('Result') == 'success':
+                    return 0, None
+                if now.get('Result') in ('signal', 'core-dump'):
+                    return None, f'killed by signal {now.get("ExecMainStatus")} ({now["Result"]})'
+                return int(now.get('ExecMainStatus') or 1) or 1, None
+        elif now.get('Result') == 'start-limit-hit':
+            return None, 'systemd did not start it: start-limit-hit (it was started too often)'
+        elif now.get('ConditionResult') == 'no' and now.get('ConditionTimestampMonotonic') != before.get(
+                'ConditionTimestampMonotonic'):
+            return None, 'systemd did not start it: a condition of the unit failed'
+        tick(pid(now))
 
 
 def report_install(name, ssh, globs, pins=(), pin_names=()):

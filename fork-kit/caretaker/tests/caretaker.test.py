@@ -900,6 +900,27 @@ class UserInstall(unittest.TestCase):
         self.report()
         self.assertEqual(sum(c[0] == 'ssh-keygen' for c in self.calls), 1)
 
+    def test_linux_a_run_going_at_reinstall_is_waited_out_not_taken_for_the_new_one(self):
+        unit = 'ActiveState={}\nResult={}\nExecMainStatus={}\nExecMainPID={}\nInvocationID={}\n'.format
+        self.answers[('systemctl', '--user', 'show')] = [
+            (0, unit('activating', 'success', 0, 5, 'a')),        # the timer's run, with the old report.json
+            (0, unit('inactive', 'success', 0, 0, 'a')),          # it succeeded: not ours
+            (0, unit('inactive', 'success', 0, 0, 'a')),          # ours queued
+            (0, unit('failed', 'core-dump', 11, 0, 'b'))]
+        with self.assertRaises(SystemExit) as e:
+            self.report()
+        self.assertIn('killed by signal 11', str(e.exception))
+        start = self.calls.index(['systemctl', '--user', 'start', '--no-block', 'caretaker-report.service'])
+        self.assertEqual(sum(c[:3] == ['systemctl', '--user', 'show'] for c in self.calls[:start]), 2)
+
+    def test_linux_a_start_systemd_refuses_is_told_not_waited_on(self):
+        self.answers[('systemctl', '--user', 'show')] = [
+            (0, 'ActiveState=inactive\nResult=success\nInvocationID=a\n'),
+            (0, 'ActiveState=failed\nResult=start-limit-hit\nInvocationID=a\n')]
+        with self.assertRaises(SystemExit) as e:
+            self.report()
+        self.assertIn('start-limit-hit', str(e.exception))
+
     def test_windows_a_run_that_just_started_is_not_taken_for_its_end(self):
         self.answers[('powershell',)] = [
             (0, 'Ready|0|T0\n'),            # before
