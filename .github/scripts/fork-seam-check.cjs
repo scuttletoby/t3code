@@ -2021,7 +2021,7 @@ function check(argv) {
     }
   }
   const baseFiles = baseList?.files;
-  // A range judged by its tip's list (Fork tests daily: --config-ref is the head) may take fork lines
+  // A range judged by its tip's list (Fork tests full: --config-ref is the head) may take fork lines
   // out with their entry: the merge-base's list counts too. Never on a pull request, whose merge-base
   // is any old main the author picks.
   const rangeBaseFiles =

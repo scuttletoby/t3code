@@ -2,7 +2,7 @@
 """Did fork-checks.yml pass on this pull request's head? (issues #401 and #430, run by fork-tests.yml's fork_ci_result job)
 
 Owner 12-18: the owner's own pull requests skip it (fork-tests.yml's changes job says `light` for them, and their
-fork-checks run in Fork tests daily on main). Every other author's pull request is still checked by fork-checks.yml on
+fork-checks run in Fork tests full on main). Every other author's pull request is still checked by fork-checks.yml on
 each event, and this script is the only required gate of that check (fork-checks.yml's header; fork_ci_result runs
 its fork-checks steps whenever a run is not light): keep it while anyone else can open a pull request here.
 

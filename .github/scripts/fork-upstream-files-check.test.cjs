@@ -14,7 +14,8 @@ const { CHECK_FILES } = require("./fork-schema-check.cjs");
 const SCRIPT = path.join(__dirname, "fork-upstream-files-check.cjs");
 const REPO_ROOT = path.join(__dirname, "..", "..");
 const WORKFLOW = path.join(REPO_ROOT, ".github", "workflows", "fork-checks.yml");
-const DAILY = path.join(REPO_ROOT, ".github", "workflows", "fork-tests-daily.yml");
+const DAILY = path.join(REPO_ROOT, ".github", "workflows", "fork-tests-full.yml");
+const AUDIT = path.join(REPO_ROOT, ".github", "nightly-audit.json");
 const APPROVALS = ".github/fork-upstream-files-approvals.json";
 
 // The list is one config line in the workflow; the tests read it there, so they follow it.
@@ -89,10 +90,10 @@ test("the config line lists files that this commit has", () => {
 });
 
 // Why the workflows do not run the check as intended; empty when it does. Since owner 12-18 the check job skips on
-// the owner's own pull requests (another author's runs over its own commits) and Fork tests daily calls the workflow
+// the owner's own pull requests (another author's runs over its own commits) and Fork tests full calls the workflow
 // on main, over the main commits since its last green run (fork-contracts.test.py, checks-daily and light-owner,
 // evaluates the if: expressions; this pins the step and the call).
-function workflowProblems(workflow, daily) {
+function workflowProblems(workflow, daily, audit = fs.readFileSync(AUDIT, "utf8")) {
   const problems = [];
   const expect = (ok, why) => ok || problems.push(why);
   const step = workflow.match(
@@ -135,34 +136,33 @@ function workflowProblems(workflow, daily) {
     ),
     "the check job does not skip on the owner's pull requests",
   );
-  expect(/^ {2}workflow_call:$/m.test(workflow), "Fork tests daily cannot call the workflow");
-  // Fork tests daily calls it on main, and its alert reports a finding.
+  expect(/^ {2}workflow_call:$/m.test(workflow), "Fork tests full cannot call the workflow");
+  // Fork tests full calls it on main.
   const dailyJobs = daily.split(/^ {2}(?=\w+:\n)/m);
   const caller = dailyJobs.find((part) =>
     /^ {4}uses: \.\/\.github\/workflows\/fork-checks\.yml$/m.test(part),
   );
-  expect(caller, "Fork tests daily does not call the workflow");
+  expect(caller, "Fork tests full does not call the workflow");
   const callerIf = caller?.match(/^ {4}if: (.*)$/m)?.[1];
   expect(
     callerIf === undefined ||
       /^\$\{\{ github\.repository_id == '\d+' && github\.ref == 'refs\/heads\/main' \}\}$/.test(
         callerIf,
       ),
-    "Fork tests daily's call does not run on main",
+    "Fork tests full's call does not run on main",
   );
-  const callerName = caller?.match(/^(\w+):/)?.[1];
-  const alert = dailyJobs.find((part) => part.startsWith("alert:"));
-  const needs = alert?.match(/^ {4}needs: \[([^\]]*)\]$/m)?.[1].split(/,\s*/) ?? [];
+  // The nightly audit runs Fork tests full, and queues a fix for a red run (a finding).
+  const suites = JSON.parse(audit).suites ?? [];
   expect(
-    callerName !== undefined && needs.includes(callerName),
-    "Fork tests daily's alert does not report the check's finding",
+    suites.some((suite) => suite.workflow === path.basename(DAILY)),
+    "the nightly audit does not run Fork tests full",
   );
   return problems;
 }
 
 const read = () => [fs.readFileSync(WORKFLOW, "utf8"), fs.readFileSync(DAILY, "utf8")];
 
-test("the check runs in the schema job over the main commits since the last green daily run in Fork tests daily, and on other authors' pull requests", () => {
+test("the check runs in the schema job over the main commits since the last green run of Fork tests full, and on other authors' pull requests", () => {
   assert.deepEqual(workflowProblems(...read()), []);
 });
 
@@ -222,22 +222,23 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
       daily,
     ],
     "not callable": [workflow.replace(/^ {2}workflow_call:\n/m, ""), daily],
-    "dropped from the daily run": [
+    "dropped from the night run": [
       workflow,
       daily.replace(/^ {4}uses: \.\/\.github\/workflows\/fork-checks\.yml\n/m, ""),
     ],
-    "skipped in the daily run": [
+    "skipped in the night run": [
       workflow,
       daily.replace(/^( {2}fork_checks:\n(?: {4}.*\n|\s*#.*\n)*? {4}if: \$\{\{ )/m, "$1false && "),
     ],
-    "the daily alert ignores it": [
+    "the nightly audit does not run it": [
       workflow,
-      daily.replace(/^( {4}needs: \[[^\]\n]*?), fork_checks\]/m, "$1]"),
+      daily,
+      JSON.stringify({ suites: [{ workflow: "fork-tests-daily.yml" }] }),
     ],
   };
-  for (const [label, [text, dailyText]] of Object.entries(mutants)) {
-    assert.ok(text !== workflow || dailyText !== daily, label);
-    assert.notDeepEqual(workflowProblems(text, dailyText), [], label);
+  for (const [label, [text, dailyText, auditText]] of Object.entries(mutants)) {
+    assert.ok(text !== workflow || dailyText !== daily || auditText !== undefined, label);
+    assert.notDeepEqual(workflowProblems(text, dailyText, auditText), [], label);
   }
 });
 

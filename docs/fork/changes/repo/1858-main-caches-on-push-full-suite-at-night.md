@@ -1,0 +1,5 @@
+- Change: no daily timer for the fork's tests. A push to main runs every Fork tests job when main's cache list lacks a key that push would save (node_modules, pnpm store, the Vitest module caches, the Cargo cache) or a cache input changed since the last green full push run, so those jobs save the missing caches; otherwise its test jobs skip. The full suite on main (with fork-checks.yml) is Fork tests full, which the nightly audit dispatches.
+- Why: owner 12-19, no timed jobs: state is kept up to date by the event that changes it. Since #1858 dropped the push trigger, only the daily run saved main's Vitest and Cargo caches and nothing saved node_modules.
+- Setting: `.github/nightly-audit.json` (`suites` names `fork-tests-full.yml`)
+- Default: on
+- PR: [#1858](https://github.com/scuttletoby/t3code/issues/1858)

@@ -959,7 +959,7 @@ test("a pull request that widens or drops its own list is judged by main's list"
   });
 });
 
-// Fork tests daily judges a range of main commits by main's tip list, which no longer lists the fork
+// Fork tests full judges a range of main commits by main's tip list, which no longer lists the fork
 // lines a commit in the range took out with their entry: those were fork lines at the range's start
 // (the merge-base's list), not upstream's, so they may go.
 test("a range judged by its tip's list may take fork lines out with their entry, and no upstream line", () => {
@@ -4496,7 +4496,7 @@ test("this repository names upstream in one place, its follow config, as a GitHu
   assert.match(named.url, /^https:\/\/github\.com\/[^\s/]+\/[^\s/]+\.git$/);
 });
 
-// fork-checks counts from upstream (main's tip with its full history) when Fork tests daily calls it, and checks
+// fork-checks counts from upstream (main's tip with its full history) when Fork tests full calls it, and checks
 // another author's pull request (owner 12-18: the owner's own pull request blocks only on build, the tests of the
 // changed code and the secret scan). Fork tests' runs check out two commits, so their one seam step is the
 // --no-upstream form (fork-contracts.test.py pr-checks-nightly: another author's pull request only).
@@ -4516,9 +4516,9 @@ test("fork-checks checks fork lines counted from upstream on main's full history
   assert.deepEqual(runs(read("fork-tests.yml")), [
     "        run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD",
   ]);
-  // Fork tests daily calls it.
+  // Fork tests full calls it.
   assert.match(
-    read("fork-tests-daily.yml"),
+    read("fork-tests-full.yml"),
     /^ {4}uses: \.\/\.github\/workflows\/fork-checks\.yml$/m,
   );
 });
