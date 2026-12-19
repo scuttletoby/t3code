@@ -10,26 +10,25 @@ name: Fork tests daily
 # per-commit Vitest module caches and, on a miss, the Cargo cache (whose key holds the runner's rustc), which only a
 # push to main saved before; the actions/cache steps (vp tasks, Electron, Playwright) save on a miss in any run. A run
 # by hand (workflow_dispatch) tests the same but saves only what those actions/cache steps save.
-# Since the fork CI cleanup (#1858) Fork tests has no push trigger, so this is main's only full run:
-# - release: when its tests and its fork checks are green on main, it starts Fork CI release (fork-ci-release.yml) for
-#   exactly this commit, which needs this run's "Tests / fork-ci-result" green (main may have moved on meanwhile; the
-#   tested commit is released).
+# Since the fork CI cleanup (#1858) Fork tests has no push trigger, so this is main's only full run. It is the night's
+# safety net, not a gate (owner 12-19): Fork CI release follows main on each push's secret scan (fork-ci-release.yml,
+# workflow_run), and a red run here opens the issue below, which becomes a fix pull request.
 # - fork_checks: fork-checks.yml (no schema or migration change, the upstream files the fork leaves alone, fork lines
 #   in upstream files) over the main commits since the last run of this workflow whose fork checks passed (a red
 #   run's commits are checked again the next day, whatever its tests did). The owner's own pull requests no longer
 #   run them (owner 12-18: such a pull request blocks only on build, tests of the changed code and the secret scan;
 #   any other pull request still runs them over its own commits); the lints and upstream compares of Fork tests'
 #   `workflows` job run here too, in `tests` (they skip only on the owner's pull requests).
-#   A finding fails this run, so the alert below opens its issue, and holds back the release above. (Fork release, the
-#   app's release, runs the schema check over the whole fork in its own preflight: it never waits for this run.)
-# - alert: a red run (or a release that could not be started) opens one issue; the next green run closes it, also a
-#   run that `seen` skipped whose fork checks passed.
+#   A finding fails this run, so the alert below opens its issue. (Fork release, the app's release, runs the schema
+#   check over the whole fork in its own preflight: it never waits for this run.)
+# - alert: a red run opens one issue; the next green run closes it, also a run that `seen` skipped whose fork checks
+#   passed.
 # By hand: Run workflow on main (trusted like the schedule: no inputs, tests the commit it runs on).
-# A schedule run of a commit that a run of this workflow on main (schedule or by hand, e.g. the nightly audit or the
-# release kick) already tested green and released in the last 7 days skips tests and release (`seen`): the same full
-# suite again would only spend runner time. A week on, it tests the commit again, so drift outside the tree still
-# shows. A run by hand always tests. Its fork checks still run (from the last run whose fork checks passed, so nothing
-# to check when that run checked this commit) and its alert reports them.
+# A schedule run of a commit that a run of this workflow on main (schedule or by hand, e.g. the nightly audit) already
+# tested green in the last 7 days skips tests (`seen`): the same full suite again would only spend runner time. A
+# week on, it tests the commit again, so drift outside the tree still shows. A run by hand always tests. Its fork
+# checks still run (from the last run whose fork checks passed, so nothing to check when that run checked this commit)
+# and its alert reports them.
 on:
   schedule:
     - cron: "11 7 * * *"
@@ -39,13 +38,11 @@ permissions:
   contents: read
 
 jobs:
-  # A schedule run whose commit a run of this workflow on main (schedule or by hand) tested green and released in the
-  # last 7 days (its "Tests / fork-ci-result" and "Start Fork CI release" jobs passed; a run that skipped them has
-  # none, so a skip never counts) names that run in `tested_by`. Any finished run counts, not only a green one: a run
-  # whose fork checks alone failed still tested and released (fork checks hold back the release, so its release passed
-  # only when they did).
+  # A schedule run whose commit a run of this workflow on main (schedule or by hand) tested green in the last 7 days (its "Tests /
+  # fork-ci-result" job passed; a run that skipped has none, so a skip never counts) names that run in `tested_by`.
+  # Any finished run counts, not only a green one: a run whose fork checks alone failed still tested the commit.
   # Fail closed: an API error, or anything else, leaves it empty and every job runs. The job always runs (its step
-  # only on a schedule): a skipped job would skip `release` too (GitHub's success() covers every job before it).
+  # only on a schedule): a skipped job would skip `tests` too (GitHub's success() covers every job before it).
   seen:
     name: Commit already tested
     if: github.repository_id == '1455037189'
@@ -73,14 +70,14 @@ jobs:
           for id in $ids; do
             [[ "$id" =~ ^[0-9]+$ ]] || continue
             ok=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" -f filter=latest -f per_page=100 \
-              --jq "[.jobs[] | select((.name == \"Tests / fork-ci-result\" or .name == \"Start Fork CI release\") and .conclusion == \"success\" and .completed_at >= \"$since\") | .name] | unique | length" || echo 0)
-            if [[ "$ok" == 2 ]]; then
+              --jq "[.jobs[] | select(.name == \"Tests / fork-ci-result\" and .conclusion == \"success\" and .completed_at >= \"$since\")] | length" || echo 0)
+            if [[ "$ok" =~ ^[1-9] ]]; then
               echo "tested_by=$id" >> "$GITHUB_OUTPUT"
-              echo "Commit \`$GITHUB_SHA\` was tested green and released by run $id in the last 7 days: tests and release skip." >> "$GITHUB_STEP_SUMMARY"
+              echo "Commit \`$GITHUB_SHA\` was tested green by run $id in the last 7 days: tests skip." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
           done
-          echo "No run that tested and released \`$GITHUB_SHA\` on main in the last 7 days: every job runs." >> "$GITHUB_STEP_SUMMARY"
+          echo "No green run of \`$GITHUB_SHA\` on main in the last 7 days: every job runs." >> "$GITHUB_STEP_SUMMARY"
 
   tests:
     name: Tests
@@ -108,27 +105,11 @@ jobs:
       contents: read
     uses: ./.github/workflows/fork-checks.yml
 
-  # A red fork check (a schema or migration change, an upstream file the fork leaves alone) holds the release back.
-  release:
-    name: Start Fork CI release
-    needs: [tests, fork_checks]
-    if: ${{ needs.tests.result == 'success' && needs.fork_checks.result == 'success' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    # A workflow_dispatch made with the workflow token starts a run (unlike a push it makes).
-    permissions:
-      actions: write
-    steps:
-      - name: Release the commit this run tested
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run fork-ci-release.yml --repo "$GITHUB_REPOSITORY" --ref main -f source="$GITHUB_SHA"
-
   alert:
     name: Daily alert
-    needs: [seen, tests, release, fork_checks]
+    needs: [seen, tests, fork_checks]
     # A run that `seen` skipped still reports its fork checks: a red one opens the issue (never a quiet red run), a green
-    # one closes the issue an earlier red fork check opened (the commit's tests and release passed in `tested_by`).
+    # one closes the issue an earlier red fork check opened (the commit's tests passed in `tested_by`).
     if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' && (!needs.seen.outputs.tested_by || needs.fork_checks.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -151,8 +132,8 @@ jobs:
       - name: Open, update or close the daily issue
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.fork_checks.result != 'success' && needs.fork_checks.result || needs.seen.outputs.tested_by && 'success' || needs.tests.result == 'success' && needs.release.result || needs.tests.result }}
+          RESULT: ${{ needs.fork_checks.result != 'success' && needs.fork_checks.result || needs.seen.outputs.tested_by && 'success' || needs.tests.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: >-
           bash .github/scripts/fork-run-alert.sh --title "Fork tests daily failed" --result "$RESULT"
-          --message "The daily full run of Fork tests on main failed, its fork checks (schema, upstream files, fork lines in upstream files) found a problem in the main commits since the previous run, or it could not start Fork CI release (see the run). Main is red until a run is green again."
+          --message "The daily full run of Fork tests on main failed, its fork checks (schema, upstream files, fork lines in upstream files) found a problem in the main commits since the previous run (see the run). Main is red until a run is green again: fix it with a pull request."

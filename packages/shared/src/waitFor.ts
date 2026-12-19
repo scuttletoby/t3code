@@ -102,6 +102,8 @@ const textEncoder = new TextEncoder();
  * any of these; `messageText` also turns them into spaces for records stored before this check.
  */
 const HAS_LINE_BREAK_OR_CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const PR_NEEDS =
+  'Kind "pr" needs "pr": {url}, or {number} (and "repository" when it is not this project\'s).';
 
 /** Bytes `text` takes in the store file: JSON-escaped, in UTF-8, without the quotes. */
 export function storedBytes(text: string): number {
@@ -178,8 +180,17 @@ function validateTarget({
   }
   switch (input.kind) {
     case "pr": {
-      if (input.pr === undefined) return refuse("invalid", 'Kind "pr" needs "pr": {number}.');
+      if (input.pr === undefined) {
+        return refuse("invalid", PR_NEEDS);
+      }
+      // The server reads a URL into host, repository and number before this check.
+      if (input.pr.url !== undefined) {
+        return refuse("not_supported", "This server cannot read a pull request URL here.");
+      }
       const { number, repository, until } = input.pr;
+      if (number === undefined) {
+        return refuse("invalid", PR_NEEDS);
+      }
       if (repository !== undefined && HAS_LINE_BREAK_OR_CONTROL.test(repository)) {
         return refuse("invalid", "The repository must be one line, without control characters.");
       }

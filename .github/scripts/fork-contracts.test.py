@@ -124,7 +124,7 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                on main it runs every step over the main commits since that workflow's last run whose fork
                checks passed, so a red run's commits are checked again (its range step, run here on a scratch
                repository: an ancestor, past a red run, a rebased copy, a dropped commit, an older commit, no
-               such run, a pull request); its finding fails the daily run's alert and holds back its release;
+               such run, a pull request); its finding fails the daily run's alert;
                outside_pr still fails an outside pull request on every event (#1090).
   windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
                reads only, cancels an older run, hides no red result, keeps the recorded steps of
@@ -6765,25 +6765,13 @@ def checks_daily_problems(wf, daily):
     needs = alert.get("needs") or []
     if caller not in ([needs] if isinstance(needs, str) else needs):
         problems.append(f"{DAILY_FILE}/alert: does not need {caller} (a finding would open no issue)")
-    release = djobs.get("release") or {}
-    rneeds = release.get("needs") or []
-    for results, want in (({"tests": "success", caller: "failure"}, False),
-                          ({"tests": "success", caller: "cancelled"}, False),
-                          ({"tests": "success", caller: "success"}, True)):
-        ctx = {"needs": {j: {"result": r} for j, r in results.items()},
-               "github": {"repository_id": HOME_ID, "ref": "refs/heads/main"}}
-        if caller not in ([rneeds] if isinstance(rneeds, str) else rneeds) or gh_eval(
-                expression(release.get("if", "success()")), ctx) is not want:
-            problems.append(f"{DAILY_FILE}/release: {'does not start' if want else 'starts'} Fork CI release for "
-                            f"{results} (a red fork check must hold the release back)")
     seen = {"result": "success", "outputs": {"tested_by": "5"}}
-    for want, results in (("failure", {"tests": "success", "release": "success", caller: "failure"}),
-                          ("cancelled", {"tests": "success", "release": "success", caller: "cancelled"}),
-                          ("failure", {"tests": "failure", "release": "skipped", caller: "success"}),
-                          ("failure", {"tests": "success", "release": "failure", caller: "success"}),
-                          ("success", {"tests": "success", "release": "success", caller: "success"}),
-                          ("success", {"seen": seen, "tests": "skipped", "release": "skipped", caller: "success"}),
-                          ("failure", {"seen": seen, "tests": "skipped", "release": "skipped", caller: "failure"})):
+    for want, results in (("failure", {"tests": "success", caller: "failure"}),
+                          ("cancelled", {"tests": "success", caller: "cancelled"}),
+                          ("failure", {"tests": "failure", caller: "success"}),
+                          ("success", {"tests": "success", caller: "success"}),
+                          ("success", {"seen": seen, "tests": "skipped", caller: "success"}),
+                          ("failure", {"seen": seen, "tests": "skipped", caller: "failure"})):
         got = daily_alert_result(alert, results)
         if got != want:
             problems.append(f"{DAILY_FILE}/alert: RESULT is {got!r}, not {want!r}, for {results}")
@@ -6825,13 +6813,10 @@ for label, mutate in {
               "&& github.event.action != 'edited' }}"),
     "Fork tests daily without its fork_checks job": lambda wf, d: d["jobs"].pop("fork_checks"),
     "the daily alert not needing fork_checks": lambda wf, d: d["jobs"]["alert"].__setitem__(
-        "needs", ["tests", "release"]),
+        "needs", ["seen", "tests"]),
     "the daily alert's result without fork_checks": lambda wf, d: [
-        st["env"].__setitem__("RESULT", "${{ needs.tests.result == 'success' && needs.release.result || "
-                                        "needs.tests.result }}")
+        st["env"].__setitem__("RESULT", "${{ needs.tests.result }}")
         for st in d["jobs"]["alert"]["steps"] if "RESULT" in (st.get("env") or {})],
-    "the daily release not waiting for fork_checks": lambda wf, d: d["jobs"]["release"].update(
-        needs=["tests"], **{"if": "${{ needs.tests.result == 'success' && github.ref == 'refs/heads/main' }}"}),
     "the check job skipped on any event of the owner's pull request (the author alone)": lambda wf, d: wf["jobs"][
         "no_schema_changes"].__setitem__("if", "${{ " + PR_GUARD + " && (github.event_name != 'pull_request_target' "
                                          "|| github.event.pull_request.user.id != github.repository_owner_id) }}"),

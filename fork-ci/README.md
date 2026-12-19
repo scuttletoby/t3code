@@ -72,6 +72,7 @@ Each action's README has a full example, every input and output, and what happen
 | [handoff-get](actions/handoff-get/README.md)         | takes that file only when the commit inside it is this checkout's HEAD                                 | `name`, `path`                            | `ok`, `sha`, `reason`                             | none                                                      |
 | [pressure-note](actions/pressure-note/README.md)     | leaves a failed job's memory pressure numbers as a notice, for the one automatic re-run                | `phase`, `job-status`, `time-limit`       | none                                              | none                                                      |
 | [git-clean](actions/git-clean/README.md)             | empties a reused self-hosted workspace, refuses a .git config it does not know                         | `path`                                    | none                                              | none                                                      |
+| [checkout](actions/checkout/README.md)               | actions/checkout with its fetch and a partial clone's file fetches retried on a connection error       | `ref`, `sparse-checkout`, `fetch-depth`   | none                                              | none                                                      |
 | [checkout-state](actions/checkout-state/README.md)   | fails a workflow whose jobs could leave a sparse or partial clone on a self-hosted runner              | `config`, `root`                          | none                                              | `.github/checkout-state.json` (optional: reviews)         |
 | [head-check](actions/head-check/README.md)           | fails a pull request head that is not the change its review read                                       | `config`, `required-lenses`, `token`      | `result`                                          | the pr-queue config                                       |
 | [pr-queue](actions/pr-queue/README.md)               | a merge queue for an up-to-date-required repository (also a reusable workflow)                         | `config`, `state-file`, `cache`, `token`  | none                                              | the pr-queue config                                       |
@@ -133,12 +134,15 @@ sleeps, and each failure kept as a fixed test before its fix merges. Projects li
 
 ## How a release is made
 
-[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) is started by
-Fork tests daily (`fork-tests-daily.yml`) when its full run on main is green, for exactly the commit
-that run tested, and can also be started by hand (`source`: a main commit; empty for main's tip). It
-runs [`.github/scripts/fork-ci-release.py`](../.github/scripts/fork-ci-release.py) on that commit.
-It makes a release only when the commit is on main, its daily run's `Tests / fork-ci-result` is
-green, no newer main commit is released already, and the release files changed. A refused or failed
+[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) follows main: the
+green secret scan of each push to main (`fork-secret-scan.yml`) starts it for exactly the commit it
+scanned, and it can also be started by hand (`source`: a main commit; empty for main's tip). It runs
+[`.github/scripts/fork-ci-release.py`](../.github/scripts/fork-ci-release.py) on that commit. It
+makes a release only when the commit is on main, that push's `Secret scan` is green (the config's
+`requiredCheck`, `requiredWorkflow` and `requiredEvents`), no newer main commit is released already,
+and the release files changed. The night's full suite (Fork tests daily) does not gate it: its reds
+open an issue that becomes a fix pull request, and each kit's install self-check and rollback
+(`fork-align kits`) is the floor on the machines. A refused or failed
 run opens an issue. The new commit's parent is the previous release. The script pushes branch
 `ci-release` and tag `ci/vN` in one atomic push, and never forces either. A second run on the same
 main commit does nothing.
@@ -148,7 +152,7 @@ The script refuses, and writes nothing, in these cases:
 - a half-made release (a tag that is not on the branch, or a branch head that has no tag);
 - a symlink, submodule or other non-file in the release paths;
 - a released workflow that starts on anything other than `workflow_call`;
-- a commit whose daily run is red in its newest attempt, or that has no daily `Tests / fork-ci-result` at all.
+- a commit whose required check is red in its newest attempt, or that has no such check at all.
 
 Each refusal says what is wrong, and for a half-made release it gives the command that repairs it. Next, a smoke job uses a released action
 the way a consumer does (a remote `uses:` of `ci-release`). It checks that the downloaded files are

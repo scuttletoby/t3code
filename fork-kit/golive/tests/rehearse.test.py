@@ -795,7 +795,7 @@ class Guards(Base):
         real, same = (os.stat, os.lstat), os.stat(as_path)
 
         def fake(i):
-            return lambda p, *a, **kw: same if os.fspath(p) == path else real[i](p, *a, **kw)
+            return lambda p, *a, **kw: same if not isinstance(p, int) and os.fspath(p) == path else real[i](p, *a, **kw)
         return mock.patch.multiple(rehearse.os, stat=fake(0), lstat=fake(1))
 
     def test_the_rehearsal_home_inside_the_live_home_by_a_bind_path_is_refused_by_file_id(self):

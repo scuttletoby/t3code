@@ -112,8 +112,10 @@ def leak(data, env):
 
 # rule-guard's words: a command with none of them anywhere in its text (quotes and backslashes taken out, as for
 # leak-guard) and no `<<` (a heredoc) breaks none of its rules. The T3 names and the heavy commands' first words come
-# from the machine file; the package runners can start either. rm: rmVar (#870)
-RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp', 'rm')
+# from the machine file; the package runners can start either. rm: rmVar (#870). systemctl, the D-Bus clients and a
+# cgroup.freeze file: unitFreeze (12-19)
+RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp', 'rm', 'systemctl',
+              'busctl', 'gdbus', 'dbus-send', 'cgroup.freeze')
 # secretRead (#870): a command or a Read/Grep path with none of these in it (any case) names no secrets or key file
 # by its name; a glob or a brace (`.e*`, `{.env,x}`) may name one, in a path or with a program that reads files
 SECRET_HINT = re.compile(r'\.env|\.ssh|id_|\.pem|\.key|\.p12|\.pfx|\.ppk|\.jks|keystore|netrc|credentials|pgpass|'

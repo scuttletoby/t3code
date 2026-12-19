@@ -3,10 +3,15 @@ name: Fork CI release
 # Fork only. Releases fork-ci/ as commits other repositories can pin: only fork-ci/, the reusable
 # workflows consumers call and LICENSE, never upstream's tree (.github/scripts/fork-ci-release.py says
 # why and how; fork-ci/README.md says how to pin; .github/fork-ci-release.json lists the files).
-# Fork tests daily (fork-tests-daily.yml) starts it with `source` = the commit it just tested green; by hand it
-# releases `source` (main's tip when empty). It releases only a commit on main, only once the daily run's
-# fork-ci-result is green on it, only when no newer main commit is released already, and only when the
-# release files changed. A refusal is a red run and opens an issue (alert):
+# It follows main (owner 12-19: releases follow main on the light checks by day, the full suite runs at night): every
+# push to main runs Fork secret scan (fork-secret-scan.yml), and its green run starts this one (`workflow_run`) for
+# exactly the commit it scanned. By hand it releases `source` (main's tip when empty). It releases only a commit on
+# main, only once that commit's push secret scan is green (.github/fork-ci-release.json requiredCheck), only when no
+# newer main commit is released already, and only when the release files changed, so most merges plan `none` and
+# stop there. Fork tests daily no longer gates it: its reds open the daily issue and become fix pull requests; the
+# kits' own install self-check and rollback (fork-kit/gardener fork-align kits) and the smoke test below stay the
+# floor. A burst of merges queues one run (GitHub cancels the older waiting one; the newer covers it, its plan
+# compares the release files from the released source). A refusal is a red run and opens an issue (alert):
 # - plan: no token, writes nothing. Says release or none (and why), or refuses a half state.
 # - guard, release: only when the plan says release. FORK_PUSH_TOKEN from the Environment fork-push
 #   (GITHUB_TOKEN may not push commits that hold a workflow file), guarded exactly as fork-follow.yml
@@ -20,6 +25,12 @@ name: Fork CI release
 # Tests: .github/scripts/fork-ci-release.test.py.
 
 on:
+  # Only a completed push run of Fork secret scan on main counts (the plan job's if: checks the event, branch,
+  # repository and result; fork-contracts.test.py pr-guard allows only `workflows` and `types` here); the run's head
+  # commit is the source. A workflow_run run uses this file from the default branch, never the pushed one.
+  workflow_run:
+    workflows: [Fork secret scan]
+    types: [completed]
   workflow_dispatch:
     inputs:
       source:
@@ -43,13 +54,19 @@ env:
   FORK_PUSH_ENVIRONMENT: fork-push
   # The only branch the Environment may deploy to (fork-follow-guard.sh checks it).
   SERIES_BRANCH: main
-  # The commit to release: Fork tests daily passes the one it tested; the script checks it is on main.
-  SOURCE: ${{ inputs.source || github.sha }}
+  # The commit to release: the one the secret scan run checked, or the input; the script checks it is on main.
+  SOURCE: ${{ inputs.source || github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   plan:
     name: Plan
-    if: ${{ github.repository_id == '1455037189' && !inputs.smoke-only }}
+    # A workflow_run: only a green push run of this repository's main (a run of a pull request, of another branch or
+    # of a fork never releases; a red scan releases nothing, the next green push does).
+    if: >-
+      github.repository_id == '1455037189' && !inputs.smoke-only &&
+      (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -73,7 +90,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -114,8 +132,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       - id: plan
         name: Plan the release (writes nothing)
@@ -154,7 +173,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -195,8 +215,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Refuse unless only the Environment holds FORK_PUSH_TOKEN, for main only
         env:
@@ -240,7 +261,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -281,8 +303,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       - name: Check FORK_PUSH_TOKEN
         env:
@@ -323,9 +346,12 @@ jobs:
   smoke:
     name: Consumer smoke test
     needs: [plan, guard, release]
+    # After a merge (workflow_run) only when it released: a merge that changed no release file has nothing new to
+    # download. By hand (smoke-only too) always.
     if: >-
       github.repository_id == '1455037189' &&
       !cancelled() &&
+      (github.event_name != 'workflow_run' || needs.release.result == 'success') &&
       contains(fromJSON('["success", "skipped"]'), needs.plan.result) &&
       contains(fromJSON('["success", "skipped"]'), needs.guard.result) &&
       contains(fromJSON('["success", "skipped"]'), needs.release.result)
@@ -348,7 +374,8 @@ jobs:
             net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
             net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
             net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
-            net+='|was not closed cleanly|transfer closed with|Empty reply from server'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
             real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
             real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
             read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
@@ -389,8 +416,9 @@ jobs:
           # name first.
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
           git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
-          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; fi
-          git checkout -q --detach FETCH_HEAD
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
 
       # GitHub downloads the whole tree of the ref at "Set up job", as for any consumer: a tree the
       # runner cannot unpack fails the job before this step.
@@ -425,7 +453,12 @@ jobs:
   alert:
     name: Release alert
     needs: [plan, guard, release, smoke]
-    if: ${{ github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' }}
+    # After a merge (workflow_run) only when a job failed or was cancelled (opens or updates the issue) or a release
+    # was made (closes it): a merge with nothing to release says nothing. A skipped plan (a red scan) is no failure.
+    if: >-
+      github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || needs.release.result == 'success' ||
+      contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # Two runs at once would both find no open issue and open two.

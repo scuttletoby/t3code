@@ -235,7 +235,7 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
     ],
     "the daily alert ignores it": [
       workflow,
-      // The alert's own needs (the release job before it needs fork_checks too).
+      // The alert's own needs (only the alert needs fork_checks).
       daily.replace(
         /^( {2}alert:\n(?: {4}.*\n|\s*#.*\n)*? {4}needs: \[[^\]\n]*?), fork_checks\]/m,
         "$1]",
