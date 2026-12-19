@@ -705,8 +705,8 @@ class SwitchRace(switch_t.SwitchBase):
         self.assertIn('rolled back', str(cm.exception))
         self.assertNotIn('putting T3 back failed', str(cm.exception))
         run = self.last_run()
-        self.assertEqual([s['step'] for s in run['steps'] if s['phase'] == 'done'][-3:],
-                         ['verify', 'rolled-back', 'post-hooks'])
+        self.assertEqual([s['step'] for s in run['steps'] if s['phase'] == 'done'][-4:],
+                         ['verify', 'links', 'rolled-back', 'post-hooks'])  # links: the user's t3 moved back
         with open(self.m.path('home/runtime/service-state.json')) as f:
             self.assertEqual(json.load(f)['activeVersion'], fx.LIVE)
         self.assertEqual(self.race.hands, [], self.race.log)

@@ -386,8 +386,10 @@ migrate plus ready, rounded up. Then, each a journalled step (first the `pre-cop
    below): `<home's target t3> update <target> --base-dir <home> --yes` with a fixed environment (no `T3CODE_RELEASE_BASE_URL` or other variable reaches it); the target is installed already,
    so it downloads nothing. A managed mirror policy (`/etc/t3code/policy.json`) is still asked whether the target is
    published, and its refusal fails the update, which means W1. The service is
-   started if `update` did not start it, and the `t3` links into this home's runtimes (`runtime/launchers` and the
-   default `~/.local/bin/t3`) are pointed at the target.
+   started if `update` did not start it, and the user's `t3` launchers into this home's runtimes (`runtime/launchers`
+   and the default `$T3CODE_INSTALL_BIN_DIR` or `~/.local/bin/t3`; a symlink, or the script upstream's install and
+   `t3 update` write: `lib/golive/launchers.py`) are pointed at the target. A launcher of another install or a
+   user's own wrapper is never touched. Every way back points them at the build it verified (its `links` step).
 9. `verify` (design 4.5), until it holds or the time limit (3 x the rehearsal's time, at least 10 minutes): the
    service active; the server is the target, from this home's runtime; service state names the target with no
    update pending; no markers; that server answers HTTP (see "Which address is asked" below); the links point at the

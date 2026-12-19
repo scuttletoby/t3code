@@ -28,7 +28,7 @@ back` lists the ways by the same rule its `--way` goes by (possible, _follow).
 """
 import functools, json, os, re, sys
 
-from golive import check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, strays
+from golive import check as check_mod, coldcopy, handoff, journal, keptruntime, launchers, live, osadapter, strays
 from golive.config import EXACT_VERSION
 from golive.keptruntime import installed_t3
 
@@ -532,7 +532,19 @@ def _verify(run, cfg, adapter, version, old_pid, say):
             pass
         raise
     say(f't3 {version} runs again (pid {again["pid"]}), verified')
+    _relink(run, cfg, version)
     return {'version': version, 'pid': again['pid']}
+
+
+def _relink(run, cfg, version):
+    """Point the user's `t3` launchers (symlinks and upstream's scripts: launchers.py) at the verified `version`.
+    Run from the runtime's own t3, upstream's update moves none of them, so they would still run the build gone back
+    from. After the verify, in a step of its own: a failure here is no failed verify, and a rerun (which finds the
+    build verified) does it again; nothing to move journals nothing."""
+    if all(at == version for _, _, at in launchers.found(cfg.home)):
+        return
+    with run.step('links', version=version) as facts:
+        facts['links'] = launchers.repoint(cfg.home, version)
 
 
 def _steady_on(cfg, adapter, version):
@@ -702,6 +714,7 @@ def _resume_w1(run, cfg, adapter, plan, got, say):
         if got == 'verified' and server and _steady_on(cfg, adapter, version) and adapter.service()['enabled']:
             say(f'the stopped W1 got past its verify: t3 {version} runs (pid {server["pid"]}); only the post hooks '
                 'are left')
+            _relink(run, cfg, version)
             return {'version': version, 'pid': server['pid']}
         say(f'the stopped W1 got past its update: verifying t3 {version} (the copy is not restored again)')
         return _verify(run, cfg, adapter, version, 0, say)
@@ -779,21 +792,21 @@ def _d(value):
 
 
 def _links(cfg, expected, add, notes):
-    """The launchers upstream recorded (runtime/launchers): each link must lead to the expected build."""
+    """Each `t3` launcher of this home (launchers.py: the recorded ones and upstream's default, symlinks and scripts)
+    must run the expected build; a recorded one that is no launcher of this home is noted."""
+    found = launchers.found(cfg.home)
+    for kind, path, version in found:
+        add('t3 link', version == expected, f'{path} -> t3 {version}' + (' (script)' if kind == 'script' else ''))
     try:
         with open(os.path.join(cfg.home, 'runtime', 'launchers'), encoding='utf-8') as f:
-            links = [line.strip() for line in f if line.strip()]
+            recorded = [line.strip() for line in f if line.strip()]
     except OSError:
-        links = []
-    versions = os.path.realpath(os.path.join(cfg.home, 'runtime', 'versions'))
-    for link in links:
-        m = re.fullmatch(re.escape(versions) + r'/([^/]+)/t3', os.path.realpath(link))
-        if os.path.islink(link) and m:
-            add('t3 link', m.group(1) == expected, f'{link} -> t3 {m.group(1)}')
-        else:
-            notes.append(f't3 launcher {link}: not a link to a runtime of this home')
-    if not links:
-        notes.append('no t3 launcher link recorded in runtime/launchers')
+        recorded = []
+    for path in recorded:
+        if launchers.which(cfg.home, path) is None:
+            notes.append(f't3 launcher {path}: not a launcher of a runtime of this home')
+    if not found:
+        notes.append('no t3 launcher of this home found (runtime/launchers, the default bin dir)')
 
 
 def _report(cfg, adapter, add, notes, runs):
