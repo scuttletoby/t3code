@@ -52,6 +52,7 @@ import { Input } from "../ui/input";
 import { RadioGroup } from "../ui/radio-group";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
+import { CodexHomeWarning } from "./fork/CodexSharedSignInNotice";
 import { WizardFooter, WizardHeader, WizardPanel, WizardPopup, WizardSteps } from "../ui/wizard";
 import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearchStep";
 import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
@@ -641,6 +642,7 @@ export function AddProviderInstanceDialog({
                   />
                 ) : null}
                 <MultipleAccountsNote environmentId={environmentId} driver={driver} />
+                <CodexHomeWarning {...{ environmentId, driver, configDraft: draft.config }} />
 
                 {usesChatGpt ? null : (
                   <>

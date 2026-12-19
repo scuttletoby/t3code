@@ -45,6 +45,7 @@ import {
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
 import { codexContinuationIdentity, codexSharedConfigChanges } from "./CodexHomeLayout.ts";
+import { codexCheckFailureMessage } from "../../fork/codexInstanceHome.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import * as HttpClient from "effect/http/HttpClient";
 const DRIVER = ProviderDriverKind.make("codex");
@@ -285,7 +286,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             : {}),
         }),
       ),
-      Effect.catch(() =>
+      Effect.catch((cause) =>
         runtime.auth.read.pipe(
           Effect.orElseSucceed(() => Option.none()),
           Effect.map((current) => ({
@@ -310,7 +311,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             ...(Option.isSome(current) && current.value.scopes.includes("chatgpt.tokens.use.direct")
               ? { usageLimits }
               : {}),
-            message: "Could not check Codex right now. Retry, or reconnect in provider settings.",
+            message: codexCheckFailureMessage(cause),
           })),
         ),
       ),
