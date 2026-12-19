@@ -146,7 +146,8 @@ in its parent or a `prRepos` repository (a fork's PR to upstream); a worktree on
 checked out (local name or upstream name, or mid-rebase or bisect while detached); an Actions run on it is queued,
 waiting or in progress; a pinned file names it; a live T3 agent's title, or a queued or started slot-filler item's
 title, prompt or brief, names it. When live use is not known, no branch is deleted that pass: no worktree source
-configured, a required source that fails or lists no worktree (globs that match no checkout count as failing),
+configured, a required source that fails or lists no worktree (globs that match no checkout count as failing,
+and so does a machine whose pushed list did not arrive since the previous pass started),
 a `filler.queueDir` that is not there, no `parents` to ask T3 about, T3 not answering, a live T3 agent on a linked
 machine that no worktree source lists in `environments` (T3 does not say which branch such an agent works on), or
 pinned files not read. A branch put back by hand at the commit it was deleted at is kept.
@@ -194,11 +195,38 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   "worktrees": [
     { "name": "this machine", "globs": ["<checkout dirs>/*"] },
     { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"],
-      "environments": ["<its T3 environment id>"] }
+      "environments": ["<its T3 environment id>"] },
+    { "name": "mac", "report": true, "environments": ["<its T3 environment id>"] }
   ],
   "pins": [{ "repo": "OWNER/REPO", "paths": [".github"] }]
 }
 ```
+
+**Other machines.** An agent machine the caretaker cannot reach (no inbound ssh) pushes its list instead: a
+`"report": true` source named after the machine reads `<stateDir>/machines/<name>/worktrees.json`. On the agent
+machine, from a fork checkout:
+
+```sh
+fork-kit/caretaker/bin/caretaker-user-install --report mac \
+  --ssh 'ssh -p <port> -i ~/.ssh/caretaker-report -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 <user>@<caretaker host>' \
+  '~/.t3/worktrees/*/*' '~/.t3/projects/*'
+```
+
+copies `caretaker` there, writes `~/.config/caretaker/report.json` (ssh command, globs), makes the key
+`~/.ssh/caretaker-report` and runs `caretaker report` every minute (Linux: systemd user timer; macOS: launchd;
+Windows: scheduled task, `pythonw`, no window). On the caretaker's machine pin that key to one command in
+`~/.ssh/authorized_keys` (OpenSSH, not Tailscale SSH: it ignores this file):
+
+```
+command="/usr/bin/python3 -I -B <home>/.local/share/fork-kit/caretaker/bin/caretaker receive mac --config <home>/.config/caretaker/config.json",restrict ssh-ed25519 AAAA... caretaker-report:mac
+```
+
+`caretaker receive mac` takes only a configured `report` source, one payload under 1 MB that lists a worktree,
+and replaces the file in one rename with this machine's clock as `received`. A list counts when it arrived after
+the previous pass started: a machine that is off, asleep or cut off is unknown after one pass, and no branch is
+deleted until it reports again (a checkout made after its last report and before the delete is the one gap; the
+archive and the other live checks cover it). The first pass after an install, or with old state, has no previous
+pass to compare with: unknown too. `--report-uninstall` removes the reporter.
 
 and per repository in `repos[]`:
 

@@ -8,15 +8,25 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
                                                 or with --write the real deletes of what the last pass planned
   caretaker worktrees GLOB...                   the branches the checkouts here hold, as `git worktree list
                                                 --porcelain` (for a "command" worktree source on another machine)
+  caretaker report [--ssh 'SSH COMMAND' GLOB...]
+                                                send that list to the caretaker's machine (an agent machine's
+                                                reporter; the ssh key there is pinned to `caretaker receive NAME`);
+                                                no arguments: "ssh" and "globs" from ~/.config/caretaker/report.json
+  caretaker receive NAME [--config FILE]        store the list arriving on stdin for "report" source NAME
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
-import argparse, fcntl, json, os, re, subprocess, sys, time, urllib.parse
+import argparse, json, os, re, shlex, subprocess, sys, time, urllib.parse
+try:
+    import fcntl
+except ImportError:      # Windows: only `worktrees` and `report` run there (no lock, no config)
+    fcntl = None
 
 from . import apply as applymod, docs, mainred, prune, report, rules, snapshot
 from .gh import Gh, GhError
 from .work import Work
 
 DEFAULT_CONFIG = '~/.config/caretaker/config.json'
+REPORT_CONFIG = '~/.config/caretaker/report.json'
 STUCK = {'conflict': 'report', 'red': 'report', 'green': 'report', 'idle': 'report', 'graceMinutes': 30,
          'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2,
          'infra': 'report', 'infraSteps': rules.INFRA_STEPS, 'flakyTests': [], 'maxReruns': 5,
@@ -510,14 +520,16 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='caretaker')
-    ap.add_argument('command', choices=('run', 'status', 'prune', 'worktrees'))
-    ap.add_argument('globs', nargs='*', help='worktrees: checkout folder globs on this machine')
+    ap.add_argument('command', choices=('run', 'status', 'prune', 'worktrees', 'report', 'receive'))
+    ap.add_argument('globs', nargs='*', help='worktrees, report: checkout folder globs on this machine; '
+                                             'receive: the machine name')
+    ap.add_argument('--ssh', help='report: the ssh command to the caretaker\'s machine (one string)')
     ap.add_argument('--repo')
     ap.add_argument('--write', action='store_true')
     ap.add_argument('--max', type=int)
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--dry-run', action='store_true')
-    a = ap.parse_args(argv)
+    a = ap.parse_intermixed_args(argv)
     if a.command == 'worktrees':     # for a "command" worktree source on another machine: no config, no lock
         if not a.globs:
             print('caretaker worktrees: give one or more checkout folder globs', file=sys.stderr)
@@ -528,8 +540,38 @@ def main(argv=None):
             print(f'caretaker worktrees: {e}', file=sys.stderr)
             return 1
         return 0
-    if a.globs:
-        ap.error('folder globs only go with "worktrees"')
+    if a.command == 'report':        # an agent machine's reporter: nothing is sent when the list cannot be read
+        if not a.globs and not a.ssh:
+            try:
+                with open(expand(REPORT_CONFIG)) as f:
+                    rc = json.load(f)
+                a.ssh, a.globs = rc['ssh'], rc['globs']
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                print(f'caretaker report: {REPORT_CONFIG}: {e}', file=sys.stderr)
+                return 2
+        if not a.globs or not isinstance(a.ssh, str) or not a.ssh:
+            print('caretaker report: give --ssh and one or more checkout folder globs', file=sys.stderr)
+            return 2
+        try:
+            text = prune.worktrees_text(a.globs)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f'caretaker report: {e}; nothing sent', file=sys.stderr)
+            return 1
+        cmd = [os.path.expanduser(w) for w in shlex.split(a.ssh)] + ['receive']
+        # bytes: a text pipe on Windows would turn each newline into CRLF
+        p = subprocess.run(cmd, input=(prune.REPORT_HEAD + text).encode(), capture_output=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))  # Windows: no console flash
+        if p.returncode != 0:
+            why = (p.stderr or p.stdout).decode(errors='replace').strip()[-300:]
+            print(f'caretaker report: {why} (exit {p.returncode})', file=sys.stderr)
+            return 1
+        return 0
+    if a.command == 'receive':
+        if len(a.globs) != 1:
+            print('caretaker receive: give the machine name', file=sys.stderr)
+            return 2
+    elif a.globs:
+        ap.error('folder globs only go with "worktrees" and "report"')
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
@@ -537,6 +579,15 @@ def main(argv=None):
         return 2
     sd = cfg['stateDir']
     os.makedirs(sd, mode=0o700, exist_ok=True)
+    if a.command == 'receive':       # another machine's pinned ssh command: no lock (one rename, read whole)
+        try:
+            n = prune.receive(os.path.join(sd, 'machines'), (cfg.get('prune') or {}).get('worktrees') or [],
+                              a.globs[0], sys.stdin.buffer.read(prune.MAX_REPORT + 1), time.time())
+        except (OSError, ValueError) as e:
+            print(f'caretaker receive: {e}', file=sys.stderr)
+            return 2
+        print(f'caretaker receive: {a.globs[0]}: {n} branches')
+        return 0
     if a.command == 'status':
         for f in ('last-run.json', 'plan.json'):
             p = os.path.join(sd, f)
