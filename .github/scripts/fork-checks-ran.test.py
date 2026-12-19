@@ -104,7 +104,8 @@ class Fake:
         if url.path == 'pulls/7':
             st = self.pr_states.pop(0) if len(self.pr_states) > 1 else self.pr_states[0]
             return {'number': 7, 'state': 'open' if st == 'open' else 'closed', 'closed_at': None if st == 'open'
-                    else '2026-01-01T00:00:00Z', 'merged_at': '2026-01-01T00:00:00Z' if st == 'merged' else None}
+                    else '2026-01-01T00:00:00Z', 'merged_at': '2026-01-01T00:00:00Z' if st == 'merged' else None,
+                    'head': {'ref': 'feature', 'sha': SHA, 'repo': {'id': REPO_ID, 'name': 'r'}}}
         if url.path == 'pulls' and self.pulls is not None:
             assert q['state'] == ['open'] and q['head'] == ['o:feature'], path
             return self.pulls
@@ -753,6 +754,22 @@ class Copy(unittest.TestCase):
             code, out, clock, _ = copy_check(Fake([runs]))
             self.assertEqual((code, clock.slept), (1, []), out)
             self.assertIn('nothing to copy', out)
+
+    def test_an_edit_after_the_merge_copies_the_real_check_of_its_branch(self):
+        # #2149: a body edit after the merge; GitHub lists only open pull requests on a run, so its runs list none.
+        for ended in ('merged', 'closed'):
+            for older, want in ((real(3), 0), (real(3, conclusion='failure'), 1)):
+                older = {**older, 'pull_requests': []}
+                code, out, _, _ = copy_check(Fake([[older]], pr_states=(ended,)))
+                self.assertEqual(code, want, out)
+            # another branch's run, or one that names another pull request, is still not this one's
+            for other in ({**real(3), 'pull_requests': [], 'head_branch': 'other'},
+                          {**real(4), 'pull_requests': [pr(8)]}):
+                code, out, _, _ = copy_check(Fake([[other]], pr_states=(ended,)))
+                self.assertEqual(code, 1, out)
+                self.assertIn(f'it was {ended} at', out)
+        code, out, _, _ = copy_check(Fake([[{**real(3), 'pull_requests': []}]], pr_states=('open',)))
+        self.assertEqual(code, 1, out)   # an open pull request's run must name it
 
     def test_a_finished_run_without_the_check_fails(self):
         code, out, _, _ = copy_check(Fake([[wr(9, [], conclusion='failure'), real(3)]]))

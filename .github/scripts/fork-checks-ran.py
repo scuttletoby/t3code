@@ -166,19 +166,24 @@ def config_problems(cfg):
     return problems
 
 
-def of_this_pull_request(run, repo, number):
+def of_this_pull_request(run, repo, number, closed_head=None):
     """A run from this repository whose pull_requests list holds this pull request from the run's own head branch
     and head repository. GitHub lists the open pull requests whose head SHA or head branch matches the run, so a
     second pull request at the same commit can be listed on this one's runs (#443): its entry is counted only if its
     head.ref is the run's head_branch and its head.repo.id is the run's head repository's id (each entry's
     head.repo has an id, a short name and an API url, no full_name). An empty or missing list (what GitHub gives a
-    pull request from another repository), or a missing field on either side, is never counted."""
+    pull request from another repository), or a missing field on either side, is never counted.
+    closed_head: (head.ref, head.repo.id) of pull request `number` once it is merged or closed. GitHub then lists it
+    on none of its runs, so a run with an empty list counts when its own head branch and head repository are those
+    (the same match an entry gets above); a list that names other pull requests still does not count."""
     head, prs, branch = run.get('head_repository'), run.get('pull_requests'), run.get('head_branch')
     if not (isinstance(head, dict) and head.get('full_name') == repo and isinstance(prs, list)):
         return False
     repo_id = head.get('id')
     if not (isinstance(branch, str) and branch and type(repo_id) is int):   # not bool, not None
         return False
+    if not prs and closed_head is not None:
+        return closed_head == (branch, repo_id)
 
     def from_this_run(p):
         h = p.get('head') if isinstance(p, dict) else None
@@ -203,16 +208,16 @@ def copy_kind(job):
     return 'copy' if s.get('status') == 'in_progress' else None
 
 
-def look(api, sha, name, workflow, repo, number, before=None, real_only=False):
+def look(api, sha, name, workflow, repo, number, before=None, real_only=False, closed_head=None):
     """What the newest pull_request_target run of the workflow on sha for pull request `number` from `repo` says
     about its job `name`, latest attempt: None (no such run yet), ('going', url), ('blocked', run url: finished
     without the job) or (conclusion, url). before: only runs with a smaller id (made earlier). real_only: pass over
     runs whose job is a copy (copy_kind), so a copy copies a real check, never another copy; one API call per run
-    read. Without it, at most API_CALLS_PER_POLL calls."""
+    read. Without it, at most API_CALLS_PER_POLL calls. closed_head: see of_this_pull_request."""
     runs = api.get(f'actions/workflows/{urllib.parse.quote(os.path.basename(workflow))}/runs?'
                    + urllib.parse.urlencode({'head_sha': sha, 'per_page': 100}))['workflow_runs']
     mine = [r for r in runs if r['path'].split('@')[0] == workflow and r.get('event') == 'pull_request_target'
-            and of_this_pull_request(r, repo, number) and (before is None or int(r['id']) < before)]
+            and of_this_pull_request(r, repo, number, closed_head) and (before is None or int(r['id']) < before)]
     # A run that skipped every job checked nothing (an older fork-checks.yml of this PR's skipped its check on a title
     # or body edit), so the newest run that did not end so decides. Only when every run ended so does the newest one
     # decide (and its skipped check fails). The run list says it, so this costs no API call.
@@ -238,6 +243,21 @@ def look(api, sha, name, workflow, repo, number, before=None, real_only=False):
             return 'going', j.get('html_url', '')
         return j['conclusion'] or 'without a conclusion', j.get('html_url', '')
     return None
+
+
+def merged_or_closed_head(api, number):
+    """None while pull request `number` is open, else (how it ended, (head.ref, head.repo.id)); the head is None when
+    GitHub no longer gives both (its head repository deleted). A title or body edit of a merged or closed pull
+    request runs the copy too, and its earlier runs no longer name it (#2149)."""
+    p = api.get(f'pulls/{number}')
+    if p['state'] == 'open':
+        return None
+    ended = f'merged at {p["merged_at"]}' if p.get('merged_at') \
+        else f'closed at {p.get("closed_at") or "an unknown time"}'
+    h = p.get('head') if isinstance(p.get('head'), dict) else {}
+    r = h.get('repo') if isinstance(h.get('repo'), dict) else {}
+    ref, repo_id = h.get('ref'), r.get('id')
+    return ended, ((ref, repo_id) if isinstance(ref, str) and ref and type(repo_id) is int else None)
 
 
 def closed_pull_request(api, number):
@@ -437,11 +457,18 @@ def copy(env, api, config, now=time.time, sleep=time.sleep, say=print):
                'and then this job.')
     say(f'A title or body edit: the head {sha} is unchanged, so this copies the result of the newest earlier run of '
         f'{workflow} for pull request #{number} that checked it (at most {COPY_WAIT_SECONDS} s).')
-    last_error = None
+    last_error, ended, closed_head = None, None, None
     while True:
         wait = poll
         try:
-            found = look(api, sha, name, workflow, repo, int(number), before=int(run_id), real_only=True)
+            found = look(api, sha, name, workflow, repo, int(number), before=int(run_id), real_only=True,
+                         closed_head=closed_head)
+            if found is None and ended is None:
+                ended = merged_or_closed_head(api, int(number))
+                if ended is not None and ended[1] is not None:
+                    closed_head = ended[1]
+                    found = look(api, sha, name, workflow, repo, int(number), before=int(run_id), real_only=True,
+                                 closed_head=closed_head)
             last_error = None
         except Fatal as e:
             say(f'::error::nothing to copy (failing closed): GitHub API error: {e}')
@@ -455,8 +482,10 @@ def copy(env, api, config, now=time.time, sleep=time.sleep, say=print):
             say(f'::error::nothing to copy (failing closed): unexpected GitHub reply ({e!r})')
             return 1
         if found is None:
-            say(f'::error::no earlier run of {workflow} for pull request #{number} checked {sha}: nothing to copy, '
-                f'so this fails. {way_out}')
+            gone = (f' (it was {ended[0]}; GitHub lists only open pull requests on a run, and none of its branch\'s '
+                    'runs matched)') if ended else ''
+            say(f'::error::no earlier run of {workflow} for pull request #{number} checked {sha}{gone}: nothing to '
+                f'copy, so this fails. {way_out}')
             return 1
         state, url = found
         if state == 'success':
