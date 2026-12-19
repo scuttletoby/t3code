@@ -108,9 +108,11 @@ class Fake:
             out['timelineItems'] = {'nodes': [{'createdAt': x['reopened']}] if x['reopened'] else []}
         return out
 
-    def values(self, card):
-        return {'nodes': [{'name': v, 'updatedAt': card['updated'].get(k), 'field': {'name': k}}
-                          for k, v in card['values'].items()] + [{}]}
+    @staticmethod
+    def values(card, v):
+        """The card's fields asked by name (variables v0, v1, ...): null for a field with no value, as GitHub does."""
+        return {k: ({'name': card['values'][name], 'updatedAt': card['updated'].get(name)}
+                    if name in card['values'] else None) for k, name in v.items() if re.fullmatch(r'v\d+', k)}
 
     def by_id(self, content_id):
         return next(x for x in self.items.values() if x['id'] == content_id)
@@ -160,16 +162,21 @@ class Fake:
                               for x in found[start:start + self.page]]}
             self.listed = getattr(self, 'listed', 0) + len(conn['nodes'])
             return {'repository': {'issues' if kind == 'Issue' else 'pullRequests': conn}}
-        if 'projectV2(number' in q:
-            if 'organization(' in q or v['n'] != 5:
-                return {'organization': None}
-            return {'user': {'projectV2': {'id': 'PROJ', 'closed': False, 'fields': {'nodes': [
-                {'id': f'F{k}', 'name': k, 'options': [{'id': f'{k}/{o}', 'name': o} for o in opts]}
-                for k, opts in OPTIONS.items()] + [{}]}}}}
         if 'projectItems' in q:
-            nodes = [{'id': cid, 'isArchived': c['archived'], 'project': {'id': 'PROJ'}, 'fieldValues': self.values(c)}
+            nodes = [{'id': cid, 'isArchived': c['archived'], 'project': {'id': 'PROJ'}, **self.values(c, v)}
                      for cid, c in self.cards.items() if c['content'] == v['id']]
-            return {'node': {'projectItems': {'nodes': nodes}}}
+            card = {'node': {'projectItems': {'nodes': nodes}}}
+        else:
+            card = {}
+        if 'projectV2(number' in q:   # the login as a user (u) and as an organization (o) in one call
+            assert 'u: user(' in q and 'o: organization(' in q, q
+            self.meta_reads = getattr(self, 'meta_reads', 0) + 1
+            user = None if v['n'] != 5 else {'projectV2': {'id': 'PROJ', 'closed': False, 'fields': {'nodes': [
+                {'id': f'F{k}', 'name': k, 'options': [{'id': f'{k}/{o}', 'name': o} for o in opts]}
+                for k, opts in OPTIONS.items()] + [{}]}}}
+            return {'u': user, 'o': None, **card}
+        if card:
+            return card
         if 'items(first' in q:
             ids = list(self.cards)
             start = int(v.get('after', 0))
@@ -179,7 +186,7 @@ class Fake:
                 content = {'__typename': 'DraftIssue'}
                 if c['content'] and not c['content'].startswith('D'):
                     content = self.node(self.by_id(c['content']))
-                nodes.append({'id': cid, 'isArchived': c['archived'], 'content': content, 'fieldValues': self.values(c)})
+                nodes.append({'id': cid, 'isArchived': c['archived'], 'content': content, **self.values(c, v)})
             return {'node': {'items': {'totalCount': len(ids) + getattr(self, 'hidden', 0), 'nodes': nodes,
                                        'pageInfo': {'hasNextPage': start + self.page < len(ids),
                                                     'endCursor': str(start + self.page)}}}}
@@ -346,6 +353,8 @@ class Runs(unittest.TestCase):
         self.gh.issue(3, ['prio:high', 'plugin:chatx'])
         event = ('issues', {'issue': {'number': 3}})
         self.assertEqual(self.run('event', event=event), (0, 4))     # one add, three fields
+        reads = [c for t, c in self.gh.calls if t == 'board' and 'mutation' not in c]
+        self.assertEqual(len(reads), 1)                               # the project and the card in one call (1 point)
         self.assertEqual(self.card('I3'), {'Status': 'Todo', 'Priority': 'P1 high', 'Area': 'Chat'})
         self.assertEqual(self.run('event', event=event), (0, 0))
         self.gh.items[3]['labels'] = ['status:blocked', 'prio:low']
@@ -463,7 +472,7 @@ class Runs(unittest.TestCase):
         self.gh.fail = [('projectV2(number', 'gh: Bad credentials (HTTP 401)', 99)]   # an expired board token
         self.assertEqual(self.run('pr', 10)[0], 1)                     # red, but the issue side is done
         self.assertEqual(self.gh.items[4]['state'], 'CLOSED')
-        self.assertEqual(self.gh.fail[0][2], 97)                       # the board is read once (user, org), not per card
+        self.assertEqual(self.gh.fail[0][2], 98)                       # the board is read once (user, org), not per card
         self.gh.fail = []
         self.assertEqual(self.run('pr', 10, actions=True, token='')[0], 1)   # an empty repository token: red
 
@@ -496,6 +505,8 @@ class Runs(unittest.TestCase):
         self.assertIsNotNone(self.gh.card_of('I50'))
         self.assertIsNotNone(self.gh.card_of('I51'))
         self.assertEqual(self.run('backfill'), (0, 0))
+        pages = [c for t, c in self.gh.calls if 'items(first' in c]
+        self.assertTrue(pages and not any('fieldValues' in c for c in pages))   # no list per card: 1 point a page
 
     def test_done_backfill_adds_recent_finished_work_once_and_waits_for_the_budget(self):
         done = {'board': {**CONFIG['board'], 'issues': {'onClose': 'done'}, 'pullRequests': {'onMerge': 'done'}}}

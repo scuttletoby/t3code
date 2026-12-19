@@ -149,6 +149,20 @@ points left (default 3300 of 5000, at most two thirds of the token's own limit; 
 reset, then goes on. That token's budget is shared with every other tool that uses it. A run stopped half-way is
 finished by the next one.
 
+## API cost
+
+Measured with GraphQL `rateLimit { cost }` on a board of about 1,650 cards (17 pages):
+
+| Run | Board token | Repository token |
+|---|---|---|
+| `backfill` (with `--done-days 7`) | 1 point for the project, 1 per page of 100 cards | 1 per page of 100 issues or pull requests |
+| an issue event | 1 (the project and the card in one call) | 1 |
+| a pull request event | 1, then 1 per issue it names | 1 per item |
+
+A card's values are read by name, only the fields the config manages (`fieldValueByName`), not as a list under each
+card: GitHub counts a list under each of 100 cards as 100 more requests, which doubled the cost of a page. The project
+is asked for as a user's and as an organization's in the same call. Writes go 20 to a call.
+
 ## Config
 
 ```json
