@@ -1253,6 +1253,25 @@ class Parts(unittest.TestCase):
         self.addCleanup(lambda: (c.kill(), c.wait(timeout=60)))
         return c
 
+    def test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one(self):
+        # bin/heavy machine_level, the queue's only reader of the rule's level while swap is low: a busy answer (exit
+        # 75) still carries its level; a failing check gives none (unknown waits: never ok)
+        from unittest import mock
+
+        def fake(name, level, code):
+            body = ('import datetime, json, sys; at = datetime.datetime.now(datetime.timezone.utc).isoformat(); '
+                    f'print(json.dumps({{"v": 1, "free": False, "at": at, "level": "{level}", "notes": [], '
+                    f'"reason": "test busy"}})); sys.exit({code})')
+            path = os.path.join(self.dir, name)
+            with open(path, 'w') as f:
+                f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -c {shlex.quote(body)}\n')
+            os.chmod(path, 0o755)
+            return path
+        for name, level, code, want in (('busy', 'elevated', 75, 'elevated'), ('broken', 'ok', 1, None)):
+            with self.subTest(name), mock.patch.dict(os.environ, HEAVY_TESTING='1',
+                                                     HEAVY_CHECK_HEAVY=fake(name, level, code)):
+                self.assertEqual(self.mod.machine_level()[0], want)
+
     def test_a_stop_by_hand_never_signals_a_pid_that_is_no_longer_in_the_scope(self):
         # cgroup.procs named the pid, then the process ended and the pid went to another process (here: a child of
         # this test in another cgroup): neither TERM nor KILL reaches it; the KILL goes to cgroup.kill
