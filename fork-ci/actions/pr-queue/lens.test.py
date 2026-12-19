@@ -1172,9 +1172,10 @@ class Config(unittest.TestCase):
         self.assertEqual(self.parse(head_check='build').head_check, 'build')
         self.refused("head_check 'lint' is not one of required_checks", head_check='lint')
 
-    def test_head_check_is_required(self):   # without one, a push to an armed, up-to-date PR merges unread
-        self.refused('head_check is missing', head_check=...)
+    def test_head_check_is_optional_and_without_it_there_is_no_head_gate(self):
+        self.assertIsNone(self.parse(head_check=...).head_check)   # a push to an armed, up-to-date PR merges unread
         self.refused('head_check is null', head_check=None)
+        self.refused('head_check_app without head_check', head_check=..., head_check_app=1)
 
     def test_lens_author_associations_are_required_and_only_ones_a_stranger_cannot_get(self):
         self.assertEqual(self.parse(lens_author_associations=['OWNER', 'MEMBER']).lens_author_associations,
