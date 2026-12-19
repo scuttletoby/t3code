@@ -6,7 +6,8 @@ GitHub drops every event of a workflow while it is off. `schedule-kick keep-on`,
 seconds, makes one workflow-list call per `keepOn` entry and turns back on (PUT .../enable) each workflow the entry
 names that is `disabled_manually` or `disabled_inactivity`. Every re-enable is one ALERT line in the journal, counts
 in keep-on.json and is told to the owner through the machine's alert channel (fork-kit/common/README.md); a target it
-cannot turn back on (missing, a state it does not know, an API refusal) is an error line, exit 1, and an alert too.
+cannot turn back on (missing, a state it does not know, an API refusal) is an error line, exit 1, and an alert too
+(GitHub's rate-limit refusal is a pause, not an error: The API budget, below).
 Each target sends at most one message of a kind an hour. A re-enable within that hour is not lost: `pending` is written
 before the call and counts up, and goes only after a send works, so a failed send, a stop half-way or a second
 switch-off is told by a later pass.
@@ -53,7 +54,7 @@ printed on every pass but is not an error until SHAKY_PASSES passes within SHAKY
 keep-on.json keeps the times of the last ones (missing or of another shape: none). A good pass does not set it back,
 so a list that fails on every other pass is an error at its third fault too, and a pass that made no list call (the
 list unchanged lately) counts for nothing. Only then does the pass exit 1 and alert. A refusal (401, 403, 404), a
-failed enable and every other fault fail the pass at once, as before.
+failed enable and every other fault fail the pass at once, as before (a rate-limit refusal apart: a pause).
 
 GitHub can also block Actions on a whole repository on its side: every workflow reads `active`, the repository's
 Actions setting reads enabled, and still every dispatch is refused with HTTP 422 "Actions has been disabled for this
@@ -79,8 +80,12 @@ its state, `shakyAt` included, well inside the unit's TimeoutStartSec (2 min), b
 The API budget. Every token of one GitHub user shares one budget, so something else can use it up. Fewer than
 `min_remaining` calls left is a low-budget pause until GitHub's reset: keep-on tells the owner once (event
 `api-budget`, at most once an hour) and goes on as before (an unchanged answer is a free 304, and turning things back
-on is its job). A rate-limit refusal (403/429) is a hard pause (`pauseHard`): no call at all until it ends, as before;
-its refusal is an error and an alert. A re-enable after a pause began says so.
+on is its job). A rate-limit refusal (403/429) is a hard pause (`pauseHard`): no call at all until it ends. It is not
+an error (the budget is shared, and this kit's own calls are mostly free 304s: something else used it up): the targets
+it holds read `paused`, no target alerts, the pass exits 0, and the owner is told once through the same `api-budget`
+message (at most once an hour, low budget or refusal) that the budget is used up until the reset. The first pass after
+it calls again; a target error left by an older version's refusal clears at its next good answer. A re-enable after a
+pause began says so.
 
 A message that cannot be sent is kept (`alertFailed` in keep-on.json, with when and why) until one goes out, and the
 status file shows it as a warning of each repository, so the gardener's daily report shows a keep-on nobody hears. A
@@ -401,7 +406,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     if paused is None:
         state.pop('pauseHard', None)    # that pause is over: a low-budget one begun by this pass is not hard
     hard = paused is not None and state.get('pauseHard') is True   # a rate-limit refusal: no call until it ends
-    paused_before, low_left = paused, None
+    paused_before, hard_before, low_left = paused, hard, None
     outbox = []     # alert-channel messages: sent after every entry's enables, so a hanging command cannot stall them
     unsaved = None  # why the state file could not be written (a full disk): the pass goes on, broken() tells
 
@@ -479,13 +484,17 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             tell(entry, label, t)
         status[key] = {'result': 're-enabled', 'message': message}
 
-    def limited(e):
+    def limited(e, keys=()):
+        """A rate-limit refusal: a hard pause, and `keys` (the targets the refused call was for) read paused."""
         nonlocal paused, hard
         pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after else epoch(e.reset))
         paused = waiting_until(state.get('pauseUntil'), now)
         hard = paused is not None
         if hard:
             state['pauseHard'] = True
+        for key in keys:
+            status[key] = {'result': 'paused',
+                           'message': f'GitHub API budget used up: paused until {iso(paused)} ({e})'}
 
     def keep_actions_on(entry, key, label):
         """The repository's Actions setting: read it, and turn it on when it is off. False: an error."""
@@ -531,12 +540,13 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             if reading and e.transient and not e.rate_limited:
                 shaky.append(([(key, label, None)], f'{doing}: {e}'))
                 return True
-            need = ' (the token needs Administration: read and write on this repository)' if e.status in (403, 404) \
-                and not e.rate_limited else ''
-            problem(key, label, f'{doing}: {e}{need}')
             if e.rate_limited:
-                limited(e)
-            elif not e.transient:
+                limited(e, [key])
+                return True
+            need = ' (the token needs Administration: read and write on this repository)' if e.status in (403, 404) \
+                else ''
+            problem(key, label, f'{doing}: {e}{need}')
+            if not e.transient:
                 t['holdUntil'] = iso(now + HOLD)
             return False
         t.pop('error', None)
@@ -651,11 +661,13 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 shaky.append((targets, f'cannot list the workflows: {e}'))
                 failed |= probe(entry, None, call=False)       # no probe, the last one's status
                 continue
+            if e.rate_limited:
+                limited(e, [key for key, _, _ in targets])
+                failed |= probe(entry, None, call=False)
+                continue
             for key, label, _ in targets:
                 problem(key, label, f'cannot list the workflows: {e}')
             failed = True
-            if e.rate_limited:
-                limited(e)
             probe(entry, None, call=False)
             continue
         rows = old['rows'] if got is None else got      # a 304: the cached answer still holds
@@ -757,12 +769,12 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
             try:
                 turn_on(entry, key, label, r['state'], lambda r=r: api.enable(entry.repo, r['id']))
             except ApiError as e:
+                if e.rate_limited:      # a pause: turned on by the first pass after it
+                    limited(e, [key])
+                    continue
                 problem(key, label, f'was {r["state"]}, and turning it back on failed: {e}')
                 failed = True
-                if not e.rate_limited:
-                    state['targets'][key]['failedAt'] = iso(now)
-                if e.rate_limited:
-                    limited(e)
+                state['targets'][key]['failedAt'] = iso(now)
         failed |= probe(entry, rows)
         remaining = getattr(api, 'remaining', None)
         if remaining is not None and remaining < min_remaining and not hard:     # a hard pause keeps its own end
@@ -775,7 +787,7 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
                 did.setdefault(status[f'{prefix}{name}']['result'], []).append(name)
             said = [f'{text} {", ".join(did[result])}{why}' for result, text, why in (
                 ('re-enabled', 'turned on', ''), ('error', 'could not turn on', ''),
-                ('paused', 'not tried yet', ' (GitHub API budget)')) if result in did]
+                ('paused', 'not turned on yet', ' (GitHub API budget used up)')) if result in did]
             problem(whole[0], whole[1], f'more workflows to turn back on than maxPerPass {entry.per_pass} allows in a '
                     f'pass: {"; ".join(said + [", ".join(later)])} wait {_minutes(CAP_WAIT)} from when they were found '
                     f'off, then go on {entry.per_pass} a pass. Put the ones meant to be off in "off" before then',
@@ -810,7 +822,12 @@ def _pass(cfg, folder, api, now, out, err, write_json, waiting_until, pause, epo
     if paused is not None:
         kind = 'a rate-limit refusal: no calls' if hard else 'a low budget: calls go on'
         print(f'schedule-kick keep-on: GitHub API budget: paused until {iso(paused)} ({kind})', file=err)
-        if paused_before is None and not hard:      # a low-budget pause began (a refusal is an error and alerts)
+        if hard and not hard_before:                # a refusal began a hard pause: told here, no target alerts
+            alert(budget, 'pauseTriedAt', 'keep-on', f'keep-on: GitHub refused its calls: the GitHub API budget of '
+                  f'its token is used up until {iso(paused)}. Every token of one GitHub user shares that budget, so '
+                  'something else used it up. Keep-on makes no call until then (a workflow switched off meanwhile '
+                  'is turned back on after it) and goes on by itself.', event=BUDGET_EVENT)
+        elif paused_before is None and not hard:    # a low-budget pause began
             left = f'{low_left} calls left' if low_left is not None else 'low'
             alert(budget, 'pauseTriedAt', 'keep-on', f'keep-on: the GitHub API budget of its token is low ({left}; '
                   f'GitHub resets it at {iso(paused)}). Every token of one GitHub user shares that budget, so '
