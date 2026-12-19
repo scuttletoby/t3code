@@ -14,8 +14,12 @@ consumer's `uses:` path never changes. It is built with git plumbing from one so
 its parent is the previous release commit, and it is pushed as the branch `branch` (ci-release) and
 the annotated tag <tagPrefix><N> (ci/vN) in ONE atomic push. Consumers pin `@<release sha> # ci/vN`.
 
-  python3 -I .github/scripts/fork-ci-release.py plan    --remote URL --source SHA [--require-check] [--repo OWNER/NAME]
-  python3 -I .github/scripts/fork-ci-release.py release --remote URL --source SHA [--require-check] [--repo OWNER/NAME]
+  python3 -I .github/scripts/fork-ci-release.py plan    --remote URL --source SHA|tip [--require-check] [--repo OWNER/NAME]
+  python3 -I .github/scripts/fork-ci-release.py release --remote URL --source SHA|tip [--require-check] [--repo OWNER/NAME]
+
+--source tip means the source branch's tip, read when the run starts (the output's source is that SHA): runs after
+a merge plan the tip, never the commit whose scan happened to start them, so scans that finish out of order, and a
+waiting run that a newer one replaced, never leave the newest release-file change unreleased.
   python3 -I .github/scripts/fork-ci-release.py verify-download --dir DIR --commit SHA [--git-dir DIR]
 
 plan says what a release would do and writes nothing. release does it. Both refuse (exit 1, the
@@ -25,12 +29,12 @@ reason on stderr and in $GITHUB_STEP_SUMMARY) on:
   - a release tree that would hold a symlink, a submodule, anything but a plain file, a missing
     path, or a workflow that starts on anything but workflow_call;
   - a source whose required check (requiredCheck, from a run of requiredWorkflow on the source
-    branch that one of requiredEvents started) is red in its newest run, or that has no such check at
-    all (--require-check);
+    branch that one of requiredEvents started) is red in its newest run, or that has no such check
+    although such a run finished (--require-check);
   - a push the remote refused (nothing is half-written: the push is atomic).
 They do nothing and exit 0 when --source is not on the source branch (its tip or an ancestor: a
 rebase dropped it), when the current release came from a newer source-branch commit, when the
-required check has not finished yet, and when the release tree is the same as the branch head's (a
+required check has not finished yet (or its run has not made it yet), and when the release tree is the same as the branch head's (a
 re-run, or a source that did not change fork-ci). The source branch may move on after --source was
 tested: the tested commit is released, never the newer tip. An existing tag is never moved or
 deleted: the push forces nothing, so the branch moves only fast-forward and a tag that exists is
@@ -42,7 +46,7 @@ the files of COMMIT: the consumer smoke test of fork-ci-release.yml.
 No dependencies but git and node (node runs fork-workflow-triggers.cjs). The work happens in a
 temporary repository: the caller's checkout is never touched. Credentials for the push come from
 git's own configuration (fork-ci-release.yml passes FORK_PUSH_TOKEN as GIT_CONFIG_* variables).
-Output (action, tag, sha, source, reason) goes to $GITHUB_OUTPUT when it is set.
+Output (action, tag, sha, source, reason; alert_open with --alert-title) goes to $GITHUB_OUTPUT when it is set.
 Tests: .github/scripts/fork-ci-release.test.py.
 """
 import argparse
@@ -60,6 +64,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 CONFIG = HERE.parent / "fork-ci-release.json"
 TRIGGERS = HERE / "fork-workflow-triggers.cjs"
 SHA = re.compile(r"^[0-9a-f]{40}$")
+TIP = "tip"  # --source tip: the source branch's tip when the run reads it
 PLAIN_FILE = {"100644", "100755"}
 
 
@@ -79,10 +84,13 @@ def load_config(path=CONFIG):
     cfg.setdefault("legacyTags", [])
     cfg.setdefault("requiredCheck", "")
     cfg.setdefault("requiredWorkflow", "")
-    cfg.setdefault("requiredEvents", list(DEFAULT_EVENTS))
-    if not isinstance(cfg["requiredEvents"], list) or not cfg["requiredEvents"] or not all(
-            isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) for e in cfg["requiredEvents"]):
-        raise Refuse(f"{path}: `requiredEvents` must be a non-empty list of GitHub event names")
+    # No default: which runs of requiredWorkflow are trusted is the config's to say, never a guess.
+    cfg.setdefault("requiredEvents", [])
+    if (cfg["requiredCheck"] or cfg["requiredEvents"]) and (
+            not isinstance(cfg["requiredEvents"], list) or not cfg["requiredEvents"] or not all(
+                isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) for e in cfg["requiredEvents"])):
+        raise Refuse(f"{path}: `requiredEvents` must be a non-empty list of GitHub event names (the events whose "
+                     "runs of requiredWorkflow count)")
     for p in cfg["paths"]:
         if p.startswith("/") or p.endswith("/") or ".." in p.split("/") or not p:
             raise Refuse(f"{path}: path {p!r} is not a plain path from the repository root")
@@ -233,17 +241,19 @@ def write_tree(repo, entries):
 # night and its reds become fix pull requests, it no longer holds a release back. A push to main is trusted: only
 # a merge (or the owner) can push there (ruleset "main: CI before merge"). Not trusted: pull_request runs (they test a
 # merge commit), any run on another branch, and events the config does not name.
-DEFAULT_EVENTS = ("schedule", "workflow_dispatch")
 
 
-def check_verdict(runs, name, suites):
+def check_verdict(runs, name, suites, waiting=False):
     """'success', 'pending', 'failure' or 'missing' from the check runs named NAME of a commit. Only GitHub Actions
     check runs whose check suite is in SUITES (see trusted_suites) count, and the newest of them (by id) decides: a
     re-run that went green releases, a newer red or unfinished run holds. No counted run at all is 'missing', which
-    refuses (a loud red run): the release starts only after the required run finished green, so a check it cannot
-    find is a wrong name or a wrong commit, never something to wait for."""
+    refuses (a loud red run): a check a finished trusted run did not make is a wrong name or a wrong commit.
+    WAITING (see scan_waiting): the commit's trusted run has not started or finished yet, so no check is 'pending'
+    (the tip of main a run planned may be newer than the scan that started it; its own scan starts the next run)."""
     mine = [r for r in runs if r.get("name") == name and (r.get("app") or {}).get("slug") == "github-actions"
             and (r.get("check_suite") or {}).get("id") in suites]
+    if not mine and waiting:
+        return "pending", f"its {name} run has not started or finished yet"
     if not mine:
         others = sum(1 for r in runs if r.get("name") == name)
         return "missing", (f"no {name} check from a trusted run on it"
@@ -257,11 +267,19 @@ def check_verdict(runs, name, suites):
     return "success", f"{name} passed (check run {newest.get('id')})"
 
 
-def trusted_suites(workflow_runs, workflow, branch, events=DEFAULT_EVENTS):
+def trusted_suites(workflow_runs, workflow, branch, events):
     """The check suite ids of the runs of WORKFLOW (its path) on BRANCH that one of EVENTS started."""
     return {r.get("check_suite_id") for r in workflow_runs
             if r.get("event") in events and r.get("path") == workflow and r.get("head_branch") == branch
             and r.get("check_suite_id") is not None}
+
+
+def scan_waiting(workflow_runs, workflow, branch, events):
+    """True when no run of WORKFLOW on BRANCH that one of EVENTS started has finished yet (none at all, or all still
+    queued or running)."""
+    mine = [r for r in workflow_runs
+            if r.get("event") in events and r.get("path") == workflow and r.get("head_branch") == branch]
+    return not any(r.get("status") == "completed" for r in mine)
 
 
 def gh_get(path):
@@ -284,6 +302,19 @@ def fetch_workflow_runs(repo_name, sha, workflow, branch):
     file, b = urllib.parse.quote(workflow.rsplit("/", 1)[-1], safe=""), urllib.parse.quote(branch, safe="")
     return gh_get(f"/repos/{repo_name}/actions/workflows/{file}/runs?head_sha={sha}&branch={b}&per_page=100").get(
         "workflow_runs", [])
+
+
+def alert_open(repo_name, title):
+    """Whether an open issue TITLE that GitHub Actions opened exists (fork-run-alert.sh's issue): a run that plans
+    nothing then runs the smoke test, whose result closes or updates it. One API call; an error answers True (the
+    smoke test runs, which only costs a minute)."""
+    try:
+        issues = gh_get(f"/repos/{repo_name}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100")
+    except (OSError, ValueError) as e:
+        print(f"::warning::could not read the open issues ({e}); the smoke test runs", file=sys.stderr)
+        return True
+    return any(i.get("title") == title and not i.get("pull_request")
+               and (i.get("user") or {}).get("login") == "github-actions[bot]" for i in issues)
 
 
 def repo_name_of(remote):
@@ -320,8 +351,8 @@ def released_source(repo, commit):
 def release(remote, source, cfg, write, required=None, before_push=None, log=print):
     """Plan (write=False) or make the release. Returns a dict (action, tag, sha, source, reason).
     required(source) -> (verdict, why) checks the source's CI; before_push() is a test hook."""
-    if not SHA.match(source or ""):
-        raise Refuse(f"--source must be a full commit SHA, not {source!r}")
+    if source != TIP and not SHA.match(source or ""):
+        raise Refuse(f"--source must be a full commit SHA or {TIP}, not {source!r}")
     with tempfile.TemporaryDirectory(prefix="fork-ci-release-") as work:
         repo = pathlib.Path(work)
         git(repo, "init", "-q", "--bare")
@@ -330,6 +361,9 @@ def release(remote, source, cfg, write, required=None, before_push=None, log=pri
         tip = refs.get(f"refs/heads/{cfg['sourceBranch']}")
         if not tip:
             raise Skip(f"the source branch {cfg['sourceBranch']} does not exist: nothing to release")
+        if source == TIP:
+            source = tip
+            log(f"source: the tip of {cfg['sourceBranch']}, {tip}")
         if required:
             verdict, why = required(source)
             if verdict == "pending":
@@ -452,10 +486,11 @@ def main(argv=None):
     for name in ("plan", "release"):
         s = sub.add_parser(name)
         s.add_argument("--remote", required=True, help="the repository's git URL")
-        s.add_argument("--source", required=True, help="the source-branch commit to release (full SHA)")
+        s.add_argument("--source", required=True, help="the source-branch commit to release (full SHA), or tip")
         s.add_argument("--require-check", action="store_true", help="needs the config's requiredCheck green on it")
         s.add_argument("--repo", help="OWNER/NAME for the check API (default: from --remote)")
         s.add_argument("--config", default=str(CONFIG))
+        s.add_argument("--alert-title", help="also output alert_open: whether this alert issue is open (needs --repo)")
     v = sub.add_parser("verify-download")
     v.add_argument("--dir", required=True)
     v.add_argument("--commit", required=True)
@@ -479,9 +514,11 @@ def main(argv=None):
                 raise Refuse(f"cannot tell OWNER/NAME from {a.remote}; pass --repo")
             check, wf, branch = cfg["requiredCheck"], cfg["requiredWorkflow"], cfg["sourceBranch"]
             events = tuple(cfg["requiredEvents"])
-            required = lambda sha: check_verdict(  # noqa: E731
-                fetch_check_runs(name, sha, check), check,
-                trusted_suites(fetch_workflow_runs(name, sha, wf, branch), wf, branch, events))
+            def required(sha):
+                wf_runs = fetch_workflow_runs(name, sha, wf, branch)
+                return check_verdict(fetch_check_runs(name, sha, check), check,
+                                     trusted_suites(wf_runs, wf, branch, events),
+                                     waiting=scan_waiting(wf_runs, wf, branch, events))
         result = release(a.remote, a.source, cfg, write=a.cmd == "release", required=required)
     except Skip as e:
         result = {"action": "none", "tag": "", "sha": "", "source": a.source, "parent": "", "reason": str(e)}
@@ -489,6 +526,9 @@ def main(argv=None):
         print(f"::error::fork-ci release: {e}", file=sys.stderr)
         emit({"action": "refused", "tag": "", "sha": "", "source": a.source, "parent": "", "reason": str(e)})
         return 1
+    if a.alert_title:
+        name = a.repo or repo_name_of(a.remote)
+        result["alert_open"] = "true" if not name or alert_open(name, a.alert_title) else "false"
     print(f"{result['action']}: {result['reason']}")
     emit(result)
     return 0

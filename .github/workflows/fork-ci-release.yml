@@ -4,14 +4,16 @@ name: Fork CI release
 # workflows consumers call and LICENSE, never upstream's tree (.github/scripts/fork-ci-release.py says
 # why and how; fork-ci/README.md says how to pin; .github/fork-ci-release.json lists the files).
 # It follows main (owner 12-19: releases follow main on the light checks by day, the full suite runs at night): every
-# push to main runs Fork secret scan (fork-secret-scan.yml), and its green run starts this one (`workflow_run`) for
-# exactly the commit it scanned. By hand it releases `source` (main's tip when empty). It releases only a commit on
+# push to main runs Fork secret scan (fork-secret-scan.yml), and its finished run starts this one (`workflow_run`),
+# which plans main's tip as it is then, not the commit that scan checked: scans finish out of order, and GitHub keeps
+# one waiting run per group, so only the tip is sure to be planned last. A tip whose scan has not finished plans
+# `none`; that scan's own run plans it again. By hand it releases `source` (main's tip when empty). It releases only a commit on
 # main, only once that commit's push secret scan is green (.github/fork-ci-release.json requiredCheck), only when no
 # newer main commit is released already, and only when the release files changed, so most merges plan `none` and
 # stop there. Fork tests daily no longer gates it: its reds open the daily issue and become fix pull requests; the
 # kits' own install self-check and rollback (fork-kit/gardener fork-align kits) and the smoke test below stay the
-# floor. A burst of merges queues one run (GitHub cancels the older waiting one; the newer covers it, its plan
-# compares the release files from the released source). A refusal is a red run and opens an issue (alert):
+# floor. A burst of merges queues one run (GitHub cancels the older waiting one; the newer covers it: it plans the
+# tip, comparing the release files from the released source). A refusal is a red run and opens an issue (alert):
 # - plan: no token, writes nothing. Says release or none (and why), or refuses a half state.
 # - guard, release: only when the plan says release. FORK_PUSH_TOKEN from the Environment fork-push
 #   (GITHUB_TOKEN may not push commits that hold a workflow file), guarded exactly as fork-follow.yml
@@ -20,14 +22,19 @@ name: Fork CI release
 #   ci-release, whose head is the newest release commit, runs it, and checks that the runner unpacked
 #   exactly that commit's files. ci/v1 (a main commit) failed exactly here for every consumer.
 #   Dispatch with smoke-only to test the current release without releasing.
-# - alert: one issue for a red run (fork-run-alert.sh), closed by the next good run.
+# - alert: one issue for a red run (fork-run-alert.sh), closed by the next good run that ran the smoke test. While
+#   that issue is open, a run that plans `none` runs the smoke test too, so the issue closes once the current
+#   release works for a consumer (not merely because nothing changed), and a release whose smoke test was cut off
+#   half-way is tested by the next merge.
 # The smoke `uses:` names this repository literally: a `uses:` ref cannot be an expression.
 # Tests: .github/scripts/fork-ci-release.test.py.
 
 on:
-  # Only a completed push run of Fork secret scan on main counts (the plan job's if: checks the event, branch,
-  # repository and result; fork-contracts.test.py pr-guard allows only `workflows` and `types` here); the run's head
-  # commit is the source. A workflow_run run uses this file from the default branch, never the pushed one.
+  # Only a finished push run of Fork secret scan (its file) on main of this repository counts (the plan job's if:
+  # checks the event, file, branch and repository; fork-contracts.test.py pr-guard allows only `workflows` and
+  # `types` here). Any result: a red or cancelled scan's run may have replaced a waiting green one in the concurrency
+  # group, so it plans too (the tip's own check decides). A workflow_run run uses this file from the default branch,
+  # never the pushed one.
   workflow_run:
     workflows: [Fork secret scan]
     types: [completed]
@@ -52,20 +59,22 @@ concurrency:
 env:
   # Must match `environment:` of the release job (an expression there cannot read env).
   FORK_PUSH_ENVIRONMENT: fork-push
+  # fork-run-alert.sh's issue; the plan says whether it is open.
+  ALERT_TITLE: Fork CI release failed
   # The only branch the Environment may deploy to (fork-follow-guard.sh checks it).
   SERIES_BRANCH: main
-  # The commit to release: the one the secret scan run checked, or the input; the script checks it is on main.
-  SOURCE: ${{ inputs.source || github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   plan:
     name: Plan
-    # A workflow_run: only a green push run of this repository's main (a run of a pull request, of another branch or
-    # of a fork never releases; a red scan releases nothing, the next green push does).
+    # A workflow_run: only a push run of the scan file on this repository's main (a run of a pull request, of another
+    # branch, of a fork or of another workflow that took the name never plans). It plans main's tip, and the tip's
+    # own scan check decides (red refuses, unfinished plans none).
     if: >-
       github.repository_id == '1455037189' && !inputs.smoke-only &&
       (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.path == '.github/workflows/fork-secret-scan.yml' &&
+      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -73,8 +82,13 @@ jobs:
       actions: read
       contents: read
       checks: read
+      issues: read
     outputs:
       action: ${{ steps.plan.outputs.action }}
+      # Whether the alert issue is open: a plan of `none` then runs the smoke test and the alert.
+      alert_open: ${{ steps.plan.outputs.alert_open }}
+      # The SHA the plan resolved (main's tip for `tip`): the release job releases exactly that one.
+      source: ${{ steps.plan.outputs.source }}
     steps:
       - name: Checkout
         shell: bash
@@ -140,9 +154,12 @@ jobs:
         name: Plan the release (writes nothing)
         env:
           GH_TOKEN: ${{ github.token }}
+          # The input by hand; otherwise main's tip when the plan reads it (the script checks a SHA is on main).
+          SOURCE: ${{ inputs.source || 'tip' }}
         run: >-
           python3 -I .github/scripts/fork-ci-release.py plan --require-check
           --remote "https://github.com/$GITHUB_REPOSITORY.git" --repo "$GITHUB_REPOSITORY" --source "$SOURCE"
+          --alert-title "$ALERT_TITLE"
 
   # No Environment here, so the FORK_PUSH_TOKEN secret seen here can only be a repository or
   # organisation secret. Only whether it is empty reaches the step, never the value.
@@ -330,6 +347,8 @@ jobs:
         env:
           FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+          # Exactly the commit the plan resolved, never the tip again: main may have moved since.
+          SOURCE: ${{ needs.plan.outputs.source }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898583+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
@@ -346,12 +365,14 @@ jobs:
   smoke:
     name: Consumer smoke test
     needs: [plan, guard, release]
-    # After a merge (workflow_run) only when it released: a merge that changed no release file has nothing new to
-    # download. By hand (smoke-only too) always.
+    # After a merge (workflow_run) when it released, or when it planned `none` while the alert issue is open (the
+    # current release must pass before the issue closes): otherwise a merge that changed no release file has nothing
+    # new to download. By hand (smoke-only too) always.
     if: >-
       github.repository_id == '1455037189' &&
       !cancelled() &&
-      (github.event_name != 'workflow_run' || needs.release.result == 'success') &&
+      (github.event_name != 'workflow_run' || needs.release.result == 'success' ||
+      (needs.plan.outputs.action == 'none' && needs.plan.outputs.alert_open == 'true')) &&
       contains(fromJSON('["success", "skipped"]'), needs.plan.result) &&
       contains(fromJSON('["success", "skipped"]'), needs.guard.result) &&
       contains(fromJSON('["success", "skipped"]'), needs.release.result)
@@ -453,11 +474,12 @@ jobs:
   alert:
     name: Release alert
     needs: [plan, guard, release, smoke]
-    # After a merge (workflow_run) only when a job failed or was cancelled (opens or updates the issue) or a release
-    # was made (closes it): a merge with nothing to release says nothing. A skipped plan (a red scan) is no failure.
+    # After a merge (workflow_run) only when a job failed or was cancelled (opens or updates the issue) or the smoke
+    # test ran (closes it, after a release or with the issue open): a merge with nothing to release and no open issue
+    # says nothing. A skipped plan (another branch's or a pull request's scan) is no failure.
     if: >-
       github.repository_id == '1455037189' && always() && github.ref == 'refs/heads/main' &&
-      (github.event_name != 'workflow_run' || needs.release.result == 'success' ||
+      (github.event_name != 'workflow_run' || needs.smoke.result == 'success' ||
       contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -484,5 +506,5 @@ jobs:
           RESULT: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: >-
-          bash .github/scripts/fork-run-alert.sh --title "Fork CI release failed" --result "$RESULT"
+          bash .github/scripts/fork-run-alert.sh --title "$ALERT_TITLE" --result "$RESULT"
           --message "Fork CI release refused or failed (see the run): fork-ci consumers stay on the previous release until it is fixed."
