@@ -125,6 +125,7 @@ class Load(unittest.TestCase):
             # a public repo is one exact owner/name: never a glob or a ref name, and an old knownRefs is not read
             'leakGuard': [{'publicRepos': ['refs/heads/*']}, {'publicRepos': ['o/*']}, {'publicRepos': ['*']},
                           {'publicRepos': ['o/up\n']}, {'publicRepos': 'o/up'}, {'knownRefs': ['refs/remotes/*']}],
+            'ruleGuard': [{'sharedUnits': ['ci slice']}, {'sharedUnits': 'ci.slice'}, {'sharedUnits': [1]}],
         }
         for hook, sections in bad.items():
             for s in sections:
