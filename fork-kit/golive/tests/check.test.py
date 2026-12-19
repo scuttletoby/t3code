@@ -221,6 +221,21 @@ class ForkFeatures(CheckBase):
                 self.assertEqual(detail['fork features'], said)
 
 
+class UpdatesThroughTheKit(CheckBase):
+    def test_automatic_updates_refuse_until_update_command_names_the_kit(self):
+        # #1656: on a golive-managed home every update is a switch: T3 hands it to updateCommand, the kit's
+        # bin/t3-golive-update; automatic updates that would install past the kit refuse
+        self.m.standard()
+        self.m.set_report(fx.report(fork={'settings': {'automaticUpdates': True}}))
+        code, result, _ = self.check_json()
+        self.assertEqual(code, 1)
+        self.assertIn('automatic updates are on and updateCommand is not set',
+                      self.failed(result)['updates through the kit'])
+        self.m.write('home/userdata/settings.json', json.dumps({'updateCommand': check.UPDATE_COMMAND}))
+        code, result, err = self.check_json()
+        self.assertEqual((code, result['ok']), (0, True), (err, self.failed(result)))
+
+
 class NothingToDoNeverHidesARefusal(CheckBase):
     """"Nothing to do" (exit 0) only when no check failed: a half switch, a half restore, a stopped service, a
     dead server or a run to settle always refuse, and the refusal names what was found."""

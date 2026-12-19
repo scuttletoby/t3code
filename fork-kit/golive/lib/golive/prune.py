@@ -68,11 +68,14 @@ def known_good(folder, manifest, runs):
 
 
 def live_from(runs):
-    """The copy of the newest switch whose verify passed: the copy the live server was last switched from."""
+    """The copy of the newest switch whose verify passed: the copy the live server was last switched from. A switch
+    that found its target already live (switch._adopt) stopped nothing and took no copy: the one before it counts."""
     for r in reversed(runs):
         if r['command'] == 'switch' and any((s['step'], s['phase']) == ('verify', 'done') for s in r['steps']):
-            return next(((s['data'] or {}).get('copy') for s in r['steps']
+            copy = next(((s['data'] or {}).get('copy') for s in r['steps']
                          if (s['step'], s['phase']) == ('stopping', 'started')), None)
+            if copy is not None or not any((s['data'] or {}).get('adopted') for s in r['steps']):
+                return copy
     return None
 
 
