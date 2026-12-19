@@ -8,7 +8,7 @@ import json, os, re, sys, tempfile, time, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
 sys.dont_write_bytecode = True
-from caretaker import apply, cli, docs, rules, snapshot  # noqa: E402
+from caretaker import apply, cli, docs, report, rules, snapshot  # noqa: E402
 from caretaker.gh import GhError  # noqa: E402
 
 NOW = 1_800_000_000.0
@@ -209,7 +209,8 @@ class World:
             self.writes.append(('edit', path))
             return {}
         if method == 'GET' and '/comments' in path:
-            return [c for c in self.comments.values() if path.startswith(c['issue'])]
+            return [dict(c, html_url=f'https://github.com/o/r/pull/{c["id"]}') for c in self.comments.values()
+                    if path.startswith(c['issue'])]
         raise AssertionError(f'unexpected {method} {path}')
 
 
@@ -273,6 +274,18 @@ class Rules(unittest.TestCase):
         a, f, _ = rules.plan_prs(day, prs, Nobody(), seen, {}, NOW)
         self.assertEqual([(x['kind'], x['pr']) for x in a], [('green', 6), ('idle', 7)])
         self.assertEqual([(x['kind'], x['ref']) for x in f if not x['handled']], [('pr.owner', '#10')])
+        # parked on purpose (red by design, waiting for upstream): no writer of any kind, listed with its reason
+        # (a title that only mentions parking is not parked)
+        pk = [view(pr(40, checks='FAILURE', title='Desktop updates (parked for upstream #17588)')),
+              view(pr(41, mergeable='CONFLICTING', labels=['parked'])), view(pr(42, title='Un-parked: go')),
+              view(pr(43, title='Caretaker: parked PRs get none; show parked PRs')),
+              view(pr(44, checks='FAILURE', title='[parked] waits for the new API'))]
+        sk = {f'{k}:{n}:{pk[i]["head"][:12]}': NOW - 3600 for i, (k, n) in enumerate(
+            [('red', 40), ('conflict', 41), ('green', 42), ('green', 43), ('red', 44)])}
+        pa, pf, _ = rules.plan_prs(dict(day, parkedLabels=['parked']), pk, Nobody(), sk, {}, NOW)
+        self.assertEqual([x['pr'] for x in pa], [42, 43])
+        text = report.render('r', 'write', pf, [], [], NOW, 5)[0]
+        self.assertIn('**Parked (3)**: #40 (parked for upstream #17588); #41 (label parked); #44 (parked)', text)
         self.assertEqual(rules.plan_prs(rcfg(), prs[:2], Nobody(), seen, {}, NOW)[0], [], 'report mode: idleHours')
 
     def test_ci_cause_rerun_once_then_the_bypass_writer(self):
@@ -512,6 +525,58 @@ class Cycle(unittest.TestCase):
         self.assertNotIn(('close', 3), self.w.writes)
         self.assertEqual(s['repos']['r']['errors'], [])
 
+    def test_red_writer_once_per_head_and_failing_check_and_none_when_its_cause_is_told(self):
+        w = self.w
+        w.prs[30] = pr(30, checks='FAILURE')
+        head = w.prs[30]['headRefOid']
+        w.runs[601] = {'id': 601, 'name': 'Lint', 'workflow_id': 1, 'status': 'completed', 'conclusion': 'failure',
+                       'attempt': 1, 'head': head, 'jobs': []}
+        lint = f'care-r-red-30-{head[:7]}-' + apply.digest('Lint')[:6]
+        self.cycle(NOW)
+        self.cycle(NOW + 3600)                             # quiet past the grace: one writer for (#30, head, Lint)
+        self.cycle(NOW + 3700)                             # runs again: no second one
+        self.assertEqual([i for i in self.added if '-red-' in i], [lint])
+        with open(os.path.join(self.tmp, 'items', lint + '.json')) as f:
+            brief = json.load(f)['brief']
+        with open(brief) as f:
+            self.assertIn(rules.red_mark(head, ['Lint']), f.read())
+        # the writer told the cause in a comment; the state is lost: that comment, not a second writer
+        # (a mark with a typo is skipped, not a crash; a mark by someone without write access does not count)
+        w.comments[88] = {'id': 88, 'issue': 'repos/o/r/issues/30/comments', 'author_association': 'OWNER',
+                          'body': f'<!-- caretaker-red head={head} checks=[[1]] -->'}
+        w.comments[90] = {'id': 90, 'issue': 'repos/o/r/issues/30/comments', 'author_association': 'OWNER',
+                          'body': 'stale base, not this PR\n' + rules.red_mark(head, ['Lint'])}
+        self.assertIsNone(rules.red_told([{'body': rules.red_mark(head, ['Lint']), 'association': 'NONE'}], head,
+                                         ['Lint']))
+        os.remove(os.path.join(self.tmp, 'state.json'))
+        self.cycle(NOW + 3800)
+        self.cycle(NOW + 7400)
+        self.cycle(NOW + 7500)
+        self.assertEqual([i for i in self.added if '-red-' in i], [lint])
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('its cause is in a PR comment at this head', f.read())
+        # a check that newly fails at the same head: one more writer, for it
+        w.runs[602] = dict(w.runs[601], id=602, name='Tests', workflow_id=2)
+        self.cycle(NOW + 7600)
+        self.cycle(NOW + 7700)
+        self.assertEqual([i for i in self.added if '-red-' in i], [lint, f'care-r-red-30-{head[:7]}-' + apply.digest('Lint\nTests')[:6]])
+        # an entry from before checks were kept (or with unreadable checks) covers every check at its head
+        self.assertTrue(rules.covered({'id': 'w', 'at': NOW}, ['Tests']))
+        self.assertFalse(rules.covered({'id': 'w', 'at': NOW, 'checks': ['Lint']}, ['Lint', 'Tests']))
+        # a check still running when the PR turns red: the writer waits for it, then one writer for all of them
+        w.prs[31] = pr(31, checks='FAILURE')
+        h31 = w.prs[31]['headRefOid']
+        w.runs[611] = dict(w.runs[601], id=611, head=h31)
+        w.runs[612] = dict(w.runs[611], id=612, name='Build', workflow_id=2, status='in_progress', conclusion=None)
+        self.cycle(NOW + 8000)
+        self.cycle(NOW + 11700)
+        self.assertEqual([i for i in self.added if '-red-31-' in i], [])
+        w.runs[612].update(status='completed', conclusion='failure')
+        self.cycle(NOW + 11800)
+        self.cycle(NOW + 11900)
+        self.assertEqual([i for i in self.added if '-red-31-' in i],
+                         [f'care-r-red-31-{h31[:7]}-' + apply.digest('Build\nLint')[:6]])
+
     def test_red_before_tests_reruns_once_then_bypass_writer_and_names_the_runner(self):
         w = self.w
         self.cfg['repos'][0]['stuck']['infra'] = 'rerun'
@@ -717,6 +782,28 @@ class Cycle(unittest.TestCase):
         self.cycle(NOW + 360 + 15600, work=work)
         self.assertEqual(len(told), 4)
         self.assertIn(':607:0', told[3][1])
+        # a hand-edited or old state entry is read without a crash and without a second message
+        sp = os.path.join(self.tmp, 'state.json')
+        with open(sp) as f:
+            st = json.load(f)
+        st['repos']['r']['mainRed']['streaks']['daily.yml'].update(facts='x', jobs=5, finding='junk')
+        with open(sp, 'w') as f:
+            json.dump(st, f)
+        s = self.cycle(NOW + 360 + 15700, work=work)
+        self.assertEqual((len(told), s['repos']['r']['errors']), (4, []))
+        # its failed run is being run again: unknown, not green; the line stays until a run says green
+        w.runs[607].update(status='in_progress', conclusion=None, attempt=2)
+        self.cycle(NOW + 360 + 15800, work=work)
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('**Fix first (1)**', f.read())
+        # T3 refuses the reminder: in the report on every run, and that message is not asked again
+        w.runs[607].update(status='completed', conclusion='failure')
+        refused = []
+        t3.notify = lambda thread, rid, text: refused.append(rid) or {'state': 'refused', 'code': 'gone'}
+        for t in (NOW + 360 + 15600 + 7300, NOW + 360 + 15600 + 7600):
+            s = self.cycle(t, work=work)
+            self.assertIn('main red: T3 refused the message (gone)', s['repos']['r']['errors'])
+        self.assertEqual(len(refused), 1)
         cfg = dict(rcfg(), mainRed={'workflows': ['../x']})
         path = os.path.join(self.tmp, 'cfg.json')
         with open(path, 'w') as f:

@@ -23,7 +23,11 @@ def verdict(runs):
     skipped runs and runs of pull requests say nothing; complete: a green run older than the streak was seen."""
     reds = []
     for r in runs:
-        if r.get('status') != 'completed' or str(r.get('event') or '').startswith('pull_request'):
+        if str(r.get('event') or '').startswith('pull_request'):
+            continue
+        if r.get('status') != 'completed':
+            if not reds and int(r.get('attempt') or 1) > 1:
+                return None, [], False          # the newest run is being run again: unknown, not green
             continue
         if r.get('conclusion') in GREEN:
             return ('red' if reds else 'green'), reds, True
@@ -38,13 +42,34 @@ def request_id(name, workflow, streak, n):
 
 
 def _entry(e):
-    """A streak as the state file holds it, or None (old or hand-edited state)."""
+    """A streak as the state file holds it, or None (old or hand-edited state). Only plain facts are kept; the
+    report line is made from them each run, so no saved shape can break the report."""
     if not isinstance(e, dict) or not isinstance(e.get('id'), int) or not isinstance(e.get('at'), (int, float)):
         return None
     e['sent'] = [x for x in e.get('sent') or [] if isinstance(x, str)][-SENT_KEEP:]
-    if not isinstance(e.get('jobs'), dict):
+    j = e.get('jobs')
+    if not isinstance(j, dict) or not isinstance(j.get('lines'), list) or not all(
+            isinstance(x, str) for x in j['lines']):
         e['jobs'] = {}
+    f = e.get('facts')
+    if not isinstance(f, dict) or not all(isinstance(f.get(k), str) for k in ('count', 'since', 'head', 'newest')):
+        e['facts'] = None
+    e.pop('finding', None)
     return e
+
+
+def _finding(branch, wf, e, label):
+    """The report line of a streak, from its kept facts (None when it has none yet)."""
+    f = e.get('facts')
+    if not f:
+        return None
+    lines = e['jobs'].get('lines') if e['jobs'].get('run') == f['newest'] else None
+    failed = '; '.join(lines[:6]) if lines else 'see the run'
+    nxt = 'fix it before anything else' + (f': one PR labelled {label}, which merges first' if label else '')
+    x = rules.finding('main.red', f'{branch} {wf}', f'{f["count"]} run(s) red in a row since {f["since"] or "?"} '
+                      f'({f["head"][:8]}), newest run {f["newest"]}; failed: {failed}', nxt)
+    x['top'] = True
+    return x, failed, nxt
 
 
 def failed_lines(jobs):
@@ -75,16 +100,17 @@ def check(gh, r, branch, rs, now, write, notify, errors):
             runs = snapshot.branch_runs(gh, repo, wf, branch, etags, PAGE)
         except GhError as e:
             errors.append(f'main runs of {wf} ({e})')
-            e_ = _entry(streaks.get(wf))
-            if e_:                                  # unknown now: the red line stays until a run says green
-                findings.append(e_.get('finding'))
-            continue
-        state, reds, complete = verdict(runs)
+            runs = None
+        state, reds, complete = verdict(runs) if runs is not None else (None, [], False)
         if state != 'red':
             if state == 'green':
                 streaks.pop(wf, None)
-            elif _entry(streaks.get(wf)):
-                findings.append(streaks[wf].get('finding'))
+                continue
+            e_ = _entry(streaks.get(wf))            # unknown now: the red line stays until a run says green
+            if e_ is None:
+                streaks.pop(wf, None)
+            elif _finding(branch, wf, e_, mr.get('fixLabel')):
+                findings.append(_finding(branch, wf, e_, mr.get('fixLabel'))[0])
             continue
         old = _entry(streaks.get(wf))
         sid = reds[-1]['id'] if complete or not old else old['id']
@@ -92,21 +118,18 @@ def check(gh, r, branch, rs, now, write, notify, errors):
             old = {'id': sid, 'at': now, 'sent': [], 'jobs': {}}
         streaks[wf] = old
         newest = reds[0]
-        if old['jobs'].get('run') != newest['id']:
+        nk = f'{newest["id"]}:{newest.get("attempt") or 1}'     # a run's newest attempt: its own failed steps
+        if old['jobs'].get('key') != nk:
             try:
-                old['jobs'] = {'run': newest['id'], 'lines': failed_lines(snapshot.run_jobs(gh, repo, newest['id']))}
+                old['jobs'] = {'key': nk, 'run': str(newest['id']),
+                               'lines': failed_lines(snapshot.run_jobs(gh, repo, newest['id']))}
             except GhError as e:
                 errors.append(f'jobs of main run {newest["id"]} ({e})')
-        lines = (old['jobs'].get('lines') or []) if old['jobs'].get('run') == newest['id'] else []
         since = reds[-1].get('created') or ''
         count = f'{len(reds)}{"" if complete else "+"}'
-        failed = '; '.join(lines[:6]) if lines else 'see the run'
-        label = mr.get('fixLabel')
-        nxt = 'fix it before anything else' + (f': one PR labelled {label}, which merges first' if label else '')
-        f = rules.finding('main.red', f'{branch} {wf}', f'{count} run(s) red in a row since {since or "?"} '
-                          f'({(reds[-1].get("head") or "")[:8]}), newest run {newest["id"]}; failed: {failed}', nxt)
-        f['top'] = True
-        old['finding'] = f
+        old['facts'] = {'count': count, 'since': since, 'head': str(reds[-1].get('head') or ''),
+                        'newest': str(newest['id'])}
+        f, failed, nxt = _finding(branch, wf, old, mr.get('fixLabel'))
         findings.append(f)
         thread = mr.get('threadId')
         if not write or not thread:
@@ -119,7 +142,8 @@ def check(gh, r, branch, rs, now, write, notify, errors):
                 errors.append(f'main red: T3 refused the message ({old.get("refusedCode")})')
             continue
         if notify is None:
-            errors.append('main red: no T3 "server" in the config, nobody was told')
+            errors.append('main red: no T3 client (no "server" in the config, or it could not be made); '
+                          'nobody was told')
             continue
         text = (f'caretaker: {branch} of {repo} is red. Workflow {wf}: {count} run(s) red in a row since '
                 f'{since or "?"}; newest https://github.com/{repo}/actions/runs/{newest["id"]}. Failed: {failed}. '
@@ -139,4 +163,4 @@ def check(gh, r, branch, rs, now, write, notify, errors):
         streaks.pop(wf)
     for wf in [w for w in etags if w not in mr['workflows']]:
         etags.pop(wf)
-    return [f for f in findings if isinstance(f, dict)]
+    return findings

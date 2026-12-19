@@ -54,6 +54,22 @@ touched. A local copy is in `<stateDir>/report-NAME.md`. Listed:
   name;
 - what could not be read this run, and runs held by the bulk guard.
 
+**One red writer per (PR, head, failing checks).** A red PR's failing checks are the names of its failed runs at
+the head (read with the CI runs, ETag: free when unchanged). A red writer starts once for a PR, its head and those
+checks; only a new head or a check that newly fails at the same head starts another. Its brief asks it, when it
+stops without a push, to end its PR comment with a `<!-- caretaker-red head=... checks=[...] -->` line; before
+queueing, the caretaker reads the PR's comments since the head commit, and a line that covers this head and these
+checks means the cause is told: no writer, and the report links that comment. Only a line by someone with write
+access (OWNER, MEMBER or COLLABORATOR) counts, and only one whose checks are a list of names; any other is skipped.
+Comments are read in write mode only. A red writer waits until every run at the head has finished, so a slow check
+that fails later is in the first writer's checks, not a reason for a second writer; a run that has not finished
+after `writerHours` since the last push shows up in the report as needing a look.
+
+**Parked PRs.** A PR with a label in `parkedLabels` (default `["parked"]`) or a parked reason in its title
+("(parked for upstream #123)", "[parked]" or a title that starts with "parked:") is red or idle on purpose: no
+writer of any kind, no CI reads, and the report lists it under **Parked** with the reason (the label, or the title's
+words up to the closing bracket). A title that only mentions parking ("Show parked PRs") is not parked.
+
 **Red main (`mainRed`, opt-in per repository).** The newest finished run of each listed workflow on the default
 branch is read every run (with the ETag of the last answer: unchanged is a free 304). When it failed, timed out or
 could not start, a **Fix first** line goes above everything else in the report: how many runs in a row are red,
@@ -102,6 +118,10 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
   from now (no writer at once); `--dry-run` and `mode: "shadow"` write nothing and keep the plan in
   `<stateDir>/plan.json`; the first run in a new mode reads everything again (full scan, boards, files), so the
   switch from shadow to write does at once what the shadow run planned.
+- _Red writers:_ the queued entry keeps the checks it covers. An entry from before checks were kept, or queued
+  while they could not be read, covers every check at its head (unknown never starts a second writer). Lost state:
+  the writer's id carries the head and the checks, so the slot filler's add is the same item, and a told cause is
+  found again in the PR's comments.
 - _Red main:_ the message's request id is made from the streak (the repository's short name, the workflow, the
   oldest red run back to the last green one, and the reminder number), so a run again or a run that stopped after
   the message and before the state is saved sends the same message, which T3 sends once; T3 down or refusing: in
@@ -220,6 +240,7 @@ details stay in the local `prune-plan.json`.
       "deleteMergedBranches": true,
       "cancelFinishedQueueItems": false,
       "skipLabels": ["hold"],
+      "parkedLabels": ["parked"],
       "protectedBranches": [],
       "ownerLabel": "status:needs-owner-decision",
       "stuck": {
