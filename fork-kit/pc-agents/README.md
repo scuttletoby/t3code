@@ -424,7 +424,8 @@ tailnet, so the kit runs the reporter itself. In the machine file's `pc-agents` 
 
 `hostKey` is the caretaker's ssh host key, as its known_hosts line has it after the host. `globs`, `pins` and
 `pinNames` are `caretaker report`'s (absolute or `~/`, the agent's home). `gid` (optional, default 1199) is the
-reporter's group.
+reporter's group. `from` (optional) lists the addresses the caretaker sees this machine's reports come from (its
+tailnet address): the printed pin line then has `from="..."`, so a copied key is no use from anywhere else.
 
 **Order:** first install and set up a kit release that knows `caretakerReport`, then add it to the machine file and
 run `pc-agents setup` straight away. The walls check every two minutes fails closed and stops T3: an older kit
@@ -433,8 +434,8 @@ refuses the unknown key, and a new kit fails the `report`, file and `units` wall
 Setup then:
 
 - makes the group `pc-agents-report` with that gid (refused, nothing changed, when another group has that gid or the
-  group has members) and the key `/etc/pc-agents/report/key` (root's, mode 0600; an older kit's 0640 for the group is
-  closed on the next setup);
+  group has members) and the key `/etc/pc-agents/report/key` (root's, mode 0600). An older kit's key (0640 for the
+  group, read by an ssh of the agent's uid, so maybe copied from a core dump) is replaced by a new one: replace its pin;
 - copies the caretaker into the release folder and writes `pc-agents-report.service` (oneshot, as root with only
   `CAP_SETUID CAP_SETGID`, the caretaker's host alone, the agent's home read-only, everything on its command line from
   the machine file, never from the agent's own `~/.config/caretaker/report.json`) and `.timer` (every minute);
