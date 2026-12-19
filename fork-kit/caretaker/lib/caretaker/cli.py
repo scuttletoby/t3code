@@ -12,12 +12,14 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
   caretaker pins GLOB... [--names GLOB...]      the pinned text here: each file a GLOB matches, each path a --names
                                                 GLOB matches; fails if any glob matches nothing (for a
                                                 "command" pin source on another machine)
-  caretaker report [--ssh 'SSH COMMAND' GLOB... [--pins GLOB]... [--pin-names GLOB]...]
+  caretaker report [--ssh 'SSH COMMAND' GLOB... [--pins GLOB]... [--pin-names GLOB]... [--gather-as USER:GROUP]]
                                                 send that list (and with --pins/--pin-names what `caretaker pins`
                                                 prints for them) to the caretaker's machine (an agent machine's
                                                 reporter; the ssh key there is pinned to `caretaker receive NAME`);
                                                 no arguments: "ssh", "globs", "pins" and "pinNames" from
-                                                ~/.config/caretaker/report.json
+                                                ~/.config/caretaker/report.json; --gather-as (root only): read
+                                                the list and pins as USER with GROUP alone, send them as root (the
+                                                pc-agents kit's reporter: the key never in USER's processes)
   caretaker receive NAME [--config FILE]        store the list or pins arriving on stdin for "report" source NAME
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
@@ -524,6 +526,34 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
     return summary
 
 
+CARETAKER_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin',
+                             'caretaker')
+
+
+def gather_ids(who):
+    """(uid, gid) of USER:GROUP for --gather-as; KeyError or ValueError when either is unknown."""
+    import grp, pwd
+    user, group = who.split(':')
+    return pwd.getpwnam(user).pw_uid, grp.getgrnam(group).gr_gid
+
+
+def gathered(ids, args):
+    """What `caretaker ARGS` prints, run as ids (uid, gid) with no other group: root's reporter reads the agent's
+    checkouts only through a process of that user (git there never runs as root), and keeps the key and the ssh
+    client in its own (the user can neither signal nor read them). OSError when it fails or prints more than a
+    report may hold; its error goes to this one's stderr."""
+    p = subprocess.Popen([sys.executable, '-I', '-B', CARETAKER_BIN, *args], stdout=subprocess.PIPE, cwd='/',
+                         user=ids[0], group=ids[1], extra_groups=[])
+    with p:
+        out = p.stdout.read(prune.MAX_REPORT + 1)
+        if len(out) > prune.MAX_REPORT:
+            p.kill()
+            raise OSError(f'caretaker {args[0]} printed more than {prune.MAX_REPORT} bytes')
+    if p.returncode:
+        raise OSError(f'caretaker {args[0]} as uid {ids[0]} failed (exit {p.returncode})')
+    return out.decode('utf-8', 'replace')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='caretaker')
     ap.add_argument('command', choices=('run', 'status', 'prune', 'worktrees', 'pins', 'report', 'receive'))
@@ -539,6 +569,8 @@ def main(argv=None):
     ap.add_argument('--pins', action='append', default=[], metavar='GLOB', help='report: pin file globs to send too')
     ap.add_argument('--pin-names', action='append', default=[], metavar='GLOB',
                     help='report: globs whose matching paths are pins, sent too')
+    ap.add_argument('--gather-as', metavar='USER:GROUP',
+                    help='report (root): read the list and pins as USER with GROUP alone, send them as root')
     a = ap.parse_intermixed_args(argv)
     if a.command in ('worktrees', 'pins'):     # for a "command" source on another machine: no config, no lock
         if not a.globs and not (a.command == 'pins' and a.names):
@@ -552,7 +584,8 @@ def main(argv=None):
             return 1
         return 0
     if a.command == 'report':        # an agent machine's reporter: nothing is sent when the list cannot be read
-        if not (a.globs or a.ssh or a.pins or a.pin_names):    # any argument: all of them come from the command
+        # any argument: all of them come from the command
+        if not (a.globs or a.ssh or a.pins or a.pin_names or a.gather_as):
             try:
                 with open(expand(REPORT_CONFIG)) as f:
                     rc = json.load(f)
@@ -577,9 +610,15 @@ def main(argv=None):
                 why = (p.stderr or p.stdout).decode(errors='replace').strip()[-300:]
                 print(f'caretaker report: {what}: {why} (exit {p.returncode})', file=sys.stderr)
             return p.returncode == 0
+        if a.gather_as:
+            try:
+                as_who = gather_ids(a.gather_as)
+            except (KeyError, ValueError) as e:
+                print(f'caretaker report: --gather-as {a.gather_as}: {e}', file=sys.stderr)
+                return 2
         ok = True
         try:
-            text = prune.worktrees_text(a.globs)
+            text = gathered(as_who, ['worktrees', *a.globs]) if a.gather_as else prune.worktrees_text(a.globs)
         except (OSError, subprocess.TimeoutExpired) as e:
             print(f'caretaker report: {e}; no worktree list sent', file=sys.stderr)
             ok = False
@@ -587,7 +626,8 @@ def main(argv=None):
             ok = send(prune.payload(prune.REPORT_HEAD, text), 'worktrees')
         if a.pins or a.pin_names:    # pins not read here: an empty pins report, so they are unknown there at once
             try:
-                pins = prune.local_pin_text(a.pins, a.pin_names) + '\n'
+                pins = (gathered(as_who, ['pins', *a.pins, *(['--names', *a.pin_names] if a.pin_names else [])])
+                        if a.gather_as else prune.local_pin_text(a.pins, a.pin_names) + '\n')
                 if len(prune.payload(prune.PINS_HEAD, pins)) > prune.MAX_REPORT:
                     raise OSError(f'more than {prune.MAX_REPORT} bytes of pins')
             except (OSError, ValueError) as e:
@@ -601,6 +641,8 @@ def main(argv=None):
             return 2
     elif a.globs:
         ap.error('globs only go with "worktrees", "pins", "report" or "receive"')
+    if a.gather_as and a.command != 'report':
+        ap.error('--gather-as only goes with "report"')
     if a.names:
         ap.error('--names only goes with "pins"')
     if a.pins or a.pin_names:
