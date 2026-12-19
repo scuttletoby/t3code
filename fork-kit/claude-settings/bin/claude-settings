@@ -43,21 +43,73 @@ def default_file():
     return os.path.join(base, 'settings.json')
 
 
-def merge(current, wanted, prefix=''):
+def merge(current, wanted, prefix='', owned=None):
     """The settings with every key of `wanted` in place. Objects merge key by key (keys `wanted` does not name
-    are kept); any other value is set as given. Returns (merged, [key paths that change])."""
+    are kept); a hook list (`hooks.<event>`) keeps its other entries and gains the wanted ones it lacks, and an
+    entry this kit added before (`owned`, {path: entries}) that the config no longer names is taken out; any
+    other value is set as given. Returns (merged, [key paths that change])."""
+    owned = owned or {}
     merged = dict(current)
     changed = []
     for key, value in wanted.items():
         path = f'{prefix}{key}'
         old = current.get(key)
         if isinstance(value, dict) and isinstance(old, dict):
-            merged[key], sub = merge(old, value, path + '.')
+            merged[key], sub = merge(old, value, path + '.', owned)
             changed += sub
+        elif prefix == 'hooks.' and isinstance(value, list) and isinstance(old, list):
+            gone = [e for e in owned.get(path, []) if e not in value]
+            new = [e for e in old if e not in gone] + [e for e in value if e not in old]
+            if new != old:
+                merged[key] = new
+                changed.append(path)
         elif key not in current or old != value or type(old) is not type(value):
             merged[key] = value
             changed.append(path)
     return merged, changed
+
+
+def hook_lists(wanted):
+    """{`hooks.<event>`: entries} the config names: what this kit owns in those lists."""
+    hooks = wanted.get('hooks')
+    return {f'hooks.{k}': v for k, v in hooks.items() if isinstance(v, list)} if isinstance(hooks, dict) else {}
+
+
+def owned_path(real):
+    return f'{real}.claude-settings-hooks.json'
+
+
+def read_owned(real):
+    """The hook entries this kit added to `real` last time ({} when none were recorded or the record is bad)."""
+    try:
+        with open(owned_path(real), encoding='utf-8') as f:
+            owned = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return owned if isinstance(owned, dict) else {}
+
+
+def write_owned(real, owned, owner):
+    """Record what this kit owns in the hook lists, after the settings are written (a stop between the two
+    leaves the old record: the next run takes out only entries the config no longer names, so it converges)."""
+    if read_owned(real) == owned:
+        return
+    folder = os.path.dirname(real)
+    fd, tmp = tempfile.mkstemp(prefix='.claude-settings-hooks.', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(owned, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if owner:
+            os.chown(tmp, *owner)
+        os.replace(tmp, owned_path(real))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_settings(path):
@@ -141,8 +193,11 @@ def apply_file(path, wanted, out):
     that adds to a list, which merge would replace)."""
     real = os.path.realpath(path)  # a linked settings.json stays a link: write the file it points to
     raw, current = read_settings(real)
-    merged, changed = merge(current, wanted(current) if callable(wanted) else wanted)
+    wanted = wanted(current) if callable(wanted) else wanted
+    merged, changed = merge(current, wanted, owned=read_owned(real))
     if not changed:
+        if hook_lists(wanted) and raw is not None:
+            write_owned(real, hook_lists(wanted), owner_to_keep(os.stat(real), path))
         print(f'{path}: in step', file=out)
         return
     folder = os.path.dirname(real)
@@ -181,14 +236,17 @@ def apply_file(path, wanted, out):
         except OSError:
             pass
         raise
+    if hook_lists(wanted):
+        write_owned(real, hook_lists(wanted), owner)
     sync_folder(folder)
     for key in changed:
         print(f'{path}: set {key}', file=out)
 
 
 def check_file(path, wanted, out):
-    _, current = read_settings(os.path.realpath(path))
-    _, changed = merge(current, wanted)
+    real = os.path.realpath(path)
+    _, current = read_settings(real)
+    _, changed = merge(current, wanted, owned=read_owned(real))
     for key in changed:
         print(f'{path}: not in step: {key}', file=out)
     if not changed:

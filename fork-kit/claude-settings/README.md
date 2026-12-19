@@ -32,8 +32,14 @@ claude-settings check --config CONFIG [--file SETTINGS ...]   # exit 1 when a fi
 
 [claude-settings.example.json](claude-settings.example.json) is a fuller example. `settings` is merged into the
 file: an object (such as `skillOverrides`) merges key by key, so entries the config does not name stay as they are;
+a hook list (`hooks.Stop`, `hooks.PreToolUse`, ...) keeps its other entries and gains the config's entries it lacks;
 any other value (a boolean, a string, a list) is set as given. The config wins over the file for the keys it names,
-which is what keeps machines in step. Nothing is removed. A key the config does not name is never touched.
+which is what keeps machines in step. A key the config does not name is never touched. The one thing removed: a hook
+entry this kit added before that the config no longer names (an older version of the same hook), so a changed hook
+replaces its old entry instead of running twice. What the kit added is recorded beside the file in
+`settings.json.claude-settings-hooks.json` (written after the settings; a stop between the two converges on the next
+run). With no record (first run, or a deleted record) nothing is removed: an entry equal to the config's is kept
+once, an older version of it stays until removed by hand.
 
 The example's keys besides `skillOverrides`, all Claude Code settings that save tokens:
 
