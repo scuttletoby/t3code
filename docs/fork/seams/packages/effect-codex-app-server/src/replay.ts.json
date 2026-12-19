@@ -1,0 +1,6 @@
+{
+  "why": "#1824: the fork sets shell_environment_policy.set.T3CODE_GUARD_APPROVALS_DIR on each Codex thread (guard approvals). Its value is the server's state folder, so it differs per machine and run, like the T3 thread id the replay driver already ignores. The fork's line drops it from the thread config that a recorded thread/start is compared with. Tests only. Drop this seam if the fork stops passing that key to Codex.",
+  "added": [
+    "delete owned[\"shell_environment_policy.set.T3CODE_GUARD_APPROVALS_DIR\"]; // Fork: per machine"
+  ]
+}

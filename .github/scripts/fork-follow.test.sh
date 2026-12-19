@@ -1615,7 +1615,7 @@ check "land: the series' own checks judge the branch, never the branch's copies"
 # the one the plan read), never the candidate, so none of the branch's files runs with the token.
 token_jobs() { # "<job> <its checkout REF>" for each job of fork-follow.yml that gets FORK_PUSH_TOKEN, and the job's git checkouts
   awk '/^  [a-z_-]+:$/ { job = $1 } job && /^ +REF: / && !(job in ref) { r = $0; sub(/^ +REF: /, "", r); ref[job] = r }
-    job && /git (checkout|switch)/ { n[job]++ } /secrets\.FORK_PUSH_TOKEN/ { tok[job] = 1 }
+    job && /git(_retry)? (checkout|switch)/ { n[job]++ } /secrets\.FORK_PUSH_TOKEN/ { tok[job] = 1 }
     END { for (j in tok) print j, n[j] + 0, ref[j] }' "$dir/../workflows/fork-follow.yml" | sort
 }
 check "land: the jobs holding the push token never check out the candidate, so its scripts never run with the token" \

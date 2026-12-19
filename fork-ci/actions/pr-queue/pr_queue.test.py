@@ -6923,13 +6923,11 @@ class FastLane(unittest.TestCase):
                 code, out = run_quiet(q.main)
         self.assertEqual((code, rec.call_count, gh.kinds()), (0, 1, [('pr', 'merge', '1', False)]), out)
 
-    def test_the_fast_block_is_checked_and_head_check_is_optional_only_with_it(self):
+    def test_the_fast_block_is_checked(self):
         self.assertIsNone(self.CFG.head_check)
         self.assertEqual(self.CFG.fast.unrelated.paths, {'review-check': ('docs/**',), 'test': ('tests/**',)})
         self.assertEqual(self.CFG.fast.unrelated.shared, ('ci/**',))
         self.assertIsNone(CFG.fast)
-        with self.assertRaisesRegex(config.ConfigError, 'head_check is missing'):
-            config.parse(json.dumps({k: v for k, v in FAST_RAW.items() if k != 'fast'}))
         for bad, says in (({'ready': 'sometimes'}, 'fast.ready'), ({'speed': 1}, 'unknown key'),
                           ({'unrelated': {'never': ['build']}}, 'issue_label is missing'),
                           ({'unrelated': {'issue_label': 'x', 'known': ['test']}}, 'unknown key'),

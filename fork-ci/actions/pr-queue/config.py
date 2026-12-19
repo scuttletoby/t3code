@@ -31,7 +31,7 @@ class Config:
     ready_command: str
     push_command: str
     lens_format_doc: str
-    head_check: str = None        # required without `fast` (README.md, "Config")
+    head_check: str = None        # optional: without it there is no head gate (README.md, "Config")
     wait_seconds: int = 60
     poll_seconds: int = 5
     list_limit: int = 50
@@ -193,8 +193,8 @@ KEYS = {
     'ready_command': (True, lambda v: _text(v) and '{pr}' in v, 'the re-arm command with {pr} for the PR number'),
     'push_command': (True, _text, 'the command that pushes a fixed branch'),
     'lens_format_doc': (True, _text, 'where the project documents its lens comments'),
-    'head_check': (False, _text, 'the required check that fails a head no lens read (without one, a push to an armed '
-                   'PR that is already up to date merges unread); required without `fast`'),
+    'head_check': (False, _text, 'the required check that fails a head no lens read (without one there is no head '
+                   'gate: a push to an armed PR that is already up to date merges unread)'),
     'wait_seconds': (False, _int(5, 600), 'whole seconds, 5-600'),
     'poll_seconds': (False, _int(1, 60), 'whole seconds, 1-60'),
     'list_limit': (False, _int(1, 100), 'how many open PRs the queue reads, 1-100'),
@@ -248,9 +248,6 @@ def parse(text, where='config'):
                 continue
             if not good:
                 problems.append(f'{key} is {json.dumps(raw[key])[:80]}: must be {what}')
-    if not problems and 'head_check' not in raw and 'fast' not in raw:
-        problems.append('head_check is missing: the required check that fails a head no lens read (only the fast lane, '
-                        '`fast`, works without one)')
     if not problems and 'head_check' in raw and raw['head_check'] not in raw['required_checks']:
         problems.append(f'head_check {raw["head_check"]!r} is not one of required_checks')
     u = (raw.get('fast') or {}).get('unrelated') if isinstance(raw.get('fast'), dict) else None

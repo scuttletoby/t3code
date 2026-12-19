@@ -25,7 +25,8 @@ reason on stderr and in $GITHUB_STEP_SUMMARY) on:
   - a release tree that would hold a symlink, a submodule, anything but a plain file, a missing
     path, or a workflow that starts on anything but workflow_call;
   - a source whose required check (requiredCheck, from a run of requiredWorkflow on the source
-    branch) is red in its newest run, or that has no such check at all (--require-check);
+    branch that one of requiredEvents started) is red in its newest run, or that has no such check at
+    all (--require-check);
   - a push the remote refused (nothing is half-written: the push is atomic).
 They do nothing and exit 0 when --source is not on the source branch (its tip or an ancestor: a
 rebase dropped it), when the current release came from a newer source-branch commit, when the
@@ -78,6 +79,10 @@ def load_config(path=CONFIG):
     cfg.setdefault("legacyTags", [])
     cfg.setdefault("requiredCheck", "")
     cfg.setdefault("requiredWorkflow", "")
+    cfg.setdefault("requiredEvents", list(DEFAULT_EVENTS))
+    if not isinstance(cfg["requiredEvents"], list) or not cfg["requiredEvents"] or not all(
+            isinstance(e, str) and re.fullmatch(r"[a-z_]+", e) for e in cfg["requiredEvents"]):
+        raise Refuse(f"{path}: `requiredEvents` must be a non-empty list of GitHub event names")
     for p in cfg["paths"]:
         if p.startswith("/") or p.endswith("/") or ".." in p.split("/") or not p:
             raise Refuse(f"{path}: path {p!r} is not a plain path from the repository root")
@@ -221,22 +226,22 @@ def write_tree(repo, entries):
 
 
 # --- the required check ------------------------------------------------------------------------
-# Only the check runs of requiredWorkflow (Fork tests daily, fork-tests-daily.yml: main's only full run since the fork
-# CI cleanup, #1858, took the push trigger off fork-tests.yml) count, and only its runs on the source branch, started by
-# its schedule or by hand. A run by hand is trusted as much as a scheduled one: the workflow has no inputs, runs the
-# source branch's own file of that commit and tests exactly the commit it runs on (`ref: ${{ github.sha }}`). Its check
-# is named after the calling job: "Tests / fork-ci-result" (fork-ci-release.test.py derives it from both workflows).
-# Not trusted: fork-tests.yml dispatched by hand (its `ref` input can test another commit while its checks land on the
-# branch's head), pull_request runs (they test a merge commit) and any run on another branch.
-TRUSTED_EVENTS = ("schedule", "workflow_dispatch")
+# Only the check runs of requiredWorkflow count, and only its runs on the source branch that one of requiredEvents
+# started. The fork names its light check of main: Fork secret scan (fork-secret-scan.yml), which every push to main
+# runs on exactly the pushed commit; its job is "Secret scan" (fork-ci-release.test.py derives the name from the
+# workflow). Owner 12-19: releases follow main on the light checks by day; the full suite (Fork tests daily) runs at
+# night and its reds become fix pull requests, it no longer holds a release back. A push to main is trusted: only
+# a merge (or the owner) can push there (ruleset "main: CI before merge"). Not trusted: pull_request runs (they test a
+# merge commit), any run on another branch, and events the config does not name.
+DEFAULT_EVENTS = ("schedule", "workflow_dispatch")
 
 
 def check_verdict(runs, name, suites):
     """'success', 'pending', 'failure' or 'missing' from the check runs named NAME of a commit. Only GitHub Actions
     check runs whose check suite is in SUITES (see trusted_suites) count, and the newest of them (by id) decides: a
     re-run that went green releases, a newer red or unfinished run holds. No counted run at all is 'missing', which
-    refuses (a loud red run): the release starts only after a green daily run, so a check it cannot find is a wrong
-    name or a wrong commit, never something to wait for."""
+    refuses (a loud red run): the release starts only after the required run finished green, so a check it cannot
+    find is a wrong name or a wrong commit, never something to wait for."""
     mine = [r for r in runs if r.get("name") == name and (r.get("app") or {}).get("slug") == "github-actions"
             and (r.get("check_suite") or {}).get("id") in suites]
     if not mine:
@@ -252,10 +257,10 @@ def check_verdict(runs, name, suites):
     return "success", f"{name} passed (check run {newest.get('id')})"
 
 
-def trusted_suites(workflow_runs, workflow, branch):
-    """The check suite ids of the runs of WORKFLOW (its path) on BRANCH that TRUSTED_EVENTS started."""
+def trusted_suites(workflow_runs, workflow, branch, events=DEFAULT_EVENTS):
+    """The check suite ids of the runs of WORKFLOW (its path) on BRANCH that one of EVENTS started."""
     return {r.get("check_suite_id") for r in workflow_runs
-            if r.get("event") in TRUSTED_EVENTS and r.get("path") == workflow and r.get("head_branch") == branch
+            if r.get("event") in events and r.get("path") == workflow and r.get("head_branch") == branch
             and r.get("check_suite_id") is not None}
 
 
@@ -346,7 +351,7 @@ def release(remote, source, cfg, write, required=None, before_push=None, log=pri
             here, older = lineage(remote, cfg, source, previous)
             if not here:
                 raise Skip(f"{source} is not on {cfg['sourceBranch']} (at {tip}; a rebase?): nothing released; the "
-                           "next green daily run releases the branch's tip")
+                           "next release run releases the branch's tip")
             if older:
                 raise Skip(f"the current release {parent} is from {previous}, newer than {source}: nothing released")
         _, odd = release_tags(refs, cfg)
@@ -379,7 +384,7 @@ def release(remote, source, cfg, write, required=None, before_push=None, log=pri
         moved = now.get(f"refs/heads/{cfg['sourceBranch']}")
         if moved != tip and not (moved and lineage(remote, cfg, source)[0]):
             raise Skip(f"{cfg['sourceBranch']} moved during the run (now {moved}) and {source} is no longer on it: "
-                       "nothing pushed; the next green daily run releases the branch's tip")
+                       "nothing pushed; the next release run releases the branch's tip")
         if now.get(f"refs/heads/{cfg['branch']}") != branch or f"refs/tags/{tag}" in now:
             raise Refuse(f"the branch {cfg['branch']} or the tag {tag} changed during the run (another release?): "
                          "nothing pushed; run again")
@@ -473,9 +478,10 @@ def main(argv=None):
             if not name:
                 raise Refuse(f"cannot tell OWNER/NAME from {a.remote}; pass --repo")
             check, wf, branch = cfg["requiredCheck"], cfg["requiredWorkflow"], cfg["sourceBranch"]
+            events = tuple(cfg["requiredEvents"])
             required = lambda sha: check_verdict(  # noqa: E731
                 fetch_check_runs(name, sha, check), check,
-                trusted_suites(fetch_workflow_runs(name, sha, wf, branch), wf, branch))
+                trusted_suites(fetch_workflow_runs(name, sha, wf, branch), wf, branch, events))
         result = release(a.remote, a.source, cfg, write=a.cmd == "release", required=required)
     except Skip as e:
         result = {"action": "none", "tag": "", "sha": "", "source": a.source, "parent": "", "reason": str(e)}
