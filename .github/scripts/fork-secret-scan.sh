@@ -234,7 +234,7 @@ set -euo pipefail
 # checkout); fork-git-retry.test.py holds it to that file. A fetch whose failure fails the scan goes through it: tried
 # again after a connection error only, within the same time limit the fetch had.
 git_retry() {
-  local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+  local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150})) gitdir top p comm busy
   net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
   net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|SSL connection timeout|gnutls_handshake'
   net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
@@ -263,6 +263,21 @@ git_retry() {
     fi
     echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
     sleep "${waits[try - 1]}"
+    # A try killed after its grace (137: git ignored SIGTERM) leaves git's index.lock, and the next try would stop on it:
+    # it goes once no git runs in this repository any more.
+    if ((code == 137)) && { read -r gitdir && read -r top; } < <(git rev-parse --absolute-git-dir --show-toplevel 2> /dev/null)
+    then
+      busy=
+      for p in /proc/[0-9]*; do
+        comm=
+        read -r comm 2> /dev/null < "$p/comm" || :
+        if [[ "$comm" == git* && "$(readlink "$p/cwd" 2> /dev/null)/" == "$top"/* ]]; then busy=1; fi
+      done
+      if [[ -z "$busy" && -e "$gitdir/index.lock" ]]; then
+        rm -f -- "${gitdir:?}/index.lock"
+        echo "::warning::git $1: removed the index.lock the killed try $try left" >&2
+      fi
+    fi
     try=$((try + 1))
   done
 }

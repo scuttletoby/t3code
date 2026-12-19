@@ -247,6 +247,47 @@ class Helper(unittest.TestCase):
         self.assertLess(took, 12)
         self.assertIn("no tries or time left", p.stderr)
 
+    def test_a_killed_try_leaves_no_lock_behind(self):
+        """A try killed after its grace (137: git ignored SIGTERM) leaves .git/index.lock, which would stop the next
+        try at once; it goes before the next try. A lock with no kill (another git's) is never removed."""
+        for label, first, code, lock in (
+                ("killed", 'trap "" TERM; sleep 30', 0, False),
+                ("not killed", 'echo "fatal: Failed to connect to x port 443" >&2; exit 128', 128, True)):
+            with self.subTest(label):
+                tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-git-retry-lock."))
+                try:
+                    env = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "GIT_CONFIG_NOSYSTEM": "1",
+                           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_RETRY_WAITS": "0 0 0", "GIT_RETRY_TRY": "1",
+                           "LC_ALL": "C"}
+                    repo = tmp / "repo"
+                    repo.mkdir()
+                    git = lambda *a: subprocess.run([REAL_GIT, "-c", "user.name=t", "-c", "user.email=t@x.invalid", *a],
+                                                    cwd=repo, env=env, check=True, capture_output=True)
+                    git("init", "-q")
+                    (repo / "f").write_text("f\n")
+                    git("add", "f")
+                    git("commit", "-qm", "a")
+                    (tmp / "bin").mkdir()
+                    (tmp / "bin/git").write_text(f"""#!/bin/bash
+[[ "$1" == checkout ]] || exec {REAL_GIT} "$@"
+n=$(( $(cat "{tmp}/tries" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{tmp}/tries"
+if (( n == 1 )); then : > .git/index.lock; {first}; fi
+exec {REAL_GIT} "$@"
+""")
+                    (tmp / "bin/git").chmod(0o755)
+                    p = subprocess.run(["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c",
+                                        f'. "{HELPER}"; git_retry checkout -q -f --detach HEAD'], cwd=repo, env=env,
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual((p.returncode, int((tmp / "tries").read_text())), (code, 2), p.stderr)
+                    self.assertEqual((repo / ".git/index.lock").exists(), lock, p.stderr)
+                    if lock:
+                        self.assertIn("index.lock': File exists", p.stderr)
+                    else:
+                        self.assertIn("(exit 137)", p.stderr)
+                        self.assertIn("removed the index.lock the killed try 1 left", p.stderr)
+                finally:
+                    shutil.rmtree(tmp)
+
     def test_stdout_passes_and_each_try_reads_the_whole_stdin_file(self):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-git-retry-stdin."))
         try:
@@ -274,7 +315,9 @@ class Helper(unittest.TestCase):
                         continue
                     # A checkout try never runs past its total, so its worst case is the total and one kill grace;
                     # the total holds two whole tries (each killed 5 s after its limit) and the wait between them.
-                    checkouts = re.findall(r"GIT_RETRY_TRY=(\d+) GIT_RETRY_TOTAL=(\d+) git_retry checkout", run)
+                    # A bare `git_retry checkout` has the default bounds.
+                    checkouts = [(each or "90", total or "150") for each, total in re.findall(
+                        r"(?:GIT_RETRY_TRY=(\d+) GIT_RETRY_TOTAL=(\d+) )?git_retry checkout", run)]
                     worst = 150 + 5 + max([int(total) + 5 for _, total in checkouts], default=0)
                     for each, total in checkouts:
                         with self.subTest(f"{path.name}/{job_id}: two checkout tries"):
