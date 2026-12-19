@@ -855,12 +855,14 @@ const make = Effect.gen(function* () {
     runPeaks.delete(threadId);
     if (run === undefined || CAPACITY_RULE.kinds[kind]?.group !== "agent") return;
     const peakMb = run.mb;
-    const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
+    // The run ends now: a learned cost counts the runs of the last 24 hours only.
+    const nowMs = yield* Clock.currentTimeMillis;
+    const beforeMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind, nowMs);
     const lasted = run.lastMs - run.firstMs >= Duration.toMillis(ENFORCE_SAMPLE_INTERVAL);
-    if (!lasted && !shortAgentRunCounts(CAPACITY_RULE, agentPeaks, kind, peakMb)) return;
-    agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb);
+    if (!lasted && !shortAgentRunCounts(CAPACITY_RULE, agentPeaks, kind, peakMb, nowMs)) return;
+    agentPeaks = recordAgentPeak(agentPeaks, kind, peakMb, nowMs);
     if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
-    const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind);
+    const afterMb = learnedAgentMb(CAPACITY_RULE, agentPeaks, kind, nowMs);
     if (afterMb !== beforeMb) {
       yield* Effect.logInfo("agent slots: an agent kind's cost learned from its last runs", {
         kind,
@@ -975,7 +977,7 @@ const make = Effect.gen(function* () {
     const state = ruleState;
     const peaks = agentPeaks;
     const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-    const learned = enforceCosts(CAPACITY_RULE, state.fallback.raises, peaks);
+    const learned = enforceCosts(CAPACITY_RULE, state.fallback.raises, peaks, nowMs);
     const capacity =
       (record: boolean) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
@@ -1316,12 +1318,13 @@ const make = Effect.gen(function* () {
   /** A decision and the caller's held slots it used up (typed whole, for `observeBeside`). */
   const asDecided = (outcome: SlotAcquire, used: ReadonlyArray<string>) => ({ outcome, used });
 
-  /** A kind's learned cost (MB); a kind the rule does not know costs a writer's. */
-  const costMb = (kind: string | undefined) =>
+  /** A kind's learned cost (MB) at `nowMs`; a kind the rule does not know costs a writer's. */
+  const costMb = (kind: string | undefined, nowMs: number) =>
     learnedAgentMb(
       CAPACITY_RULE,
       agentPeaks,
       kind !== undefined && CAPACITY_RULE.kinds[kind] !== undefined ? kind : WRITER_KIND,
+      nowMs,
     );
 
   /**
@@ -1341,12 +1344,13 @@ const make = Effect.gen(function* () {
       input.kind !== undefined && CAPACITY_RULE.kinds[input.kind] !== undefined
         ? input.kind
         : WRITER_KIND;
+    const nowMs = yield* Clock.currentTimeMillis;
     const mb =
-      costMb(input.kind) +
-      batch * costMb(undefined) +
-      starting.reduce((sum, entry) => sum + costMb(entry.kind), 0) +
-      held * costMb(undefined);
-    if (kitUnavailable && (yield* Clock.currentTimeMillis) < kitRetryAtMs) return null;
+      costMb(input.kind, nowMs) +
+      batch * costMb(undefined, nowMs) +
+      starting.reduce((sum, entry) => sum + costMb(entry.kind, nowMs), 0) +
+      held * costMb(undefined, nowMs);
+    if (kitUnavailable && nowMs < kitRetryAtMs) return null;
     const answer = yield* kitFacts.ask({ kind, mb });
     // A kit gone since its last ask leaves that answer as the last one it gave.
     if (answer.type !== "absent") {

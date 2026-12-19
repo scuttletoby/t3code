@@ -22,6 +22,11 @@ export interface PressureState {
    * none read (no swap, unreadable, or no read yet), so the swap trend is unknown.
    */
   readonly swapFreeMb?: number | null;
+  /**
+   * When a read at level "ok" first saw an elevated read (`nextPressure` goes up only on a second
+   * one); `null` or absent: none pending.
+   */
+  readonly elevatedSeenMs?: number | null;
 }
 
 export interface PressureRule {
@@ -45,6 +50,11 @@ export interface PressureRule {
    * pushed out now. Swap that is full but not filling (old cold pages) is not a signal.
    */
   readonly swapFillingMb: number;
+  /**
+   * From "ok", an elevated read counts as the second in a row only this long after the first (the
+   * PSI avg10 window): asks and cached reads closer together are the same sample.
+   */
+  readonly elevatedConfirmSeconds: number;
   readonly elevatedClearSeconds: number;
   readonly severeClearSeconds: number;
 }
@@ -72,14 +82,20 @@ export function readPsi(value: unknown): CapacityPsi | null | "unreadable" {
 /**
  * The level of one read. PSI is the worse of machine and box; anything unreadable is elevated. Swap
  * counts by trend, not level: nearly full and filling is elevated, filling is never calm. With no
- * previous swap read the trend is unknown (`trendKnown: false`; see `nextPressure`).
+ * previous swap read the trend is unknown (`trendKnown: false`; see `nextPressure`). `unread`: a part
+ * could not be read (elevated at once, see `nextPressure`).
  */
 export function rawLevel(
   rule: PressureRule,
   readings: PressureReadings,
   marginMb: number,
   previousSwapFreeMb?: number | null,
-): { readonly level: CapacityLevel; readonly calm: boolean; readonly trendKnown: boolean } {
+): {
+  readonly level: CapacityLevel;
+  readonly calm: boolean;
+  readonly trendKnown: boolean;
+  readonly unread: boolean;
+} {
   const { elevated, severe, calm } = rule;
   const { swap, osLevel } = readings;
   const psiReads = [readings.psi, readings.boxPsi].filter(
@@ -92,7 +108,7 @@ export function rawLevel(
     available100 < marginMb * severe.availableBelowMarginPercent ||
     osLevel === "severe"
   ) {
-    return { level: "severe", calm: false, trendKnown: true };
+    return { level: "severe", calm: false, trendKnown: true, unread: false };
   }
   const swapRead = typeof swap === "object" && swap !== null ? swap : null;
   const trendKnown = swapRead === null || isFiniteNumber(previousSwapFreeMb);
@@ -100,10 +116,10 @@ export function rawLevel(
     swapRead !== null &&
     isFiniteNumber(previousSwapFreeMb) &&
     previousSwapFreeMb - swapRead.freeMb > rule.swapFillingMb;
+  if (psiUnreadable || swap === "unreadable" || osLevel === "unreadable") {
+    return { level: "elevated", calm: false, trendKnown: true, unread: true };
+  }
   if (
-    psiUnreadable ||
-    swap === "unreadable" ||
-    osLevel === "unreadable" ||
     osLevel === "elevated" ||
     psiReads.some(
       (psi) =>
@@ -115,7 +131,7 @@ export function rawLevel(
       swapRead !== null &&
       swapRead.freeMb * 100 < swapRead.totalMb * elevated.swapFreeBelowPercent)
   ) {
-    return { level: "elevated", calm: false, trendKnown: true };
+    return { level: "elevated", calm: false, trendKnown: true, unread: false };
   }
   const quiet =
     psiReads.every(
@@ -123,23 +139,42 @@ export function rawLevel(
     ) &&
     available100 >= marginMb * calm.availableAtLeastMarginPercent &&
     !filling;
-  return { level: "ok", calm: quiet, trendKnown };
+  return { level: "ok", calm: quiet, trendKnown, unread: false };
 }
 
 /**
- * The next level: up at once; down one step after the rule's clear time of calm reads. No previous
- * state: the raw level. No `nowMs` never steps down; a clock that went back restarts the wait. A read
- * with an unknown swap trend starts or keeps the wait but never ends it.
+ * The next level. Severe, no previous state, an unread part, no `nowMs` or a clock that went back: at
+ * once. From "ok" to "elevated" only on a second elevated read `elevatedConfirmSeconds` after the first
+ * (`elevatedSeenMs`). Down one step after the clear time of calm reads; no `nowMs` never steps down,
+ * and an unknown swap trend never ends the wait.
  */
 export function nextPressure(
   rule: PressureRule,
-  raw: { readonly level: CapacityLevel; readonly calm: boolean; readonly trendKnown?: boolean },
+  raw: {
+    readonly level: CapacityLevel;
+    readonly calm: boolean;
+    readonly trendKnown?: boolean;
+    readonly unread?: boolean;
+  },
   previous: PressureState | null | undefined,
   nowMs: number | undefined,
 ): PressureState {
   if (raw.level === "severe") return { level: "severe", calmSinceMs: null };
-  if (previous === null || previous === undefined || previous.level === "ok") {
-    return { level: raw.level, calmSinceMs: null };
+  if (previous === null || previous === undefined) return { level: raw.level, calmSinceMs: null };
+  if (previous.level === "ok") {
+    if (raw.level === "ok") return { level: "ok", calmSinceMs: null };
+    const seen = previous.elevatedSeenMs;
+    if (raw.unread === true || !isFiniteNumber(nowMs)) {
+      return { level: "elevated", calmSinceMs: null };
+    }
+    // The first elevated read: one sample is no trend yet.
+    if (!isFiniteNumber(seen)) return { level: "ok", calmSinceMs: null, elevatedSeenMs: nowMs };
+    // The same sample again (asks and cached reads within the PSI window).
+    if (seen <= nowMs && nowMs < seen + rule.elevatedConfirmSeconds * 1000) {
+      return { level: "ok", calmSinceMs: null, elevatedSeenMs: seen };
+    }
+    // A second sample, or a clock that went back.
+    return { level: "elevated", calmSinceMs: null };
   }
   const stepDown = (to: CapacityLevel, seconds: number): PressureState => {
     if (!isFiniteNumber(nowMs)) return { level: previous.level, calmSinceMs: previous.calmSinceMs };

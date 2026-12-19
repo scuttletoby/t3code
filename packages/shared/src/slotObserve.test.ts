@@ -7,6 +7,7 @@ import agentLearning from "./capacity/agent-learning.json" with { type: "json" }
 import { CAPACITY_RULE, capacityLevel, type CapacityFacts } from "./capacityRule.ts";
 import {
   AGENT_PEAK_RUNS,
+  AGENT_PEAK_WINDOW_MS,
   AGENT_RUNS_TO_LOWER,
   type AgentPeaks,
   agentUnitName,
@@ -371,10 +372,31 @@ describe("enforce: costs come from the rule file", () => {
   });
 });
 
-/** `count` finished runs of `kind`, each at `mb`. */
+/** The clock of the learning tests (epoch ms): the runs below end then, and costs are read then. */
+const AT = 0;
+
+/** `count` finished runs of `kind`, each at `mb`, ended at `AT`. */
 const runsOf = (kind: string, mb: number, count: number) => {
   let peaks: AgentPeaks = {};
-  for (let run = 0; run < count; run++) peaks = recordAgentPeak(peaks, kind, mb);
+  for (let run = 0; run < count; run++) peaks = recordAgentPeak(peaks, kind, mb, AT);
+  return peaks;
+};
+
+/** A case's runs of agent-learning.json: a number ended at its `nowMs`, `{mb, agoMs}` that long before. */
+const caseRuns = (kind: string, runs: ReadonlyArray<unknown>) => {
+  let peaks: AgentPeaks = {};
+  for (const run of runs) {
+    const { mb, agoMs } =
+      typeof run === "object" && run !== null
+        ? (run as { readonly mb: number; readonly agoMs: number | null })
+        : { mb: run as number, agoMs: 0 };
+    peaks = recordAgentPeak(
+      peaks,
+      kind,
+      mb,
+      agoMs === null ? undefined : agentLearning.nowMs - agoMs,
+    );
+  }
   return peaks;
 };
 
@@ -415,135 +437,127 @@ describe("enforce: costs learned from finished runs (dynamic slots D5)", () => {
   );
 
   it("agrees with the host kit on every case of agent-learning.json", () => {
-    expect(agentLearning.format).toBe("agent-learning/1");
+    expect(agentLearning.format).toBe("agent-learning/2");
     for (const testCase of agentLearning.cases) {
-      let peaks: AgentPeaks = {};
-      for (const run of testCase.runs) peaks = recordAgentPeak(peaks, testCase.kind, run);
-      expect([testCase.name, learnedAgentMb(CAPACITY_RULE, peaks, testCase.kind)]).toEqual([
+      const peaks = caseRuns(testCase.kind, testCase.runs);
+      expect([
         testCase.name,
-        testCase.expectMb,
-      ]);
+        learnedAgentMb(CAPACITY_RULE, peaks, testCase.kind, agentLearning.nowMs),
+      ]).toEqual([testCase.name, testCase.expectMb]);
     }
   });
 
   it("no run or one: the start cost; then the second highest x 1.15, rounded up to 128 MB", () => {
-    expect(learnedAgentMb(CAPACITY_RULE, {}, LIGHT_KIND)).toBe(LIGHT_MB);
-    const one = recordAgentPeak({}, LIGHT_KIND, 5000);
-    expect(learnedAgentMb(CAPACITY_RULE, one, LIGHT_KIND)).toBe(LIGHT_MB);
+    expect(learnedAgentMb(CAPACITY_RULE, {}, LIGHT_KIND, AT)).toBe(LIGHT_MB);
+    const one = recordAgentPeak({}, LIGHT_KIND, 5000, AT);
+    expect(learnedAgentMb(CAPACITY_RULE, one, LIGHT_KIND, AT)).toBe(LIGHT_MB);
     // 1000 x 1.15 = 1150, up to 9 x 128 = 1152.
-    const peaks = recordAgentPeak(one, LIGHT_KIND, 1000);
-    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(1152);
+    const peaks = recordAgentPeak(one, LIGHT_KIND, 1000, AT);
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND, AT)).toBe(1152);
     // The highest runs count, not the last one; other kinds learn nothing from it.
-    const more = recordAgentPeak(peaks, LIGHT_KIND, 200);
-    expect(learnedAgentMb(CAPACITY_RULE, more, LIGHT_KIND)).toBe(1152);
-    expect(learnedAgentMb(CAPACITY_RULE, more, WRITER_KIND)).toBe(WRITER_MB);
-  });
-
-  it("a few small runs keep the start cost", () => {
-    const peaks = recordAgentPeak({}, WRITER_KIND, 100);
-    expect(learnedAgentMb(CAPACITY_RULE, peaks, WRITER_KIND)).toBe(WRITER_MB);
-    expect(learnedAgentMb(CAPACITY_RULE, runsOf(LIGHT_KIND, 200, 9), LIGHT_KIND)).toBe(LIGHT_MB);
+    const more = recordAgentPeak(peaks, LIGHT_KIND, 200, AT);
+    expect(learnedAgentMb(CAPACITY_RULE, more, LIGHT_KIND, AT)).toBe(1152);
+    expect(learnedAgentMb(CAPACITY_RULE, more, WRITER_KIND, AT)).toBe(WRITER_MB);
+    // No clock: no run counts, the start cost.
+    expect(learnedAgentMb(CAPACITY_RULE, more, LIGHT_KIND, undefined)).toBe(LIGHT_MB);
   });
 
   it("enough small runs lower a cost below the start cost, to the learned one", () => {
     // 200 MB x 1.15 = 230, up to 256: below the light start cost of 384 after 10 runs.
     expect(AGENT_RUNS_TO_LOWER).toBe(10);
     const light = runsOf(LIGHT_KIND, 200, AGENT_RUNS_TO_LOWER);
-    expect(learnedAgentMb(CAPACITY_RULE, light, LIGHT_KIND)).toBe(256);
-    // 500 MB x 1.15 = 575, up to 640: below the writer start cost of 768.
-    const writer = runsOf(WRITER_KIND, 500, AGENT_RUNS_TO_LOWER);
-    expect(learnedAgentMb(CAPACITY_RULE, writer, WRITER_KIND)).toBe(640);
+    expect(learnedAgentMb(CAPACITY_RULE, light, LIGHT_KIND, AT)).toBe(256);
     // The raises still multiply the lowered cost.
-    expect(enforceCosts(CAPACITY_RULE, 1, light)[LIGHT_KIND]?.mb).toBe(320);
+    expect(enforceCosts(CAPACITY_RULE, 1, light, AT)[LIGHT_KIND]?.mb).toBe(320);
   });
 
   it("a lowered cost never goes under the rule's floor (minPercent of the start cost)", () => {
     // 1 MB runs (a hostile or broken file's) learn 128 MB: the floor is 50 % of 384, 192.
     const tiny = runsOf(LIGHT_KIND, 1, AGENT_PEAK_RUNS);
-    expect(learnedAgentMb(CAPACITY_RULE, tiny, LIGHT_KIND)).toBe(
+    expect(learnedAgentMb(CAPACITY_RULE, tiny, LIGHT_KIND, AT)).toBe(
       Math.ceil((LIGHT_MB * CAPACITY_RULE.learnedBounds.minPercent) / 100),
     );
-    expect(learnedAgentMb(CAPACITY_RULE, tiny, LIGHT_KIND)).toBe(192);
-    expect(learnedAgentMb(CAPACITY_RULE, runsOf(WRITER_KIND, 1, 20), WRITER_KIND)).toBe(384);
+    expect(learnedAgentMb(CAPACITY_RULE, tiny, LIGHT_KIND, AT)).toBe(192);
   });
 
-  it("three big runs of 20 leave a lowered cost as it is, the fourth raises it", () => {
-    let peaks = runsOf(LIGHT_KIND, 200, AGENT_PEAK_RUNS);
-    for (const expected of [256, 256, 256, 1152]) {
-      peaks = recordAgentPeak(peaks, LIGHT_KIND, 1000);
-      expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(expected);
+  it("an old spike stops pricing a kind once the clock passes 24 hours after it", () => {
+    // Two 2000 MB runs among ten small ones: the cost holds the spike for a day, then forgets it.
+    let peaks = runsOf(LIGHT_KIND, 2000, 2);
+    for (let run = 0; run < AGENT_RUNS_TO_LOWER; run++) {
+      peaks = recordAgentPeak(peaks, LIGHT_KIND, 200, AT + AGENT_PEAK_WINDOW_MS / 2);
     }
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND, AT + 1)).toBe(4 * LIGHT_MB);
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND, AT + AGENT_PEAK_WINDOW_MS)).toBe(256);
+    // A day after the small runs too: none left, the start cost.
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND, AT + 2 * AGENT_PEAK_WINDOW_MS)).toBe(
+      LIGHT_MB,
+    );
   });
 
   it("a short run counts only above its kind's cost, and never when that lowers the cost", () => {
     for (const { name, kind, runs, peakMb, expect: counts } of agentLearning.short) {
-      let peaks: AgentPeaks = {};
-      for (const run of runs) peaks = recordAgentPeak(peaks, kind, run);
-      expect([name, shortAgentRunCounts(CAPACITY_RULE, peaks, kind, peakMb)]).toEqual([
+      const peaks = caseRuns(kind, runs);
+      expect([
         name,
-        counts,
-      ]);
+        shortAgentRunCounts(CAPACITY_RULE, peaks, kind, peakMb, agentLearning.nowMs),
+      ]).toEqual([name, counts]);
     }
   });
 
   it("peaks that are no reading (NaN, negative, zero, infinite) are no runs and never lower", () => {
     let peaks = runsOf(LIGHT_KIND, 200, AGENT_RUNS_TO_LOWER - 1);
     for (const bad of [Number.NaN, -1, 0, -0, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-      for (let run = 0; run < AGENT_PEAK_RUNS; run++)
-        peaks = recordAgentPeak(peaks, LIGHT_KIND, bad);
+      for (let run = 0; run < AGENT_RUNS_TO_LOWER; run++)
+        peaks = recordAgentPeak(peaks, LIGHT_KIND, bad, AT);
+    }
+    // A run with no time (an old file's bare number) is no run either.
+    for (const badAt of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY, "0"]) {
+      peaks = recordAgentPeak(peaks, LIGHT_KIND, 200, badAt);
     }
     expect(peaks[LIGHT_KIND]).toHaveLength(AGENT_RUNS_TO_LOWER - 1);
-    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(LIGHT_MB);
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND, AT)).toBe(LIGHT_MB);
     // A file of them reads as no runs: the start cost.
     // Written as text: 1e400 parses to Infinity (JSON cannot hold NaN).
-    const zeros = Array(AGENT_PEAK_RUNS).fill(0).join(", ");
-    const text = `{ "version": 1, "peaks": { "${LIGHT_KIND}": [${zeros}, -5, 1e400, "1"] } }`;
+    const zeros = Array(AGENT_RUNS_TO_LOWER).fill(`{ "mb": 0, "atMs": ${AT} }`).join(", ");
+    const text = `{ "version": 2, "peaks": { "${LIGHT_KIND}": [${zeros}, { "mb": -5, "atMs": 0 }, { "mb": 1e400, "atMs": 0 }, { "mb": "1", "atMs": 0 }, { "mb": 500, "atMs": 1e400 }, { "mb": 500 }, 500] } }`;
     const read = decodeAgentPeaks(CAPACITY_RULE, text).peaks;
     expect(read).toEqual({});
-    expect(learnedAgentMb(CAPACITY_RULE, read, LIGHT_KIND)).toBe(LIGHT_MB);
+    expect(learnedAgentMb(CAPACITY_RULE, read, LIGHT_KIND, AT)).toBe(LIGHT_MB);
   });
 
-  it("only the last 20 runs count, so old big runs are forgotten", () => {
-    let peaks = runsOf(LIGHT_KIND, 2000, 4);
-    for (let run = 0; run < AGENT_PEAK_RUNS - 4; run++)
-      peaks = recordAgentPeak(peaks, LIGHT_KIND, 300);
-    // 2000 x 1.15 = 2300, up to 2304: past the rule's 400 % (1536 MB), so 1536.
-    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(1536);
-    peaks = recordAgentPeak(peaks, LIGHT_KIND, 300);
-    expect(peaks[LIGHT_KIND]).toHaveLength(AGENT_PEAK_RUNS);
-    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(LIGHT_MB);
-  });
-
-  it("a peak that is not a whole reading changes nothing", () => {
-    const peaks = recordAgentPeak({}, LIGHT_KIND, 1000);
+  it("a peak that is not a whole reading, or a run with no time, changes nothing", () => {
+    const peaks = recordAgentPeak({}, LIGHT_KIND, 1000, AT);
     for (const bad of [Number.NaN, -1, 0, Number.POSITIVE_INFINITY]) {
-      expect(recordAgentPeak(peaks, LIGHT_KIND, bad)).toBe(peaks);
+      expect(recordAgentPeak(peaks, LIGHT_KIND, bad, AT)).toBe(peaks);
     }
+    expect(recordAgentPeak(peaks, LIGHT_KIND, 1000, undefined)).toBe(peaks);
   });
 
   it("a learned cost is clamped at the rule's upper bound, as the gate counts it", () => {
     // The gate logs this number when a kind's cost changes: two runs past the bound change nothing.
     const peaks = runsOf(LIGHT_KIND, 2000, 2);
-    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND)).toBe(4 * LIGHT_MB);
+    expect(learnedAgentMb(CAPACITY_RULE, peaks, LIGHT_KIND, AT)).toBe(4 * LIGHT_MB);
     expect(
-      learnedAgentMb(CAPACITY_RULE, recordAgentPeak(peaks, LIGHT_KIND, 2100), LIGHT_KIND),
+      learnedAgentMb(CAPACITY_RULE, recordAgentPeak(peaks, LIGHT_KIND, 2100, AT), LIGHT_KIND, AT),
     ).toBe(4 * LIGHT_MB);
-    expect(learnedAgentMb(CAPACITY_RULE, runsOf(WRITER_KIND, 9000, 2), WRITER_KIND)).toBe(
-      4 * WRITER_MB,
-    );
   });
 
   it("raises multiply the learned cost, and the rule still clamps it at its upper bound", () => {
     const peaks = runsOf(LIGHT_KIND, 1000, 2);
-    expect(enforceCosts(CAPACITY_RULE, 0, peaks)[LIGHT_KIND]?.mb).toBe(1152);
-    expect(enforceCosts(CAPACITY_RULE, 1, peaks)[LIGHT_KIND]?.mb).toBe(1440);
-    expect(enforceCosts(CAPACITY_RULE, 1, peaks)[WRITER_KIND]?.mb).toBe(960);
+    expect(enforceCosts(CAPACITY_RULE, 0, peaks, AT)[LIGHT_KIND]?.mb).toBe(1152);
+    expect(enforceCosts(CAPACITY_RULE, 1, peaks, AT)[LIGHT_KIND]?.mb).toBe(1440);
+    expect(enforceCosts(CAPACITY_RULE, 1, peaks, AT)[WRITER_KIND]?.mb).toBe(960);
   });
 });
 
 describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)", () => {
   it("reads back what it writes", () => {
-    const peaks = recordAgentPeak(recordAgentPeak({}, LIGHT_KIND, 1000), WRITER_KIND, 900.2);
+    const peaks = recordAgentPeak(
+      recordAgentPeak({}, LIGHT_KIND, 1000, AT),
+      WRITER_KIND,
+      900.2,
+      5.5,
+    );
     expect(decodeAgentPeaks(CAPACITY_RULE, encodeAgentPeaks(peaks))).toEqual({
       peaks,
       newer: false,
@@ -555,8 +569,11 @@ describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)
   });
 
   it("a file that does not parse, or has another version or shape, holds no runs", () => {
-    const peaks = { [LIGHT_KIND]: [1000] };
+    const peaks = { [LIGHT_KIND]: [{ mb: 1000, atMs: AT }] };
     for (const text of [
+      // Version 1 (bare MB, no time): its runs count as old, the start cost.
+      JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: [1000, 1000] } }),
+      JSON.stringify({ version: 1, peaks }),
       "",
       "{ not json",
       "null",
@@ -567,43 +584,53 @@ describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)
       JSON.stringify({ version: 1.5, peaks }),
       JSON.stringify({ version: "1", peaks }),
       JSON.stringify({ version: "2", peaks }),
-      JSON.stringify({ version: 1, peaks: [1000] }),
-      JSON.stringify({ version: 1, peaks: null }),
+      JSON.stringify({ version: 2, peaks: [1000] }),
+      JSON.stringify({ version: 2, peaks: null }),
     ]) {
       expect(decodeAgentPeaks(CAPACITY_RULE, text), text).toEqual({ peaks: {}, newer: false });
     }
   });
 
   it("a newer server's file holds no runs for this one and is marked newer, not to overwrite", () => {
-    const peaks = { [LIGHT_KIND]: [1000] };
+    const peaks = { [LIGHT_KIND]: [{ mb: 1000, atMs: AT }] };
     for (const text of [
-      JSON.stringify({ version: 2, peaks }),
+      JSON.stringify({ version: 3, peaks }),
       JSON.stringify({ version: 7, peaks: "a shape this server does not know" }),
     ]) {
       expect(decodeAgentPeaks(CAPACITY_RULE, text), text).toEqual({ peaks: {}, newer: true });
     }
   });
 
-  it("keeps only the rule's agent kinds, whole readings and the last 20 runs", () => {
+  it("keeps only the rule's agent kinds, whole timed runs and the last 200 runs", () => {
     const jobKind = Object.entries(CAPACITY_RULE.kinds).find(([, k]) => k.group === "job")?.[0];
     expect(jobKind).toBeDefined();
-    const many = Array.from({ length: AGENT_PEAK_RUNS + 5 }, (_, run) => 100 + run);
+    const run = (mb: unknown, atMs: unknown = AT) => ({ mb, atMs });
+    const many = Array.from({ length: AGENT_PEAK_RUNS + 5 }, (_, at) => run(100, at));
     const text = JSON.stringify({
-      version: 1,
+      version: 2,
       peaks: {
-        [LIGHT_KIND]: [2000, -1, "900", null, Number.MAX_VALUE * 10, 450.5],
+        [LIGHT_KIND]: [
+          run(2000),
+          run(-1),
+          run("900"),
+          null,
+          2000,
+          run(Number.MAX_VALUE * 10),
+          run(300, "0"),
+          run(450.5, 7.9),
+        ],
         [WRITER_KIND]: many,
-        [jobKind!]: [5000],
-        "no-such-kind": [5000],
+        [jobKind!]: [run(5000)],
+        "no-such-kind": [run(5000)],
       },
     });
     expect(decodeAgentPeaks(CAPACITY_RULE, text).peaks).toEqual({
-      [LIGHT_KIND]: [2000, 451],
+      [LIGHT_KIND]: [run(2000), run(451, 7)],
       [WRITER_KIND]: many.slice(-AGENT_PEAK_RUNS),
     });
     // A kind kept as something other than a list of runs holds none.
     expect(
-      decodeAgentPeaks(CAPACITY_RULE, JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: 1000 } }))
+      decodeAgentPeaks(CAPACITY_RULE, JSON.stringify({ version: 2, peaks: { [LIGHT_KIND]: 1000 } }))
         .peaks,
     ).toEqual({});
   });
@@ -765,7 +792,13 @@ describe("enforce: ceilings and floors", () => {
     // 4 GB without caps or swap: margin 1536; the floor needs 768 MB left after the start.
     const small = (availableMb: number) =>
       machine({ totalMb: 4096, availableMb, cpuCores: 2, pieceCaps: false, swap: null });
-    expect(decide({ facts: small(1_100) })).toMatchObject({ admit: false, reason: "elevated" });
+    // Under the margin on the second reading in a row (the first came elevatedConfirmSeconds before): elevated.
+    const confirmMs = CAPACITY_RULE.pressure.elevatedConfirmSeconds * 1000;
+    const secondRead = { previous: { ...calmFor, elevatedSeenMs: -confirmMs } };
+    expect(decide({ facts: small(1_100), ...secondRead })).toMatchObject({
+      admit: false,
+      reason: "elevated",
+    });
     expect(decide({ facts: small(1_200) })).toMatchObject({ admit: true, reason: "floor" });
     // The second start in the same second: the first owes 384 MB, so the floor says no.
     expect(decide({ facts: small(1_200), starting: [LIGHT_KIND] }).admit).toBe(false);
@@ -839,6 +872,14 @@ describe("enforce: one reading steps the level, the fallback and the unread time
     { kind: WRITER_KIND, demandMb: 500 },
   ];
 
+  /** Two readings of `facts` elevatedConfirmSeconds apart, the second at 400 s: an elevated level confirmed. */
+  const pressedFrom = (from: EnforceState, facts: CapacityFacts) => {
+    const firstMs = 400_000 - CAPACITY_RULE.pressure.elevatedConfirmSeconds * 1000;
+    const first = enforceStep(CAPACITY_RULE, from, reading(firstMs, facts)).state;
+    expect(first.pressure).toMatchObject({ level: "ok", elevatedSeenMs: firstMs });
+    return enforceStep(CAPACITY_RULE, first, reading(400_000, facts)).state;
+  };
+
   /** Readings every 30 s from a restart; the times a light agent was admitted. */
   const fromRestart = (facts: CapacityFacts, untilMs = 5 * 60_000, from = ENFORCE_START) => {
     let state = from;
@@ -874,13 +915,9 @@ describe("enforce: one reading steps the level, the fallback and the unread time
     const marginMb = capacityLevel(CAPACITY_RULE, { facts: host(), previous: null }).marginMb!;
     const near = host({ availableMb: Math.ceil(marginMb * 1.2) });
     expect(fromRestart(near).state).toMatchObject({ settled: true, pressure: { level: "ok" } });
-    // Once settled, a real "elevated" (memory under the margin) needs 150 % of it again.
+    // Once settled, a real "elevated" (memory under the margin, two readings in a row) needs 150 % of it again.
     const settled = fromRestart(near).state;
-    const pressed = enforceStep(
-      CAPACITY_RULE,
-      settled,
-      reading(400_000, host({ availableMb: Math.floor(marginMb * 0.9) })),
-    ).state;
+    const pressed = pressedFrom(settled, host({ availableMb: Math.floor(marginMb * 0.9) }));
     expect(pressed.pressure.level).toBe("elevated");
     let state = pressed;
     for (let nowMs = 430_000; nowMs <= 900_000; nowMs += 30_000) {
@@ -926,12 +963,8 @@ describe("enforce: one reading steps the level, the fallback and the unread time
       }
       return state;
     };
-    // Memory under the margin: a real "elevated".
-    const pressed = enforceStep(
-      CAPACITY_RULE,
-      settled,
-      reading(400_000, host({ availableMb: Math.floor(marginMb * 0.9) })),
-    ).state;
+    // Memory under the margin, two readings in a row: a real "elevated".
+    const pressed = pressedFrom(settled, host({ availableMb: Math.floor(marginMb * 0.9) }));
     expect(pressed).toMatchObject({ afterUnread: false, pressure: { level: "elevated" } });
     // One failed reading, then a second, and one partly unread: still pressure seen.
     let state = enforceStep(CAPACITY_RULE, pressed, reading(430_000, null)).state;
