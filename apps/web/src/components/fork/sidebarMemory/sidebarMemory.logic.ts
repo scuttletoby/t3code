@@ -3,6 +3,7 @@
  * (upstream's `server.getHostResources`, the same query the thread's Machine load card reads) and
  * the right-click menu item that shows or hides it. Docs: docs/fork/settings/client.sidebarMemoryEnabled.md.
  */
+/* oxlint-disable t3code/no-untranslated-copy -- Fork: the section is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 
 /** What this client knows of one machine's memory now. */
 export type MachineMemoryState =

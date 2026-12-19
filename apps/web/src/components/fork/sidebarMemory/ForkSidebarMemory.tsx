@@ -14,7 +14,11 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import { useSyncExternalStore } from "react";
 
 import { contextMenuSourceOf } from "../../../contextMenuSource";
-import { getClientSettings, updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
+import {
+  getClientSettings,
+  updateClientSettings,
+  useClientSettings,
+} from "../../../hooks/useSettings";
 import { formatBytes } from "../../../lib/formatBytes";
 import { readLocalApi } from "../../../localApi";
 import { environmentHostPressureAtom, environmentPresentations } from "../../../state/presentation";
