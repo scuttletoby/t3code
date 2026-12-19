@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test-select: which test files can this pull request's change reach? The rest need not run on it.
+"""test-select: which test files can this pull request's (or push's) change reach? The rest need not run on it.
 
 Each run derives every test file's inputs from the checkout (never a cache, so the map cannot go stale):
   - the test file itself;
@@ -29,7 +29,14 @@ inputs in ways tracing cannot follow (modules loaded by computed names, folders 
 A test file runs when a changed path is one of its inputs or lies under one of its input folders. A deleted path
 counts as present, so a test that still names a deleted or renamed module or file is chosen (and fails).
 
-Every test runs (fails closed) for: an event other than pull_request (main, merge queue, schedule, manual), a change
+The change: on pull_request, docs-scope's (the merge base .. the PR head, and the base .. GitHub's merge commit). On
+push, the pushed range: the event's `before` .. HEAD (HEAD must be $GITHUB_SHA, and `before` a commit of the checkout on
+HEAD's first-parent line, docs-scope's rule for a base). A push to a tag (a release), or a `before` that is missing, all zeros (a new branch) or not in
+the checkout (a force push, a shallow checkout; action.yml first tries to fetch it) runs every test. Unlike
+docs-scope's base, `before` need not have passed: a push run that went red or was cancelled is not tested again by the
+next push's run; a scheduled full run (every test) is what catches it.
+
+Every test runs (fails closed) for: an event other than pull_request and push (merge queue, schedule, manual), a change
 that is unknown or empty (docs-scope's rule: HEAD must be GitHub's merge commit), a change to the config, to a
 workflow file (.github/workflows/) or to a path the config's `always_all` names (the runner, shared helpers,
 fixtures), a Python file in a test's inputs that does not parse, a sys.path entry or importlib.import_module name it
@@ -116,6 +123,23 @@ ASSIGN = re.compile(r'^[ \t]*(?:export[ \t]+|local[ \t]+|readonly[ \t]+|declare[
 
 class AllTests(Exception):
     """Every test runs, for this reason."""
+
+
+ZERO_SHA = re.compile(r'0{40}|0{64}')
+
+
+def push_before(event_path):
+    """The push event's `before`: the branch's commit before this push; AllTests when there is none to diff from."""
+    try:
+        with open(event_path or '', 'rb') as f:
+            before = json.load(f)['before']
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise AllTests(f'cannot read the push\'s before commit from the event file ({type(e).__name__})')
+    if not isinstance(before, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', before):
+        raise AllTests('the push event has no before commit')
+    if ZERO_SHA.fullmatch(before):
+        raise AllTests('a new branch (the push\'s before commit is all zeros)')
+    return before
 
 
 class Partial:
@@ -1906,16 +1930,22 @@ def main(argv=None):
             raise SystemExit(f'test-select: {a.config}: ' + '; '.join(gaps))
         no_test_reads = extra['no_test_reads']
     try:
-        if a.event != 'pull_request':
+        if a.event not in ('pull_request', 'push'):
             raise AllTests(f'a {a.event} run runs every test')
         if a.changed:
             with open(a.changed, encoding='utf-8') as f:
                 changed = sorted({x for x in f.read().split('\n') if x})
         else:
+            base = ''
+            if a.event == 'push':
+                ref = os.environ.get('GITHUB_REF', '')
+                if not ref.startswith('refs/heads/'):   # a tag (a release) or an unknown ref: never a part
+                    raise AllTests(f'a push to {ref or "an unknown ref"} (not a branch) runs every test')
+                base = push_before(os.environ.get('GITHUB_EVENT_PATH', ''))
             cwd = os.getcwd()
             os.chdir(root)
             try:
-                rows, _, what = docs_scope.the_change(a.event, 'HEAD', '', sha=os.environ.get('GITHUB_SHA', ''),
+                rows, _, what = docs_scope.the_change(a.event, 'HEAD', base, sha=os.environ.get('GITHUB_SHA', ''),
                                                       event_path=os.environ.get('GITHUB_EVENT_PATH', ''))
             except docs_scope.Unclear as e:
                 raise AllTests(str(e))

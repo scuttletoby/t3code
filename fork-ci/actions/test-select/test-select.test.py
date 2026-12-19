@@ -108,17 +108,19 @@ class Repo(CleanEnv):
             self.commit('main moved', main_after)
         self.git('merge', '-q', '--no-ff', '-m', 'merge', 'pr')
 
-    def select(self, event='pull_request', sha=None, head_sha=None, config=CONFIG_PATH, rc=0):
-        """(all, chosen, stdout). The runner's view: $GITHUB_SHA is HEAD, the event's pull_request.head.sha HEAD^2."""
+    def select(self, event='pull_request', sha=None, head_sha=None, config=CONFIG_PATH, rc=0, before=None,
+               ref='refs/heads/main'):
+        """(all, chosen, stdout). The runner's view: $GITHUB_SHA is HEAD, the event's pull_request.head.sha HEAD^2
+        (and a push's `before`, when given)."""
         out, event_path = os.path.join(self.d, '.output'), os.path.join(self.d, '.event.json')
         listing = os.path.join(self.d, '.list')
         head = self.git('rev-parse', 'HEAD')
         parents = self.git('rev-list', '--parents', '-n', '1', 'HEAD').split()
         head_sha = (parents[2] if len(parents) == 3 else head) if head_sha is None else head_sha
         with open(event_path, 'w') as f:
-            json.dump({'pull_request': {'head': {'sha': head_sha}}}, f)
+            json.dump({'pull_request': {'head': {'sha': head_sha}}, **({} if before is None else {'before': before})}, f)
         env = {**os.environ, **ENV, 'GITHUB_OUTPUT': out, 'GITHUB_SHA': head if sha is None else sha,
-               'GITHUB_EVENT_PATH': event_path, 'RUNNER_TEMP': self.d}
+               'GITHUB_EVENT_PATH': event_path, 'RUNNER_TEMP': self.d, 'GITHUB_REF': ref}
         r = subprocess.run([sys.executable, '-I', SCRIPT, '--config', config, '--event', event], cwd=self.d,
                            capture_output=True, env=env)
         stdout = r.stdout.decode()
@@ -729,10 +731,10 @@ class Symlinks(Repo):
 # ---------------------------------------------------------------- every test runs (fails closed)
 
 class EveryTest(Repo):
-    def test_events_other_than_pull_request(self):   # main pushes, the merge queue, schedules, manual runs
+    def test_events_other_than_pull_request_and_push(self):   # the merge queue, schedules, manual runs
         self.base({})
         self.pr({'tools/alone.py': 'X = 2\n'})
-        for event in ('push', 'merge_group', 'schedule', 'workflow_dispatch', 'pull_request_target'):
+        for event in ('merge_group', 'schedule', 'workflow_dispatch', 'pull_request_target'):
             with self.subTest(event):
                 everything, chosen, out = self.select(event=event)
                 self.assertTrue(everything, out)
@@ -1114,6 +1116,70 @@ class Config(Repo):
         self.assertIn('\\n::warning::x', out)
 
 
+def fetch_step():
+    """The run: text of action.yml's step that fetches a push's before commit."""
+    with open(ACTION) as f:
+        lines = f.read().split('\n')
+    at = next(i for i, l in enumerate(lines) if "- name: Fetch the push's before commit" in l)
+    at = next(i for i in range(at, len(lines)) if lines[i].strip() == 'run: |') + 1
+    end = next((i for i in range(at, len(lines)) if lines[i].strip() and not lines[i].startswith(' ' * 8)), len(lines))
+    return textwrap.dedent('\n'.join(lines[at:end]))
+
+
+class Push(Repo):
+    """A push picks from the pushed range (the event's before .. HEAD); with no range to diff, every test."""
+
+    def test_the_pushed_range(self):   # only what the push changed, never what main had before it
+        self.base({'tests/test_tool.py': 'import sys\nsys.path.insert(0, "tools")\nimport alone\n'})
+        before = self.commit('an earlier push', {'tools/sub/test_sub.py': 'import unittest\n# earlier\n'})
+        self.commit('this push, 1 of 2', {'tools/alone.py': 'X = 2\n'})
+        self.commit('this push, 2 of 2', {'README.md': 'y\n'})
+        everything, chosen, out = self.select(event='push', before=before)
+        self.assertEqual((everything, chosen), (False, ['tests/test_tool.py']), out)
+        everything, chosen, out = self.select(event='push', before=self.git('rev-parse', 'HEAD^'))   # README only
+        self.assertEqual((everything, chosen), (False, []), out)
+        self.assertTrue(out.startswith('no tool test touched: '), out)
+
+    def test_a_new_branch_or_no_before(self):   # before all zeros (GitHub's new-branch push), none, or no range
+        self.base({})
+        self.commit('push', {'tools/alone.py': 'X = 2\n'})
+        head, parent = self.git('rev-parse', 'HEAD'), self.git('rev-parse', 'HEAD^')
+        for before, why, ref in (('0' * 40, 'a new branch', None), ('0' * 64, 'a new branch', None),
+                                 (None, 'cannot read the push\'s before commit', None),
+                                 ('main', 'the push event has no before commit', None),
+                                 (head, 'the change touches no file', None),   # a rerun of a push of nothing
+                                 (parent, 'a push to refs/tags/v1 (not a branch)', 'refs/tags/v1'),   # a release
+                                 (parent, 'a push to an unknown ref', '')):
+            with self.subTest(before=before, ref=ref):
+                everything, chosen, out = self.select(event='push', before=before,
+                                                      **({} if ref is None else {'ref': ref}))
+                self.assertEqual((everything, chosen), (True, self.every()), out)
+                self.assertIn(why, out.splitlines()[0])
+
+    def test_a_before_not_in_the_checkout(self):   # a force push: action.yml fetches it, then every test
+        self.base({})
+        gone = self.commit('pushed, then forced away', {'tools/alone.py': 'X = 2\n'})
+        self.git('branch', 'kept', gone)   # the remote still has it
+        self.git('reset', '-q', '--hard', self.basesha)
+        self.commit('the forced push', {'tools/sub/test_sub.py': 'import unittest\n# y\n'})
+        origin, self.d = self.d, tempfile.mkdtemp(prefix='test-select-clone-')
+        self.addCleanup(shutil.rmtree, self.d, True)
+        subprocess.run(['git', 'clone', '-q', '--no-local', '--single-branch', '-b', 'main', origin, self.d],
+                       check=True, capture_output=True, env={**os.environ, **ENV})
+        self.assertRaises(RuntimeError, self.git, 'cat-file', '-e', f'{gone}^{{commit}}')
+        missing = 'f' * 40   # a commit the remote does not have either: refused at once, never tried again
+        for before, why in ((missing, 'is not a commit here'), (gone, 'not on the first-parent line')):
+            with self.subTest(before):
+                r = subprocess.run(['bash', '-c', fetch_step()], cwd=self.d, capture_output=True, text=True,
+                                   env={**os.environ, **ENV, 'BEFORE': before})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual('could not fetch' in r.stdout, before == missing, r.stdout + r.stderr)
+                everything, chosen, out = self.select(event='push', before=before)
+                self.assertEqual((everything, chosen), (True, self.every()), out)
+                self.assertIn(why, out.splitlines()[0])
+        self.git('cat-file', '-e', f'{gone}^{{commit}}')   # fetched
+
+
 DECLARED = {
     'mode': 'declared',
     'tests': CONFIG['tests'],
@@ -1307,13 +1373,16 @@ class Action(CleanEnv):
     def test_runs_only_its_own_script(self):
         runs = re.findall(r'^\s*run: (.*)$', self.text, re.M)
         self.assertEqual(runs, ['exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require',   # the git-clean check of this pinned SHA
+                                '|',   # a push's before commit fetched (git only, no file of the checkout)
                                 'python3 -I "$GITHUB_ACTION_PATH/test_select.py" --config "$CONFIG" --event "$EVENT"'])
+        self.assertNotRegex(fetch_step(), r'\$GITHUB_WORKSPACE|\./|\bsource\b|(^|\s)\. ')
         self.assertNotIn('uses:', self.text)
         self.assertIn('using: composite', self.text)
 
     def test_inputs_reach_the_script_by_env_only(self):   # never ${{ }} inside run: (script injection)
-        for run in re.findall(r'^\s*run: (.*)$', self.text, re.M):
-            self.assertNotIn('${{', run)
+        for line in self.text.split('\n'):
+            if '${{' in line:
+                self.assertRegex(line, r'^\s*(if|value|[A-Z_]+): ', line)
 
     def test_declares_every_output_the_script_writes(self):
         for name in ('all', 'count', 'total', 'list', 'reason'):
