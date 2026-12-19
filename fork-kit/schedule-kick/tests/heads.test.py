@@ -64,7 +64,7 @@ class Heads(unittest.TestCase):
         self.alerts = []
         self.alert_ok = True        # False: the alert channel fails (the message is recorded as tried)
 
-    def alert(self, text):
+    def alert(self, text, event=None):
         self.alerts.append(text)
         return self.alert_ok, '' if self.alert_ok else 'no channel'
 
@@ -416,13 +416,47 @@ class Heads(unittest.TestCase):
         self.assertEqual(self.tick(NOW)[0], 1)
 
     def test_a_rate_limit_pauses_the_tick(self):
+        # a refusal is a pause, not an error: exit 0, `paused`, no wait of the entry's own; after the reset it calls
         self.api.fail['graphql'] = github.ApiError('rate limited', rate_limited=True, retry_after=600)
-        self.tick(NOW)
+        self.assertEqual(self.tick(NOW)[0], 0)
+        self.assertEqual(self.status()['result'], 'paused')
+        self.assertNotIn('retryAfter', self.state()['heads'].get(f'heads {REPO} {WF}', {}))
         del self.api.fail['graphql']
         self.api.answer = answer()
         code, out = self.tick(NOW + datetime.timedelta(minutes=5))
         self.assertEqual(self.status()['result'], 'paused')
         self.assertEqual(len([c for c in self.api.calls if c[0] == 'graphql']), 1)
+        self.assertEqual(self.tick(NOW + datetime.timedelta(minutes=11))[0], 0)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'graphql']), 2)
+
+    def test_a_refused_count_or_dispatch_keeps_the_marks(self):
+        # #7 is due with no mark, #8 has a retry mark that is due: a refusal is a pause (exit 0), no mark changes,
+        # and the head is sent on the first tick after the reset
+        self.api.answer = answer(prs=[pr(7, A), pr(8, B)])
+        self.tick(NOW)
+        state = self.state()
+        b = state['heads'][f'heads {REPO} {WF}']
+        b['seen'][A] = github.iso(NOW - datetime.timedelta(minutes=5))         # due first: the oldest
+        b['sent'][B] = {'at': github.iso(NOW), 'branch': 'feature-8', 'result': 'retry', 'tries': 1,
+                        'retryAfter': github.iso(NOW + datetime.timedelta(minutes=8)), 'error': 'HTTP 422 x'}
+        kick.write_json(os.path.join(self.state_dir, 'state.json'), state)
+        marks = dict(b['sent'])
+        refusal = github.ApiError('HTTP 403 rate limit', rate_limited=True, retry_after=60, status=403)
+
+        def bucket():
+            return self.state()['heads'][f'heads {REPO} {WF}']
+        for minutes, fail, fail_ref in ((10, {'count': refusal}, {}), (12, {}, {'feature-7': refusal}),
+                                        (14, {}, {'feature-8': refusal})):
+            self.api.fail, self.api.fail_ref = fail, fail_ref
+            code, out = self.tick(NOW + datetime.timedelta(minutes=minutes))
+            self.assertEqual((code, self.status()['result']), (0, 'paused'), out)
+            self.assertNotIn('failures', bucket())
+            self.assertEqual({k: v for k, v in bucket()['sent'].items() if k in marks or minutes < 14}, marks)
+        self.assertEqual(self.sent(), [('feature-7', A), ('feature-7', A), ('feature-8', B)])  # #7 after the reset
+        self.api.fail_ref = {}
+        self.assertEqual(self.tick(NOW + datetime.timedelta(minutes=16))[0], 0)
+        self.assertEqual(self.sent()[-1], ('feature-8', B))                    # #8 after the reset
+        self.assertEqual(bucket()['sent'][B]['result'], 'dispatched')
 
     def test_a_low_graphql_budget_pauses(self):
         self.api.answer = answer(remaining=50)
@@ -718,6 +752,12 @@ class RedCheck(unittest.TestCase):
                                    'Heads.test_a_head_that_moved_while_github_answered_waits_for_the_next_pass'),
             'unknown suites': ('heads', "type(total) is int and total <= len(suites['nodes'])", 'True',
                                'Heads.test_more_check_suites_than_read_and_none_a_run_sends_nothing'),
+            'a refused run count is a pause': (
+                'heads', "                    refused(e, 'run count')\n                    break\n",
+                '                    pass\n', 'Heads.test_a_refused_count_or_dispatch_keeps_the_marks'),
+            'a refused dispatch is a pause': (
+                'heads', "                refused(e, f'{h.what} {h.sha[:12]}')\n                break\n",
+                '                pass\n', 'Heads.test_a_refused_count_or_dispatch_keeps_the_marks'),
             'refused once': ('heads', 'if permanent(e):', 'if False:',
                              'Heads.test_a_refusal_of_the_inputs_is_recorded_and_not_sent_again'),
             'lost said': ("heads", "mark['result'] = 'lost'", "pass",
