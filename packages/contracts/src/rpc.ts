@@ -538,6 +538,7 @@ import {
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
 import { WsForkMcpProfileFactsRpc } from "./forkMcpProfileFacts.ts"; // Fork (MCP profile facts)
+import * as ForkOwnerViews from "./forkOwnerViews.ts"; // Fork (owner views)
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
@@ -3062,4 +3063,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
   WsForkMcpProfileFactsRpc, // Fork (MCP profile facts)
+  ForkOwnerViews.WsForkOwnerReadRpc, // Fork (owner views)
+  ForkOwnerViews.WsForkOwnerActRpc, // Fork (owner views)
 ).middleware(RpcScopeAuthorization);

@@ -273,6 +273,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.subscribeServerLifecycle]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeAuthAccess]: AuthAccessReadScope,
   "fork.mcpProfileFacts": AuthOrchestrationReadScope, // Fork (MCP profile facts)
+  "fork.ownerRead": AuthOrchestrationReadScope, // Fork (owner views)
+  "fork.ownerAct": AuthOrchestrationOperateScope, // Fork (owner views)
 } as const satisfies Readonly<Record<WsRpcMethod, AuthEnvironmentScope>>;
 
 export function requiredScopeForRpcMethod(method: string): AuthEnvironmentScope {
