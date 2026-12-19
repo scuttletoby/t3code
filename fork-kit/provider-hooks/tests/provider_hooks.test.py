@@ -1,0 +1,239 @@
+"""provider-hooks on a stand-in root: what is carried, rerun / stopped run / old and empty state, the
+Antigravity adapter's answers, and install + uninstall. Run: python3 -I -B fork-kit/provider-hooks/tests/provider_hooks.test.py"""
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+
+TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bin', 'provider-hooks')
+
+# a guard like the kit's: reads the Claude hook input, refuses a command naming BAD (exit 2), and logs its input
+GUARD = """#!/bin/sh
+cat > "$(dirname "$0")/seen.json"
+grep -q BAD "$(dirname "$0")/seen.json" && { echo "refused: names BAD" >&2; exit 2; }
+grep -q CRASH "$(dirname "$0")/seen.json" && exit 1
+grep -q JSONDENY "$(dirname "$0")/seen.json" && {
+  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"json no"}}'; }
+exit 0
+"""
+
+
+class Root:
+    def __init__(self, td):
+        self.root = td
+        self.bin = os.path.join(td, 'g')
+        os.makedirs(self.bin)
+        self.guard = os.path.join(self.bin, 'leak-guard')
+        with open(self.guard, 'w') as fh:
+            fh.write(GUARD)
+        os.chmod(self.guard, 0o755)
+        self.home = td + pwd.getpwuid(os.getuid()).pw_dir
+        os.makedirs(self.home)
+        self.machine({'provider-hooks': {'antigravityUsers': [pwd.getpwuid(os.getuid()).pw_name]}})
+
+    def p(self, path):
+        return self.root + path
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(self.p(path)), exist_ok=True)
+        with open(self.p(path), 'w') as fh:
+            fh.write(text)
+
+    def read(self, path):
+        with open(self.p(path)) as fh:
+            return fh.read()
+
+    def machine(self, data):
+        self.write('/etc/fork-kit/machine.json', json.dumps(data))
+
+    def source(self, name, groups):
+        self.write(f'/etc/claude-code/managed-settings.d/{name}', json.dumps({'hooks': {'PreToolUse': groups}}))
+
+    def hook(self, matcher, closed, timeout=30):
+        cmd = f'g={self.guard}; [ -r "$g" ] || exit 2; "$g" || {{ c=$?; [ "$c" = 2 ] || echo "failed" >&2; exit 2; }}' \
+            if closed else f'exec {self.guard}'
+        h = {'type': 'command', 'command': cmd, 'timeout': timeout}
+        if closed:
+            h['onFailure'] = 'block'
+        return {'matcher': matcher, 'hooks': [h]}
+
+    def run(self, *args, stdin=None, env=None):
+        return subprocess.run([sys.executable, '-IB', TOOL, '--root', self.root, *args], input=stdin,
+                              capture_output=True, text=True, env=env)
+
+    def agy(self, index, event):
+        r = subprocess.run([sys.executable, '-IB', TOOL, 'agy-hook',
+                            self.p('/etc/fork-kit/provider-hooks/antigravity-plan.json'), str(index)],
+                           input=json.dumps(event), capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout)
+
+
+def agy_shell(cmd, cwd='/'):
+    return {'toolCall': {'id': 't1', 'name': 'run_command', 'args': {'CommandLine': cmd, 'Cwd': cwd}},
+            'conversationId': 'c1', 'cwd': cwd, 'hookEventName': 'PreToolUse'}
+
+
+class ProviderHooks(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.r = Root(self.td.name)
+        r = self.r
+        r.source('agent-guards.json', [
+            r.hook('Write|Edit|MultiEdit', False),
+            r.hook('Bash|Monitor', True, 600),
+            r.hook('Bash', False),
+            r.hook('Read', False),
+            r.hook('^mcp__.+__(create_issue|comment_on_issue)$', True, 600),
+            r.hook('Bash|Monitor|Read|Grep', False),
+            {'hooks': [{'type': 'command', 'command': 'true'}]},
+        ])
+        r.source('model-guard.json', [r.hook('^(Agent|Task|mcp__.+__delegate_task)$', True)])
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_apply_writes_each_provider_and_reruns_clean(self):
+        r = self.r
+        res = r.run('apply')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        req = tomllib.loads(r.read('/etc/codex/requirements.toml'))
+        self.assertIs(req['features']['hooks'], True)
+        self.assertEqual(req['hooks']['managed_dir'], '/usr/local/libexec/provider-hooks/codex')
+        groups = req['hooks']['PreToolUse']
+        self.assertEqual([g['matcher'] for g in groups],
+                         ['^Bash$', '^Bash$', '^mcp__.+__(create_issue|comment_on_issue)$', '^Bash$'])
+        self.assertEqual(groups[0]['hooks'][0]['timeout'], 600)
+        for g in groups:   # every named script exists, is executable and holds the guard's own command
+            script = r.p(g['hooks'][0]['command'])
+            self.assertTrue(os.stat(script).st_mode & stat.S_IXUSR)
+            self.assertIn(r.guard, r.read(g['hooks'][0]['command']))
+        self.assertIn('left out agent-guards.json None: catch-all', res.stdout)
+        self.assertIn("left out model-guard.json '^(Agent|Task|mcp__.+__delegate_task)$'", res.stdout)
+        agy = json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))
+        pre = agy['fork-guards']['PreToolUse']
+        self.assertEqual([g['matcher'] for g in pre], ['run_command|shell_exec'] * 2 + ['mcp.*', 'run_command|shell_exec'])
+        link = os.path.join(r.home, '.gemini', 'config', 'hooks.json')
+        self.assertEqual(os.readlink(link), r.p('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))
+        # runs again: nothing to write, check is clean
+        again = r.run('apply')
+        self.assertNotIn('wrote', again.stdout)
+        self.assertEqual(r.run('check').returncode, 0)
+
+    def test_old_half_done_and_empty_state(self):
+        r = self.r
+        self.assertEqual(r.run('apply').returncode, 0)
+        good = r.read('/etc/codex/requirements.toml')
+        # a broken source file (a kit install half-way): refused, last good files kept
+        r.write('/etc/claude-code/managed-settings.d/zz.json', '{"hooks": ')
+        res = r.run('apply')
+        self.assertEqual(res.returncode, 1)
+        self.assertIn('zz.json', res.stderr)
+        self.assertEqual(r.read('/etc/codex/requirements.toml'), good)
+        os.unlink(r.p('/etc/claude-code/managed-settings.d/zz.json'))
+        # a stopped run: leftover temp file, a script deleted, requirements gone -> one apply repairs all
+        r.write('/etc/fork-kit/provider-hooks/.antigravity-hooks.json.x.ph-tmp', 'half')
+        os.unlink(r.p('/etc/codex/requirements.toml'))
+        os.unlink(r.p('/usr/local/libexec/provider-hooks/codex/01-leak-guard'))
+        self.assertEqual(r.run('check').returncode, 1)
+        self.assertEqual(r.run('apply').returncode, 0)
+        self.assertEqual(r.read('/etc/codex/requirements.toml'), good)
+        self.assertFalse(any(n.endswith('.ph-tmp') for n in os.listdir(r.p('/etc/fork-kit/provider-hooks'))))
+        # a guard group goes away: its script goes too
+        r.source('agent-guards.json', [r.hook('Bash|Monitor', True, 600)])
+        r.run('apply')
+        self.assertEqual(os.listdir(r.p('/usr/local/libexec/provider-hooks/codex')), ['01-leak-guard'])
+        # empty state: no source folder -> no guards carried, files stay valid
+        for n in os.listdir(r.p('/etc/claude-code/managed-settings.d')):
+            os.unlink(r.p('/etc/claude-code/managed-settings.d/' + n))
+        self.assertEqual(r.run('apply').returncode, 0)
+        self.assertNotIn('PreToolUse', tomllib.loads(r.read('/etc/codex/requirements.toml'))['hooks'])
+        self.assertEqual(json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json')), {})
+        self.assertEqual(os.listdir(r.p('/usr/local/libexec/provider-hooks/codex')), [])
+        # someone else's files are never overwritten: reported, exit 1
+        r.write('/etc/codex/requirements.toml', 'allowed_sandbox_modes = ["read-only"]\n')
+        link = os.path.join(r.home, '.gemini', 'config', 'hooks.json')
+        os.unlink(link)
+        with open(link, 'w') as fh:
+            fh.write('{"mine": {}}')
+        res = r.run('apply')
+        self.assertEqual(res.returncode, 1)
+        self.assertIn('requirements.toml was not written by this tool', res.stderr)
+        self.assertIn('real file', res.stderr)
+        self.assertEqual(r.read('/etc/codex/requirements.toml'), 'allowed_sandbox_modes = ["read-only"]\n')
+        with open(link) as fh:
+            self.assertEqual(fh.read(), '{"mine": {}}')
+
+    def test_antigravity_answers(self):
+        r = self.r
+        r.run('apply')
+        seen = os.path.join(r.bin, 'seen.json')
+        # 0: fail-closed Bash guard. Refusal -> deny with the guard's reason; pass -> {} (never "allow")
+        self.assertEqual(r.agy(0, agy_shell('gh issue create BAD')),
+                         {'decision': 'deny', 'reason': 'refused: names BAD'})
+        with open(seen) as fh:
+            ev = json.load(fh)
+        self.assertEqual((ev['tool_name'], ev['tool_input'], ev['tool_use_id'], ev['session_id'], ev['cwd']),
+                         ('Bash', {'command': 'gh issue create BAD'}, 't1', 'c1', '/'))
+        self.assertEqual(r.agy(0, agy_shell('ls')), {})
+        self.assertEqual(r.agy(1, agy_shell('JSONDENY')), {'decision': 'deny', 'reason': 'json no'})
+        # a guard that fails: fail-closed refuses, fail-open lets it through
+        self.assertEqual(r.agy(0, agy_shell('CRASH'))['decision'], 'deny')
+        self.assertEqual(r.agy(1, agy_shell('CRASH')), {})
+        # a shell call whose command cannot be read: fail-closed refuses
+        bad = agy_shell('x')
+        del bad['toolCall']['args']['CommandLine']
+        self.assertEqual(r.agy(0, bad)['decision'], 'deny')
+        # MCP: ServerName/ToolName map to the Claude name; other tools never reach the guard
+        os.unlink(seen)
+        mcp = {'toolCall': {'id': 't2', 'name': 'mcp_tool', 'args': {
+            'ServerName': 't3-code', 'ToolName': 'create_issue', 'Arguments': '{"title": "BAD"}'}}, 'cwd': '/'}
+        self.assertEqual(r.agy(2, mcp)['decision'], 'deny')
+        with open(seen) as fh:
+            ev = json.load(fh)
+        self.assertEqual((ev['tool_name'], ev['tool_input']), ('mcp__t3-code__create_issue', {'title': 'BAD'}))
+        os.unlink(seen)
+        mcp['toolCall']['args']['ToolName'] = 'list_issues'
+        self.assertEqual(r.agy(2, mcp), {})
+        self.assertFalse(os.path.exists(seen))
+        # a missing plan refuses (the guard cannot be read)
+        os.unlink(r.p('/etc/fork-kit/provider-hooks/antigravity-plan.json'))
+        self.assertEqual(r.agy(0, agy_shell('ls'))['decision'], 'deny')
+
+    def test_install_and_uninstall(self):
+        r = self.r
+        fake = os.path.join(r.root, 'fakebin')
+        os.makedirs(fake)
+        with open(os.path.join(fake, 'systemctl'), 'w') as fh:
+            fh.write(f'#!/bin/sh\necho "$@" >> {r.root}/systemctl.log\n')
+        os.chmod(os.path.join(fake, 'systemctl'), 0o755)
+        env = dict(os.environ, PATH=fake + ':' + os.environ.get('PATH', '/usr/bin:/bin'))
+        res = r.run('install', env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('PathChanged=/etc/claude-code/managed-settings.d',
+                      r.read('/etc/systemd/system/provider-hooks.path'))
+        self.assertTrue(os.path.exists(r.p('/usr/local/libexec/provider-hooks/provider-hooks')))
+        with open(os.path.join(r.root, 'systemctl.log')) as fh:
+            self.assertIn('enable --now provider-hooks.path', fh.read())
+        self.assertEqual(r.run('install', env=env).returncode, 0)   # again: no harm
+        # the written Antigravity command runs as is (it names the installed copy)
+        agy = json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))
+        cmd = agy['fork-guards']['PreToolUse'][0]['hooks'][0]['command']
+        out = subprocess.run(['/bin/sh', '-c', cmd], input=json.dumps(agy_shell('echo BAD')), capture_output=True,
+                             text=True)
+        self.assertEqual(json.loads(out.stdout)['decision'], 'deny', out.stderr)
+        self.assertEqual(r.run('uninstall', env=env).returncode, 0)
+        for gone in ('/etc/codex/requirements.toml', '/etc/fork-kit/provider-hooks', '/usr/local/libexec/provider-hooks/codex',
+                     '/etc/systemd/system/provider-hooks.path', '/usr/local/libexec/provider-hooks/provider-hooks'):
+            self.assertFalse(os.path.exists(r.p(gone)), gone)
+        self.assertFalse(os.path.lexists(os.path.join(r.home, '.gemini', 'config', 'hooks.json')))
+        self.assertEqual(r.run('uninstall', env=env).returncode, 0)   # again: nothing left, no error
+
+
+if __name__ == '__main__':
+    unittest.main()
