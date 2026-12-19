@@ -27,6 +27,13 @@ export function turnFallbackOff(options: { env?: NodeJS.ProcessEnv | undefined }
   options.env = { ...(options.env ?? process.env), [NO_REFUSAL_FALLBACK_ENV]: "1" };
 }
 
+/**
+ * Upstream follows a session-wide refusal fallback: it moves the live process and the thread to
+ * the fallback model. The fork refuses the fallback instead (`observe`), so the thread keeps the
+ * model it asked for and the next turn sets that model on the process again.
+ */
+export const followsRefusalFallback: boolean = false;
+
 /** Why a model id cannot be compared: a custom model, or an id the catalog does not list. */
 type UnplacedKind = "custom" | "not-in-catalog";
 
