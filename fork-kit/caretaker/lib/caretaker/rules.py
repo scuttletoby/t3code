@@ -5,7 +5,7 @@ An action is a dict with `type` and `key` (stable across runs: the same situatio
 writer must find again right before it writes (`from`, `head`, `sha`, ...). A finding is what the caretaker does
 not fix: `{kind, ref, text, next, handled}`; `handled` ones (somebody works on it, a writer is queued) are only
 counted in the report."""
-import datetime, re
+import datetime, json, re
 
 UNCHECKED = re.compile(r'^\s*[-*] \[ \] ', re.M)
 STATE_BLOCK = re.compile(r'<!-- issue-state -->(.*?)<!-- /issue-state -->', re.S)
@@ -119,12 +119,14 @@ def plan_runners(events, now, hours=6, alert=3):
                    for r, es in by.items() if len(es) >= alert), key=lambda x: -x[1])
 
 
-def plan_prs(cfg, prs, work, seen, queued, now, ci=None):
+def plan_prs(cfg, prs, work, seen, queued, now, ci=None, failing=None):
     """Open pull requests: stuck ones get a writer through the slot filler (cfg.stuck.<kind> == 'queue') once per
     head, or a finding. `seen` {key: first seen} is updated in place (keys not seen this run are dropped by the
     caller). `ci` {PR number: (rerun runs, again runs)} are red heads that failed before their tests ran (plan_ci):
-    a first failure is rerun at once, a repeat becomes kind 'infra' (a writer for the owner-bypass path)."""
-    ci = ci or {}
+    a first failure is rerun at once, a repeat becomes kind 'infra' (a writer for the owner-bypass path).
+    `failing` {PR number: [failed run names]}: a red writer starts once per (PR, head, failing checks); a check that
+    newly fails at the same head starts one more, nothing else does (see `covered`)."""
+    ci, failing = ci or {}, failing or {}
     repo, st = cfg['repo'], cfg['stuck']
     skip = set(cfg['skipLabels'])
     actions, findings, keys = [], [], set()
@@ -137,6 +139,12 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None):
             continue
         if cfg['ownerLabel'] in pr['labels']:
             findings.append(finding('pr.owner', ref, 'waits on the owner (owner label)', 'the owner decides'))
+            continue
+        why = parked(pr, cfg.get('parkedLabels') or ())
+        if why:
+            f = finding('pr.parked', ref, why, '', True)
+            f['parked'] = True
+            findings.append(f)
             continue
         kind, words = pr_problem(pr, now, st)
         if not kind:
@@ -158,15 +166,21 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None):
             words = ('failed again after one rerun, before its tests ran (checkout, network or a known flaky '
                      'test): ' + ', '.join(f'{r["name"]} run {r["id"]}' for r in again))
         key = f'{kind}:{n}:{pr["head"][:12]}'
+        checks = [c for c in failing.get(n) or [] if isinstance(c, str)] if kind == 'red' else []
+        if checks:
+            words = f'{words} ({", ".join(checks)})'
         keys.add(key)
         first = seen.setdefault(key, now)
         quiet = now - max(ts(pr['committedAt']) or now, ts(pr['updatedAt']) or now)
         grace = st['graceMinutes'] * 60
         who = work.names(repo, n)
         mode = st.get('red' if kind == 'infra' else kind, 'report')
-        if key in queued:
+        if key in queued and covered(queued[key], checks):
             q = queued[key]
-            if who and not who[0].startswith('unknown'):
+            if q.get('id') == 'comment':
+                findings.append(finding(f'pr.{kind}', ref, f'{words}; its cause is in a PR comment at this head '
+                                        f'({q.get("url") or "?"}): no second writer', 'act on that comment'))
+            elif who and not who[0].startswith('unknown'):
                 findings.append(finding(f'pr.{kind}', ref, f'{words}; writer `{q["id"]}` queued', '', True))
             elif now - q['at'] < st['writerHours'] * 3600:
                 findings.append(finding(f'pr.{kind}', ref, f'{words}; writer `{q["id"]}` queued {ago(now - q["at"])}'
@@ -189,7 +203,8 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None):
             grace = 0                                      # CI ran twice and nobody pushed: nothing to wait for
         if mode == 'queue' and now - first >= grace and quiet >= grace:
             actions.append({'type': 'queue.writer', 'key': key, 'kind': kind, 'pr': n, 'head': pr['head'],
-                            'branch': pr['branch'], 'base': pr['base'], 'title': pr['title'], 'words': words})
+                            'branch': pr['branch'], 'base': pr['base'], 'title': pr['title'], 'words': words,
+                            'checks': checks})
             continue
         if mode == 'queue':
             findings.append(finding(f'pr.{kind}', ref, f'{words}; a writer is queued once it is '
@@ -197,6 +212,51 @@ def plan_prs(cfg, prs, work, seen, queued, now, ci=None):
         else:
             findings.append(finding(f'pr.{kind}', ref, f'{words}; nobody works on it', _next(kind)))
     return actions, findings, keys
+
+
+PARKED_TITLE = re.compile(r'(?<![\w-])parked\b[^)\]]*', re.I)
+
+
+def parked(pr, labels):
+    """Why a PR is parked on purpose (red or idle by design, e.g. waiting for an upstream change), or None: a
+    parked label, or "parked ..." in its title (the words up to a closing bracket are the reason). No writer then."""
+    hit = next((x for x in pr['labels'] if x in labels), None)
+    if hit:
+        return f'label {hit}'
+    m = PARKED_TITLE.search(pr.get('title') or '')
+    return m.group(0).strip() if m else None
+
+
+def covered(q, checks):
+    """Whether a queued entry already covers these failing checks at its head. An entry that names no checks (old
+    state, or the checks were not readable when it was queued) covers every check: unknown never starts a second
+    writer. Only a check that newly fails at the same head is not covered."""
+    qc = q.get('checks') if isinstance(q, dict) else None
+    if not isinstance(qc, list) or not qc or not checks:
+        return True
+    return set(checks) <= set(qc)
+
+
+RED_MARK = re.compile(r'<!-- caretaker-red head=([0-9a-f]{40}) checks=(\[[^\n]*?\]) -->')
+
+
+def red_mark(head, checks):
+    """The line a red writer ends its PR comment with when it stops without a push: the cause is told, so no other
+    writer starts for this head and these checks."""
+    return f'<!-- caretaker-red head={head} checks={json.dumps(sorted(checks))} -->'
+
+
+def red_told(comments, head, checks):
+    """The URL of a PR comment that already tells the cause of these failing checks at this head, or None."""
+    for c in comments:
+        for m in RED_MARK.finditer(c.get('body') or ''):
+            try:
+                told = json.loads(m.group(2))
+            except ValueError:
+                continue
+            if m.group(1) == head and isinstance(told, list) and set(checks) <= set(told):
+                return c.get('url') or '?'
+    return None
 
 
 def _next(kind):

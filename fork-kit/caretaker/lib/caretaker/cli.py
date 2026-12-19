@@ -72,6 +72,9 @@ def load_config(path):
             raise ConfigError(f'{r["name"]}: a stuck kind set to "queue" needs writer.parentThreadId')
         r.setdefault('skipLabels', [])
         r.setdefault('ownerLabel', 'status:needs-owner-decision')
+        r.setdefault('parkedLabels', ['parked'])
+        if not isinstance(r['parkedLabels'], list) or not all(isinstance(x, str) and x for x in r['parkedLabels']):
+            raise ConfigError(f'{r["name"]}: parkedLabels must be a list of label names')
         r.setdefault('protectedBranches', [])
         r.setdefault('deleteMergedBranches', False)
         r.setdefault('closeDelivered', False)
@@ -173,21 +176,27 @@ def _due(st, key, minutes, now):
 
 
 def _ci_read(gh, r, prs, rs, state, now, errs):
-    """Red heads whose finished runs failed before their tests ran: {PR number: (rerun, again)} (rules.plan_ci).
-    A run attempt's jobs are read once (cached in the state by run and attempt); a job log only when the repository
-    names known flaky tests. Infra failures are kept per runner for the runner alert."""
+    """Red heads: ({PR number: (rerun, again)} for those whose finished runs failed before their tests ran
+    (rules.plan_ci; only with stuck.infra 'rerun'), {PR number: [names of its failed runs]}: the failing checks a red
+    writer is keyed by). A run attempt's jobs are read once (cached in the state by run and attempt); a job log only
+    when the repository names known flaky tests. Infra failures are kept per runner for the runner alert."""
     st, repo, skip = r['stuck'], r['repo'], set(r['skipLabels'])
-    cache, used, out = rs.get('ci') or {}, set(), {}
+    cache, used, out, failing = rs.get('ci') or {}, set(), {}, {}
     etags = rs.get('runsEtag') if isinstance(rs.get('runsEtag'), dict) else {}
     heads = set()
     seen_jobs = {e.get('job') for e in state['runnerEvents']}
     for pr in prs:
         if (pr['checks'] not in ('FAILURE', 'ERROR') or pr['fork'] or r['ownerLabel'] in pr['labels']
+                or rules.parked(pr, r.get('parkedLabels') or ())
                 or any(l in skip for l in pr['labels'])):
             continue
         try:
             heads.add(pr['head'])
             runs = snapshot.head_runs(gh, repo, pr['head'], etags)
+            failing[pr['number']] = sorted({x['name'] for x in runs if x['status'] == 'completed'
+                                            and x['conclusion'] in rules.FAILED})
+            if st['infra'] != 'rerun':
+                continue
             causes = {}
             for run_ in runs:
                 if run_['status'] != 'completed' or run_['conclusion'] not in rules.FAILED:
@@ -227,7 +236,7 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
             errs.append(f'CI runs of #{pr["number"]} ({e})')
     rs['ci'] = {k: v for k, v in cache.items() if k in used}
     rs['runsEtag'] = {k: v for k, v in etags.items() if k in heads}
-    return out
+    return out, failing
 
 
 def cycle(cfg, gh, work, now, dry_run=False, run=None):
@@ -290,8 +299,9 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         if r.get('mainRed'):
             t3 = getattr(work, 't3', None)
             findings[name] += mainred.check(gh, r, default, rs, now, write, t3.notify if t3 else None, errors[name])
-        ci = _ci_read(gh, r, prs, rs, state, now, errors[name]) if r['stuck']['infra'] == 'rerun' else {}
-        a, f, keys = rules.plan_prs(r, prs, work, rs['seen'], rs['queued'], now, ci)
+        ci, failing = (_ci_read(gh, r, prs, rs, state, now, errors[name])
+                       if r['stuck']['infra'] == 'rerun' or r['stuck']['red'] == 'queue' else ({}, {}))
+        a, f, keys = rules.plan_prs(r, prs, work, rs['seen'], rs['queued'], now, ci, failing)
         rs['seen'] = {k: v for k, v in rs['seen'].items() if k in keys}
         rs['queued'] = {k: v for k, v in rs['queued'].items() if now - v['at'] < 14 * 86400}
         ctx['queued'] = rs['queued']

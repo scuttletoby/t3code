@@ -181,13 +181,24 @@ class Applier:
         pr = snapshot.one_pr(self.gh, repo, a['pr'])
         if pr['state'] != 'OPEN' or pr['head'] != a['head']:
             return 'skip', 'closed or pushed since the read', None
+        if rules.parked(pr, cfg.get('parkedLabels') or ()):
+            return 'skip', 'parked since the read', None
         kind, words = rules.pr_problem(pr, self.now(), cfg['stuck'])
         if a['kind'] == 'infra' and kind == 'red':
             kind, words = 'infra', a['words']              # still red at the head the runs failed on
         if kind != a['kind']:
             return 'skip', f'no longer {a["kind"]}', None
+        checks = a.get('checks') or []
         iid = f'care-{cfg["name"]}-{a["kind"]}-{a["pr"]}-{a["head"][:7]}'
-        rec = {'id': iid, 'pr': a['pr'], 'head': a['head'], 'kind': a['kind']}
+        if checks:              # one writer per (PR, head, failing checks): a new failing check is a new id
+            iid += '-' + digest('\n'.join(sorted(checks)))[:6]
+        rec = {'id': iid, 'pr': a['pr'], 'head': a['head'], 'kind': a['kind'], 'checks': checks}
+        if checks:
+            url = rules.red_told(snapshot.pr_comments(self.gh, repo, a['pr'], pr.get('committedAt')), a['head'],
+                                 checks)
+            if url:             # told already (by a writer whose state was lost, or a person): no second writer
+                ctx['queued'][a['key']] = {'id': 'comment', 'at': self.now(), 'checks': checks, 'url': url}
+                return 'skip', f'its cause is already in a PR comment at this head ({url})', None
         if not self.write:
             return 'would', f'queue writer {iid}', rec
         brief = self._brief(iid, w, self._task(a, repo, words, cfg['ownerLabel']))
@@ -200,7 +211,9 @@ class Applier:
         st, why = self._add(iid, item)
         if st != 'ok':
             return 'skip', f'slot filler: {why}', None
-        ctx['queued'][a['key']] = {'id': iid, 'at': self.now()}
+        old = ctx['queued'].get(a['key'])
+        had = old.get('checks') if isinstance(old, dict) and isinstance(old.get('checks'), list) else []
+        ctx['queued'][a['key']] = {'id': iid, 'at': self.now(), 'checks': sorted(set(had) | set(checks))}
         return 'done', f'queued writer {iid}', rec
 
     def _ci_rerun(self, a, ctx):
@@ -318,10 +331,17 @@ class Applier:
             return head + (f'Bring it onto origin/{a["base"]} by replaying ONLY its own changes (cherry-pick, or one '
                            'new commit); never merge the base into the branch. Keep both sides\' intent, run the tests '
                            'the change touches, push with --force-with-lease=<branch>:<head above>, then stop.\n')
+        told = ''
+        if a.get('checks'):
+            told = ('If you stop without a push (the red is not this PR\'s code, or it waits on something else), '
+                    'post ONE PR comment with the cause and end it with this exact line, so no second writer starts '
+                    f'for this head and these checks:\n{rules.red_mark(a["head"], a["checks"])}\n')
         return head + ('Make its failing checks green at the root: no reruns as the fix, no skips, no weakened '
-                       'asserts. A check that is red for something this PR does not touch: show that (the same '
-                       f'check red on {a["base"]}) in a PR comment instead of changing unrelated code. Push, then '
-                       'stop.\n')
+                       'asserts. Read the rules and config that decide a check from the current '
+                       f'{a["base"]}, not from the merge the check ran on (an old base can carry old config). A '
+                       'check that is red for something this PR does not touch: show that (the same check red on '
+                       f'{a["base"]}, or a stale base) in a PR comment instead of changing unrelated code. Push, '
+                       'then stop.\n' + told)
 
     def _brief(self, iid, w, task):
         header = ''

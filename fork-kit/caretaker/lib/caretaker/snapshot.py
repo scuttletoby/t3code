@@ -1,6 +1,7 @@
 """What GitHub says now, as plain dicts. Every list is read whole or the read fails (GhError): a page missing, a
 count that does not add up or an answer with errors is never taken for "there is nothing" (README, "Safety")."""
 import re
+import urllib.parse
 
 from .gh import GhError
 
@@ -170,6 +171,22 @@ def one_pr(gh, repo, number):
     if not node:
         raise GhError(f'{repo}#{number}: not readable', missing=True)
     return pr_view(node)
+
+
+def pr_comments(gh, repo, number, since=None, pages=10):
+    """[{url, body}] of a pull request's comments (updated since `since`, an ISO time, when given), read whole or a
+    GhError."""
+    split(repo)
+    q = f'&since={urllib.parse.quote(since, safe="")}' if since else ''
+    out = []
+    for page in range(1, pages + 1):
+        data = gh.rest('GET', f'repos/{repo}/issues/{int(number)}/comments?per_page=100&page={page}{q}')
+        if not isinstance(data, list):
+            raise GhError(f'{repo}#{number}: comments not readable')
+        out += [{'url': c.get('html_url') or '', 'body': c.get('body') or ''} for c in data if isinstance(c, dict)]
+        if len(data) < 100:
+            return out
+    raise GhError(f'{repo}#{number}: more than {pages * 100} comments: not read whole')
 
 
 def items(gh, repo, numbers):
@@ -346,7 +363,8 @@ def branch_runs(gh, repo, workflow, branch, cache, page=20):
     `created`. Read with the ETag kept in `cache` ({workflow: {etag, runs}}): a 304 gives back the runs read last
     time and costs no rate limit."""
     split(repo)
-    path = (f'repos/{repo}/actions/workflows/{workflow}/runs?branch={branch}&per_page={int(page)}'
+    path = (f'repos/{repo}/actions/workflows/{workflow}/runs?branch={urllib.parse.quote(branch, safe="")}'
+            f'&per_page={int(page)}'
             '&exclude_pull_requests=true')
     old = _cached(cache.get(workflow))
     data, etag = gh.get_if_changed(path, old['etag'] if old else None)
