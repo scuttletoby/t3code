@@ -114,6 +114,16 @@ GH_EVENT_VALUE = {'--resource', '--event', '--subscription', '--count', '--timeo
 GH_EVENT_SWITCH = {'--follow', '--help', '-h'}
 GH_EVENT_WORDS = {('listen',): 0, ('subscription', 'create'): 0, ('subscription', 'list'): 0,
                   ('subscription', 'ls'): 0, ('subscription', 'view'): 1, ('subscription', 'delete'): 1}
+# `gh project` card and link commands send GitHub only ids, option ids, numbers, dates, an owner login, a repo or team
+# name and the URL of an existing issue or pull request: no text of the command shows anywhere (a card of a private
+# issue shows only to those who may see the issue). Only these subcommands, flags and a project number count as
+# posting nothing; `--text`, `--title`, `--body`, `--field`/`--value`, item-create, edit, create, copy and any flag a
+# later gh adds are posts.
+GH_PROJECT_WORDS = {'item-add', 'item-archive', 'item-delete', 'item-edit', 'item-list', 'field-list', 'link', 'unlink'}
+GH_PROJECT_VALUE = {'--owner', '--url', '--id', '--project-id', '--field-id', '--single-select-option-id',
+                    '--iteration-id', '--number', '--date', '--format', '-q', '--jq', '-t', '--template', '-L',
+                    '--limit', '-R', '--repo', '-T', '--team'}
+GH_PROJECT_SWITCH = {'--undo', '--clear', '--help', '-h'}
 CURL_WRITES = ('-d', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--data-ascii', '--json', '-F',
                '--form', '--form-string', '-T', '--upload-file')
 WGET_WRITES = ('--post-data', '--post-file', '--body-data', '--body-file')
@@ -518,6 +528,28 @@ def gh_event_posts(args):
     return True
 
 
+def gh_project_posts(args):
+    """Whether `gh project ARGS` can post: anything but GH_PROJECT_WORDS with GH_PROJECT_VALUE/SWITCH flags and at most
+    one project number."""
+    words, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith('-'):
+            flag = a.split('=', 1)[0]
+            if flag in GH_PROJECT_VALUE:
+                i += 1 if '=' in a else 2
+                continue
+            if flag in GH_PROJECT_SWITCH:
+                i += 1
+                continue
+            return True
+        words.append(a)
+        i += 1
+    if not words:
+        return False   # gh prints its help
+    return not (words[0] in GH_PROJECT_WORDS and len(words) <= 2 and all(w.isdigit() for w in words[1:]))
+
+
 def gh_posts(args):
     """Whether `gh ARGS` can post: anything but the read-only commands and a `gh api` GET."""
     if not args or args[0] in GH_READ_GROUPS:
@@ -537,6 +569,8 @@ def gh_posts(args):
             return method.upper() != 'GET'
         return any(a in GH_API_WRITES or a.startswith(('--field=', '--raw-field=', '--input=', '-f', '-F'))
                    for a in args)
+    if args[0] == 'project' and len(args) > 1 and args[1] not in GH_READ:
+        return gh_project_posts(no_redirects(args[1:]))
     return not (len(args) > 1 and args[1] in GH_READ)
 
 
