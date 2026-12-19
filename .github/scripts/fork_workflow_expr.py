@@ -7,7 +7,7 @@ import re
 def gh_eval(text, ctx, raw=False):
     """A GitHub Actions expression, as GitHub evaluates it, for the few forms fork workflows use:
     literals, contexts (a missing property is null), !, ==, != (strings ignore case), &&, || (each
-    gives one of its operands), parentheses, format(), startsWith() and the status functions success(),
+    gives one of its operands), parentheses, format(), startsWith(), endsWith() and the status functions success(),
     failure(), cancelled() and always() (ctx["status"]). Anything else raises ValueError. True or false, or with
     raw the value itself (what a ${{ }} inside a string puts there)."""
     tokens = re.findall(r"'(?:[^']|'')*'|[A-Za-z_][\w.-]*|\d+|==|!=|&&|\|\||[!(),]|\S", text)
@@ -54,6 +54,8 @@ def gh_eval(text, ctx, raw=False):
                 return re.sub(r"\{(\d+)\}", lambda m: str(args[int(m.group(1)) + 1]), str(args[0]))
             if tok == "startsWith":
                 return str(args[0]).lower().startswith(str(args[1]).lower())
+            if tok == "endsWith":
+                return str(args[0]).lower().endswith(str(args[1]).lower())
             # A job's status functions: ctx["status"] is "success" (the default), "failure" or "cancelled".
             if tok in ("success", "failure", "cancelled", "always") and not args:
                 status = ctx.get("status", "success")

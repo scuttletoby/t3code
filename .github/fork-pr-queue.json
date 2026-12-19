@@ -2,7 +2,6 @@
   "required_checks": [
     "fork-ci-result",
     "fork-full-result",
-    "No database schema changes",
     "Outside pull request",
     "Issues named",
     "head_check"

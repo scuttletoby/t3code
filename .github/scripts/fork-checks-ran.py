@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Did fork-checks.yml pass on this pull request's head? (issues #401 and #430, run by fork-tests.yml's fork_ci_result job)
 
+Owner 12-18: pull request runs no longer call it. fork-checks.yml checks no pull request (Fork tests daily calls it on
+main), and fork_ci_result runs its fork-checks steps only outside pull requests and their head runs, where this script
+passes (below). It stays until a follow-up retires it with the policies' fork_checks section.
+
 fork-checks.yml runs on pull_request_target, which GitHub blocks from 2026-12-02 unless a repository Actions policy
 allows it for that file (.github/fork-actions-policies.json). Its checks are not required, so a blocked, failed or
 cancelled run would merge unseen. This script makes the required fork-ci-result notice: on the head commit, the newest
