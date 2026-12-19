@@ -8,7 +8,8 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
                                                 or with --write the real deletes of what the last pass planned
   caretaker worktrees GLOB...                   the branches the checkouts here hold, as `git worktree list
                                                 --porcelain` (for a "command" worktree source on another machine)
-  caretaker pins GLOB...                        the pinned text here: each matching file, each folder's path (for a
+  caretaker pins GLOB... [--names GLOB...]      the pinned text here: each file a GLOB matches, each path a --names
+                                                GLOB matches; fails if any glob matches nothing (for a
                                                 "command" pin source on another machine)
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
@@ -519,19 +520,20 @@ def main(argv=None):
     ap.add_argument('--max', type=int)
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--names', nargs='+', default=[], help='pins: globs whose matching paths are the pin')
     a = ap.parse_args(argv)
     if a.command in ('worktrees', 'pins'):     # for a "command" source on another machine: no config, no lock
-        if not a.globs:
+        if not a.globs and not (a.command == 'pins' and a.names):
             print(f'caretaker {a.command}: give one or more globs', file=sys.stderr)
             return 2
         try:
             sys.stdout.write(prune.worktrees_text(a.globs) if a.command == 'worktrees' else
-                             prune.local_pin_text(a.globs) + '\n')
+                             prune.local_pin_text(a.globs, a.names) + '\n')
         except (OSError, subprocess.TimeoutExpired) as e:
             print(f'caretaker {a.command}: {e}', file=sys.stderr)
             return 1
         return 0
-    if a.globs:
+    if a.globs or a.names:
         ap.error('globs only go with "worktrees" or "pins"')
     try:
         cfg = load_config(expand(a.config))

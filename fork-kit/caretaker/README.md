@@ -163,16 +163,23 @@ timestamp or a version, `"order": "name"` needs no date reads.
 
 - `{"repo": "OWNER/REPO", "paths": [".github"]}`: the files under those paths in that repository's default branch
   (or `ref`), e.g. workflows that pin `ci/vNN`;
-- `{"name": "this machine", "globs": ["~/.config/*/pin.json*", "/usr/local/libexec/*/versions/*"]}`: files on the
-  caretaker's machine (each file's text; a folder counts by its path, so an installed kit's `versions/<sha>/`
-  keeps that release); the globs together must match something;
-- `{"name": "other machine", "command": ["ssh", "<host>", "caretaker", "pins", "<globs>"]}`: another machine's
-  pins (`caretaker pins GLOB...` prints what a `globs` source reads); the command must exit 0 and print something.
+- `{"name": "this machine", "globs": ["~/.config/*/pin.json*"], "names": ["/usr/local/libexec/*/versions/*"]}`:
+  on the caretaker's machine, the text of each file a `globs` glob matches and the path of each entry a `names`
+  glob matches (an installed kit's `versions/<sha>/` folder keeps that release). Every glob must match something,
+  and a `globs` match must be a file (a folder would give only its name, not what it holds); `"maxAgeHours"` also
+  refuses a file older than that (pins another machine copies here and stopped updating);
+- `{"name": "other machine", "command": ["ssh", "<host>", "caretaker", "pins", "<globs>", "--names", "<globs>"]}`:
+  another machine's pins (`caretaker pins` prints what a `globs`/`names` source reads and fails the same way); the
+  command must exit 0 and print something, so it must fail when any part of it is not read (no `|| true`).
 
 A repository source that is not read (a GitHub error, a file over 1 MB) means nothing is deleted that pass. A
-machine source that is not read (globs that match nothing, a command that fails or prints nothing) means no tag
-is deleted that pass in the repositories it lists in `"repos"` (OWNER/NAME; none listed: every repository);
-branches still go. `"required": false` leaves it out with a note instead (only for a machine that holds no pins).
+machine source that is not read, or read only in part, means no tag is deleted that pass in the repositories it
+lists in `"repos"` (OWNER/NAME; none listed: every repository); branches still go (machine pins name tags and
+shas). `"required": false` leaves it out with a note instead (only for a machine that holds no pins). A sha pin
+is a full 40-character sha; a short one does not keep a tag.
+
+`"order": "name"` on a family whose tags are all versions (`v1.2.3`, `v1.2.3-rc1`, `v1.2.3+build`; per folder)
+sorts by version number, a release above its pre-releases, and two builds of one version by their date.
 
 `"releases": "delete"` on a tag family (default `"keep"`): a Release no longer keeps its tag. Right before the
 tag goes, each of its Releases is read (name, text, draft, dates, file names, sizes and digests go into the

@@ -413,7 +413,7 @@ class Prune(unittest.TestCase):
         os.makedirs(os.path.join(lib, 'kit', 'versions', sha('commit of ' + sha('t0'))))
         with open(os.path.join(conf, 'kit', 'pin.json.bak-old'), 'w') as f:
             json.dump({'sha': sha('t2').upper()}, f)
-        here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*', lib + '/*/versions/*']}
+        here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*'], 'names': [lib + '/*/versions/*']}
 
         def cfg(*sources, releases='delete'):
             c = config(self.sd)
@@ -427,10 +427,16 @@ class Prune(unittest.TestCase):
         self.assertEqual([x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')], ['tags/v1'])
         self.assertIn('Release goes too', s['planned'][-1]['why'])
         self.assertEqual(self.run_pass(cfg=cfg(here, releases='keep'))['kept']['tag v1'], 'GitHub Release')
-        # a required machine source not read (matches nothing, or its command fails): no tag of the repositories
-        # it pins goes (branches still do)
+        # a required machine source not read, or read only in part: no tag of the repositories it pins goes
+        # (branches still do). Matches nothing, one of its globs matches nothing, a "globs" match is a folder (only
+        # its name would be read), a file older than maxAgeHours, its command fails
         fails = lambda c, **k: tree_cmd()(c) if c == ['tree-list'] else subprocess.CompletedProcess(c, 255, '', 'no')
-        for bad in ({'name': 'moved', 'globs': [conf + '/none/*']}, {'name': 'other', 'command': ['ssh-fails']}):
+        os.utime(os.path.join(conf, 'kit', 'pin.json.bak-old'), (0, 0))
+        for bad in ({'name': 'moved', 'globs': [conf + '/none/*']},
+                    {'name': 'half', 'globs': [conf + '/*/pin.json*', conf + '/none/*']},
+                    {'name': 'folder', 'globs': [conf + '/*']},
+                    {'name': 'stale', 'globs': [conf + '/*/pin.json*'], 'maxAgeHours': 24},
+                    {'name': 'other', 'command': ['ssh-fails']}):
             self.run_pass(cfg=cfg(here))
             s = self.run_pass(cfg=cfg(here, bad), run_cmd=fails)
             self.assertEqual([x for x in s['planned'] if x['ref'].startswith('tags/')], [])
@@ -446,6 +452,19 @@ class Prune(unittest.TestCase):
         self.assertTrue(any('not required' in e for e in s['errors']))
         rec = [r for r in self.log() if r['ref'] == 'tags/v1' and r['result'] == 'deleted'][0]
         self.assertEqual((rec['releases'][0]['tag_name'], rec['releases'][0]['body']), ('v1', 'notes'))
+
+    def test_version_tags_order_by_number_then_build_date(self):
+        # name order on versions: v10 above v9, a release above its rc, two builds of one version by date
+        # (one folder per case, newest 1 kept)
+        self.hub.tags = {n: (sha(n), 'commit') for n in (
+            'a/v0.10.0-rc1', 'a/v0.10.0', 'b/v0.2.2+ed01', 'b/v0.2.2+eb02', 'c/v0.9.0', 'c/v0.10.0')}
+        self.hub.dates.update({sha('b/v0.2.2+ed01'): 1, sha('b/v0.2.2+eb02'): 2})
+        c = config(self.sd)
+        c['repos'][0]['prune']['tags'] = [{'match': '*/v*', 'keep': 1, 'order': 'name', 'group': 'dir'}]
+        prune.check_config(c, c['repos'])
+        s = self.run_pass(cfg=c)
+        self.assertEqual(sorted(x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')),
+                         ['tags/a/v0.10.0-rc1', 'tags/b/v0.2.2+ed01', 'tags/c/v0.9.0'])
 
     def test_bad_prune_config_is_refused(self):
         cfg = self.cfg()

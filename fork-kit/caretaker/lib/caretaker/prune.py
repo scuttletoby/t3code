@@ -5,8 +5,9 @@ keeps, an open PR's head or base, a branch checked out in a live worktree, the b
 branch a live agent's task or a queued item names, a tag a GitHub Release uses (unless its family says
 "releases": "delete": then the Release goes with the tag), a tag in the newest N of its family, and a tag that a
 pinned file names by name or by sha (its own or its commit's). Pinned files are read from repositories, from files
-on this machine and from commands (another machine's files over ssh); one that is not read stops every delete. A
-tag outside every configured family is never touched.
+on this machine and from commands (another machine's files over ssh): a repository one not read stops every
+delete, a machine one not read (or read only in part) stops every tag delete in the repositories it pins. A tag
+outside every configured family is never touched.
 
 Every ref is deleted only on the pass AFTER the one that planned it, at the same sha (so a dry run, or the first
 pass after an install, deletes nothing), only after its commits were fetched into a local archive repository, and
@@ -65,10 +66,19 @@ def check_config(cfg, repos):
                     s.get('paths'), list) or not s['paths']:
                 raise PruneConfigError('a prune.pins repository entry needs "repo" (OWNER/NAME) and "paths" (a list)')
         elif not isinstance(s.get('name'), str) or not s['name'] or not (
-                _str_list(s.get('globs')) or _str_list(s.get('command'))):
-            raise PruneConfigError('each prune.pins entry needs "repo" and "paths", or "name" and "globs" (files on '
-                                   'this machine) or "command" (a list; prints the pinned text)')
+                _str_list(s.get('globs')) or _str_list(s.get('names')) or _str_list(s.get('command'))):
+            raise PruneConfigError('each prune.pins entry needs "repo" and "paths", or "name" and "globs" / "names" '
+                                   '(files or folder names on this machine) or "command" (a list; prints the pinned '
+                                   'text)')
         else:
+            if 'command' in s and ('globs' in s or 'names' in s):
+                raise PruneConfigError(f'prune.pins {s["name"]}: "command" or "globs"/"names", not both')
+            for k in ('globs', 'names'):
+                if k in s and not _str_list(s[k]):
+                    raise PruneConfigError(f'prune.pins {s["name"]}: "{k}" must be a list of globs')
+            for k in ('timeoutSeconds', 'maxAgeHours'):
+                if k in s and (type(s[k]) not in (int, float) or s[k] <= 0):
+                    raise PruneConfigError(f'prune.pins {s["name"]}: "{k}" must be a number above 0')
             s.setdefault('repos', [])
             if not isinstance(s['repos'], list) or not all(
                     isinstance(x, str) and re.fullmatch(r'[\w.-]+/[\w.-]+', x) for x in s['repos']):
@@ -284,26 +294,33 @@ def tag_date(gh, repo, sha, typ, dates):
     return dates[sha]
 
 
-def local_pin_text(globs):
-    """The pinned text on this machine: each file a glob matches, whole, and each folder's path (a kit installer
-    keeps every installed release in <libexec>/versions/<sha>/, so the folder name is the pin). Raises OSError
-    when the globs match nothing (a moved file or a typo must not read as "nothing pinned") or a file is not
-    read."""
-    texts, n = [], 0
-    for g in globs:
-        for path in sorted(glob.glob(os.path.expanduser(g))):
+def local_pin_text(globs, names=(), max_age_s=None, now=None):
+    """The pinned text on this machine: each file a glob in `globs` matches, whole, and the path of each entry a
+    glob in `names` matches (a kit installer keeps every installed release in <libexec>/versions/<sha>/, so the
+    folder name is the pin). Raises OSError when any one glob matches nothing (a moved file or a typo must not read
+    as "nothing pinned there"), a `globs` match is a folder (only its name would be read, not what it holds), a
+    file is not read, or, with max_age_s, a file is older than that (a machine that stopped reporting)."""
+    texts, n, now = [], 0, time.time() if now is None else now
+    for g, whole in [(g, True) for g in globs] + [(g, False) for g in names]:
+        paths = sorted(glob.glob(os.path.expanduser(g)))
+        if not paths:
+            raise OSError(f'{g} matched nothing')
+        for path in paths:
             n += 1
             if n > MAX_PIN_FILES:
                 raise OSError(f'more than {MAX_PIN_FILES} pinned files')
-            if os.path.isdir(path):
+            if not whole:
                 texts.append(path)
                 continue
-            if os.path.getsize(path) > MAX_BLOB:
+            if os.path.isdir(path):
+                raise OSError(f'{path} is a folder (list its files, or name it under "names")')
+            st = os.stat(path)
+            if st.st_size > MAX_BLOB:
                 raise OSError(f'{path} is over {MAX_BLOB} bytes')
+            if max_age_s is not None and now - st.st_mtime > max_age_s:
+                raise OSError(f'{path} is older than {max_age_s // 3600:g} hours')
             with open(path, encoding='utf-8', errors='replace') as f:
                 texts.append(f.read())
-    if not n:
-        raise OSError('the globs matched no file')
     return '\n'.join(texts)
 
 
@@ -317,7 +334,8 @@ def _machine_pins(s, run_cmd):
         if len(p.stdout) > MAX_PIN_FILES * MAX_BLOB:
             raise OSError('the command printed too much')
         return p.stdout
-    return local_pin_text(s['globs'])
+    age = s.get('maxAgeHours')
+    return local_pin_text(s.get('globs') or [], s.get('names') or [], None if age is None else age * 3600)
 
 
 def pin_texts(gh, cg, pins, blob_dir, run_cmd=subprocess.run):
@@ -578,7 +596,9 @@ def peel(gh, repo, sha, typ, cache):
     for _ in range(4):
         if typ != 'tag':
             return sha
-        if sha not in cache:
+        c = cache.get(sha)
+        if not (isinstance(c, list) and len(c) == 2 and isinstance(c[0], str) and re.fullmatch(r'[0-9a-f]{40}', c[0])
+                and isinstance(c[1], str)):          # not cached, or an odd state file: read it again
             d = gh.rest('GET', f'repos/{repo}/git/tags/{sha}')
             o = (d or {}).get('object') or {}
             if not re.fullmatch(r'[0-9a-f]{40}', o.get('sha') or '') or not o.get('type'):
@@ -594,6 +614,20 @@ def tag_family(rp, name):
         if fnmatch.fnmatchcase(name, f['match']):
             return i, f
     return None, None
+
+
+VERSION = re.compile(r'v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?')
+
+
+def _version(name):
+    """A sort key for a version tag's last part (v1.2.3, v1.2.3-rc1, v1.2.3+build): numbers first, a release
+    above its pre-releases, build metadata ignored (two builds of one version tie). None when it is no version."""
+    head, _, leaf = name.rpartition('/')
+    m = VERSION.fullmatch(leaf)
+    if not m:
+        return None
+    pre = m.group(2)
+    return head, tuple(int(x) for x in m.group(1).split('.')), pre is None, tuple(_natural(pre or ''))
 
 
 def _natural(s):
@@ -693,7 +727,22 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
     for (i, key), tags in fam.items():
         f = rp['tags'][i]
         label = f'{key}/ in {f["match"]}' if key else f['match']
-        if f['order'] == 'name':
+        vers = {t[0]: _version(t[0]) for t in tags}
+        if f['order'] == 'name' and all(vers.values()):
+            # versions: by number; builds of one version (v1.2+a, v1.2+b) by date, which is read only for those
+            ties = {}
+            for t in tags:
+                ties.setdefault(vers[t[0]], []).append(t)
+            when = {}
+            for same in ties.values():
+                for t in same if len(same) > 1 else ():
+                    try:
+                        when[t[0]] = tag_date(gh, repo, t[1], t[2], dates)
+                    except (GhError, ValueError, TypeError) as e:     # unknown age: kept, not counted (see below)
+                        kept[t[0]] = f'date not read ({e})'
+            tags = sorted([t for t in tags if t[0] not in kept], key=lambda t: (
+                vers[t[0]], when.get(t[0], 0), _natural(t[0])), reverse=True)
+        elif f['order'] == 'name':
             tags.sort(key=lambda t: _natural(t[0]), reverse=True)
         else:
             when = {}
