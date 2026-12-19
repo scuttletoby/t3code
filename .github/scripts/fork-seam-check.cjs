@@ -77,43 +77,43 @@ function pathsAt(rev) {
   return git(["ls-tree", "-r", "-z", "--name-only", rev]).split("\0").filter(Boolean);
 }
 
-/**
- * In a partial clone (CI fetches blob:none), the blobs known to be here: the index's, which the
- * checkout fetched. Any other blob a batch asked for would be fetched one by one, also the ones no
- * check reads, so those are read alone, only when asked for, as before. Undefined: every blob is here.
- * A sparse checkout's skip-worktree blobs are in the index but not fetched: speed only; CI is not sparse.
- */
-function localBlobs() {
-  if (reads.local === undefined) {
-    let partial = false;
+/** True in a partial clone (CI fetches blob:none): a blob read that is not here is fetched then. */
+function partialClone() {
+  if (reads.partial === undefined) {
     try {
       const promisors = git(
         ["config", "--get-regexp", "^(remote\\..*\\.promisor|extensions\\.partialclone)$"],
         { stdio: "pipe" },
       );
-      partial = promisors.split("\n").some((line) => line !== "" && !/ false$/i.test(line));
+      reads.partial = promisors.split("\n").some((line) => line !== "" && !/ false$/i.test(line));
     } catch {
-      partial = false; // Exit 1: no such key, so no promisor remote.
-    }
-    reads.local = null;
-    if (partial) {
-      reads.local = new Set();
-      try {
-        for (const record of git(["ls-files", "-s", "-z"], { stdio: "pipe" }).split("\0")) {
-          const match = record.match(/^\d+ ([0-9a-f]+) /);
-          if (match) reads.local.add(match[1]);
-        }
-      } catch {
-        // No index (a bare repository): every blob is read alone.
-      }
+      reads.partial = false; // Exit 1: no such key, so no promisor remote.
     }
   }
-  return reads.local ?? undefined;
+  return reads.partial;
+}
+
+// git fetches a missing blob when a read first asks for it, one at a time and once: a dropped
+// connection fails the check. The shared helper fetches them all in one go, retried.
+const GIT_RETRY_HELPER = `${__dirname}/fork-git-retry.sh`;
+
+/** Fetches the blobs `ids` names that are not here, in one retried fetch. False: the fetch failed. */
+function fetchBlobs(ids) {
+  try {
+    execFileSync("bash", ["-c", '. "$1" && git_fetch_blobs /dev/stdin', "bash", GIT_RETRY_HELPER], {
+      input: `${ids.join("\n")}\n`,
+      stdio: ["pipe", "ignore", "inherit"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Reads the blobs of `files` at each of `revs` in one `git cat-file --batch`, for textAt. Reads
- * only what is not read yet; a blob the batch does not return is read alone when asked for.
+ * Reads the blobs of `files` at each of `revs` in one `git cat-file --batch`, for textAt, after one
+ * fetch of those a partial clone lacks. Reads only what is not read yet; a blob the batch does not
+ * return is read alone when asked for, and if the fetch failed, every blob is.
  */
 function prefetchTexts(revs, files) {
   if (!reads) return;
@@ -126,10 +126,9 @@ function prefetchTexts(revs, files) {
       if (entry?.type === "blob" && !reads.blobs.has(entry.id)) ids.add(entry.id);
     }
   }
-  const local = ids.size === 0 ? undefined : localBlobs();
-  if (local) for (const id of ids) if (!local.has(id)) ids.delete(id);
   if (ids.size === 0) return;
   const wanted = [...ids];
+  if (partialClone() && !fetchBlobs(wanted)) return;
   let out;
   try {
     out = execFileSync("git", ["cat-file", "--batch"], {
@@ -1873,7 +1872,7 @@ function parseArgs(argv) {
 /** Runs `body` with one run's reads (treeAt, the blob cache); main runs the whole check in it. */
 function withReads(body) {
   const outer = reads;
-  reads = { trees: new Map(), blobs: new Map(), local: undefined };
+  reads = { trees: new Map(), blobs: new Map(), partial: undefined };
   try {
     return body();
   } finally {
