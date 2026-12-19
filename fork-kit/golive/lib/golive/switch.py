@@ -566,37 +566,17 @@ def run_switch(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fals
 def _adopt(run, cfg, adapter, say):
     """The check found the live T3 already on the target (#1656: T3 was moved there outside the kit, by an in-app
     update of a build that did not hand it to the kit, or by hand). Nothing to do when the journal's newest verified
-    build is the target already. Else this verifies the live target with the switch's own checks and journals a
-    'verify' step for it, so status, back and settle expect it as they expect a switched build: the build runs right
-    and steadily (back.runs_right), its runtime is byte for byte the staged target archive (_identity), every t3
-    launcher of the home runs it, and the counts are not below the newest ones the journal holds. No rehearsal is
-    asked for: it foretells a move, and this move is done; its result is what is checked. A target older than the
-    newest verified build is refused (a downgrade is `t3-golive back`'s). Nothing is stopped, started or written to
-    the home. The step is throwaway (journal.py): it only reads, so a stop half-way needs no settling, and the next
-    switch adopts again from the start."""
+    build is the target already. Else this verifies the live target with the switch's own checks (adopt_problems)
+    and journals a 'verify' step for it, so status, back and settle expect it as they expect a switched build. No
+    rehearsal is asked for: it foretells a move, and this move is done; its result is what is checked. Nothing is
+    stopped, started or written to the home. The step is throwaway (journal.py): it only reads, so a stop half-way
+    needs no settling, and the next switch adopts again from the start."""
     runs = [r for r in journal.read(cfg.state_dir)[0] if r['id'] != run.id]
     target = cfg.target_version
-    verified = next((v for v in map(back_mod._verified, reversed(runs)) if v), None)
-    if verified == target:
+    if _newest_verified(runs) == target:
         say(f'the live T3 already runs {target}, verified: nothing to do')
         return {'nothing': 'already-on-target'}
-    if verified is not None and live.compare_versions(target, verified) < 0:
-        raise journal.Refused(f't3 {target} runs, older than t3 {verified}, the last build a golive run verified: a '
-                              'switch never records a downgrade; `t3-golive back` lists the ways back')
-    try:
-        archive = live.staged_archive(cfg.stage_dir, target)[0]
-        sha = live.staged_build(cfg.stage_dir, target)[1]
-    except live.NotLive as e:
-        raise journal.Refused(f't3 {target} runs but is not recorded as verified, and the switch cannot check it is '
-                              f'the target build: {e}') from None
-    report, why = back_mod.runs_right(cfg, adapter, target)
-    wrong = [why] if report is None else _identity(cfg, archive, sha)
-    wrong += [f'the t3 {kind} {path} points at t3 {at}' for kind, path, at in launchers.found(cfg.home) if at != target]
-    before = next((c for c in (back_mod._facts(r, 'reportCounts') for r in reversed(runs)) if isinstance(c, dict)), {})
-    now = back_mod._counts(report) if report is not None else {}
-    wrong += [f'{k}: {before[k]} in the journal, {now.get(k)} now' for k in live.COUNTS
-              if report is not None and type(before.get(k)) is int
-              and not (type(now.get(k)) is int and now[k] >= before[k])]
+    wrong, sha, now = adopt_problems(cfg, adapter, runs)
     if wrong:
         raise journal.Refused(f't3 {target} runs but is not recorded as verified, and the switch\'s checks do not '
                               f'hold: {"; ".join(wrong[:8])}. Nothing was changed')
@@ -604,6 +584,38 @@ def _adopt(run, cfg, adapter, say):
         facts.update(version=target, sha256=sha, adopted=True, result=FINAL['verify'], reportCounts=now)
     say(f'the live T3 already runs {target}; it passed the switch\'s checks and is recorded as the verified build')
     return {'adopted': target}
+
+
+def _newest_verified(runs):
+    return next((v for v in map(back_mod._verified, reversed(runs)) if v), None)
+
+
+def adopt_problems(cfg, adapter, runs, main_process=True):
+    """([], sha, counts) when the live target passes the switch's checks: it runs right and steadily
+    (back.runs_right; with main_process, the service's main process on it too), its runtime is byte for byte the
+    staged target archive (_identity), every t3 launcher of the home runs it, and the counts are not below the newest
+    ones the journal (`runs`) holds; else (what is wrong, ...). A target older than the newest verified build is
+    refused (a downgrade is `t3-golive back`'s). A copy (coldcopy) asks this without main_process before it records
+    a live target it restarts."""
+    target, verified = cfg.target_version, _newest_verified(runs)
+    if verified is not None and live.compare_versions(target, verified) < 0:
+        raise journal.Refused(f't3 {target} runs, older than t3 {verified}, the last build a golive run verified: '
+                              'a golive run never records a downgrade; `t3-golive back` lists the ways back')
+    try:
+        archive = live.staged_archive(cfg.stage_dir, target)[0]
+        sha = live.staged_build(cfg.stage_dir, target)[1]
+    except live.NotLive as e:
+        raise journal.Refused(f't3 {target} runs but is not recorded as verified, and the kit cannot check it is '
+                              f'the target build: {e}') from None
+    report, why = back_mod.runs_right(cfg, adapter, target, main_process=main_process)
+    wrong = [why] if report is None else _identity(cfg, archive, sha)
+    wrong += [f'the t3 {kind} {path} points at t3 {at}' for kind, path, at in launchers.found(cfg.home) if at != target]
+    before = next((c for c in (back_mod._facts(r, 'reportCounts') for r in reversed(runs)) if isinstance(c, dict)), {})
+    now = back_mod._counts(report) if report is not None else {}
+    wrong += [f'{k}: {before[k]} in the journal, {now.get(k)} now' for k in live.COUNTS
+              if report is not None and type(before.get(k)) is int
+              and not (type(now.get(k)) is int and now[k] >= before[k])]
+    return wrong, sha, now
 
 
 def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
