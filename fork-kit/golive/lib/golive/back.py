@@ -223,18 +223,19 @@ def launcher_wrong(cfg, svc, version):
         'again)']
 
 
-def runs_right(cfg, adapter, version):
+def runs_right(cfg, adapter, version, main_process=True):
     """(report, None) when T3 runs `version`, right now and steadily: the boot service active, enabled and serving
     this home, its server on that build with the service state naming it and nothing pending, no markers and no
     stray server, http answering, and the build's own report (returned) reading the home cleanly with no pending or
-    unknown migrations. (None, why) when not. May raise (the service manager, a server that goes away)."""
+    unknown migrations, and (main_process) the service's main process on that build too. (None, why) when not. May
+    raise (the service manager, a server that goes away)."""
     svc = adapter.service()
     if not (svc['active'] and svc['enabled'] and check_mod._same_dir(svc['home'], cfg.home)):
         return None, f'{osadapter.UNIT} is not active, enabled and serving this home'
     server = live.live_server(cfg.home, svc['mainPid'])
     if server['version'] != version:
         return None, f't3 {server["version"]} runs, not t3 {version}'
-    wrong = launcher_wrong(cfg, svc, version)
+    wrong = launcher_wrong(cfg, svc, version) if main_process else []
     if wrong:
         return None, wrong[0]
     found = strays.find(cfg.home)
