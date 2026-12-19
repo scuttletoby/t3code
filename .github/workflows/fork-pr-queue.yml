@@ -1,7 +1,9 @@
 # Fork only. The merge queue of fork-ci/actions/pr-queue as a reusable workflow (that folder's README.md, "Use it").
-# A caller runs it after each push to its base branch and on a timer. It runs the queue from this workflow's own
-# commit (job.workflow_repository and job.workflow_sha), never from the caller's tree, and only on push, schedule or
-# workflow_dispatch: the code that merges pull requests must never run for a pull request.
+# A caller runs it after each push to its base branch and, with the fast lane, on the events that make a pull request
+# ready (README, "Use it"). It runs the queue from this workflow's own commit (job.workflow_repository and
+# job.workflow_sha), never from the caller's tree, with the config of the caller's default branch, and only on events
+# that run the base's code (push, schedule, workflow_dispatch, workflow_run, check_suite, status, pull_request_target):
+# the code that merges pull requests must never run a pull request's code.
 # Tests: .github/scripts/fork-pr-queue-workflow.test.py.
 name: Fork PR queue
 
@@ -67,15 +69,20 @@ jobs:
           CONFIG: ${{ inputs.config }}
           JOB_CONTEXT: ${{ toJSON(job) }}
         run: |
+          # The base-context events (pull_request_target, workflow_run, check_suite, status) start the fast lane the
+          # moment a pull request can merge; they run the base's workflow and config, never the pull request's code.
           case "$EVENT" in
-            push|schedule|workflow_dispatch) ;;
-            *) echo "::error::pr-queue: refused on a ${EVENT:-unnamed} event: it runs only on push, schedule or workflow_dispatch"
+            push|schedule|workflow_dispatch|workflow_run|check_suite|status|pull_request_target) ;;
+            *) echo "::error::pr-queue: refused on a ${EVENT:-unnamed} event: it runs only on push, schedule, workflow_dispatch, workflow_run, check_suite, status or pull_request_target"
                exit 1 ;;
           esac
           # The queue reads its config from this checkout: only the default branch's is the one the head check reads
           # (a dispatch or push on another branch would judge, and re-run head checks, by that branch's config).
-          # A schedule always runs on the default branch, and its event names no repository.
-          if [[ "$EVENT" != schedule && ( -z "$DEFAULT_BRANCH" || "$REF" != "refs/heads/$DEFAULT_BRANCH" ) ]]; then
+          # A schedule always runs on the default branch, and its event names no repository. workflow_run, check_suite
+          # and status always run the default branch's workflow file (a status names no ref): nothing to choose there.
+          # pull_request_target runs the pull request's base: a caller lists only its default branch (README).
+          if [[ "$EVENT" != @(schedule|workflow_run|check_suite|status) &&
+                ( -z "$DEFAULT_BRANCH" || "$REF" != "refs/heads/$DEFAULT_BRANCH" ) ]]; then
             echo "::error::pr-queue: refused on ${REF:-no ref}: it runs only on the default branch (${DEFAULT_BRANCH:-unknown}), whose config the head check reads"
             exit 1
           fi
@@ -105,6 +112,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: caller
+          ref: ${{ github.event.repository.default_branch }} # the default branch's config whatever the event's ref
           sparse-checkout: ${{ inputs.config }}
           sparse-checkout-cone-mode: false
       - name: Check out the queue at this workflow's own commit
