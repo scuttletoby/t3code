@@ -232,6 +232,17 @@ class FakeWorld:
             size = min(int(size), 100) if size.isdigit() else 30    # GitHub ignores a value that is no number
             got = sorted((t for t in self.runs if t >= since), reverse=True)
             return {'total': len(got), 'created': got[:size]}
+        if args[:2] == ['api', 'graphql']:     # the filler's pick-time read: PR state, head, draft, labels per repo
+            query, data = args[args.index('-f') + 1], {}
+            parts = re.split(r'(r\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\)', query)
+            for alias, owner, name, body in zip(*[iter(parts[1:])] * 4):
+                repo_prs, data[alias] = self.prs_of(['', f'repos/{owner}/{name}/']), {}
+                for pa, n in re.findall(r'(p\d+): pullRequest\(number: (\d+)\)', body):
+                    p = repo_prs[int(n)]
+                    data[alias][pa] = {'state': p['state'], 'headRefOid': p['headRefOid'],
+                                       'isDraft': p.get('draft', False),
+                                       'labels': {'nodes': [{'name': x} for x in p.get('labels', [])]}}
+            return {'data': data}
         prs = self.prs_of(args)
         if args[0] == 'issue':
             rows = {n: {'number': n, 'title': i.get('title', f'Issue {n}'),
@@ -1587,6 +1598,60 @@ class OtherRepos(Base):
         with self.assertRaises(sf.ConfigError):
             sf.load_config(self.write('cfg.json', json.dumps(dict(self.cfg, parents=[
                 {'id': 'thread-lib', 'repo': 'lib'}]))))
+
+
+class PickTime(Base):
+    """An item made for one PR at one head (`pr` + `head`: the caretaker's and catch-up-rebase's writers) is checked
+    against the live PR right before it starts: all such items' PRs in one GraphQL call."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg['machines']['north']['maxAgents'] = 0
+
+    def cancelled(self, iid):
+        try:
+            with open(os.path.join(self.tmp, 'cancelled', iid + '.json')) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    def test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch(self):
+        self.w.prs[7] = dict(green(), state='MERGED')
+        self.w.prs[8] = green()
+        self.item('care-7', pr=7, head=HEAD)
+        self.item('care-8', pr=8, head=HEAD)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['care-8'])
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'care-7.json')))
+        self.assertEqual(self.cancelled('care-7')['cancelled']['by'], 'slot-filler')
+        self.assertTrue(any('not starting care-7: PR #7 is merged; dropped at pick time' in l
+                            for l in self.log_lines()))
+        reads = [a[:2] for a in self.w.gh_calls
+                 if a[:2] == ['api', 'graphql'] or 'state,headRefOid,isDraft,labels' in a]
+        self.assertEqual(reads, [['api', 'graphql']])     # no PR read alone (the workflow-files read is another)
+
+    def test_a_moved_head_is_dropped(self):
+        self.w.prs[7] = green(HEAD2)
+        self.item('rebase-7', pr=7, head=HEAD)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.q, 'rebase-7.json')))
+        self.assertTrue(any(f'not starting rebase-7: PR #7 head moved from {HEAD[:7]} to {HEAD2[:7]}' in l
+                            for l in self.log_lines()))
+
+    def test_a_pr_in_hand_waits_and_starts_once_free(self):
+        self.w.prs[7] = green()
+        self.w.api.live = [{'taskId': 'x1', 'status': 'running', 'live': True, 'environmentId': None,
+                            'title': 'Fix review findings on #7'}]
+        self.item('care-7', pr=7, head=HEAD)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'care-7.json')))
+        self.assertTrue(any('waiting care-7: PR #7 is in hand (live child "Fix review findings on #7")' in l
+                            for l in self.log_lines()))
+        self.w.api.live = []
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['care-7'])
 
 
 class ReadyWhen(Base):
@@ -6621,6 +6686,18 @@ MUTATIONS = {
     'autostep: hand work holds by every number it names': (
         "            for x in item_id_variants(iid or it.get('id'), it):\n                got.update(int(m) for m in ID_NUM_RE.findall(x))",
         "            pass", 'Autostep.test_hand_work_holds_by_every_pull_request_number_it_names'),
+    'pick time: a merged or closed PR drops its item': (
+        "return f'{pr} is {p[\"state\"].lower()}', True", "return None, False",
+        'PickTime.test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch'),
+    'pick time: a moved head drops its item': (
+        "return f'{pr} head moved from {head[:7]} to {p[\"head\"][:7]}', True", "return None, False",
+        'PickTime.test_a_moved_head_is_dropped'),
+    'pick time: a PR in hand holds its writer': (
+        "return f'{pr} is in hand ({\"; \".join(who[:3])})', False", "return None, False",
+        'PickTime.test_a_pr_in_hand_waits_and_starts_once_free'),
+    'pick time: one GraphQL call reads the whole batch': (
+        "self.prefetch_prs(list(batch) or [it])", "self.prefetch_prs([it])",
+        'PickTime.test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch'),
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
         'SlotCounting.test_live_children_count_per_machine_and_settled_ones_do_not'),
