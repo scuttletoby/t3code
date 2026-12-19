@@ -2142,8 +2142,8 @@ class Queue:
             print(f'{name}: no Actions job to read its {what} from')
             return None
         key = f'{self.repo.lower()} job {m[1]} {title}'
-        cache = self.notes()
         done = (c.get('status') or '').upper() == 'COMPLETED' and bool(c.get('conclusion'))   # its notes are final
+        cache = self.notes() if done else None   # only a finished job's notes are cached: a running one never reads it
         if done and cache is not None and cache.get(key, NOT_YET) != NOT_YET:
             if not cache[key]:
                 print(f'{name}: job {m[1]} names no single {what} (read twice before)')
