@@ -1111,6 +1111,28 @@ class AuthByOwner(Temp):
         self.assertIsInstance(api.logins[('ghAs', self.gh_as)], github.GhAsApi)
         self.assertFalse(hasattr(api, 'run'))
 
+    def test_by_owner_answers_every_call_its_callers_make(self):
+        # ByOwner routes only the calls it names: a call on `api` it lacks fails only with authByOwner, and only
+        # on the path that makes it (heads.py's quiet check, keepon.py's probe). Read every one from the callers.
+        import ast
+        used = set()
+        for name in ('heads', 'keepon', 'kick'):
+            with open(os.path.join(LIB, 'schedulekick', f'{name}.py')) as f:
+                for node in ast.walk(ast.parse(f.read())):
+                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'api':
+                        used.add(node.attr)
+                    elif (isinstance(node, ast.Call) and getattr(node.func, 'id', None) in ('getattr', 'hasattr')
+                          and len(node.args) > 1 and getattr(node.args[0], 'id', None) == 'api'
+                          and isinstance(node.args[1], ast.Constant)):
+                        used.add(node.args[1].value)
+        self.assertGreater(len(used), 10)
+        api, fakes = self.logins(kick.load_config(self.two_owners()))
+        self.assertEqual(sorted(n for n in used if not hasattr(api, n)), [])
+        api.latest_run(R3)
+        api.branch_exists(R3, 'probe')
+        self.assertEqual([c[0] for c in fakes['tokenFile'].calls], ['latest', 'branch'])
+        self.assertEqual(fakes['ghAs'].calls, [])
+
     def test_a_bad_owner_login_refuses_the_whole_config(self):
         cases = {
             'authByOwner.example-org must be exactly one of': {OTHER: {'gh': '/usr/bin/gh'}},
@@ -1314,6 +1336,8 @@ MUTATIONS = {
                                 'AuthByOwner.test_a_bad_owner_login_refuses_the_whole_config'),
     'the status names each login': ('kick', "        status[key]['auth'] = cfg.auth_for(item.repo)[2]",
                                     '        pass', 'AuthByOwner.test_each_owner_uses_its_own_login_for_every_call'),
+    'authByOwner routes the quiet check': ('kick', "    latest_run = _routed('latest_run')", '',
+                                           'AuthByOwner.test_by_owner_answers_every_call_its_callers_make'),
     'one login per token': ('kick', '            if (kind, path) not in self.logins:', '            if True:',
                             'AuthByOwner.test_two_owners_with_one_token_file_share_one_login_and_its_budget'),
     'budget writes reach the login': (
