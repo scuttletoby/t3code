@@ -199,6 +199,7 @@ TRACE_EXEMPT = {
         'fork-kit/ci-lane/tests/parts.test.py',
         'fork-kit/desk/tests/install.test.py',
         'fork-kit/desk/tests/windows.test.py',
+        'fork-kit/runner-pool/tests/pool.test.py',
         # These list or exercise the tooling tree, or check repositories they make; none runs the suite through the runner.
         '.github/scripts/fork-ci-release-cleanup.test.py',
         '.github/scripts/fork-ci-release.test.py',
