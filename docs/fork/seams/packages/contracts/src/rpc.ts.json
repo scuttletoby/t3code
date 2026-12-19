@@ -4,14 +4,9 @@
     "import { WsForkFleetUsageRpc } from \"./forkFleetUsage.ts\"; // Fork (fleet usage)",
     "WsForkFleetUsageRpc, // Fork (fleet usage)",
     "import { WsForkMcpProfileFactsRpc } from \"./forkMcpProfileFacts.ts\"; // Fork (MCP profile facts)",
-    "WsForkMcpProfileFactsRpc, // Fork (MCP profile facts)"
-  ],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "import * as ForkOwnerViews from \"./forkOwnerViews.ts\"; // Fork (owner views)",
-      "ForkOwnerViews.WsForkOwnerReadRpc, // Fork (owner views)",
-      "ForkOwnerViews.WsForkOwnerActRpc, // Fork (owner views)"
-    ]
-  }
+    "WsForkMcpProfileFactsRpc, // Fork (MCP profile facts)",
+    "import * as ForkOwnerViews from \"./forkOwnerViews.ts\"; // Fork (owner views)",
+    "ForkOwnerViews.WsForkOwnerReadRpc, // Fork (owner views)",
+    "ForkOwnerViews.WsForkOwnerActRpc, // Fork (owner views)"
+  ]
 }

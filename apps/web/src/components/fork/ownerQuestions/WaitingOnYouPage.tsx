@@ -44,7 +44,12 @@ import { SidebarInset } from "~/components/ui/sidebar";
 import { environmentCatalog } from "~/connection/catalog";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
-import { useEnvironmentProviders, useEnvironments, useIssuesSupported } from "~/state/environments";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironmentProviders,
+  useEnvironments,
+  useIssuesSupported,
+} from "~/state/environments";
 import { issueEnvironment, useIssueList } from "~/state/issues";
 
 import { needsYou, needsYouCountText, needsYouMachines, waitingEmptyTitle } from "./needsYou.logic";
@@ -128,7 +133,9 @@ export function WaitingOnYouPage() {
   const issuesSupported = useIssuesSupported();
   const openLink = useOpenLink(null);
   const machineSteps = useNeedsYouSteps();
-  const guardApprovals = useGuardApprovals();
+  // Every connected machine's, each read and decided on its own machine (fork issue 2269).
+  const connectedMachines = useConnectedEnvironmentIds();
+  const guardApprovals = useGuardApprovals(connectedMachines);
   const providersByEnvironment = useEnvironmentProviders();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const onMachines = needsYou(

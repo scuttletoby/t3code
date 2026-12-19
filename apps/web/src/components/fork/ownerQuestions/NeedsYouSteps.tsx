@@ -49,7 +49,8 @@ export function useNeedsYouSteps(): {
     const signal = reads.current?.signal;
     if (signal === undefined || signal.aborted) return;
     const ticket = ++tickets.current;
-    void readNeedsYouSteps({ signal }).then((answer) => {
+    if (primaryId === null) return;
+    void readNeedsYouSteps(primaryId, { signal }).then((answer) => {
       if (signal.aborted) return;
       setState((current) => stepsReadArrived(current, ticket, answer));
     });
@@ -80,7 +81,11 @@ export function useNeedsYouSteps(): {
   const done = async (id: string) => {
     setDoneError(null);
     setPressing((current) => new Set(current).add(id));
-    const notSaved = await markNeedsYouStepDone(id).then(doneNotSaved, (error: unknown) =>
+    const notSaved = await (
+      primaryId === null
+        ? Promise.reject(new Error("No machine is connected."))
+        : markNeedsYouStepDone(primaryId, id)
+    ).then(doneNotSaved, (error: unknown) =>
       error instanceof Error ? error.message : String(error),
     );
     if (notSaved === null) {
