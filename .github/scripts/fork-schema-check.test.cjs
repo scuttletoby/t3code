@@ -594,12 +594,9 @@ function runScripts(workflow) {
   return scripts;
 }
 
-// Since owner 12-18 the check job checks none of the owner's own pull requests: every job but outside_pr skips on
-// their pull_request_target events (its if: ends with SKIPS_PR) and runs on another author's own-branch pull request
-// and when Fork tests daily calls the file on main (workflow_call: the caller's schedule or dispatch event and main's
-// sha). outside_pr checks nothing out, gets no token and fails. The check job checks out only github.sha (the default
-// branch: its scripts) and reads a pull request's commits as git objects, so its token never meets pull request code.
-// fork-contracts.test.py (checks-daily, light-owner) evaluates the if: expressions; this pins the text.
+// Every job but outside_pr skips on the owner's own pull requests (its if: ends with SKIPS_PR); Fork tests daily checks
+// those. The check job checks out only github.sha and reads a pull request's commits as git objects, so its token never
+// meets pull request code. fork-contracts.test.py (checks-daily, light-owner) evaluates the if:; this pins the text.
 const SKIPS_PR =
   "&& (github.event_name != 'pull_request_target' || !(github.event.pull_request.author_association == 'OWNER' || " +
   "(startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && " +
