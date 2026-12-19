@@ -14,6 +14,10 @@ owner steps, the design and the failure table: .github/fork-fleet.md.
   python3 -I fork-fleet.py sweep     fork-fleet.yml every 10 minutes (GitHub-hosted, actions: write): in auto and github
                                      mode, a trusted run that the fleet did not finish is re-run once, GitHub-hosted;
                                      in fleet mode, a run whose fleet job waited 2 hours is cancelled with an error.
+  python3 -I fork-fleet.py route-release   fork-release.yml's `route` job (GitHub-hosted): which release jobs (the
+                                     macOS build and its check, CONFIG["release"]) go to the release pool, the owner's
+                                     Mac; watch --release bounds their wait, rescue-release (fork-fleet.yml, when a
+                                     release run ends) re-runs what that pool did not finish, GitHub-hosted.
   python3 -I fork-fleet.py dispatch  a fleet host's dispatcher, as root, from an installed copy of main's script and
                                      CONFIG: starts a one-job runner for each queued fleet job of a trusted run.
   python3 -I fork-fleet.py gate      every fleet runner's job-started hook, from the same installed copy: a job that
@@ -149,7 +153,9 @@ def check_config(cfg):
     if 'reruns' in cfg and cfg['reruns'] not in [p.get('name') for p in launched]:
         out.append(f'reruns is {cfg["reruns"]!r}: it must name a dispatcher pool (where a person\'s re-run of failed '
                    'jobs may go)')
-    for field, among in (('name', pools), ('label', launched), ('beacon', launched)):
+    out += check_release(cfg)
+    rel = [release_pool(cfg)] if isinstance(cfg.get('release'), dict) and isinstance(release_pool(cfg), dict) else []
+    for field, among in (('name', pools + rel), ('label', launched + rel), ('beacon', launched + rel)):
         got = [p.get(field) for p in among]
         if len(set(map(str, got))) != len(got):
             out.append(f'two pools with one {field}')
@@ -217,6 +223,70 @@ def check_config(cfg):
     keys = [k for k, _ in job_keys(cfg)]
     if len(set(keys)) != len(keys):
         out.append('a job key twice')
+    return out
+
+
+RELEASE_FIELDS = frozenset({'_doc', 'workflow', 'variable', 'stuck_seconds', 'show_up_seconds', 'pool', 'jobs'})
+RELEASE_POOL_FIELDS = frozenset({'_doc', 'name', 'label', 'slots', 'beacon', 'launch', 'waits', 'job_memory_mb'})
+WORKFLOW_PATH = re.compile(r'\.github/workflows/[a-z0-9][a-z0-9._-]{0,80}\.yml')
+
+
+def check_release(cfg):
+    """The release's own jobs (CONFIG["release"]): which workflow they belong to, its setting, how long a job may wait
+    for the release pool's runner, the pool (a dispatcher pool that never waits) and the jobs it takes."""
+    if 'release' not in cfg:
+        return []
+    rel, out = cfg['release'], []
+    if not isinstance(rel, dict):
+        return ['release must be an object']
+    unknown = sorted(set(rel) - RELEASE_FIELDS)
+    if unknown:
+        out.append(f'release: unknown key {", ".join(map(repr, unknown))}')
+    workflow = rel.get('workflow')
+    if not (isinstance(workflow, str) and WORKFLOW_PATH.fullmatch(workflow)):
+        out.append('release.workflow must be a workflow path, .github/workflows/<name>.yml')
+    elif workflow in (cfg.get('trusted') or {}).get('workflows', []):
+        out.append('release.workflow is in trusted.workflows: a release run is trusted only as a manual run')
+    if not (isinstance(rel.get('variable'), str) and VARIABLE.fullmatch(rel['variable'])) \
+            or rel.get('variable') == cfg.get('variable'):
+        out.append('release.variable must be a repository variable name of its own (not the fork-tests setting)')
+    for key in ('stuck_seconds', 'show_up_seconds'):
+        if not positive(rel.get(key)):
+            out.append(f'release.{key} must be a positive whole number')
+    pool = rel.get('pool')
+    if not isinstance(pool, dict):
+        return out + ['release.pool must be a pool object']
+    unknown = sorted(set(pool) - RELEASE_POOL_FIELDS)
+    if unknown:
+        out.append(f'release.pool: unknown key {", ".join(map(repr, unknown))} (the release pool has no static, '
+                   'takes, per_run, seeds or retired)')
+    if not (isinstance(pool.get('name'), str) and POOL.fullmatch(pool['name'])):
+        out.append('release.pool: name must be a-z, 0-9, _ and -')
+    if not (isinstance(pool.get('label'), str) and LABEL.fullmatch(pool['label']) and pool['label'] not in GENERIC):
+        out.append(f'release.pool: label must be one label of its own (a-z, 0-9, -), none of {sorted(GENERIC)}')
+    elif pool['label'] in (cfg.get('retired_labels') or []):
+        out.append('release.pool: its label is in retired_labels (whose offline registrations dispatchers delete)')
+    if not (isinstance(pool.get('beacon'), str) and VARIABLE.fullmatch(pool['beacon'])):
+        out.append('release.pool: beacon must be a repository variable name')
+    launch = pool.get('launch')
+    if not (isinstance(launch, list) and launch and all(isinstance(x, str) and x for x in launch)):
+        out.append('release.pool: launch must be a command list')
+    if not positive(pool.get('slots')):
+        out.append('release.pool: slots must be a positive whole number')
+    if pool.get('waits') is not False:
+        out.append('release.pool: waits must be false: a release never waits for this pool (stuck_seconds)')
+    if 'job_memory_mb' in pool and not positive(pool['job_memory_mb']):
+        out.append('release.pool: job_memory_mb must be a positive whole number of megabytes')
+    jobs = rel.get('jobs')
+    if not (isinstance(jobs, list) and jobs):
+        return out + ['release.jobs must list the release jobs']
+    for j in jobs:
+        if not (isinstance(j, dict) and set(j) <= {'job', 'memory_mb'} and isinstance(j.get('job'), str)
+                and JOB_ID.fullmatch(j['job']) and positive(j.get('memory_mb'))):
+            out.append(f'release.jobs: {j!r} must be {{"job": <a-z, 0-9, _>, "memory_mb": <MB>}}')
+    names = [j.get('job') for j in jobs if isinstance(j, dict)]
+    if len(set(names)) != len(names):
+        out.append('release.jobs: a job twice')
     return out
 
 
@@ -295,14 +365,15 @@ def holds(pool, job):
 def biggest_held(cfg, pool):
     """The biggest memory_mb of a job this pool holds (`holds`), or None when it holds none: route never sends it a
     bigger one, so its heartbeat counts free slots in this job, and a host's per-job cap needs to cover only this."""
-    return max([j['memory_mb'] for _, j in job_keys(cfg) if holds(pool, j)], default=None)
+    return max([j['memory_mb'] for _, j in pool_jobs(cfg, pool) if holds(pool, j)], default=None)
 
 
 def dispatcher_or_retired(cfg, label):
     """Is this a dispatcher pool's label, one of its run labels, or a retired label (or a run label of one)?"""
     retired = cfg.get('retired_labels')
+    pool = (cfg.get('release') or {}).get('pool') if isinstance(cfg.get('release'), dict) else None
     names = [p.get('label') for p in cfg.get('pools') or [] if not p.get('static')] + (
-        retired if isinstance(retired, list) else [])
+        retired if isinstance(retired, list) else []) + ([pool.get('label')] if isinstance(pool, dict) else [])
     return any(isinstance(n, str) and (label == n or label.startswith(n + '-')) for n in names)
 
 
@@ -341,14 +412,44 @@ def stamp(text):
 
 
 def dispatched(cfg):
-    """The pools a dispatcher serves; a "static" pool's runners are registered by hand and always there."""
+    """The pools a dispatcher serves for fork-tests; a "static" pool's runners are registered by hand and always there.
+    The release pool (`release_pool`) is not one of them: fork-tests' route never sends a job there."""
     return [p for p in cfg['pools'] if not p.get('static')]
+
+
+def release_pool(cfg):
+    """The pool of the release's own jobs (CONFIG["release"]["pool"], the owner's Mac), or None."""
+    return (cfg.get('release') or {}).get('pool')
+
+
+def launched(cfg):
+    """Every pool a dispatcher serves: fork-tests' pools and the release pool."""
+    pool = release_pool(cfg)
+    return dispatched(cfg) + ([pool] if pool else [])
+
+
+def is_release_pool(cfg, pool):
+    """Is this the release pool? Pool names are unique across fork-tests' pools and the release pool (check_config)."""
+    return release_pool(cfg) is not None and pool.get('name') == release_pool(cfg).get('name')
+
+
+def pool_jobs(cfg, pool):
+    """[(key, job entry)] a pool's dispatcher starts runners for: the release jobs on the release pool, fork-tests'
+    jobs (job_keys) on every other pool. A job key of the other kind on a pool finds no runner (fleet_job)."""
+    if is_release_pool(cfg, pool):
+        return [(j['job'], j) for j in cfg['release']['jobs']]
+    return job_keys(cfg)
+
+
+def release_workflow(cfg):
+    """The release workflow's path (".github/workflows/fork-release.yml"), or None when the config has no release."""
+    return (cfg.get('release') or {}).get('workflow')
 
 
 def fleet_labels(cfg):
     """Labels that mark a job as the fleet's: the watch and the sweep handle a job asking for one. retired_labels keep
     a job queued on a pool's old label (a run routed before the change) handled until it is gone."""
-    return ({p['label'] for p in dispatched(cfg)} | set(cfg.get('retired_labels', []))
+    return ({p['label'] for p in launched(cfg)} | set(cfg.get('retired_labels', []))
             | {x for p in cfg['pools'] if p.get('static') for x in p['runs_on'] if x not in GENERIC})
 
 
@@ -364,14 +465,30 @@ def refused(cfg, env, event):
     if env.get('GITHUB_REPOSITORY') != repo:
         return f'repository {env.get("GITHUB_REPOSITORY")!r}, not {repo}'
     ref = env.get('GITHUB_WORKFLOW_REF') or ''
-    if not any(ref.startswith(f'{repo}/{w}@') for w in trusted['workflows']):
-        return f'workflow {ref!r} is not one of {trusted["workflows"]}'
+    # The release workflow (CONFIG["release"]["workflow"]) is trusted only as a manual run of a branch of this
+    # repository. Its workflow_call from the upstream sync (fork-follow.yml) carries the caller's workflow ref, so it
+    # is never trusted here: the sync's release stays GitHub-hosted (owner decision 2026-11-12).
+    release = release_workflow(cfg)
+    is_release = bool(release) and ref.startswith(f'{repo}/{release}@')
+    if not is_release and not any(ref.startswith(f'{repo}/{w}@') for w in trusted['workflows']):
+        return f'workflow {ref!r} is not one of {trusted["workflows"]}' + (
+            f' or a manual run of {release}' if release else '')
     for name in ('GITHUB_ACTOR', 'GITHUB_TRIGGERING_ACTOR'):
         if env.get(name) not in trusted['actors']:
             return f'{name} is {env.get(name)!r}, not a trusted actor'
     if not isinstance(event, dict):
         return 'no event payload'
     kind = env.get('GITHUB_EVENT_NAME')
+    if is_release:
+        if kind != 'workflow_dispatch':
+            return f'a {kind!r} run of the release workflow (only a manual run of it is trusted)'
+        branches = [f'refs/heads/{b}' for b in trusted['push_branches']]
+        if env.get('GITHUB_REF') not in branches or not any(ref == f'{repo}/{release}@{b}' for b in branches):
+            return (f'a manual release run of {env.get("GITHUB_REF")!r} (workflow {ref!r}), not of a trusted branch '
+                    f'({", ".join(trusted["push_branches"])})')
+        if (event.get('repository') or {}).get('full_name') != repo:
+            return 'a manual run of another repository'
+        return None
     if kind == 'push':
         branches = [f'refs/heads/{b}' for b in trusted['push_branches']]
         if env.get('GITHUB_REF') not in branches:
@@ -497,9 +614,34 @@ def made_for(env):
     return None
 
 
-def worker_above(pid=None, proc='/proc'):
-    """The pid of the nearest Runner.Worker among this process's ancestors, or None."""
+def ps_parent(pid, run=subprocess.run):
+    """(command name, parent pid) of a process from ps, for a system with no /proc (macOS), or None."""
+    try:
+        got = run(['/bin/ps', '-o', 'ppid=', '-o', 'comm=', '-p', str(int(pid))], capture_output=True, text=True,
+                  timeout=10, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = got.stdout.strip().split(None, 1) if got.returncode == 0 else []
+    if len(parts) != 2 or not parts[0].isdigit():
+        return None
+    return os.path.basename(parts[1].strip()), int(parts[0])
+
+
+def worker_above(pid=None, proc='/proc', parent=ps_parent):
+    """The pid of the nearest Runner.Worker among this process's ancestors, or None. With no `proc` folder (macOS),
+    each step is read from ps."""
     pid = os.getppid() if pid is None else pid
+    if not os.path.isdir(proc):
+        for _ in range(64):
+            if pid <= 1:
+                return None
+            got = parent(pid)
+            if got is None:
+                return None
+            if got[0] == WORKER:
+                return pid
+            pid = got[1]
+        return None
     for _ in range(64):
         if pid <= 1:
             return None
@@ -859,6 +1001,66 @@ def cmd_route(cfg, env, with_attempt=False):
     return 0
 
 
+RELEASE_MODES = ('auto', 'github')
+
+
+def release_mode(value):
+    """The release's setting (CONFIG["release"]["variable"]): auto (also unset) or github. Anything else is github,
+    with an error: a release never fails, nor waits, over its runner setting."""
+    got = (value or '').strip().lower() or 'auto'
+    if got not in RELEASE_MODES:
+        say(f'::error::fork-fleet: the release setting is {value!r}, not auto or github: GitHub-hosted')
+        return 'github'
+    return got
+
+
+def route_release(cfg, env, event, now=time.time, nonce=None):
+    """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted. Only for a
+    trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor) in auto, and
+    only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac is awake, on
+    power, with its lid open and memory free (its launcher's `fits`). Each label ends with -a<this attempt>, so a
+    re-run of failed jobs (which does not re-run route) never asks for it: its jobs take the hosted runner instead."""
+    rel = cfg.get('release')
+    if not rel:
+        return {}
+    if release_mode(env.get('FLEET_MODE')) == 'github':
+        say('GitHub-hosted: the release setting is github')
+        return {}
+    why = outside(cfg, env, event) or refused(cfg, env, event)
+    if why:
+        say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)} (only a trusted manual release uses the '
+            'release pool)')
+        return {}
+    pool = rel['pool']
+    free, why = beacon_free(cfg, pool, env, now())
+    if why or free < 1:
+        say(f'GitHub-hosted: pool {pool["name"]}: ' + (why or 'no free slot'))
+        return {}
+    nonce = nonce or secrets.token_hex(8)
+    attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
+    out = {j['job']: [pool['label'], f'{pool["label"]}-{j["job"]}-{nonce}-a{attempt}'] for j in rel['jobs']}
+    say(f'{", ".join(out)}: pool {pool["name"]} (its dispatcher reports a free slot); GitHub-hosted if no runner '
+        f'takes a job within {rel["stuck_seconds"]} s')
+    return out
+
+
+def cmd_route_release(cfg, env):
+    """route-release: writes attempt, watch, want and one output per release job (its runs-on as JSON, or empty for
+    GitHub-hosted) to $GITHUB_OUTPUT."""
+    rel = cfg.get('release') or {}
+    event, _ = read_event(env)
+    out = route_release(cfg, env, event)
+    lines = [f'attempt={env.get("GITHUB_RUN_ATTEMPT") or "1"}', f'watch={"true" if out else "false"}',
+             f'want={len(out)}']
+    lines += [f'{j["job"]}={json.dumps(out[j["job"]], separators=(",", ":")) if j["job"] in out else ""}'
+              for j in rel.get('jobs', [])]
+    with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+        f.write(''.join(f'{line}\n' for line in lines))
+    where = f'pool {rel["pool"]["name"]}' if out else 'GitHub-hosted'
+    summary(env, [f'### Release runners: {where}', ''] + [f'- `{k}`' for k in out])
+    return 0
+
+
 def summary(env, lines):
     path = env.get('GITHUB_STEP_SUMMARY')
     if path and lines:
@@ -868,16 +1070,26 @@ def summary(env, lines):
 
 # ---------------------------------------------------------------- watch
 
-def watch(cfg, env, gh, now=time.time, sleep=time.sleep):
+def watch(cfg, env, gh, now=time.time, sleep=time.sleep, release=False):
     """Bounds this run's wait for fleet runners: a fleet job queued stuck_seconds (fleet mode: fleet_stuck_seconds)
-    cancels the run with an error; in auto the sweep then re-runs it GitHub-hosted."""
-    mode = mode_in(cfg, env.get('FLEET_MODE'))
-    bound = cfg['fleet_stuck_seconds'] if mode == 'fleet' else cfg['stuck_seconds']
+    cancels the run with an error; in auto the sweep then re-runs it GitHub-hosted. `release` (watch --release, the
+    release's own watch): CONFIG["release"]'s stuck_seconds, $FLEET_WANT jobs, and a job that is listed only after the
+    one before it ends (verify after build) is waited for up to show_up_seconds; a fleet job that ended other than
+    success ends the watch (the jobs after it never come). The rescue (fork-fleet.yml) re-runs the failed jobs."""
+    if release:
+        mode, bound, show_up = 'auto', cfg['release']['stuck_seconds'], cfg['release']['show_up_seconds']
+        try:
+            want = int(env.get('FLEET_WANT') or 0)
+        except ValueError:
+            want = 0
+    else:
+        mode = mode_in(cfg, env.get('FLEET_MODE'))
+        bound, show_up = (cfg['fleet_stuck_seconds'] if mode == 'fleet' else cfg['stuck_seconds']), SHOW_UP
+        try:
+            want = sum(1 for v in json.loads(env.get('FLEET_RUNNERS') or '{}').values() if not isinstance(v, str))
+        except (ValueError, AttributeError):
+            want = 0
     rid, attempt = int(env['GITHUB_RUN_ID']), int(env.get('GITHUB_RUN_ATTEMPT') or 1)
-    try:
-        want = sum(1 for v in json.loads(env.get('FLEET_RUNNERS') or '{}').values() if not isinstance(v, str))
-    except (ValueError, AttributeError):
-        want = 0
     start, seen = now(), set()
     while True:
         try:
@@ -890,17 +1102,24 @@ def watch(cfg, env, gh, now=time.time, sleep=time.sleep):
                 waited = int((now() - stamp(j['created_at'])) // 60)
                 say(f'::error::fork-fleet: {j["name"]} waited {waited} min for a fleet runner (labels '
                     f'{", ".join(j.get("labels") or [])}): cancelling this run. '
-                    + ('The sweep re-runs it GitHub-hosted within 10 minutes.' if mode != 'fleet' else
+                    + ('The rescue (fork-fleet.yml) re-runs its failed jobs GitHub-hosted when it has ended.'
+                       if release else 'The sweep re-runs it GitHub-hosted within 10 minutes.' if mode != 'fleet' else
                        'Fleet mode: check the pool\'s dispatcher (.github/fork-fleet.md).'))
                 gh.call(f'actions/runs/{rid}/cancel', method='POST')
                 return 1
-            if not waiting and (len(seen) >= want or now() - start >= SHOW_UP):
+            ended = [j for j in jobs if j.get('status') == 'completed' and j.get('conclusion') != 'success']
+            if release and ended:
+                say(f'{ended[0]["name"]} ended {ended[0].get("conclusion")}: stopped watching (the rescue re-runs '
+                    'the failed jobs GitHub-hosted when the run has ended)')
+                return 0
+            if not waiting and (len(seen) >= want or now() - start >= show_up):
                 say(f'every fleet job of this run has a runner ({len(seen)} of {want})')
                 return 0
         except TROUBLE as e:
             say(f'::warning::fork-fleet: the job list cannot be read ({e.__class__.__name__}: {e}); trying again')
-        if now() - start >= bound + SHOW_UP:
-            say('::warning::fork-fleet: stopped watching: GitHub did not answer; in auto the sweep is the fallback')
+        if now() - start >= bound + show_up:
+            say('::warning::fork-fleet: stopped watching: GitHub did not answer; in auto the '
+                + ('rescue' if release else 'sweep') + ' is the fallback')
             return 0
         sleep(30)
 
@@ -998,6 +1217,54 @@ def sweep(cfg, env, gh, now=time.time, sleep=time.sleep):
     return 1 if trouble else 0
 
 
+def release_rescue_reason(cfg, run, jobs):
+    """Why a completed release run gets its failed jobs re-run once, GitHub-hosted, or None. jobs: its fleet jobs
+    (latest attempt). A job that waited stuck_seconds with no runner (the release watch cancelled the run): always.
+    A job that ran on the release pool and did not succeed: unless a person cancelled the run. Unlike the sweep, a
+    failed step of the job's own counts too: the Mac is not a clean machine, and a release never waits on it."""
+    bound = cfg['release']['stuck_seconds']
+    for j in jobs:
+        if not j.get('runner_name'):
+            created, done = stamp(j.get('created_at')), stamp(j.get('completed_at'))
+            if created and done and done - created >= bound:
+                return f'{j["name"]} waited {int(done - created)} s for a runner of the release pool'
+    if run.get('conclusion') == 'cancelled':
+        return None
+    for j in jobs:
+        if j.get('runner_name') and j.get('conclusion') in FAILED + ('cancelled',):
+            return f'{j["name"]} ended {j["conclusion"]} on {j["runner_name"]}'
+    return None
+
+
+def rescue_release(cfg, env, gh):
+    """fork-fleet.yml's rescue job, on each completed release run (workflow_run): a trusted run whose jobs on the
+    release pool did not finish has its failed jobs re-run, GitHub-hosted: the re-run does not re-run route, so its
+    jobs' runs-on take the hosted runner (the attempt output is not theirs). The re-run is triggered by github-actions,
+    not a trusted actor, so its own end is left alone: one rescue per run at most."""
+    rel = cfg.get('release')
+    if not rel:
+        say('no release pool in the config: nothing to rescue')
+        return 0
+    run = gh.call(f'actions/runs/{int(env["RELEASE_RUN_ID"])}')
+    path = (run.get('path') or '').split('@')[0]
+    if path != rel['workflow'] or run.get('status') != 'completed' or run.get('conclusion') == 'success':
+        say(f'run {run.get("id")}: {path} {run.get("status")} {run.get("conclusion")}: nothing to rescue')
+        return 0
+    why = run_refused(cfg, gh, run)
+    if why:
+        say(f'run {run["id"]}: left alone, not a trusted run: {why}')
+        return 0
+    jobs = fleet_jobs_of(cfg, gh, run['id'])
+    why = release_rescue_reason(cfg, run, jobs)
+    if not why:
+        say(f'run {run["id"]}: no job of the release pool to rescue')
+        return 0
+    gh.call(f'actions/runs/{run["id"]}/rerun-failed-jobs', method='POST')
+    say(f'::notice::fork-fleet: run {run["id"]}: {why}: its failed jobs re-run GitHub-hosted')
+    summary(env, [f'run {run["id"]}: failed jobs re-run GitHub-hosted: {why}'])
+    return 0
+
+
 # ---------------------------------------------------------------- dispatch (a fleet host, as root)
 
 class HostError(Exception):
@@ -1063,15 +1330,25 @@ def fleet_job(cfg, labels):
     labels = list(labels or ())
     if len(labels) != 2 or labels[0] == labels[1]:
         return None
-    keys = {k for k, _ in job_keys(cfg)}
-    for pool in dispatched(cfg):
+    for pool in launched(cfg):
         if pool['label'] not in labels:
             continue
+        keys = {k for k, _ in pool_jobs(cfg, pool)}   # the release pool: the release jobs only, and only there
         other = labels[1] if labels[0] == pool['label'] else labels[0]
         prefix = pool['label'] + '-'
         m = NONCE.fullmatch(other[len(prefix):]) if other.startswith(prefix) else None
         return (pool, m['key'], int(m['attempt'])) if m and m['key'] in keys else None
     return None
+
+
+def workflow_mismatch(cfg, pool, run):
+    """Why this run's job may not have a runner of this pool, or None: the release pool serves the release workflow
+    only, and every other pool never serves it (its trust rule is the manual run's, not fork-tests')."""
+    path = (run.get('path') or '').split('@')[0]
+    release = release_workflow(cfg)
+    if is_release_pool(cfg, pool):
+        return None if path == release else f'pool {pool["name"]} serves {release} only, not {path!r}'
+    return f'{path} runs on the release pool only, not on pool {pool["name"]}' if release and path == release else None
 
 
 def could_take(runner_labels, job_labels):
@@ -1153,7 +1430,7 @@ def once(state, key, msg):
 def dispatch_pass(cfg, gh, hosts, state, now=time.time):
     """One pass for the pools in `hosts`. GitHub trouble stops the pass. A pool whose host fails (HostError) is left
     alone for the rest of the pass, with a warning and a heartbeat of 0 free slots; the other pools go on."""
-    pools = [p for p in cfg['pools'] if p['name'] in hosts]
+    pools = [p for p in launched(cfg) if p['name'] in hosts]
     down = {}     # pool name: why its host is left alone for the rest of this pass
     closed = {}   # pool name: why no runner starts on it this pass (its leftovers are still cleaned up)
 
@@ -1246,7 +1523,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
     active = {name: len(got) for name, got in units.items()}
     pending = {p['name']: 0 for p in pools}
     started_mb = {p['name']: 0 for p in pools}   # memory of runners this pass started, not in use yet
-    memory = {k: j['memory_mb'] for k, j in job_keys(cfg)}
+    memory = {p['name']: {k: j['memory_mb'] for k, j in pool_jobs(cfg, p)} for p in pools}
     trust = {}
     for run, j in queued:
         hit = fleet_job(cfg, j.get('labels'))
@@ -1263,7 +1540,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
         tag = f'job {j["id"]} ({j.get("name")}) of run {run["id"]}'
         if (run['id'], run.get('run_attempt')) not in trust:
             trust[(run['id'], run.get('run_attempt'))] = run_refused(cfg, gh, run)
-        why = trust[(run['id'], run.get('run_attempt'))]
+        why = trust[(run['id'], run.get('run_attempt'))] or workflow_mismatch(cfg, pool, run)
         if why:
             once(state, (j['id'], 'trust'), f'{tag}: no runner, not a trusted run: {why}')
             continue
@@ -1282,11 +1559,12 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
                  f'::warning::{tag}: not started while job {rivals[0]["id"]} ({rivals[0].get("name")}) of another run '
                  f'could take its runner (labels {rivals[0].get("labels")})')
             continue
-        fits = host(pool, 'fits', memory[key] + started_mb[pool['name']])
+        need = memory[pool['name']][key]
+        fits = host(pool, 'fits', need + started_mb[pool['name']])
         if pool['name'] in down:
             continue
         if not fits:
-            once(state, (j['id'], 'memory'), f'{tag}: waits for {memory[key]} MB on pool {pool["name"]}')
+            once(state, (j['id'], 'memory'), f'{tag}: waits for {need} MB on pool {pool["name"]}')
             continue
         try:
             got = gh.call('actions/runners/generate-jitconfig', 'POST',
@@ -1302,7 +1580,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
             continue   # the next pass deletes its registration (no runner behind it) and tries again
         active[pool['name']] += 1
         pending[pool['name']] -= 1
-        started_mb[pool['name']] += memory[key]
+        started_mb[pool['name']] += need
         say(f'{name}: started for {tag}, attempt {run.get("run_attempt")}')
 
     # Heartbeats: what `route` may count on, per pool, with the reason when it is nothing.
@@ -1312,7 +1590,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
     # The biggest job this pool holds (`holds`): route never sends it a bigger one.
     t = now()
     for p in pools:
-        biggest = biggest_held(cfg, p) or max(memory.values())
+        biggest = biggest_held(cfg, p) or max(memory[p['name']].values())
         why = down.get(p['name']) or closed.get(p['name'])
         slots = 0 if why else max(p['slots'] - active[p['name']] - pending[p['name']], 0)
         free = 0
@@ -1417,8 +1695,8 @@ def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
     Restart=always starts it again with them. So a config change reaches every dispatcher unit on the host (the vm
     pool's and each desk pool's) without a restart by hand, and no unit keeps an old slots or launch. A pass that
     stops is said once per reason (say_stopped), and the first that goes through after it once (say_through)."""
-    names = args.pool or [p['name'] for p in dispatched(cfg)]
-    unknown = sorted(set(names) - {p['name'] for p in dispatched(cfg)})
+    names = args.pool or [p['name'] for p in launched(cfg)]
+    unknown = sorted(set(names) - {p['name'] for p in launched(cfg)})
     if unknown:
         raise ValueError(f'no pool {", ".join(unknown)} with a dispatcher in the config')
     watched = [getattr(args, 'config', CONFIG), os.path.abspath(__file__), args.token_file]
@@ -1426,7 +1704,7 @@ def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
     token = read_token(args.token_file)
     locks = take_locks(args.lock_dir, names)
     gh = GitHub(token, cfg['repository'])
-    hosts = {p['name']: Host(p) for p in dispatched(cfg) if p['name'] in names}
+    hosts = {p['name']: Host(p) for p in launched(cfg) if p['name'] in names}
     state = new_state()
     while True:
         try:
@@ -1464,8 +1742,12 @@ def main(argv=None, env=None):
                                               "not). A job whose github.run_attempt is not the attempt output (a re-run "
                                               "of failed jobs) must use the fallback output instead")
     sub.add_parser('gate')
-    sub.add_parser('watch')
+    sub.add_parser('watch').add_argument('--release', action='store_true',
+                                         help="the release's watch: CONFIG's release.stuck_seconds, $FLEET_WANT jobs")
     sub.add_parser('sweep')
+    sub.add_parser('route-release', help="the release's route job: which release jobs go to the release pool")
+    sub.add_parser('rescue-release', help='re-run the failed jobs of release run $RELEASE_RUN_ID GitHub-hosted, when '
+                                          'its release-pool jobs did not finish')
     sub.add_parser('biggest', help="print the biggest memory_mb of a job POOL holds (a host's per-job cap must cover "
                                    "it)").add_argument('--pool', required=True)
     dis = sub.add_parser('dispatch', allow_abbrev=False)   # --lock (one lock for all pools) is gone: no prefix match
@@ -1479,10 +1761,12 @@ def main(argv=None, env=None):
         return gate(cfg, env)
     if args.cmd == 'route':
         return cmd_route(cfg, env, args.with_attempt)
+    if args.cmd == 'route-release':
+        return cmd_route_release(cfg, env)
     if args.cmd == 'dispatch':
         return cmd_dispatch(cfg, args)
     if args.cmd == 'biggest':
-        pool = next((p for p in cfg['pools'] if p.get('name') == args.pool), None)
+        pool = next((p for p in cfg['pools'] + [release_pool(cfg)] if p and p.get('name') == args.pool), None)
         got = biggest_held(cfg, pool) if pool else None
         if got is None:
             why = f'no pool {args.pool}' if not pool else f'pool {args.pool} holds no job'
@@ -1491,7 +1775,9 @@ def main(argv=None, env=None):
         print(got)
         return 0
     gh = GitHub(env.get('GITHUB_TOKEN'), cfg['repository'])
-    return watch(cfg, env, gh) if args.cmd == 'watch' else sweep(cfg, env, gh)
+    if args.cmd == 'rescue-release':
+        return rescue_release(cfg, env, gh)
+    return watch(cfg, env, gh, release=args.release) if args.cmd == 'watch' else sweep(cfg, env, gh)
 
 
 if __name__ == '__main__':
