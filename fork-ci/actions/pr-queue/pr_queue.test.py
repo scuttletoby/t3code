@@ -6106,6 +6106,14 @@ class GateApp(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, 'head_check_app is'):
                 config.parse(json.dumps({**CFG_RAW, 'head_check_app': bad}))
         self.assertIsNone(CFG.head_check_app)
+        with self.assertRaisesRegex(config.ConfigError, 'head_check_app without head_check'):
+            config.parse(json.dumps({**{k: v for k, v in CFG_RAW.items() if k != 'head_check'}, 'head_check_app': 1}))
+
+    def test_head_check_is_optional_and_without_it_there_is_no_head_gate(self):
+        cfg = config.parse(json.dumps({k: v for k, v in CFG_RAW.items() if k != 'head_check'}))
+        self.assertIsNone(cfg.head_check)
+        with self.assertRaisesRegex(config.ConfigError, 'not one of required_checks'):
+            config.parse(json.dumps({**CFG_RAW, 'head_check': 'nope'}))
 
     def test_a_release_without_the_key_refuses_a_config_with_it(self):   # the rollout order: code first, then key
         old = {k: v for k, v in config.KEYS.items() if k != 'head_check_app'}
