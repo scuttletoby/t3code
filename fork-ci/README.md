@@ -134,11 +134,13 @@ sleeps, and each failure kept as a fixed test before its fix merges. Projects li
 
 ## How a release is made
 
-[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) follows main: the
-green secret scan of each push to main (`fork-secret-scan.yml`) starts it for exactly the commit it
-scanned, and it can also be started by hand (`source`: a main commit; empty for main's tip). It runs
+[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) follows main: each
+finished secret scan of a push to main (`fork-secret-scan.yml`) starts it, and it plans main's tip
+as it is then (scans finish out of order, so only the tip is sure to be planned last; a tip whose
+scan has not finished plans nothing, and that scan's own run plans it again). It can also be started
+by hand (`source`: a main commit; empty for main's tip). It runs
 [`.github/scripts/fork-ci-release.py`](../.github/scripts/fork-ci-release.py) on that commit. It
-makes a release only when the commit is on main, that push's `Secret scan` is green (the config's
+makes a release only when the commit is on main, its push's `Secret scan` is green (the config's
 `requiredCheck`, `requiredWorkflow` and `requiredEvents`), no newer main commit is released already,
 and the release files changed. The night's full suite (Fork tests daily) does not gate it: its reds
 open an issue that becomes a fix pull request, and each kit's install self-check and rollback
