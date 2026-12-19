@@ -892,14 +892,22 @@ class Audit:
         cur['work'].append(wid)
         self.save(p, st)
 
-    def writer_rules(self, p, cur):
+    def writer_rules(self, p, cur, issue=None):
+        issue = issue or cur['issue']
         return ['## How', '',
                 f'- Work in {p["repo"]} by its own AGENTS.md (its start, commit and pull request flow, its fast lane).'
                 + (f' Its checkout on this machine: {p["checkout"]}.' if p.get('checkout') else ''),
+                '- Your own git worktree on a new branch (`git worktree add` next to the checkout you start in; '
+                'remove it when done), unless you were started in one made for you. The checkout you start in is '
+                'shared with other writers: never switch its branch, commit or leave edits there.',
                 '- Check each finding first. Fix the root cause; a failing test first where one can show it; run only '
                 'the touched tests.',
                 '- One pull request for this brief. Its body links the report and says `Nightly audit fix`. It lands '
                 'through the fast lane once its checks pass.',
+                f'- The body ends with an `## Issues` part: `Part of #{issue}: nothing finished` (this report), and '
+                '`Fixes #N` or `Part of #N: done S1` for any other issue it finishes (S numbers only where that issue '
+                'has a state block; a `new:` line goes right below its `Part of` line). A body without it fails the '
+                'issue check.',
                 '- A finding that is wrong: say why in one comment on the report issue, change nothing for it.',
                 f'- Something only the owner can decide: an issue labelled `{DECISION_LABEL}`, recommendation first.',
                 '- Final result: PR URL, head SHA, checks state.']
@@ -915,7 +923,7 @@ class Audit:
         for k in g['units']:
             u = cur['units'][k]
             out.append(f'- {"PR #" + str(u["pr"]) if u["pr"] else "commit " + u["sha"][:12]} "{u["subject"]}" ({u["sha"]})')
-        return '\n'.join(out + [''] + self.writer_rules(p, cur)) + '\n'
+        return '\n'.join(out + [''] + self.writer_rules(p, cur, g.get('issue'))) + '\n'
 
     def decision_issue(self, p, cur, g, iid, r):
         token = f'<!-- nightly-audit-decision: {iid} -->'

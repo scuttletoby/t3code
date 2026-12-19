@@ -203,6 +203,12 @@ class Night(unittest.TestCase):
         self.assertEqual(st['markers'], {'lastAudited': head, 'lastPassed': head, 'lastDeployed': head})
         self.assertIsNone(st['current'])
         self.assertEqual(self.queued(), sorted(lens + [lens[0] + '-fix', 'na-demo-20261219-minors']))
+        with open(os.path.join(self.queue, lens[0] + '-fix.json')) as f:
+            with open(json.load(f)['brief']) as b:
+                brief = b.read()
+        # a writer's PR passes the issue check, and it never works in the checkout other writers share
+        self.assertIn(f'`## Issues` part: `Part of #{self.gh.issues[0]["number"]}: nothing finished`', brief)
+        self.assertIn('Your own git worktree', brief)
         decisions = [i for i in self.gh.issues if 'status:needs-owner-decision' in i['labels']]
         self.assertEqual(len(decisions), 1)
         self.assertEqual(self.gh.issues[0]['state'], 'open', 'work was queued: the report stays open')
