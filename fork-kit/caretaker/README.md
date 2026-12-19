@@ -16,7 +16,7 @@ files and parent threads; nothing about a project or machine lives in this kit.
 | Board card of an open issue/PR                                                                              | status empty or "Ready", and an open non-draft PR closes it or a live agent has it                                                                                                                                                                          | status -> "In Progress"                                                                                                                                                                                                                                                                                                     |
 | A card the caretaker itself set "In Progress"                                                               | no open PR and no live agent for `claimHours` (24)                                                                                                                                                                                                          | back to "Ready" (without `releaseClaims` a status someone else set is only reported)                                                                                                                                                                                                                                        |
 | Open issue a merged PR closes                                                                               | merged into the default branch; no owner label; no open steps in its `issue-state` block; not opened again after the merge (checked on the issue's timeline); the repository has no issue-state job (`issueState: false`); `closeDelivered: true`           | closes it (reason "completed") with a short comment                                                                                                                                                                                                                                                                         |
-| Head branch of a merged PR                                                                                  | still at the merged head; same repository; not protected; no open PR uses it as head or base; `deleteMergedBranches`                                                                                                                                        | deletes it (the PR page can restore it)                                                                                                                                                                                                                                                                                     |
+| Head branch of a merged PR                                                                                  | still at the merged head; same repository; not protected; no open PR uses it as head or base; `deleteMergedBranches`; no `prune.branches` for the repository (then prune takes it, with all its keeps)                                                      | deletes it (the PR page can restore it)                                                                                                                                                                                                                                                                                     |
 | Conflicted or red open PR (`stuck.conflict` / `stuck.red`: `"queue"`)                                       | quiet (no push, no update) for `graceMinutes`; nobody works on it; no skip or owner label; same repository                                                                                                                                                  | queues ONE writer per head through `slot-filler add` (`care-<repo>-<kind>-<pr>-<head7>`), at most `maxPerRun` per run                                                                                                                                                                                                       |
 | Green, mergeable open PR nobody merged (`stuck.green: "queue"`)                                             | as above; checks not running                                                                                                                                                                                                                                | one writer that finds what holds it (a night-only check, a label, the queue) and lands it through the repository's own merge lane; the caretaker itself never merges                                                                                                                                                        |
 | Any other open PR, drafts too (`stuck.idle: "queue"`)                                                       | as above; checks not running                                                                                                                                                                                                                                | one writer that brings it to merge-ready and onto the merge lane, or marks it for the owner if it is superseded                                                                                                                                                                                                             |
@@ -134,6 +134,7 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
 Live, with no ages: a branch or tag is deleted on the pass after the one that planned it, as soon as nothing live
 uses it. Merged-PR branches go at once through GitHub's "automatically delete head branches"; the caretaker takes
 the rest (closed unmerged PRs, branches with no PR, unreferenced tags) every `every.prune` minutes (default 5).
+With `branches` on, prune is the only path that deletes a branch: `deleteMergedBranches` is off for that repository.
 
 A **branch** is kept while any of these holds: it is the default branch, protected, named in `prune.keep` or
 `protectedBranches`, or GitHub Pages publishes from it; an open PR has it as head or base, in this repository or
@@ -142,9 +143,9 @@ checked out (local name or upstream name, or mid-rebase or bisect while detached
 waiting or in progress; a pinned file names it; a live T3 agent's title, or a queued or started slot-filler item's
 title, prompt or brief, names it. When live use is not known, no branch is deleted that pass: no worktree source
 configured, a required source that fails or lists no worktree (globs that match no checkout count as failing),
-a `filler.queueDir` that is not there,
-no `parents` to ask T3 about, T3 not answering, or pinned files not read. A branch put back by hand at the commit
-it was deleted at is kept.
+a `filler.queueDir` that is not there, no `parents` to ask T3 about, T3 not answering, a live T3 agent on a linked
+machine that no worktree source lists in `environments` (T3 does not say which branch such an agent works on), or
+pinned files not read. A branch put back by hand at the commit it was deleted at is kept.
 
 A **tag** is only looked at when it matches a `prune.tags` family. It is kept while a GitHub Release uses it, it
 is in `keepTags`, it is one of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the
@@ -171,7 +172,8 @@ How a delete happens:
    name is safe) and no Actions run on it that is not completed.
 6. Every step goes to `<stateDir>/prune.jsonl` (`deleting`, then `deleted` or `failed`, with sha, reason and
    archive ref). What was deleted and what GitHub refused is saved in `<stateDir>/prune-held.json` before each
-   DELETE, so a pass that stops half-way still knows it.
+   DELETE, so a pass that stops half-way still knows it: a ref the next pass still finds at that commit was never
+   deleted and is tried again; one it finds gone and later back at that commit is kept.
 
 Restore: `gh api repos/OWNER/REPO/git/refs -f ref=refs/heads/BRANCH -f sha=SHA` (or `refs/tags/TAG`, with the tag
 object's sha for an annotated tag); the sha is in `prune.jsonl` and the commit is in the archive (`git -C <archive> push https://github.com/OWNER/REPO.git
@@ -187,7 +189,8 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   "archiveDir": "~/.local/state/caretaker/archive",
   "worktrees": [
     { "name": "this machine", "globs": ["<checkout dirs>/*"] },
-    { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"] }
+    { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"],
+      "environments": ["<its T3 environment id>"] }
   ],
   "pins": [{ "repo": "OWNER/REPO", "paths": [".github"] }]
 }

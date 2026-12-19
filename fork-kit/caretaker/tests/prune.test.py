@@ -119,6 +119,7 @@ class Work:
         self.live = set() if live else None
         self.parents = ['p']
         self.live_titles = [text]
+        self.live_envs = set()
         self.items, self.started = [], []
 
     def _brief(self, p):
@@ -197,6 +198,9 @@ class Prune(unittest.TestCase):
         s = self.run_pass()
         self.assertEqual((s['planned'], s['deleted'], s['errors']), ([], [], []))
         self.assertEqual(len(self.log()), len(rows))
+        with open(os.path.join(self.sd, 'prune-state.json')) as f:
+            self.assertEqual(sorted(json.load(f)['dates']), sorted(s for s, _t in self.hub.tags.values()
+                                                                   if s in self.hub.dates), 'a gone tag\'s date goes')
         # a person pushes a deleted branch back at the same commit: it stays; a new commit is planned again
         self.hub.heads['lonely'] = sha('l')
         s = self.run_pass()
@@ -258,6 +262,16 @@ class Prune(unittest.TestCase):
             self.run_pass()
             self.run_pass(cfg=self.cfg(worktrees=trees), run_cmd=run_cmd)
             self.assertEqual(self.hub.deletes, ['tags/v2'])
+        # a live agent on a linked machine no worktree source lists: its branch is not known, so no branch goes
+        elsewhere = Work(text='working on agent-branch now')
+        elsewhere.live_envs = {'env-b'}
+        for envs, gone in (([], ['tags/v2']), (['env-b'], ['heads/closed', 'heads/lonely', 'heads/merged', 'tags/v2'])):
+            self.tearDown(); self.setUp()
+            trees = [{'name': 'here', 'command': ['tree-list'], 'environments': envs}]
+            self.run_pass(cfg=self.cfg(worktrees=trees), work=elsewhere)
+            s = self.run_pass(cfg=self.cfg(worktrees=trees), work=elsewhere)
+            self.assertEqual(sorted(self.hub.deletes), gone)
+        self.assertTrue(any('env-b' in e for e in self.run_pass(work=elsewhere)['errors']))
         # a list GitHub did not give: nothing planned for that repository
         self.tearDown(); self.setUp()
         self.run_pass()
@@ -318,19 +332,39 @@ class Prune(unittest.TestCase):
         self.hub.heads['lonely'] = sha('l3')          # it moved: the hold ends, on a dry pass too
         self.run_pass(write=False)
         self.assertNotIn('heads/lonely', self.held()['failed'][REPO])
-        # it stops half-way: what it was about to delete is already saved (a same-commit ref is then kept)
+        # it stops half-way, before its DELETE went out: the next pass tries again (not "put back")
         self.tearDown(); self.setUp()
         real = self.hub.rest
 
-        def crash(method, path, body=None):
-            if method == 'DELETE':
+        def crash(sent):
+            def rest(method, path, body=None):
+                if method != 'DELETE':
+                    return real(method, path, body)
+                if sent:
+                    real(method, path, body)
                 raise KeyboardInterrupt
-            return real(method, path, body)
+            return rest
         self.run_pass()
-        self.hub.rest = crash
+        self.hub.rest = crash(False)
         with self.assertRaises(KeyboardInterrupt):
             self.run_pass()
-        self.assertEqual(list(self.held()['gone'][REPO].values()), [[self.log()[-1]['sha'], NOW]])
+        first = self.log()[-1]['ref']
+        self.hub.rest = real
+        self.run_pass()
+        self.assertIn(first, self.hub.deletes)
+        # stopped right after its DELETE went out: the ref counts as gone, so a same-commit return is kept
+        self.tearDown(); self.setUp()
+        real = self.hub.rest
+        self.run_pass()
+        self.hub.rest = crash(True)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_pass()
+        first = self.log()[-1]
+        self.hub.rest = real
+        self.run_pass()
+        self.hub.heads[first['ref'].split('/', 1)[1]] = first['sha']
+        self.assertEqual(self.run_pass()['kept'].get(first['ref'].split('/', 1)[1]),
+                         'put back after a delete (same commit)')
         # a dry run of the whole caretaker (save=False) leaves the state as it was
         self.tearDown(); self.setUp()
         self.run_pass(write=False, save=False)

@@ -34,6 +34,7 @@ class Work:
         self.started = []      # started records of the last STARTED_DAYS
         self.live = None       # {taskId}: None = T3 could not be asked
         self.live_titles = []
+        self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
         self.error = None
         self._briefs = {}
 
@@ -63,7 +64,7 @@ class Work:
             self.live = None
             self.error = 'no T3 server configured'
             return self
-        live, titles = set(), []
+        live, titles, envs = set(), [], set()
         try:
             for parent in self.parents:
                 data = self.t3.children(parent)
@@ -71,11 +72,13 @@ class Work:
                     if k.get('live'):
                         live.add(k.get('taskId'))
                         titles.append(k.get('title') or '')
+                        if k.get('environmentId'):
+                            envs.add(k['environmentId'])
         except Exception as e:      # T3 down, a token it refuses: nothing is known
             self.error = f'T3 not readable: {e}'
             self.live = None
             return self
-        self.live, self.live_titles = live, titles
+        self.live, self.live_titles, self.live_envs = live, titles, envs
         return self
 
     def _brief(self, path):
