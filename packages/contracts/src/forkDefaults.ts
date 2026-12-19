@@ -425,7 +425,7 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     default: false,
     off: true,
     reason: "The sidebar stays upstream's until its owner turns the Memory section on (right-click the sidebar).",
-    decidedIn: "#PRNUM",
+    decidedIn: "#2167",
   },
   {
     scope: "client",
