@@ -44,6 +44,8 @@ const LAUNCHED = ThreadId.make("thread:launched");
 const SUBAGENT = ThreadId.make("thread:launched-subagent");
 const BOX_THREAD = ThreadId.make("thread:box-launched");
 const RUN = RunId.make("run:open");
+/** A run that asked for a link card and then ended its turn, as the tool says to. */
+const ENDED_RUN = RunId.make("run:ended");
 const NODE = NodeId.make("node:open");
 /** The link session the linked machine asks over; it started the delegated thread here. */
 const BOX_SESSION = "session:box-link";
@@ -52,6 +54,8 @@ interface World {
   /** Open prompts per thread here: the records a read finds. */
   questions: Record<string, ReadonlyArray<string>>;
   secrets: Record<string, ReadonlyArray<string>>;
+  /** Pending link cards per thread here, each asked in a run that has ended since. */
+  links: Record<string, ReadonlyArray<string>>;
   /** What the linked machine answers; `null`: it does not answer. */
   box: ReadonlyArray<PromptIndex.PeerPrompt> | null;
   boxAsks: number;
@@ -74,7 +78,10 @@ const SHELLS: Record<string, object> = {
 
 const records = (world: World, threadId: ThreadId) => ({
   thread: { id: threadId, title: `Title of ${threadId}`, archivedAt: null, deletedAt: null },
-  runs: [{ id: RUN, status: "running" }],
+  runs: [
+    { id: RUN, status: "running" },
+    { id: ENDED_RUN, status: "completed" },
+  ],
   nodes: [{ id: NODE, runId: RUN }],
   runtimeRequests: (world.questions[threadId] ?? []).map((id) => ({
     id: RuntimeRequestId.make(id),
@@ -84,14 +91,26 @@ const records = (world: World, threadId: ThreadId) => ({
     responseCapability: { type: "live" },
     createdAt: DateTime.makeUnsafe(1_000),
   })),
-  turnItems: (world.secrets[threadId] ?? []).map((id) => ({
-    id: TurnItemId.make(id),
-    type: "secret_request",
-    runId: RUN,
-    secretStatus: "pending",
-    label: "Deploy token",
-    reason: "to ship",
-  })),
+  turnItems: [
+    ...(world.secrets[threadId] ?? []).map((id) => ({
+      id: TurnItemId.make(id),
+      type: "secret_request",
+      runId: RUN,
+      secretStatus: "pending",
+      label: "Deploy token",
+      reason: "to ship",
+    })),
+    ...(world.links[threadId] ?? []).map((id) => ({
+      id: TurnItemId.make(id),
+      type: "link_request",
+      runId: ENDED_RUN,
+      linkStatus: "pending",
+      label: null,
+      hint: "rift",
+      url: null,
+      reason: "to link rift again",
+    })),
+  ],
 });
 
 const layers = (world: World) =>
@@ -152,9 +171,13 @@ const reader = (world: World) =>
   PromptIndex.makeReader({
     candidates: Effect.sync(() => {
       world.listed += 1;
-      return [...new Set([...Object.keys(world.questions), ...Object.keys(world.secrets)])].map(
-        (id) => ThreadId.make(id),
-      );
+      return [
+        ...new Set([
+          ...Object.keys(world.questions),
+          ...Object.keys(world.secrets),
+          ...Object.keys(world.links),
+        ]),
+      ].map((id) => ThreadId.make(id));
     }),
     readPeer: () =>
       Effect.sync(() => {
@@ -181,6 +204,7 @@ const makeWorld = (): World => ({
     [ORCHESTRATOR]: ["request:own-question"],
   },
   secrets: { [SUBAGENT]: ["item:subagent-secret"] },
+  links: {},
   box: [],
   boxAsks: 0,
   boxLinked: true,
@@ -316,6 +340,8 @@ describe("the prompt index", () => {
     }),
   );
 
+  // The remote-child case: this machine runs a task the box delegated; its link card (asked in a
+  // run that then ended, as the tool says) must reach the box, which shows it to the owner.
   it.effect("a linked machine asks for its own prompts: only those whose chain leads to it", () =>
     Effect.gen(function* () {
       const world = makeWorld();
@@ -327,6 +353,7 @@ describe("the prompt index", () => {
         linkOrigin: { sessionId: BOX_SESSION, label: "box" },
       };
       world.questions[delegated] = ["request:delegated-question"];
+      world.links[delegated] = ["item:delegated-link"];
       // The box's task here names the orchestrator as its lane's thread (lane_start): that edge
       // must not carry the owner's own prompts (the orchestrator's, the launched thread's) to it.
       world.lanes = { build: { threadId: ORCHESTRATOR, startedBy: delegated } };
@@ -341,6 +368,14 @@ describe("the prompt index", () => {
           kind: "question",
           promptId: "request:delegated-question",
           label: null,
+          readingThreadId: BOX_THREAD,
+        },
+        {
+          threadId: delegated,
+          title: `Title of ${delegated}`,
+          kind: "pairing",
+          promptId: "item:delegated-link",
+          label: "rift",
           readingThreadId: BOX_THREAD,
         },
       ]);

@@ -51,13 +51,27 @@ export const TaskPrompts = Schema.Struct({
   secrets: Schema.Array(
     Schema.Struct({ itemId: TurnItemId, label: Schema.String, reason: Schema.String }),
   ),
+  /** Pending link cards, whose run may have ended; a machine without the field reports none. */
+  pairings: Schema.Array(
+    Schema.Struct({
+      itemId: TurnItemId,
+      label: Schema.NullOr(Schema.String),
+      reason: Schema.String,
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
 });
 export type TaskPrompts = typeof TaskPrompts.Type;
 const decodeTaskPrompts = Schema.decodeUnknownOption(TaskPrompts);
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const isApprovalKind = Schema.is(ProviderRequestKind);
 
-const NOT_FOUND: TaskPrompts = { found: false, questions: [], approval: null, secrets: [] };
+const NOT_FOUND: TaskPrompts = {
+  found: false,
+  questions: [],
+  approval: null,
+  secrets: [],
+  pairings: [],
+};
 
 const ENDED_RUN = new Set(["completed", "failed", "cancelled", "interrupted", "rolled_back"]);
 
@@ -102,6 +116,17 @@ export const promptsOf = (
         ? [{ itemId: item.id, label: item.label, reason: item.reason }]
         : [],
     ),
+    pairings: records.turnItems.flatMap((item) =>
+      item.type === "link_request" && item.linkStatus === "pending"
+        ? [
+            {
+              itemId: item.id,
+              label: item.label?.trim() || item.hint?.trim() || item.url?.trim() || null,
+              reason: item.reason,
+            },
+          ]
+        : [],
+    ),
   };
 };
 
@@ -131,7 +156,7 @@ const handleTaskPrompts = Effect.fn("fork.taskPrompts.handle")(function* (
     const records = yield* threads.getThreadRecords(
       threadId.value,
       ["runs", "nodes", "runtimeRequests", "turnItems"],
-      { turnItemTypes: ["secret_request"] },
+      { turnItemTypes: ["secret_request", "link_request"] },
     );
     return promptsOf(records);
   }).pipe(
@@ -192,8 +217,11 @@ const checkedPrompts = (prompts: TaskPrompts): TaskPrompts | null => {
     ),
     ...(prompts.approval === null ? [] : [prompts.approval.requestId, prompts.approval.runId]),
     ...prompts.secrets.map((secret) => secret.itemId),
+    ...prompts.pairings.map((pairing) => pairing.itemId),
   ];
-  if (prompts.questions.length + prompts.secrets.length > MAX_PROMPTS) return null;
+  if (prompts.questions.length + prompts.secrets.length + prompts.pairings.length > MAX_PROMPTS) {
+    return null;
+  }
   if (!ids.every((id) => PROMPT_ID.test(id))) return null;
   return {
     ...prompts,
@@ -201,6 +229,11 @@ const checkedPrompts = (prompts: TaskPrompts): TaskPrompts | null => {
       itemId: secret.itemId,
       label: foldText(secret.label, LABEL_MAX),
       reason: foldText(secret.reason, REASON_MAX),
+    })),
+    pairings: prompts.pairings.map((pairing) => ({
+      itemId: pairing.itemId,
+      label: pairing.label === null ? null : foldText(pairing.label, LABEL_MAX),
+      reason: foldText(pairing.reason, REASON_MAX),
     })),
   };
 };
