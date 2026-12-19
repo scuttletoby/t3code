@@ -9,7 +9,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
 import back_fixture as bx  # noqa: E402
-from golive import back, check, coldcopy, config, journal, keptruntime, live  # noqa: E402
+from golive import back, check, coldcopy, config, journal, keptruntime, launchers, live  # noqa: E402
 
 # A back run in its own process, SIGKILLed where `setup` says.
 KILLED = '''import os, sys
@@ -48,6 +48,9 @@ class BackBase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         patcher = mock.patch.object(back, 'T3_STUB', self.m.path('bin/t3-stub'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.dict(os.environ, {'T3CODE_INSTALL_BIN_DIR': self.m.path('user-bin')})  # never the real ~
         patcher.start()
         self.addCleanup(patcher.stop)
         self.said = []
@@ -536,6 +539,16 @@ class W1(BackBase):
         self.assertTrue(self.adapter.service()['enabled'])
         self.assertTrue(any('threads: 40 at the copy, 43 now' in line for line in self.said), self.said)
         self.assertEqual(self.last_run()['end']['result'], 'ok')
+
+    def test_the_user_s_script_launcher_goes_back_to_the_old_build(self):
+        """Upstream's script launcher, moved to the fork build by the switch: W1 points it at the build it verified."""
+        script = self.m.path('user-bin/t3')
+        os.makedirs(os.path.dirname(script))
+        launchers.write_script(script, self.m.path(f'home/runtime/versions/{fx.TARGET}/t3'))
+        self.back('w1', lose_work_since=self.at)
+        self.assertEqual(launchers.script_target(script), self.m.path(f'home/runtime/versions/{fx.LIVE}/t3'))
+        links = [s['data'] for s in self.last_run()['steps'] if s['step'] == 'links' and s['phase'] == 'done']
+        self.assertEqual(links, [{'links': [script]}])
 
     def test_run_twice_the_second_sees_the_old_build_verified_and_does_nothing(self):
         self.back('w1', lose_work_since=self.at)
@@ -1504,6 +1517,10 @@ class Status(BackBase):
         self.m.write('home/runtime/launchers', f'\n{link}\n')
         code, out = self.status()
         self.assertIn(f'FAIL  t3 link: {link} -> t3 {fx.LIVE}', out)
+        os.remove(link)  # upstream's script launcher, as its install and `t3 update` write it, stale the same way
+        launchers.write_script(link, self.m.path(f'home/runtime/versions/{fx.LIVE}/t3'))
+        code, out = self.status()
+        self.assertIn(f'FAIL  t3 link: {link} -> t3 {fx.LIVE} (script)', out)
 
     def test_a_half_removed_copy_is_never_a_way_back_and_status_names_it(self):
         """#1628: a prune renames a copy to .removing-<name> before it removes it; stopped half-way, the folder may

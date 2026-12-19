@@ -26,7 +26,7 @@ import datetime, hashlib, json, math, os, re, shutil, signal, sys, time
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune
-from golive import strays
+from golive import launchers, strays
 
 MIN_LIMIT = 600     # verify's time limit: 3 x the rehearsal's time, at least this (seconds)
 GUARD_MARGIN = 600  # the guard timer fires this long after the latest the run should have ended
@@ -147,30 +147,10 @@ def passed_rehearsal(cfg, from_version, target_sha):
     return dict(data, seconds=math.ceil(sum(took)))
 
 
-def launchers(home):
-    """The `t3` links into this home's runtimes: those upstream recorded in runtime/launchers, and its default
-    ($T3CODE_INSTALL_BIN_DIR or ~/.local/bin)/t3, as upstream's prune finds them."""
-    try:
-        with open(os.path.join(home, 'runtime', 'launchers'), encoding='utf-8') as f:
-            found = [line.strip() for line in f if line.strip()]
-    except OSError:
-        found = []
-    found.append(os.path.join(os.environ.get('T3CODE_INSTALL_BIN_DIR') or os.path.expanduser('~/.local/bin'), 't3'))
-    versions = os.path.realpath(os.path.join(home, 'runtime', 'versions')) + os.sep
-    return [p for p in dict.fromkeys(found) if os.path.islink(p) and os.path.realpath(p).startswith(versions)]
-
-
 def _repoint(run, home, version):
-    """Point every link into this home's runtimes at `version` (a new link renamed over the old one)."""
+    """Point every `t3` launcher of this home at `version` (launchers.py: symlinks and upstream's scripts)."""
     run.require_step('repoint the t3 links')
-    target, moved = os.path.join(home, 'runtime', 'versions', version, 't3'), []
-    for path in launchers(home):
-        if os.path.realpath(path) != os.path.realpath(target):
-            tmp = f'{path}.golive-{os.getpid()}'
-            os.symlink(target, tmp)
-            os.replace(tmp, path)
-            moved.append(path)
-    return moved
+    return launchers.repoint(home, version)
 
 
 def _identity(cfg, archive, sha):
@@ -231,9 +211,7 @@ def _look(cfg, adapter, version, before, binary, build=None):
     said += [f'marker {m}' for m in live.markers(cfg.home)]
     ok, http = live.http_answers(server)
     said += [] if ok else [f'no HTTP answer: {http}']
-    want = os.path.realpath(os.path.join(cfg.home, 'runtime', 'versions', version, 't3'))
-    said += [f'the t3 link {p} points at {os.path.realpath(p)}' for p in launchers(cfg.home)
-             if os.path.realpath(p) != want]
+    said += [f'the t3 {kind} {p} points at t3 {at}' for kind, p, at in launchers.found(cfg.home) if at != version]
     if said:
         return said
     try:
