@@ -858,6 +858,40 @@ describe("the state question (design section 7, rows with no I/O)", () => {
     });
   });
 
+  it("two servers on one host share its room: a sibling of a full server is not fresh room", () => {
+    const onHost = (over: Partial<NonNullable<MachineFacts["placement"]>>, cpu: number) => ({
+      ...withPlacement({ hostKey: "host-a", memoryFloorMb: 1024, ...over }),
+      hostResources: { ...host, cpuUtilization: cpu },
+    });
+    // Here runs 4 agents and is full; the VM on the same host says 4 slots are free.
+    const full = here({
+      facts: onHost({ runningAgents: 4, slotsFree: 0, freeMemoryMb: 900 }, 0.6),
+    });
+    const sibling = machine("vm", {
+      facts: onHost({ runningAgents: 0, slotsFree: 4, freeMemoryMb: 6000 }, 0.1),
+    });
+    const other = machine("box", { facts: withPlacement({ slotsFree: 2, freeMemoryMb: 4000 }) });
+    const result = place([full, sibling, other]);
+    expect(result.kind === "picked" && result.order).toEqual(["box"]);
+    expect(
+      (result.kind === "off" ? [] : result.verdicts).find(
+        (verdict) => verdict.environmentId === "vm",
+      )?.failures,
+    ).toEqual([
+      {
+        rule: "H8",
+        reason:
+          "No agent slot is free there, counting the agents of the other servers on its host.",
+      },
+    ]);
+    // Alone on its host (another key), the VM's own numbers stand.
+    const alone = machine("vm", {
+      facts: onHost({ hostKey: "host-b", runningAgents: 0, slotsFree: 4, freeMemoryMb: 6000 }, 0.1),
+    });
+    const apart = place([full, alone, other]);
+    expect(apart.kind === "picked" && [...apart.order].sort()).toEqual(["box", "vm"]);
+  });
+
   it("enforce with no linked machine: here", () => {
     expect(place([here()])).toMatchObject({ kind: "picked", environmentId: "here" });
   });
