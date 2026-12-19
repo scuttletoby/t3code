@@ -519,14 +519,13 @@ export function resolveLocalGuardVersion(
 export function registerForkUpdateRunMachines(
   current: UpdateEverythingRun | null,
   machines: ReadonlyArray<UpdateRunMachine>,
-  phase: "providers" | "servers",
   localGuardVersion: string | null,
 ): UpdateEverythingRun | null {
   if (machines.length === 0) return current;
   if (current === null) {
     return {
       localVersion: localGuardVersion,
-      phase,
+      phase: "updating",
       restartAt: null,
       machines,
     };
@@ -543,15 +542,12 @@ export function registerForkUpdateRunMachines(
   return {
     ...current,
     localVersion: current.localVersion ?? localGuardVersion,
-    phase: current.phase === "providers" || phase === "providers" ? "providers" : "servers",
+    phase: "updating",
     machines: merged,
   };
 }
 
-/**
- * Marks a machine's provider phase finished and advances the run to `servers` once no unsettled
- * machine is still updating providers.
- */
+/** Marks a machine's provider updates finished; its status then follows its server update. */
 export function finishForkRunMachineProviders(
   run: UpdateEverythingRun | null,
   environmentId: EnvironmentId,
@@ -560,19 +556,11 @@ export function finishForkRunMachineProviders(
   const machines = run.machines.map((machine) =>
     machine.environmentId === environmentId ? { ...machine, updatesProviders: false } : machine,
   );
-  const stillUpdatingProviders = machines.some(
-    (machine) => machine.result === null && machine.updatesProviders,
-  );
-  return {
-    ...run,
-    phase: run.phase === "providers" && !stillUpdatingProviders ? "servers" : run.phase,
-    machines,
-  };
+  return { ...run, machines };
 }
 
 /**
- * Settles a machine in a fork-owned run: advances `phase` out of `providers` once no unsettled
- * machine is still updating providers, strips `server` when capsule Retry must not fire (web UI
+ * Settles a machine in a fork-owned run: strips `server` when capsule Retry must not fire (web UI
  * host or desktop local-restart guard), and clears `localVersion` once all machines are done so
  * `closeFinishedUpdateRun` releases the sidebar slot cleanly.
  */
@@ -603,14 +591,9 @@ export function settleForkUpdateRunMachine(
         }
       : machine,
   );
-  const stillUpdatingProviders = machines.some(
-    (machine) => machine.result === null && machine.updatesProviders,
-  );
-  const nextPhase = run.phase === "providers" && !stillUpdatingProviders ? "servers" : run.phase;
   const allDone = machines.every((machine) => machine.result === "done");
   return closeFinishedUpdateRun({
     ...run,
-    phase: nextPhase,
     localVersion: allDone ? null : run.localVersion,
     machines,
   });
@@ -631,11 +614,10 @@ export function syncForkUpdateRunState(
     readonly localGuardVersion: string | null;
   },
 ): UpdateEverythingRun | null {
-  if (run === null || (run.phase !== "providers" && run.phase !== "servers")) return run;
+  if (run === null || run.phase !== "updating") return run;
   if (run.machines.every((machine) => machine.result === "done")) {
     return closeFinishedUpdateRun({
       ...run,
-      phase: "servers",
       localVersion: null,
     });
   }

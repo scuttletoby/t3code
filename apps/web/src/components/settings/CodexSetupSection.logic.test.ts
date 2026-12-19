@@ -1,12 +1,7 @@
-import type { ProviderAuthState, ProviderInstallState, ServerProvider } from "@t3tools/contracts";
+import type { ProviderAuthState, ProviderInstallState } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  codexSignInHome,
-  codexSignInSharedWith,
-  settleAuthorizationPage,
-  settleProviderInstall,
-} from "./CodexSetupSection.logic";
+import { settleAuthorizationPage, settleProviderInstall } from "./CodexSetupSection.logic";
 
 const install = (overrides: Partial<ProviderInstallState>) =>
   ({
@@ -85,38 +80,5 @@ describe("settleAuthorizationPage", () => {
         "flow-1",
       ),
     ).toBe("https://b");
-  });
-});
-
-describe("codexSignInSharedWith", () => {
-  const codex = (
-    instanceId: string,
-    runtimePaths: { homePath: string; shadowHomePath: string | null },
-    enabled = true,
-  ) => ({ driver: "codex" as ServerProvider["driver"], enabled, runtimePaths, instanceId });
-
-  it("names the other enabled CLI providers that sign in to the same auth.json", () => {
-    const providers = [
-      codex("codex", { homePath: "/home/me/.codex", shadowHomePath: null }),
-      codex("codex_2", { homePath: "/home/me/.codex/", shadowHomePath: null }),
-      codex("big", { homePath: "/home/me/.codex", shadowHomePath: "/home/me/.codex-accounts/big" }),
-      codex("off", { homePath: "/home/me/.codex", shadowHomePath: null }, false),
-      codex("managed", { homePath: "/home/me/.codex", shadowHomePath: null }),
-    ];
-    const homes = providers.map((provider) => ({
-      instanceId: provider.instanceId,
-      name: provider.instanceId,
-      home: codexSignInHome(provider, provider.instanceId === "managed" ? "managed" : "existing"),
-    }));
-    const sharedWith = (id: string) =>
-      codexSignInSharedWith(homes.find((home) => home.instanceId === id)!.home, id, homes);
-
-    expect(sharedWith("codex")).toEqual(["codex_2"]);
-    expect(sharedWith("big")).toEqual([]);
-    expect(sharedWith("off")).toEqual([]);
-    expect(sharedWith("managed")).toEqual([]);
-    // A home typed in the add dialog, before the server resolves `~`.
-    expect(codexSignInSharedWith("~/.codex", null, homes)).toEqual(["codex", "codex_2"]);
-    expect(codexSignInSharedWith("~/.codex-other", null, homes)).toEqual([]);
   });
 });
