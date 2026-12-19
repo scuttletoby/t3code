@@ -1,21 +1,26 @@
 // Fork: a managed policy locks the fork's own settings like upstream's. The pc-agents host kit
-// (fork-kit/pc-agents) writes a policy that locks the beta switch, automatic updates and the
-// child ceiling (agentSlots, one field per dotted path); this pins that each of them is accepted
-// and held, and that a partial object is refused (the kit refuses object values for that reason).
+// (fork-kit/pc-agents) locks the beta switch, automatic updates and the child ceiling, one field
+// per dotted path (a partial object would lock the whole setting); this pins that each is
+// accepted and held.
 
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  FORK_SERVER_SETTING_KEYS,
   ForkServerSettingsFields,
   ProjectId,
   ProviderDriverKind,
   ServerSettings,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { FORK_WHOLE_MANAGED_SETTINGS } from "./forkManagedSettings.ts";
+import * as ManagedPolicy from "./ManagedPolicy.ts";
 import { listManageableSettings, makeManagedSettings } from "./managedSettings.ts";
 
 const KIT_POLICY = {
@@ -75,11 +80,20 @@ it("locks one field of a fork setting and leaves the others to the user", () => 
   assert.strictEqual(result.settings.applyLocks(userSettings).agentSlots.enabled, false);
 });
 
-it("takes an object only as a fork setting's complete value", () => {
+it("locks a fork setting's object whole, read as a settings file's object reads", () => {
+  // Upstream fills the fields an object leaves out, so a policy written before a field existed
+  // still loads. The lock holds the whole object as the settings file's decode reads that object
+  // (a fork object's sparse defaults), never the user's value of a field.
   const partial = makeManagedSettings({
     agentSlots: { value: { maxPerMachine: 2 }, locked: true },
   });
-  assert.strictEqual(partial._tag, "Invalid");
+  if (partial._tag !== "Valid") assert.fail(partial.reason);
+  const fileReads = decodeSettings({ ...encoded, agentSlots: { maxPerMachine: 2 } });
+  if (!Exit.isSuccess(fileReads)) assert.fail("the settings file's object does not decode");
+  assert.deepEqual(
+    partial.settings.applyLocks(userSettings).agentSlots,
+    fileReads.value.agentSlots,
+  );
   const whole = makeManagedSettings({
     agentSlots: {
       value: { ...DEFAULT_SERVER_SETTINGS.agentSlots, maxPerMachine: 2 },
@@ -310,3 +324,27 @@ it("locks placementNeeds on the server and in each project that sets its own", (
   );
   assert.strictEqual(inProject._tag, "Locked");
 });
+
+// Upstream's baseline (fixtures/current.json) leaves the fork's settings out; this is its fork
+// half: a saved policy that names every manageable fork setting must keep loading in later
+// releases, so a renamed, retyped or dropped fork setting fails here.
+it.effect("loads the fork policy baseline, which names every manageable fork setting", () =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const policy = yield* ManagedPolicy.load(
+      path.join(import.meta.dirname, "fixtures", "fork-current.json"),
+    );
+    const settings = policy.document?.settings ?? {};
+    const manageable = new Set(
+      listManageableSettings().map(([settingPath]) => settingPath.split(".")[0]),
+    );
+    const missing = FORK_SERVER_SETTING_KEYS.filter(
+      (key) => manageable.has(key) && !(key in settings),
+    );
+    assert.deepEqual(
+      missing,
+      [],
+      "Add newly manageable fork settings to apps/server/src/policy/fixtures/fork-current.json so future releases stay backwards-compatible.",
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

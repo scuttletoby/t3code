@@ -839,7 +839,7 @@ const makeLineageReadsWith = Effect.fnUntraced(function* (override?: FindThread)
             Effect.mapError((error) => `the thread store cannot be read (${String(error)})`),
           )
         : Effect.fail("this T3 server has no thread store to read it from");
-  return { reads, findThread, readBoth, forThread, threadExists };
+  return { reads, findThread, readBoth, forThread, threadExists, hasStore: store !== undefined };
 });
 const makeLineageReads = makeLineageReadsWith();
 
@@ -929,10 +929,13 @@ export const isNotInStore = (error: ClaudeMcpProfileError): boolean =>
  * and no settings service (upstream's adapter tests) it is read as a root thread: `all`.
  */
 export const makeThreadMcpProfilesById = Effect.gen(function* () {
-  const { reads, findThread } = yield* makeLineageReads;
+  const { reads, findThread, hasStore } = yield* makeLineageReads;
   return Effect.fn("ClaudeMcpProfile.profileForId")(function* (threadId: ThreadId) {
     const read = yield* reads;
-    if (findThread === undefined) {
+    // No store here (an adapter built without the server, as upstream's adapter contract suite
+    // builds Codex's): no row will ever come, so the thread reads as one with no parent. The
+    // server always wires the store, where a thread it does not have is refused.
+    if (findThread === undefined || !hasStore) {
       return yield* read({
         id: threadId,
         projectId: ProjectId.make("unknown-project"),
