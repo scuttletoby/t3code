@@ -1,0 +1,62 @@
+name: board-sync
+description: >-
+  Keeps a GitHub Project (v2) board and the repository's issues in step on the event itself, never on a timer: an
+  opened or relabelled issue gets its card with Status and other single-select fields from its labels, a pull request
+  gets its card and moves the issues it names, a merged one closes the issues it fixes with its number and adds a line
+  to their "Current state", a closed issue or pull request leaves the board (or goes to Done). Every run reads the
+  state as it is now and writes only the difference, so reruns and half runs end in the same board. Off unless the
+  config has a `board` section. Never checks out or runs pull request code. Usage: README.md next to this file.
+inputs:
+  command:
+    description: event (the run's GitHub event), issue, pr or backfill (once, adds every open item without a card).
+    required: false
+    default: event
+  number:
+    description: issue and pr only, the number.
+    required: false
+    default: ""
+  config:
+    description: The project's issues config (its `board` section), a path in the checkout.
+    required: false
+    default: .t3code/issues.json
+  dry-run:
+    description: true prints what it would write and writes nothing.
+    required: false
+    default: "false"
+  repo:
+    description: The repository, owner/name.
+    required: false
+    default: ${{ github.repository }}
+  token:
+    description: Reads pull requests and issues and writes issues (closes, comments, "Current state" lines).
+    required: false
+    default: ${{ github.token }}
+  board-token:
+    description: >-
+      Reads and writes the project. A user-owned project needs a classic personal token with the `project` and `repo`
+      scopes (the workflow token and GitHub Apps cannot reach it). Empty: the board is skipped with a warning and the
+      issue side still runs.
+    required: true
+runs:
+  using: composite
+  steps:
+    # Only code from the caller's pinned commit runs (this folder and issue-state's and root-cause's text readers beside
+    # it); the checkout gives only the config's data, and no text from GitHub reaches the shell.
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BOARD_TOKEN: ${{ inputs.board-token }}
+        COMMAND: ${{ inputs.command }}
+        NUMBER: ${{ inputs.number }}
+        CONFIG: ${{ inputs.config }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        REPO: ${{ inputs.repo }}
+      run: |
+        case "$COMMAND" in
+          event|backfill) args=("$COMMAND") ;;
+          issue|pr) [[ "$NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "::error::board-sync: $COMMAND needs a number"; exit 1; }
+                    args=("$COMMAND" "$NUMBER") ;;
+          *) echo "::error::board-sync: command ${COMMAND@Q} is not event, issue, pr or backfill"; exit 1 ;;
+        esac
+        [[ "$DRY_RUN" != false ]] && args+=(--dry-run)
+        exec python3 -I -B "$GITHUB_ACTION_PATH/board_sync.py" "${args[@]}" --repo "$REPO" --config "$CONFIG"
