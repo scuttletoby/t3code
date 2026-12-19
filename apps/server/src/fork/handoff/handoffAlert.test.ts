@@ -312,6 +312,9 @@ const world = Effect.fnUntraced(function* (usage: {
       getEnvironmentId: Effect.succeed(EnvironmentId.make("relay-environment")),
       getDescriptor: unused(),
     }),
+    Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, {
+      getEnvironmentId: Effect.succeed(EnvironmentId.make("relay-environment")),
+    }),
     Effect.provideService(ProjectService.ProjectService, {
       create: unused,
       bootstrap: unused,

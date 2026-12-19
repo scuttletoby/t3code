@@ -36,13 +36,20 @@ import * as LimitResumeSlot from "./limitResumeSlot.ts";
 const INSTANCE = ProviderInstanceId.make("codex");
 const RESET_MS = Date.parse("2026-10-19T12:00:00.000Z");
 
+/** The candidate as the store returns it: upstream adds the latest run's model. */
+type Candidate = ProjectionStore.ProjectionLimitRecoveryCandidate & {
+  readonly latestRunModel: string;
+};
+
 /** A thread that failed on a usage limit, armed to resume at `RESET_MS`. */
-const armed = (name: string): ProjectionStore.ProjectionLimitRecoveryCandidate => {
+const armed = (name: string): Candidate => {
   const failedAt = DateTime.makeUnsafe(RESET_MS - 60 * 60 * 1000);
   const resetAt = DateTime.formatIso(DateTime.makeUnsafe(RESET_MS));
   const runId = RunId.make(`run:${name}`);
   return {
     id: ThreadId.make(`thread:${name}`),
+    providerInstanceId: INSTANCE,
+    latestRunModel: "gpt-5",
     status: "failed",
     lastErrorClass: "usage_limit",
     usageLimitResetAt: resetAt,
@@ -54,7 +61,7 @@ const armed = (name: string): ProjectionStore.ProjectionLimitRecoveryCandidate =
     pendingRuntimeRequest: null,
     limitRecovery: { runId, resetAt, autoResume: true, snooze: false },
     snoozedUntil: null,
-  } as ProjectionStore.ProjectionLimitRecoveryCandidate;
+  } as Candidate;
 };
 
 const threadOf = (command: OrchestrationV2ServerCommand) =>
@@ -97,7 +104,7 @@ const infoLogs = (into: Array<string>) =>
  * a thread management that records each resume, through the wrapper over `gate`.
  */
 const worker = (
-  candidates: Array<ProjectionStore.ProjectionLimitRecoveryCandidate>,
+  candidates: Array<Candidate>,
   sent: Array<OrchestrationV2ServerCommand>,
   gate: Layer.Layer<SlotGate.SlotGate>,
 ) =>

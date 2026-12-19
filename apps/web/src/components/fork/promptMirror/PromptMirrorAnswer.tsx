@@ -90,6 +90,7 @@ function ApprovalAnswer({ answer }: { readonly answer: AnswerHere }) {
       {approval.reason ? <p className="text-muted-foreground">{approval.reason}</p> : null}
       <div className="flex flex-wrap gap-2">
         <ComposerPendingApprovalActions
+          environmentId={threadRef.environmentId}
           requestId={approval.requestId}
           isResponding={responding}
           canRespond={approval.responseCapability === "live"}

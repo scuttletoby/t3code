@@ -201,9 +201,14 @@ describe("limitMovePlan", () => {
   });
 });
 
-type Candidate = ProjectionStore.ProjectionLimitRecoveryCandidate;
+// The candidate as the store returns it: upstream adds the latest run's model.
+type Candidate = ProjectionStore.ProjectionLimitRecoveryCandidate & {
+  readonly latestRunModel: string;
+};
 const armed = (over: Partial<Candidate> = {}): Candidate => ({
   id: THREAD,
+  providerInstanceId: MAIN,
+  latestRunModel: MODEL,
   status: "failed",
   lastErrorClass: "usage_limit",
   usageLimitResetAt: RESET_AT,

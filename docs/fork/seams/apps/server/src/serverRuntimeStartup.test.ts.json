@@ -1,0 +1,7 @@
+{
+  "why": "#1642: the fork's agent slot gate (apps/server/src/slots/SlotGate.ts) reads host memory, and the runtime core this upstream test builds now holds the fork's continuation and limit-resume slots, which take that gate. The test never starts an agent, so it gets an idle host from the fork's testkit (apps/server/src/slots/idleHost.testkit.ts). Tested in apps/server/src/slots/SlotGate.test.ts.",
+  "added": [
+    "import { layerIdleHost } from \"./slots/idleHost.testkit.ts\"; // Fork",
+    "layerIdleHost, // Fork: the agent slot gate reads host memory"
+  ]
+}

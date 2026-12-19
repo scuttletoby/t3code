@@ -66,6 +66,10 @@
           "digest": "87fcd508dc0ab7a6"
         },
         {
+          "name": "Check generated HTML preview assets",
+          "digest": "e2139a13348fe547"
+        },
+        {
           "name": "Check i18n catalogs",
           "digest": "ef26754e36973d26"
         },
@@ -113,6 +117,10 @@
         {
           "name": "Verify preload bundle output",
           "digest": "d70f3343194f687c"
+        },
+        {
+          "name": "Check the web app's startup chunk budget",
+          "digest": "9b60aa1b09bc4f1a"
         },
         {
           "name": "Build CLI single-executable",
@@ -275,7 +283,7 @@
         },
         {
           "name": "Test",
-          "digest": "b403dee094e0bdbc"
+          "digest": "513797107693e5d4"
         },
         {
           "name": "Save Vitest module cache",

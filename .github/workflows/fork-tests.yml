@@ -1011,6 +1011,10 @@ jobs:
         if: needs.changes.outputs.fork_only != 'true'
         run: vp run --filter @t3tools/issue-tracker-linear generate --check
 
+      - name: Check generated HTML preview assets
+        if: needs.changes.outputs.fork_only != 'true'
+        run: vp run html-render:generate --check
+
       - name: Check i18n catalogs
         if: needs.changes.outputs.fork_only != 'true'
         run: vp run i18n:check
@@ -1247,6 +1251,10 @@ jobs:
       - name: Verify preload bundle output
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: node apps/desktop/scripts/verify-preload-bundle.mjs
+
+      - name: Check the web app's startup chunk budget
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node apps/web/scripts/verify-eager-chunks.ts
 
       # Release-only otherwise; build-exe rejects imports a single-executable cannot resolve.
       - name: Build CLI single-executable
