@@ -33,6 +33,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
+import type { StepRecord } from "./needsYou/needsYouSteps.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 
@@ -68,7 +69,19 @@ interface World {
   lanes: Record<string, { threadId: ThreadId; startedBy: ThreadId }>;
   /** How often the threads with open prompts were listed: once per index resolve. */
   listed: number;
+  /** The needs-you steps recorded here, in every state. */
+  steps: Array<StepRecord>;
 }
+
+const step = (id: string, threadId: ThreadId): StepRecord => ({
+  id,
+  threadId,
+  step: "Allow the disk access prompt",
+  why: "the backup reads the photos folder",
+  createdAt: 1_000,
+  state: "open",
+  settledAt: null,
+});
 
 const SHELLS: Record<string, object> = {
   [ORCHESTRATOR]: { lineage: { parentThreadId: null } },
@@ -179,6 +192,7 @@ const reader = (world: World) =>
         ]),
       ].map((id) => ThreadId.make(id));
     }),
+    steps: Effect.sync(() => world.steps),
     readPeer: () =>
       Effect.sync(() => {
         world.boxAsks += 1;
@@ -212,6 +226,7 @@ const makeWorld = (): World => ({
   namesFail: false,
   lanes: {},
   listed: 0,
+  steps: [],
 });
 
 describe("the prompt index", () => {
@@ -231,6 +246,37 @@ describe("the prompt index", () => {
       // A second read of the same records gives the same cards, not more.
       expect(orchestratorCards((yield* index.read).index)).toEqual(orchestratorCards(entries));
     }),
+  );
+
+  it.effect(
+    "a child's needs-you step shows in the orchestrator, task card or not, until done",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        world.questions = {};
+        world.secrets = {};
+        world.steps = [step("step:disk", SUBAGENT)];
+        const { reader: index } = yield* reader(world);
+        const { index: entries } = yield* index.read;
+        expect(orchestratorCards(entries)).toEqual([[null, SUBAGENT, "step:disk", "open"]]);
+        expect(entries[0]!.entry).toMatchObject({
+          kind: "step",
+          label: "Allow the disk access prompt",
+        });
+        // A task card for the child covers its other prompts, never its step (it shows none).
+        const covered = PromptIndex.cardsFor(
+          entries,
+          HERE,
+          ORCHESTRATOR,
+          [],
+          [{ machine: null, childThreadId: SUBAGENT }],
+        );
+        expect(covered.map((entry) => entry.promptId)).toEqual(["step:disk"]);
+        // Marked done on Waiting on you: the next read has no card, nothing is kept.
+        world.steps = [{ ...world.steps[0]!, state: "done", settledAt: 2_000 }];
+        yield* TestClock.adjust("3 seconds");
+        expect(orchestratorCards((yield* index.read).index)).toEqual([]);
+      }),
   );
 
   it.effect("an answer given where it was asked drops its card on the next read", () =>
@@ -354,6 +400,7 @@ describe("the prompt index", () => {
       };
       world.questions[delegated] = ["request:delegated-question"];
       world.links[delegated] = ["item:delegated-link"];
+      world.steps = [step("step:delegated", delegated)];
       // The box's task here names the orchestrator as its lane's thread (lane_start): that edge
       // must not carry the owner's own prompts (the orchestrator's, the launched thread's) to it.
       world.lanes = { build: { threadId: ORCHESTRATOR, startedBy: delegated } };
@@ -361,7 +408,7 @@ describe("the prompt index", () => {
       expect(orchestratorCards((yield* index.read).index)).toEqual([
         [null, LAUNCHED, "request:launched-question", "open"],
       ]);
-      expect(yield* forPeer(BOX, BOX_SESSION)).toEqual([
+      expect(yield* forPeer(BOX, BOX_SESSION, false)).toEqual([
         {
           threadId: delegated,
           title: `Title of ${delegated}`,
@@ -379,7 +426,15 @@ describe("the prompt index", () => {
           readingThreadId: BOX_THREAD,
         },
       ]);
-      expect(yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION)).toEqual([]);
+      expect(yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION, false)).toEqual(
+        [],
+      );
+      // A build that reads steps asks for them: its step comes after the other prompts.
+      expect((yield* forPeer(BOX, BOX_SESSION, true))?.map((prompt) => prompt.kind)).toEqual([
+        "question",
+        "pairing",
+        "step",
+      ]);
       delete SHELLS[delegated];
     }),
   );
@@ -398,9 +453,9 @@ describe("the prompt index", () => {
         world.questions[delegated] = ["request:delegated-question"];
         const { forPeer } = yield* reader(world);
         // Not the owner's own prompts (thread ids, titles, secret labels) to a self-named caller.
-        expect(yield* forPeer(HERE, "session:any-link")).toBeNull();
+        expect(yield* forPeer(HERE, "session:any-link", false)).toBeNull();
         // Another link calling itself the box: the delegated thread is not its session's work.
-        expect(yield* forPeer(BOX, "session:other-link")).toEqual([]);
+        expect(yield* forPeer(BOX, "session:other-link", false)).toEqual([]);
         delete SHELLS[delegated];
       }),
   );
@@ -409,17 +464,17 @@ describe("the prompt index", () => {
     Effect.gen(function* () {
       const world = makeWorld();
       const { forPeer } = yield* reader(world);
-      yield* forPeer(BOX, BOX_SESSION);
-      yield* forPeer(BOX, BOX_SESSION);
+      yield* forPeer(BOX, BOX_SESSION, false);
+      yield* forPeer(BOX, BOX_SESSION, false);
       // A link naming a new machine on each ask still shares it: no key the caller chooses.
       for (let n = 0; n < 5; n += 1) {
-        yield* forPeer(EnvironmentId.make(`environment-x${n}`), BOX_SESSION);
+        yield* forPeer(EnvironmentId.make(`environment-x${n}`), BOX_SESSION, false);
       }
-      yield* forPeer(BOX, "session:other-link");
+      yield* forPeer(BOX, "session:other-link", false);
       expect(world.listed).toBe(1);
       // Past the moment, the records are read again: an answer there drops its prompt.
       yield* TestClock.adjust("3 seconds");
-      yield* forPeer(BOX, BOX_SESSION);
+      yield* forPeer(BOX, BOX_SESSION, false);
       expect(world.listed).toBe(2);
     }),
   );
@@ -442,8 +497,8 @@ describe("the prompt index", () => {
         const route = HttpRouter.add(
           "GET",
           PromptIndex.PROMPT_INDEX_PEER_PATH,
-          PromptIndex.handlePeer(auth, (caller, sessionId) => {
-            asked.push(`${caller} over ${sessionId}`);
+          PromptIndex.handlePeer(auth, (caller, sessionId, withSteps) => {
+            asked.push(`${caller} over ${sessionId}${withSteps ? " with steps" : ""}`);
             return Effect.succeed(caller === HERE ? null : []);
           }),
         );
@@ -467,7 +522,17 @@ describe("the prompt index", () => {
         );
         expect(yield* get({ authorization: "Bearer link" }, "")).toBe(400);
         expect(yield* get({ authorization: "Bearer link" }, `?environmentId=${HERE}`)).toBe(400);
-        expect(asked).toEqual([`${BOX} over session:link`, `${HERE} over session:link`]);
+        expect(
+          yield* get(
+            { authorization: "Bearer link" },
+            `?environmentId=${BOX}&${PromptIndex.PEER_WITH_STEPS}`,
+          ),
+        ).toBe(200);
+        expect(asked).toEqual([
+          `${BOX} over session:link`,
+          `${HERE} over session:link`,
+          `${BOX} over session:link with steps`,
+        ]);
       }),
     ),
   );

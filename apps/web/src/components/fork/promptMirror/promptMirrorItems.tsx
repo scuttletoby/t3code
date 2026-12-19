@@ -12,7 +12,13 @@ import type {
   PromptIndex,
   ThreadId,
 } from "@t3tools/contracts";
-import { CircleHelpIcon, KeyRoundIcon, ShieldQuestionIcon, WifiOffIcon } from "lucide-react";
+import {
+  CircleHelpIcon,
+  HandIcon,
+  KeyRoundIcon,
+  ShieldQuestionIcon,
+  WifiOffIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
@@ -25,6 +31,7 @@ const KIND_TEXT: Record<MirrorKind, string> = {
   approval: "an approval",
   secret: "a secret",
   pairing: "a pairing code",
+  step: "a step by you",
 };
 
 const UNKNOWN_TEXT: Record<MirrorUnknownReason, string> = {
@@ -173,6 +180,22 @@ function entryItem(
   }
   if (entry.status === "offline") {
     return { id, variant: "warning", icon: <WifiOffIcon />, title, description: OFFLINE_TEXT };
+  }
+  if (entry.kind === "step") {
+    const answer = answerCard(entry);
+    return {
+      id,
+      variant: "warning",
+      icon: <HandIcon />,
+      title,
+      description:
+        answer === null ? (
+          `Only a person at ${machineName(entry)} can do it. Mark it done on that machine's Waiting on you page.`
+        ) : (
+          <>Only a person at {answer.machine} can do it. Mark it done here once it is done.</>
+        ),
+      ...(answer === null ? {} : { children: answer.card }),
+    };
   }
   const secret = entry.kind === "secret" || entry.kind === "pairing";
   const own = entry.taskId === null ? "its own thread" : "the task's own thread";
