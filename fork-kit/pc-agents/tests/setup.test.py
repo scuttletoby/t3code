@@ -507,6 +507,7 @@ class Setup(Case):
     def test_a_lock_held_past_the_wait_is_named_with_its_own_fix(self):
         """A lock still held after the wait (5 minutes on a machine): the advice is to wait for the other apt-get or
         dpkg, not to fix the network; nothing is installed, and the next run goes on."""
+        k.LOCK_WAIT = 0   # one try: the wait is over, however long that try took
         for name, failed in (('dpkg-locked', 'dpkg --configure -a failed'),
                              ('apt-locked-update', 'apt-get update failed'),
                              ('apt-locked-install', 'apt-get install failed')):
