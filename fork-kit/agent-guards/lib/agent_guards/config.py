@@ -441,7 +441,7 @@ SPEC = {
         't3Binaries': (list, [], _paths),
         'issueLabels': (dict, {}, _issue_labels),
         'issueDuplicates': (list, [], _exact_repos),
-        'directMergeRepos': (list, [], _exact_repos),   # read by nothing since prMerge's removal (12-19)
+        'directMergeRepos': (list, [], _exact_repos),   # retired: see RETIRED
         'issueCheckedRepos': (list, [], _issue_checked),
         'sharedUnits': (list, SHARED_UNITS, _units),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
@@ -475,8 +475,9 @@ SPEC = {
 }
 HOOKS = tuple(SPEC)
 # keys a hook no longer reads, still known so an old machine file loads without a problem on every call; self-check
-# names them (leakGuard.repos listed the PUBLIC repos; leakGuard.privateRepos lists the private ones, #1738)
-RETIRED = {'leakGuard': {'repos'}}
+# names them (leakGuard.repos listed the PUBLIC repos; leakGuard.privateRepos lists the private ones, #1738;
+# ruleGuard.directMergeRepos went with rule-guard's prMerge rule, owner 12-19: agents merge by hand)
+RETIRED = {'leakGuard': {'repos'}, 'ruleGuard': {'directMergeRepos'}}
 
 # "harnessEnv": the Claude Code environment variables `agent-guards-install --settings` writes in the "env" of the
 # managed settings drop-in, for every session on the machine (speed: smaller tool outputs, fewer compactions, a
