@@ -1,14 +1,14 @@
 {
-  "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a read of thread facts, like the fleet usage read. The guard approvals list `fork.guardApprovals` (fork issue 2156) is a read, like the fleet usage read; its decide `fork.guardApprovalDecide` changes what an agent may run, so it takes the operate scope, as the guard approvals decide route does.",
+  "why": "Every RPC in the group declares its scope (RpcAuthorization.test.ts holds the map to the group): the fleet usage read `fork.fleetUsage` (fork issue 1146) is a read, like upstream's host resources read. The MCP profile facts read `fork.mcpProfileFacts` (fork issue 875) is a read of thread facts, like the fleet usage read. The owner views read `fork.ownerRead` takes the read scope; `fork.ownerAct` answers a question, marks a step done or decides a guard approval, so it takes the operate scope, as the HTTP routes it mirrors do.",
   "added": [
     "\"fork.fleetUsage\": AuthOrchestrationReadScope, // Fork (fleet usage)",
     "\"fork.mcpProfileFacts\": AuthOrchestrationReadScope, // Fork (MCP profile facts)"
   ],
   "announced": {
-    "since": "2026-12-18",
+    "since": "2026-12-19",
     "added": [
-      "\"fork.guardApprovals\": AuthOrchestrationReadScope, // Fork (guard approvals)",
-      "\"fork.guardApprovalDecide\": AuthOrchestrationOperateScope, // Fork (guard approvals)"
+      "\"fork.ownerRead\": AuthOrchestrationReadScope, // Fork (owner views)",
+      "\"fork.ownerAct\": AuthOrchestrationOperateScope, // Fork (owner views)"
     ]
   }
 }
