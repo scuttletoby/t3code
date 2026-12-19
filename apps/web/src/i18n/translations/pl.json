@@ -25477,14 +25477,5 @@
   "4b0d04596075e4c8": "Każde repozytorium używa konta domyślnego. Dodaj nadpisanie, aby użyć innego loginu dla właściciela lub repozytorium.",
   "1c62629150f90c20": "Wszystkie repozytoria tego właściciela",
   "d474542c17ada902": "Dodaj nadpisanie",
-  "170b2b69dc0026b7": [
-    "Dzieli logowanie Codex z ",
-    ["providers"],
-    ". Zalogowanie tutaj zmienia konto również tam. Nadaj dodanemu dostawcy własną ścieżkę katalogu cienia albo zostaw jego katalog domowy pusty."
-  ],
-  "79778397a1a901e0": [
-    ["providers"],
-    " już loguje się do tego katalogu Codex. Oba używałyby jednego konta, a zalogowanie w jednym zmienia oba. Zostaw katalog domowy pusty, aby ten dostawca miał własne logowanie."
-  ],
   "8077d6efcae6cf94": "Wczytywanie zgłoszeń"
 }

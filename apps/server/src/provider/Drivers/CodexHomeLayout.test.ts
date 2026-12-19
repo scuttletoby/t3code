@@ -329,7 +329,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
     );
 
     it.effect.skipIf(!symlinksSupported)(
-      "rejects shared entries that already exist in the shadow home as real files, unless told to keep them",
+      "rejects shared entries that already exist in the shadow home as real files",
       () =>
         Effect.gen(function* () {
           const path = yield* Path.Path;
@@ -361,19 +361,6 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           });
           expect(error.message).toBe(
             `Cannot create Codex shadow home entry 'config.toml' because '${path.join(shadowHome, "config.toml")}' already exists and is not a symlink.`,
-          );
-
-          // An instance's own automatic shadow home keeps the file and still links the rest.
-          yield* writeTextFile(path.join(sharedHome, "history.jsonl"), "");
-          yield* materializeCodexShadowHome(layout, { keepLocalEntries: true }).pipe(
-            Effect.provideService(HostProcess.Platform, "linux"),
-          );
-          const fileSystem = yield* FileSystem.FileSystem;
-          expect(yield* fileSystem.readFileString(path.join(shadowHome, "config.toml"))).toBe(
-            'model = "local"\n',
-          );
-          expect(yield* fileSystem.readLink(path.join(shadowHome, "history.jsonl"))).toBe(
-            path.join(sharedHome, "history.jsonl"),
           );
         }),
     );

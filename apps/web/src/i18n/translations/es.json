@@ -23774,14 +23774,5 @@
   "4b0d04596075e4c8": "Todos los repositorios usan la cuenta predeterminada. Añade una anulación para usar otro inicio de sesión en un propietario o repositorio.",
   "1c62629150f90c20": "Todos los repositorios de este propietario",
   "d474542c17ada902": "Añadir anulación",
-  "170b2b69dc0026b7": [
-    "Comparte su inicio de sesión de Codex con ",
-    ["providers"],
-    ". Iniciar sesión aquí también cambia la cuenta en esos. Da al proveedor añadido su propia ruta de home sombra o deja su home vacío."
-  ],
-  "79778397a1a901e0": [
-    ["providers"],
-    " ya inicia sesión en este home de Codex. Ambos usarían una sola cuenta, e iniciar sesión en cualquiera cambia ambos. Deja el home vacío para que este proveedor tenga su propio inicio de sesión."
-  ],
   "8077d6efcae6cf94": "Cargando issues"
 }

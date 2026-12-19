@@ -88,7 +88,7 @@ import {
   resolveCodexHomeLayout,
   withCodexSqliteHome,
 } from "../provider/Drivers/CodexHomeLayout.ts";
-import { resolveCodexInstanceHomeConfig } from "../provider/CodexManagedHome.ts";
+import { withCodexShadowHome } from "../fork/codexInstanceHome.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -2090,7 +2090,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   readonly deriveProviderInstanceConfigMap: typeof deriveProviderInstanceConfigMap;
   readonly serverSettings: ServerSettings.ServerSettingsService["Service"];
   readonly path: Path.Path;
-  readonly stateDir: string;
+  readonly stateDir?: string; // Fork: an added Codex instance's own shadow home
   readonly rawProviderInstanceId: string;
   readonly env: Record<string, string> | undefined;
 }) {
@@ -2106,7 +2106,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   let resolved = yield* mergeProviderInstanceEnvironment(instance.environment, input.env ?? {});
   let vendorCli = instance.driver === "antigravity";
   if (instance.driver === "codex") {
-    const config = decodeCodexSettings(instance.config ?? {});
+    const config = withCodexShadowHome(input, instance, decodeCodexSettings(instance.config ?? {}));
     if (Option.isSome(config)) {
       vendorCli = config.value.setupMode !== "managed";
       // The terminal overlays `resolved` on the host env; decide as the driver does, on both.
@@ -2115,20 +2115,11 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
         ...input.env,
       });
       const environmentHome = effective.CODEX_HOME?.trim();
-      // The driver's own rule, so `codex login` here signs in to the auth.json the provider reads.
-      const { instanceShadowConfig } = yield* resolveCodexInstanceHomeConfig({
-        stateDir: input.stateDir,
-        instanceId: providerInstanceId,
-        config: config.value,
-        instanceEnvironment: instance.environment ?? [],
-        codexHome: environmentHome,
-      }).pipe(Effect.provideService(Path.Path, input.path));
-      const homeConfig = instanceShadowConfig ?? config.value;
       const layout = yield* resolveCodexHomeLayout(
         // Only a shadow needs the shared home; a direct terminal keeps an inherited CODEX_HOME as is.
-        !homeConfig.homePath.trim() && homeConfig.shadowHomePath.trim() && environmentHome
-          ? { ...homeConfig, homePath: environmentHome }
-          : homeConfig,
+        !config.value.homePath.trim() && config.value.shadowHomePath.trim() && environmentHome
+          ? { ...config.value, homePath: environmentHome }
+          : config.value,
       ).pipe(Effect.provideService(Path.Path, input.path));
       const sqliteHome = withCodexSqliteHome(layout, effective).CODEX_SQLITE_HOME;
       if (layout.effectiveHomePath)
@@ -2177,7 +2168,7 @@ export const make = Effect.fn("TerminalManager.make")(function* (
   deriveConfigMap: typeof deriveProviderInstanceConfigMap,
 ) {
   const config = yield* ServerConfig.ServerConfig;
-  const { terminalLogsDir, providerStatusCacheDir, baseDir, stateDir } = config;
+  const { terminalLogsDir, providerStatusCacheDir, baseDir } = config;
   const ptyAdapter = yield* PtyAdapter.PtyAdapter;
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
@@ -2190,7 +2181,7 @@ export const make = Effect.fn("TerminalManager.make")(function* (
       deriveProviderInstanceConfigMap: deriveConfigMap,
       serverSettings,
       path,
-      stateDir,
+      stateDir: config.stateDir,
       rawProviderInstanceId,
       env,
     }),
