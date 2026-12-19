@@ -904,7 +904,7 @@ describe("enforce: one reading steps the level, the fallback and the unread time
     return { state, admitted };
   };
 
-  it("one swap drop is one sample: the read that confirms must see swap fill again", () => {
+  it("one swap drop is one sample; a steady fill confirms though asks fall between", () => {
     const swapAt = (freeMb: number) => host({ swap: { totalMb: 4096, freeMb } });
     const settled = fromRestart(swapAt(600)).state;
     const confirmMs = CAPACITY_RULE.pressure.elevatedConfirmSeconds * 1000;
@@ -916,11 +916,10 @@ describe("enforce: one reading steps the level, the fallback and the unread time
       reading(305_000 + confirmMs, swapAt(500)),
     ).state;
     expect(still.pressure.level).toBe("ok");
-    const fills = enforceStep(
-      CAPACITY_RULE,
-      first,
-      reading(305_000 + confirmMs, swapAt(400)),
-    ).state;
+    // An ask between them sees too little fill to be elevated: the same sample, the row stays.
+    const ask = enforceStep(CAPACITY_RULE, first, reading(315_000, swapAt(470))).state;
+    expect(ask.pressure).toMatchObject({ level: "ok", elevatedSeenMs: 305_000 });
+    const fills = enforceStep(CAPACITY_RULE, ask, reading(305_000 + confirmMs, swapAt(400))).state;
     expect(fills.pressure.level).toBe("elevated");
   });
 

@@ -2092,7 +2092,7 @@
     },
     {
       "name": "two elevated reads in a row: elevated",
-      "why": "PSI full 2% is the elevated limit. The read before was elevated too (elevatedSeenMs, 25 s earlier: pressure.elevatedConfirmSeconds; within elevatedConfirmWithinSeconds, 75), so this second sample in a row takes the level up.",
+      "why": "PSI full 2% is the elevated limit. The read before was elevated too (elevatedSeenMs, 25 s earlier: pressure.elevatedConfirmSeconds), so this second sample in a row takes the level up.",
       "facts": "measured-host-now",
       "patch": {
         "psi": {
@@ -2141,8 +2141,8 @@
       }
     },
     {
-      "name": "a first elevated read 1 s inside the row limit confirms",
-      "why": "PSI full 2% is the elevated limit. The first elevated read was 74 s ago (elevatedSeenMs 926000): at least pressure.elevatedConfirmSeconds (25) and under pressure.elevatedConfirmWithinSeconds (75), so this is the second in a row: elevated.",
+      "name": "a first elevated read long ago still confirms",
+      "why": "PSI full 2% is the elevated limit. The first elevated read was 100 s ago (elevatedSeenMs 900000), at least pressure.elevatedConfirmSeconds (25): nothing is known about the time between (a caller that asks seldom), so this is the second in a row: elevated.",
       "facts": "measured-host-now",
       "patch": {
         "psi": {
@@ -2153,7 +2153,7 @@
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
-        "elevatedSeenMs": 926000
+        "elevatedSeenMs": 900000
       },
       "nowMs": 1000000,
       "ask": {
@@ -2165,19 +2165,13 @@
       }
     },
     {
-      "name": "a first elevated read too old to be in a row starts the row again",
-      "why": "PSI full 2% is the elevated limit. The first elevated read was 75 s ago (elevatedSeenMs 925000), pressure.elevatedConfirmWithinSeconds (75): not within it: reads in between were not seen, so this is no second in a row. The level stays ok and this read is the new first one.",
+      "name": "a read that is not elevated inside the same sample keeps the row",
+      "why": "No stall and swap not filling: this read is not elevated. But it is 10 s after the first elevated read (elevatedSeenMs 990000), under pressure.elevatedConfirmSeconds (25): the same sample, so the row stays and a later elevated read still confirms. The level stays ok; the ask fits.",
       "facts": "measured-host-now",
-      "patch": {
-        "psi": {
-          "someAvg10Pct": 0,
-          "fullAvg10Pct": 2
-        }
-      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
-        "elevatedSeenMs": 925000
+        "elevatedSeenMs": 990000
       },
       "nowMs": 1000000,
       "ask": {
@@ -2187,7 +2181,7 @@
         "admit": true,
         "reason": "fits",
         "level": "ok",
-        "elevatedSeenMs": 1000000
+        "elevatedSeenMs": 990000
       }
     },
     {

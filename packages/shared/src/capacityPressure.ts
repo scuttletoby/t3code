@@ -55,8 +55,6 @@ export interface PressureRule {
    * avg10 decays to 1/e in 10 s, so one burst must have time to fall under the elevated lines.
    */
   readonly elevatedConfirmSeconds: number;
-  /** A first elevated read older than this is no longer "in a row": the next one starts again. */
-  readonly elevatedConfirmWithinSeconds: number;
   readonly elevatedClearSeconds: number;
   readonly severeClearSeconds: number;
 }
@@ -146,9 +144,9 @@ export function rawLevel(
 
 /**
  * The next level. Severe, no previous state, an unread part, no `nowMs` or a clock that went back: at
- * once. From "ok" to "elevated" only on a second elevated read `elevatedConfirmSeconds` up to
- * `elevatedConfirmWithinSeconds` after the first (`elevatedSeenMs`). Down one step after the clear
- * time of calm reads; no `nowMs` never steps down, and an unknown swap trend never ends the wait.
+ * once. From "ok" to "elevated" only on a second elevated read at least `elevatedConfirmSeconds` after
+ * the first (`elevatedSeenMs`). Down one step after the clear time of calm reads; no `nowMs` never
+ * steps down, and an unknown swap trend never ends the wait.
  */
 export function nextPressure(
   rule: PressureRule,
@@ -164,22 +162,24 @@ export function nextPressure(
   if (raw.level === "severe") return { level: "severe", calmSinceMs: null };
   if (previous === null || previous === undefined) return { level: raw.level, calmSinceMs: null };
   if (previous.level === "ok") {
-    if (raw.level === "ok") return { level: "ok", calmSinceMs: null };
     const seen = previous.elevatedSeenMs;
+    // Reads closer than `elevatedConfirmSeconds` to the first elevated one are the same sample.
+    const sameSample =
+      isFiniteNumber(seen) &&
+      isFiniteNumber(nowMs) &&
+      seen <= nowMs &&
+      nowMs < seen + rule.elevatedConfirmSeconds * 1000;
+    const pending: PressureState = sameSample
+      ? { level: "ok", calmSinceMs: null, elevatedSeenMs: seen }
+      : { level: "ok", calmSinceMs: null };
+    if (raw.level === "ok") return pending;
     if (raw.unread === true || !isFiniteNumber(nowMs)) {
       return { level: "elevated", calmSinceMs: null };
     }
     // The first elevated read: one sample is no trend yet.
     if (!isFiniteNumber(seen)) return { level: "ok", calmSinceMs: null, elevatedSeenMs: nowMs };
-    // The same sample again (asks and cached reads within the PSI window).
-    if (seen <= nowMs && nowMs < seen + rule.elevatedConfirmSeconds * 1000) {
-      return { level: "ok", calmSinceMs: null, elevatedSeenMs: seen };
-    }
-    // Too old to be in a row: this read is a new first one.
-    if (nowMs >= seen + rule.elevatedConfirmWithinSeconds * 1000) {
-      return { level: "ok", calmSinceMs: null, elevatedSeenMs: nowMs };
-    }
-    // A second sample, or a clock that went back.
+    if (sameSample) return pending;
+    // A second sample (however long after the first), or a clock that went back.
     return { level: "elevated", calmSinceMs: null };
   }
   const stepDown = (to: CapacityLevel, seconds: number): PressureState => {

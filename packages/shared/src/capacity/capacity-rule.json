@@ -47,7 +47,6 @@
     },
     "swapFillingMb": 64,
     "elevatedConfirmSeconds": 25,
-    "elevatedConfirmWithinSeconds": 75,
     "elevatedClearSeconds": 60,
     "severeClearSeconds": 120
   },

@@ -119,9 +119,6 @@ export function parseCapacityRule(
   if (rule.growthRoom.agentsPerKeptGrowth < 1) {
     errors.push("rule.growthRoom.agentsPerKeptGrowth: must be at least 1");
   }
-  if (rule.pressure.elevatedConfirmWithinSeconds <= rule.pressure.elevatedConfirmSeconds) {
-    errors.push("rule.pressure.elevatedConfirmWithinSeconds: must be above elevatedConfirmSeconds");
-  }
   return errors.length > 0 ? { ok: false, errors } : { ok: true, rule };
 }
 

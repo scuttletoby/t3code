@@ -147,12 +147,9 @@ def parse_rule(value, fmt=None):
         errors.append('rule.learnedBounds: minPercent is above maxPercent')
     if rule['readingBounds']['minTotalMb'] > rule['readingBounds']['maxTotalMb']:
         errors.append('rule.readingBounds: minTotalMb is above maxTotalMb')
-    for key in ('elevatedConfirmSeconds', 'elevatedConfirmWithinSeconds'):     # a format file older than this code
-        if key not in rule['pressure']:                                         # checks none
-            errors.append(f'rule.pressure.{key}: missing (the capacity format file is older than the rule needs)')
-    pr = rule['pressure']
-    if pr.get('elevatedConfirmWithinSeconds', float('inf')) <= pr.get('elevatedConfirmSeconds', 0):
-        errors.append('rule.pressure.elevatedConfirmWithinSeconds: must be above elevatedConfirmSeconds')
+    if 'elevatedConfirmSeconds' not in rule['pressure']:    # a format file older than this code checks none
+        errors.append('rule.pressure.elevatedConfirmSeconds: missing (the capacity format file is older than the rule '
+                      'needs)')
     if 'growthRoom' not in rule:    # a format file older than this code checks no growthRoom (#1816 item 4)
         errors.append('rule.growthRoom: missing (the capacity format file is older than the rule needs)')
     elif rule['growthRoom']['agentsPerKeptGrowth'] < 1:
@@ -211,8 +208,8 @@ def raw_level(prule, r, margin, previous_swap_free=None):
 
 def next_pressure(prule, raw, previous, now_ms):
     """capacityPressure.ts nextPressure: severe at once; from "ok" up to "elevated" only on the second elevated read
-    in a row, elevatedConfirmSeconds to elevatedConfirmWithinSeconds after the first (elevatedSeenMs keeps when that
-    was; an older one starts a new row), at once when a part
+    in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was; reads closer to it,
+    elevated or not, are the same sample), at once when a part
     could not be read, without a clock, or with a clock that went back; no previous state: the raw level."""
     level, calm, trend_known, unread = raw
     if level == 'severe':
@@ -220,17 +217,18 @@ def next_pressure(prule, raw, previous, now_ms):
     if previous is None:
         return {'level': level, 'calmSinceMs': None}
     if previous.get('level') == 'ok':
-        if level == 'ok':
-            return {'level': 'ok', 'calmSinceMs': None}
         seen = previous.get('elevatedSeenMs')
+        same_sample = (is_num(seen) and is_num(now_ms)                 # closer than elevatedConfirmSeconds to the
+                       and seen <= now_ms < seen + prule['elevatedConfirmSeconds'] * 1000)     # first: one sample
+        pending = {'level': 'ok', 'calmSinceMs': None, **({'elevatedSeenMs': seen} if same_sample else {})}
+        if level == 'ok':
+            return pending
         if unread or not is_num(now_ms):
             return {'level': 'elevated', 'calmSinceMs': None}
         if not is_num(seen):                    # the first elevated read: one sample is no trend yet
             return {'level': 'ok', 'calmSinceMs': None, 'elevatedSeenMs': now_ms}
-        if seen <= now_ms < seen + prule['elevatedConfirmSeconds'] * 1000:     # the same sample again
-            return {'level': 'ok', 'calmSinceMs': None, 'elevatedSeenMs': seen}
-        if now_ms >= seen + prule['elevatedConfirmWithinSeconds'] * 1000:     # too old to be in a row: a new first
-            return {'level': 'ok', 'calmSinceMs': None, 'elevatedSeenMs': now_ms}
+        if same_sample:
+            return pending
         return {'level': 'elevated', 'calmSinceMs': None}       # a second sample, or a clock that went back
 
     def step_down(to, seconds):
