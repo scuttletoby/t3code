@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """skills-sync: link a project's agent skills into the user skill folder of every coding agent on this machine.
 
-  skills-sync apply   --config CONFIG [--dry-run]   make the links (safe to run again, or after a stopped run)
+  skills-sync apply   --config CONFIG [--dry-run]   make the links (safe to run again, or after a stopped run); exit 1
+                                                    when a link failed, a source is missing or a skill is malformed
   skills-sync check   --config CONFIG               exit 1 when a link is missing or stale, or a skill is malformed
   skills-sync list    --config CONFIG               what each provider's folder holds, and each skill's checks
   skills-sync install --config CONFIG [--every 1h]  Linux: systemd user units (a timer, and a path unit that runs
@@ -241,7 +242,8 @@ def apply_action(root, action, name, wanted):
 
 
 def run(cfg, dry_run=False, quiet=False):
-    """Returns (changes, problems): changes = actions taken or due; problems = skill check errors."""
+    """Returns (changes, problems, failures): changes = actions taken or due; problems = skill check errors;
+    failures = link actions that failed and source folders that are missing."""
     import fcntl  # POSIX only; main() stops earlier on Windows
     os.makedirs(os.path.dirname(cfg['state']), exist_ok=True)
     with open(cfg['state'] + '.lock', 'w') as lock:
@@ -253,7 +255,7 @@ def _run(cfg, dry_run, quiet):
     wanted_all, notes = wanted_skills(cfg)
     state = load_state(cfg['state'])
     new_state = {}
-    changes = 0
+    changes, failures = 0, sum(1 for n in notes if n.startswith('source missing'))
     for provider, roots in sorted(cfg['providers'].items()):
         wanted = {n: t for n, t in wanted_all.items() if provider in cfg['onlyFor'].get(n, {provider})}
         for root in roots:
@@ -275,6 +277,7 @@ def _run(cfg, dry_run, quiet):
                 try:
                     apply_action(root, action, name, wanted)
                 except OSError as exc:
+                    failures += 1
                     print(f'{provider} {root}: {action} {name} failed: {exc}', file=sys.stderr)
             for name, target in wanted.items():
                 path = os.path.join(root, name)
@@ -293,7 +296,7 @@ def _run(cfg, dry_run, quiet):
             print(f'skill {name}: warning {msg}')
     for note in notes:
         print(f'note: {note}')
-    return changes, problems
+    return changes, problems, failures
 
 
 def cmd_list(cfg):
@@ -415,16 +418,17 @@ def main(argv=None):
     if args.cmd == 'install':
         return cmd_install(cfg, args.every)
     if args.cmd == 'check':
-        changes, problems = run(cfg, dry_run=True, quiet=True)
-        if changes or problems:
-            print(f'not in step: {changes} link change(s) due, {problems} skill error(s)')
+        changes, problems, failures = run(cfg, dry_run=True, quiet=True)
+        if changes or problems or failures:
+            print(f'not in step: {changes} link change(s) due, {problems} skill error(s), {failures} missing source(s)')
             return 1
         print('in step')
         return 0
-    changes, problems = run(cfg, dry_run=args.dry_run, quiet=args.quiet)
-    if not args.quiet or changes:
-        print(f'{"would change" if args.dry_run else "changed"} {changes} link(s); {problems} skill error(s)')
-    return 0
+    changes, problems, failures = run(cfg, dry_run=args.dry_run, quiet=args.quiet)
+    if not args.quiet or changes or problems or failures:
+        print(f'{"would change" if args.dry_run else "changed"} {changes} link(s); {problems} skill error(s); '
+              f'{failures} failed link(s) or missing source(s)')
+    return 1 if problems or failures else 0   # a timer unit shows the failure
 
 
 if __name__ == '__main__':
