@@ -10,8 +10,7 @@ const root = path.resolve(__dirname, "../..");
 // download: the key names the tool's version. output (built here): the key hashes the lockfiles, restore keys keep that
 // hash, it ends with the commit (exact: inputs only, no restore key) and is saved under the key the job restored.
 // events: saved only after every earlier step passed, on only these. A pull request's save is its own: GitHub keeps
-// it for that pull request's merge ref, so neither main nor another pull request reads it. No timer saves: a push to main
-// saves what it misses (fork-tests.yml's `warm` step).
+// it for that pull request's merge ref, so neither main nor another pull request reads it; no timer saves.
 const FAMILIES = [
   { prefix: "electron-", kind: "download" },
   { prefix: "playwright-chromium-shell-", kind: "download" },
