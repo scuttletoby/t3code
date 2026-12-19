@@ -320,6 +320,12 @@
       "stateDir": "~/.local/state/overseer-guard"
     },
     "readSize": { "enabled": true, "maxChars": 20000 },
+    "reviewGuard": {
+      "enabled": true,
+      "nightlyStateDir": "~/.local/state/nightly-audit",
+      "reviewSkills": ["skyrpg-review", "code-review", "review", "security-review"],
+      "ownerAskedMaxDays": 3
+    },
     "batchNudge": {
       "enabled": true,
       "afterTurns": 3,

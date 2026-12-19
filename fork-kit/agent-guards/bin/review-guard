@@ -1,0 +1,227 @@
+#!/usr/bin/python3 -IB
+"""Claude Code PreToolUse hook: refuse a daytime review start. Part of fork-kit/agent-guards (README.md there).
+
+The owner's fast day (owner 12-18/12-19): daytime pull requests merge as soon as their light checks are green, with
+no review; reviews run once, in the nightly audit (fork-kit/nightly-audit). Agents kept starting daytime review
+rounds anyway, so the rule is enforced here, not only written down. The rule itself (what is a review, the nightly
+and the owner-asked pass) is fork-kit/common/daytime_review.py, which the slot filler uses for the starts it makes.
+
+Reviews it refuses (each start of a call: the native Agent tool, delegate_task, t3_thread_launch, create_threads):
+  - lens_start (the server's review lens children) and a Skill in reviewGuard.reviewSkills (skyrpg-review, ...);
+  - delegate_task with role "review", an Agent whose subagent_type has "review" in it;
+  - a prompt that asks for a lens report (a line `lens: <name>`, lens_report), or whose title or opening says
+    review or lens about a pull request ("review #2766", "#2766 r2 lenses", "second reviewer"), or a fix of review
+    findings ("fix the r2 findings").
+Passes such a start only when
+  - nightly: the call, or the first prompt of this session, names a nightly audit item `na-<project>-<yyyymmdd>-...`
+    of the night that is open in the audit's state (<nightlyStateDir>/<project>/state.json); not a time window; or
+  - owner-asked: the call has the line `[owner-asked-review] "<the owner's words>" (owner <date>)`, the date at
+    most ownerAskedMaxDays old, and the quoted words are in a user message of this session (checked in the
+    transcript; a child gets them in its prompt from the parent the guard already checked). lens_start and Skill
+    calls have no prompt of their own: the line may be in the session's recent text, and for lens_start it must
+    name the PR (#<n>).
+
+Settings (machine file, reviewGuard): enabled (true), nightlyStateDir (~/.local/state/nightly-audit), reviewSkills,
+ownerAskedMaxDays (3). A broken settings part: the built-in defaults, said to the agent once a session. Fail open
+(exit 1, said on stderr): a rule module that cannot load (common/daytime_review.py), broken input or its own error
+lets the call run; it guards a working rule, not a secret. Tests: tests/review-guard.test.py
+"""
+import datetime, json, os, re, sys
+
+NAME = 'review-guard'
+DEFAULTS = {'enabled': True, 'nightlyStateDir': '~/.local/state/nightly-audit',
+            'reviewSkills': ['skyrpg-review', 'code-review', 'review', 'security-review'], 'ownerAskedMaxDays': 3}
+FIRST_BYTES = 256 * 1024        # where a session's first prompt is looked for
+TAIL_BYTES = 256 * 1024         # the recent text a lens_start or Skill call's owner-asked line may be in
+AGENT_TOOLS = ('Agent', 'Task')
+MCP = re.compile(r'^mcp__.+__(delegate_task|lens_start|t3_thread_launch|create_threads)$')
+
+
+def _settings():
+    """(reviewGuard settings, problem or None). A problem: the built-in defaults are used and the agent is told."""
+    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    try:
+        sys.path.insert(0, os.path.join(kit, 'lib'))
+        from agent_guards import config
+        return config.load('reviewGuard')
+    except BaseException as e:   # noqa: BLE001 - the defaults
+        return dict(DEFAULTS), f'cannot load the kit\'s config code ({type(e).__name__}: {e})'
+
+
+def _rule():
+    """common/daytime_review.py: in the installed kit beside bin/, in a checkout at fork-kit/common."""
+    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    common = os.path.join(kit, 'common')
+    sys.path.insert(0, common if os.path.isdir(common) else os.path.join(os.path.dirname(kit), 'common'))
+    import daytime_review
+    return daytime_review
+
+
+def _first(text, event):
+    """True when this session has not had this notice yet (the kit's lib; a lib that cannot load: always)."""
+    try:
+        from agent_guards import config
+        return config.first_notice(text, event)
+    except BaseException:   # noqa: BLE001
+        return True
+
+
+def _problem_out(problem, event):
+    text = (f'{NAME}: the machine file\'s "agent-guards" section cannot be used as written ({problem}); built-in '
+            f'defaults used for that part, and {NAME} still refuses daytime review starts. Tell the owner; '
+            '`agent-guards self-check` names every problem.')
+    try:
+        sys.stderr.write(text + '\n')
+    except Exception:  # noqa: BLE001
+        pass
+    if not _first(text, event):
+        return
+    out = {'systemMessage': text}
+    if isinstance(event, dict) and event.get('hook_event_name') == 'PreToolUse':
+        out['hookSpecificOutput'] = {'hookEventName': 'PreToolUse', 'additionalContext': text}
+    print(json.dumps(out))
+
+
+def starts(tool, ti, skills):
+    """[(what, shape, texts, pr)] for each review start in the call; texts are that start's own strings."""
+    import daytime_review as dr
+    out = []
+    m = MCP.match(tool)
+    kind = m.group(1) if m else tool
+    if kind == 'lens_start':
+        pr = ti.get('pr') if isinstance(ti.get('pr'), int) else None
+        out.append((f'lens_start for PR #{pr}', 'review', dr.texts_of(ti), pr))
+    elif tool == 'Skill':
+        name = str(ti.get('skill') or '').split(':')[-1].strip().lstrip('/')
+        if name in skills:
+            out.append((f'the {name} skill', 'review', dr.texts_of(ti), None))
+    elif tool in AGENT_TOOLS:
+        sub = str(ti.get('subagent_type') or '')
+        shape = 'review' if 'review' in sub.lower() else dr.review_shape(ti.get('description'), ti.get('prompt'))
+        if shape:
+            out.append((f'{tool} "{str(ti.get("description") or "")[:80]}"', shape, dr.texts_of(ti), None))
+    elif kind in ('delegate_task', 't3_thread_launch'):
+        title = ti.get('title')
+        shape = dr.review_shape(title, ti.get('task') if kind == 'delegate_task' else ti.get('message'),
+                                role=ti.get('role'))
+        if shape:
+            out.append((f'{kind} "{str(title or "")[:80]}"', shape, dr.texts_of(ti), None))
+    elif kind == 'create_threads':
+        for t in ti.get('threads') or []:
+            if isinstance(t, dict):
+                shape = dr.review_shape(t.get('title'), t.get('prompt'))
+                if shape:
+                    out.append((f'create_threads "{str(t.get("title") or "")[:80]}"', shape, dr.texts_of(t), None))
+    return out
+
+
+def _messages(path, start=0, end=None):
+    """(type, [text]) of each transcript line between the byte offsets (a cut first line is skipped)."""
+    import daytime_review as dr
+    with open(path, 'rb') as f:
+        f.seek(start)
+        data = f.read(None if end is None else end - start)
+    lines = data.split(b'\n')
+    if start:
+        lines = lines[1:]
+    for raw in lines:
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        msg = row.get('message') if isinstance(row.get('message'), dict) else {}
+        content = msg.get('content')
+        if row.get('type') == 'user':
+            if isinstance(content, str):
+                yield 'user', [content]
+            elif isinstance(content, list):   # its own words only: no tool results (a command can print anything)
+                yield 'user', [b.get('text') for b in content if isinstance(b, dict) and b.get('type') == 'text']
+        elif row.get('type') == 'assistant':
+            yield 'assistant', dr.texts_of(content)
+
+
+def first_prompt(path):
+    try:
+        for kind, texts in _messages(path, 0, FIRST_BYTES):
+            if kind == 'user' and any(isinstance(t, str) and t.strip() for t in texts):
+                return texts
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def recent(path):
+    try:
+        size = os.path.getsize(path)
+        return [t for _, texts in _messages(path, max(0, size - TAIL_BYTES)) for t in texts]
+    except (OSError, ValueError):
+        return []
+
+
+def heard_in(path):
+    """heard(quote): True when the words are in a user message of the session, False when not, None when the
+    transcript cannot be read (the line is taken as written then)."""
+    def heard(quote):
+        import daytime_review as dr
+        if not quote or not isinstance(path, str) or not os.path.isfile(path):
+            return None
+        try:
+            for kind, texts in _messages(path):
+                if kind == 'user' and any(quote in dr.fold(t) for t in texts if isinstance(t, str)):
+                    return True
+        except (OSError, ValueError):
+            return None
+        return False
+    return heard
+
+
+def main(argv=None):
+    """Exit 2 with the reason on stderr refuses; 0 lets the call run; 1 (this guard failed) lets it run, loudly."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv:
+        sys.stderr.write(f'usage: {NAME} (hook: PreToolUse JSON on stdin; its settings entry: `agent-guards hooks`)\n')
+        return 1
+    try:
+        settings, problem = _settings()
+        event = json.loads(sys.stdin.read())
+        if problem:
+            _problem_out(problem, event)
+        if not settings['enabled'] or not isinstance(event, dict):
+            return 0
+        tool = event.get('tool_name') or ''
+        if not (tool in AGENT_TOOLS or tool == 'Skill' or MCP.match(tool)):
+            return 0
+        dr = _rule()
+        ti = event.get('tool_input') or {}
+        if not isinstance(ti, dict):
+            return 0
+        found = starts(tool, ti, set(settings['reviewSkills']))
+        if not found:
+            return 0
+        path = event.get('transcript_path')
+        session = first_prompt(path) if isinstance(path, str) else []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        heard = heard_in(path)
+        refused = []
+        for what, shape, texts, pr in found:
+            extra = recent(path) if isinstance(path, str) and (pr is not None or tool == 'Skill') else []
+            ok, how = dr.decide(shape, texts + session + extra, now, settings['nightlyStateDir'],
+                                settings['ownerAskedMaxDays'], pr=pr, heard=heard)
+            if not ok:
+                refused.append((what, how))
+    except BaseException as e:   # noqa: BLE001 - fail open
+        sys.stderr.write(f'{NAME}: failed ({type(e).__name__}: {e}); this start is NOT checked and runs. '
+                         'Tell the owner if this repeats.\n')
+        return 1
+    if not refused:
+        return 0
+    what = '; '.join(w for w, _ in refused)
+    why = '; '.join(h for _, h in refused if h)
+    sys.stderr.write(f'{NAME}: ' + dr.refusal(what, why or None) + '\n')
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

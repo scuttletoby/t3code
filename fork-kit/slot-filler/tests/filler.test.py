@@ -322,7 +322,13 @@ def green(head=HEAD):
 
 
 class Base(unittest.TestCase):
+    DAYTIME_GATE = False   # the other tests' lens items are no daytime starts; DaytimeReview turns the gate on
+
     def setUp(self):
+        if not self.DAYTIME_GATE:
+            p = patch.object(sf.Filler, 'daytime_problem', lambda _self, _it: None)
+            p.start()
+            self.addCleanup(p.stop)
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='slot-filler-test-'))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.q = os.path.join(self.tmp, 'queue')
@@ -485,6 +491,30 @@ class DispatchCheck(Base):
                 path = self.write('cfg.json', json.dumps(dict(self.cfg, **{key: value})))
                 with self.assertRaises(sf.ConfigError):
                     sf.load_config(path)
+
+
+class DaytimeReview(Base):
+    """The owner's fast day (12-19): a lens or review item starts only for the nightly audit's open night or with the
+    owner's own request; any other is held (not deleted), its parent told once (common/daytime_review.py)."""
+    DAYTIME_GATE = True
+
+    def test_a_daytime_lens_is_held_and_a_nightly_or_owner_asked_one_starts(self):
+        self.w.prs = {5: green()}
+        night = os.path.join(self.tmp, 'nightly')
+        self.cfg['nightlyAuditStateDir'] = night
+        self.write('nightly/app/state.json', json.dumps({'current': {'night': '2026-11-21', 'state': 'open'}}))
+        self.item('lens-5', kind='lens', pr=5)
+        self.item('na-app-20261121-g1-a', kind='lens', pr=5)
+        self.item('asked-5', kind='lens', pr=5)
+        self.write('briefs/asked-5.md', '[owner-asked-review] "please review #5 before it merges" (owner 11-21)\n')
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['asked-5', 'na-app-20261121-g1-a'])
+        told = [text for _, _, text in self.w.api.notified]
+        self.assertEqual(len(told), 1, told)   # once, not every run
+        self.assertIn('not starting lens-5: Daytime PRs merge on green with no review; reviews run in the nightly '
+                      'audit', told[0])
+        self.assertTrue(os.path.exists(os.path.join(self.q, 'lens-5.json')))   # held, not deleted
 
 
 class SlotCounting(Base):
