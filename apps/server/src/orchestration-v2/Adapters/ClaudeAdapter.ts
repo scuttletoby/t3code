@@ -13682,7 +13682,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               input.replayed === true
                 ? undefined
                 : message.subtype === "model_refusal_fallback"
-                  ? message.scope === "local"
+                  ? message.scope === "local" || !Downgrade.followsRefusalFallback // Fork
                     ? undefined
                     : { from: message.original_model, to: message.fallback_model }
                   : Option.match(decodeClaudeModelRestriction(message), {
