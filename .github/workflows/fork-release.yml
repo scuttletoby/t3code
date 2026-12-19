@@ -190,6 +190,18 @@ jobs:
           FORK_FOLLOW_CHANNEL: ${{ vars.FORK_FOLLOW_CHANNEL || 'nightly' }}
         run: bash .github/scripts/fork-release.sh resolve
 
+      # T3 has no down-migrations, so a fork migration would strand installs that return to upstream. Pull requests no
+      # longer run this check (owner 12-18) and the daily run checks main only once a day, so the release checks the
+      # whole fork itself: every fork change since the upstream release it is built on (base_tag, an ancestor of the
+      # commit it releases). The fork carries no schema change, so the whole range must pass; it never waits for the
+      # daily run. Same script as fork-checks.yml's "Refuse schema and migration changes".
+      - name: Refuse schema and migration changes since the upstream release
+        shell: bash
+        timeout-minutes: 10
+        env:
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+        run: node .github/scripts/fork-schema-check.cjs "refs/upstream-tags/$BASE_TAG^{commit}" HEAD
+
   tests:
     name: Tests
     needs: [preflight]

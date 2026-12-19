@@ -594,13 +594,14 @@ function runScripts(workflow) {
   return scripts;
 }
 
-// Every job but outside_pr skips on the owner's own pull requests (its if: ends with SKIPS_PR); Fork tests full checks
-// those. The check job checks out only github.sha and reads a pull request's commits as git objects, so its token never
-// meets pull request code. fork-contracts.test.py (checks-daily, light-owner) evaluates the if:; this pins the text.
+// Every job but outside_pr skips only on the owner's own push to the owner's own pull request (its if: ends with
+// SKIPS_PR); on any other event its light-lane step decides. The check job checks out only github.sha and reads pull
+// request commits as git objects, so its token never meets pull request code. fork-contracts.test.py evaluates the
+// if: (checks-daily, light-owner); this pins the text.
 const SKIPS_PR =
-  "&& (github.event_name != 'pull_request_target' || !(github.event.pull_request.author_association == 'OWNER' || " +
-  "(startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && " +
-  "endsWith(github.event.pull_request.user.login, '-agents[bot]')))) }}";
+  "&& (github.event_name != 'pull_request_target' || !(github.event.action == 'synchronize' && " +
+  "github.event.pull_request.user.id == github.repository_owner_id && " +
+  "github.event.sender.id == github.repository_owner_id)) }}";
 const OUTSIDE_RUN = [
   'echo "::error::outside PR: not tested here; a maintainer must review"',
   "exit 1",
@@ -687,7 +688,7 @@ function prCodeProblems(workflow) {
   return problems;
 }
 
-test("the owner's pull requests skip the check job, and the workflow never runs pull request code or hands it a token", () => {
+test("the owner's own pushes skip the check job, and the workflow never runs pull request code or hands it a token", () => {
   assert.deepEqual(prCodeProblems(fs.readFileSync(WORKFLOW, "utf8")), []);
 });
 
@@ -833,18 +834,22 @@ function scratchRepo() {
 }
 
 // The workflow's range step (it checks out the commit the run checks), run as CI runs it, against `origin` (a local
-// repository), with a gh on PATH that answers the last green night run's commit: PREV.
+// repository), with a gh on PATH that answers one finished night run, of PREV, whose schema check passed.
 function runCheckoutStep(origin, env) {
   const workflow = fs.readFileSync(WORKFLOW, "utf8");
   const block = workflow.match(
-    /^ {6}- name: Check out the default branch and find the commits[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n|\n)+)/m,
+    /^ {6}- name: Check out the base branch and find the commits[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n|\n)+)/m,
   );
   assert.ok(block && /git init/.test(block[1]), "the checkout step's run block is found");
   const script = block[1].replace(/^ {10}/gm, "");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-checks-runner-"));
   const bin = path.join(dir, ".bin");
   fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin, "gh"), "#!/bin/sh\nprintf '%s\\n' \"$PREV\"\n", { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(bin, "gh"),
+    '#!/bin/sh\ncase "$2" in\n  */jobs*) echo 9 ;;\n  *) printf \'1 %s\\n\' "$PREV" ;;\nesac\n',
+    { mode: 0o755 },
+  );
   const output = path.join(dir, ".output");
   fs.writeFileSync(output, "");
   const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", script], {
@@ -1521,11 +1526,30 @@ test("e2e: the workflow's checkout works on a tree with gitlinks and no .gitmodu
     assert.equal(run.base, prev, "the range starts at the last green run's commit");
     assert.ok(fs.existsSync(path.join(run.dir, CHECK_FILES[0])));
 
+    // The check in that partial clone fetches the changed files' blobs in one batch, never one by one (a whole-fork
+    // range made thousands of lazy fetches, and one that hung stalled the run).
+    const missing = git("rev-list", "--objects", "--missing=print", prev)
+      .split("\n")
+      .filter((line) => line.startsWith("?"));
+    assert.ok(missing.length > 0, "the clone lacks the base's blobs");
+    const trace = path.join(run.dir, ".trace");
+    const checked = spawnSync(process.execPath, [SCRIPT, prev, tip], {
+      cwd: run.dir,
+      env: { ...origin.env, GIT_TRACE: trace },
+      encoding: "utf8",
+    });
+    assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+    const lazy = fs
+      .readFileSync(trace, "utf8")
+      .split("\n")
+      .filter((line) => /run_command: .*\bfetch\b/.test(line));
+    assert.deepEqual(lazy, [], "no blob is fetched on its own");
+
     // Fail closed: a commit the remote does not have stops the job.
-    const missing = runCheckoutStep(origin, { HEAD_SHA: "3".repeat(40), PREV: prev });
-    runners.push(missing.dir);
-    assert.notEqual(missing.code, 0, missing.output);
-    assert.equal(missing.base, undefined);
+    const gone = runCheckoutStep(origin, { HEAD_SHA: "3".repeat(40), PREV: prev });
+    runners.push(gone.dir);
+    assert.notEqual(gone.code, 0, gone.output);
+    assert.equal(gone.base, undefined);
   } finally {
     for (const dir of [origin.dir, ...runners]) fs.rmSync(dir, { recursive: true, force: true });
   }
