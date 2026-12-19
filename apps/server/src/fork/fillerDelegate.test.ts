@@ -1239,7 +1239,7 @@ describe("the slot filler routes in the server's router", () => {
           dispatched: [],
           calls: [],
           links: [
-            { environmentId: "env-rift", label: "rift WSL", status: "unreachable" },
+            { environmentId: "env-pc-a", label: "pc-a WSL", status: "unreachable" },
             { environmentId: "env-mac", label: "Mac", status: "reachable" },
           ],
         };

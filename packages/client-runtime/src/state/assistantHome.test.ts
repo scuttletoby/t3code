@@ -38,25 +38,25 @@ describe("assistantHomeView", () => {
         servers: [
           server("mac", { alwaysOn: false }),
           server("hub", { alwaysOn: true }),
-          server("rift"),
+          server("pc-a"),
         ],
         view: {
           shown: "hub" as EnvironmentId,
           home: "hub" as EnvironmentId,
-          toName: ["mac", "hub", "rift"] as Array<EnvironmentId>,
+          toName: ["mac", "hub", "pc-a"] as Array<EnvironmentId>,
           conflict: false,
         },
       },
       {
         name: "uptime not known yet: nothing named, one shown (the same on every device)",
-        servers: [server("rift"), server("mac")],
+        servers: [server("pc-a"), server("mac")],
         view: { shown: "mac" as EnvironmentId, home: null, toName: [], conflict: false },
       },
       {
         name: "a device offline for days comes back unnamed: named; its own (not retired yet) is not shown",
         servers: [
           server("hub", { home: "hub" }),
-          server("rift", { home: "hub", hasAssistant: false }),
+          server("pc-a", { home: "hub", hasAssistant: false }),
           server("mac"),
         ],
         view: {
@@ -78,7 +78,7 @@ describe("assistantHomeView", () => {
         name: "two servers each think they are home: the person picks; nothing is named",
         servers: [
           server("hub", { home: "hub", alwaysOn: true }),
-          server("rift", { home: "rift" }),
+          server("pc-a", { home: "pc-a" }),
           server("mac"),
         ],
         view: {

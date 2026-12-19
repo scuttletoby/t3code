@@ -784,13 +784,13 @@ describe("slot filler line (#1614)", () => {
   });
 
   it("draws a refusal in the danger tone, and leaves the same text under another id to upstream", async () => {
-    const refusal = "[slot filler] w-1600 refused on rift-wsl: slots_full; nothing started";
+    const refusal = "[slot filler] w-1600 refused on pc-a-wsl: slots_full; nothing started";
     {
       await using screen = await renderRow(
         messageRow({ id: fillerId, text: refusal, item: { freshContext: false } }),
       );
       expect(visibleText(screen.container)).toBe(
-        "Slot filler w-1600 refused on rift-wsl: slots_full; nothing started",
+        "Slot filler w-1600 refused on pc-a-wsl: slots_full; nothing started",
       );
       expect(screen.container.querySelector(".text-destructive")).not.toBeNull();
     }
