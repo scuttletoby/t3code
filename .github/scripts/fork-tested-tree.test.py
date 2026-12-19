@@ -563,8 +563,10 @@ class PassRule(unittest.TestCase):
         for result in ('skipped', 'failure'):
             with self.subTest(result=result):
                 self.assertNotEqual(self.run_step(self.skipping_push(secrets=result))[0], 0)
-        # fork-checks is a step of this job (#1390): only the pull request guard skips it, never a tested tree.
-        guard = "${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}"
+        # fork-checks is a step of this job (#1390): only the pull request guard and the owner's light pull request
+        # (its fork-checks run daily since owner 12-18) skip it, never a tested tree.
+        guard = ("${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && "
+                 "(needs.changes.outputs.light != 'true') }}")
         self.assertEqual(step('fork_ci_result', 'Require fork-checks to pass on the head commit')['if'], guard)
 
     def test_a_skipping_push_fails_on_a_job_that_ran_and_failed(self):
