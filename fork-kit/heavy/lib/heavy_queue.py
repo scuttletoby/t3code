@@ -601,6 +601,7 @@ class Queue:
         # waits (a wrong admit is the worst outcome). A figure missing from meminfo is never a silent pass.
         swap_total, swap_free = facts.get('swapTotal'), facts.get('swapFree')
         floor = cfg['swapFreeMinMb'] * MB
+        low = None
         if floor and swap_total != 0:       # SwapTotal 0: a machine without swap; missing: unknown, so checked
             if swap_free is None:
                 return False, 'swap free unknown (no SwapFree figure in meminfo): cannot tell free swap', fig
@@ -608,12 +609,19 @@ class Queue:
                 low = f'swap free {_mb(swap_free)} MB is under swapFreeMinMb {cfg["swapFreeMinMb"]} MB'
                 if box_room is None:
                     return False, f'{low} and available memory is unknown (no MemAvailable figure in meminfo)', fig
-                level, why = self.box.machine_level()
-                if level is None:
-                    return False, (f'{low} and the machine memory pressure is unknown ({why}): cannot tell cold '
-                                   f'pages from swapping'), fig
-                if level != 'ok':
-                    return False, f'{low} and the machine memory pressure is {level} (the capacity rule)', fig
+
+        def admit(reason):
+            """The admit, after the level check of low swap: only a job that would start asks the level (a `heavy
+            facts` run under the queue lock), never each waiter on each look while swap stays low for hours."""
+            if low is None:
+                return True, reason, fig
+            level, why = self.box.machine_level()
+            if level is None:
+                return False, (f'{low} and the machine memory pressure is unknown ({why}): cannot tell cold '
+                               f'pages from swapping'), fig
+            if level != 'ok':
+                return False, f'{low} and the machine memory pressure is {level} (the capacity rule)', fig
+            return True, reason, fig
 
         def need(t):
             return min(t.mb * MB, budget)
@@ -671,11 +679,11 @@ class Queue:
                            f'one to end'), fig
         if me.mb * MB > budget:
             if alone_fits(me, shares):
-                return True, 'larger than the budget: runs alone', fig
+                return admit('larger than the budget: runs alone')
             return False, (f'{me.mb} MB is larger than the budget ({fig["budgetMb"]} MB): it runs alone once it is '
                            f'first, nothing else runs, the slice is near empty and the machine has the budget free'), fig
         if need(me) <= room - shares:
-            return True, 'fits', fig
+            return admit('fits')
         why = f'needs {me.mb} MB, room {max(0, fig["roomMb"])} MB'
         return False, why, fig
 

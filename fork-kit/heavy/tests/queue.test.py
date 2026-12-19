@@ -399,6 +399,19 @@ class QueueTests(unittest.TestCase):
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=2000)    # enough swap: no machine check
         self.assertTrue(self.decide(100, keep=False)[0])
 
+    def test_low_swap_asks_the_level_only_for_a_job_that_would_start(self):
+        # each ask is a `heavy facts` run under the queue lock: a waiter that does not fit never asks, however long
+        # swap stays low
+        self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=214)
+        asked = []
+        self.host.box.level = lambda: asked.append(1) or ('ok', None)
+        self.host.set_slice(used_mb=4000)
+        self.assertFalse(self.decide(2048, keep=False)[0])
+        self.assertEqual(asked, [])
+        self.host.set_slice(used_mb=0)
+        self.assertTrue(self.decide(2048, keep=False)[0])
+        self.assertEqual(asked, [1])
+
     def test_low_swap_with_unknown_machine_pressure_waits(self):
         # no answer from the rule's reader, a reader that fails, or none at all: never an admit on free memory alone
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=214)
@@ -1811,9 +1824,9 @@ MUTATIONS = {
                            'if False:', 'test_memory_pressure_admits_nobody'),
     'the swap floor': ('            if swap_free < floor:\n', '            if False:\n',
                        'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
-    'machine pressure holds low swap': ("                if level != 'ok':\n", '                if False:\n',
+    'machine pressure holds low swap': ("            if level != 'ok':\n", '            if False:\n',
                                         'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
-    'unknown machine pressure holds low swap': ('                if level is None:\n', '                if False:\n',
+    'unknown machine pressure holds low swap': ('            if level is None:\n', '            if False:\n',
                                                 'test_low_swap_with_unknown_machine_pressure_waits'),
     'a machine without swap skips the swap check': ('        if floor and swap_total != 0:', '        if floor:',
                                                     'test_low_swap_counts_only_with_memory_pressure'),
