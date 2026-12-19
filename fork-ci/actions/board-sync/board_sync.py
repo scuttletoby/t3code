@@ -1,0 +1,729 @@
+"""board-sync: keeps a GitHub Project (v2) board and the issues of one repository in step with the work, on the GitHub
+event itself, never on a timer (README.md next to this file).
+
+Every run reads the item's state as it is now (never the event's copy of it) and writes only the difference, so a run
+again, a dropped or late event and a run that stopped half-way all end in the same board: the next event or run of the
+same item finishes the work. Two tokens: the repository's own token reads and writes issues; a separate board token
+(a user-owned project needs a personal token, the workflow token cannot reach it) reads and writes the project only.
+
+  board_sync.py event                      the event in GITHUB_EVENT_NAME / GITHUB_EVENT_PATH (an Actions run)
+  board_sync.py issue N                    bring issue N's card in step
+  board_sync.py pr N                       pull request N: its card, the issues it names, and after a merge their
+                                           closing and "Current state" line
+  board_sync.py backfill                   once, for a new board or after an outage: adds every open issue and pull
+                                           request that has no card, and cleans the cards of closed ones
+Common: --repo OWNER/NAME --config .t3code/issues.json [--dry-run]
+"""
+import argparse, datetime, fnmatch, json, os, re, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'issue-state'))
+import issue_text as it   # noqa: E402 - the one reader of what a pull request body says about issues
+
+OWNER_LABEL = 'status:needs-owner-decision'
+ACTIONS = ('remove', 'done', 'keep')
+BATCH = 20                 # mutations or reads in one GraphQL call
+ATTEMPTS = 6               # tries of one call that GitHub refused for load (rate limit, 5xx); then the run fails red
+FIXED = '<!-- board-sync: fixed by #{pr} -->'
+TRANSIENT = re.compile(r'rate.?limit|secondary|abuse|timed? ?out|timeout|\b50[0234]\b|connection reset|\bEOF\b|'
+                       r'temporar|try again|was submitted too quickly', re.IGNORECASE)
+
+
+class ConfigError(Exception):
+    pass
+
+
+class Unclear(Exception):
+    """GitHub did not answer, or answered something that cannot be acted on: nothing more is written for that item."""
+
+
+# ---------------------------------------------------------------------------------------------------------- config
+
+def _keys(obj, allowed, where):
+    if not isinstance(obj, dict):
+        raise ConfigError(f'{where} must be an object')
+    extra = sorted(set(obj) - set(allowed))
+    if extra:
+        raise ConfigError(f'{where}: unknown key {extra[0]!r} (known: {", ".join(sorted(allowed))})')
+
+
+def _text(v, where, empty=False):
+    if not isinstance(v, str) or (not empty and not v.strip()):
+        raise ConfigError(f'{where} must be a non-empty string')
+    return v
+
+
+def _label_map(v, where):
+    if not isinstance(v, dict) or not all(isinstance(k, str) and k and isinstance(x, str) and x for k, x in v.items()):
+        raise ConfigError(f'{where} must map label names (or globs like "plugin:sky*") to option names')
+    return dict(v)
+
+
+def load_config(path):
+    """The `board` section of the project's issues config, with every default filled in. None: the section is absent
+    (the action is off)."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise ConfigError(f'{path}: {e}')
+    if not isinstance(data, dict) or 'board' not in data:
+        return None
+    b = data['board']
+    _keys(b, ('project', 'status', 'fields', 'issues', 'pullRequests', 'closeFixed', 'currentState', 'ownerLabel'),
+          'board')
+    p = b.get('project')
+    _keys(p, ('owner', 'number'), 'board.project')
+    if not isinstance(p.get('number'), int) or isinstance(p.get('number'), bool) or p['number'] < 1:
+        raise ConfigError('board.project.number must be the project number (a positive integer)')
+    s = b.get('status', {})
+    _keys(s, ('field', 'new', 'working', 'done', 'labels'), 'board.status')
+    status = {'field': _text(s.get('field', 'Status'), 'board.status.field'),
+              'new': _text(s.get('new', 'Todo'), 'board.status.new'),
+              'working': _text(s.get('working', 'In progress'), 'board.status.working'),
+              'done': _text(s.get('done', 'Done'), 'board.status.done'),
+              'labels': _label_map(s.get('labels', {}), 'board.status.labels')}
+    fields = {}
+    for name, f in (b.get('fields') or {}).items():
+        where = f'board.fields.{name}'
+        _keys(f, ('labels', 'follow', 'keep', 'default'), where)
+        if name == status['field']:
+            raise ConfigError(f'{where}: the status field is set by board.status, not by fields')
+        if not isinstance(f.get('follow', False), bool):
+            raise ConfigError(f'{where}.follow must be true or false')
+        keep = f.get('keep', [])
+        if not isinstance(keep, list) or not all(isinstance(k, str) and k for k in keep):
+            raise ConfigError(f'{where}.keep must be a list of option names')
+        fields[name] = {'labels': _label_map(f.get('labels', {}), f'{where}.labels'), 'follow': f.get('follow', False),
+                        'keep': keep, 'default': _text(f['default'], f'{where}.default') if 'default' in f else None}
+    i = b.get('issues', {})
+    _keys(i, ('onClose',), 'board.issues')
+    r = b.get('pullRequests', {})
+    _keys(r, ('add', 'onMerge', 'onClose'), 'board.pullRequests')
+    issues = {'onClose': i.get('onClose', 'done')}
+    prs = {'add': r.get('add', True), 'onMerge': r.get('onMerge', 'done'), 'onClose': r.get('onClose', 'remove')}
+    for where, v in (('board.issues.onClose', issues['onClose']), ('board.pullRequests.onMerge', prs['onMerge']),
+                     ('board.pullRequests.onClose', prs['onClose'])):
+        if v not in ACTIONS:
+            raise ConfigError(f'{where} must be one of {", ".join(ACTIONS)}')
+    if not isinstance(prs['add'], bool):
+        raise ConfigError('board.pullRequests.add must be true or false')
+    if not isinstance(b.get('closeFixed', True), bool):
+        raise ConfigError('board.closeFixed must be true or false')
+    cs = b.get('currentState', None)
+    if cs is not None:
+        _keys(cs, ('heading', 'create'), 'board.currentState')
+        heading = _text(cs.get('heading', '## Current state'), 'board.currentState.heading')
+        if not re.match(r'#{1,6} \S', heading):
+            raise ConfigError('board.currentState.heading must be a Markdown heading, like "## Current state"')
+        if not isinstance(cs.get('create', True), bool):
+            raise ConfigError('board.currentState.create must be true or false')
+        cs = {'heading': heading, 'create': cs.get('create', True)}
+    return {'project': {'owner': _text(p.get('owner'), 'board.project.owner'), 'number': p['number']},
+            'status': status, 'fields': fields, 'issues': issues, 'pullRequests': prs,
+            'closeFixed': b.get('closeFixed', True), 'currentState': cs,
+            'ownerLabel': _text(b.get('ownerLabel', OWNER_LABEL), 'board.ownerLabel')}
+
+
+# ------------------------------------------------------------------------------------------------------- the rules
+
+def first_match(mapping, labels):
+    """The option of the first entry (in the config's order) whose label or glob matches one of the labels."""
+    for pattern, option in mapping.items():
+        if any(fnmatch.fnmatchcase(lab, pattern) for lab in labels):
+            return option
+    return None
+
+
+def plan(cfg, item, current):
+    """What the card of one issue or pull request should get: ('add' | 'remove' | None, {field: option}).
+
+    item: {'kind': 'Issue' | 'PullRequest', 'state': 'OPEN' | 'CLOSED' | 'MERGED', 'labels': [...],
+           'working': an open pull request names this issue}
+    current: {field: option} of its card, None when it has no card.
+    Only fields that differ are in the result, so an item already in step plans nothing (a rerun writes nothing)."""
+    st, on = cfg['status'], current is not None
+    values = current or {}
+    if item['state'] != 'OPEN':
+        if item['kind'] == 'Issue':
+            rule = cfg['issues']['onClose']
+        else:
+            rule = cfg['pullRequests']['onMerge' if item['state'] == 'MERGED' else 'onClose']
+        if not on or rule == 'keep':
+            return None, {}
+        if rule == 'remove':
+            return 'remove', {}
+        return None, ({st['field']: st['done']} if values.get(st['field']) != st['done'] else {})
+    if item['kind'] == 'PullRequest' and not cfg['pullRequests']['add'] and not on:
+        return None, {}
+    working = item['kind'] == 'PullRequest' or item.get('working', False)
+    want = {}
+    cur = values.get(st['field'])
+    labelled = first_match(st['labels'], item['labels'])
+    # A status a label stands for goes when the label goes; "done" goes when the item is open again. The working and
+    # new statuses stay: a person or a pull request event set them, and no label says otherwise.
+    resettable = ({v for v in st['labels'].values()} | {st['done']}) - {st['working'], st['new']}
+    if labelled:
+        want[st['field']] = labelled
+    elif not cur or cur in resettable:
+        want[st['field']] = st['working'] if working else st['new']
+    elif working and cur == st['new']:
+        want[st['field']] = st['working']
+    for name, f in cfg['fields'].items():
+        cur_f = values.get(name)
+        if cur_f in f['keep']:
+            continue
+        labelled = first_match(f['labels'], item['labels'])
+        if labelled and (f['follow'] or not cur_f):
+            want[name] = labelled
+        elif not cur_f and not labelled and f['default']:
+            want[name] = f['default']
+    return ('add' if not on else None), {k: v for k, v in want.items() if values.get(k) != v}
+
+
+def touched(pr, repo):
+    """(the issue numbers the pull request names, those of them it fixes). Named: a line of the body in issue-state's
+    forms (`Fixes #N`, `Part of #N...`) or GitHub's own closing references. Fixed: a clear `Fixes #N` line or a GitHub
+    closing reference. A mention inside other text is not counted (it may say "does not fix #N")."""
+    claims, _, _ = it.claims(pr['body'] or '', repo)
+    fixes = {n for n, c in claims.items() if c.fixes and not c.unclear} | set(pr['closing'])
+    named = (set(claims) | set(pr['closing'])) - {pr['number']}
+    return sorted(named), sorted(fixes - {pr['number']})
+
+
+FENCE = re.compile(r'^ {0,3}(```|~~~)')
+BREAK = re.compile(r'^ {0,3}(?:#{1,6}(?:\s|$)|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$)')
+
+
+def with_state_line(body, number, line, heading, create):
+    """The body with `line` added to the end of its "Current state" section (the first heading that starts with
+    `heading`, outside code), or a new section on top when it has none and `create`. Unchanged when the section names
+    pull request #number already (a rerun) or there is no section and not `create`."""
+    nl = '\r\n' if '\r\n' in body else '\n'
+    lines = body.split(nl) if body else []
+    start, fenced = None, False
+    for i, text in enumerate(lines):
+        if FENCE.match(text):
+            fenced = not fenced
+        elif not fenced and re.match(re.escape(heading) + r'(?![\w-])', text.strip(), re.IGNORECASE):
+            start = i
+            break
+    if start is None:
+        if not create:
+            return body
+        return nl.join([heading, '', line, '']) + (nl + body if body.strip() else '')
+    end, fenced = len(lines), False
+    for j in range(start + 1, len(lines)):
+        if FENCE.match(lines[j]):
+            fenced = not fenced
+        elif not fenced and BREAK.match(lines[j]):
+            end = j
+            break
+    mine = re.compile(rf'#{number}(?![0-9])')
+    if any(mine.search(text) for text in lines[start + 1:end]):
+        return body
+    at = end
+    while at > start + 1 and not lines[at - 1].strip():
+        at -= 1
+    # under a list: one more item; under the heading or a paragraph: a blank line first (else it joins the paragraph)
+    listed = at > start + 1 and lines[at - 1].lstrip().startswith(('-', '*', '+'))
+    add = [line] if listed else ['', line]
+    lines[at:at] = add
+    if at + len(add) < len(lines) and lines[at + len(add)].strip():
+        lines.insert(at + len(add), '')
+    return nl.join(lines)
+
+
+# ------------------------------------------------------------------------------------------------------ GitHub I/O
+
+def gh_run(args, token=None, stdin=None):
+    env = dict(os.environ)
+    if token is not None:
+        env['GH_TOKEN'] = token
+    return subprocess.run(['gh', *args], text=True, errors='replace', capture_output=True, input=stdin, env=env)
+
+
+class GitHub:
+    """`gh` with one token (None: the one gh would use anyway). Calls GitHub refuses for load are tried again with a
+    growing pause, at most ATTEMPTS times, then the run fails red: a stuck answer is shown, never waited out silently."""
+
+    def __init__(self, run=gh_run, token=None, sleep=time.sleep, log=print):
+        self.run, self.token, self.sleep, self.log = run, token, sleep, log
+        self.calls = 0
+
+    def _call(self, args, stdin=None, retry=True):
+        for attempt in range(ATTEMPTS):
+            self.calls += 1
+            r = self.run(args, self.token, stdin)
+            if r.returncode == 0 or not retry or attempt == ATTEMPTS - 1 or \
+                    not TRANSIENT.search((r.stderr or '') + (r.stdout or '')[:2000]):
+                return r
+            pause = 5 * 2 ** attempt
+            self.log(f'board-sync: GitHub refused a call for load ({(r.stderr or "").strip()[:120]}); again in {pause}s')
+            self.sleep(pause)
+        return r
+
+    def graphql(self, query, retry=True, **variables):
+        args = ['api', 'graphql', '-f', f'query={query}']
+        for k, v in variables.items():
+            if v is None:      # an unset nullable variable is null (a first page has no cursor)
+                continue
+            args += ['-F' if isinstance(v, int) and not isinstance(v, bool) else '-f', f'{k}={v}']
+        r = self._call(args, retry=retry)
+        try:
+            data = json.loads(r.stdout or 'null')
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise Unclear(f'GitHub did not answer: {(r.stderr or "no data").strip()[:200]}')
+        errors = [e for e in data.get('errors') or [] if e.get('type') != 'NOT_FOUND']
+        if errors or (r.returncode and not data.get('errors')):
+            raise Unclear(f'GitHub refused: {(errors[0].get("message") if errors else r.stderr or "").strip()[:200]}')
+        return data.get('data') or {}
+
+    def rest(self, method, path, data=None, retry=True):
+        args = ['api', '-X', method, path] + (['--input', '-'] if data is not None else [])
+        r = self._call(args, stdin=json.dumps(data) if data is not None else None, retry=retry)
+        if r.returncode:
+            raise Unclear(f'{method} {path} failed: {(r.stderr or "").strip()[:200]}')
+        try:
+            return json.loads(r.stdout) if r.stdout.strip() else None
+        except ValueError:
+            raise Unclear(f'{method} {path}: the answer is not JSON')
+
+
+LABELS = 'labels(first: 100) { nodes { name } }'
+CONTENT = ('__typename ... on Issue { id number state ' + LABELS + ' repository { nameWithOwner } } '
+           '... on PullRequest { id number state ' + LABELS + ' repository { nameWithOwner } }')
+VALUES = ('fieldValues(first: 50) { nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { '
+          '... on ProjectV2SingleSelectField { name } } } } }')
+
+
+class Repo:
+    """The repository's issues and pull requests, with the repository's own token."""
+
+    def __init__(self, gh, repo):
+        self.gh, self.repo = gh, repo
+        self.owner, self.name = repo.split('/')
+
+    def _repository(self, fields, **variables):
+        decl = ''.join(f', ${k}: {"Int!" if isinstance(v, int) else "String"}' for k, v in variables.items())
+        data = self.gh.graphql('query($owner: String!, $name: String!' + decl + ') { repository(owner: $owner, '
+                               'name: $name) { ' + fields + ' } }', owner=self.owner, name=self.name, **variables)
+        found = data.get('repository')
+        if not isinstance(found, dict):
+            raise Unclear(f'{self.repo}: the repository is not readable with this token')
+        return found
+
+    def item(self, number):
+        """Issue or pull request `number` of this repository: {kind, id, number, state, labels, title, body, and for a
+        pull request baseRefName, headRefOid, closing}. None when the number does not exist here (or moved away)."""
+        found = self._repository(
+            'issueOrPullRequest(number: $n) { __typename ... on Issue { id number state title body ' + LABELS + ' '
+            'repository { nameWithOwner } } ... on PullRequest { id number state title body baseRefName headRefOid '
+            'isCrossRepository ' + LABELS + ' repository { nameWithOwner } closingIssuesReferences(first: 50) { '
+            'nodes { number repository { nameWithOwner } } } } }', n=number).get('issueOrPullRequest')
+        if not found or found.get('number') != number or \
+                found['repository']['nameWithOwner'].lower() != self.repo.lower():
+            return None
+        out = {'kind': found['__typename'], 'id': found['id'], 'number': number, 'state': found['state'],
+               'labels': [x['name'] for x in found['labels']['nodes']], 'title': found['title'] or '',
+               'body': found['body'] or ''}
+        if out['kind'] == 'PullRequest':
+            out.update(baseRefName=found['baseRefName'], headRefOid=found['headRefOid'],
+                       cross=found['isCrossRepository'],
+                       closing=[x['number'] for x in found['closingIssuesReferences']['nodes']
+                                if x['repository']['nameWithOwner'].lower() == self.repo.lower()])
+        return out
+
+    def open_items(self, connection):
+        """Every open issue (`issues`) or pull request (`pullRequests`): [{kind, id, number, state, labels}]. A list
+        that does not add up to GitHub's own count is refused (no backfill from a partial answer)."""
+        out, after = [], None
+        while True:
+            page = self._repository(f'{connection}(first: 100, states: OPEN, after: $after) {{ totalCount pageInfo {{ '
+                                    f'hasNextPage endCursor }} nodes {{ id number state {LABELS} }} }}',
+                                    after=after)[connection]
+            out += [{'kind': 'Issue' if connection == 'issues' else 'PullRequest', 'id': x['id'], 'number': x['number'],
+                     'state': x['state'], 'labels': [lab['name'] for lab in x['labels']['nodes']]} for x in page['nodes']]
+            if not page['pageInfo']['hasNextPage']:
+                break
+            after = page['pageInfo']['endCursor']
+        if len(out) != page['totalCount']:
+            raise Unclear(f'{connection}: read {len(out)} of {page["totalCount"]}; nothing is backfilled from a part')
+        return out
+
+    def pulls_of_commit(self, sha):
+        """The numbers of this repository's pull requests whose head is `sha`."""
+        if not re.fullmatch(r'[0-9a-f]{40}', sha or ''):
+            return []
+        found = self.gh.rest('GET', f'repos/{self.repo}/commits/{sha}/pulls?per_page=100') or []
+        return sorted({p['number'] for p in found if (p.get('head') or {}).get('sha') == sha
+                       and ((p.get('base') or {}).get('repo') or {}).get('full_name', '').lower() == self.repo.lower()})
+
+    def has_comment(self, number, marker):
+        data = self._repository('issue(number: $n) { comments(last: 100) { nodes { body } } }', n=number)
+        nodes = ((data.get('issue') or {}).get('comments') or {}).get('nodes') or []
+        return any(marker in (c.get('body') or '') for c in nodes)
+
+    def comment(self, number, body):
+        # never tried again on its own: a comment GitHub took before a lost answer would be posted twice. The marker
+        # check before it makes the next run's comment the one that counts.
+        self.gh.rest('POST', f'repos/{self.repo}/issues/{number}/comments', {'body': body}, retry=False)
+
+    def close(self, number):
+        self.gh.rest('PATCH', f'repos/{self.repo}/issues/{number}', {'state': 'closed', 'state_reason': 'completed'})
+
+    def set_body(self, number, body):
+        self.gh.rest('PATCH', f'repos/{self.repo}/issues/{number}', {'body': body})
+
+
+class Board:
+    """One Project (v2), with the board token. Only single-select fields are managed."""
+
+    def __init__(self, gh, owner, number):
+        self.gh, self.owner, self.number = gh, owner, number
+        self._meta = None
+
+    def meta(self, cfg):
+        """{'id': project id, 'fields': {name: {'id', 'options': {name: id}}}}; every configured field and option must
+        exist (a renamed option is a red run, never a silent skip)."""
+        if self._meta:
+            return self._meta
+        q = ('query($login: String!, $n: Int!) { %s(login: $login) { projectV2(number: $n) { id closed fields(first: 50) '
+             '{ nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }')
+        data = None
+        for kind in ('user', 'organization'):
+            try:
+                data = (self.gh.graphql(q % kind, login=self.owner, n=self.number).get(kind) or {}).get('projectV2')
+            except Unclear:
+                data = None
+            if data:
+                break
+        if not data:
+            raise Unclear(f'project {self.owner}#{self.number} is not readable with the board token (it needs a '
+                          'personal token with the project scope, or one that can read this project)')
+        fields = {f['name']: {'id': f['id'], 'options': {o['name']: o['id'] for o in f['options']}}
+                  for f in data['fields']['nodes'] if f and f.get('options') is not None}
+        wanted = {cfg['status']['field']: {cfg['status'][k] for k in ('new', 'working', 'done')}
+                  | set(cfg['status']['labels'].values())}
+        for name, f in cfg['fields'].items():
+            wanted[name] = set(f['labels'].values()) | set(f['keep']) | ({f['default']} if f['default'] else set())
+        for name, options in wanted.items():
+            if name not in fields:
+                raise ConfigError(f'the project has no single-select field {name!r}')
+            missing = sorted(options - set(fields[name]['options']))
+            if missing:
+                raise ConfigError(f'the project field {name!r} has no option {missing[0]!r}')
+        self._meta = {'id': data['id'], 'closed': data.get('closed', False), 'fields': fields}
+        return self._meta
+
+    @staticmethod
+    def _values(item):
+        return {v['field']['name']: v['name'] for v in item['fieldValues']['nodes'] if v and v.get('field')}
+
+    def card(self, content_id, project_id):
+        """(item id, {field: option}, archived) of the content's card on this board, or None."""
+        data = self.gh.graphql('query($id: ID!) { node(id: $id) { ... on Issue { projectItems(first: 50, '
+                               'includeArchived: true) { nodes { id isArchived project { id } ' + VALUES + ' } } } '
+                               '... on PullRequest { projectItems(first: 50, includeArchived: true) { nodes { id '
+                               'isArchived project { id } ' + VALUES + ' } } } } }', id=content_id)
+        node = data.get('node')
+        if not node or 'projectItems' not in node:
+            raise Unclear(f'{content_id}: its board cards are not readable with the board token')
+        for x in node['projectItems']['nodes']:
+            if x and x['project']['id'] == project_id:
+                return x['id'], self._values(x), x['isArchived']
+        return None
+
+    def cards(self, project_id):
+        """Every card of the board: [{id, archived, values, content}] (content None for a draft). Refused when the
+        pages do not add up to the board's own count."""
+        out, after = [], None
+        while True:
+            data = self.gh.graphql('query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 { items(first: '
+                                   '100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { id '
+                                   'isArchived content { ' + CONTENT + ' } ' + VALUES + ' } } } } }',
+                                   id=project_id, after=after)
+            page = ((data.get('node') or {}).get('items')) if data else None
+            if not page:
+                raise Unclear('the board items are not readable with the board token')
+            for x in page['nodes']:
+                c = x.get('content') or {}
+                out.append({'id': x['id'], 'archived': x['isArchived'], 'values': self._values(x),
+                            'content': None if c.get('__typename') not in ('Issue', 'PullRequest') else {
+                                'kind': c['__typename'], 'id': c['id'], 'number': c['number'], 'state': c['state'],
+                                'repo': c['repository']['nameWithOwner'],
+                                'labels': [lab['name'] for lab in c['labels']['nodes']]}})
+            if not page['pageInfo']['hasNextPage']:
+                break
+            after = page['pageInfo']['endCursor']
+        if len(out) != page['totalCount']:
+            raise Unclear(f'read {len(out)} of {page["totalCount"]} board items; nothing is backfilled from a part')
+        return out
+
+    def add(self, project_id, content_ids):
+        """{content id: item id}. Adding content that has a card already returns that card (GitHub's rule), so a
+        repeat adds nothing."""
+        out = {}
+        for i in range(0, len(content_ids), BATCH):
+            part = content_ids[i:i + BATCH]
+            body = ' '.join(f'a{k}: addProjectV2ItemById(input: {{projectId: $p, contentId: $c{k}}}) {{ item {{ id }} }}'
+                            for k in range(len(part)))
+            decl = ''.join(f', $c{k}: ID!' for k in range(len(part)))
+            data = self.gh.graphql(f'mutation($p: ID!{decl}) {{ {body} }}', p=project_id,
+                                   **{f'c{k}': c for k, c in enumerate(part)})
+            for k, c in enumerate(part):
+                out[c] = ((data.get(f'a{k}') or {}).get('item') or {}).get('id')
+                if not out[c]:
+                    raise Unclear(f'{c}: GitHub did not add it to the board')
+        return out
+
+    def set(self, project_id, writes):
+        """writes: [(item id, field id, option id)]."""
+        for i in range(0, len(writes), BATCH):
+            part = writes[i:i + BATCH]
+            body = ' '.join(f's{k}: updateProjectV2ItemFieldValue(input: {{projectId: $p, itemId: $i{k}, fieldId: '
+                            f'$f{k}, value: {{singleSelectOptionId: $o{k}}}}}) {{ projectV2Item {{ id }} }}'
+                            for k in range(len(part)))
+            decl = ''.join(f', $i{k}: ID!, $f{k}: ID!, $o{k}: String!' for k in range(len(part)))
+            args = {}
+            for k, (item, field, option) in enumerate(part):
+                args.update({f'i{k}': item, f'f{k}': field, f'o{k}': option})
+            self.gh.graphql(f'mutation($p: ID!{decl}) {{ {body} }}', p=project_id, **args)
+
+    def remove(self, project_id, item_ids):
+        for i in range(0, len(item_ids), BATCH):
+            part = item_ids[i:i + BATCH]
+            body = ' '.join(f'd{k}: deleteProjectV2Item(input: {{projectId: $p, itemId: $i{k}}}) {{ deletedItemId }}'
+                            for k in range(len(part)))
+            decl = ''.join(f', $i{k}: ID!' for k in range(len(part)))
+            self.gh.graphql(f'mutation($p: ID!{decl}) {{ {body} }}', p=project_id,
+                            **{f'i{k}': x for k, x in enumerate(part)})
+
+
+
+# ---------------------------------------------------------------------------------------------------------- the runs
+
+class Sync:
+    def __init__(self, cfg, repo, board, dry=False, out=print):
+        self.cfg, self.repo, self.board, self.dry, self.out = cfg, repo, board, dry, out
+        self.writes = 0
+
+    def _say(self, text):
+        self.out(f'board-sync: {"(dry run) " if self.dry else ""}{text}')
+
+    def _apply(self, meta, cards):
+        """cards: [(label, content id, card or None, (action, {field: option}))]: the adds first (one call per 20),
+        then the field values and removals."""
+        pid, adds = meta['id'], [c for c in cards if c[3][0] == 'add']
+        ids = {}
+        for label, cid, _, (action, sets) in cards:
+            if action or sets:
+                self._say(f'{label}: {action or "set"}' + ''.join(f', {k}={v}' for k, v in sets.items()))
+        if self.dry:
+            return
+        if adds:
+            ids = self.board.add(pid, [c[1] for c in adds])
+            self.writes += len(adds)
+        writes, removes = [], []
+        for _, cid, card, (action, sets) in cards:
+            if action == 'remove':
+                removes.append(card[0])
+                continue
+            item = card[0] if card else ids.get(cid)
+            for field, option in sets.items():
+                f = meta['fields'][field]
+                writes.append((item, f['id'], f['options'][option]))
+        if writes:
+            self.board.set(pid, writes)
+            self.writes += len(writes)
+        if removes:
+            self.board.remove(pid, removes)
+            self.writes += len(removes)
+
+    def card(self, item, working=False):
+        """Bring the card of one issue or pull request ({kind, id, number, state, labels}) in step."""
+        if not self.board:
+            return
+        meta = self.board.meta(self.cfg)
+        found = self.board.card(item['id'], meta['id'])
+        if found and found[2]:
+            self._say(f'#{item["number"]}: its card is archived; left alone')
+            return
+        p = plan(self.cfg, {**item, 'working': working}, found[1] if found else None)
+        if p[0] or p[1]:
+            self._apply(meta, [(f'#{item["number"]}', item['id'], found, p)])
+
+    def issue(self, number, working=False):
+        item = self.repo.item(number)
+        if not item:
+            self._say(f'#{number}: not an issue or pull request of {self.repo.repo}; skipped')
+            return None
+        if item['kind'] == 'PullRequest':
+            return self.pr(number, item)
+        self.card(item, working)
+        return item
+
+    def pr(self, number, item=None):
+        pr = item or self.repo.item(number)
+        if not pr or pr['kind'] != 'PullRequest':
+            self._say(f'#{number}: not a pull request of {self.repo.repo}; skipped')
+            return None
+        self.card(pr)
+        named, fixes = touched(pr, self.repo.repo)
+        if pr['state'] == 'MERGED':
+            for n in fixes:
+                self._close_fixed(n, pr)
+            if self.cfg['currentState']:
+                for n in named:
+                    self._state_line(n, pr)
+        for n in named:
+            issue = self.repo.item(n)
+            if issue and issue['kind'] == 'Issue':
+                self.card(issue, working=pr['state'] == 'OPEN')
+        return pr
+
+    def _close_fixed(self, n, pr):
+        issue = self.repo.item(n)
+        if not issue or issue['kind'] != 'Issue' or issue['state'] != 'OPEN' or not self.cfg['closeFixed']:
+            return
+        if self.cfg['ownerLabel'] in issue['labels']:
+            self._say(f'#{n}: #{pr["number"]} says it fixes it, but it waits for an owner decision: left open')
+            return
+        self._say(f'#{n}: closed, fixed by #{pr["number"]} (merged into {pr["baseRefName"]})')
+        if self.dry:
+            return
+        marker = FIXED.format(pr=pr['number'])
+        if not self.repo.has_comment(n, marker):
+            self.repo.comment(n, f'{marker}\nFixed by #{pr["number"]}, merged into `{pr["baseRefName"]}`.')
+            self.writes += 1
+        self.repo.close(n)
+        self.writes += 1
+
+    def _state_line(self, n, pr):
+        issue = self.repo.item(n)
+        if not issue or issue['kind'] != 'Issue':
+            return
+        cs = self.cfg['currentState']
+        day = datetime.datetime.now(datetime.timezone.utc).strftime('%m-%d')
+        line = f'- {day}: #{pr["number"]} merged ({it.one_line(pr["title"])[:160]})'
+        body = with_state_line(issue['body'], pr['number'], line, cs['heading'], cs['create'])
+        if body == issue['body']:
+            return
+        self._say(f'#{n}: "Current state" gets {line}')
+        if not self.dry:
+            self.repo.set_body(n, body)
+            self.writes += 1
+
+    def backfill(self):
+        """Adds every open issue (and pull request, when they are added) that has no card, and brings every card of
+        this repository in step (the closed and merged rules, labels changed while no event ran). Reads the whole board and the open lists first; a partial read
+        stops it before any write."""
+        if not self.board:
+            raise Unclear('backfill needs the board token')
+        meta = self.board.meta(self.cfg)
+        cards = self.board.cards(meta['id'])
+        ours = {(c['content']['kind'], c['content']['number']): c for c in cards
+                if c['content'] and c['content']['repo'].lower() == self.repo.repo.lower()}
+        wanted = self.repo.open_items('issues')
+        if self.cfg['pullRequests']['add']:
+            wanted += self.repo.open_items('pullRequests')
+        todo = []
+        for item in wanted:
+            if (item['kind'], item['number']) not in ours:
+                todo.append((f'#{item["number"]}', item['id'], None, plan(self.cfg, item, None)))
+        for c in ours.values():   # open cards too: labels that changed while no event ran
+            if c['archived']:
+                continue
+            p = plan(self.cfg, c['content'], c['values'])
+            if p[0] or p[1]:
+                todo.append((f'#{c["content"]["number"]}', c['content']['id'], (c['id'], c['values'], False), p))
+        self._say(f'backfill: {len(cards)} cards read, {len(wanted)} open items, {len(todo)} to change')
+        if todo:
+            self._apply(meta, todo)
+
+
+def from_event(sync, name, payload, repo):
+    """The items of one Actions event: issues (the issue), pull_request (the pull request), workflow_run of a
+    pull_request run in this repository (the pull requests whose head the run had)."""
+    if name == 'issues':
+        issue = payload.get('issue') or {}
+        if issue.get('pull_request') or not isinstance(issue.get('number'), int):
+            return sync._say('not an issue event; nothing to do')
+        return sync.issue(issue['number'])
+    if name in ('pull_request', 'pull_request_target'):
+        return sync.pr(payload['pull_request']['number'])
+    if name == 'workflow_run':
+        run = payload.get('workflow_run') or {}
+        if run.get('event') != 'pull_request':
+            return sync._say(f'a {run.get("event")} run, not a pull request run; nothing to do')
+        if ((run.get('head_repository') or {}).get('full_name') or '').lower() != repo.lower():
+            return sync._say('a pull request from another repository; left to its own events')
+        numbers = {p['number'] for p in run.get('pull_requests') or []
+                   if ((p.get('base') or {}).get('repo') or {}).get('url', '').lower().endswith('/' + repo.lower())}
+        numbers |= set(sync.repo.pulls_of_commit(run.get('head_sha')))
+        if not numbers:
+            return sync._say(f'no pull request of {repo} has head {run.get("head_sha")}; nothing to do')
+        for n in sorted(numbers):
+            sync.pr(n)
+        return None
+    return sync._say(f'event {name!r} is not one board-sync reads; nothing to do')
+
+
+def cli(argv=None, env=None, run=gh_run, out=print, sleep=time.sleep):
+    env = os.environ if env is None else env
+    a = argparse.ArgumentParser(prog='board_sync.py', description=__doc__.split('\n\n')[0])
+    a.add_argument('command', choices=['event', 'issue', 'pr', 'backfill'])
+    a.add_argument('number', nargs='?', type=int)
+    a.add_argument('--repo', required=True)
+    a.add_argument('--config', default='.t3code/issues.json')
+    a.add_argument('--dry-run', action='store_true')
+    args = a.parse_args(argv)
+    if args.command in ('issue', 'pr') and not args.number:
+        a.error(f'{args.command} needs the number')
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', args.repo):
+        a.error('--repo must be OWNER/NAME')
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as e:
+        out(f'::error::board-sync: {e}')
+        return 1
+    if cfg is None:
+        out(f'board-sync: {args.config} has no "board" section; off')
+        return 0
+    # BOARD_TOKEN unset: the gh login (a person's local run). Set but empty: an Actions run whose secret is missing.
+    board_token = env.get('BOARD_TOKEN')
+    board = None
+    if board_token is None or board_token:
+        board = Board(GitHub(run, board_token, sleep, out), cfg['project']['owner'], cfg['project']['number'])
+    else:
+        out('::warning::board-sync: the board token is empty (its secret is missing), so the board is not updated; '
+            'issues still are. README.md "Token" says which token to make.')
+    sync = Sync(cfg, Repo(GitHub(run, env.get('GH_TOKEN'), sleep, out), args.repo), board, args.dry_run, out)
+    try:
+        if args.command == 'event':
+            path = env.get('GITHUB_EVENT_PATH')
+            with open(path, encoding='utf-8') as f:
+                payload = json.load(f)
+            from_event(sync, env.get('GITHUB_EVENT_NAME', ''), payload, args.repo)
+        elif args.command == 'issue':
+            sync.issue(args.number)
+        elif args.command == 'pr':
+            sync.pr(args.number)
+        else:
+            sync.backfill()
+    except (Unclear, ConfigError) as e:
+        out(f'::error::board-sync: {e}')
+        return 1
+    except (OSError, ValueError, TypeError) as e:
+        out(f'::error::board-sync: the event could not be read: {e}')
+        return 1
+    out(f'board-sync: done, {sync.writes} writes')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(cli())
