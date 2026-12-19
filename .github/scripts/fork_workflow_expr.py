@@ -1,16 +1,18 @@
 """Fork only: GitHub Actions expressions evaluated as GitHub does, for the fork workflow tests
 (fork-contracts.test.py, fork-owned-paths.test.py). Not run by any workflow."""
 
+import json
 import re
 
 
 def gh_eval(text, ctx, raw=False):
     """A GitHub Actions expression, as GitHub evaluates it, for the few forms fork workflows use:
     literals, contexts (a missing property is null), !, ==, != (strings ignore case), &&, || (each
-    gives one of its operands), parentheses, format(), startsWith(), endsWith() and the status functions success(),
-    failure(), cancelled() and always() (ctx["status"]). Anything else raises ValueError. True or false, or with
+    gives one of its operands), parentheses, format(), startsWith(), endsWith(), contains(), fromJSON(), the object
+    filter `.*` (needs.*.result) and the status functions success(), failure(), cancelled() and always()
+    (ctx["status"]). Anything else raises ValueError. True or false, or with
     raw the value itself (what a ${{ }} inside a string puts there)."""
-    tokens = re.findall(r"'(?:[^']|'')*'|[A-Za-z_][\w.-]*|\d+|==|!=|&&|\|\||[!(),]|\S", text)
+    tokens = re.findall(r"'(?:[^']|'')*'|[A-Za-z_][\w.*-]*|\d+|==|!=|&&|\|\||[!(),]|\S", text)
     pos = 0
 
     def truthy(v):
@@ -40,7 +42,7 @@ def gh_eval(text, ctx, raw=False):
             return int(tok)
         if tok in ("true", "false", "null"):
             return {"true": True, "false": False, "null": None}[tok]
-        if not re.fullmatch(r"[A-Za-z_][\w.-]*", tok):
+        if not re.fullmatch(r"[A-Za-z_][\w.*-]*", tok):
             raise ValueError(f"cannot read {tok!r} in {text!r}")
         if peek() == "(":
             take("(")
@@ -56,14 +58,28 @@ def gh_eval(text, ctx, raw=False):
                 return str(args[0]).lower().startswith(str(args[1]).lower())
             if tok == "endsWith":
                 return str(args[0]).lower().endswith(str(args[1]).lower())
+            if tok == "fromJSON":
+                return json.loads(str(args[0]))
+            if tok == "contains":  # an array: an item equal to it (strings ignore case); else a substring
+                a, b = args
+                if isinstance(a, list):
+                    return any((x.lower() if isinstance(x, str) else x) == (b.lower() if isinstance(b, str) else b)
+                               for x in a)
+                return str(b).lower() in str(a).lower()
             # A job's status functions: ctx["status"] is "success" (the default), "failure" or "cancelled".
             if tok in ("success", "failure", "cancelled", "always") and not args:
                 status = ctx.get("status", "success")
                 return tok == "always" or status == tok
             raise ValueError(f"function {tok} is not known here")
-        value = ctx
+        value, spread = ctx, False
         for part in tok.split("."):
-            value = value.get(part) if isinstance(value, dict) else None
+            if part == "*":  # the object filter: the values, as an array
+                value = list(value.values()) if isinstance(value, dict) else []
+                spread = True
+            elif spread:
+                value = [v.get(part) for v in value if isinstance(v, dict)]
+            else:
+                value = value.get(part) if isinstance(value, dict) else None
         return value
 
     def comparison():

@@ -316,6 +316,23 @@ m.commit("fourth", push=True)
 moved_on = m.run(source=sh(m.remote, "rev-parse", "main"), before_push=lambda: m.commit("main moves on", push=True))
 check("main moved on during the run (the source still on it): released", moved_on[0] == "ok", str(moved_on))
 
+# Scans finish out of order: C (newer, release files changed) and B (older, release files changed) both on main; the
+# run for C's scan waited and was replaced by B's (one waiting run per group). B's run plans the tip, so C is released.
+oo = World("out-of-order")
+oo.write({"fork-ci/actions/a/a.py": "print('B')\n"})
+b_sha = oo.commit("B", push=True)
+oo.write({"fork-ci/actions/a/a.py": "print('C')\n"})
+c_sha = oo.commit("C", push=True)
+seen = []
+kind, r = oo.run(source=rel.TIP, required=lambda sha: (seen.append(sha), ("success", "scan passed"))[1])
+check("scans out of order: B's run plans the tip and releases C (checked C's scan, not B's)",
+      kind == "ok" and r["action"] == "released" and r["source"] == c_sha and seen == [c_sha], f"{r} {seen}")
+kind, msg = oo.run(source=b_sha)
+check("scans out of order: B by its SHA after C is released plans none (older than the release)",
+      kind == "none" and "newer than" in msg, msg)
+kind, msg = oo.run(source=rel.TIP, required=lambda sha: ("pending", "scan running"))
+check("the tip's scan not finished: none (its own scan's run plans it again)", kind == "none", msg)
+
 c = World("race")
 mine = sh(c.remote, "rev-parse", "main")
 kind, msg = c.run(before_push=lambda: sh(c.remote, "update-ref", "refs/tags/ci/v2", mine))
@@ -341,19 +358,18 @@ for verdict, want in (("pending", "none"), ("failure", "refused"), ("missing", "
     check(f"required check {verdict}: {want}", kind == want, str(msg))
 SCAN, DAILY = ".github/workflows/fork-secret-scan.yml", ".github/workflows/fork-tests-daily.yml"
 PUSH, DISPATCH, OTHER = 505, 506, 502  # check suite ids
-wf_runs = [{"id": 5, "event": "push", "path": SCAN, "head_branch": "main", "check_suite_id": PUSH},
-           {"id": 6, "event": "workflow_dispatch", "path": SCAN, "head_branch": "main", "check_suite_id": DISPATCH},
-           {"id": 2, "event": "schedule", "path": DAILY, "head_branch": "main", "check_suite_id": OTHER},
-           {"id": 7, "event": "push", "path": SCAN, "head_branch": "feature", "check_suite_id": 507},
-           {"id": 3, "event": "pull_request", "path": SCAN, "head_branch": "main", "check_suite_id": 503}]
+wf_runs = [{"id": 5, "event": "push", "path": SCAN, "head_branch": "main", "status": "completed", "check_suite_id": PUSH},
+           {"id": 6, "event": "workflow_dispatch", "path": SCAN, "head_branch": "main", "status": "completed", "check_suite_id": DISPATCH},
+           {"id": 2, "event": "schedule", "path": DAILY, "head_branch": "main", "status": "completed", "check_suite_id": OTHER},
+           {"id": 7, "event": "push", "path": SCAN, "head_branch": "feature", "status": "completed", "check_suite_id": 507},
+           {"id": 3, "event": "pull_request", "path": SCAN, "head_branch": "main", "status": "completed", "check_suite_id": 503}]
 EV = tuple(CFG["requiredEvents"])
 check("trusted suites: only the scan workflow's push runs on main (the config's events)",
       rel.trusted_suites(wf_runs, SCAN, "main", EV) == {PUSH}, str(rel.trusted_suites(wf_runs, SCAN, "main", EV)))
-check("trusted suites: without requiredEvents, schedule and by-hand runs (the old default)",
-      rel.trusted_suites(wf_runs, SCAN, "main") == {DISPATCH})
 bad_cfg = work / "bad-events.json"
-for label, events in (("empty", []), ("not a list", "push"), ("not an event name", ["push; rm"])):
-    bad_cfg.write_text(json.dumps(dict(CFG, requiredEvents=events)))
+for label, events in (("missing", None), ("empty", []), ("not a list", "push"), ("not an event name", ["push; rm"])):
+    bad_cfg.write_text(json.dumps({k: v for k, v in dict(CFG, requiredEvents=events).items()
+                                   if not (k == "requiredEvents" and v is None)}))
     try:
         rel.load_config(bad_cfg)
         refused = False
@@ -379,6 +395,16 @@ for label, runs, want in (
          "missing")):
     got, why = rel.check_verdict(runs, NAME, rel.trusted_suites(wf_runs, SCAN, "main", EV))
     check(f"check verdict: {label}", got == want, f"{got}: {why}")
+# The tip a run planned may be newer than its scan: no check yet while its push scan has not started or finished.
+for label, runs_, want in (("no push scan of it yet", [], True),
+                           ("its push scan queued", [dict(wf_runs[0], status="queued")], True),
+                           ("its push scan finished", [dict(wf_runs[0], status="completed")], False),
+                           ("only a finished run by hand", [dict(wf_runs[1], status="completed")], True)):
+    check(f"scan waiting: {label}: {want}", rel.scan_waiting(runs_, SCAN, "main", EV) is want)
+check("check verdict: no check while its scan has not finished is pending, not missing",
+      rel.check_verdict([], NAME, set(), waiting=True)[0] == "pending")
+check("check verdict: waiting never hides a red check", rel.check_verdict(
+    [run(1, "completed", "failure")], NAME, {PUSH}, waiting=True)[0] == "failure")
 
 # The same through main(): the API answers come from the fake gh_get, so the wiring (the check's name in the URL, the
 # scan workflow's runs on main, the config's events) is what decides.
@@ -801,7 +827,17 @@ check("workflow: starts on the push secret scan of main (workflow_run) and by ha
       set(on) == {"workflow_dispatch", "workflow_run"} and on["workflow_dispatch"]["inputs"]["source"]["default"] == ""
       and on["workflow_run"] == {"workflows": [yaml.safe_load((root / cfg["requiredWorkflow"]).read_text())["name"]],
                                  "types": ["completed"]}
-      and wf["env"]["SOURCE"] == "${{ inputs.source || github.event.workflow_run.head_sha || github.sha }}", str(on))
+      and "SOURCE" not in wf["env"], str(on))
+plan_step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "plan")
+rel_step = next(s for s in jobs["release"]["steps"] if s.get("id") == "release")
+check("workflow: the plan plans main's tip (or the input), the release releases exactly what the plan resolved",
+      plan_step["env"]["SOURCE"] == "${{ inputs.source || 'tip' }}"
+      and jobs["plan"]["outputs"]["source"] == "${{ steps.plan.outputs.source }}"
+      and rel_step["env"]["SOURCE"] == "${{ needs.plan.outputs.source }}")
+check("workflow: the plan says whether the alert issue is open (the same title the alert uses)",
+      '--alert-title "$ALERT_TITLE"' in plan_step["run"] and "$ALERT_TITLE" in json.dumps(jobs["alert"])
+      and jobs["plan"]["outputs"]["alert_open"] == "${{ steps.plan.outputs.alert_open }}"
+      and jobs["plan"]["permissions"].get("issues") == "read")
 check("config: releases follow main's push runs (owner 12-19), not the night's full suite",
       cfg["requiredEvents"] == ["push"] and "daily" not in cfg["requiredWorkflow"], str(cfg["requiredEvents"]))
 # The plan job's if:, as GitHub would evaluate it, for workflow_run events (a dispatch: no workflow_run).
@@ -812,7 +848,7 @@ plan_if = plan_if[3:-2] if plan_if.startswith("${{") else plan_if
 
 
 def plan_runs(event_name, **wr):
-    base = {"event": "push", "conclusion": "success", "head_branch": "main",
+    base = {"event": "push", "conclusion": "success", "head_branch": "main", "path": cfg["requiredWorkflow"],
             "head_repository": {"full_name": "scuttletoby/t3code"}}
     ctx = {"github": {"repository_id": "1455037189", "event_name": event_name, "repository": "scuttletoby/t3code",
                       "event": {"workflow_run": dict(base, **wr)} if event_name == "workflow_run" else {}},
@@ -822,14 +858,51 @@ def plan_runs(event_name, **wr):
 
 for label, args, want in (("a green push scan of main", ("workflow_run",), True),
                           ("a dispatch", ("workflow_dispatch",), True),
-                          ("a red scan", ("workflow_run",), False),
+                          ("a red scan (it may have replaced a waiting green run; the tip's check decides)",
+                           ("workflow_run",), True),
+                          ("a cancelled scan", ("workflow_run",), True),
+                          ("another workflow that took the name", ("workflow_run",), False),
                           ("a pull request's run", ("workflow_run",), False),
                           ("another branch", ("workflow_run",), False),
                           ("a run from another repository", ("workflow_run",), False)):
-    wr = {"a red scan": {"conclusion": "failure"}, "a pull request's run": {"event": "pull_request"},
+    wr = {"a red scan (it may have replaced a waiting green run; the tip's check decides)": {"conclusion": "failure"},
+          "a cancelled scan": {"conclusion": "cancelled"},
+          "another workflow that took the name": {"path": ".github/workflows/fork-tests.yml"},
+          "a pull request's run": {"event": "pull_request"},
           "another branch": {"head_branch": "feature"},
           "a run from another repository": {"head_repository": {"full_name": "someone/t3code"}}}.get(label, {})
     check(f"workflow: plan runs for {label}: {want}", plan_runs(*args, **wr) is want)
+
+
+def job_if(job, event_name, results, plan_out=None):
+    """The job's if:, as GitHub evaluates it, with the needs' results; status functions from those results."""
+    expr = jobs[job]["if"].strip()
+    expr = expr[3:-2] if expr.startswith("${{") else expr
+    needs = {k: {"result": v, "outputs": dict(plan_out or {}) if k == "plan" else {}} for k, v in results.items()}
+    ctx = {"github": {"repository_id": "1455037189", "event_name": event_name, "ref": "refs/heads/main",
+                      "repository": "scuttletoby/t3code"}, "inputs": {}, "needs": needs}
+    return bool(gh_eval(expr, ctx))
+
+
+S, K, F, C = "success", "skipped", "failure", "cancelled"
+for label, res, out, smoke_want, alert_want in (
+        ("a pull request's scan (plan skipped)", (K, K, K), {}, False, False),
+        ("a merge that released", (S, S, S), {"action": "release"}, True, None),
+        ("a merge that planned none, no alert open", (S, K, K), {"action": "none", "alert_open": "false"}, False, False),
+        ("a merge that planned none with the alert open", (S, K, K), {"action": "none", "alert_open": "true"}, True,
+         None),
+        ("a plan that failed (refused)", (F, K, K), {"action": "refused", "alert_open": "true"}, False, True),
+        ("a plan that was cancelled", (C, K, K), {}, False, True),
+        ("a release that failed", (S, S, F), {"action": "release"}, False, True)):
+    r3 = dict(zip(("plan", "guard", "release"), res))
+    check(f"workflow: smoke runs after {label}: {smoke_want}", job_if("smoke", "workflow_run", r3, out) is smoke_want)
+    for sm in ((S, F) if smoke_want else (K,)):
+        want = alert_want if alert_want is not None else True
+        check(f"workflow: alert runs after {label}, smoke {sm}: {want}",
+              job_if("alert", "workflow_run", dict(r3, smoke=sm), out) is want)
+check("workflow: by hand, smoke and alert always run",
+      job_if("smoke", "workflow_dispatch", {"plan": K, "guard": K, "release": K})
+      and job_if("alert", "workflow_dispatch", {"plan": K, "guard": K, "release": K, "smoke": S}))
 check("workflow: one release at a time, never cancelled half-way",
       wf.get("concurrency", {}).get("cancel-in-progress") is False)
 check("workflow: no write permission but the alert's issues (the push uses FORK_PUSH_TOKEN)",
