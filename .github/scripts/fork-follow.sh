@@ -199,25 +199,11 @@ as_fork() { git -c user.name=t3code-fork -c user.email=noreply@users.noreply.git
 # own, and both sides of every file upstream changed. It then has nothing to fetch. A blob already
 # here is not asked for. The upstream fetch above sends every blob of the target except those the
 # base's history already has (a file upstream brought back to an earlier content), so whatever is
-# asked for is in the series or the base's history, which the remote has; a gitlink never is. The
-# promisor is extensions.partialclone or, as `git clone --filter` and `git fetch --filter` leave it,
-# the remote marked `promisor = true` (in any spelling git takes for true: yes, on, 1).
-promisor_remote() { # sets promisor; fails in a full clone, which has every blob
-  promisor="$(git config --get extensions.partialclone || true)"
-  [[ -n "$promisor" ]] || promisor="$(git config --type=bool --get-regexp '^remote\..*\.promisor$' \
-    | awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }' || true)"
-  [[ -n "$promisor" ]]
-}
-# The blob ids (not gitlinks) on both sides of `--raw` lines.
-raw_blobs() { awk '/^:/ { if ($1 ~ /^:(100|120)/) print $3; if ($2 ~ /^(100|120)/) print $4 }'; }
+# asked for is in the series or the base's history, which the remote has; a gitlink never is.
+# git_promisor, git_raw_blobs and git_fetch_blobs: fork-git-retry.sh.
+promisor_remote() { promisor="$(git_promisor)"; } # sets promisor; fails in a full clone, which has every blob
 fetch_blobs() { # fetch_blobs WHO_READS OUTCOME: fetches the blobs $logs/prefetch.read names that are not here yet
-  awk '$0 !~ /^0+$/' "$logs/prefetch.read" | sort -u > "$logs/prefetch.wanted"
-  # Objects already here (listing them never fetches); only the rest is asked for.
-  git cat-file --batch-all-objects --batch-check='%(objectname)' | sort -u > "$logs/prefetch.here"
-  comm -23 "$logs/prefetch.wanted" "$logs/prefetch.here" > "$logs/prefetch.ids"
-  [[ -s "$logs/prefetch.ids" ]] || return 0
-  GIT_RETRY_STDIN="$logs/prefetch.ids" git_retry -c fetch.negotiationAlgorithm=noop fetch --quiet "$promisor" --no-tags \
-    --no-write-fetch-head --recurse-submodules=no --filter=blob:none --stdin > "$logs/prefetch.log" 2>&1 \
+  git_fetch_blobs "$logs/prefetch.read" "$logs/prefetch.ids" > "$logs/prefetch.log" 2>&1 \
     || fail "Could not fetch the $(wc -l < "$logs/prefetch.ids") files $1 from $promisor (this checkout has no file contents of its own):" \
       "$(quoted "$(tail -n 20 "$logs/prefetch.log")")" "" "$2"
 }
@@ -289,8 +275,8 @@ take_prepared() {
   missing_commits
   if [[ -s "$logs/missing" ]] && promisor_remote; then
     {
-      git log --raw --no-renames --no-abbrev --format= "$(sed -n 1p "$logs/missing")^..$main_head" | raw_blobs
-      git diff-tree -r --no-renames "$main_head" "$prepared" | raw_blobs
+      git log --raw --no-renames --no-abbrev --format= "$(sed -n 1p "$logs/missing")^..$main_head" | git_raw_blobs
+      git diff-tree -r --no-renames "$main_head" "$prepared" | git_raw_blobs
     } > "$logs/prefetch.read"
     fetch_blobs "bringing $SERIES_REF up to date reads" "Nothing was moved."
   fi
@@ -875,8 +861,8 @@ before="$(git log --format=%s "$base..HEAD")"
 if promisor_remote; then
   {
     git rev-list --objects --missing=print "$base..HEAD" | sed -n 's/^?//p'
-    git log --raw --no-renames --no-abbrev --format= "$base..HEAD" | raw_blobs
-    git diff-tree -r --no-renames "$base" "$target" | raw_blobs
+    git log --raw --no-renames --no-abbrev --format= "$base..HEAD" | git_raw_blobs
+    git diff-tree -r --no-renames "$base" "$target" | git_raw_blobs
   } > "$logs/prefetch.read"
   fetch_blobs "the rebase from $base_tag onto $target_tag reads" "Nothing was rebased; the series was left as it is."
 fi
