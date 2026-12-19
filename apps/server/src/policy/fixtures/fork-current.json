@@ -149,6 +149,10 @@
       },
       "locked": true
     },
+    "removedBuiltInProviderInstances": {
+      "value": ["codex"],
+      "locked": true
+    },
     "reviewRules": {
       "value": {
         "preset": "recommended"
