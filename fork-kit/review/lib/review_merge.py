@@ -170,7 +170,7 @@ def judge_at(repo, number, branch, tip, settings, required_text, work, remote, g
         head_check.report(good, why, rows, str(number), {}, out)
         if not good:
             return False, why + hint, sha, None
-        cfg = head_check.base_config(checkout, config_path, [])
+        cfg = head_check.tip_config(checkout, config_path, tip, [])   # bare: the tip decide judged by
         if cfg is None:   # decide read it a moment ago: unknown never merges
             return False, f'the config {config_path} at the base tip cannot be read again', sha, None
         return True, why, sha, cfg

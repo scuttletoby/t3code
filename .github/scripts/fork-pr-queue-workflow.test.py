@@ -75,10 +75,11 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 GOOD_JOB = '{"status": "success", "workflow_repository": "owner/toolkit", "workflow_sha": "%s"}' % SHA
 
 
-def refusal(event="push", config=".github/pr-queue.json", job_context=GOOD_JOB):
+def refusal(event="push", config=".github/pr-queue.json", job_context=GOOD_JOB, ref="refs/heads/main",
+            default="main"):
     with tempfile.NamedTemporaryFile("r", prefix="fork-pr-queue-out-") as out:
         r = bash(first.get("run", "exit 0"), {"EVENT": event, "CONFIG": config, "JOB_CONTEXT": job_context,
-                                              "GITHUB_OUTPUT": out.name})
+                                              "REF": ref, "DEFAULT_BRANCH": default, "GITHUB_OUTPUT": out.name})
         return r, out.read()
 
 
@@ -90,6 +91,16 @@ for event in ("pull_request", "pull_request_target", "issue_comment", "workflow_
     r, out = refusal(event)
     check(f"refusal: a {event or 'unnamed'} event fails and writes no output",
           r.returncode == 1 and out == "" and "refused on a" in r.stdout, f"{r.returncode} {r.stdout}")
+# The queue reads its config from the caller's checkout of the run's ref: only the default branch's is the config the
+# head check reads, so a run on another branch would judge (and re-run head checks) by that branch's config.
+for event, ref, default in (("workflow_dispatch", "refs/heads/feature", "main"), ("push", "refs/heads/feature", "main"),
+                            ("workflow_dispatch", "refs/tags/v1", "main"), ("workflow_dispatch", "refs/heads/main", "")):
+    r, out = refusal(event, ref=ref, default=default)
+    check(f"refusal: a {event} run on {ref} (default branch {default or 'unknown'}) fails and writes no output",
+          r.returncode == 1 and out == "" and "runs only on the default branch" in r.stdout, f"{r.returncode} {r.stdout}")
+r, out = refusal("schedule", ref="", default="")
+check("refusal: a schedule run (always the default branch; its event names no repository) goes on",
+      r.returncode == 0, f"{r.returncode} {r.stdout}")
 for label, ctx in (("an empty job context", ""), ("no workflow_sha (an old runner)", '{"status": "success"}'),
                    ("a sha that is a branch name", GOOD_JOB.replace(SHA, "main")),
                    ("a repository that is no owner/name", GOOD_JOB.replace("owner/toolkit", "owner/toolkit/x")),
