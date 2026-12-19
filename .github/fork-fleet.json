@@ -46,6 +46,31 @@
       "job_memory_mb": 6656
     }
   ],
+  "release": {
+    "_doc": [
+      "The release's own jobs on the owner's Mac (fork-fleet.md, The release pool): fork-release.yml's macOS build and its signature check.",
+      "Only a manual run of `workflow` on a trusted branch by a trusted actor goes there (route-release, the dispatcher and the gate check it); the upstream sync's release (a workflow_call from fork-follow.yml) never does.",
+      "`variable`: auto (unset too) or github. route-release sends the jobs to the pool only when its dispatcher reported a free slot within beacon_fresh_seconds (the Mac is awake, on AC power, with memory and disk to spare).",
+      "stuck_seconds: a release job that waits this long for the Mac's runner cancels the run (watch --release); fork-fleet.yml's rescue then re-runs its failed jobs GitHub-hosted. show_up_seconds: how long the watch waits for the check job, which GitHub lists only once the build has ended."
+    ],
+    "workflow": ".github/workflows/fork-release.yml",
+    "variable": "FORK_RELEASE_RUNNERS",
+    "stuck_seconds": 180,
+    "show_up_seconds": 3600,
+    "pool": {
+      "_doc": "The owner's Mac, a desk pool: its desk agent (a LaunchAgent in the owner's login session; the launch check opens the app, so it needs the GUI session) dials out to the always-on host, whose dispatcher for this pool (dispatch --pool mac) starts one-job runners on the Mac through that link. One slot: the build and then its check.",
+      "name": "mac",
+      "label": "fleet-mac-t3code",
+      "slots": 1,
+      "beacon": "FLEET_BEACON_MAC",
+      "launch": ["python3", "-I", "/opt/fork-fleet/fork-fleet-desk.py", "launch", "mac"],
+      "waits": false
+    },
+    "jobs": [
+      { "job": "mac_build", "memory_mb": 4096 },
+      { "job": "mac_verify", "memory_mb": 1024 }
+    ]
+  },
   "beacon_fresh_seconds": 180,
   "stuck_seconds": 600,
   "fleet_stuck_seconds": 7200,

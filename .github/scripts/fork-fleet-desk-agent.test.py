@@ -431,6 +431,21 @@ class Desk(unittest.TestCase):
             self.assertEqual(A.boottime(), 5000.0)
             self.assertEqual(A.slept_for(), 4990.0)
 
+    def test_on_macos_time_counts_a_sleep_and_the_kit_is_the_users_own(self):
+        with mock.patch.object(sys, 'platform', 'darwin'):
+            mac = load('fork_fleet_desk_agent_mac', 'fork-fleet-desk-agent.py')
+        mine = os.path.join(os.path.expanduser('~' + __import__('pwd').getpwuid(os.geteuid()).pw_name), '.fork-fleet')
+        self.assertEqual((mac.CONF, mac.DEFAULTS['RUN_DIR']), (f'{mine}/desk.conf', f'{mine}/run'))
+        # the launcher beside WALLS is WALLS itself: its `check` is the walls check before each start
+        self.assertEqual(mac.DEFAULTS['WALLS'], f'{mine}/kit/{mac.KIT_LAUNCHER}')
+        self.assertEqual(mac.launch_argv({'LAUNCH': '/k/l.py'}, 'fits', ['4096']),
+                         [mac.PYTHON, '-I', '/k/l.py', 'fits', '4096'])
+        self.assertEqual(A.launch_argv({'LAUNCH': '/k/l.sh'}, 'fits', ['4096']), ['/k/l.sh', 'fits', '4096'])
+        clocks = {time.CLOCK_MONOTONIC: 5000.0}   # macOS: CLOCK_MONOTONIC counts a sleep, time.monotonic does not
+        with mock.patch.object(mac.time, 'clock_gettime', lambda c: clocks.get(c, -1.0)), \
+                mock.patch.object(mac.time, 'monotonic', lambda: 10.0):
+            self.assertEqual(mac.slept_for(), 4990.0)
+
     # ------------------------------------------------------------ the loop, the settings, the unit
 
     def test_backoff_doubles_with_jitter_to_max_and_a_short_link_is_no_reset(self):
@@ -546,6 +561,94 @@ class Desk(unittest.TestCase):
         self.assertNotIn('EnvironmentFile', s)
         self.assertEqual((s['MemoryMax'], s['MemorySwapMax']), ('512M', '0'))
         self.assertEqual(A.DEFAULTS['WALLS'], '/opt/fork-fleet/fork-fleet-walls.py')
+
+
+class MacLauncher(unittest.TestCase):
+    """fork-fleet-launch-mac.py, the release pool's launcher on the owner's Mac (its own walls)."""
+
+    def setUp(self):
+        self.L = load('fork_fleet_launch_mac', 'fork-fleet-launch-mac.py')
+        self.tmp = tempfile.mkdtemp(dir='/dev/shm' if os.path.isdir('/dev/shm') else None)
+        self.runs, self.template = os.path.join(self.tmp, 'runs'), os.path.join(self.tmp, 'template')
+        os.makedirs(os.path.join(self.template, 'bin'))
+        with open(os.path.join(self.template, 'run.sh'), 'w') as f:   # a runner that waits for its job
+            f.write('#!/bin/sh\nsleep 300\n')
+        os.chmod(os.path.join(self.template, 'run.sh'), 0o755)
+        with open(os.path.join(self.template, '.fork-fleet-version'), 'w') as f:
+            f.write('2.330.0\n')
+        self.L.CAFFEINATE = []   # no caffeinate off macOS: run.sh leads its own session
+
+    def tearDown(self):
+        for n in self.L.names(self.runs):
+            self.L.stop(n, self.runs, wait=1)
+        subprocess.run(['rm', '-rf', '--', self.tmp], check=True)
+
+    def test_it_takes_every_verb_the_link_sends_and_nothing_else(self):
+        # the link's verbs, plus its own walls check and refresh, which the link never sends
+        self.assertEqual(self.L.VERBS, set(wire.VERBS) | {'check', 'refresh'})
+        self.assertIn('refresh', wire.LOCAL_ONLY)
+        with mock.patch.object(sys, 'stderr', io.StringIO()):
+            self.assertEqual(self.L.main(['lane-start', 'x-1']), 2)
+            self.assertEqual(self.L.main(['start', '../x-1']), 2)
+
+    def test_a_runner_starts_in_its_own_copy_and_stop_ends_it(self):
+        name = 'fleet-mac-t3code-11'
+        self.L.start(name, START_IN, self.runs, self.template, os.path.join(self.tmp, 'lock'))
+        self.assertEqual(self.L.active(self.runs), [name])
+        with open(f'/proc/{self.L.pid_of(name, self.runs)}/environ', 'rb') as f:
+            env = dict(x.split('=', 1) for x in f.read().decode().split('\0') if x)
+        copy = os.path.join(self.runs, name)
+        self.assertEqual((env['HOME'], env['TMPDIR'], env['FORK_FLEET_RUN']), (f'{copy}/home', f'{copy}/tmp', '7'))
+        self.assertEqual(env['ACTIONS_RUNNER_HOOK_JOB_STARTED'], self.L.HOOK)
+        with self.assertRaises(FileExistsError):   # a name is made once
+            self.L.start(name, START_IN, self.runs, self.template, os.path.join(self.tmp, 'lock'))
+        with self.assertRaises(self.L.Refused):
+            self.L.start('fleet-mac-t3code-12', START_IN + 'HOME=/x\n', self.runs, self.template,
+                         os.path.join(self.tmp, 'lock'))
+        self.L.stop(name, self.runs, wait=1)
+        self.assertEqual((self.L.active(self.runs), os.path.exists(copy)), ([], False))
+
+    def test_prune_removes_the_copy_of_a_runner_that_ended(self):
+        dead = os.path.join(self.runs, 'fleet-mac-t3code-13')
+        os.makedirs(dead)
+        with open(os.path.join(dead, 'pid'), 'w') as f:
+            f.write('999999\n')   # no such process, or not ours
+        self.L.prune(self.runs)
+        self.assertFalse(os.path.exists(dead))
+
+    def test_fits_only_on_ac_power_with_memory_to_spare(self):
+        vm = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: {}.\nPages inactive: 0.\n'
+
+        def fake(batt, pages):
+            def run(argv, **kw):
+                out = batt if argv[0].endswith('pmset') else vm.format(pages)
+                return subprocess.CompletedProcess(argv, 0, out, '')
+            return run
+        ac, batt = "Now drawing from 'AC Power'\n", "Now drawing from 'Battery Power'\n"
+        enough = (4096 + self.L.RESERVE_MB) * 64   # 64 pages of 16 KB a MB
+        with mock.patch.object(self.L, 'DISK_GB', 0):
+            self.assertIsNone(self.L.fits(4096, self.tmp, fake(ac, enough)))
+            self.assertEqual(self.L.fits(4096, self.tmp, fake(batt, enough)), 'on battery')
+            self.assertIn('to spare', self.L.fits(4096, self.tmp, fake(ac, enough - 64)))
+
+    def test_refresh_takes_only_the_release_whose_sha256_agrees(self):
+        sha = 'a' * 64
+        rec = {'tag_name': 'v2.331.0', 'body': f'<!-- BEGIN SHA osx-arm64 -->{sha}<!-- END SHA osx-arm64 -->',
+               'assets': [{'name': 'actions-runner-osx-arm64-2.331.0.tar.gz', 'digest': f'sha256:{sha}'}]}
+        self.assertEqual(self.L.release_of(rec)[:2], ('2.331.0', sha))
+        for broken in ({'digest': 'sha256:' + 'b' * 64}, {'digest': None, 'name': 'x'}):
+            with self.subTest(broken):
+                with self.assertRaises(self.L.Refused):
+                    self.L.release_of(dict(rec, body='' if 'name' in broken else rec['body'],
+                                           assets=[dict(rec['assets'][0], **broken)]))
+        with self.assertRaises(self.L.Refused):   # a download that is not the release's
+            self.L.refresh(self.tmp, self.template, os.path.join(self.tmp, 'lock'),
+                           fetch=lambda url: json.dumps(rec).encode() if 'api.github' in url else b'other')
+        self.assertEqual(self.L.template_version(self.template), (2, 330, 0))   # the template stays
+
+    def test_the_kit_check_refuses_off_macos(self):
+        with self.assertRaises(self.L.Refused):
+            self.L.check(HERE, self.template)
 
 
 if __name__ == '__main__':

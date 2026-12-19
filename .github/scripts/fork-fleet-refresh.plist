@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Fork only: the release pool's hourly runner template refresh on the owner's Mac (.github/fork-fleet.md,
+     "The release pool"). Copy to ~/Library/LaunchAgents/; launchd sets HOME. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>fork-fleet.refresh</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec /usr/bin/python3 -I "$HOME/.fork-fleet/kit/fork-fleet-launch-mac.py" refresh</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/fork-fleet-refresh.log</string>
+</dict>
+</plist>

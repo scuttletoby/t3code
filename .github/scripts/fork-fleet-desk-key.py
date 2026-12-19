@@ -71,9 +71,10 @@ class Refused(Exception):
 
 
 def desk_pools(cfg):
-    """Names of the pools whose launch command runs the desk program's `launch` for that pool."""
+    """Names of the pools (fork-tests' and the release pool) whose launch command runs the desk program's `launch` for
+    that pool."""
     out = []
-    for p in cfg['pools']:
+    for p in ff.launched(cfg):
         cmd = p.get('launch') or []
         if any(os.path.basename(x) == os.path.basename(DESK) and cmd[i + 1:i + 3] == ['launch', p['name']]
                for i, x in enumerate(cmd)):
