@@ -796,7 +796,7 @@ class Heavy(unittest.TestCase):
                     f'n, end = {{s: 0 for s in sigs}}, time.monotonic() + {seconds}\n'
                     'while (left := end - time.monotonic()) > 0:\n'
                     '    info = signal.sigtimedwait(sigs, left)\n'
-                    '    if info:\n'
+                    '    if info is not None and info.si_signo in n:   # a stop past the deadline: garbage (skyrpg #2647)\n'
                     '        n[info.si_signo] += 1\n'
                     'print(f"int={n[signal.SIGINT]} usr1={n[signal.SIGUSR1]}", flush=True)\n')
         os.chmod(path, 0o755)

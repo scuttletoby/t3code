@@ -107,6 +107,8 @@ import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 
 # fork-kit/common/machine_file.py: in the version folder once installed, next to the kit in the repository
 machine_file = kit_load.load('fork_kit_machine_file', 'common/machine_file.py', __file__)
+# heavy's one wait for blocked signals (lib/heavy_signals.py: CPython 3.12 sigtimedwait can return garbage)
+wait_signal = kit_load.load('heavy_signals', 'lib/heavy_signals.py', __file__).wait_signal
 
 
 def _at_least(low, high=None):
@@ -436,16 +438,16 @@ class Queue:
             (self.sleep or time.sleep)(seconds)
             return
         if self.sleep is None:
-            info = signal.sigtimedwait(self.sigs, seconds)
+            info = wait_signal(self.sigs, seconds)
         else:                       # tests: a fake clock, then a look at what is pending
             self.sleep(seconds)
-            info = signal.sigtimedwait(self.sigs, 0)
+            info = wait_signal(self.sigs, 0)
         if info is not None:
             raise Stopped(info.si_signo)
 
     def stop_pending(self):
         if self.sigs:
-            info = signal.sigtimedwait(self.sigs, 0)
+            info = wait_signal(self.sigs, 0)
             if info is not None:
                 raise Stopped(info.si_signo)
 
@@ -1047,10 +1049,10 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
             stuck.check(waited, f'waiting for capacity for {_dur(waited)}, not free yet: {why}')
             seconds = max(0.0, min(poll_s, limit - waited + 0.01))
             if sleep is None:
-                info = signal.sigtimedwait(sigs, seconds) if sigs else time.sleep(seconds)
+                info = wait_signal(sigs, seconds) if sigs else time.sleep(seconds)
             else:                       # tests: a fake clock, then a look at what is pending
                 sleep(seconds)
-                info = signal.sigtimedwait(sigs, 0) if sigs else None
+                info = wait_signal(sigs, 0) if sigs else None
             if info is not None:
                 raise Stopped(info.si_signo)
     finally:
@@ -1062,7 +1064,7 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
 def stopped_already():
     """Raise Stopped for an INT/TERM/HUP that is pending (blocked, as enter(keep_blocked=True) leaves them)."""
     sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
-    info = signal.sigtimedwait(sigs, 0) if sigs else None
+    info = wait_signal(sigs, 0) if sigs else None
     if info is not None:
         raise Stopped(info.si_signo)
 
