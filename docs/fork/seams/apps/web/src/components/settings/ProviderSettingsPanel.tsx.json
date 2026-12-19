@@ -1,11 +1,7 @@
 {
   "why": "The fork's lines in upstream's provider settings. Since the v0.1.18 catch-up the fork adds no line here for #2253's shared sign-in warning: each Codex card shows it from fork/CodexSharedSignInNotice.tsx. Upstream's provider settings also always show a default row for Codex and Claude. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists built-in defaults the owner removed; the import and one condition leave a listed id's row out. An empty list, the default, leaves upstream's behaviour.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "isRemovedBuiltInProviderInstance,",
-      "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork"
-    ]
-  }
+  "added": [
+    "isRemovedBuiltInProviderInstance,",
+    "!isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork"
+  ]
 }

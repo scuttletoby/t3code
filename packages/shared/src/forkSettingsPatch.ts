@@ -22,6 +22,7 @@ import {
   isReviewRulesRepo,
   isPlaytestProgramFullyQualified,
   placementFactsCommandSaveRefusal,
+  removedProviderInstanceSaveProblem,
 } from "@t3tools/contracts";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
@@ -498,6 +499,8 @@ export function forkSettingsWriteProblem(
     settingsIntervalProblem(current, next),
     maxEntriesProblem(current, next),
     mcpProfileInUseProblem(current, next),
+    // Only an add by id gets here: a patch drops a removed instance's entry (fork/serverSettingsPatch.ts).
+    removedProviderInstanceSaveProblem(next),
     mcpProfileRefProblem(next, "mcpProfile", next.mcpProfile, current.mcpProfile, false),
     mcpProfileRefProblem(
       next,

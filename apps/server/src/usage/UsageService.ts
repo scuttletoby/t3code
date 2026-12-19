@@ -6,6 +6,7 @@ import {
   type ProviderInstanceConfig,
 } from "@t3tools/contracts/providerInstance";
 import {
+  isRemovedBuiltInProviderInstance,
   providerInstanceConfigEnabledFlag,
   resolveProviderInstanceEnabled,
   type ServerSettings as ServerSettingsValue,
@@ -810,6 +811,7 @@ export const make = Effect.gen(function* () {
     const defaultId = defaultInstanceIdForDriver(driver.driverKind);
     if (
       driver.metadata.hasDefaultInstance !== false &&
+      !isRemovedBuiltInProviderInstance(settings, defaultId) && // Fork
       !Object.hasOwn(settings.providerInstances, defaultId)
     ) {
       entries.push([defaultId, { driver: driver.driverKind }]);
