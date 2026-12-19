@@ -658,7 +658,10 @@ function prCodeProblems(workflow) {
     `checks out ${checkouts.join(", ")}`,
   );
   const range = /^ {6}- name: [^\n]*\n {8}id: range\n(?: {8}(?!run:).*\n)*/m.exec(code)?.[0] ?? "";
-  expect(/^ {10}HEAD_SHA: \$\{\{ github\.sha \}\}$/m.test(range), "the range step's HEAD_SHA is not github.sha");
+  expect(
+    /^ {10}HEAD_SHA: \$\{\{ github\.sha \}\}$/m.test(range),
+    "the range step's HEAD_SHA is not github.sha",
+  );
   const allowed = {
     DEFAULT_SHA: ["${{ github.sha }}"],
     HEAD_SHA: ["${{ github.sha }}", "${{ steps.range.outputs.head }}"],

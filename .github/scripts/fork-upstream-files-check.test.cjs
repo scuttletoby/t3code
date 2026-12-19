@@ -215,7 +215,10 @@ test("a workflow that drops, skips or mis-feeds the check fails the contract", (
       daily,
     ],
     "runs on the owner's pull requests": [
-      workflow.replace(/ && \(github\.event_name != 'pull_request_target' \|\| .*\)\)\) \}\}$/m, " }}"),
+      workflow.replace(
+        / && \(github\.event_name != 'pull_request_target' \|\| .*\)\)\) \}\}$/m,
+        " }}",
+      ),
       daily,
     ],
     "not callable": [workflow.replace(/^ {2}workflow_call:\n/m, ""), daily],
