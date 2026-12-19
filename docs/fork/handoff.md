@@ -352,7 +352,8 @@ At the size backstop, a thread that is not quiet waits: the service reads it aga
 thread changes, and hands off as soon as it is quiet (unless a newer run finished meanwhile). A
 child's result on its way does not hold a size handoff: it arrives in the same thread. In the
 idle window it does not wait: the next turn end starts over. Background work holds a size handoff only
-for a time [past the hard line](#past-the-hard-line).
+for a time (see [Past the hard line](#past-the-hard-line) for the limits), and while it waits the
+agent cannot start more.
 
 The service decides from what it read, but something else can land before the handoff does. So it
 checks twice more around the send:
@@ -455,17 +456,22 @@ file, and so does a `Read` of a file up to 16 KB. They are meant for the agent's
 not check that. If T3 cannot read the thread for this check, it refuses only where its last read of
 the same session said the turn end hands off.
 
-Background work of the session (its own agents, commands and monitors) ends with the session, so the
-handoff waits for it there too, but not forever, because the turn was cut short and nothing else
-moves the thread on:
+Background work of the session (its own agents, commands and monitors) ends with the session, so a
+size handoff waits for it, from the size backstop on, but not forever: an orchestrator that hands all
+its work to background agents always has some, and a wait without end let Claude compact the thread
+before any handoff:
 
 - An agent, or a command the agent said it waits for, gets 30 minutes. Any other command or monitor
   gets 10, as it is often a dev server. The time counts for each task from when the handoff first
   waited for it, and a later turn does not restart it.
 - Then T3 ends the old session with the work that is left and sends the handoff, which names that
   work. A provider whose one process serves several threads keeps its process.
-- Below the hard line the handoff waits for as long as the work runs. With no known compact point, or
-  a margin of 0, there is no line and the time limits apply from the size backstop on.
+- While the handoff waits for background work, from the size backstop on, a call that starts more
+  is refused: an `Agent` (unless `run_in_background` is false), `SendMessage`, `Monitor`, `Workflow`,
+  and a `Bash` or `PowerShell` command with `run_in_background`. The refusal says to start new work
+  as a T3 child (`delegate_task`, `t3_thread_launch`), which runs on across the handoff. Other calls
+  get the wrap-up note below the hard line.
+- A Claude sub-agent compacting its own context is not reported as the thread compacting.
 
 When the orchestrator refuses a send (the session can have work T3 has no row for, such as a wakeup
 it set itself), the service tries again each minute. After 30 minutes a size handoff ends that work
