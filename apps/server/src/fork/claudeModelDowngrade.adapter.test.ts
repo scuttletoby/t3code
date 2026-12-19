@@ -191,9 +191,15 @@ const runTurns = (
       runtimePolicy: POLICY,
     });
     const terminals = yield* Queue.unbounded<Terminal>();
+    // Model switches the adapter reports for the thread (upstream follows a refusal fallback).
+    const modelSwitches: Array<unknown> = [];
     yield* runtime.events.pipe(
-      Stream.filter((event): event is Terminal => event.type === "turn.terminal"),
-      Stream.runForEach((event) => Queue.offer(terminals, event)),
+      Stream.runForEach((event) => {
+        if (event.type === "thread_model_selection.updated") {
+          modelSwitches.push(event.modelChange ?? event.changes);
+        }
+        return event.type === "turn.terminal" ? Queue.offer(terminals, event) : Effect.void;
+      }),
       Effect.forkScoped,
     );
     const settled: Array<Terminal> = [];
@@ -214,7 +220,7 @@ const runTurns = (
       yield* Queue.offer(processes.at(-1)!, result());
       settled.push(yield* Queue.take(terminals));
     }
-    return { settled, processes: processes.length, closes, setModels };
+    return { settled, processes: processes.length, closes, setModels, modelSwitches };
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -258,6 +264,8 @@ describe("Claude model downgrade refusal", () => {
       assert.include(failure?.message, "claude-sonnet-4-6");
       assert.include(failure?.message, "claude-opus-4-8");
       assert.include(failure?.message, "cyber");
+      // The thread keeps its model: nothing moves it to the fallback.
+      assert.deepEqual(run.modelSwitches, []);
       // Resumable: the same process takes the requested model again and the turn completes.
       assert.equal(run.processes, 1);
       assert.deepEqual(run.setModels, ["claude-sonnet-4-6"]);

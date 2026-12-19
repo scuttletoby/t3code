@@ -161,6 +161,10 @@
       "lines": 5,
       "gone": 5
     },
+    "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.test.ts": {
+      "lines": 1,
+      "gone": 1
+    },
     "apps/server/src/orchestration-v2/EffectWorker.ts": {
       "lines": 1,
       "gone": 0
