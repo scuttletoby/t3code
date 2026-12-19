@@ -1000,7 +1000,11 @@ re-run reads the same config the queue read, so its note then matches and nothin
 re-runs it again. Only a newer config on the default branch (a new key) can ask
 again, once. The record is checked before the Actions API is read, and a
 finished job's note is kept in `STATE.notes`, so a pull request told once costs
-no more reads on each run after. "Once" is per state file: a project that runs
+no more reads on each run after. A finished job found without its note is kept
+so only when a later run finds none either (GitHub may show a job completed
+before its annotations), and a `STATE.notes` of the queue's user that does not
+parse is started again; one that is not the queue's own (a link, another user's,
+writable by others) is not used, and every note is read from GitHub. "Once" is per state file: a project that runs
 the queue with two `--state-file` paths gets up to one re-run per state file
 (still bounded); the reusable workflow refuses a run on any branch but the
 default one, whose config is the one the check reads. Each run that lists every

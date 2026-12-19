@@ -47,7 +47,8 @@ only red required check, is a plain Actions job (no `head_check_app`), and its n
 config the queue read. The key goes into `STATE.reruns` before the request, so no later run asks again; a check that
 cannot be re-run (asked before, record unreadable, refused) is told on the pull request ("was judged under an older
 config") with the way out. Green pull requests and other reds are not touched. The record is checked before the
-Actions API is read, a finished job's note is kept in `STATE.notes` (read once), and both files drop what no open pull
+Actions API is read, a finished job's note is kept in `STATE.notes` (read once; a job without one is kept so only
+when a later run finds none either), and both files drop what no open pull
 request names any more. "Once" is per state file. The reusable workflow `fork-pr-queue.yml` now refuses a run on any
 ref but the default branch (a dispatch or push on another branch read that branch's config).
 

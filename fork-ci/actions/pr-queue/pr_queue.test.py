@@ -2395,9 +2395,49 @@ class StuckUpToDate(unittest.TestCase):
             kept = json.load(f) + ['other/repo#head-check ' + 'ab' * 20 + ' config ' + self.NEW_CFG, f'{REPO}#77']
         Q.write_text(self.q.state + Q.RERUNS, json.dumps(kept))
         self.H1 = 'a1' * 20
+
+        def records():
+            with open(self.q.state + Q.RERUNS) as f, open(self.q.state + Q.NOTES) as g:
+                return json.load(f), json.load(g)
+        # Not while the list may miss an open PR (list_limit of them listed), nor in a dry run: nothing changes.
+        before = records()
+        for cfg, dry in ((dataclasses.replace(self.q.cfg, list_limit=2), False), (self.q.cfg, True)):
+            self.q.cfg = cfg
+            self.sweep(self.checks(), dry=dry)
+            self.assertEqual(records(), before)
+        self.q.cfg = dataclasses.replace(self.q.cfg, list_limit=CFG.list_limit)
         self.sweep(self.checks())
-        with open(self.q.state + Q.RERUNS) as f, open(self.q.state + Q.NOTES) as g:
-            self.assertEqual((json.load(f), json.load(g)), (sorted(kept[2:]), {}))
+        self.assertEqual(records(), (sorted(kept[2:]), {}))
+
+    def test_a_finished_job_is_without_its_note_for_good_only_when_a_later_run_finds_none_too(self):
+        # GitHub may show a job completed before its annotations: one run that finds none (however often it looks)
+        # never keeps that for good, so the note found by a later run still counts.
+        for _ in range(2):
+            code, out = self.head_red(note=None)
+            self.assertEqual((self.annotated, self.reruns), (['8801'], []), out)
+        self.q = make_queue(self.d)   # the next run
+        code, out = self.head_red()
+        self.assertEqual((self.annotated, self.reruns), (['8801'], self.RERUN_8801), out)
+        # A job a later run finds without its note too is kept without one: never read again.
+        for queue, reads in ((self.q, ['8805']), (make_queue(self.d), ['8805']), (make_queue(self.d), [])):
+            self.q = queue
+            code, out = self.head_red(note=None, job=8805)
+            self.assertEqual((self.annotated, self.reruns), (reads, []), out)
+        # The queue's own cache that does not parse starts again, written over; a file that is not the queue's
+        # own (writable by others here) is neither used nor written.
+        for mode, kept in ((0o600, False), (0o666, True)):
+            with self.subTest(mode=oct(mode)):
+                self.q = make_queue(self.d)
+                with open(self.q.state + Q.NOTES, 'w') as f:
+                    f.write('{"half": ')
+                os.chmod(self.q.state + Q.NOTES, mode)
+                code, out = self.head_red(note=self.NEW_CFG, job=8804)
+                self.assertEqual(self.annotated, ['8804'], out)
+                with open(self.q.state + Q.NOTES) as f:
+                    text = f.read()
+                self.assertEqual(text == '{"half": ', kept, text)
+                if not kept:
+                    self.assertEqual(json.loads(text), {f'{REPO.lower()} job 8804 {Q.CONFIG_NOTE}': self.NEW_CFG})
 
     def test_a_head_check_red_is_re_run_only_when_all_of_it_is_known(self):
         # Green, another red, no note (a head check from before CONFIG_NOTE: its re-run runs that release again), a
@@ -2424,6 +2464,7 @@ class StuckUpToDate(unittest.TestCase):
                 self.assertFalse(os.path.exists(self.q.state + Q.RERUNS), out)
                 if name == 'dry':
                     self.assertIn('a real run re-runs job 8801 once', out)
+                    self.assertFalse(os.path.exists(self.q.state + Q.NOTES), out)
         # A record that cannot be read, or a request GitHub refuses: nothing more is asked, and the PR is told.
         os.makedirs(os.path.dirname(self.q.state), exist_ok=True)
         with open(self.q.state + Q.RERUNS, 'w') as f:

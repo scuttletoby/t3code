@@ -174,10 +174,12 @@ RERUNS = '.reruns'
 # A config_rerun key: the repository, the head, the default branch's config blob. prune_records drops one whose head
 # is no open pull request's head any more.
 CONFIG_KEY = re.compile(r'(.+)#head-check ([0-9a-f]{40}) config [0-9a-f]{40}')
-# Beside STATE: the note (job_note) of each finished job the queue read, {"repository job <id> <title>": sha or ""},
-# so a finished job's annotations, which never change, are read once. Only a cache: one that cannot be read is not
-# used (every note is read from GitHub), and prune_records drops the jobs no open pull request's checks name.
-NOTES = '.notes'
+# Beside STATE: the note (job_note) of each finished job the queue read, {"repository job <id> <title>": sha, "" or
+# NOT_YET}, so a finished job's annotations, which never change, are read once. A job found without its note is
+# NOT_YET first and "" only when a later run finds it without one too: GitHub may show a job completed before its
+# annotations. Only a cache: one of this user that does not parse is started again ({}), anyone else's is not used
+# (every note is read from GitHub), and prune_records drops the jobs no open pull request's checks name.
+NOTES, NOT_YET = '.notes', '?'
 # A paged list (read_pages) longer than this many pages of 100 is not read: what it holds is then not known.
 MAX_PAGES = 10
 # CACHE + this: the merge check's own repository (Queue.holds_checked), made new for each check and deleted after it.
@@ -1117,6 +1119,7 @@ class Queue:
         self.later, self.fetch_error, self.fsck_said = None, '', ''   # check_later, fetch, objects_problem
         self.rebuilt = False   # this run downloaded the cache from scratch (fetch_again): never a second time
         self.dry = True   # run() sets it: only a real run writes the NOTES cache
+        self.not_yet = set()   # the NOTES keys this process made NOT_YET: only a later run's empty read makes them ""
         self.unknown = 'the queue could not fetch from GitHub'   # why fetch_checked knows nothing (PR comment words)
         self.review = lens.Review(cfg.bot_logins, cfg.override_prefix, cfg.override_association,
                                   cfg.lens_author_associations)
@@ -2141,9 +2144,9 @@ class Queue:
         key = f'{self.repo.lower()} job {m[1]} {title}'
         cache = self.notes()
         done = (c.get('status') or '').upper() == 'COMPLETED' and bool(c.get('conclusion'))   # its notes are final
-        if done and cache is not None and key in cache:
+        if done and cache is not None and cache.get(key, NOT_YET) != NOT_YET:
             if not cache[key]:
-                print(f'{name}: job {m[1]} names no single {what} (read before)')
+                print(f'{name}: job {m[1]} names no single {what} (read twice before)')
             return cache[key] or None
         r = self.gh('api', f'repos/{self.repo}/check-runs/{m[1]}/annotations?per_page=100')
         try:
@@ -2158,7 +2161,12 @@ class Queue:
         found = {x for x in found if SHA.fullmatch(x)}
         note = found.pop() if len(found) == 1 else ''
         if done and cache is not None and not self.dry:
-            self.write_notes({**cache, key: note})
+            if not note and (cache.get(key) != NOT_YET or key in self.not_yet):   # first seen empty, or by this run
+                note = NOT_YET
+                self.not_yet.add(key)
+            if cache.get(key) != note:
+                self.write_notes({**cache, key: note})
+            note = '' if note == NOT_YET else note
         if not note:
             more = ' (it has 100 or more annotations: the note may be on a later page)' if len(notes) >= 100 else ''
             print(f'{name}: job {m[1]} names {len(found)} {what}s{more}')
@@ -2166,23 +2174,30 @@ class Queue:
         return note
 
     def notes(self):
-        """The NOTES cache ({key: sha or ''}), {} when there is none, None when it is not one the queue wrote: then it
-        is neither used nor written (every note is read from GitHub)."""
+        """The NOTES cache ({key: sha, '' or NOT_YET}), {} when there is none or this user's file does not parse (a
+        real run writes {} over it: only a cache), None when the file is not this user's own (read_own): then it is
+        neither used nor written (every note is read from GitHub)."""
         path = self.state + NOTES
         if not os.path.lexists(path):
             return {}
-        try:
-            got = json.loads(read_own(path) or 'null')
-        except ValueError:
-            got = None
-        if not isinstance(got, dict) or not all(isinstance(k, str) and isinstance(v, str) and (not v or SHA.fullmatch(v))
-                                                for k, v in got.items()):
+        text = read_own(path)
+        if text is None:
             if path not in self.said:
                 self.said.add(path)
-                print(f'::warning::pr-queue: {path} is not a cache the queue wrote: job notes are read from GitHub '
-                      'every run until a person deletes it')
+                print(f'::warning::pr-queue: {path} is not a file the queue wrote (a link, another user\'s, or '
+                      'writable by others): job notes are read from GitHub every run until a person deletes it')
             return None
-        return got
+        try:
+            got = json.loads(text)
+        except ValueError:
+            got = None
+        if isinstance(got, dict) and all(isinstance(k, str) and isinstance(v, str)
+                                         and (v in ('', NOT_YET) or SHA.fullmatch(v)) for k, v in got.items()):
+            return got
+        print(f'::warning::pr-queue: {path} does not parse as the queue\'s cache: it starts again')
+        if not self.dry:
+            self.write_notes({})
+        return {}
 
     def write_notes(self, notes):
         try:
