@@ -108,13 +108,18 @@ class Copies(unittest.TestCase):
                 with self.subTest(label):
                     self.assertEqual(copy, FUNCTION, f"{label}: git_retry differs from fork-git-retry.sh")
         # The shared checkout (19 jobs), the secret scan's step and its script, check_record's lookup, the daily fork
-        # checks' range step, test-select's fetch of a push's before commit.
-        self.assertEqual(n, 24)
+        # checks' range step. A fork-ci action sources the helper instead (test_actions_source_the_helper).
+        self.assertEqual(n, 23)
 
-    def test_the_checkout_action_sources_the_helper(self):
-        text = (ROOT / "fork-ci/actions/checkout/action.yml").read_text()
-        self.assertNotIn("git_retry() {", text)
-        self.assertIn(SOURCES[-1], text)
+    def test_actions_source_the_helper(self):
+        # An action runs from its own repository at the caller's pinned SHA, which holds the helper: a copy there could
+        # only fall behind it (a copy added on a branch older than a helper change merged red, #2251).
+        for path in sorted((ROOT / "fork-ci").rglob("action.y*ml")):
+            text = path.read_text()
+            with self.subTest(str(path.relative_to(ROOT))):
+                self.assertNotIn("git_retry() {", text)
+        for name in ("checkout", "test-select"):
+            self.assertIn(SOURCES[-1], (ROOT / f"fork-ci/actions/{name}/action.yml").read_text())
         release = (ROOT / ".github/fork-ci-release.json").read_text()
         self.assertIn('".github/scripts/fork-git-retry.sh"', release)
 

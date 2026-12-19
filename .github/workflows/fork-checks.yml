@@ -155,7 +155,7 @@ jobs:
               echo "::warning::The repository variable FORK_CHECKS_BASE ($HAND_BASE) is not a commit on main's first-parent line up to $HEAD_SHA (main was rewritten since it was set, it names another branch's commit, or this run checks an older commit): it is not used. Clear the variable if main has moved past it."
             fi
           fi
-          why= prev= base=
+          why='' prev='' base=''
           if ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$caller/runs?branch=$BRANCH&status=completed&per_page=100" \
               --jq '.workflow_runs[] | "\(.id) \(.head_sha)"'); then
             why="Could not list the runs of $caller"

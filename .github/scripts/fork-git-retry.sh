@@ -14,7 +14,8 @@
 # (for `fetch --stdin`; a stdin redirected to the call itself would be used up by the first try).
 #
 # One source: this file. A step that runs before the checkout (the checkout itself) or must not run the checkout's code
-# (the secret scan) holds a copy of the function instead of sourcing it; fork-git-retry.test.py holds every copy to this
+# (the secret scan) holds a copy of the function instead of sourcing it; a fork-ci action sources this file from its own
+# repository (the caller's pinned SHA) and holds no copy; fork-git-retry.test.py holds every copy to this
 # text, checks that every git fetch in the fork's workflows and scripts goes through it, and runs it against a local
 # remote that refuses connections first.
 git_retry() {
