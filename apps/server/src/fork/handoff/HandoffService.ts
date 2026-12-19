@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Cause from "effect/Cause";
+import * as Exit from "effect/Exit";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -75,6 +76,7 @@ import * as HandoffCommand from "./handoffCommand.ts";
 import {
   HANDOFF_IDLE_LEAD_MS,
   type HandoffBlocker,
+  type HandoffDecision,
   type HandoffReason,
   type HandoffSkipReason,
   type HandoffTrigger,
@@ -133,10 +135,12 @@ import {
   threadAvailable,
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
+  isHandoffSend,
   withoutQueued,
 } from "./handoffFacts.ts";
 import { handoffMessageText, threadScheduledTasks } from "./handoffMessage.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
+import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
 import { handoffInstanceBlocked, threadHandoff, threadHandoffSettings } from "./handoffOwner.ts";
 
@@ -308,6 +312,10 @@ export const make = Effect.gen(function* () {
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
+  // A due handoff holds its thread's queue (threadQueueGate.ts); without the gate nothing is held.
+  const queueGate = Option.getOrUndefined(
+    yield* Effect.serviceOption(ThreadQueueGate.ThreadQueueGate),
+  );
   // The account order's paces (handoffAccount.ts); a server without a pacer moves nothing.
   const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   // The size guard's look at a Read's file size (none: such a Read past the hard line is refused).
@@ -348,6 +356,10 @@ export const make = Effect.gen(function* () {
         Option.isSome(idAllocator)
           ? Effect.provideService(provided, IdAllocator.IdAllocatorV2, idAllocator.value)
           : provided,
+      (provided) =>
+        queueGate === undefined
+          ? provided
+          : Effect.provideService(provided, ThreadQueueGate.ThreadQueueGate, queueGate),
     );
   // Keyed by thread: a newer finished run (or a person's "Hand off now") replaces the waiting one.
   // In memory: a restart drops it.
@@ -1133,7 +1145,9 @@ export const make = Effect.gen(function* () {
     // A handoff queued behind its write turn goes before all that queued since: the thread is read
     // as that handoff finds it, at the write turn, with the count of what waits behind it.
     const queued = handoffBehindWrite(threadId, all.runs);
-    const records = queued === undefined ? all : withoutQueued(all);
+    // A due handoff that holds the queue reads it the same way: what queued since waits behind it.
+    const records =
+      queued === undefined && queueGate?.isHeld(threadId) !== true ? all : withoutQueued(all);
     const newerMessages =
       queued === undefined ? undefined : all.runs.length - records.runs.length - 1;
     const limitHit = yield* lastRunLimitHit(threadId, records.runs);
@@ -1930,6 +1944,99 @@ export const make = Effect.gen(function* () {
     return handoffWriteTimedOut(turnItems.filter((item) => item.runId === last.id));
   });
 
+  /** What a decision for `runId` reads, now. */
+  const decisionFacts = (
+    read: NonNullable<Effect.Success<ReturnType<typeof readThread>>>,
+    threadId: ThreadId,
+    runId: RunId,
+    nowMs: number,
+  ) => ({
+    ...handoffThreadFacts(read.records),
+    runId,
+    threadId,
+    mode: read.mode,
+    source: read.settings.source,
+    sizeTokens: read.settings.sizeTokens,
+    idleTokens: read.settings.idleTokens,
+    refuseMarginTokens: read.settings.refuseMarginTokens,
+    accountDue: read.account?.due === true,
+    lastRunLimitHit: read.limitHitRunId === runId,
+    backgroundUntilMs: backgroundWait(read.records, nowMs).untilMs,
+    nowMs,
+  });
+
+  /** A handoff that holds the queue: any but the idle one, which never waits for a busy thread. */
+  const holdsQueue = (decision: HandoffDecision) =>
+    decision.kind === "handoff" && decision.reason !== "idle";
+
+  /**
+   * The queue gate's question at the first start after `runId` ended, asked under the thread's lock
+   * before any queued run starts: does that end hand off? Yes: the loop that owns the hold is armed,
+   * as the run's own end arms it (a write turn's carries it on; a press for the run keeps its own).
+   */
+  /** The thread's latest ended run, which a release settles: the owner judged it last. */
+  const settledBy = (runs: ReadonlyArray<OrchestrationV2Run>) => {
+    const latest = latestStartedRun(runs.filter((run) => run.status !== "queued"));
+    return latest?.status === "completed" || latest?.status === "failed"
+      ? (latest.id as RunId)
+      : undefined;
+  };
+
+  const dueAtTurnEnd = Effect.fn("HandoffService.dueAtTurnEnd")(function* (
+    threadId: ThreadId,
+    runId: RunId,
+  ) {
+    const thread = yield* readThread(threadId);
+    if (thread === null) return undefined;
+    // Read as the handoff would find it: what queued waits behind it, as once it holds.
+    const read = { ...thread, records: withoutQueued(thread.records) };
+    const latest = latestStartedRun(read.records.runs);
+    if (latest === undefined || latest.id !== runId) return undefined;
+    // A write turn's end carries its source's handoff on, as the event handler's loop does.
+    const chain = handoffWriteChain(threadId, latest, read.records.runs);
+    if (chain !== null) {
+      const sourceRunId = chain.write.runId as RunId;
+      yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, sourceRunId), {
+        onlyIfMissing: true,
+      });
+      return sourceRunId;
+    }
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (!holdsQueue(handoffAtTurnEnd(decisionFacts(read, threadId, runId, nowMs)))) {
+      return undefined;
+    }
+    if (pressed.get(threadId)?.runId !== runId) {
+      yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, runId));
+    }
+    return runId;
+  });
+
+  /**
+   * After a loop ended (not replaced) and left the map: its hold goes, unless a later loop holds it
+   * or the handoff's own send is still to start.
+   */
+  const releaseUnlessUnderWay = Effect.fn("HandoffService.releaseUnlessUnderWay")(
+    function* (threadId: ThreadId) {
+      if (queueGate === undefined || !queueGate.isHeld(threadId)) return;
+      // A write turn's end that came while the loop was leaving armed none; one after it, this one.
+      if (yield* FiberMap.has(timers, threadId)) return;
+      const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+      // Its start lets go (the event handler); a write turn's end arms a loop that ends this again.
+      const underWay = runs.some(
+        (run) =>
+          (run.status === "queued" || isActiveRun(run)) && isHandoffSend(threadId, run, runs),
+      );
+      if (!underWay) yield* queueGate.release(threadId, { settles: settledBy(runs) });
+    },
+    // Unread: let go, a held queue is worse than a handoff that loses its place.
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catchCause(() =>
+          queueGate === undefined ? Effect.void : queueGate.release(threadId),
+        ),
+      ),
+  );
+
   const handOffLoop = Effect.fn("HandoffService.handOffWhenDue")(
     function* (
       threadId: ThreadId,
@@ -2024,21 +2131,22 @@ export const make = Effect.gen(function* () {
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const work = backgroundWait(read.records, nowMs);
-        const facts = {
-          ...handoffThreadFacts(read.records),
-          runId,
-          threadId,
-          mode: read.mode,
-          source: read.settings.source,
-          sizeTokens: read.settings.sizeTokens,
-          idleTokens: read.settings.idleTokens,
-          refuseMarginTokens: read.settings.refuseMarginTokens,
-          accountDue: read.account?.due === true,
-          lastRunLimitHit: read.limitHitRunId === runId,
-          backgroundUntilMs: work.untilMs,
-          nowMs,
-        };
+        const facts = decisionFacts(read, threadId, runId, nowMs);
         let decision = handoffDecision({ ...facts, trigger });
+        // A turn end that hands off for size, account or limit goes before what queued meanwhile
+        // (the decider's view): it then holds the queue, and what queued reaches the fresh session.
+        if (queueGate !== undefined && trigger === "turn-end" && !holdsQueue(decision)) {
+          const alone = handoffDecision({
+            ...decisionFacts(
+              { ...read, records: withoutQueued(read.records) },
+              threadId,
+              runId,
+              nowMs,
+            ),
+            trigger,
+          });
+          if (holdsQueue(alone)) decision = alone;
+        }
         if (decision.kind !== "skip" && trigger === "asked" && waitsWhenBusy()) {
           // An agent's request waits for a quiet thread; due for its size too, it is a size handoff:
           // it waits no longer than one, and ends the work that one ends.
@@ -2057,6 +2165,12 @@ export const make = Effect.gen(function* () {
         if (decision.kind !== "handoff") yield* leavePlace(waiting);
         clearMarks(threadId, waiting);
         if (decision.kind === "handoff") handingOff.set(threadId, { loop: waiting, runId });
+        // Due, it holds the thread's queue until its run starts; anything else lets the queue go.
+        if (queueGate !== undefined) {
+          yield* holdsQueue(decision)
+            ? queueGate.hold(threadId, runId)
+            : queueGate.release(threadId, { settles: settledBy(read.records.runs) });
+        }
         // The turn's end does not hand off now: a hold of it would go unused. A `pause` hold's
         // thread waits instead, and that wait's resume is its next turn (no idle handoff first).
         if (decision.kind === "skip" || decision.kind === "sleep") {
@@ -2307,6 +2421,19 @@ export const make = Effect.gen(function* () {
             if (pressed.get(threadId)?.loop === waiting) pressed.delete(threadId);
           }),
         ),
+      ),
+      // Replaced (interrupted), the new loop owns the queue hold; ended, this one lets go.
+      // Judged once this fiber has left the map, so a write turn's end in between is not lost.
+      Effect.onExit((exit) =>
+        Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+          ? Effect.void
+          : Effect.flatMap(Effect.fiber, (self) =>
+              Effect.asVoid(
+                Effect.forkDetach(
+                  Effect.andThen(Fiber.await(self), releaseUnlessUnderWay(threadId)),
+                ),
+              ),
+            ),
       ),
       // The whole timer, its clean-up too (the loop's own span ends before it).
       Effect.withSpan("HandoffService.handOffTimer"),
@@ -2713,6 +2840,10 @@ export const make = Effect.gen(function* () {
         ),
       onCompact,
     );
+    // The queue gate asks at each turn end whether a handoff is due (threadQueueGate.ts).
+    if (queueGate !== undefined) {
+      yield* queueGate.setOwner({ decide: dueAtTurnEnd, passes: isHandoffSend });
+    }
     // The `pause` waits a restart left: each waits on as before, its hold kept for its turn.
     if (Option.isSome(pauseWaits)) {
       for (const hold of yield* pauseWaits.value.all) {
@@ -2748,6 +2879,16 @@ export const make = Effect.gen(function* () {
           const run = event.payload;
           const handoff = parseHandoffMessageId(run.threadId, run.userMessageId);
           if (handoff !== null) {
+            // The handoff run started (or went before it started): the queue's hold ends, what
+            // waited follows it. A late end of an earlier, started handoff run lets go only of its own.
+            if (run.status !== "queued" && queueGate !== undefined) {
+              yield* queueGate.release(run.threadId, {
+                heldFor:
+                  RUN_ENDED.has(run.status) && run.startedAt !== null
+                    ? (handoff.runId as RunId)
+                    : undefined,
+              });
+            }
             if (
               run.status === "completed" ||
               run.status === "failed" ||
@@ -2852,6 +2993,8 @@ export const layer = Layer.effect(
   Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
   // The server's one slot gate: layers memoize by reference.
   Layer.provide(SlotGate.layer),
+  // The orchestrator's queue gate (runtimeLayer.ts), the same one by reference.
+  Layer.provide(ThreadQueueGate.layer),
   // The account order's paces: the same pacer and history as /mcp's (forkLayers.ts), by reference.
   Layer.provide(UsagePacer.layer.pipe(Layer.provide(UsageReadingsHistory.layer))),
   // The notice a handoff that does not go leaves, as orchestratorEffortNotice.ts writes its own.
