@@ -69,7 +69,7 @@ jobs:
       # A pull request (not the owner's, see the top): pull_request_target runs this file from the base branch
       # (HEAD_SHA, its tip, checked out), and the range is the pull request's base to its head, fetched as git objects only;
       # nothing from them is checked out or run. A title or body edit checks again.
-      - name: Check out the default branch and find the commits to check
+      - name: Check out the base branch and find the commits to check
         id: range
         timeout-minutes: 10
         env:
@@ -129,14 +129,15 @@ jobs:
           git checkout -q --detach "$HEAD_SHA"
           caller=${GITHUB_WORKFLOW_REF%@*}
           caller=${caller##*/}
-          # FORK_CHECKS_BASE: the newest main commit checked by hand. It counts only while it is on main (an ancestor
-          # of the tip), and only where it is newer than what the runs give, or where they give nothing.
+          # FORK_CHECKS_BASE: the newest main commit checked by hand. It counts only while it is on main's first-parent
+          # line up to the tip (not a side branch's commit, whose merge would fall outside the range), and only where
+          # it is newer than what the runs give, or where they give nothing.
           hand=
           if [[ -n "${HAND_BASE:-}" ]]; then
-            if [[ "$HAND_BASE" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$HAND_BASE" HEAD 2>/dev/null; then
+            if [[ "$HAND_BASE" =~ ^[0-9a-f]{40}$ ]] && git rev-list --first-parent HEAD | grep -x "$HAND_BASE" > /dev/null; then
               hand=$HAND_BASE
             else
-              echo "::warning::The repository variable FORK_CHECKS_BASE ($HAND_BASE) names no commit of main up to $HEAD_SHA (main rewritten since?): it is not used."
+              echo "::warning::The repository variable FORK_CHECKS_BASE ($HAND_BASE) is not a commit on main's first-parent line up to $HEAD_SHA (main was rewritten since it was set, it names another branch's commit, or this run checks an older commit): it is not used. Clear the variable if main has moved past it."
             fi
           fi
           why= prev= base=
@@ -186,7 +187,7 @@ jobs:
             base=$hand
           fi
           if [[ -z "$base" ]]; then
-            echo "::error::$why: nothing to start the range at. Check the main commits since the last check by hand (fork-schema-check.cjs) and set the repository variable FORK_CHECKS_BASE to the newest main commit checked."
+            echo "::error::$why: nothing to start the range at. Check the main commits since the last check by hand with every check of this job over base..tip (the steps below: fork-schema-check.cjs, fork-upstream-files-check.cjs, fork-seam-check.cjs), then set the repository variable FORK_CHECKS_BASE to the newest main commit checked."
             exit 1
           fi
           echo "Checking $(git rev-list --count "$base..HEAD") main commit(s): $base..$HEAD_SHA"

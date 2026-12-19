@@ -3733,14 +3733,16 @@ check("secret-scan e2e: run again over an earlier or stopped run's files: only t
       r.returncode == 0 and old_words == sorted(small) and gone_words == [] and deleted_words == [],
       f"exit {r.returncode}: {r.stderr.strip()[-300:]} old={old_words} gone={gone_words} deleted={deleted_words}")
 
-check("secret-scan: the expression evaluator reads GitHub's rules (&& and || give an operand, == ignores case)",
+check("secret-scan: the expression evaluator reads GitHub's rules (&& and || give an operand, == ignores case, a "
+      "string compared with a number is read as the runner's ParseNumber reads it)",
       gh_eval("'a' && 'B' == 'b'", {}) and not gh_eval("'' || null", {}) and gh_eval("!x.y", {})
       and gh_eval("format('refs/heads/{0}', a.b) == 'REFS/heads/main'", {"a": {"b": "main"}})
       and not gh_eval("(true || false) && !true", {})
       and gh_eval("a && format('pr-{0}', b) || 'c'", {"a": True, "b": 7}, raw=True) == "pr-7"
       and gh_eval("x.y || 'c'", {}, raw=True) == "c"
-      # a string compared with a number is read as JavaScript's Number() reads it (an id like 1_000 is NaN)
-      and gh_eval("16 == ' 0x10 '", {}) and gh_eval("1000 == '1e3'", {}) and gh_eval("0 == ''", {})
+      # a string compared with a number is read as the runner's ParseNumber (.NET) reads it: 1_000 and 0b1 are NaN
+      and gh_eval("16 == ' 0x10 '", {}) and gh_eval("8 == '0o10'", {}) and gh_eval("1000 == '1e3'", {})
+      and gh_eval("0 == ''", {}) and not gh_eval("16 == '0X10'", {}) and not gh_eval("1 == '0b1'", {})
       and not gh_eval("1000 == '1_000'", {}) and not gh_eval("0 == 'nan'", {}))
 
 # The scan job's token drop (#317 item 4): actions/checkout keeps the job's token in the repository's
@@ -6499,9 +6501,13 @@ def light_script_problems(module):
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
     marker = re.search(r'^FORK_GH_STUB_MARKER="(.*)"$', (scripts_dir / "fork-test-gh.sh").read_text(), re.M)[1]
-    # GH_FAIL=1 fails every call; GH_FAIL=once finds nothing on the first call (a push not yet in the activity list).
-    (bin_dir / "gh").write_text(f'#!/bin/sh\n{marker}\n[ "$GH_FAIL" = 1 ] && exit 1\n'
+    # Each call adds a line to GH_CALLS. GH_FAIL=1 fails every call; 404 fails it as a refusal; once finds nothing on
+    # the first call (a push not yet in the activity list); erronce fails the first call (a server error).
+    (bin_dir / "gh").write_text(f'#!/bin/sh\n{marker}\necho call >> "$GH_CALLS"\n[ "$GH_FAIL" = 1 ] && exit 1\n'
+                                '[ "$GH_FAIL" = 404 ] && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }\n'
                                 '[ "$GH_FAIL" = once ] && [ ! -e "$GH_ONCE" ] && { : > "$GH_ONCE"; exit 0; }\n'
+                                '[ "$GH_FAIL" = erronce ] && [ ! -e "$GH_ONCE" ] && '
+                                '{ : > "$GH_ONCE"; echo "gh: HTTP 502" >&2; exit 1; }\n'
                                 '[ "$*" = "${GH_WANT_ARGS:-$*}" ] || exit 3\nshift $(($# - 1))\n'
                                 'exec jq -r "$1" "$GH_ACTIVITY"\n')
     (bin_dir / "gh").chmod(0o755)
@@ -6528,30 +6534,41 @@ def light_script_problems(module):
     # The one lookup the entry point makes (the stub fails any other call): the newest push of the head to its branch.
     want_args = ("api -X GET repos/o/r/activity -f ref=refs/heads/feature -f per_page=100 --jq "
                  f'[.[] | select(.after == "{head}")][0].actor.id // empty')
-    for label, config_ref, author, action, sender, fail, want in [
-        ("a bot's pull request, opened, its head pushed last by the bot", good, BOT_ID, "opened", OWNER, "", True),
-        ("the same, the bot list of ids as strings", bad, BOT_ID, "opened", OWNER, "", False),
-        ("the same, the activity list unreadable", good, BOT_ID, "opened", OWNER, "1", False),
-        ("the same, the push not in the activity list on the first try", good, BOT_ID, "opened", OWNER, "once", True),
-        ("the owner's synchronize, the activity list unreadable", good, OWNER, "synchronize", OWNER, "1", True),
+    # (label, config commit, author, action, sender, GH_FAIL, light wanted, activity calls wanted)
+    for label, config_ref, author, action, sender, fail, want, calls in [
+        ("a bot's pull request, opened, its head pushed last by the bot", good, BOT_ID, "opened", OWNER, "", True, 1),
+        ("the same, the bot list of ids as strings: no lookup", bad, BOT_ID, "opened", OWNER, "", False, 0),
+        ("another author's pull request: no lookup", good, OTHER, "opened", OWNER, "", False, 0),
+        ("the same, the activity list unreadable: tried after each wait", good, BOT_ID, "opened", OWNER, "1", False,
+         3),
+        ("the same, the push not in the activity list on the first try", good, BOT_ID, "opened", OWNER, "once", True,
+         2),
+        ("the same, the first lookup failing (HTTP 502), the second reading it", good, BOT_ID, "opened", OWNER,
+         "erronce", True, 2),
+        ("the same, the lookup refused (HTTP 404): not tried again", good, BOT_ID, "opened", OWNER, "404", False, 1),
+        ("the owner's synchronize, the activity list unreadable: no lookup", good, OWNER, "synchronize", OWNER, "1",
+         True, 0),
         ("no config at that commit (the pull request that adds it): the owner's own push", "HEAD~5", OWNER,
-         "synchronize", OWNER, "", True),
-        ("no config at that commit: a bot's pull request", "HEAD~5", BOT_ID, "opened", OWNER, "", False),
-        ("a head run (no event, no sender), its head pushed last by an owner bot", good, OWNER, "", "", "", True),
+         "synchronize", OWNER, "", True, 0),
+        ("no config at that commit: a bot's pull request", "HEAD~5", BOT_ID, "opened", OWNER, "", False, 0),
+        ("a head run (no event, no sender), its head pushed last by an owner bot", good, OWNER, "", "", "", True, 1),
     ]:
         out = tmp / "output"
         out.write_text("")
         pathlib.Path(f"{out}.once").unlink(missing_ok=True)
+        pathlib.Path(f"{out}.calls").unlink(missing_ok=True)
         r = subprocess.run(["bash", str(root / LIGHT_ENTRY), "--config-ref", config_ref, "--repo", "o/r",
                             "--owner-id", str(OWNER), "--author-id", str(author), "--action", action, "--sender-id",
                             str(sender), "--head-sha", head, "--branch", "feature"], cwd=repo,
                            env={**env, "GITHUB_OUTPUT": str(out), "GH_FAIL": fail, "GH_WANT_ARGS": want_args,
-                                "GH_ACTIVITY": str(tmp / "activity.json"), "GH_ONCE": f"{out}.once",
+                                "GH_ACTIVITY": str(tmp / "activity.json"), "GH_ONCE": f"{out}.once", "GH_CALLS": f"{out}.calls",
                                 "LIGHT_LOOKUP_WAITS": "0 0"},
                            capture_output=True, text=True, timeout=120)
         lines = out.read_text().splitlines()
-        if r.returncode != 0 or lines != [f"light={'true' if want else 'false'}"]:
-            problems.append(f"main(): {label}: exit {r.returncode}, output {lines}, want light={want}: "
+        made = len(pathlib.Path(f"{out}.calls").read_text().splitlines()) if pathlib.Path(f"{out}.calls").exists() else 0
+        if r.returncode != 0 or lines != [f"light={'true' if want else 'false'}"] or made != calls:
+            problems.append(f"main(): {label}: exit {r.returncode}, output {lines}, {made} lookups (want {calls}), "
+                            f"want light={want}: "
                             f"{(r.stdout + r.stderr).strip()[-200:]}")
     return problems
 
@@ -6562,8 +6579,9 @@ check("light-owner: only pull requests the light-lane script calls the owner's r
       "commit's bot list", not problems, "; ".join(problems))
 problems = light_script_problems(load_light()) if shutil.which("jq") else ["no jq here"]
 check("light-owner: fork-light-lane.py calls a pull request light only when the owner or an owner bot wrote it and "
-      "pushed its head (the event's sender on a synchronize, the activity list otherwise, tried again while the push "
-      "is not in it); anything unread is not light", not problems, "; ".join(problems))
+      "pushed its head (the event's sender on a synchronize, the activity list otherwise: looked up only for a trusted "
+      "author, tried again while it fails or the push is not in it, not after a refusal); anything unread is not "
+      "light", not problems, "; ".join(problems))
 for label, edit in {
     "vitest narrowing on every pull request": lambda t: next(
         st for st in t["jobs"]["changes"]["steps"] if st.get("id") == "vitest").__setitem__(
@@ -6875,6 +6893,9 @@ def range_problems():
     f4 = commit("fork four", 0)
     git("checkout", "-q", "-b", "side", u1)
     x = commit("side only", 40)
+    git("checkout", "-q", "-b", "merged", f3)
+    git("merge", "-q", "--no-ff", "-m", "merge side", x)
+    m = git("rev-parse", "HEAD")
     # One line of arguments per call; GH_FAIL=runs or jobs fails that call.
     (bin_dir / "gh").write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GH_ARGS"\ncase "$2" in\n'
                                 '  */runs/*/jobs*) [ "$GH_FAIL" = jobs ] && exit 1; id=${2#*/runs/}; id=${id%%/*}\n'
@@ -6906,6 +6927,8 @@ def range_problems():
          [("success", f2)], f1, f2),
         ("FORK_CHECKS_BASE not on main (main rewritten since): not used", f3, [("success", f1)], x, f1),
         ("FORK_CHECKS_BASE not a commit id: not used", f3, [("success", f1)], "main", f1),
+        ("FORK_CHECKS_BASE a merged side branch's commit (an ancestor, not on main's first parents): not used", m,
+         [("success", f2)], x, f2),
         ("main rebased, the last pass's commit nowhere on it, FORK_CHECKS_BASE on it: the newer", f4,
          [("success", x)], f1n, f1n),
         ("a re-run of an older run, FORK_CHECKS_BASE set: still nothing to check", f2, [("success", f3)], f1, f2),

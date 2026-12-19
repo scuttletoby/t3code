@@ -286,9 +286,16 @@ pre = steps(jobs["preflight"])
 schema = [i for i, s in enumerate(pre) if "fork-schema-check.cjs" in str(s.get("run", ""))]
 step = pre[schema[0]] if len(schema) == 1 else {}
 meta = next((i for i, s in enumerate(pre) if s.get("id") == "meta"), None)
-check("preflight refuses schema and migration changes over the whole fork since its upstream release",
-      len(schema) == 1 and meta is not None and meta < schema[0] and "if" not in step
-      and "continue-on-error" not in step
+# fork-release.sh resolve fetches the upstream tags (refs/upstream-tags/*) the step's range starts at
+resolve = next((i for i, s in enumerate(pre) if "fork-release.sh resolve" in str(s.get("run", ""))), None)
+check("preflight's schema step: the whole fork since its upstream release, no if: or continue-on-error on the step, "
+      "none on the job but the repository guard, after the resolve step that fetches the upstream tags, full history, and the build and publish "
+      "jobs need preflight",
+      len(schema) == 1 and meta is not None and meta < schema[0] and resolve is not None and resolve < schema[0]
+      and "if" not in step
+      and "continue-on-error" not in step and "continue-on-error" not in jobs["preflight"]
+      and jobs["preflight"].get("if") in (None, "github.repository_id == '1455037189'")
+      and {"build_bundle", "publish"} <= set(jobs)
       and step.get("run") == 'node .github/scripts/fork-schema-check.cjs "refs/upstream-tags/$BASE_TAG^{commit}" HEAD'
       and step.get("env") == {"BASE_TAG": "${{ steps.meta.outputs.base_tag }}"}
       and pre[0].get("env", {}).get("HISTORY") == "full"

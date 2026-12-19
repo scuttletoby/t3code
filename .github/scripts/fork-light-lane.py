@@ -24,6 +24,7 @@ fork-contracts.test.py (light-owner).
 
 Usage: fork-light-lane.sh --config-ref REF --repo OWNER/NAME --owner-id ID --author-id ID --action ACTION
        --sender-id ID --head-sha SHA --branch NAME   (it adds --pusher-id ID, empty when not found)
+       With --ask the script only prints ask when its decision needs the pusher, and writes no output.
 """
 import argparse
 import json
@@ -76,14 +77,25 @@ def main(argv):
     for name in ('config-ref', 'repo', 'owner-id', 'author-id', 'action', 'sender-id', 'head-sha', 'branch',
                  'pusher-id'):
         p.add_argument(f'--{name}', default='')
+    p.add_argument('--ask', action='store_true')
     a = p.parse_args(argv)
+    asked = []
+
+    def pusher():
+        asked.append(True)
+        return as_id(a.pusher_id)
     owner_id = as_id(a.owner_id)
     sha_ok = re.fullmatch(r'[0-9a-f]{40}', a.head_sha or '') is not None
     if owner_id is None or not a.config_ref or not a.repo or not sha_ok or not a.branch:
         light, why = False, 'an input is missing'
     else:
         light, why = decide(owner_id, bot_ids(a.config_ref), as_id(a.author_id), a.action, as_id(a.sender_id),
-                            lambda: as_id(a.pusher_id))
+                            pusher)
+    if a.ask:
+        # fork-light-lane.sh's question: does the decision need the head commit's pusher? Prints ask if so.
+        if asked:
+            print('ask')
+        return 0
     line = f'light={"true" if light else "false"}'
     print(f'{line} ({why})')
     if os.environ.get('GITHUB_OUTPUT'):

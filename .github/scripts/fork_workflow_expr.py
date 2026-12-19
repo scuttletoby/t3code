@@ -22,20 +22,24 @@ def gh_eval(text, ctx, raw=False):
                 "number" if isinstance(v, (int, float)) else "string" if isinstance(v, str) else "object")
 
     def number(v):
-        """GitHub's number coercion: null 0, a boolean 0 or 1, a string its number (blank 0, otherwise NaN). A string
-        is read as JavaScript's Number() reads it: a decimal (sign, exponent, Infinity) or an unsigned 0x, 0o or 0b
-        literal, nothing else (Python's float() would also take 1_000, inf or nan)."""
+        """GitHub's number coercion (the runner's ExpressionUtility.ParseNumber, .NET): null 0, a boolean 0 or 1, a
+        string trimmed: blank 0; a decimal with an optional sign, point and exponent; a lowercase 0x hex or 0o octal
+        integer within 32 bits (as a signed 32-bit int); Infinity or -Infinity; anything else NaN (so 1_000, 0b1,
+        0X1, inf and nan are NaN, though Python's float() or int(v, 0) would take some of them)."""
         if kind(v) in ("null", "boolean", "number"):
             return float(v or 0)
-        if kind(v) == "string":
-            t = v.strip()
-            if not t:
-                return 0.0
-            if re.fullmatch(r"0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+", t):
-                return float(int(t, 0))
-            if re.fullmatch(r"[+-]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)", t):
-                return float(t)
-        return float("nan")
+        if kind(v) != "string":
+            return float("nan")
+        t = v.strip()
+        if not t:
+            return 0.0
+        if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", t):
+            return float(t)
+        m = re.fullmatch(r"0x([0-9a-fA-F]+)|0o([0-7]+)", t)
+        if m:
+            n = int(m.group(1), 16) if m.group(1) is not None else int(m.group(2), 8)
+            return float("nan") if n >= 2 ** 32 else float(n - 2 ** 32 if n >= 2 ** 31 else n)
+        return {"Infinity": float("inf"), "-Infinity": float("-inf")}.get(t, float("nan"))
 
     def equal(a, b):
         if kind(a) != kind(b):

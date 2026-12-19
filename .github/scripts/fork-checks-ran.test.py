@@ -316,6 +316,17 @@ class Check(unittest.TestCase):
                                      cfg={**CFG, 'wait_seconds': 40}, **env)
                 self.assertEqual(code, 1, out)
 
+    def test_the_owner_skip_never_clears_a_red_or_a_failure(self):
+        # a failed check in the owner's own run still fails; an all-skipped owner run (newer) next to an older red
+        # run on the same commit: the red one decides
+        failed = wr(1, [job(CFG['check'], 'completed', 'failure')], conclusion='failure')
+        self.assertEqual(check(Fake([[failed]]), **OWNED)[0], 1)
+        skipped = wr(9, [job(CFG['check'], 'completed', 'skipped')], conclusion='skipped')
+        red = wr(3, [job(CFG['check'], 'completed', 'failure')], conclusion='failure', actor=OTHER)
+        code, out, _ = check(Fake([[skipped, red]]), **OWNED)
+        self.assertEqual(code, 1, out)
+        self.assertIn('/job/', out)
+
     def test_a_head_run_reads_the_author_from_its_pull_request(self):
         skipped = wr(1, [job(CFG['check'], 'completed', 'skipped')], conclusion='skipped')
         head = {**self.HEAD_ENV, 'OWNER_ID': str(OWNER), 'PR_AUTHOR_ID': ''}   # a dispatch has no pull request

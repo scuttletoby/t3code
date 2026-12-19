@@ -831,7 +831,7 @@ function scratchRepo() {
 function runCheckoutStep(origin, env) {
   const workflow = fs.readFileSync(WORKFLOW, "utf8");
   const block = workflow.match(
-    /^ {6}- name: Check out the default branch and find the commits[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n|\n)+)/m,
+    /^ {6}- name: Check out the base branch and find the commits[^\n]*\n(?: {8}(?!run:).*\n)*? {8}run: \|\n((?: {10}.*\n|\n)+)/m,
   );
   assert.ok(block && /git init/.test(block[1]), "the checkout step's run block is found");
   const script = block[1].replace(/^ {10}/gm, "");
