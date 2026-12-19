@@ -36,6 +36,7 @@ class Temp(unittest.TestCase):
         trust.start()
         self.addCleanup(trust.stop)
         self.gh_as = self.fake_gh_as()
+        self.alerts = []            # (text, event) the tick sent through the alert channel
 
     def fake_gh_as(self, folder=None):
         folder = folder or os.path.join(self.tmp, 'bin')
@@ -61,7 +62,8 @@ class Temp(unittest.TestCase):
 
     def tick(self, cfg, api, now=NOW):
         out, err = io.StringIO(), io.StringIO()
-        code = kick.tick(cfg, self.state_dir, api, now=now, out=out, err=err)
+        code = kick.tick(cfg, self.state_dir, api, now=now, out=out, err=err,
+                         alert=lambda text, event=None: self.alerts.append((text, event)) or (True, ''))
         self.out, self.err = out.getvalue(), err.getvalue()
         return code
 
@@ -532,15 +534,23 @@ class Tick(Temp):
                            {'repo': R2, 'workflow': 'b.yml', 'cron': '*/10 * * * *', 'ref': 'main'}])
         reset = int((NOW + datetime.timedelta(minutes=20)).timestamp())
         self.api.fail['list'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, reset=reset)
-        self.assertEqual(self.tick(cfg, self.api), 1)
+        self.assertEqual(self.tick(cfg, self.api), 0)                  # a pause, not a failure of the unit
         self.assertEqual(len(self.api.calls), 1)                       # the second entry was not called
-        self.assertEqual(self.status()['entries'][f'{R2} b.yml']['result'], 'paused')
+        self.assertEqual([e['result'] for e in self.status()['entries'].values()], ['paused', 'paused'])
+        self.assertEqual((self.status()['ok'], self.status()['pausedUntil']), (False, '2026-11-21T13:05:30Z'))
+        self.assertNotIn('failures', self.state()['entries'].get(f'{R1} a.yml', {}))     # no backoff of its own
+        self.assertEqual([e for _, e in self.alerts], ['api-budget'])   # never silent: one message to the owner
+        self.assertIn('until 2026-11-21T13:05:30Z', self.alerts[0][0])
         del self.api.fail['list']
         self.tick(cfg, self.api, now=NOW + datetime.timedelta(minutes=19))
-        self.assertEqual(len(self.api.calls), 1)
+        self.assertEqual((len(self.api.calls), len(self.alerts)), (1, 1))  # paused: no call, no second message
         self.tick(cfg, self.api, now=NOW + datetime.timedelta(minutes=21))
         self.assertEqual(len(self.api.dispatches()), 2)
         self.assertNotIn('pauseUntil', self.state())
+        self.assertTrue(self.status()['ok'])
+        self.api.fail['list'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, retry_after=60)
+        self.assertEqual(self.tick(cfg, self.api, now=NOW + datetime.timedelta(minutes=31)), 0)
+        self.assertEqual(len(self.alerts), 1)       # a second pause within the hour of the message: none again
 
     def test_few_calls_left_pauses_the_rest(self):
         cfg = self.config([{'repo': R1, 'workflow': 'a.yml', 'cron': '*/10 * * * *', 'ref': 'main'},
@@ -715,7 +725,7 @@ class Faults(Temp):
                 shutil.rmtree(self.state_dir, True)
                 self.api.calls.clear()
                 self.api.fail['list'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, reset=reset)
-                self.assertEqual(self.tick(self.two, self.api), 1)
+                self.assertEqual(self.tick(self.two, self.api), 0)
                 self.assertEqual(self.state()['pauseUntil'], '2026-11-21T13:00:30Z')
                 self.assertEqual(len(self.api.calls), 1)
 
@@ -754,7 +764,7 @@ class Faults(Temp):
 
     def test_a_secondary_limit_pauses_for_its_retry_after(self):
         self.api.fail['dispatch'] = github.ApiError('HTTP 403 secondary', rate_limited=True, retry_after=1200)
-        self.assertEqual(self.tick(self.two, self.api), 1)
+        self.assertEqual(self.tick(self.two, self.api), 0)
         self.assertEqual(self.state()['pauseUntil'], '2026-11-21T13:05:30Z')
         self.assertEqual(self.status()['entries'][f'{R2} b.yml']['result'], 'paused')
 
@@ -1258,8 +1268,13 @@ MUTATIONS = {
     'few calls left: until the reset': ('kick', "            pause(state, now, max(resets) if resets else None)",
                                         '            pause(state, now)',
                                         'Faults.test_few_calls_left_pauses_until_githubs_reset'),
-    'secondary limit: retry-after': ('kick', '            pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after',
-                                     '            pause(state, now, None if e.retry_after',
+    'a pause is told once an hour': (
+        'kick', "    if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):\n        return\n", '',
+        'Tick.test_a_rate_limit_pauses_every_entry_until_the_reset'),
+    'a pause is not ok': ('kick', "'ok': not failed and paused is None", "'ok': not failed",
+                          'Tick.test_a_rate_limit_pauses_every_entry_until_the_reset'),
+    'secondary limit: retry-after': ('kick', 'pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after',
+                                     'pause(state, now, None if e.retry_after',
                                      'Faults.test_a_secondary_limit_pauses_for_its_retry_after'),
     'wait after an error': ('kick', '    if wait is not None:', '    if False:',
                             'Tick.test_an_error_waits_and_doubles_never_a_tight_loop'),

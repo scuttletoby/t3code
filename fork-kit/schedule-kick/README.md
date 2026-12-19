@@ -160,7 +160,8 @@ do not read them.
 
 `~/.local/state/schedule-kick/` (`$XDG_STATE_HOME` if set; `--state-dir` for another folder), mode 700:
 `state.json` (the last slot handled per entry, errors and waits), `status.json` (the last tick: `ok` and one line
-per entry) and `lock`. `schedule-kick status` prints the status and exits 1 unless the last tick was fine. Every
+per entry; in a pause `ok: false` and `pausedUntil`) and `lock`. `schedule-kick status` prints the status and exits
+1 unless the last tick was fine. Every
 tick also logs one line per entry to the journal (`journalctl --user -u schedule-kick`); an error exits 1, so
 `systemctl --user --failed` shows it.
 
@@ -183,7 +184,13 @@ tick also logs one line per entry to the journal (`journalctl --user -u schedule
   reason to the status file and exits 1. A rate limit (also GitHub's secondary limit: a 403 or 429 with
   `retry-after`, or its message), or fewer than 100 calls left on the token, pauses every entry until GitHub's
   reset or `retry-after` (at most an hour; 15 minutes if GitHub gives none, as `gh-as` never does). `gh-as` reports
-  no count of calls left, so with `ghAs` only a rate-limit error pauses. No retries inside a tick.
+  no count of calls left, so with `ghAs` only a rate-limit error pauses. No retries inside a tick. A rate-limit
+  refusal is that pause, not an error: the budget is shared by every token of the user, and something else can use
+  it up (this tool's own calls are few), so the entry reads `paused`, takes no wait of its own and the tick exits 0;
+  the first tick after the reset calls again. A pause is never silent: `status.json` says `ok: false` with
+  `pausedUntil`, and the owner gets one `api-budget` message through the alert channel, at most one an hour
+  (`budgetTriedAt` in `state.json`; a tick in the pause sends it when none was tried within the hour). A heads pass
+  that was refused makes no quiet check either.
 - **Many other runs:** one runs-list call reads up to 100 runs of the ref since the slot. If more than 100 push runs
   come first, the slot's run is not seen and one dispatch is sent: the tool errs towards running, never towards
   being held off.
@@ -262,6 +269,7 @@ a tick, only while such a head waits; it also runs while the entry waits after e
 | A head force-pushed mid-pass                             | a pull request whose head moved while GitHub answered waits a tick; marks of heads gone stay 7 days                                                        |
 | More check suites on a commit than read (50), none a run | not sent (cannot tell), with a note                                                                                                                        |
 | API error                                                | that entry waits (5 minutes, doubling, at most an hour); a rate limit, or a low REST or GraphQL budget (each counted apart), pauses                        |
+| GitHub refuses for the rate limit                        | no error: the tick pauses, the entry reads `paused`, a refused head keeps its mark as it was and is sent after the reset                                   |
 | A 422 about one commit                                   | that head waits on its own (5, then 10 minutes), refused after 3; the heads after it go on                                                                 |
 | GitHub blocks Actions (422 "Actions has been disabled")  | the entry waits, one try every 15 minutes, one alert; no head uses a try; old state: no `blocked` mark is none, heads refused for the block are sent again |
 | Heads wait, no new run for `quietMinutes`                | one alert a stretch (marked before it is sent: never twice); a new run ends it; old state has no `quiet` mark: read as none                                |
@@ -278,7 +286,7 @@ in a tick with a head due, plus at most `maxPerPass` dispatches.
 back on (`PUT .../enable`) each workflow the entry names that is `disabled_manually` or `disabled_inactivity`. Each
 re-enable is one `ALERT` line in the journal (`journalctl --user -u schedule-kick-keep-on`), counts in
 `keep-on.json` and is told to the owner (below). A named workflow that is missing, in another state (`disabled_fork`), or that cannot be turned on
-(an API refusal) is an error line, exit 1, and a message through the machine's [alert
+(an API refusal; a rate-limit refusal is a pause, below) is an error line, exit 1, and a message through the machine's [alert
 channel](../common/README.md#the-alert-channel) (event `workflow-off`), at most once an hour for each workflow. It
 never switches a workflow off (the GitHub client has no call that could), and it never touches a workflow the entry
 does not name. A config or token file that is refused (missing, readable by others) keeps nothing on: exit 2, and an
@@ -292,7 +300,10 @@ it up. Fewer than 100 calls left is a _low-budget pause_ until GitHub's reset: t
 `api-budget`, at most once an hour), the status shows it as a warning, and keep-on goes on as before, since an
 unchanged answer is a free 304 and turning things back on is its job; a re-enable in the pause says the budget was
 low. A rate-limit refusal (HTTP 403 or 429) is a _hard pause_: no call at all until GitHub's reset (or
-`retry-after`), and the refusal is an error and an alert. A low budget seen later never shortens a hard pause. A
+`retry-after`). It is not an error: the targets read `paused`, no target alerts, the pass exits 0, and the owner hears
+once through the same `api-budget` message (at most once an hour) that the budget is used up until the reset. The
+first pass after it calls again; a target error left by an older version's refusal clears at its next good answer.
+A low budget seen later never shortens a hard pause. A
 token of its own budget (a GitHub App installation, or a machine account) would keep keep-on apart from the rest;
 that is not built.
 
