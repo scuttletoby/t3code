@@ -12,7 +12,7 @@ its processes; a member of the job's group, so dockerd can read the job folder).
   /var/lib/runner-pool/quarantine/<slot>  a quarantined slot's evidence (survives a reboot)
 
 Marks in /run are gone after a boot: every slot is then dirty and is wiped before its next lease."""
-import ctypes, fcntl, ipaddress, json, os, pwd, grp, re, select, shutil, signal, stat, subprocess, sys, time
+import ctypes, errno, fcntl, ipaddress, json, os, pwd, grp, re, select, shutil, signal, stat, subprocess, sys, time
 
 RUN = '/run/runner-pool'
 LIB = '/var/lib/runner-pool'
@@ -50,6 +50,7 @@ SCAN_PLACES = ('/tmp', '/var/tmp', '/dev/shm', '/dev/mqueue', '/var/crash', '/va
 # The slot's two /run folders are tmpfs mounts of their own, so a job cannot fill the host's /run (their pages count
 # against the slice's memory as well).
 RUN_TMPFS_MB = 256
+LEFT_MEMORY_MB = 64   # reclaimable memory a wiped slice may still hold (the next job's head room)
 
 
 class PoolError(Exception):
@@ -713,6 +714,33 @@ def kill_pid(pid):
     return fd
 
 
+def memory_stat(path):
+    return {k: int(v) for k, v in (x.split() for x in read_text(f'{path}/memory.stat').split('\n') if x.strip())}
+
+
+def reclaim_slice(slice_name, evidence):
+    """The slice outlives its jobs, and the kernel memory a job made (the dentries and inodes of every file it wrote
+    or deleted) stays charged to it. A next job's dockerd met a slice full of that cache and was OOM-killed: a
+    filesystem allocation (GFP_NOFS) cannot shrink the filesystem's own caches. So the wipe reclaims the slice (the
+    job's processes are dead; with no swap only caches go) and checks what stays."""
+    cg = run('systemctl', 'show', '--property=ControlGroup', '--value', slice_name, check=False).stdout.strip()
+    path = CGROUP + cg
+    if not cg or not os.path.isdir(path):
+        return
+    try:
+        with open(f'{path}/memory.reclaim', 'w') as f:
+            f.write(read_text(f'{path}/memory.current').strip())
+    except OSError as e:
+        if e.errno != errno.EAGAIN:   # EAGAIN: less than asked could go (the wipe's own process, kernel stacks)
+            raise
+    st = memory_stat(path)
+    left = st.get('file', 0) + st.get('shmem', 0) + st.get('slab_reclaimable', 0)
+    if left > LEFT_MEMORY_MB << 20:
+        evidence.append(f'the slice still holds {left >> 20} MB of cache, tmpfs or slab after reclaim '
+                        f'(file {st.get("file", 0) >> 20}, shmem {st.get("shmem", 0) >> 20}, '
+                        f'slab {st.get("slab_reclaimable", 0) >> 20})')
+
+
 def kill_slice(slice_name):
     """W2 step 2: cgroup.kill the per-job slice (the job, dockerd and its containers). Run as the job unit's
     ExecStopPost the wipe itself is in the slice: then every other cgroup in it is killed, and in its own cgroup
@@ -929,6 +957,8 @@ def wipe(name, ignore_marker=False):
         step('remove the lease', os.unlink, slot.lease)
     found = step('scan', scan, slot)
     evidence += found if found is not None else []
+    if slice_name:   # last: the wipe's own lookups (the scan walks /tmp and /proc) are charged to the slice too
+        step('reclaim the slice\'s memory', reclaim_slice, slice_name, evidence)
     if evidence:
         quarantine(slot, evidence)
         return False

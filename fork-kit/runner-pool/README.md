@@ -111,6 +111,9 @@ it, under `/usr`):
 6. Scan for anything of the slot's uids, gids or subuid range: processes, files in the slot's folders and in `/tmp`,
    `/var/tmp`, `/dev/shm`, `/dev/mqueue` and the crash folders (`/var/crash`, apport's and systemd's coredumps), SysV
    IPC, and keys.
+7. Reclaim the slice's memory. The slice outlives its jobs, and the dentries and inodes of every file a job (or the
+   wipe's own scan) looked at stay charged to it; a next job's dockerd was OOM-killed in such a full slice. More than
+   64 MB of cache, tmpfs or slab left after the reclaim is evidence.
 
 When the scan finds nothing, the slot is `clean`. When it finds something, the slot is quarantined:
 

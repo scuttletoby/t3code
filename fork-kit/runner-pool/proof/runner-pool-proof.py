@@ -542,6 +542,11 @@ def left_after_wipe(S, name):
               + ')')
     found = pool.scan(s)
     check(not found, f'{name}: the scan finds nothing ({"; ".join(found[:5])})')
+    path = cg(S.slice[name])
+    st = pool.memory_stat(path) if path != pool.CGROUP and os.path.isdir(path) else {}   # a gone slice holds nothing
+    left = st.get('file', 0) + st.get('shmem', 0) + st.get('slab_reclaimable', 0)
+    check(left <= pool.LEFT_MEMORY_MB << 20, f'{name}: after the wipe its slice holds little cache or slab for the '
+          f'next job ({left >> 20} MB, slab {st.get("slab_reclaimable", 0) >> 20} MB)')
     units = [u for u in (s.helper, s.gate, s.gate_socket, f'runner-pool-job@{name}.service')
              if run('systemctl', 'is-active', u, check_=False).stdout.strip() not in ('inactive', 'failed')]
     check(not units, f'{name}: after the wipe its units are stopped ({" ".join(units)})')
