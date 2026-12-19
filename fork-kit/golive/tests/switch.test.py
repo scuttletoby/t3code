@@ -294,9 +294,9 @@ class Switch(SwitchBase):
         old = self.server()
         result = self.switch()
         self.assertEqual(result['verified'], fx.TARGET)
-        self.assertEqual(self.names(), ['keep-runtime', 'guard', 'pre-hooks', 'stopping', 'cold-copy', 'read-back',
-                                        'manifest', 'old-preflight', 'install-target', 'before', 'update', 'verify',
-                                        'post-hooks'])
+        self.assertEqual(self.names(), ['pre-copy', 'keep-runtime', 'guard', 'pre-hooks', 'stopping', 'cold-copy',
+                                        'read-back', 'manifest', 'old-preflight', 'install-target', 'before', 'update',
+                                        'verify', 'post-hooks'])
         self.assertEqual(self.done('verify')[0]['result'], 'verified')
         self.assertEqual(self.last_run()['end']['result'], 'ok')
         self.assertEqual(self.server()['version'], fx.TARGET)
@@ -416,12 +416,12 @@ class Switch(SwitchBase):
         # Its writes may be missing from the copy W1 restores: the switch goes back before the update.
         self.rehearsed()
         self.enterContext(mock.patch.object(strays, 'POLL', 0.05))
-        copy = coldcopy.copy_userdata
+        copy = coldcopy.finish_copy
 
         def copying(*a):
             self.m.spawn_stray().wait(timeout=20)  # the switch's watch stops it
             return copy(*a)
-        with mock.patch.object(coldcopy, 'copy_userdata', side_effect=copying):
+        with mock.patch.object(coldcopy, 'finish_copy', side_effect=copying):
             with self.assertRaises(RuntimeError) as cm:
                 self.switch()
         self.assertIn('ran on this home after the copy began', str(cm.exception))
@@ -798,12 +798,12 @@ class WayBack(SwitchBase):
 
     def test_a_staged_folder_changed_during_the_run_is_not_installed(self):
         self.rehearsed()
-        real = coldcopy.copy_userdata
+        real = coldcopy.finish_copy
 
         def change_then(*args):
             self.m.write(f'stage/{fx.TARGET}/lib/runtime.txt', 'changed')
             return real(*args)
-        with mock.patch.object(coldcopy, 'copy_userdata', change_then), self.assertRaises(RuntimeError) as cm:
+        with mock.patch.object(coldcopy, 'finish_copy', change_then), self.assertRaises(RuntimeError) as cm:
             self.switch()
         self.assertIn('does not match its archive', str(cm.exception))
         self.assertNotIn('update', self.names('started'))
@@ -812,14 +812,14 @@ class WayBack(SwitchBase):
 
     def test_a_whole_other_build_staged_during_the_run_is_not_installed(self):
         self.rehearsed()  # the archive, SHA256SUMS and folder all replaced by another build: consistent, not rehearsed
-        real = coldcopy.copy_userdata
+        real = coldcopy.finish_copy
         t3 = self.m.path(f'stage/{fx.TARGET}/t3')
 
         def restage_then(*args):
             with open(t3, 'rb') as f:
                 self.m.stage_release(fx.TARGET, files={'t3': f.read(), 'lib/runtime.txt': 'another build'})
             return real(*args)
-        with mock.patch.object(coldcopy, 'copy_userdata', restage_then), self.assertRaises(RuntimeError) as cm:
+        with mock.patch.object(coldcopy, 'finish_copy', restage_then), self.assertRaises(RuntimeError) as cm:
             self.switch()
         self.assertIn('changed since the rehearsal', str(cm.exception))
         self.assertNotIn('update', self.names('started'))
@@ -975,7 +975,7 @@ class WayBack(SwitchBase):
 
     def test_a_home_folder_of_another_build_restaged_mid_run_is_never_reused(self):
         self.rehearsed()  # the stage and the home's target folder both become one other, consistent build
-        real = coldcopy.copy_userdata
+        real = coldcopy.finish_copy
         t3 = self.m.path(f'stage/{fx.TARGET}/t3')
 
         def restage_then(*args):
@@ -986,7 +986,7 @@ class WayBack(SwitchBase):
             with open(os.path.join(dest, '.install-complete'), 'w') as f:
                 f.write(fx.TARGET)
             return real(*args)
-        with mock.patch.object(coldcopy, 'copy_userdata', restage_then), self.assertRaises(RuntimeError) as cm:
+        with mock.patch.object(coldcopy, 'finish_copy', restage_then), self.assertRaises(RuntimeError) as cm:
             self.switch()
         self.assertIn('changed since the rehearsal', str(cm.exception))
         self.assertNotIn('update', self.names('started'))
@@ -996,7 +996,7 @@ class WayBack(SwitchBase):
         self.rehearsed()
         real, ran = switch._report, []
         stage_t3 = self.m.path(f'stage/{fx.TARGET}/t3')
-        copy = coldcopy.copy_userdata
+        copy = coldcopy.finish_copy
 
         def report(binary, home):
             ran.append(binary)
@@ -1007,7 +1007,7 @@ class WayBack(SwitchBase):
                 f.write(b'changed after the checks')
             return copy(*args)
         with mock.patch.object(switch, '_report', report), \
-                mock.patch.object(coldcopy, 'copy_userdata', change_stage_then), self.assertRaises(RuntimeError):
+                mock.patch.object(coldcopy, 'finish_copy', change_stage_then), self.assertRaises(RuntimeError):
             self.switch()
         self.assertNotIn(stage_t3, ran)
         self.assertNotIn('before', self.names('started'))  # install-target refused the changed stage first
@@ -1416,12 +1416,12 @@ class Interrupts(SwitchBase):
         os.kill(os.getpid(), sig)
 
     def at_copy(self, sig):
-        real = coldcopy.copy_userdata
+        real = coldcopy.finish_copy
 
         def copy(*args):
             self.send(sig)
             return real(*args)
-        return mock.patch.object(coldcopy, 'copy_userdata', copy)
+        return mock.patch.object(coldcopy, 'finish_copy', copy)
 
     def after_step(self, sig, step, phase='done'):
         real = journal.Run._append

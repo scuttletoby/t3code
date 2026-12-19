@@ -586,42 +586,50 @@ def run_switch(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fals
 
 def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
     with journal.run(cfg.state_dir, 'switch') as run:
+        coldcopy.drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
         p = _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok)
         if p is None:
             say(f'the live T3 already runs {cfg.target_version}: nothing to do')
             return {'nothing': 'already-on-target'}
-        server, rehearsal = p['server'], p['rehearsal']
-        old = server['version']
-        with run.step('keep-runtime', version=old) as facts:  # the update prunes the old runtime W1 needs
-            try:
-                facts.update(keptruntime.keep(run, cfg, old))
-            except Exception as e:  # a failed keep changed nothing live: the step is done, the run refuses
-                facts['error'] = why = f'{type(e).__name__}: {e}'
-        if 'error' in facts:
-            raise journal.Refused(f'keeping the old build {old} failed: {why}; T3 was not stopped')
-        boot = _boot_id()
-        if boot is None:
-            raise journal.Refused(f'cannot read this boot\'s id ({BOOT_ID}): the guard could not tell a reboot (after '
-                                  'one, its W1 needs the owner\'s consent); T3 was not stopped')
-        limit = max(MIN_LIMIT, 3 * rehearsal['seconds'])
-        rec = {'version': old, 'pid': server['pid'], 'copy': p['dest'], 'limit': limit,
-               'migrations': rehearsal['migrations'], 'targetSha256': p['sha']}
-        with run.step('guard') as facts:
-            unit = facts['unit'] = f't3-golive-switch-{os.getpid()}-{os.urandom(3).hex()}'
-            facts['boot'] = boot
-            guard = [coldcopy.KIT_BIN, 'switch-guard', '--run', run.id]
-            try:
-                adapter.run_detached(unit, guard + ['--wait'], guard_after_seconds=guard_after(cfg, limit),
-                                     guard_argv=guard)
-                facts['waiting'] = coldcopy._guard_waiting(cfg.state_dir, run.id)
-            except osadapter.AdapterError as e:
-                facts.update(waiting=False, error=str(e))
-        if not facts['waiting']:
-            raise journal.Refused(f'the guard {unit} did not come up within {coldcopy.GUARD_WAIT} s'
-                                  f'{": " + facts["error"] if "error" in facts else ""}; T3 was not stopped')
-        run.hold_end = True  # from here an interrupt that gets through is a kill to the journal: the guard acts
-        with _Stops() as stops:
-            return _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops)
+        dest = p['dest']
+        say(f'pre-copy of the home into {dest}, while T3 runs')
+        # a refusal or error before the stop began removes this run's pre-copy; from then it is kept
+        with coldcopy.dropped_if_unused(run, cfg.backup_dir, dest, lambda: p.get('stopping', False)) as made:
+            with run.step('pre-copy', dest=dest, throwaway=True) as facts:
+                p['held'] = coldcopy.precopy(run, cfg.home, dest, made)
+                facts['files'] = sum(h[0] == 'file' for h in p['held'].values())
+            server, rehearsal = p['server'], p['rehearsal']
+            old = server['version']
+            with run.step('keep-runtime', version=old) as facts:  # the update prunes the old runtime W1 needs
+                try:
+                    facts.update(keptruntime.keep(run, cfg, old))
+                except Exception as e:  # a failed keep changed nothing live: the step is done, the run refuses
+                    facts['error'] = why = f'{type(e).__name__}: {e}'
+            if 'error' in facts:
+                raise journal.Refused(f'keeping the old build {old} failed: {why}; T3 was not stopped')
+            boot = _boot_id()
+            if boot is None:
+                raise journal.Refused(f'cannot read this boot\'s id ({BOOT_ID}): the guard could not tell a reboot '
+                                      '(after one, its W1 needs the owner\'s consent); T3 was not stopped')
+            limit = max(MIN_LIMIT, 3 * rehearsal['seconds'])
+            rec = {'version': old, 'pid': server['pid'], 'copy': p['dest'], 'limit': limit,
+                   'migrations': rehearsal['migrations'], 'targetSha256': p['sha']}
+            with run.step('guard') as facts:
+                unit = facts['unit'] = f't3-golive-switch-{os.getpid()}-{os.urandom(3).hex()}'
+                facts['boot'] = boot
+                guard = [coldcopy.KIT_BIN, 'switch-guard', '--run', run.id]
+                try:
+                    adapter.run_detached(unit, guard + ['--wait'], guard_after_seconds=guard_after(cfg, limit),
+                                         guard_argv=guard)
+                    facts['waiting'] = coldcopy._guard_waiting(cfg.state_dir, run.id)
+                except osadapter.AdapterError as e:
+                    facts.update(waiting=False, error=str(e))
+            if not facts['waiting']:
+                raise journal.Refused(f'the guard {unit} did not come up within {coldcopy.GUARD_WAIT} s'
+                                      f'{": " + facts["error"] if "error" in facts else ""}; T3 was not stopped')
+            run.hold_end = True  # from here an interrupt that gets through is a kill to the journal: the guard acts
+            with _Stops() as stops:
+                return _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops)
 
 
 def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
@@ -661,6 +669,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         # From before the stop until the verify (and any way back) ends: a server a desktop app's SSH launch starts
         # on the home is stopped (strays.py), never left to take the home.
         watch = strays.Watch(cfg.home, adapter.own_unit())
+        p['stopping'] = True  # from here the copy folder is kept, whatever happens (dropped_if_unused)
         with run.step('stopping', **rec, marker=handoff.marker_path(cfg.home)) as facts:
             adapter.stop()
             coldcopy._wait_stopped(adapter, server['pid'])
@@ -673,12 +682,13 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         checkpoint()
         deadline = coldcopy._clock() + cfg.stop_limit_seconds
         with run.step('cold-copy', dest=dest, copy=dest) as facts:
-            entries, total, left_out = coldcopy.copy_userdata(run, cfg.home, dest, deadline)
+            entries, total, left_out, fresh = coldcopy.finish_copy(run, cfg.home, dest, deadline, p['held'])
             extras = _copy_extras(cfg, adapter.service()['unitPath'], dest, deadline)
-            facts.update(bytes=total, leftOut=left_out, extras=len(extras))
+            facts.update(bytes=total, leftOut=left_out, extras=len(extras), copiedAtStop=len(fresh),
+                         bytesAtStop=sum(e['bytes'] for e in fresh))
         checkpoint(copied=True)
         with run.step('read-back'):
-            coldcopy.read_back(cfg.home, dest, entries, deadline)
+            coldcopy.read_back(cfg.home, dest, fresh, deadline)  # the rest the pre-copy read back, and is unchanged
             for e in extras:
                 for side in (os.path.join(dest, 'extra', e['path']), e['from']):
                     if coldcopy._hash(side, deadline, drop_cache=True) != e['sha256']:
