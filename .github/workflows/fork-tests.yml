@@ -24,10 +24,11 @@ name: Fork tests
 # lints, the two upstream compares, the fork lines in upstream files and the fork-checks steps skip (their if:); they
 # run in every other run: the nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on
 # main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
-# its last green run. The repository is
-# public, so `light` is the owner's only: author_association OWNER, or one of the owner's App bots
-# (<owner>-...-agents[bot]). Any other author's pull request runs every check, every vitest file and every tooling
-# test, as before 12-18. Test: fork-contracts.test.py (pr-checks-nightly, light-owner).
+# its last run whose fork checks passed. The repository is public, so `light` is the owner's only: the pull request's
+# author is the owner or one of the owner's App bots, and so is whoever pushed its head commit (by account id;
+# .github/scripts/fork-light-lane.py, the bots in .github/fork-light-lane.json of the base commit). Any other pull
+# request runs every check, every vitest file and every tooling test, as before 12-18. Test: fork-contracts.test.py
+# (pr-checks-nightly, light-owner).
 #
 # Require `fork-ci-result` and `fork-full-result` in a ruleset: fork-ci-result needs every other job, so jobs
 # can be added, split or resharded without touching the ruleset; fork-full-result (needs it) is posted only by a
@@ -71,7 +72,7 @@ name: Fork tests
 #   never weaker than that pull request's own run: it tests the pull request's
 #   merge commit (whose head parent must be github.sha), scans for secrets as
 #   that pull request's run does (fork-secret-scan.yml's head_ref) and, like it, skips the
-#   checks that run only at night when the pull request is the owner's (`light`, from its author).
+#   checks that run only at night when the pull request is the owner's (`light`: its author and its head's pusher).
 #   Test: fork-contracts.test.py (head-run).
 # - push to main: keeps main's caches current (the `warm` step of `changes`, .github/scripts/fork-tested-tree.py). Pull
 #   requests restore node_modules, the pnpm store, the Vitest module caches and the Cargo cache from main, and only a
@@ -202,7 +203,7 @@ jobs:
       fork_only: ${{ steps.fork_only.outputs.fork_only || 'false' }}
       # 'true' on the owner's own pull request and its head runs (see the header): the night-only checks skip there.
       # 'false' on any other run, and on any other author's pull request.
-      light: ${{ github.event_name == 'pull_request' && (github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]'))) || steps.resolve.outputs.light == 'true' }}
+      light: ${{ steps.light.outputs.light == 'true' || steps.resolve.outputs.light == 'true' }}
       # Where each Linux job runs (the `route` step; empty in a release run, which is GitHub-hosted).
       runners: ${{ steps.route.outputs.runners }}
       fleet_mode: ${{ steps.route.outputs.mode }}
@@ -265,6 +266,9 @@ jobs:
             /.github/fork-test-select.json
             /fork-kit/*/test-select.json
             /.github/scripts/fork-tooling-select.py
+            /.github/scripts/fork-light-lane.sh
+            /.github/scripts/fork-light-lane.py
+            /.github/scripts/fork-gh-guard.sh
             /.github/workflows/fork-tests.yml
             /fork-ci/actions/test-select/test_select.py
             /fork-ci/actions/docs-scope/docs_scope.py
@@ -309,13 +313,34 @@ jobs:
           DETECTED: ${{ steps.fork_only.outputs.mobile_native || steps.detect.outputs.mobile_native }}
         run: echo "mobile_native=$DETECTED" >> "$GITHUB_OUTPUT"
 
+      # The owner's light lane (see the header) on a pull request run: the script reads the bot ids from the base commit
+      # (HEAD^1 of the merge commit this job checked out), and the pusher of the head from the event (synchronize) or
+      # the repository's activity list (any other event). Anything it cannot read: not light. The script itself is the
+      # pull request's own copy (the merge commit), so a pull request that edits it can make its own run light; the
+      # required "No database schema changes" check still comes from fork-checks.yml, which runs the base branch's copy.
+      - name: The owner's light lane
+        id: light
+        if: inputs.ref == '' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          ACTION: ${{ github.event.action }}
+          SENDER_ID: ${{ github.event.sender.id }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: >-
+          bash .github/scripts/fork-light-lane.sh --config-ref HEAD^1 --repo "$GITHUB_REPOSITORY"
+          --owner-id "$OWNER_ID" --author-id "$AUTHOR_ID" --action "$ACTION" --sender-id "$SENDER_ID"
+          --head-sha "$PR_HEAD_SHA" --branch "$PR_HEAD_BRANCH"
+
       # vitest's --changed follows imports only, so a change to the lockfile, a catalog (pnpm-workspace.yaml) or a
       # patch reaches no test file and would run none. When the detector runs every package for a change (test on and
       # no package list: a root file no package owns), the Test and Test Web jobs run every file; otherwise a pull
       # request runs only the files its change can reach. Release runs skip this step: every file.
       - name: Vitest runs changed files only
         id: vitest
-        if: inputs.ref == '' && github.event_name == 'pull_request' && (github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]')))
+        if: inputs.ref == '' && github.event_name == 'pull_request' && steps.light.outputs.light == 'true'
         env:
           TEST: ${{ steps.fork_only.outputs.test || steps.detect.outputs.test }}
           PACKAGES: ${{ steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
@@ -340,7 +365,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           # Off (every tooling test) on a pull request that is not the owner's (see the header).
-          FORK_CI_TOOLING_SELECT: ${{ github.event_name == 'pull_request' && !(github.event.pull_request.author_association == 'OWNER' || (startsWith(github.event.pull_request.user.login, format('{0}-', github.repository_owner)) && endsWith(github.event.pull_request.user.login, '-agents[bot]'))) && 'off' || vars.FORK_CI_TOOLING_SELECT }}
+          FORK_CI_TOOLING_SELECT: ${{ github.event_name == 'pull_request' && steps.light.outputs.light != 'true' && 'off' || vars.FORK_CI_TOOLING_SELECT }}
         run: python3 -I .github/scripts/fork-tooling-select.py
 
       # A branch name is resolved once, here: jobs start minutes apart, and a
@@ -358,6 +383,9 @@ jobs:
             /.github/scripts/fork-git-retry.sh
             /.github/fork-ci-tests.txt
             /.github/scripts/fork-tooling-select.py
+            /.github/scripts/fork-light-lane.sh
+            /.github/scripts/fork-light-lane.py
+            /.github/scripts/fork-gh-guard.sh
             /fork-ci/actions/test-select/test_select.py
             /fork-ci/actions/docs-scope/docs_scope.py
           sparse-checkout-cone-mode: false
@@ -371,6 +399,7 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           RUN_SHA: ${{ github.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          OWNER_ID: ${{ github.repository_owner_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -380,7 +409,7 @@ jobs:
             # A pull request's head: its merge commit, as the pull request's own run tests it.
             if [[ -z "$DEFAULT_BRANCH" || "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
               numbers=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
-                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | "\(.number)=\(.user.login)=\(.author_association)=\(.base.ref)"] | join(" ")')
+                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | "\(.number)=\(.user.id)=\(.base.ref)"] | join(" ")')
               read -r -a pairs <<< "$numbers"
               prs=("${pairs[@]%%=*}")
               if (( ${#prs[@]} != 1 )); then
@@ -399,15 +428,13 @@ jobs:
                 exit 1
               fi
               sha=$merge
-              IFS='=' read -r _ login assoc base <<< "${pairs[0]}"
+              IFS='=' read -r _ author_id base <<< "${pairs[0]}"
               # The branch the pull request merges into: the `tested` step records a main commit only when it is main.
               echo "pr_base=$base" >> "$GITHUB_OUTPUT"
-              # The owner's own pull request (the header; the same rule as `light` on a pull request run).
-              owner=${GITHUB_REPOSITORY_OWNER:-} login=${login,,}
-              owner=${owner,,}
-              if [[ "$assoc" == OWNER || ( "$login" == "$owner"-* && "$login" == *-agents\[bot\] ) ]]; then
-                echo "light=true" >> "$GITHUB_OUTPUT"
-              fi
+              # The owner's light lane (the header; the same script as a pull request run): the bot ids of the base
+              # commit (the merge commit's first parent), the head's pusher from the activity list.
+              bash .github/scripts/fork-light-lane.sh --config-ref "$merge^1" --repo "$GITHUB_REPOSITORY" \
+                --owner-id "$OWNER_ID" --author-id "$author_id" --head-sha "$RUN_SHA" --branch "$BRANCH"
               echo "Head run of pull request #${prs[0]}: every job tests its merge commit \`$sha\` (head \`$RUN_SHA\`)." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
@@ -2879,6 +2906,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           OUTSIDE_PR: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           HEAD_RUN: ${{ inputs.head == true }}
           GITHUB_TOKEN: ${{ github.token }}
