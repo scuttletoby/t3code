@@ -739,9 +739,9 @@ class Precheck(Base):
                       'the seam check reads the remote main\'s config, as CI does')
 
     def test_the_lists_are_the_ones_ci_applies_to_this_branch_s_pull_request(self):
-        """#2203: the owner's pull request (or an owner's App bot's) skips fork-checks.yml, and Fork tests daily judges
+        """#2203: the owner's pull request (or an owner's App bot's) skips fork-checks.yml, and Fork tests full judges
         it once merged by its tip's lists, so a new seam entry with its line passes; anyone else's, or a pull request
-        whose author cannot be told, or one in another repository (no daily run there either), is judged by the base's
+        whose author cannot be told, or one in another repository (no night run there either), is judged by the base's
         lists. The rule is the workflow's if:, as REF has it."""
         up = os.path.join(self.tmp, 'up.git')
         git('init', '-q', '--bare', '-b', 'main', up, cwd=self.tmp)
@@ -768,7 +768,7 @@ class Precheck(Base):
                               'base': {'repo': repo}, 'head': {'repo': {'full_name': 'o/r'}}}])
         for env, skips in (({'FAKE_LOGIN': 'o'}, True), ({'FAKE_PULLS': bot_pr}, True),
                            ({'FAKE_LOGIN': 'someone'}, False), ({'FAKE_GH_FAIL': '1'}, False),
-                           ({'FAKE_LOGIN': 'o', 'FAKE_ID': '1'}, False)):   # another repository: no daily run
+                           ({'FAKE_LOGIN': 'o', 'FAKE_ID': '1'}, False)):   # another repository: no night run
             with self.subTest(**env):
                 r = self.precheck('--push', env=env)
                 self.assertEqual(r.returncode, 0 if skips else 1, r.stdout + r.stderr)
