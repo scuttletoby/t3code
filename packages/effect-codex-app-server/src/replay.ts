@@ -290,7 +290,7 @@ function normalizeThreadRequest(frame: unknown, ignoredConfigKeys: ReadonlySet<s
     ),
   );
   for (const key of ignoredConfigKeys) delete owned[key];
-  delete owned["shell_environment_policy.set.T3CODE_GUARD_APPROVALS_DIR"]; // Fork (guard approvals folder varies per machine)
+  delete owned["shell_environment_policy.set.T3CODE_GUARD_APPROVALS_DIR"]; // Fork: per machine
   return { ...record, params: { ...params, config: owned } };
 }
 
