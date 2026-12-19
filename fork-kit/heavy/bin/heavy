@@ -936,8 +936,17 @@ def queue_root():
 def queue_for(hq, cfg, systemctl, slice_cg, limits, capacity=None, settings=None):
     """The memory queue of the slice (lib/heavy_queue.py), with its settings from the machine file."""
     box = hq.Box(cfg['slice'], slice_cg, limits.get('MemoryHigh') or limits.get('MemoryMax'), cg_root=cgroup_root(),
-                 queue_root=queue_root(), resolve=lambda: slice_cgroup(systemctl, cfg['slice']))
+                 queue_root=queue_root(), resolve=lambda: slice_cgroup(systemctl, cfg['slice']), level=machine_level)
     return hq.Queue(box, settings or hq.settings(), capacity=capacity)
+
+
+def machine_level():
+    """(level, why): the machine's memory pressure level by the capacity rule, as t3-capacity reports it (one rule:
+    `heavy facts`, whose cache carries the rule's hold-down from read to read); level None when it gave no answer.
+    The queue asks it only while swap is low (lib/heavy_queue.py), whether or not capacityCheck is on."""
+    hf = facts_module()
+    _, why, d = hf.ask(hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__))
+    return (d.get('level') if isinstance(d, dict) else None), why
 
 
 def capacity_check(slice_name=None):
