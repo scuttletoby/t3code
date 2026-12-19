@@ -163,7 +163,7 @@ class Cache(unittest.TestCase):
         self.assertEqual((stale.returncode, stale.stdout), (0, b'{"data":{"title":"first"}}\n'))
         self.assertIn(b'served a stored answer', stale.stderr)
 
-    def test_a_used_up_rate_limit_says_when_it_resets_stats_show_the_real_budget_and_a_low_one_is_spared(self):
+    def test_a_used_up_rate_limit_says_when_it_resets_and_stats_show_the_real_budget(self):
         self.config(stale_on_error_seconds=0)
         reset = int(time.time()) + 3600
         self.put('reset', str(reset))
@@ -179,15 +179,9 @@ class Cache(unittest.TestCase):
         summary = json.loads(done.stdout)
         self.assertEqual([(q['resource'], q['remaining'], q['reset']) for q in summary['quota']], [('core', 0, reset)])
         self.assertEqual(sum(c.get('rest/fail', 0) for c in summary['callers_per_hour'].values()) > 0, True)
-        # While little is left, an answer confirmed under a minute ago is served without asking, until a write drops it.
+        # Even with nothing left a GET is asked (a 304 is free): a change is never hidden.
         self.put('fail', '')
-        asked = len(self.calls())
-        self.assertEqual(self.run_gh(['api', 'repos/o/r/x']).stdout, first.stdout)
-        self.assertEqual(len(self.calls()), asked)
-        self.run_gh(['pr', 'merge', '5', '-R', 'o/r', '--squash'])
         self.assertEqual(self.run_gh(['api', 'repos/o/r/x']).stdout, b'{"name":"changed","items":[]}')
-        self.assertEqual(len(self.calls()), asked + 2)
-        self.assertEqual([r for r in self.results() if r in ('saved', 'miss', '304')][-2:], ['saved', 'miss'])
 
     def test_watchers_poll_no_faster_than_the_floor(self):
         cases = [(['run', 'watch', '5'], ['run', 'watch', '5', '--interval=60']),

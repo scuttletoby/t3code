@@ -59,8 +59,6 @@ Cache: `$XDG_CACHE_HOME/gh-cache` (`~/.cache/gh-cache`), mode 0700.
 | `project_max_age_seconds`    | `600`   | the oldest stored board read the probe may confirm                                           |
 | `stats`                      | `true`  | one line per call in `stats.jsonl` in the cache folder                                       |
 | `watch_min_interval_seconds` | `60`    | the fastest `run watch` / `pr checks --watch` polls (`0`: gh's own interval)                 |
-| `low_budget_remaining`       | `1000`  | below this many REST requests left (real headers), recent REST answers are served (`0`: off) |
-| `low_budget_max_age_seconds` | `60`    | how recent a REST answer must be to be served while the budget is low                        |
 
 ## Install (one user, no root)
 
@@ -96,9 +94,9 @@ gh-cache prune                           # entries and locks older than a day
 folder) and `gh-cache stats` shows the newest. Trust those over `gh api rate_limit`: that endpoint can report a
 different counter than the one the account's REST calls run out (seen: 4700 left there while every REST call got 403
 with `X-RateLimit-Remaining: 0`). A REST call that meets a used-up limit gets one more stderr line: when it resets.
-While fewer than `low_budget_remaining` are left before the reset, a REST GET whose stored answer was confirmed in the
-last `low_budget_max_age_seconds` and not dropped by a write since is served without asking (`rest/saved`): every
-poller on the machine then sees a change up to a minute later, and together they cannot spend the rest of the hour.
+`<login>` is a short hash of the call's token variables and gh login file, so two tokens keep two records. A REST GET
+is always asked, even with little left: a 304 costs nothing, so serving without asking would only save the calls whose
+answer changed, and hide that change (a push made outside the wrapper drops nothing).
 Calls the wrapper passes on (`run view`, `--paginate`, `run watch`, other tools' own HTTP) spend the same budget
 without a line in the stats.
 

@@ -16,9 +16,7 @@ Installed as `gh` (a link named gh, first on PATH) it stands in for GitHub's gh:
   everything else                  the real gh; a write drops the cached GraphQL reads of its repository
 
 Every REST answer's X-RateLimit-* headers are kept in the cache folder (`gh-cache stats` shows them): the account's
-real hourly REST budget, which `gh api rate_limit` may not show (it can report another counter). While fewer than
-low_budget_remaining (1000) are left, a REST answer confirmed in the last low_budget_max_age_seconds (60) is served
-without asking.
+real hourly REST budget, which `gh api rate_limit` may not show (it can report another counter).
 
 GH_CACHE=off (one call) or "enabled": false (config) is the real gh. Any cache error is the real gh. Only what the
 real gh printed with exit 0 is stored, byte for byte, keyed by the whole command line, the folder, the GH_/GITHUB_
@@ -36,8 +34,7 @@ import base64, errno, fcntl, hashlib, json, math, os, random, re, signal, subpro
 
 MARKER = b'GH_CACHE_WRAPPER_MARKER'
 DEFAULTS = {'enabled': True, 'real_gh': '', 'ttl_seconds': 20, 'stale_on_error_seconds': 120,
-            'lock_wait_seconds': 30, 'project_max_age_seconds': 600, 'stats': True, 'watch_min_interval_seconds': 60,
-            'low_budget_remaining': 1000, 'low_budget_max_age_seconds': 60}
+            'lock_wait_seconds': 30, 'project_max_age_seconds': 600, 'stats': True, 'watch_min_interval_seconds': 60}
 PRUNE_AGE = 86400
 STATS_MAX = 20 * 1024 * 1024
 
@@ -307,12 +304,19 @@ def caller():
     return ''
 
 
+CALLER_IDS = r'[0-9]{3,}|(?<![0-9a-z])[0-9a-f]*[0-9][0-9a-f]*(?![0-9a-z])'   # run-u123, 6ee473ed; not t3code
 QUOTA_HEADERS = ('limit', 'remaining', 'used', 'reset')
 
 
+LOGIN_VARS = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_HOST')
+
+
 def login_id(env):
-    """A short name of the login a call spends (identity(): its token, host and gh login file; never the token)."""
-    return hashlib.sha256(json.dumps(identity(env)).encode()).hexdigest()[:12]
+    """A short name of the login a call spends: a hash of its token variables, host and gh login file (never the
+    token); the same token gives the same name whatever else the call sets."""
+    parts, conf_dir, hosts = identity(env)
+    return hashlib.sha256(json.dumps([[k, v] for k, v in parts if k in LOGIN_VARS] + [conf_dir, hosts])
+                          .encode()).hexdigest()[:12]
 
 
 def note_quota(root, headers, who):
@@ -351,20 +355,6 @@ def read_quota(root):
         except (OSError, ValueError):
             pass
     return found
-
-
-def low_budget(root, conf, who):
-    """True while this login's newest core record says fewer than low_budget_remaining requests are left before it
-    resets."""
-    floor = float(conf.get('low_budget_remaining', 1000))
-    if floor <= 0:
-        return False
-    try:
-        with open(os.path.join(root, 'quota-%s-core.json' % who)) as f:
-            q = json.load(f)
-        return q['reset'] > time.time() and q['remaining'] < floor
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
 
 
 def limit_note(headers):
@@ -572,16 +562,10 @@ def rest_shape(argv):
             raise Skip('jq reads more than the response')
 
 
-def answer_rest(store, conf, gh, argv, key, scope, who):
+def answer_rest(store, conf, gh, argv, key, who):
     """(code, out, err, result) of a REST GET: If-None-Match with the stored ETag; a 304 serves the stored output.
-    While the account's REST budget is low (low_budget), an answer confirmed less than low_budget_max_age_seconds ago
-    and not dropped by a write since is served without asking: a poller then sees a change up to that much later, and
-    the machine's pollers together cannot spend the rest of the hour on changed answers."""
+    Always asked: a 304 costs no budget, so serving without asking would only save calls whose answer changed."""
     entry = store.get(key)
-    young = float(conf.get('low_budget_max_age_seconds', 60))
-    if entry and young > 0 and time.time() - entry['at'] < young and entry['at'] > store.dropped_at(scope) \
-            and low_budget(store.root, conf, who):
-        return 0, entry['out'], entry['err'], 'saved'
     started = time.time()
     extra = ['--include'] + (['-H', 'If-None-Match: ' + entry['etag']] if entry and entry.get('etag') else [])
     code, out, err = capture(gh, argv + extra, None)
@@ -887,7 +871,7 @@ def main(argv):
         if kind == 'rest':
             rest_shape(argv)
             key = make_key('rest', argv, env, b'', placeholders)
-            code, out, err, result = answer_rest(store, conf, gh, argv, key, scope, login_id(env))
+            code, out, err, result = answer_rest(store, conf, gh, argv, key, login_id(env))
         elif kind == 'project':
             shape = project_shape(argv)
             key = make_key('project', argv, env, b'', False)
@@ -951,13 +935,13 @@ def manage(argv):
                     first = row['t'] if first is None else min(first, row['t'])
                     k = '%s/%s' % (row.get('k'), row.get('r'))
                     counts[k] = counts.get(k, 0) + 1
-                    who = re.sub(r'[0-9a-f]*[0-9][0-9a-f]*', '*', row.get('u') or '?')   # one line per kind of scope
+                    who = re.sub(CALLER_IDS, '*', row.get('u') or '?')     # one line per kind of scope
                     callers.setdefault(who, {})[k] = callers.setdefault(who, {}).get(k, 0) + 1
         except FileNotFoundError:
             pass
     span_h = max((time.time() - first) / 3600 if first else 0, 1 / 60)
     gql_saved = counts.get('ttl/hit', 0) + counts.get('ttl/stale', 0) + counts.get('project/hit', 0)
-    rest_saved = counts.get('rest/304', 0) + counts.get('rest/stale', 0) + counts.get('rest/saved', 0)
+    rest_saved = counts.get('rest/304', 0) + counts.get('rest/stale', 0)
     served = rest_saved + gql_saved
     summary = {'minutes': round(span_h * 60, 1), 'counts': counts,
                'per_hour': {k: round(v / span_h) for k, v in sorted(counts.items())},
